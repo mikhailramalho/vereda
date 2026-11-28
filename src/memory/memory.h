@@ -129,6 +129,8 @@ public:
   void allocateGlobals(const llvm::Module &m,
                        const std::function<bool(const llvm::GlobalValue *)> &exposed);
   encode::Term global(const llvm::GlobalValue *g) const;
+  // g's object, or no term for a function whose address is not taken.
+  encode::Term globalIfAny(const llvm::GlobalValue *g) const;
   // Writes every global's initialiser into st; valueOf encodes constants
   // that are pointers into other globals.
   void initialise(State &st, const llvm::Module &m,

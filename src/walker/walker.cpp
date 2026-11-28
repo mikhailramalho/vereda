@@ -170,6 +170,11 @@ struct ActiveCall {
   const CallState *state;
 };
 
+// A pointer the counterexample names (witness/counterexample.cpp).
+static bool tracedPointer(Type *ty) {
+  return ty->isPointerTy() && ty->getPointerAddressSpace() == 0;
+}
+
 // Floats a counterexample prints as values: half, float, double, x86 long
 // double and fp128 (a bfloat's 16 bits would read as a half's).
 static bool printedFloat(Type *ty) {
@@ -198,6 +203,13 @@ public:
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
       return g->isDeclaration() || exposed(g);
     });
+    trace.pointerBits = mem.pointerBits();
+    for (GlobalVariable &g : m.globals())
+      if (auto *var = namedObject(&g))
+        nameObject(mem.global(&g), {var->first, var->second, "", false});
+    for (Function &fn : m)
+      if (Term p = mem.globalIfAny(&fn))
+        nameObject(p, {fn.getName().str(), nullptr, "", true});
     memory::State st = mem.initial();
     for (const GlobalVariable &g : m.globals())
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
@@ -1385,7 +1397,8 @@ private:
         if (std::optional<ir::DbgAssign> a = ir::dbgAssign(rec))
           if (Term v = traceValue(a->value))
             trace.add(Step::Assignment, guard, a->loc, a->name, v, a->isUnsigned, 0, nullptr, {},
-                      a->value->getType()->isFloatingPointTy());
+                      a->value->getType()->isFloatingPointTy(),
+                      a->value->getType()->isPointerTy(), a->type);
       if (isa<PHINode>(inst))
         continue;
       if (inst.isTerminator())
@@ -1410,10 +1423,13 @@ private:
   // block not walked in this pass; the trace skips it.
   Term traceValue(const Value *v) {
     Type *ty = v->getType();
-    if (!ty->isIntegerTy() && !printedFloat(ty))
+    if (!ty->isIntegerTy() && !printedFloat(ty) && !tracedPointer(ty))
       return {};
     if (isa<Instruction>(v) || isa<Argument>(v))
       return enc.bound(v);
+    // A function called only directly has no object to point to.
+    if (auto *g = dyn_cast<GlobalValue>(getUnderlyingObject(v)); g && !mem.globalIfAny(g))
+      return {};
     return isa<Constant>(v) ? enc.value(v) : Term();
   }
 
@@ -2387,6 +2403,9 @@ private:
       Term size = zeroSize ? t.bv(0, bits)
                            : t.mul(enc.resize(count, bits, false), t.bv(elemSize, bits));
       Term p = mem.allocate(size, a->getAlign().value(), guard, exposed(a));
+      if (const DILocalVariable *var = ir::declaredVariable(*a))
+        nameObject(p, {var->getName().str(), var->getType(), a->getFunction()->getName().str(),
+                       false});
       ownObject(st, a, p, dl);
       if (opts.uninitCheck)
         mem.markUninitialised(st, p);
@@ -2448,11 +2467,12 @@ private:
       // A source store into a named variable kept in memory (a global, an
       // array, a local whose address is taken) is an assignment to show.
       Type *ty = v->getType();
-      bool isFloat = printedFloat(ty);
-      if (w->getDebugLoc() && ((ty->isIntegerTy() && !ty->isIntegerTy(1)) || isFloat))
+      bool isFloat = printedFloat(ty), isPointer = tracedPointer(ty);
+      if (w->getDebugLoc() && ((ty->isIntegerTy() && !ty->isIntegerTy(1)) || isFloat || isPointer))
         if (auto *var = namedObject(w->getPointerOperand()))
-          trace.add(Step::Assignment, guard, ir::location(*w), var->first, bits, false, 0,
-                    var->second, mem.offset(p), isFloat);
+          trace.add(Step::Assignment, guard, ir::location(*w), var->first,
+                    isPointer ? enc.value(v) : bits, false, 0, var->second, mem.offset(p),
+                    isFloat, isPointer);
       return true;
     }
     if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) {
@@ -2483,6 +2503,12 @@ private:
       return true;
     }
     return isa<FenceInst>(inst);
+  }
+
+  // Records, for the counterexample, the source name of the object p starts.
+  void nameObject(Term p, walker::ObjectName name) {
+    if (const APInt *id = t.constant(mem.object(p)))
+      trace.nameObject(id->getZExtValue(), std::move(name));
   }
 
   // The source variable whose memory p points into, when it is a global or
