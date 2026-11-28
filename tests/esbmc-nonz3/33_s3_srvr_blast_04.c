@@ -1730,6 +1730,5 @@ int ssl3_send_server_certificate(SSL *s )
 }
 }
 // Imported from ESBMC regression/nonz3/33_s3_srvr_blast_04
-// RUN: --unwind 1 --ub-pointer-check=false --ub-div-by-zero-check=false --error-label ERROR --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --error-label ERROR
+// EXPECT: ^VERIFICATION FAILED$

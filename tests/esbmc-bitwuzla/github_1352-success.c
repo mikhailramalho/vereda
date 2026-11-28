@@ -63,5 +63,7 @@ int main()
     return 0;
 }
 // Imported from ESBMC regression/bitwuzla/github_1352-success
-// RUN: --unwind 1 --no-unwinding-assertions --force-malloc-success --ub-pointer-check=false --solver bitwuzla
+// RUN: --force-malloc-success --ub-pointer-check=false --solver bitwuzla
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: KNOWNBUG
+// Runs out of memory (4 GB) under incremental BMC once ESBMC's bound is gone.

@@ -81,6 +81,5 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc/github_1600
-// RUN: --unwind 1 --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported failure was only ESBMC's bound. Vereda proves it safe without one; ESBMC does not finish, so only no false alarm is expected.

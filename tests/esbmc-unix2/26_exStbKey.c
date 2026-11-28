@@ -5200,5 +5200,4 @@ for(counter=0; counter<argc; counter++)
     return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/26_exStbKey
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

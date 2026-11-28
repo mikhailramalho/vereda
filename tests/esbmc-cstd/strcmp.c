@@ -13,5 +13,4 @@ int main ()
   return 0;
 }
 // Imported from ESBMC regression/cstd/strcmp
-// RUN: --unwind 20 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -29,7 +29,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix2/pthread_cleanup11
 // Needs: --context-bound 3
-// RUN: --context-bound 3 --unwind 2 --no-unwinding-assertions
+// RUN: --context-bound 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

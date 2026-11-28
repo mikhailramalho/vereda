@@ -15,7 +15,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8712_shared_counter_fail
-// RUN: --unwind 12
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

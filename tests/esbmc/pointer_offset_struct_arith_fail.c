@@ -32,5 +32,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/pointer_offset_struct_arith_fail
-// RUN: --unwind 16
 // EXPECT: ^VERIFICATION FAILED$

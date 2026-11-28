@@ -19,7 +19,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/cstd/strxfrm
-// RUN: --unwind 50
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict FAILED

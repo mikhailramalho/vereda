@@ -21,5 +21,4 @@ int main()
   ch=*p;
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_String_Abstraction5
-// RUN: --unwind 102
 // EXPECT: ^VERIFICATION SUCCESSFUL$

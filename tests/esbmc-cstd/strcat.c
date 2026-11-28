@@ -13,5 +13,4 @@ int main ()
   return 0;
 }
 // Imported from ESBMC regression/cstd/strcat
-// RUN: --unwind 32
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -13,5 +13,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/interval_symex_guard_dowhile
-// RUN: --unwind 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$

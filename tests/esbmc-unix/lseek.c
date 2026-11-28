@@ -27,7 +27,6 @@ int main(void) {
 }
 
 // Imported from ESBMC regression/esbmc-unix/lseek
-// RUN: --unwind 17
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

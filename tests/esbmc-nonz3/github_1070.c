@@ -66,9 +66,5 @@ int main(int argc, char* argv[]) {
     return 0;
 }
 // Imported from ESBMC regression/nonz3/github_1070
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: \b(dereference failure:|unwinding assertion loop|VLA array dimension must be greater than zero)\b
-// Unwinding assertions off, so that the failure is the bug ESBMC finds: a VLA dimension that is not positive.
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// MODE: THOROUGH

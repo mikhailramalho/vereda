@@ -61,5 +61,4 @@ int main () {
   f(x,y);
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_Array_Pointer3
-// RUN: --unwind 11
 // EXPECT: ^VERIFICATION SUCCESSFUL$

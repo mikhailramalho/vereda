@@ -6,5 +6,4 @@ int main()
 {
 }
 // Imported from ESBMC regression/esbmc/github_1794
-// RUN: --unwind 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -38,7 +38,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_6382
 // Needs: --context-bound 2 --no-standard-checks --no-library-assertions
-// RUN: --multi-property --unwind 11 --context-bound 2 --no-standard-checks --no-library-assertions
+// RUN: --multi-property --context-bound 2 --no-standard-checks --no-library-assertions
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^Removed [1-9]\d* library assertion\(s\)$

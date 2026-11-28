@@ -40,7 +40,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/github_6480_deepening_fail
 // Needs: --incremental-context-bound
-// RUN: --unwind 5 --incremental-context-bound
+// RUN: --incremental-context-bound
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

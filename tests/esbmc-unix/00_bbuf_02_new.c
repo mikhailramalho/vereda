@@ -320,7 +320,7 @@ assert(0);
 
 // Imported from ESBMC regression/esbmc-unix/00_bbuf_02_new
 // Needs: --context-bound 2 --instruction 300
-// RUN: --unwind 1 --context-bound 2 --instruction 300
+// RUN: --context-bound 2 --instruction 300
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

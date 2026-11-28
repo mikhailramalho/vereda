@@ -25,7 +25,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_4312-struct-fields
 // Needs: --all-witnesses
-// RUN: --all-witnesses --no-unwinding-assertions --unwind 1
+// RUN: --all-witnesses
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \[Counterexamples - 5 witnesses\]

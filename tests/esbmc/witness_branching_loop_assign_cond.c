@@ -15,7 +15,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/witness_branching_loop_assign_cond
 // Needs: --witness-output-yaml
-// RUN: --unwind 3 --no-unwinding-assertions --witness-output-yaml -
+// RUN: --witness-output-yaml -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)value: "true".*value: "true".*type: "target"

@@ -13,7 +13,7 @@ int main(void)
 }
 // Imported from ESBMC regression/witnesses_validate/memsafety-violationwitness/loop_call_cond_branching_inverted
 // Needs: --validate-violation-witness --witness witness.yml
-// RUN: --unwind 3 --no-unwinding-assertions --validate-violation-witness --witness witness.yml
+// RUN: --validate-violation-witness --witness witness.yml
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

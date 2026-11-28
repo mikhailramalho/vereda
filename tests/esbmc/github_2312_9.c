@@ -51,5 +51,4 @@ int main(int argc, char *argv[]) {
 }
 
 // Imported from ESBMC regression/esbmc/github_2312_9
-// RUN: --unwind 20 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

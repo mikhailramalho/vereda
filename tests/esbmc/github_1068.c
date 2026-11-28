@@ -142,7 +142,6 @@ void print_topology_map() {
     printf("------------------------------------\n");
 }
 // Imported from ESBMC regression/esbmc/github_1068
-// MODE: THOROUGH
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --unwind 1 --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported failure was only ESBMC's bound. Vereda proves it safe without one; ESBMC does not finish, so only no false alarm is expected.

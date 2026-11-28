@@ -133,8 +133,7 @@ void dummy_function(void *arg) {
 }
 
 // Imported from ESBMC regression/esbmc-unix/github_1353
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
-// Unwinding assertions off, so that the failure is the bug ESBMC finds: a null dereference (#29).
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
 // Vereda: verdict SUCCESSFUL

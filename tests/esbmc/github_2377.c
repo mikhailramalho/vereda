@@ -6,6 +6,6 @@ char **argv;
       break;
 }
 // Imported from ESBMC regression/esbmc/github_2377
-// RUN: --unwind 1 --solver z3 --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.
+// RUN: --solver z3
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported failure was only ESBMC's bound, and neither tool settles it without one: a no-false-alarm and performance test.

@@ -728,8 +728,7 @@ static void _GLOBAL__I_a(void) {
 }
 
 // Imported from ESBMC regression/esbmc/34_llvm_01
-// RUN: --unwind 3 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
-// Unwinding assertions off, so that the failure is the bug ESBMC finds: a null dereference in memcmp (#29).
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict UNKNOWN

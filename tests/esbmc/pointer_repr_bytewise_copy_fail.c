@@ -23,7 +23,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/pointer_repr_bytewise_copy_fail
 // Needs: --big-endian
-// RUN: --unwind 129 --big-endian
+// RUN: --big-endian
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

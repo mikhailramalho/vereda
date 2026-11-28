@@ -73,7 +73,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/01_malloc_08
 // Needs: --context-bound 1
-// RUN: --unwind 1 --context-bound 1 --z3
+// RUN: --context-bound 1 --z3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

@@ -17,7 +17,6 @@ int main(int argc, char *argv[])
 }
 
 // Imported from ESBMC regression/esbmc/github_2312_8
-// RUN: --no-unwinding-assertions --unwind 1
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

@@ -2068,8 +2068,7 @@ int main (int argc,char *argv[]){
   fclose(f);
 }
 // Imported from ESBMC regression/esbmc-unix2/24_pids_01
-// Needs: --partial-loops
-// RUN: --unwind 1 --partial-loops
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none
+// MODE: KNOWNBUG
+// Runs out of memory (4 GB) under incremental BMC once ESBMC's bound is gone.

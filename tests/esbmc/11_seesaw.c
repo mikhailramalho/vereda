@@ -50,6 +50,5 @@ int main()
 }
 
 // Imported from ESBMC regression/esbmc/11_seesaw
-// RUN: --unwind 20 --no-unwinding-assertions
 // MODE: THOROUGH
 // EXPECT: ^VERIFICATION SUCCESSFUL$

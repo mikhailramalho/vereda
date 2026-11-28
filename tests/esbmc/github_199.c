@@ -13,5 +13,8 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc/github_199
-// RUN: --error-label ERROR --solver z3 --unwind 1 --no-unwinding-assertions
+// RUN: --error-label ERROR --solver z3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

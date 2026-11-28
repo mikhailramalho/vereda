@@ -15,5 +15,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8083_symex_guard
-// RUN: --unwind 4
 // EXPECT: ^VERIFICATION FAILED$

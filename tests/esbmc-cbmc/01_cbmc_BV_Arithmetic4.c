@@ -20,7 +20,6 @@ int main()
   assert(r==-4);
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_BV_Arithmetic4
-// RUN: --unwind 32
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict SUCCESSFUL

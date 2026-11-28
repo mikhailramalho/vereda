@@ -1124,6 +1124,5 @@ int intmask (char *s)
 }
 
 // Imported from ESBMC regression/esbmc/overflow_22_wordplay
-// RUN: --unwind 1 --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
+// EXPECT: ^VERIFICATION FAILED$

@@ -11,7 +11,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_9689_branching_cap
 // Needs: --witness-output-yaml
-// RUN: --witness-output-yaml - --unwind 1600 --no-unwinding-assertions
+// RUN: --witness-output-yaml -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

@@ -19,5 +19,4 @@ int main ()
   return 0;
 }
 // Imported from ESBMC regression/cstd/strncpy_bug
-// RUN: --unwind 22
 // EXPECT: ^VERIFICATION FAILED$

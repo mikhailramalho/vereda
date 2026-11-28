@@ -61,11 +61,16 @@ sys.dont_write_bytecode = True  # no __pycache__ next to the tests
 import run  # pylint: disable=wrong-import-position
 
 # ESBMC flag -> Vereda flags; a value, if the flag takes one, follows.
-SAME = {"--no-unwinding-assertions", "--incremental-bmc", "--multi-property",
+SAME = {"--incremental-bmc", "--multi-property",
         "--force-malloc-success", "--fp2bv", "--unlimited-k-steps",
         "--no-summarize-array-loops", "--no-assertions"}
-SAME_WITH_VALUE = {"--unwind", "--max-k-step", "--k-step", "--std", "--error-label",
-                   "--unwindsetname"}
+SAME_WITH_VALUE = {"--max-k-step", "--k-step", "--std", "--error-label"}
+# ESBMC's loop bounds, which only Vereda's own tests check: an imported test
+# runs under incremental BMC, so that its verdict is about the program, not
+# where a bound cut it (an expected unwinding failure goes with them).
+BOUND_FLAGS = {"--no-unwinding-assertions", "--no-unwinding-assertion", "--unwinding-assertions",
+               "--partial-loops"}
+BOUND_FLAGS_WITH_VALUE = {"--unwind", "--unwindset", "--unwindsetname"}
 # ESBMC's overflow flags -> Vereda's checks, as ESBMC's goto_checkt turns them
 # on: overflow_check checks signed operations under any of the three and
 # unsigned ones only under --unsigned-overflow-check, shift_check runs under
@@ -84,7 +89,6 @@ NO_STANDARD = ["--ub-pointer-check=false", "--ub-div-by-zero-check=false",
                "--vla-size-check=false"]
 RENAMED = {
     "--unlimited-k-step": ["--unlimited-k-steps"],
-    "--no-unwinding-assertion": ["--no-unwinding-assertions"],
     "--32": ["-m32"], "--64": ["-m64"],
     "--clz-zero-check": ["--ub-count-zero-check"],
     "--uninitialised-vars-check": ["--ub-uninit-check"],
@@ -153,7 +157,7 @@ def translate(args, test_dir):
         name, eq, value = tok.partition("=")
         if tok == "-":  # stdin or stdout, the value of the flag before it
             continue
-        if name in IGNORED_WITH_VALUE:
+        if name in IGNORED_WITH_VALUE or name in BOUND_FLAGS_WITH_VALUE:
             if not eq:
                 next(tokens, "")
         elif not tok.startswith("-"):
@@ -174,7 +178,7 @@ def translate(args, test_dir):
             flags += [f for f in OVERFLOW[tok] if f not in flags]
         elif tok == "--no-fp-conversion-check":
             no_fp_conversion = True
-        elif tok in DROPPED or name in IGNORED_FLAGS or tok.startswith("-Wno-"):
+        elif tok in DROPPED or tok in BOUND_FLAGS or name in IGNORED_FLAGS or tok.startswith("-Wno-"):
             continue
         elif tok.startswith("-D"):
             flags.append(tok if len(tok) > 2 else tok + next(tokens, ""))
@@ -349,6 +353,10 @@ def as_vereda(regex):
     return regex
 
 
+# An unwinding or recursion bound failing, which imported tests no longer check.
+UNWINDING = re.compile(r"unwinding assertion|uncontrolled recursion|CWE-674|unwinding bound")
+
+
 def expectations(lines, src, args=""):
     """The output regexes of a test.desc, without the ones only ESBMC's
     output matches, made to match Vereda's counterexample."""
@@ -366,7 +374,8 @@ def expectations(lines, src, args=""):
                     suffix = separator + re.escape(message) + "$"
                     if regex.endswith(suffix):
                         regex = regex[:-len(suffix)] + r"(?:\s|$)"
-        if not esbmc_output(regex, messages) and not (dump and dump_output(regex)):
+        if (not esbmc_output(regex, messages) and not (dump and dump_output(regex))
+                and not UNWINDING.search(regex)):
             result.append(as_vereda(regex))
     return result
 
@@ -737,16 +746,6 @@ ESBMC_ONLY = [
 
 # Single tests left out, by ESBMC path, with the reason.
 SKIPPED_TESTS = {
-    "csmith/csmith07": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/cwe_recursion_fibonacci_unmapped": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/cwe_recursion_mutual_incomplete": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/cwe_recursion_noreturn_base": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/cwe_recursion_unwinding_unmapped": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/cwe_uncontrolled_recursion": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/github_interval_guard_phi_fail": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/loop_local_l1_reuse_cutoff_fail": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/struct_ptr_field_recursion_constprop_fail": "its expected failure is only an unwinding or recursion bound, not a property",
-    "esbmc/unwindsetname_08_lowers_global": "its expected failure is only an unwinding or recursion bound, not a property",
     "esbmc/github_243": "64-bit CIL Linux driver benchmark run under -m32; OOMs over 4 GiB in CI",
     "esbmc/vasprintf_unbounded_s_no_overflow": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
     "esbmc/vasprintf_unbounded_s_overflow_fail": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
@@ -759,30 +758,31 @@ SKIPPED_TESTS = {
 LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, past "
                            "incremental BMC's largest bound, so it runs with --no-incremental-bmc")
 PRESERVED_TESTS = {
-    "cbmc/01_cbmc_label1": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc-unix/github_1353": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
-    "esbmc-unix2/01_pthread11": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc-unix2/23_picosat-846_01": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc-unix2/25_git-remote-gitkrb5": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc/17_apache": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
-    "esbmc/18_bind": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
-    "esbmc/34_llvm_01": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
-    "esbmc/github_1067": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc/github_1068": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc/github_1069": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
-    "esbmc/github_1087": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
-    "esbmc/github_1198": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
-    "esbmc/github_1288": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc/github_1600": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc/github_2377": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc/github_2377_2": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc/github_268": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
-    "esbmc/guard_merge_locks_perf": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "esbmc/overflow_22_wordplay": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "incremental-smt/github_31": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "nonz3/01_cbmc_String_Abstraction6": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "nonz3/33_s3_srvr_blast_04": "runs with --no-unwinding-assertions: its imported failure was only the bound",
-    "nonz3/github_1070": "runs with --no-unwinding-assertions, so that it fails on its bug, not the bound",
+    "bitwuzla/github_1352-success": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone",
+    "esbmc-unix2/24_pids_01": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone",
+    "esbmc/github_1087": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone",
+    "esbmc/github_268": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone",
+    "csmith/csmith07": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm",
+    "esbmc-unix2/01_pthread11": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc-unix2/27_exStbFb": "without ESBMC's bound it fails (ESBMC and Vereda agree), past the imported bound",
+    "esbmc/cwe_recursion_fibonacci_unmapped": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "esbmc/cwe_recursion_mutual_incomplete": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/cwe_recursion_noreturn_base": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/cwe_recursion_unwinding_unmapped": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/cwe_uncontrolled_recursion": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/github_1067": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/github_1068": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm",
+    "esbmc/github_1288": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "esbmc/github_1600": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm",
+    "esbmc/github_2377": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/github_2377_2": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/github_interval_guard_phi_fail": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "esbmc/guard_merge_locks_perf": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/struct_ptr_field_recursion_constprop_fail": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "esbmc/unwind_truncation_warning": "without ESBMC's bound it fails (ESBMC and Vereda agree), past the imported bound",
+    "esbmc/unwindsetname_08_lowers_global": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "incremental-smt/github_31": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "nonz3/01_cbmc_String_Abstraction6": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
     "esbmc/github_7597-chain-bound": LOOP_PAST_LARGEST_BOUND,
     "esbmc/github_7597-chain-bound_fail": LOOP_PAST_LARGEST_BOUND,
     "esbmc/github_7597-chain-dropped": LOOP_PAST_LARGEST_BOUND,

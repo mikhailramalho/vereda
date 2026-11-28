@@ -42,5 +42,5 @@ int main() {
   check(sum <= n);
 }
 // Imported from ESBMC regression/esbmc/vla_size_slice_type_only
-// RUN: --vla-size-check=false --error-label ERROR --unwind 3 --no-unwinding-assertions
+// RUN: --vla-size-check=false --error-label ERROR
 // EXPECT: ^VERIFICATION SUCCESSFUL$

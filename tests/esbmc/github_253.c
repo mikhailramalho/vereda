@@ -460,5 +460,5 @@ ERROR : __VERIFIER_error();
 return ;
 }
 // Imported from ESBMC regression/esbmc/github_253
-// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --error-label ERROR --unwind 7 --no-unwinding-assertions
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --error-label ERROR
 // EXPECT: ^VERIFICATION SUCCESSFUL$

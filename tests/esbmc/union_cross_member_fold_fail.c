@@ -12,5 +12,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/union_cross_member_fold_fail
-// RUN: --unwind 2
 // EXPECT: ^VERIFICATION FAILED$

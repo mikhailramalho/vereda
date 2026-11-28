@@ -10,6 +10,5 @@ int main(int argc, char *argv[])
   int i=strlen(my_ptr);
 }
 // Imported from ESBMC regression/nonz3/01_cbmc_String_Abstraction6
-// RUN: --unwind 3 --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported failure was only ESBMC's bound, and neither tool settles it without one: a no-false-alarm and performance test.

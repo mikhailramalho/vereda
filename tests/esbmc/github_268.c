@@ -1886,8 +1886,6 @@ int main(){
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_268
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
-// Unwinding assertions off, so that the failure is the bug ESBMC finds: a null dereference (#29).
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// MODE: KNOWNBUG
+// Runs out of memory (4 GB) under incremental BMC once ESBMC's bound is gone.

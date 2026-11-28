@@ -16,7 +16,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_4314-plain-bmc
 // Needs: --all-witnesses --max-witnesses 2
-// RUN: --all-witnesses --max-witnesses 2 --unwind 14 --no-unwinding-assertions
+// RUN: --all-witnesses --max-witnesses 2
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \[Counterexamples - [0-9]+ witnesses\]

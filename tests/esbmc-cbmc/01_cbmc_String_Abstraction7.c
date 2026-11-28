@@ -18,7 +18,6 @@ int main()
   fclose(f);
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_String_Abstraction7
-// RUN: --unwind 11
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
