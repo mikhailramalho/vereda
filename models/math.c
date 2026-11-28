@@ -519,3 +519,87 @@ float nexttowardf(float x, long double y) {
   return x == y ? y : stepf(x, x < y);
 }
 long double nexttowardl(long double x, long double y) { return nextafterl(x, y); }
+// cbrt is the real cube root (C17 7.12.7.1, F.10.4.1): x scaled by a power
+// of 8 into [1, 8), seven Newton steps in long double, then scaled back
+// exactly; zeros, infinities and NaN come back as they are. cbrtf computes
+// in double.
+double cbrt(double x) {
+  if (x == 0 || !__builtin_isfinite(x))
+    return x;
+  union dbits u = {__builtin_fabs(x)};
+  int k = 0;
+  if ((u.i >> 52) == 0) { u.f *= 0x1p54; k = -18; }
+  int e = (int)(u.i >> 52) - 1023;
+  int q = e >= 0 ? e / 3 : -((2 - e) / 3);
+  int r = e - 3 * q;
+  u.i = (u.i & 0x000fffffffffffffULL) | ((unsigned long long)(1023 + r) << 52);
+  long double m = u.f, y = 0.6L + 0.2L * m;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  union dbits p;
+  p.i = (unsigned long long)(1023 + q + k) << 52;
+  return __builtin_copysign((double)y * p.f, x);
+}
+float cbrtf(float x) { return (float)cbrt(x); }
+long double cbrtl(long double x) {
+  if (x == 0 || !__builtin_isfinite(x))
+    return x;
+  union lbits u = {__builtin_fabsl(x)};
+  int k = 0;
+  if ((u.i.se & 0x7fff) == 0) { u.f *= 0x1p66L; k = -22; }
+  int e = (u.i.se & 0x7fff) - 16383;
+  int q = e >= 0 ? e / 3 : -((2 - e) / 3);
+  int r = e - 3 * q;
+  u.i.se = 16383 + r;
+  long double m = u.f, y = 0.6L + 0.2L * m;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  y = (2 * y + m / (y * y)) / 3;
+  union lbits p;
+  p.i.m = 1ULL << 63;
+  p.i.se = 16383 + q + k;
+  return __builtin_copysignl(y * p.f, x);
+}
+
+// hypot is sqrt(x^2 + y^2) without undue overflow or underflow (C17
+// 7.12.7.3, F.10.4.3): the larger magnitude is scaled by a power of 2 near 1
+// and the result scaled back; an infinity wins over a NaN. hypotf computes
+// in double, hypotl in long double.
+double hypot(double x, double y) {
+  if (__builtin_isinf(x) || __builtin_isinf(y))
+    return __builtin_inf();
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  double a = __builtin_fabs(x), b = __builtin_fabs(y);
+  if (a < b) { double t = a; a = b; b = t; }
+  if (b == 0)
+    return a;
+  double s = 1;
+  if (a > 0x1p500) { a *= 0x1p-600; b *= 0x1p-600; s = 0x1p600; }
+  else if (a < 0x1p-500) { a *= 0x1p600; b *= 0x1p600; s = 0x1p-600; }
+  return s * __builtin_sqrt(a * a + b * b);
+}
+float hypotf(float x, float y) { return hypot(x, y); }
+long double hypotl(long double x, long double y) {
+  if (__builtin_isinf(x) || __builtin_isinf(y))
+    return __builtin_inf();
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  long double a = __builtin_fabsl(x), b = __builtin_fabsl(y);
+  if (a < b) { long double t = a; a = b; b = t; }
+  if (b == 0)
+    return a;
+  long double s = 1.0L;
+  if (a > 0x1p8000L) { a *= 0x1p-9000L; b *= 0x1p-9000L; s = 0x1p9000L; }
+  else if (a < 0x1p-9000L) { a *= 0x1p9000L; b *= 0x1p9000L; s = 0x1p-9000L; }
+  return s * __builtin_sqrtl(a * a + b * b);
+}
