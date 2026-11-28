@@ -1,7 +1,6 @@
-// --dump-smt-only solves nothing, so under --unlimited-k-steps no verdict
-// would end the run on a loop that never finishes: it stops at the largest
-// bound, --max-k-step (384 by default), and says so.
-// RUN: --dump-smt-only --unlimited-k-steps
+// --dump-smt-only solves nothing, so on a loop that never finishes it stops
+// at the largest bound, --max-k-step (384 by default), and says so.
+// RUN: --dump-smt-only
 // EXPECT: ^; bound 384$
 // EXPECT: ^\[INFO\] Stopped at bound 384 \(--max-k-step 384\) with loops still open$
 // EXPECT-NOT: ^; bound 385$
