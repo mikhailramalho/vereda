@@ -14,6 +14,7 @@
 // and solverTerm then makes the solver's term for it. Most constants fold
 // away without ever getting one.
 #pragma once
+#include "util/unsupported.h"
 #include <camada/camada.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
@@ -27,6 +28,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -87,8 +89,21 @@ public:
   void addConstraint(const Ref &c) {
     if (isTrue(c))
       return;
-    s.addConstraint(solverTerm(c));
+    constraints.push_back(solverTerm(c));
+    s.addConstraint(constraints.back());
     ++epoch;
+  }
+  // Some walk queries leave search state the final solve benefits from (#452).
+  void preserveQueryState() { keepQueries = true; }
+  // Swaps the solver's instance for a fresh one over the same terms and
+  // reasserts global constraints. Without force, honors preserveQueryState().
+  void renew(bool force = true) {
+    if (!force && keepQueries)
+      return;
+    s.renew();
+    for (const camada::SMTExprRef &c : constraints)
+      s.addConstraint(c);
+    keepQueries = false;
   }
   // Releases the hash-consing, folding and range caches once the walk is
   // done; only constant entries and solverTerm() remain valid afterwards.
@@ -204,6 +219,8 @@ public:
   bool choice(const Ref &e, Ref &c, Ref &x, Ref &y) const;
   // One choice in an address sum, distributed over its additions.
   bool sumChoice(const Ref &e, Ref &c, Ref &x, Ref &y, unsigned depth = 0);
+  // g past p: c when g is land(p, c), as guards grow; else g.
+  Ref past(const Ref &g, const Ref &p) const;
   // e as add(a, b) or sub(a, b).
   bool isAdd(const Ref &e, Ref &a, Ref &b) const;
   bool isSub(const Ref &e, Ref &a, Ref &b) const;
@@ -215,12 +232,15 @@ public:
   bool arithmetic(const Ref &e);
 
   // What a path's conditions bound a term of at most 64 bits to: its least
-  // and greatest value as an unsigned and as a signed number.
+  // and greatest value as an unsigned and as a signed number, and up to
+  // MaxExcluded values inside them that it is not (as unsigned numbers).
   struct Bounds {
     uint64_t ulo, uhi;
     int64_t slo, shi;
+    llvm::SmallVector<uint64_t, 2> excluded = {};
     bool operator==(const Bounds &) const = default;
   };
+  static constexpr unsigned MaxExcluded = 8;
   // The bounds a path knows a term by, if any (encoder.h keeps them).
   using Known = llvm::function_ref<std::optional<Bounds>(const Ref &)>;
   // The values a term of at most 64 bits may take: lo + stride * i for
@@ -234,8 +254,8 @@ public:
   };
   std::optional<Range> range(const Ref &e, Known known = {}) {
     if (known)
-      scratch.clear();
-    return range(e, known, 0);
+      clearScratch();
+    return rangeOf(e, known);
   }
   // Whether cmp, an =, <, <= (unsigned or signed), an overflow test or the
   // negation of one, holds for every value the ranges of its sides take
@@ -247,8 +267,9 @@ public:
   // <, <= (unsigned or signed) or its negation, found as equalities finds
   // an =, bounded by the range of the other side; x on one side of an =,
   // bounded as the other side is; x on one side of a negated = with a
-  // constant c on the other, when c is an end of its range, which moves
-  // off c. A bound on an extension also bounds its operand.
+  // constant c on the other, which moves off c when c is an end of its
+  // range and is excluded otherwise. A bound on an extension also bounds
+  // its operand.
   void narrow(const Ref &cond, bool holds, Known known,
               llvm::function_ref<void(const Ref &, const Bounds &)> set);
   // e as known's path sees it: every comparison and overflow test decide
@@ -263,14 +284,17 @@ public:
   // read: the index of a summarised loop's iteration, whose terms count only
   // under its guard.
   void bound(const Ref &x, uint64_t limit) { bounds.try_emplace(x.id(), x, limit); }
+  // Whether e has at most cap distinct nodes, leaves included.
+  bool within(const Ref &e, unsigned cap) const;
 
 private:
   struct Node;
   // f(lit, holds) for each literal of cond (a node that is not a not, an
   // and, an or nor a Bool ite with a constant arm), as cond being true, or
-  // false when !holds, makes it hold or fail, over at most budget nodes.
-  void literals(const Ref &cond, bool holds, llvm::function_ref<void(const Node &, bool)> f,
-                unsigned &budget) const;
+  // false when !holds, makes it hold or fail, over at most 64 nodes, each
+  // walked once, nearer the top first.
+  void literals(const Ref &cond, bool holds,
+                llvm::function_ref<void(const Node &, bool)> f) const;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that
@@ -387,10 +411,13 @@ private:
   // Per array and constant index, what select gave: a read walks up to 256
   // stores, and a load of an element reads it once per byte.
   llvm::DenseMap<std::pair<const void *, const void *>, Ref> selects;
-  // range, with each term also narrowed to the bounds known gives it. Such
-  // a range holds only on known's path, so it is not kept, and nothing
+  // rangeOf: range, with each term also narrowed to the bounds known gives it.
+  // Such a range holds only on known's path, so it is not kept, and nothing
   // folds by it but decide.
-  std::optional<Range> range(const Ref &e, Known known, unsigned depth);
+  std::optional<Range> rangeOf(const Ref &e, Known known);
+  // The shape of e, a node, after those of the operands shape reads,
+  // each cached in ranges, or scratch under known, as it is found.
+  std::optional<Range> shapes(const Ref &e, Known known);
   // Whether a < b, or a <= b, holds for every value range (or srange, if
   // sign) gives them (1), for none (0), or neither (-1).
   int order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known = {});
@@ -398,21 +425,52 @@ private:
   // when that does not cross the sign bit, the bounds known gives it, and
   // the operand it sign-extends; null when there are none (a path no
   // execution takes) or e is wider than 64 bits.
-  std::optional<std::pair<int64_t, int64_t>> srange(const Ref &e, Known known, unsigned depth);
+  std::optional<std::pair<int64_t, int64_t>> srange(const Ref &e, Known known);
   // The range of n, a term of width bits, from its operands' (range's work).
-  std::optional<Range> shape(const Node &n, unsigned width, Known known, unsigned depth);
+  std::optional<Range> shape(const Node &n, unsigned width, Known known);
   // range's results for one query under known, cleared per query (a
   // DenseMap shrinks when it clears, so a large query leaves no cost).
   llvm::DenseMap<const void *, std::optional<Range>> scratch;
+  void clearScratch() {
+    scratch.clear();
+    sscratch.clear();
+  }
   // How many low bits of e, a sum or product, are known to be zero.
-  unsigned zeros(const Ref &e, unsigned depth = 0);
+  unsigned zeros(const Ref &e);
+  // zeros' results for sums and products, kept as ranges are.
+  llvm::DenseMap<const void *, unsigned> zeroBits;
   llvm::DenseMap<const void *, std::pair<Ref, uint64_t>> bounds;
   llvm::DenseMap<const void *, std::optional<Range>> ranges;
+  // srange's results, kept as range's are: on every path in sranges, under
+  // one query's known in sscratch, cleared with scratch.
+  llvm::DenseMap<const void *, std::optional<std::pair<int64_t, int64_t>>> sranges, sscratch;
   // Per symbol, the terms found not to contain it (unique_ptr keeps each
   // set stable across recursive substitute calls).
   llvm::DenseMap<const void *, std::unique_ptr<llvm::DenseSet<const void *>>> freeOf;
+  std::vector<camada::SMTExprRef> constraints; // what addConstraint asserted
   uint64_t epoch = 0;
   bool walkDone = false;
+  bool keepQueries = false;
 };
+
+// How the exception solver::create's abort callback throws begins: the
+// solver aborted on an internal error, and is not to be used again (#412).
+inline constexpr llvm::StringLiteral SolverAborted("solver aborted: ");
+
+// r, a check's answer from s, except that a std::bad_alloc or a solver abort
+// thrown inside the check, which camada turns into an unknown answer, is
+// thrown again: the next query would run on a solver left half updated
+// (#399, #412). With mimalloc, its error hook ends the run at the failing
+// allocation first.
+inline camada::CheckResult checked(camada::SMTSolver &s, camada::CheckResult r) {
+  if (r != camada::CheckResult::UNKNOWN)
+    return r;
+  std::string detail = s.reasonUnknownDetail();
+  if (detail == "std::bad_alloc")
+    throw std::bad_alloc();
+  if (llvm::StringRef(detail).starts_with(SolverAborted))
+    throw Unsupported(detail);
+  return r;
+}
 
 } // namespace vereda::encode

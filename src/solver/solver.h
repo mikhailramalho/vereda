@@ -12,6 +12,13 @@ namespace vereda::solver {
 // incremental set, Bitwuzla uses bv-cnf-scope=permanent for assumption reuse.
 llvm::Expected<camada::SMTSolverRef> create(camada::SolverKind kind, bool incremental = false);
 
+// Makes a Bitwuzla abort (an internal error, a failed check of its own)
+// throw vereda::Unsupported with encode::SolverAborted and Bitwuzla's
+// message, which the run ends on as UNKNOWN, instead of camada's handler
+// ending the process. The callback is per thread, and camada installs its
+// own with every Bitwuzla context, so create() calls this after each.
+void throwOnAbort();
+
 enum class Status { NotChecked, Holds, Fails };
 
 struct Verdict {
@@ -32,7 +39,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
 // Non-incremental mode: asserts each phase's disjunction directly and calls
 // check() without assumptions or push/pop. When a further query is needed
 // (unwinding assertions after assertions held, or remaining checks under all),
-// freshWalk supplies a fresh solver, terms and checks for the same walk.
+// freshWalk supplies a fresh solver, terms and checks for the same walk (the
+// same terms on a renewed solver, or those of a new walk).
 // Sets solverUsed if at least one check() call was made on the initial solver.
 Verdict decideNonIncremental(
     encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,

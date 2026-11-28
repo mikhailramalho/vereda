@@ -24,6 +24,7 @@
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Intrinsics.h>
 #include <algorithm>
@@ -56,11 +57,14 @@ struct FunctionInfo {
     for (BasicBlock *bb : rpo) {
       Loop *in = li.getLoopFor(bb);
       regionBlocks[in].push_back(bb);
-      if (in && in->getHeader() == bb) {
-        loopNumber[in] = loopNumber.size();
+      if (in && in->getHeader() == bb)
         regionBlocks[in->getParentLoop()].push_back(bb);
-      }
     }
+    // ESBMC numbers a function's loops in the order of their back edges: an
+    // inner loop before the loop around it, siblings in program order.
+    SmallVector<Loop *, 4> preorder = li.getLoopsInReverseSiblingPreorder();
+    for (Loop *l : reverse(preorder))
+      loopNumber[l] = loopNumber.size();
   }
 
   DominatorTree dt;
@@ -165,6 +169,13 @@ struct ActiveCall {
   Frame *frame;
   const CallState *state;
 };
+
+// Floats a counterexample prints as values: half, float, double, x86 long
+// double and fp128 (a bfloat's 16 bits would read as a half's).
+static bool printedFloat(Type *ty) {
+  return ty->isHalfTy() || ty->isFloatTy() || ty->isDoubleTy() || ty->isX86_FP80Ty() ||
+         ty->isFP128Ty();
+}
 
 class Walk {
 public:
@@ -353,8 +364,8 @@ private:
   // read as a value, as when clang copies a struct with padding or members
   // not yet set by loading it as an integer (C17 6.2.6.1p6); the walker
   // carries their initialisation to where they are stored, and checks them
-  // when they are loaded again. Any other use checks at the load, as does a
-  // value not used at all.
+  // when they are loaded again. Any other use checks at the load; a value
+  // not used at all is not checked.
   bool copyOnly(const Value *v) {
     if (!isa<LoadInst, Argument, CallBase>(v) || v->use_empty())
       return false;
@@ -869,16 +880,30 @@ private:
       frame.arrivals.erase(header);
       return;
     }
-    if (!start && opts.summarise && !opts.uninitCheck && summarise(frame, fi, l))
+    // #pragma unroll N (ESBMC's __ESBMC_unroll(N - 1)) bounds the loop as
+    // ESBMC's --unwindset does, over --unwindsetname and --unwind, and a bare
+    // #pragma unroll lifts the bound; ESBMC unrolls such a loop, it does not
+    // summarise it (#74). Not under --incremental-bmc (opts.pragmaBounds).
+    std::optional<int> pragma;
+    if (opts.pragmaBounds) {
+      pragma = getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count");
+      if (!pragma && getBooleanLoopAttribute(l, "llvm.loop.unroll.enable"))
+        pragma = 0;
+    }
+    if (!start && !pragma && opts.summarise && !opts.uninitCheck && summarise(frame, fi, l))
       return;
     unsigned number = fi.loopNumber.lookup(l);
+    auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
+    unsigned unwind = pragma                         ? *pragma
+                      : set != opts.loopBounds.end() ? set->second
+                                                     : opts.unwind;
     // When SCEV knows the loop takes its back edge a small constant number of
     // times, folding alone normally ends the unrolling; asking the solver on
     // each iteration up to that bound only wastes queries when the entry guard
     // is symbolic. Past the bound, unreachable() still runs in case folding
     // did not settle the exit condition.
     uint64_t knownBackedges = 0;
-    if (!opts.unwind)
+    if (!unwind)
       if (auto *n = dyn_cast<SCEVConstant>(
               loopsFor(fi, *header->getParent()).scev().getBackedgeTakenCount(l)))
         if (n->getAPInt().ule(SmallConstantLoop))
@@ -900,7 +925,7 @@ private:
         entryGuard = anyGuard(it->second);
       if (i > 0) {
         Term reached = anyGuard(it->second);
-        if (opts.unwind && i >= opts.unwind) {
+        if (unwind && i >= unwind) {
           size_t beforeChecks = checks.size(), beforeTrace = trace.size();
           bool checkpointable = canCheckpoint(reached);
           bool immediateCheckpoint = checkpointable && stack.size() == 1 &&
@@ -950,7 +975,7 @@ private:
         // cannot count them. Defer repeated queries on their unchanged guard.
         bool unchanged = i <= SmallConstantLoop && reached == entryGuard;
         bool withinBounded = maxBackedges && i <= maxBackedges;
-        if (!opts.unwind && i > knownBackedges && !unchanged && !withinBounded &&
+        if (!unwind && i > knownBackedges && !unchanged && !withinBounded &&
             unreachable(reached)) {
           it->second.clear();
           return;
@@ -1012,8 +1037,18 @@ private:
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
     if (const APInt *n = t.constant(trips); !sum.store && n && n->ule(UnrolledChecks))
       return false;
-    Term k = t.symbol("loop_index#" + std::to_string(summaryCount),
-                            s.mkBVSort(trips.width()));
+    // With no store, no call (every check is one) and no exit but the
+    // header's, an iteration has nothing to walk: the loop is only its
+    // header's values after the last one.
+    bool walk = sum.store || l->getExitingBlock() != header ||
+                any_of(l->blocks(), [](BasicBlock *bb) {
+                  return any_of(*bb, [](Instruction &i) {
+                    return isa<CallBase>(i) && !isa<IntrinsicInst>(i);
+                  });
+                });
+    Term k = walk ? t.symbol("loop_index#" + std::to_string(summaryCount),
+                             s.mkBVSort(trips.width()))
+                  : Term();
     // The header's phis in iteration k and after the last one, and the
     // values the exit takes from the header.
     SmallVector<Term, 2> first;
@@ -1022,7 +1057,8 @@ private:
       return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n) : Term();
     };
     for (PHINode &phi : header->phis()) {
-      first.push_back(at(&phi, k));
+      if (walk)
+        first.push_back(at(&phi, k));
       last.push_back({&phi, at(&phi, trips)});
     }
     for (PHINode &phi : sum.exit->phis())
@@ -1042,16 +1078,20 @@ private:
     SmallVector<Arrival, 2> arrivals = std::move(in->second);
     frame.arrivals.erase(header);
     Term guard = anyGuard(arrivals);
-    memory::State st = merged(arrivals);
+    memory::State st = merged(arrivals, guard);
     // The iteration's facts hold only in it, and the loop may not run.
     encode::Encoder::Facts facts = common(arrivals), inside = facts;
-    Term inRange = t.ult(k, trips), body = t.land(guard, inRange);
-    enc.learn(inRange, inside); // k < trips holds in the iteration
-    // Built after body, which keeps k < trips: every term with k counts only
-    // under body, or as an element the loop wrote, n < trips, once
-    // substitute puts n for k; there, terms fold as if it held.
-    if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
-      t.bound(k, n->getZExtValue());
+    Term body = t.boolean(false);
+    if (walk) {
+      Term inRange = t.ult(k, trips);
+      body = t.land(guard, inRange);
+      enc.learn(inRange, inside); // k < trips holds in the iteration
+      // Built after body, which keeps k < trips: every term with k counts
+      // only under body, or as an element the loop wrote, n < trips, once
+      // substitute puts n for k; there, terms fold as if it held.
+      if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
+        t.bound(k, n->getZExtValue());
+    }
     if (!t.isFalse(body)) {
       frame.arrivals[header].push_back({body, first, st, inside});
       summary = Summarising{l, k, sum.store, {}, 0};
@@ -1098,7 +1138,7 @@ private:
     frame.arrivals.erase(in);
     Term guard = anyGuard(arrivals);
     Transition tr;
-    tr.preMem = merged(arrivals);
+    tr.preMem = merged(arrivals, guard);
     mem.setContext(guard);
     for (const Value *o : analysis::writtenObjects(*l)) {
       SmallPtrSet<const Value *, 8> visiting;
@@ -1144,11 +1184,11 @@ private:
     tr.postMem = tr.preMem;
     if (!back.empty()) {
       tr.next = anyGuard(back);
-      tr.postMem = merged(back);
+      tr.postMem = merged(back, tr.next);
       for (unsigned p = 0; p < tr.post.size(); ++p) {
         tr.post[p] = back[0].phiValues[p];
         for (unsigned i = 1; i < back.size(); ++i)
-          tr.post[p] = t.ite(back[i].guard, back[i].phiValues[p], tr.post[p]);
+          tr.post[p] = t.ite(t.past(back[i].guard, tr.next), back[i].phiValues[p], tr.post[p]);
       }
     }
     transitions->push_back(std::move(tr));
@@ -1288,7 +1328,8 @@ private:
     } else if (satGuards.contains(id)) {
       return false;
     }
-    bool unsat = s.checkSatAssuming({t.solverTerm(guard)}) == camada::CheckResult::UNSAT;
+    bool unsat = encode::checked(s, s.checkSatAssuming({t.solverTerm(guard)})) ==
+                 camada::CheckResult::UNSAT;
     if (unsat)
       unsatGuards.insert(id);
     else
@@ -1303,10 +1344,10 @@ private:
     return g;
   }
 
-  memory::State merged(const SmallVectorImpl<Arrival> &arrivals) {
+  memory::State merged(const SmallVectorImpl<Arrival> &arrivals, const Term &guard) {
     memory::State st = arrivals[0].mem;
     for (unsigned i = 1; i < arrivals.size(); ++i)
-      st = mem.ite(arrivals[i].guard, arrivals[i].mem, st);
+      st = mem.ite(t.past(arrivals[i].guard, guard), arrivals[i].mem, st);
     return st;
   }
 
@@ -1318,13 +1359,16 @@ private:
     frame.arrivals.erase(it);
     Term guard = anyGuard(arrivals);
     enc.facts = common(arrivals);
-    memory::State st = merged(arrivals);
+    memory::State st = merged(arrivals, guard);
 
     unsigned p = 0;
     for (PHINode &phi : bb.phis()) {
       Term r = arrivals[0].phiValues[p];
+      // Each arrival's guard past the block's, which holds wherever the
+      // phi is read: the whole path guard would repeat in the value, and
+      // learning from it would walk the earlier conditions again (#453).
       for (unsigned i = 1; i < arrivals.size(); ++i)
-        r = t.ite(arrivals[i].guard, arrivals[i].phiValues[p], r);
+        r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
       ++p;
     }
@@ -1338,7 +1382,8 @@ private:
       for (const DbgRecord &rec : inst.getDbgRecordRange())
         if (std::optional<ir::DbgAssign> a = ir::dbgAssign(rec))
           if (Term v = traceValue(a->value))
-            trace.add(Step::Assignment, guard, a->loc, a->name, v, a->isUnsigned);
+            trace.add(Step::Assignment, guard, a->loc, a->name, v, a->isUnsigned, 0, nullptr, {},
+                      a->value->getType()->isFloatingPointTy());
       if (isa<PHINode>(inst))
         continue;
       if (inst.isTerminator())
@@ -1362,7 +1407,8 @@ private:
   // LCSSA does not route debug uses, so a record can name a value from a
   // block not walked in this pass; the trace skips it.
   Term traceValue(const Value *v) {
-    if (!v->getType()->isIntegerTy())
+    Type *ty = v->getType();
+    if (!ty->isIntegerTy() && !printedFloat(ty))
       return {};
     if (isa<Instruction>(v) || isa<Argument>(v))
       return enc.bound(v);
@@ -1418,8 +1464,17 @@ private:
           for (unsigned i = 0; i < 2; ++i)
             if (site->taken[i] && !t.isFalse(taken[i]))
               trace.add(Step::Branch, taken[i], site->loc, *site->taken[i] ? "true" : "false");
-      arrive(frame, bb, br->getSuccessor(0), taken[0], st, c);
-      arrive(frame, bb, br->getSuccessor(1), taken[1], st, t.lnot(c));
+      // Under --multi-property a path goes on past a failed sanitizer check,
+      // as past a failed assertion, with the value the instruction computes.
+      Term edge[2] = {c, t.lnot(c)};
+      if (opts.multiProperty)
+        for (unsigned i = 0; i < 2; ++i)
+          if (failsCheck(*br->getSuccessor(i))) {
+            taken[1 - i] = guard;
+            edge[1 - i] = Term();
+          }
+      arrive(frame, bb, br->getSuccessor(0), taken[0], st, edge[0]);
+      arrive(frame, bb, br->getSuccessor(1), taken[1], st, edge[1]);
     } else if (auto *sw = dyn_cast<SwitchInst>(&term)) {
       Term cond = enc.value(sw->getCondition());
       if (const APInt *v = t.constant(cond)) {
@@ -1493,6 +1548,13 @@ private:
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
 
     if (callee->isIntrinsic()) {
+      // A constrained operation with dynamic rounding rounds as fesetround
+      // last set (models/fenv.c), or to nearest where nothing calls it.
+      if (auto *op = dyn_cast<ConstrainedFPIntrinsic>(&c);
+          op && op->getRoundingMode() == RoundingMode::Dynamic) {
+        const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_rounding");
+        enc.setRounding(g ? mem.load(st, mem.global(g), g->getValueType()) : Term());
+      }
       if (enc.intrinsic(c) || memoryFunction(c, name, guard, st))
         return guard;
       if (name.starts_with("llvm.lifetime") || name.starts_with("llvm.dbg") ||
@@ -1512,11 +1574,15 @@ private:
       }
       if (name == "llvm.ubsantrap") { // a clang sanitizer check failed
         auto *code = cast<ConstantInt>(c.getArgOperand(0));
-        if (counts(true)) {
-          std::string comment = ir::checkComment(c, ir::sanitizerCheck(code->getZExtValue()));
+        std::string comment = ir::checkComment(c, ir::sanitizerCheck(code->getZExtValue()));
+        // A division trap that checks only the divisor, as the check
+        // __ubsan_handle_divrem_overflow_abort makes below.
+        bool zero = comment == ir::DivisionByZero;
+        if (counts(!zero)) {
           StringRef s(comment);
           assertion(c, guard, comment, "", nullptr,
-                    s.starts_with("arithmetic overflow")     ? checks::Property::ArithmeticOverflow
+                    zero ? checks::Property::DivisionByZero
+                    : s.starts_with("arithmetic overflow")     ? checks::Property::ArithmeticOverflow
                     : s.starts_with("undefined behavior on shift") ? checks::Property::Shift
                                                                   : checks::Property::Assertion);
         }
@@ -1724,6 +1790,8 @@ private:
       assertion(c, t.land(guard, t.lnot(holds)),
                 "dereference failure: Incorrect alignment when accessing data object", "",
                 nullptr, checks::Property::Alignment);
+      if (opts.multiProperty) // goes on past a failure, as an assertion does
+        return guard;
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
@@ -1746,6 +1814,8 @@ private:
                 isDiv ? checks::Property::DivisionByZero
                       : isCount ? checks::Property::CountZero
                                 : checks::Property::FloatCastOverflow);
+      if (opts.multiProperty) // goes on past a failure, as an assertion does
+        return guard;
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
@@ -1902,7 +1972,7 @@ private:
   Term enter(Frame &caller, CallBase &c, Function &callee, Term guard, memory::State &st) {
     unsigned depth = std::count(stack.begin(), stack.end(), &callee);
     if (depth > 0) {
-      bool cut = false;
+      bool cut = false, past = false;
       if (opts.unwind && depth >= opts.unwind) {
         unsigned &number = recursionNumber[&c];
         if (!number)
@@ -1913,13 +1983,17 @@ private:
           truncatedInner = true;
         unwound(Unwound::Recursion, number, ir::location(c), guard, &c);
         cut = true;
+        // Under --multi-property the path goes on past the call, as ESBMC's
+        // does: the result is free and the callee's effects are skipped.
+        // Under --incremental-bmc a larger bound walks the call instead.
+        past = opts.multiProperty && opts.unwindingAssertions && !incremental;
       } else if (!opts.unwind && unreachable(guard)) {
         cut = true;
       }
-      if (cut) { // no path continues; the result only has to be bound
+      if (cut) {
         if (!c.getType()->isVoidTy())
           enc.bind(&c, enc.fresh(c.getType(), "unwound"));
-        return t.boolean(false);
+        return past ? guard : t.boolean(false);
       }
     }
 
@@ -2058,13 +2132,18 @@ private:
   // Lays out the arguments of c, a call to the variadic callee, where the
   // caller leaves them, which is what clang's va_arg code in the callee
   // reads. On x86-64 the first six integers and pointers go in general
-  // registers and the first eight floats and doubles in SSE registers, which
-  // the callee's prologue saves to its register save area; the rest, and
-  // byval aggregates, go on the stack in slots of 8 bytes. On i386 all go on
-  // the stack in slots of 4. Clang has already split a small struct into such
-  // pieces, or made it byval when the registers it needs are taken, so the IR
-  // arguments can be placed one by one. Only the variadic ones are written:
-  // va_arg never reads a named one.
+  // registers (an i128 in two, while two are free) and the first eight
+  // floats, doubles and vectors of up to 16 bytes in SSE registers, which
+  // the callee's prologue saves to its register save area; the rest, byval
+  // aggregates and long doubles go on the stack in slots of 8 bytes, each
+  // aligned to its type, a long double in 16. On i386 all go on the stack in
+  // slots of 4, each aligned to its type, a long double in 12. The stack area
+  // is aligned to 16, or to the largest alignment of an argument in it (32 for
+  // a 32-byte vector on i386), as clang's va_arg code assumes when it rounds
+  // a pointer up to that alignment. Clang has already split a small struct
+  // into such pieces, or made it byval when the registers it needs are
+  // taken, so the IR arguments can be placed one by one. Only the variadic
+  // ones are written: va_arg never reads a named one.
   VarArgs passVarArgs(CallBase &c, Function &callee, Term guard, memory::State &st) {
     bool x64 = isX86_64(c);
     if (c.getCallingConv() != CallingConv::C)
@@ -2072,32 +2151,39 @@ private:
                         ir::location(c).display());
     const DataLayout &dl = mem.layout();
     unsigned bits = mem.pointerBits(), slot = x64 ? 8 : 4, gp = 0, fp = 48;
-    uint64_t onStack = 0, named = 0;
+    uint64_t onStack = 0, named = 0, areaAlign = 16;
     VarArgs va{&callee, {}, {}, gp, fp};
     // Per argument: in the register save area or on the stack, and where.
     SmallVector<std::pair<bool, uint64_t>, 8> where;
     for (unsigned i = 0; i < c.arg_size(); ++i) {
       Type *ty = c.getArgOperand(i)->getType();
-      bool byval = c.isByValArgument(i), isFP = ty->isFloatTy() || ty->isDoubleTy();
+      bool byval = c.isByValArgument(i), ld = ty->isX86_FP80Ty(),
+           wide = x64 && ty->isIntegerTy(128),
+           vector = isa<FixedVectorType>(ty) && (ty->getScalarType()->isIntegerTy() ||
+                                                 ty->getScalarType()->isIEEELikeFPTy()),
+           sse = ty->isFloatTy() || ty->isDoubleTy() ||
+                 (vector && dl.getTypeStoreSize(ty) <= 16);
       if (c.paramHasAttr(i, Attribute::InReg) || c.paramHasAttr(i, Attribute::InAlloca) ||
           c.paramHasAttr(i, Attribute::Preallocated) || c.paramHasAttr(i, Attribute::Nest) ||
-          !(byval || isFP || ty->isPointerTy() ||
+          !(byval || sse || ld || wide || (vector && !x64) || ty->isPointerTy() ||
             (ty->isIntegerTy() && ty->getIntegerBitWidth() <= 64)))
         throw Unsupported("variadic call with argument " + encode::describe(c.getArgOperand(i)) +
                           " at " + ir::location(c).display());
-      if (x64 && !byval && isFP && fp < 176) {
+      unsigned gpSize = wide ? 16 : 8;
+      if (x64 && !byval && sse && fp < 176) {
         where.push_back({true, fp});
         fp += 16;
-      } else if (x64 && !byval && !isFP && gp < 48) {
+      } else if (x64 && !byval && !sse && !ld && gp + gpSize <= 48) {
         where.push_back({true, gp});
-        gp += 8;
+        gp += gpSize;
       } else {
         uint64_t size =
             byval ? dl.getTypeAllocSize(c.getParamByValType(i)) : dl.getTypeStoreSize(ty);
-        uint64_t align =
-            byval ? std::max<uint64_t>(slot, c.getParamAlign(i).valueOrOne().value()) : slot;
+        uint64_t align = std::max<uint64_t>(slot, byval ? c.getParamAlign(i).valueOrOne().value()
+                                                       : dl.getABITypeAlign(ty).value());
         where.push_back({false, alignTo(onStack, align)});
         onStack = alignTo(where.back().second + size, slot);
+        areaAlign = std::max(areaAlign, align);
       }
       if (i < callee.arg_size()) {
         va.gp = gp;
@@ -2105,9 +2191,7 @@ private:
         named = onStack;
       }
     }
-    // The stack starts 16-byte aligned at a call, which clang's va_arg code
-    // relies on for an over-aligned byval argument.
-    Term stackArea = mem.allocate(t.bv(onStack, bits), 16, guard);
+    Term stackArea = mem.allocate(t.bv(onStack, bits), areaAlign, guard);
     va.stack = mem.advance(stackArea, t.bv(named, bits));
     if (x64)
       va.regs = mem.allocate(t.bv(176, bits), 16, guard);
@@ -2117,6 +2201,9 @@ private:
           mem.advance(where[i].first ? va.regs : stackArea, t.bv(where[i].second, bits));
       if (c.isByValArgument(i))
         mem.copy(st, at, enc.value(arg), dl.getTypeAllocSize(c.getParamByValType(i)));
+      else if (arg->getType()->isVectorTy()) // its elements' bits, the first lowest
+        mem.store(st, at, enc.value(arg),
+                  IntegerType::get(c.getContext(), dl.getTypeStoreSizeInBits(arg->getType())));
       else
         mem.store(st, at, enc.toBits(enc.value(arg), arg->getType()), arg->getType());
     }
@@ -2142,6 +2229,28 @@ private:
     mem.store(st, mem.advance(ap, t.bv(4, bits)), t.bv(va.fp, 32), i32);
     mem.store(st, mem.advance(ap, t.bv(8, bits)), va.stack, ptr);
     mem.store(st, mem.advance(ap, t.bv(16, bits)), va.regs, ptr);
+  }
+
+  // Whether every path from bb fails a sanitizer check that counts and ends
+  // there: clang's trap or handler block, or the branch nameSanitizerChecks
+  // puts before the two halves of a shl's check. __builtin_assume(false)
+  // shares the builtin handler, so that one is left out.
+  bool failsCheck(const BasicBlock &bb) const {
+    auto trap = [&](const BasicBlock &b) {
+      const Instruction *end = b.getTerminator();
+      auto *c = isa<UnreachableInst>(end) ? dyn_cast_or_null<CallBase>(end->getPrevNode())
+                                          : nullptr;
+      Function *f = c ? c->getCalledFunction() : nullptr;
+      if (!f)
+        return false;
+      if (f->getName() == "llvm.ubsantrap")
+        return counts(true);
+      return (f->getName() == "__ubsan_handle_float_cast_overflow_abort" ||
+              f->getName() == "__ubsan_handle_divrem_overflow_abort") &&
+             counts(false);
+    };
+    auto *br = dyn_cast<CondBrInst>(bb.getTerminator());
+    return br ? trap(*br->getSuccessor(0)) && trap(*br->getSuccessor(1)) : trap(bb);
   }
 
   // Whether a failed assertion, or sanitizer check, violates the property
@@ -2214,7 +2323,9 @@ private:
   std::optional<uint64_t> single(Term v, Term guard) {
     if (const APInt *c = t.constant(v))
       return c->getLimitedValue();
-    camada::CheckResult feasible = s.checkSatAssuming({t.solverTerm(guard)});
+    // Symbolic memory-size queries can train the final solve (#452).
+    t.preserveQueryState();
+    camada::CheckResult feasible = encode::checked(s, s.checkSatAssuming({t.solverTerm(guard)}));
     if (feasible == camada::CheckResult::UNSAT)
       return 0; // the path is infeasible
     if (feasible != camada::CheckResult::SAT)
@@ -2223,7 +2334,7 @@ private:
     if (!model)
       return std::nullopt;
     Term other = t.lnot(t.eq(v, t.bv(model.value(), v.width())));
-    if (s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(other)}) !=
+    if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(other)})) !=
         camada::CheckResult::UNSAT)
       return std::nullopt;
     return model.value();
@@ -2313,7 +2424,9 @@ private:
       if (opts.uninitCheck && copyOnly(l)) {
         uint64_t bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
         shadows[l] = mem.initBytes(st, p, bytes);
-      } else {
+      } else if (!l->use_empty()) {
+        // A read whose value nothing uses, volatile or atomic included, is
+        // no use of it: MemorySanitizer reports none (#375).
         checkInitRead(p, l->getPointerOperand(), l->getType());
       }
       // What the path's facts settle in the value read, as an icmp's.
@@ -2324,18 +2437,20 @@ private:
       Value *v = w->getValueOperand();
       Term p = enc.value(w->getPointerOperand());
       writes(*w, guard, p);
-      mem.store(st, p, enc.toBits(enc.value(v), v->getType()), v->getType());
+      Term bits = enc.toBits(enc.value(v), v->getType());
+      mem.store(st, p, bits, v->getType());
       if (auto it = shadows.find(v); it != shadows.end())
         mem.setInitBytes(st, p, it->second);
       if (summary && w == summary->store)
-        summary->stored = {guard, enc.toBits(enc.value(v), v->getType())};
+        summary->stored = {guard, bits};
       // A source store into a named variable kept in memory (a global, an
       // array, a local whose address is taken) is an assignment to show.
       Type *ty = v->getType();
-      if (w->getDebugLoc() && ty->isIntegerTy() && !ty->isIntegerTy(1))
+      bool isFloat = printedFloat(ty);
+      if (w->getDebugLoc() && ((ty->isIntegerTy() && !ty->isIntegerTy(1)) || isFloat))
         if (auto *var = namedObject(w->getPointerOperand()))
-          trace.add(Step::Assignment, guard, ir::location(*w), var->first, enc.value(v), false, 0,
-                    var->second, mem.offset(p));
+          trace.add(Step::Assignment, guard, ir::location(*w), var->first, bits, false, 0,
+                    var->second, mem.offset(p), isFloat);
       return true;
     }
     if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) {
@@ -2347,19 +2462,22 @@ private:
     }
     if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst)) {
       Type *ty = cx->getNewValOperand()->getType();
-      if (!(ty->isIntegerTy() && !ty->isIntegerTy(1)) && !ty->isPointerTy())
+      if (!ty->isIntegerTy() && !ty->isPointerTy())
         throw Unsupported("instruction " + encode::describe(&inst));
       Term p = enc.value(cx->getPointerOperand());
       checkInitRead(p, cx->getPointerOperand(), ty);
       Term old = mem.load(st, p, ty), expected = enc.value(cx->getCompareOperand());
-      // Pointers compare as icmp eq compares them.
-      Term ok = ty->isPointerTy() ? mem.equal(old, expected) : t.eq(old, expected);
+      // Pointers compare as icmp eq compares them; i1 compares as BV1.
+      bool isBool = ty->isIntegerTy(1);
+      Term oldBV = isBool ? t.ite(old, t.bv(1, 1), t.bv(0, 1)) : old;
+      Term expBV = isBool ? t.ite(expected, t.bv(1, 1), t.bv(0, 1)) : expected;
+      Term ok = ty->isPointerTy() ? mem.equal(old, expected) : t.eq(oldBV, expBV);
       if (cx->isWeak()) // may fail even when equal
         ok = t.land(ok, enc.fresh(Type::getInt1Ty(inst.getContext()), "cmpxchg_weak"));
       writes(inst, t.land(guard, ok), p);
       mem.store(st, p, t.ite(ok, enc.value(cx->getNewValOperand()), old), ty);
       // {old, success}: a packed struct holds field 0 in the low bits.
-      enc.bind(cx, t.concat(t.ite(ok, t.bv(1, 1), t.bv(0, 1)), old));
+      enc.bind(cx, t.concat(t.ite(ok, t.bv(1, 1), t.bv(0, 1)), isBool ? oldBV : old));
       return true;
     }
     return isa<FenceInst>(inst);
@@ -2391,15 +2509,26 @@ private:
   }
 
   // Loads the old value, stores the operation's result and binds the old
-  // value, as one thread sees an atomic read-modify-write.
+  // value, as one thread sees an atomic read-modify-write. Supports floats
+  // (xchg, fadd, fsub, fmax, fmin, fmaximum, fminimum, fmaximumnum,
+  // fminimumnum) and i1 (every integer operation, converted to BV1).
   void atomicRMW(AtomicRMWInst &rmw, memory::State &st) {
     Type *ty = rmw.getType();
     AtomicRMWInst::BinOp op = rmw.getOperation();
-    if (!(ty->isIntegerTy() && !ty->isIntegerTy(1)) &&
-        !(ty->isPointerTy() && op == AtomicRMWInst::Xchg))
+    bool isFloat = ty->isFloatingPointTy(), isBool = ty->isIntegerTy(1);
+    if (isFloat ? op != AtomicRMWInst::Xchg && op != AtomicRMWInst::FAdd &&
+                      op != AtomicRMWInst::FSub && op != AtomicRMWInst::FMax &&
+                      op != AtomicRMWInst::FMin && op != AtomicRMWInst::FMaximum &&
+                      op != AtomicRMWInst::FMinimum && op != AtomicRMWInst::FMaximumNum &&
+                      op != AtomicRMWInst::FMinimumNum
+                : !ty->isIntegerTy() && !(ty->isPointerTy() && op == AtomicRMWInst::Xchg))
       throw Unsupported("instruction " + encode::describe(&rmw));
     Term p = enc.value(rmw.getPointerOperand());
-    Term old = mem.load(st, p, ty), v = enc.value(rmw.getValOperand());
+    Term old = enc.fromBits(mem.load(st, p, ty), ty), v = enc.value(rmw.getValOperand());
+    if (isBool) {
+      old = t.ite(old, t.bv(1, 1), t.bv(0, 1));
+      v = t.ite(v, t.bv(1, 1), t.bv(0, 1));
+    }
     unsigned w = ty->isIntegerTy() ? ty->getIntegerBitWidth() : 0;
     auto one = [&] { return t.bv(1, w); };
     Term r;
@@ -2421,9 +2550,21 @@ private:
       break;
     case AtomicRMWInst::USubCond: r = t.ite(t.uge(old, v), t.sub(old, v), old); break;
     case AtomicRMWInst::USubSat: r = t.ite(t.uge(old, v), t.sub(old, v), t.bv(0, w)); break;
+    case AtomicRMWInst::FAdd: r = enc.fpBinary(Instruction::FAdd, old, v, ty); break;
+    case AtomicRMWInst::FSub: r = enc.fpBinary(Instruction::FSub, old, v, ty); break;
+    case AtomicRMWInst::FMax: r = enc.fpMinMax(Intrinsic::maxnum, old, v, ty); break;
+    case AtomicRMWInst::FMin: r = enc.fpMinMax(Intrinsic::minnum, old, v, ty); break;
+    case AtomicRMWInst::FMaximum: r = enc.fpMinMax(Intrinsic::maximum, old, v, ty); break;
+    case AtomicRMWInst::FMinimum: r = enc.fpMinMax(Intrinsic::minimum, old, v, ty); break;
+    case AtomicRMWInst::FMaximumNum: r = enc.fpMinMax(Intrinsic::maximumnum, old, v, ty); break;
+    case AtomicRMWInst::FMinimumNum: r = enc.fpMinMax(Intrinsic::minimumnum, old, v, ty); break;
     default: throw Unsupported("instruction " + encode::describe(&rmw));
     }
-    mem.store(st, p, r, ty);
+    if (isBool) {
+      r = t.eq(r, t.bv(1, 1));
+      old = t.eq(old, t.bv(1, 1));
+    }
+    mem.store(st, p, enc.toBits(r, ty), ty);
     enc.bind(&rmw, old);
   }
 
@@ -2522,7 +2663,9 @@ private:
       bound = std::min(bound, (*size - *off).getZExtValue());
     }
     Term over = t.ugt(n, t.bv(bound, n.width()));
-    if (s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(over)}) != camada::CheckResult::UNSAT)
+    t.preserveQueryState();
+    if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(over)})) !=
+        camada::CheckResult::UNSAT)
       return std::nullopt;
     return bound;
   }
@@ -2532,23 +2675,10 @@ private:
   // fails (C17 7.22.3.5p3). The checks are ESBMC's pointer checks on free,
   // off with --ub-pointer-check=false. The path goes on only where the free is
   // valid, so a later free does not report the same object again; a free
-  // whose checks do not count still releases, but prunes nothing. Neither
-  // is checked under Rust's allocator shims: the standard library functions
-  // without a body that Rust programs call havoc the memory holding their
-  // pointers, and safe Rust frees each allocation once.
+  // whose checks do not count still releases, but prunes nothing.
   Term free(CallBase &c, Term guard, memory::State &st, bool release) {
     Term p = enc.value(c.getArgOperand(0));
-    bool rust = any_of(stack, [](Function *f) { return f->getName().starts_with("__rust_"); });
-    // Unchecked, a Rust free leaves valid-free nothing to decide (#357).
-    if (rust && opts.pointerCheck && !t.isFalse(guard)) {
-      if (opts.property == Property::ValidFree)
-        throw Unsupported("free under Rust's allocator is not checked (#357)");
-      if (opts.property == Property::All && !warnedRustFree) {
-        warnedRustFree = true;
-        util::warning("frees under Rust's allocator are not checked (#357)");
-      }
-    }
-    if (opts.pointerCheck && !rust &&
+    if (opts.pointerCheck &&
         (opts.property == Property::All || opts.property == Property::ValidFree)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       memory::Memory::InvalidFree bad = mem.invalidFree(st, p);
@@ -2669,7 +2799,6 @@ private:
   DenseMap<const CallBase *, unsigned> recursionNumber;
   DenseMap<const Function *, unsigned> recursionsIn;
   SmallPtrSet<const Function *, 8> warned;
-  bool warnedRustFree = false; // once per run: realloc's model checks, then frees
   DenseSet<const void *> unsatGuards;
   DenseSet<const void *> satGuards;
   uint64_t satEpoch = 0;
