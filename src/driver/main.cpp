@@ -763,6 +763,13 @@ static int run(int argc, char **argv) {
          << ((*module)->getDataLayout().isLittleEndian() ? "little" : "big") << "-endian "
          << (*module)->getTargetTriple().str() << "\n";
   info() << "IR preparation time: " << loadTime.elapsed() << "\n";
+  if (dumpIROnly) {
+    cl::Option *boundFlags[] = {&unwind, &maxKStep, &unlimitedKSteps, &kStep};
+    for (cl::Option *o : boundFlags)
+      if (o->getNumOccurrences())
+        vereda::util::warning("--" + o->ArgStr +
+                              " has no effect with --dump-ir-only, which exits before the walk");
+  }
   if (dumpIROnly || dumpIRToo) {
     if (!dump("ir.ll", [&](raw_ostream &os) { (*module)->print(os, nullptr); }))
       return ErrorExit;
@@ -823,10 +830,11 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
   }
-  // --dump-smt-only solves nothing, so no verdict would end an unlimited run
-  // on a loop that never finishes: it stops at the largest bound instead.
-  if (dumpSMTOnly)
-    unlimitedKSteps = false;
+  // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
+  // loop that never finishes: it dumps a formula per bound until stopped.
+  if (dumpSMTOnly && unlimitedKSteps)
+    vereda::util::warning("--dump-smt-only with --unlimited-k-steps dumps a formula for every "
+                          "bound and does not stop on its own");
   // When bound k cuts a loop whose maximum trip count SCEV knows, the bounds
   // below the one that unwinds it only add iterations of that loop, and a bug
   // one of them finds, every larger bound finds too. Those bounds are skipped,
