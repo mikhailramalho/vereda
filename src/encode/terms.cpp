@@ -111,6 +111,7 @@ void Terms::releaseWalkTables() {
   memoCount = 0;
   decltype(nodes)().swap(nodes);
   decltype(symbols)().swap(symbols);
+  decltype(firstShapes)().swap(firstShapes);
   decltype(bvs)().swap(bvs);
   decltype(made)().swap(made);
   decltype(implied)().swap(implied);
@@ -399,7 +400,8 @@ Ref Terms::add(const Ref &a, const Ref &b) {
     return r;
   if (cb && cb->isZero()) return a;
   if (ca && ca->isZero()) return b;
-  return chain(Op::Add, a, b);
+  return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}},
+                [&] { return make({Op::Add, a, b}); });
 }
 
 // Where e comes in the order normal forms sort operands in: symbols, then
@@ -415,34 +417,72 @@ std::pair<unsigned, uint32_t> Terms::rank(const Ref &e) const {
   return {2, 0};
 }
 
-// a op b for a commutative, associative op (Add, Mul, BVAnd, BVOr, BVXor)
-// in one shape: the chain flattened (up to MaxOperands, past which the rest
-// stays one operand), its constants folded into one, the others sorted by
-// rank, then rebuilt left to right with the constant last, as udiv and urem
-// expect (x * c). Equal sums, products and masks then are one term, whatever
-// order and grouping the program wrote them in, and the solver need not
-// prove a bitvector product commutative, which bit-blasting makes hard
-// (#535). and and or drop repeated operands, xor drops pairs. Appending an
-// operand newer than the rest, as an accumulator does, reuses the chain
-// built so far and adds one node.
+// Equal terms are one term, the first built (#535). Every commutative
+// operation is keyed by its operands up to order and grouping (a sum by its
+// linear form); a term whose key was built before is that term, so equal
+// arithmetic written in two orders folds, as an equality of them does. One
+// whose key is new keeps the shape it was built in, as the program, SCEV or
+// the walker wrote it: the solver's time on some formulas swings several
+// times over with no more than the order of commutative operands (#536), so
+// shapes change only where the normal form drops operands (a cancellation,
+// merged constants or coefficients), and there it is written in rank order,
+// constant last.
+Ref Terms::shaped(std::vector<uint64_t> key, llvm::function_ref<Ref()> build) {
+  auto it = firstShapes.find(key);
+  if (it != firstShapes.end())
+    return it->second;
+  Ref r = build();
+  firstShapes.try_emplace(std::move(key), r);
+  return r;
+}
+
+static void appendWords(std::vector<uint64_t> &key, const APInt &v) {
+  key.push_back(v.getBitWidth());
+  key.insert(key.end(), v.getRawData(), v.getRawData() + v.getNumWords());
+}
+static uint64_t keyOf(const Ref &e) { return reinterpret_cast<uintptr_t>(e.id()); }
+
+// The factors of a product: constants multiplied into k, the others appended
+// to out (a Mul chain up to MaxOperands deep).
+void Terms::factors(const Ref &e, APInt &k, llvm::SmallVectorImpl<Ref> &out) {
+  llvm::SmallVector<Ref, 8> work{e};
+  unsigned expanded = 0;
+  while (!work.empty()) {
+    Ref x = work.pop_back_val();
+    if (const APInt *c = constant(x)) {
+      k *= *c;
+      continue;
+    }
+    const Node *n = node(x);
+    if (n && n->op == Op::Mul && ++expanded < MaxOperands) {
+      work.push_back(n->b);
+      work.push_back(n->a);
+      continue;
+    }
+    out.push_back(x);
+  }
+}
+
+// a op b for Mul, BVAnd, BVOr or BVXor (see shaped): the chain flattened, its
+// constants folded, and/or dropping repeats and xor pairs. A constant times
+// a sum is keyed as the sum distributed.
 Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
-  constexpr unsigned MaxOperands = 16;
-  if (op == Op::Add)
-    return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}});
   unsigned w = a.width();
   APInt k = op == Op::Mul ? APInt(w, 1) : op == Op::BVAnd ? APInt::getAllOnes(w) : APInt(w, 0);
   const APInt identity = k;
+  auto original = [&] { return make({op, a, b}); };
   llvm::SmallVector<Ref, MaxOperands> rest, work{b, a};
+  unsigned raw = 0;
   while (!work.empty()) {
     Ref e = work.pop_back_val();
     if (const APInt *c = constant(e)) {
       switch (op) {
-      case Op::Add: k += *c; break;
       case Op::Mul: k *= *c; break;
       case Op::BVAnd: k &= *c; break;
       case Op::BVOr: k |= *c; break;
       default: k ^= *c; break;
       }
+      ++raw;
       continue;
     }
     const Node *n = node(e);
@@ -451,17 +491,16 @@ Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
       work.push_back(n->a);
     } else {
       rest.push_back(e);
+      ++raw;
     }
   }
   if (((op == Op::Mul || op == Op::BVAnd) && k.isZero()) || (op == Op::BVOr && k.isAllOnes()))
     return bv(k);
-  // A constant times a sum distributes, so that sums are linear forms.
   if (op == Op::Mul && rest.size() == 1 && !k.isOne())
     if (const Node *n = node(rest[0]); n && (n->op == Op::Add || n->op == Op::Sub))
-      return linear({{rest[0], k}});
-  if (op != Op::Add)
-    std::stable_sort(rest.begin(), rest.end(),
-                     [&](const Ref &x, const Ref &y) { return rank(x) < rank(y); });
+      return linear({{rest[0], k}}, original);
+  std::sort(rest.begin(), rest.end(),
+            [](const Ref &x, const Ref &y) { return keyOf(x) < keyOf(y); });
   if (op == Op::BVAnd || op == Op::BVOr) {
     rest.erase(std::unique(rest.begin(), rest.end()), rest.end());
   } else if (op == Op::BVXor) {
@@ -475,31 +514,47 @@ Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
   }
   if (rest.empty())
     return bv(k);
-  Ref r = rest[0];
-  for (size_t i = 1; i < rest.size(); ++i)
-    r = make({op, r, rest[i]});
-  if (k != identity)
-    r = make({op, r, bv(k)});
-  return r;
+  std::vector<uint64_t> key{uint64_t(op)};
+  appendWords(key, k);
+  for (const Ref &e : rest)
+    key.push_back(keyOf(e));
+  // Products always take the normal form: a solver proves a bitvector
+  // product commutative only by bit-blasting it, and products are few, so
+  // their order changes little else (#536).
+  if (op != Op::Mul && rest.size() + (k != identity) == raw)
+    return shaped(std::move(key), original);
+  return shaped(std::move(key), [&] {
+    std::stable_sort(rest.begin(), rest.end(),
+                     [&](const Ref &x, const Ref &y) { return rank(x) < rank(y); });
+    Ref r = rest[0];
+    for (size_t i = 1; i < rest.size(); ++i)
+      r = make({op, r, rest[i]});
+    return k != identity ? make({op, r, bv(k)}) : r;
+  });
 }
 
-// The sum of each term times its coefficient, as one linear form: Add and
-// Sub chains (up to MaxOperands operands) and products by a constant are
-// read back as terms and coefficients, equal terms merge (x + 2x is 3x,
-// x - x is 0), and the result is written with the positive terms first, in
-// rank order, then the negative ones subtracted, then the constant:
-// (p1 + p2) - n1 - n2 + c. Subtractions stay Sub nodes, which range, zero-bit
-// and overlap reasoning read, and which the solver gets as they are.
-Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work) {
-  constexpr unsigned MaxOperands = 16;
+// The sum of each term times its coefficient (see shaped), keyed as a linear
+// form: Add and Sub chains (up to MaxOperands deep) and products read back
+// as terms and coefficients, equal terms merged (x + 2x is 3x, x - x is 0).
+// Where that drops operands the result is written with the positive terms
+// first, in rank order, then the negative ones subtracted, then the
+// constant: (p1 + p2) - n1 - n2 + c, Sub nodes that range, zero-bit and
+// overlap reasoning read and the solver gets as they are.
+Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
+                  llvm::function_ref<Ref()> original) {
   unsigned w = work[0].first.width();
   APInt k(w, 0);
-  llvm::SmallVector<std::pair<Ref, APInt>, MaxOperands> terms;
-  unsigned expanded = 0;
+  struct Part {
+    llvm::SmallVector<Ref, 4> factors; // sorted by key; their product is the term
+    APInt coef;
+  };
+  llvm::SmallVector<Part, MaxOperands> parts;
+  unsigned raw = 0, expanded = 0;
   while (!work.empty()) {
     auto [e, coef] = work.pop_back_val();
     if (const APInt *c = constant(e)) {
       k += coef * *c;
+      ++raw;
       continue;
     }
     const Node *n = node(e);
@@ -508,42 +563,84 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work) {
       work.push_back({n->a, coef});
       continue;
     }
-    if (const APInt *c = n && n->op == Op::Mul ? constant(n->b) : nullptr) {
-      terms.push_back({n->a, coef * *c});
+    APInt m(w, 1);
+    llvm::SmallVector<Ref, 4> fs;
+    if (n && n->op == Op::Mul)
+      factors(e, m, fs);
+    else
+      fs.push_back(e);
+    if (fs.size() == 1 && !m.isOne() && ++expanded < MaxOperands)
+      if (const Node *s = node(fs[0]); s && (s->op == Op::Add || s->op == Op::Sub)) {
+        work.push_back({fs[0], coef * m});
+        continue;
+      }
+    ++raw;
+    if (fs.empty()) {
+      k += coef * m;
       continue;
     }
-    terms.push_back({e, coef});
+    std::sort(fs.begin(), fs.end(), [](const Ref &x, const Ref &y) { return keyOf(x) < keyOf(y); });
+    parts.push_back({std::move(fs), coef * m});
   }
-  std::stable_sort(terms.begin(), terms.end(),
-                   [&](const auto &x, const auto &y) { return rank(x.first) < rank(y.first); });
-  auto scaled = [&](const Ref &x, const APInt &c) {
-    return c.isOne() ? x : make({Op::Mul, x, bv(c)});
+  auto less = [](const Part &x, const Part &y) {
+    return std::lexicographical_compare(x.factors.begin(), x.factors.end(), y.factors.begin(),
+                                        y.factors.end(), [](const Ref &p, const Ref &q) {
+                                          return keyOf(p) < keyOf(q);
+                                        });
   };
-  llvm::SmallVector<Ref, MaxOperands> plus, minus;
-  for (size_t i = 0; i < terms.size();) {
-    APInt coef = terms[i].second;
-    size_t j = i + 1;
-    for (; j < terms.size() && terms[j].first == terms[i].first; ++j)
-      coef += terms[j].second;
-    if (coef.isNegative() && !coef.isMinSignedValue())
-      minus.push_back(scaled(terms[i].first, -coef));
-    else if (!coef.isZero())
-      plus.push_back(scaled(terms[i].first, coef));
-    i = j;
+  std::sort(parts.begin(), parts.end(), less);
+  llvm::SmallVector<Part, MaxOperands> merged;
+  for (Part &p : parts) {
+    if (!merged.empty() && merged.back().factors == p.factors)
+      merged.back().coef += p.coef;
+    else
+      merged.push_back(std::move(p));
   }
-  Ref r = plus.empty() ? bv(k) : plus[0];
-  for (size_t i = 1; i < plus.size(); ++i)
-    r = make({Op::Add, r, plus[i]});
-  for (const Ref &m : minus)
-    r = make({Op::Sub, r, m});
-  if (!plus.empty() && !k.isZero())
-    r = make({Op::Add, r, bv(k)});
-  return r;
+  llvm::erase_if(merged, [](const Part &p) { return p.coef.isZero(); });
+  if (merged.empty())
+    return bv(k);
+  std::vector<uint64_t> key{uint64_t(Op::Add)};
+  appendWords(key, k);
+  for (const Part &p : merged) {
+    key.push_back(p.factors.size());
+    for (const Ref &f : p.factors)
+      key.push_back(keyOf(f));
+    appendWords(key, p.coef);
+  }
+  if (merged.size() + !k.isZero() == raw)
+    return shaped(std::move(key), original);
+  return shaped(std::move(key), [&] {
+    auto term = [&](const Part &p, const APInt &c) {
+      Ref t = p.factors[0];
+      for (size_t i = 1; i < p.factors.size(); ++i)
+        t = mul(t, p.factors[i]);
+      return c.isOne() ? t : mul(t, bv(c));
+    };
+    std::stable_sort(merged.begin(), merged.end(), [&](const Part &x, const Part &y) {
+      return rank(x.factors[0]) < rank(y.factors[0]);
+    });
+    llvm::SmallVector<Ref, MaxOperands> plus, minus;
+    for (const Part &p : merged) {
+      if (p.coef.isNegative() && !p.coef.isMinSignedValue())
+        minus.push_back(term(p, -p.coef));
+      else
+        plus.push_back(term(p, p.coef));
+    }
+    Ref r = plus.empty() ? bv(k) : plus[0];
+    for (size_t i = 1; i < plus.size(); ++i)
+      r = make({Op::Add, r, plus[i]});
+    for (const Ref &m : minus)
+      r = make({Op::Sub, r, m});
+    if (!plus.empty() && !k.isZero())
+      r = make({Op::Add, r, bv(k)});
+    return r;
+  });
 }
 
-// a op b for a commutative op, its operands in rank order (a constant last).
+// a op b for a commutative op of two operands (see shaped).
 Ref Terms::ordered(Op op, const Ref &a, const Ref &b) {
-  return rank(b) < rank(a) ? make({op, b, a}) : make({op, a, b});
+  return shaped({uint64_t(op), std::min(keyOf(a), keyOf(b)), std::max(keyOf(a), keyOf(b))},
+                [&] { return make({op, a, b}); });
 }
 
 Ref Terms::sub(const Ref &a, const Ref &b) {
@@ -552,7 +649,8 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
     return r;
   if (cb && cb->isZero()) return a;
   if (a == b) return bv(0, a.width());
-  return linear({{a, APInt(a.width(), 1)}, {b, APInt::getAllOnes(a.width())}});
+  return linear({{a, APInt(a.width(), 1)}, {b, APInt::getAllOnes(a.width())}},
+                [&] { return make({Op::Sub, a, b}); });
 }
 
 bool Terms::isAdd(const Ref &e, Ref &a, Ref &b) const {
@@ -950,8 +1048,7 @@ Ref Terms::lxor(const Ref &a, const Ref &b) {
 Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
   if (isTrue(c) || a == b) return a;
   if (isFalse(c)) return b;
-  // One shape for a condition and its negation.
-  if (const Node *n = node(c); n && n->op == Op::Not) return ite(n->a, b, a);
+
   if (a.isBool()) {
     if (isTrue(a) && isFalse(b)) return c;
     if (isFalse(a) && isTrue(b)) return lnot(c);
@@ -963,7 +1060,13 @@ Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
   if (n && n->op == Op::Ite && n->c == b) return ite(land(c, n->a), n->b, b);
   n = node(b);
   if (n && n->op == Op::Ite && n->c == a) return ite(land(lnot(c), n->a), n->b, a);
-  return make({Op::Ite, c, a, b});
+  // A condition and its negation with the arms swapped are one term (shaped).
+  const Node *nc = node(c);
+  if (nc && nc->op == Op::Not)
+    return shaped({uint64_t(Op::Ite), keyOf(nc->a), keyOf(b), keyOf(a)},
+                  [&] { return make({Op::Ite, c, a, b}); });
+  return shaped({uint64_t(Op::Ite), keyOf(c), keyOf(a), keyOf(b)},
+                [&] { return make({Op::Ite, c, a, b}); });
 }
 
 Ref Terms::uaddo(const Ref &a, const Ref &b) {

@@ -18,6 +18,7 @@
 #include <camada/camada.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/Hashing.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/SmallVector.h>
@@ -371,13 +372,22 @@ private:
   camada::SMTExprRef build(const Node &n);
   // n's operation applied to other operands.
   Ref rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c);
-  // Normal forms for commutative operations (#535): a chain of Add, Mul,
-  // BVAnd, BVOr or BVXor in one shape, and the two operands of another in
-  // rank order.
+  // Equal commutative terms are one, the first built (#535; see shaped).
+  static constexpr unsigned MaxOperands = 16;
   Ref chain(Op op, const Ref &a, const Ref &b);
   Ref ordered(Op op, const Ref &a, const Ref &b);
-  Ref linear(llvm::SmallVector<std::pair<Ref, llvm::APInt>, 2> work);
+  Ref linear(llvm::SmallVector<std::pair<Ref, llvm::APInt>, 2> work,
+             llvm::function_ref<Ref()> original);
   std::pair<unsigned, uint32_t> rank(const Ref &e) const;
+  Ref shaped(std::vector<uint64_t> key, llvm::function_ref<Ref()> build);
+  void factors(const Ref &e, llvm::APInt &k, llvm::SmallVectorImpl<Ref> &out);
+  struct ShapeHash {
+    size_t operator()(const std::vector<uint64_t> &v) const {
+      return llvm::hash_combine_range(v.begin(), v.end());
+    }
+  };
+  // The first term built for each canonical key (shaped).
+  std::unordered_map<std::vector<uint64_t>, Ref, ShapeHash> firstShapes;
   // def(index) of the lambda l, once per index.
   Ref reduce(const Ref &l, const Ref &index);
 
