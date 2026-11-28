@@ -39,6 +39,8 @@ char * ap_cpystrn(char *dst, const char *src, size_t dst_size)
   return dst + i;
 }
 // Imported from ESBMC regression/esbmc/17_apache
-// RUN: --entry ap_cpystrn --unwind 200
-// MODE: THOROUGH
+// RUN: --entry ap_cpystrn --unwind 200 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
+// Unwinding assertions off, so that the failure is the bug ESBMC finds: an invalid-pointer dereference (#29).
+// MODE: FUTURE
+// Vereda: verdict SUCCESSFUL

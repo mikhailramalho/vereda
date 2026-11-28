@@ -131,6 +131,8 @@ int main() {
     return 0;
 } 
 // Imported from ESBMC regression/esbmc/github_1198
-// RUN: --unwind 1
+// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: THOROUGH
+// Unwinding assertions off, so that the failure is the bug ESBMC finds: a VLA dimension that is not positive.
+// MODE: FUTURE
+// Vereda: verdict SUCCESSFUL

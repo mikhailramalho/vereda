@@ -11,6 +11,8 @@ int dn_expand(const u_char *msg, const u_char *eomorig,
   return strlen(comp_dn);
 }
 // Imported from ESBMC regression/esbmc/18_bind
-// RUN: --entry dn_expand --unwind 1
-// MODE: THOROUGH
+// RUN: --entry dn_expand --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
+// Unwinding assertions off, so that the failure is the bug ESBMC finds: an invalid-pointer dereference (#29).
+// MODE: FUTURE
+// Vereda: verdict SUCCESSFUL

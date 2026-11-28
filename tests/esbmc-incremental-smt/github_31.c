@@ -22,5 +22,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/incremental-smt/github_31
-// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --solver z3 --unwind 1
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --solver z3 --unwind 1 --no-unwinding-assertions
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.

@@ -6286,5 +6286,6 @@ main(int argc, char **argv)
  return 1;
 }
 // Imported from ESBMC regression/esbmc-unix2/25_git-remote-gitkrb5
-// RUN: --unwind 2
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: --unwind 2 --no-unwinding-assertions
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.

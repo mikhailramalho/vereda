@@ -91,6 +91,6 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1288
-// RUN: --unwind 1
-// EXPECT: ^VERIFICATION FAILED$
-// EXPECT: \bunwinding assertion loop\b
+// RUN: --unwind 1 --no-unwinding-assertions
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.

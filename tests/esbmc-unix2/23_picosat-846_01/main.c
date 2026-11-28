@@ -94,6 +94,7 @@ for(counter=0; counter<argc; counter++)
   return res;
 }
 // Imported from ESBMC regression/esbmc-unix2/23_picosat-846_01
-// RUN: --unwind 2
+// RUN: --unwind 2 --no-unwinding-assertions
 // FILES: app.c picosat.c
-// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.

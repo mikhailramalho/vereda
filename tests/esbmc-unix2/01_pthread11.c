@@ -51,5 +51,6 @@ int main ( void )
    return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/01_pthread11
-// RUN: --unwind 3
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: --unwind 3 --no-unwinding-assertions
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.

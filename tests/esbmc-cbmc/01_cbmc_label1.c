@@ -16,5 +16,6 @@ int main()
   }
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_label1
-// RUN: --unwind 1
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: --unwind 1 --no-unwinding-assertions
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.

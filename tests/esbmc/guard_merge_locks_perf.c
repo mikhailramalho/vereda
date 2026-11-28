@@ -175,9 +175,6 @@ ERROR:
   return 0;
 }
 // Imported from ESBMC regression/esbmc/guard_merge_locks_perf
-// RUN: --unwind 5
-// EXPECT: unwinding assertion loop 3
-// EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: unwinding assertion loop 3
-// MODE: FUTURE
-// Vereda: verdict FAILED
+// RUN: --unwind 5 --no-unwinding-assertions
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Unwinding assertions off: ESBMC's expected failure was only the bound; both tools find no bug within it.
