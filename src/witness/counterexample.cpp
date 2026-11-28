@@ -25,11 +25,12 @@ namespace {
 // identical: checking this before formatting avoids string allocations on
 // unchanged values at merge points and loop headers.
 struct LastValue {
-  enum Kind : uint8_t { Unset, Unknown, Bool, Int64, UInt64, Wide, Float } kind = Unset;
+  enum Kind : uint8_t { Unset, Unknown, Bool, Int64, UInt64, Wide, Float, Pointer } kind = Unset;
   const void *termId = nullptr;
   bool isUnsigned = false;
   uint64_t val = 0;
-  std::string wide; // the bits, only when kind is Wide (binary) or Float (hex)
+  std::string wide; // the bits when kind is Wide (binary) or Float (hex), else
+                    // the C expression when Pointer
 };
 } // namespace
 
@@ -76,6 +77,32 @@ static void writeFloat(raw_ostream &os, const APInt &v) {
   int e = std::atoi(exponent.data());
   os << digits << 'e' << (e < 0 ? '-' : '+') << std::abs(e)
      << (w == 32 ? "f" : w == 80 ? "L" : w == 128 ? "Q" : "");
+}
+
+// A pointer's value as C writes it where fn runs: null, an address outside
+// the program, or the address of a function or of a named object in scope
+// there (or a subobject of it whose type is target, what the pointer points
+// to; null for void * or unknown). None for an object without a name in
+// scope there, such as a heap object, or no subobject of type target.
+static std::optional<std::string> pointerExpr(const walker::Trace &trace, const APInt &v,
+                                              const DIType *target, StringRef fn) {
+  unsigned bits = trace.pointerBits;
+  uint64_t object = v.extractBitsAsZExtValue(v.getBitWidth() - bits, bits);
+  uint64_t offset = v.extractBitsAsZExtValue(bits, 0);
+  if (!object)
+    return offset ? "(void *)0x" + utohexstr(offset, /*LowerCase=*/true) : "NULL";
+  const walker::ObjectName *name = trace.objectName(object);
+  if (!name || (!name->function.empty() && name->function != fn))
+    return std::nullopt;
+  if (name->isFunction)
+    return offset ? std::nullopt : std::optional<std::string>(name->name);
+  std::optional<std::string> path = ir::addressPath(name->type, offset, target);
+  if (path)
+    return "&" + name->name + *path;
+  // A void * into padding or a bitfield's unit.
+  if (!target)
+    return "(char *)&" + name->name + " + " + std::to_string(offset);
+  return std::nullopt;
 }
 
 void printCounterexample(solver::Model &model, const walker::Trace &trace,
@@ -136,7 +163,8 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     }
     StringRef text = trace.text(step);
     bool isUnsigned = step.isUnsigned;
-    if (!step.type) // a variable's value, which may be a VLA's length
+    const DIType *valueType = step.valueType;
+    if (!step.type && !step.isPointer) // a variable's value, which may be a VLA's length
       if (const APInt *v = model.value(step.value); v && v->getActiveBits() <= 64)
         lengths[(loc.function + "::" + text).str()] = v->getZExtValue();
     if (step.type) { // a store into memory: name the element or member written
@@ -146,9 +174,10 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
         auto it = lengths.find((loc.function + "::" + var->getName()).str());
         return it == lengths.end() ? std::nullopt : std::optional<uint64_t>(it->second);
       };
+      unsigned bytes = (step.isPointer ? trace.pointerBits : step.value.width()) / 8;
       if (off)
-        path = ir::memberPath(step.type, off->getZExtValue(), step.value.width() / 8, isUnsigned,
-                              length);
+        path = ir::memberPath(step.type, off->getZExtValue(), bytes, isUnsigned, length,
+                              &valueType);
       if (!path) // no single scalar to name (a bitfield's unit, a partial write)
         continue;
       textBuf.assign(text.data(), text.size());
@@ -170,6 +199,13 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     std::string wideBits;
     if (!v) {
       kind = LastValue::Unknown;
+    } else if (step.isPointer) {
+      std::optional<std::string> expr =
+          pointerExpr(trace, *v, ir::pointee(valueType), loc.function);
+      if (!expr) // no C expression names it here
+        continue;
+      kind = LastValue::Pointer;
+      wideBits = std::move(*expr);
     } else if (step.value.isBool()) {
       kind = LastValue::Bool;
       val = v->isOne();
@@ -192,9 +228,8 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       val = static_cast<uint64_t>(v->getSExtValue());
     }
 
-    bool same = prev.kind == kind &&
-                (kind == LastValue::Wide || kind == LastValue::Float ? prev.wide == wideBits
-                                                                     : prev.val == val);
+    bool wide = kind == LastValue::Wide || kind == LastValue::Float || kind == LastValue::Pointer;
+    bool same = prev.kind == kind && (wide ? prev.wide == wideBits : prev.val == val);
     if (same) {
       prev.termId = step.value.id();
       prev.isUnsigned = isUnsigned;
@@ -204,7 +239,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     prev.termId = step.value.id();
     prev.isUnsigned = isUnsigned;
     prev.val = val;
-    if (kind == LastValue::Wide || kind == LastValue::Float)
+    if (wide)
       prev.wide = std::move(wideBits);
     else
       prev.wide.clear();
@@ -227,6 +262,9 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       break;
     case LastValue::Wide:
       os << text << " = 0b" << prev.wide;
+      break;
+    case LastValue::Pointer:
+      os << text << " = " << prev.wide << ";";
       break;
     case LastValue::UInt64:
       // An unsuffixed decimal constant past LLONG_MAX has no type.

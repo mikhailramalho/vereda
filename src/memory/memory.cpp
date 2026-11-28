@@ -201,6 +201,11 @@ Term Memory::global(const GlobalValue *g) const {
   return it->second;
 }
 
+Term Memory::globalIfAny(const GlobalValue *g) const {
+  auto it = globals.find(g);
+  return it == globals.end() ? Term() : it->second;
+}
+
 Term Memory::address(Term p) { return t.add(base(object(p)), offset(p)); }
 
 Term Memory::alignedMemo(Term p, uint64_t align, DenseMap<const void *, Term> &memo) {

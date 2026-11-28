@@ -81,7 +81,8 @@ inline SourceLoc location(const llvm::Instruction &inst) {
 
 inline std::optional<std::string>
 memberPath(const llvm::DIType *ty, uint64_t off, uint64_t size, bool &isUnsigned,
-           llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length = {});
+           llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length = {},
+           const llvm::DIType **scalar = nullptr);
 
 // A #dbg_value record that assigns one whole value to a source variable, or
 // to the member of one that a fragment covers (name is then its path).
@@ -90,6 +91,7 @@ struct DbgAssign {
   const llvm::Value *value;
   bool isUnsigned;
   SourceLoc loc;
+  const llvm::DIType *type; // of the variable, or of the member a fragment covers
 };
 
 inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
@@ -116,12 +118,13 @@ inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
     return std::nullopt;
   bool isUnsigned = false;
   std::string name = dvr->getVariable()->getName().str();
+  const llvm::DIType *type = dvr->getVariable()->getType();
   if (fragment) { // the member the fragment covers, as a store to it shows
     if (fragment->OffsetInBits % 8 || fragment->SizeInBits % 8)
       return std::nullopt;
     std::optional<std::string> path = memberPath(dvr->getVariable()->getType(),
                                                  fragment->OffsetInBits / 8,
-                                                 fragment->SizeInBits / 8, isUnsigned);
+                                                 fragment->SizeInBits / 8, isUnsigned, {}, &type);
     if (!path)
       return std::nullopt;
     name += *path;
@@ -138,7 +141,7 @@ inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
                       ? location(dvr->getDebugLoc(), function)
                       : SourceLoc{fileName(var->getFile(), var->getScope()), var->getLine(), 0,
                                   function.str()};
-  return DbgAssign{std::move(name), v, isUnsigned, std::move(loc)};
+  return DbgAssign{std::move(name), v, isUnsigned, std::move(loc), type};
 }
 
 // A conditional branch clang made for the condition of an if, while or for
@@ -206,7 +209,8 @@ inline const llvm::DIType *stripTypedefs(const llvm::DIType *ty) {
 // addresses them all through the first.
 inline std::optional<std::string>
 memberPath(const llvm::DIType *ty, uint64_t off, uint64_t size, bool &isUnsigned,
-           llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length) {
+           llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length,
+           const llvm::DIType **scalar) {
   std::string path;
   isUnsigned = false;
   for (ty = stripTypedefs(ty); ty; ty = stripTypedefs(ty)) {
@@ -278,7 +282,103 @@ memberPath(const llvm::DIType *ty, uint64_t off, uint64_t size, bool &isUnsigned
       isUnsigned = b->getEncoding() == llvm::dwarf::DW_ATE_unsigned ||
                    b->getEncoding() == llvm::dwarf::DW_ATE_unsigned_char ||
                    b->getEncoding() == llvm::dwarf::DW_ATE_boolean;
+    if (scalar)
+      *scalar = ty;
     return path;
+  }
+  return std::nullopt;
+}
+
+// The metadata on an alloca naming the variable its declare named before the
+// passes (load.cpp, tagDeclaredAllocas).
+inline constexpr const char *DeclaredVariable = "vereda.declared";
+inline const llvm::DILocalVariable *declaredVariable(const llvm::AllocaInst &a) {
+  const llvm::MDNode *md = a.getMetadata(DeclaredVariable);
+  return md ? llvm::dyn_cast<llvm::DILocalVariable>(md->getOperand(0)) : nullptr;
+}
+
+// What a pointer of debug type ty points to: its base type, null for void *
+// (or for ty not a pointer).
+inline const llvm::DIType *pointee(const llvm::DIType *ty) {
+  auto *d = llvm::dyn_cast_or_null<llvm::DIDerivedType>(stripTypedefs(ty));
+  return d && d->getTag() == llvm::dwarf::DW_TAG_pointer_type ? d->getBaseType() : nullptr;
+}
+
+// Whether a and b, without typedefs and qualifiers, are one C type. Each
+// compile unit has its own nodes, so types are compared by what C compares.
+inline bool sameType(const llvm::DIType *a, const llvm::DIType *b) {
+  a = stripTypedefs(a);
+  b = stripTypedefs(b);
+  if (a == b)
+    return true;
+  if (!a || !b || a->getTag() != b->getTag() || a->getSizeInBits() != b->getSizeInBits())
+    return false;
+  if (auto *x = llvm::dyn_cast<llvm::DIBasicType>(a))
+    return x->getName() == b->getName();
+  if (auto *x = llvm::dyn_cast<llvm::DIDerivedType>(a))
+    return sameType(x->getBaseType(), llvm::cast<llvm::DIDerivedType>(b)->getBaseType());
+  return !a->getName().empty() && a->getName() == b->getName();
+}
+
+// The path from a variable of debug type ty to the subobject of type target
+// at byte offset off, as C spells its address after the "&" and the name
+// ("[2].x", "" for the variable itself); with no target (void *), the
+// outermost subobject that starts there. None where no such subobject starts
+// there, or an array's length is not constant.
+inline std::optional<std::string> addressPath(const llvm::DIType *ty, uint64_t off,
+                                              const llvm::DIType *target) {
+  std::string path;
+  for (ty = stripTypedefs(ty); ty; ty = stripTypedefs(ty)) {
+    if (off == 0 && (!target || sameType(ty, target)))
+      return path;
+    auto *c = llvm::dyn_cast<llvm::DICompositeType>(ty);
+    if (c && c->getTag() == llvm::dwarf::DW_TAG_array_type) {
+      const llvm::DIType *elem = stripTypedefs(c->getBaseType());
+      uint64_t stride = elem ? elem->getSizeInBits() / 8 : 0;
+      llvm::SmallVector<uint64_t, 4> counts;
+      for (llvm::DINode *n : c->getElements())
+        if (auto *r = llvm::dyn_cast<llvm::DISubrange>(n)) {
+          auto *count = llvm::dyn_cast_if_present<llvm::ConstantInt *>(r->getCount());
+          if (!count)
+            return std::nullopt;
+          counts.push_back(count->getZExtValue());
+        }
+      if (!stride || counts.empty())
+        return std::nullopt;
+      for (size_t d = 0; d < counts.size(); ++d) {
+        uint64_t inner = stride;
+        for (size_t e = d + 1; e < counts.size(); ++e)
+          inner *= counts[e];
+        path += "[" + std::to_string(off / inner) + "]";
+        off %= inner;
+      }
+      ty = elem;
+      continue;
+    }
+    if (c && (c->getTag() == llvm::dwarf::DW_TAG_structure_type ||
+              c->getTag() == llvm::dwarf::DW_TAG_class_type ||
+              c->getTag() == llvm::dwarf::DW_TAG_union_type)) {
+      // A union's member of the target type, else the first that holds off.
+      const llvm::DIDerivedType *member = nullptr;
+      for (llvm::DINode *n : c->getElements()) {
+        auto *m = llvm::dyn_cast<llvm::DIDerivedType>(n);
+        if (!m || m->getTag() != llvm::dwarf::DW_TAG_member || m->isStaticMember() ||
+            m->isBitField())
+          continue;
+        uint64_t start = m->getOffsetInBits() / 8, bytes = (m->getSizeInBits() + 7) / 8;
+        if (start > off || off >= start + bytes)
+          continue;
+        if (!member || (start == off && sameType(m->getBaseType(), target)))
+          member = m;
+      }
+      if (!member)
+        return std::nullopt;
+      path += "." + member->getName().str();
+      off -= member->getOffsetInBits() / 8;
+      ty = member->getBaseType();
+      continue;
+    }
+    return std::nullopt;
   }
   return std::nullopt;
 }

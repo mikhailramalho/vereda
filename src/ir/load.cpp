@@ -1,4 +1,5 @@
 #include "ir/load.h"
+#include "ir/debug.h"
 #include "ir/sanitizer.h"
 #include "util/assert.h"
 
@@ -2022,6 +2023,20 @@ static void threadBoolPhis(Module &m) {
   }
 }
 
+// Tags each alloca with the variable its declare names (debug.h,
+// declaredVariable): InstCombine turns a declare into a dbg_value per stored
+// value and drops it, leaving nothing on an alloca whose address escapes
+// through a store, which the counterexample still names when a pointer
+// points into it (#525).
+static void tagDeclaredAllocas(Module &m) {
+  for (Function &f : m)
+    for (Instruction &i : instructions(f))
+      for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
+        if (auto *a = dyn_cast_or_null<AllocaInst>(d.getAddress());
+            a && d.isDbgDeclare() && !d.getExpression()->getNumElements())
+          a->setMetadata(DeclaredVariable, MDNode::get(m.getContext(), {d.getVariable()}));
+}
+
 // --error-label: a call to the bodyless __vereda_error_label, a failed
 // check for the walker, at each debug label record named label, as ESBMC's
 // assert(false) at the C label. It goes before the instruction the record
@@ -2146,6 +2161,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     checkCountZeros(*module);
   if (floatCastOverflowCheck)
     checkFloatCasts(*module);
+  tagDeclaredAllocas(*module);
   if (Error e = runPipeline(*module, "function(mem2reg,sroa)"))
     return std::move(e);
   lowerCalls(*module); // before InstCombine, which folds tests of constants
