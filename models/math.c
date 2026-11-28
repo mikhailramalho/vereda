@@ -7,6 +7,24 @@ int isinf(double x) { return x == __builtin_inf() || x == -__builtin_inf(); }
 int isfinite(double x) { return !isnan(x) && !isinf(x); }
 int signbit(double x) { return __builtin_signbit(x); }
 
+// The bits of each format, for the models that read or step them; long
+// double is the x87 format, whose mantissa m keeps an explicit integer bit.
+union dbits {
+  double f;
+  unsigned long long i;
+};
+union fbits {
+  float f;
+  unsigned i;
+};
+union lbits {
+  long double f;
+  struct {
+    unsigned long long m;
+    unsigned short se;
+  } i;
+};
+
 // atan as ESBMC's model computes it (Cody and Waite's rational
 // approximation, C17 7.12.4.3); a zero and a NaN come back as they are
 // and an infinity gives pi/2 with its sign (F.10.1.3). atanf and atanl
@@ -105,10 +123,6 @@ long double acosl(long double x) { return (double)acos(x); }
 // frexp splits x into m·2^e with 0.5 <= |m| < 1 (C17 7.12.6.4, F.10.3.4);
 // a zero, an infinity and a NaN come back as they are, with e = 0.
 double frexp(double x, int *e) {
-  union dbits {
-    double f;
-    unsigned long long i;
-  };
   union dbits u;
   u.f = x;
   unsigned long long field = (u.i >> 52) & 0x7ff;
@@ -131,10 +145,6 @@ double frexp(double x, int *e) {
   return u.f;
 }
 float frexpf(float x, int *e) {
-  union fbits {
-    float f;
-    unsigned i;
-  };
   union fbits u;
   u.f = x;
   unsigned field = (u.i >> 23) & 0xff;
@@ -156,13 +166,6 @@ float frexpf(float x, int *e) {
   return u.f;
 }
 long double frexpl(long double x, int *e) {
-  union lbits {
-    long double f;
-    struct {
-      unsigned long long m;
-      unsigned short se;
-    } i;
-  };
   union lbits u;
   u.f = x;
   unsigned field = u.i.se & 0x7fff;
@@ -188,10 +191,6 @@ long double frexpl(long double x, int *e) {
 // ilogb is x's unbiased exponent, a subnormal's as if normalised
 // (C17 7.12.6.5); FP_ILOGB0 and FP_ILOGBNAN are INT_MIN, as on glibc/x86.
 int ilogb(double x) {
-  union dbits {
-    double f;
-    unsigned long long i;
-  };
   union dbits u;
   u.f = x;
   unsigned long long field = (u.i >> 52) & 0x7ff;
@@ -210,10 +209,6 @@ int ilogb(double x) {
   return (int)field - 1023;
 }
 int ilogbf(float x) {
-  union fbits {
-    float f;
-    unsigned i;
-  };
   union fbits u;
   u.f = x;
   unsigned field = (u.i >> 23) & 0xff;
@@ -232,13 +227,6 @@ int ilogbf(float x) {
   return (int)field - 127;
 }
 int ilogbl(long double x) {
-  union lbits {
-    long double f;
-    struct {
-      unsigned long long m;
-      unsigned short se;
-    } i;
-  };
   union lbits u;
   u.f = x;
   unsigned field = u.i.se & 0x7fff;
@@ -310,10 +298,6 @@ double scalbn(double x, int n) {
         n = -1022;
     }
   }
-  union dbits {
-    double f;
-    unsigned long long i;
-  };
   union dbits u;
   u.i = (unsigned long long)(0x3ff + n) << 52;
   return y * u.f;
@@ -339,10 +323,6 @@ float scalbnf(float x, int n) {
         n = -126;
     }
   }
-  union fbits {
-    float f;
-    unsigned i;
-  };
   union fbits u;
   u.i = (unsigned)(0x7f + n) << 23;
   return y * u.f;
@@ -368,13 +348,6 @@ long double scalbnl(long double x, int n) {
         n = -16382;
     }
   }
-  union lbits {
-    long double f;
-    struct {
-      unsigned long long m;
-      unsigned short se;
-    } i;
-  };
   union lbits u;
   u.i.m = 1ULL << 63;
   u.i.se = (unsigned short)(0x3fff + n);
@@ -476,3 +449,73 @@ long double remainderl(long double x, long double y) {
   int q;
   return remquol(x, y, &q);
 }
+
+// nextafter is the next value after x towards y in x's type, y itself when
+// they are equal, and NaN when either is (C17 7.12.11.3, F.10.8.3);
+// nexttoward takes y as a long double and compares in it (7.12.11.4). The
+// step is one on the bits, the sign bit apart: past the largest finite value
+// it gives infinity, from infinity the largest finite value, and from the
+// smallest subnormal a zero of x's sign.
+static double stepd(double x, int up) {
+  if (x == 0)
+    return up ? 0x1p-1074 : -0x1p-1074;
+  union dbits u = {x};
+  u.i += (x > 0) == up ? 1 : -1;
+  return u.f;
+}
+static float stepf(float x, int up) {
+  if (x == 0)
+    return up ? 0x1p-149f : -0x1p-149f;
+  union fbits u = {x};
+  u.i += (x > 0) == up ? 1 : -1;
+  return u.f;
+}
+// On the x87 format the integer bit moves with the exponent: it is set from
+// the smallest normal value up, and an exponent field of zero clears it.
+static long double stepl(long double x, int up) {
+  if (x == 0)
+    return up ? 0x1p-16445L : -0x1p-16445L;
+  union lbits u = {x};
+  unsigned e = u.i.se & 0x7fff;
+  if ((x > 0) == up) {
+    u.i.m++;
+    if (u.i.m == 0) {
+      u.i.m = 1ULL << 63;
+      u.i.se++;
+    } else if (e == 0 && u.i.m == 1ULL << 63) {
+      u.i.se++;
+    }
+  } else if (e != 0 && u.i.m == 1ULL << 63) {
+    u.i.se--;
+    u.i.m = e == 1 ? (1ULL << 63) - 1 : ~0ULL;
+  } else {
+    u.i.m--;
+  }
+  return u.f;
+}
+double nextafter(double x, double y) {
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  return x == y ? y : stepd(x, x < y);
+}
+float nextafterf(float x, float y) {
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  return x == y ? y : stepf(x, x < y);
+}
+long double nextafterl(long double x, long double y) {
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  return x == y ? y : stepl(x, x < y);
+}
+double nexttoward(double x, long double y) {
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  return x == y ? y : stepd(x, x < y);
+}
+float nexttowardf(float x, long double y) {
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  return x == y ? y : stepf(x, x < y);
+}
+long double nexttowardl(long double x, long double y) { return nextafterl(x, y); }
