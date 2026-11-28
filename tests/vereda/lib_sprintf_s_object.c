@@ -3,6 +3,7 @@
 // for %ls) from the pointer to the end of the array, and otherwise ends at
 // the first NUL.
 // RUN: --unwind 8
+// RUN: --unwind 8 -m32
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdio.h>
 #include <wchar.h>
