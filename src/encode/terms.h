@@ -376,6 +376,7 @@ private:
   // rank order.
   Ref chain(Op op, const Ref &a, const Ref &b);
   Ref ordered(Op op, const Ref &a, const Ref &b);
+  Ref linear(llvm::SmallVector<std::pair<Ref, llvm::APInt>, 2> work);
   std::pair<unsigned, uint32_t> rank(const Ref &e) const;
   // def(index) of the lambda l, once per index.
   Ref reduce(const Ref &l, const Ref &index);

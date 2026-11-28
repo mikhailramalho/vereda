@@ -340,7 +340,7 @@ camada::SMTExprRef Terms::build(const Node &n) {
   case Op::Mul:
     // A product's constant is last (chain): by -1 is a negation, by a power
     // of two a shift, as the program likely wrote them.
-    if (const APInt *k = constant(n.b)) {
+    if (const APInt *k = constant(n.b); k) {
       if (k->isAllOnes())
         return s.mkBVNeg(a);
       if (k->isPowerOf2())
@@ -427,6 +427,8 @@ std::pair<unsigned, uint32_t> Terms::rank(const Ref &e) const {
 // built so far and adds one node.
 Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
   constexpr unsigned MaxOperands = 16;
+  if (op == Op::Add)
+    return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}});
   unsigned w = a.width();
   APInt k = op == Op::Mul ? APInt(w, 1) : op == Op::BVAnd ? APInt::getAllOnes(w) : APInt(w, 0);
   const APInt identity = k;
@@ -455,44 +457,8 @@ Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
     return bv(k);
   // A constant times a sum distributes, so that sums are linear forms.
   if (op == Op::Mul && rest.size() == 1 && !k.isOne())
-    if (const Node *n = node(rest[0]); n && n->op == Op::Add) {
-      Ref sum = bv(APInt(w, 0));
-      llvm::SmallVector<Ref, MaxOperands> terms{rest[0]};
-      while (!terms.empty()) {
-        Ref e = terms.pop_back_val();
-        if (const Node *m = node(e); m && m->op == Op::Add && terms.size() + 2 <= MaxOperands) {
-          terms.push_back(m->b);
-          terms.push_back(m->a);
-        } else {
-          sum = add(sum, mul(e, bv(k)));
-        }
-      }
-      return sum;
-    }
-  // A sum as a linear form: one coefficient per distinct operand, taken from
-  // a product's constant (x + 2x is 3x, x - x is 0).
-  if (op == Op::Add) {
-    llvm::SmallVector<std::pair<Ref, APInt>, MaxOperands> terms;
-    for (const Ref &e : rest) {
-      const Node *n = node(e);
-      const APInt *c = n && n->op == Op::Mul ? constant(n->b) : nullptr;
-      terms.push_back(c ? std::make_pair(n->a, *c) : std::make_pair(e, APInt(w, 1)));
-    }
-    std::stable_sort(terms.begin(), terms.end(),
-                     [&](const auto &x, const auto &y) { return rank(x.first) < rank(y.first); });
-    rest.clear();
-    for (size_t i = 0; i < terms.size();) {
-      APInt coef = terms[i].second;
-      size_t j = i + 1;
-      for (; j < terms.size() && terms[j].first == terms[i].first; ++j)
-        coef += terms[j].second;
-      if (coef.isOne())
-        rest.push_back(terms[i].first);
-      else if (!coef.isZero())
-        rest.push_back(make({Op::Mul, terms[i].first, bv(coef)}));
-      i = j;
-    }
-  }
+    if (const Node *n = node(rest[0]); n && (n->op == Op::Add || n->op == Op::Sub))
+      return linear({{rest[0], k}});
   if (op != Op::Add)
     std::stable_sort(rest.begin(), rest.end(),
                      [&](const Ref &x, const Ref &y) { return rank(x) < rank(y); });
@@ -517,6 +483,64 @@ Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
   return r;
 }
 
+// The sum of each term times its coefficient, as one linear form: Add and
+// Sub chains (up to MaxOperands operands) and products by a constant are
+// read back as terms and coefficients, equal terms merge (x + 2x is 3x,
+// x - x is 0), and the result is written with the positive terms first, in
+// rank order, then the negative ones subtracted, then the constant:
+// (p1 + p2) - n1 - n2 + c. Subtractions stay Sub nodes, which range, zero-bit
+// and overlap reasoning read, and which the solver gets as they are.
+Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work) {
+  constexpr unsigned MaxOperands = 16;
+  unsigned w = work[0].first.width();
+  APInt k(w, 0);
+  llvm::SmallVector<std::pair<Ref, APInt>, MaxOperands> terms;
+  unsigned expanded = 0;
+  while (!work.empty()) {
+    auto [e, coef] = work.pop_back_val();
+    if (const APInt *c = constant(e)) {
+      k += coef * *c;
+      continue;
+    }
+    const Node *n = node(e);
+    if (n && (n->op == Op::Add || n->op == Op::Sub) && ++expanded < MaxOperands) {
+      work.push_back({n->b, n->op == Op::Sub ? -coef : coef});
+      work.push_back({n->a, coef});
+      continue;
+    }
+    if (const APInt *c = n && n->op == Op::Mul ? constant(n->b) : nullptr) {
+      terms.push_back({n->a, coef * *c});
+      continue;
+    }
+    terms.push_back({e, coef});
+  }
+  std::stable_sort(terms.begin(), terms.end(),
+                   [&](const auto &x, const auto &y) { return rank(x.first) < rank(y.first); });
+  auto scaled = [&](const Ref &x, const APInt &c) {
+    return c.isOne() ? x : make({Op::Mul, x, bv(c)});
+  };
+  llvm::SmallVector<Ref, MaxOperands> plus, minus;
+  for (size_t i = 0; i < terms.size();) {
+    APInt coef = terms[i].second;
+    size_t j = i + 1;
+    for (; j < terms.size() && terms[j].first == terms[i].first; ++j)
+      coef += terms[j].second;
+    if (coef.isNegative() && !coef.isMinSignedValue())
+      minus.push_back(scaled(terms[i].first, -coef));
+    else if (!coef.isZero())
+      plus.push_back(scaled(terms[i].first, coef));
+    i = j;
+  }
+  Ref r = plus.empty() ? bv(k) : plus[0];
+  for (size_t i = 1; i < plus.size(); ++i)
+    r = make({Op::Add, r, plus[i]});
+  for (const Ref &m : minus)
+    r = make({Op::Sub, r, m});
+  if (!plus.empty() && !k.isZero())
+    r = make({Op::Add, r, bv(k)});
+  return r;
+}
+
 // a op b for a commutative op, its operands in rank order (a constant last).
 Ref Terms::ordered(Op op, const Ref &a, const Ref &b) {
   return rank(b) < rank(a) ? make({op, b, a}) : make({op, a, b});
@@ -528,8 +552,7 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
     return r;
   if (cb && cb->isZero()) return a;
   if (a == b) return bv(0, a.width());
-  // a - b is the linear form a + (-1)b, whose terms cancel and merge (chain).
-  return add(a, mul(b, bv(APInt::getAllOnes(a.width()))));
+  return linear({{a, APInt(a.width(), 1)}, {b, APInt::getAllOnes(a.width())}});
 }
 
 bool Terms::isAdd(const Ref &e, Ref &a, Ref &b) const {
@@ -1177,8 +1200,15 @@ bool Terms::arithmetic(const Ref &e) {
     const Node &n = entries[it->second].n;
     return n.op == Op::Select ? nullptr : &n;
   };
-  auto own = [](Op op) {
-    return op == Op::Mul || op == Op::UDiv || op == Op::SDiv || op == Op::URem || op == Op::SRem;
+  // A product by -1 or a power of two, and a quotient by a power of two,
+  // are a negation or a shift (build), not arithmetic the solver finds hard.
+  auto own = [this](const Node &n) {
+    const APInt *k = constant(n.b);
+    if (n.op == Op::Mul)
+      return !(k && (k->isAllOnes() || k->isPowerOf2()));
+    if (n.op == Op::UDiv)
+      return !(k && k->isPowerOf2());
+    return n.op == Op::SDiv || n.op == Op::URem || n.op == Op::SRem;
   };
   auto known = [&](const void *p) { return !inner(p) || arith.count(p); };
   auto value = [&](const void *p) { return inner(p) && arith.lookup(p); };
@@ -1192,7 +1222,7 @@ bool Terms::arithmetic(const Ref &e) {
     const Node &n = *inner(p);
     const void *kids[] = {n.a.id(), n.b.id(), n.c.id()};
     bool ready = true;
-    if (!own(n.op))
+    if (!own(n))
       for (const void *k : kids)
         if (k && !known(k)) {
           stack.push_back(k);
@@ -1201,7 +1231,7 @@ bool Terms::arithmetic(const Ref &e) {
     if (!ready)
       continue;
     stack.pop_back();
-    bool r = own(n.op);
+    bool r = own(n);
     for (const void *k : kids)
       r = r || (k && value(k));
     arith.try_emplace(p, r);
