@@ -1,3 +1,5 @@
+#include <limits.h>
+
 // Models of <math.h> classification functions, for calls that bypass the
 // macros (a call without <math.h> passes a double). C17 7.12.3.
 int isnan(double x) { return x != x; }
@@ -99,3 +101,299 @@ double acos(double x) {
 }
 float acosf(float x) { return (float)acos(x); }
 long double acosl(long double x) { return (double)acos(x); }
+
+// frexp splits x into m·2^e with 0.5 <= |m| < 1 (C17 7.12.6.4, F.10.3.4);
+// a zero, an infinity and a NaN come back as they are, with e = 0.
+double frexp(double x, int *e) {
+  union dbits {
+    double f;
+    unsigned long long i;
+  };
+  union dbits u;
+  u.f = x;
+  unsigned long long field = (u.i >> 52) & 0x7ff;
+
+  if (x == 0 || __builtin_isnan(x) || __builtin_isinf(x)) {
+    *e = 0;
+    return x;
+  }
+
+  int k = 0;
+  if (field == 0) {
+    u.f = x * 0x1p52;
+    field = (u.i >> 52) & 0x7ff;
+    k = -52;
+  }
+
+  *e = (int)field - 1022 + k;
+  u.i = (u.i & 0x8000000000000000ULL) | (u.i & 0x000FFFFFFFFFFFFFULL) |
+        ((unsigned long long)1022ULL << 52);
+  return u.f;
+}
+float frexpf(float x, int *e) {
+  union fbits {
+    float f;
+    unsigned i;
+  };
+  union fbits u;
+  u.f = x;
+  unsigned field = (u.i >> 23) & 0xff;
+
+  if (x == 0 || __builtin_isnan(x) || __builtin_isinf(x)) {
+    *e = 0;
+    return x;
+  }
+
+  int k = 0;
+  if (field == 0) {
+    u.f = x * 0x1p25f;
+    field = (u.i >> 23) & 0xff;
+    k = -25;
+  }
+
+  *e = (int)field - 126 + k;
+  u.i = (u.i & 0x80000000U) | (u.i & 0x007FFFFFU) | ((unsigned)126 << 23);
+  return u.f;
+}
+long double frexpl(long double x, int *e) {
+  union lbits {
+    long double f;
+    struct {
+      unsigned long long m;
+      unsigned short se;
+    } i;
+  };
+  union lbits u;
+  u.f = x;
+  unsigned field = u.i.se & 0x7fff;
+
+  if (x == 0 || __builtin_isnan(x) || __builtin_isinf(x)) {
+    *e = 0;
+    return x;
+  }
+
+  if (field == 0) {
+    u.f = x * 0x1p16383L;
+    field = u.i.se & 0x7fff;
+    *e = (int)field - 32765;
+    u.i.se = (unsigned short)((u.i.se & 0x8000) | 16382);
+    return u.f;
+  }
+
+  *e = (int)field - 16382;
+  u.i.se = (unsigned short)((u.i.se & 0x8000) | 16382);
+  return u.f;
+}
+
+// ilogb is x's unbiased exponent, a subnormal's as if normalised
+// (C17 7.12.6.5); FP_ILOGB0 and FP_ILOGBNAN are INT_MIN, as on glibc/x86.
+int ilogb(double x) {
+  union dbits {
+    double f;
+    unsigned long long i;
+  };
+  union dbits u;
+  u.f = x;
+  unsigned long long field = (u.i >> 52) & 0x7ff;
+
+  if (x == 0 || __builtin_isnan(x))
+    return INT_MIN;
+  if (field == 0x7ff)
+    return INT_MAX;
+
+  if (field == 0) {
+    u.f = x * 0x1p52;
+    field = (u.i >> 52) & 0x7ff;
+    return (int)field - 1023 - 52;
+  }
+
+  return (int)field - 1023;
+}
+int ilogbf(float x) {
+  union fbits {
+    float f;
+    unsigned i;
+  };
+  union fbits u;
+  u.f = x;
+  unsigned field = (u.i >> 23) & 0xff;
+
+  if (x == 0 || __builtin_isnan(x))
+    return INT_MIN;
+  if (field == 0xff)
+    return INT_MAX;
+
+  if (field == 0) {
+    u.f = x * 0x1p25f;
+    field = (u.i >> 23) & 0xff;
+    return (int)field - 127 - 25;
+  }
+
+  return (int)field - 127;
+}
+int ilogbl(long double x) {
+  union lbits {
+    long double f;
+    struct {
+      unsigned long long m;
+      unsigned short se;
+    } i;
+  };
+  union lbits u;
+  u.f = x;
+  unsigned field = u.i.se & 0x7fff;
+
+  if (x == 0 || __builtin_isnan(x))
+    return INT_MIN;
+  if (field == 0x7fff)
+    return INT_MAX;
+
+  if (field == 0) {
+    u.f = x * 0x1p64L;
+    field = u.i.se & 0x7fff;
+    return (int)field - 16383 - 64;
+  }
+
+  return (int)field - 16383;
+}
+
+// logb is the same exponent as a floating value (C17 7.12.6.11,
+// F.10.3.11): -inf for a zero, +inf for an infinity, a NaN as it is.
+double logb(double x) {
+  if (x == 0.0)
+    return -__builtin_inf();
+  if (__builtin_isinf(x))
+    return __builtin_inf();
+  if (__builtin_isnan(x))
+    return x;
+  return ilogb(x);
+}
+float logbf(float x) {
+  if (x == 0.0f)
+    return -__builtin_inf();
+  if (__builtin_isinf(x))
+    return __builtin_inf();
+  if (__builtin_isnan(x))
+    return x;
+  return ilogbf(x);
+}
+long double logbl(long double x) {
+  if (x == 0.0L)
+    return -__builtin_inf();
+  if (__builtin_isinf(x))
+    return __builtin_inf();
+  if (__builtin_isnan(x))
+    return x;
+  return (long double)ilogbl(x);
+}
+
+// scalbn is x·2^n correctly rounded (C17 7.12.6.13), as musl computes it:
+// at most two scalings that cannot round, then one exact power of two.
+double scalbn(double x, int n) {
+  double y = x;
+  if (n > 1023) {
+    y *= 0x1p1023;
+    n -= 1023;
+    if (n > 1023) {
+      y *= 0x1p1023;
+      n -= 1023;
+      if (n > 1023)
+        n = 1023;
+    }
+  } else if (n < -1022) {
+    y *= 0x1p-1022 * 0x1p53;
+    n += 1022 - 53;
+    if (n < -1022) {
+      y *= 0x1p-1022 * 0x1p53;
+      n += 1022 - 53;
+      if (n < -1022)
+        n = -1022;
+    }
+  }
+  union dbits {
+    double f;
+    unsigned long long i;
+  };
+  union dbits u;
+  u.i = (unsigned long long)(0x3ff + n) << 52;
+  return y * u.f;
+}
+float scalbnf(float x, int n) {
+  float y = x;
+  if (n > 127) {
+    y *= 0x1p127f;
+    n -= 127;
+    if (n > 127) {
+      y *= 0x1p127f;
+      n -= 127;
+      if (n > 127)
+        n = 127;
+    }
+  } else if (n < -126) {
+    y *= 0x1p-126f * 0x1p24f;
+    n += 126 - 24;
+    if (n < -126) {
+      y *= 0x1p-126f * 0x1p24f;
+      n += 126 - 24;
+      if (n < -126)
+        n = -126;
+    }
+  }
+  union fbits {
+    float f;
+    unsigned i;
+  };
+  union fbits u;
+  u.i = (unsigned)(0x7f + n) << 23;
+  return y * u.f;
+}
+long double scalbnl(long double x, int n) {
+  long double y = x;
+  if (n > 16383) {
+    y *= 0x1p16383L;
+    n -= 16383;
+    if (n > 16383) {
+      y *= 0x1p16383L;
+      n -= 16383;
+      if (n > 16383)
+        n = 16383;
+    }
+  } else if (n < -16382) {
+    y *= 0x1p-16382L * 0x1p113L;
+    n += 16382 - 113;
+    if (n < -16382) {
+      y *= 0x1p-16382L * 0x1p113L;
+      n += 16382 - 113;
+      if (n < -16382)
+        n = -16382;
+    }
+  }
+  union lbits {
+    long double f;
+    struct {
+      unsigned long long m;
+      unsigned short se;
+    } i;
+  };
+  union lbits u;
+  u.i.m = 1ULL << 63;
+  u.i.se = (unsigned short)(0x3fff + n);
+  return y * u.f;
+}
+
+// ldexp is scalbn (C17 7.12.6.6).
+double ldexp(double x, int n) { return scalbn(x, n); }
+float ldexpf(float x, int n) { return scalbnf(x, n); }
+long double ldexpl(long double x, int n) { return scalbnl(x, n); }
+
+// scalbln is scalbn with a long n (C17 7.12.6.13); clamping n changes
+// nothing, since 2^65536 overflows and 2^-65536 underflows every format.
+double scalbln(double x, long n) {
+  return scalbn(x, (int)(n > 65536 ? 65536 : n < -65536 ? -65536 : n));
+}
+float scalblnf(float x, long n) {
+  return scalbnf(x, (int)(n > 65536 ? 65536 : n < -65536 ? -65536 : n));
+}
+long double scalblnl(long double x, long n) {
+  return scalbnl(x, (int)(n > 65536 ? 65536 : n < -65536 ? -65536 : n));
+}
