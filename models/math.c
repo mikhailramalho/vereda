@@ -397,3 +397,82 @@ float scalblnf(float x, long n) {
 long double scalblnl(long double x, long n) {
   return scalbnl(x, (int)(n > 65536 ? 65536 : n < -65536 ? -65536 : n));
 }
+
+// remainder is x - n*y for n the integer nearest x/y, ties to even, which is
+// exact (C17 7.12.10.2, F.10.7.2); remquo also gives the low three bits of n
+// with the sign of x/y (7.12.10.3). From fmod's exact x - t*y, t truncated:
+// the low bits of t come from exact subtractions of 4|y|, 2|y| and |y| from
+// fmod(|x|, 8|y|), and r moves by |y| when more than half of |y| is left, or
+// exactly half and t is odd. The float forms compute in double, exactly.
+double remquo(double x, double y, int *q) {
+  *q = 0;
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  if (__builtin_isinf(x) || y == 0)
+    return __builtin_nan("");
+  if (__builtin_isinf(y))
+    return x;
+  double b = __builtin_fabs(y), a8 = __builtin_fabs(x);
+  if (!__builtin_isinf(8 * b))
+    a8 = __builtin_fmod(a8, 8 * b);
+  int n = 0;
+  if (a8 >= 4 * b) {
+    a8 -= 4 * b;
+    n += 4;
+  }
+  if (a8 >= 2 * b) {
+    a8 -= 2 * b;
+    n += 2;
+  }
+  if (a8 >= b)
+    n += 1;
+  double r = __builtin_fmod(x, y), a = __builtin_fabs(r);
+  if (a > b - a || (a == b - a && (n & 1))) {
+    r -= __builtin_copysign(b, r);
+    n += 1;
+  }
+  n &= 7;
+  *q = __builtin_signbit(x) != __builtin_signbit(y) ? -n : n;
+  return r;
+}
+float remquof(float x, float y, int *q) { return remquo(x, y, q); }
+long double remquol(long double x, long double y, int *q) {
+  *q = 0;
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  if (__builtin_isinf(x) || y == 0)
+    return __builtin_nanl("");
+  if (__builtin_isinf(y))
+    return x;
+  long double b = __builtin_fabsl(y), a8 = __builtin_fabsl(x);
+  if (!__builtin_isinf(8 * b))
+    a8 = __builtin_fmodl(a8, 8 * b);
+  int n = 0;
+  if (a8 >= 4 * b) {
+    a8 -= 4 * b;
+    n += 4;
+  }
+  if (a8 >= 2 * b) {
+    a8 -= 2 * b;
+    n += 2;
+  }
+  if (a8 >= b)
+    n += 1;
+  long double r = __builtin_fmodl(x, y), a = __builtin_fabsl(r);
+  if (a > b - a || (a == b - a && (n & 1))) {
+    r -= __builtin_copysignl(b, r);
+    n += 1;
+  }
+  n &= 7;
+  *q = __builtin_signbit(x) != __builtin_signbit(y) ? -n : n;
+  return r;
+}
+double remainder(double x, double y) {
+  int q;
+  return remquo(x, y, &q);
+}
+float remainderf(float x, float y) { return remainder(x, y); }
+long double remainderl(long double x, long double y) {
+  int q;
+  return remquol(x, y, &q);
+}
