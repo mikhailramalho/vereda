@@ -133,7 +133,10 @@ public:
   }
   Ref boolean(bool b);
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
-    return Ref(s.mkSymbol(name, sort));
+    Ref r(s.mkSymbol(name, sort));
+    if (!walkDone)
+      symbols.try_emplace(r.id(), static_cast<uint32_t>(symbols.size()));
+    return r;
   }
 
   Ref add(const Ref &a, const Ref &b);
@@ -369,6 +372,12 @@ private:
   camada::SMTExprRef build(const Node &n);
   // n's operation applied to other operands.
   Ref rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c);
+  // Normal forms for commutative operations (#535): a chain of Add, Mul,
+  // BVAnd, BVOr or BVXor in one shape, and the two operands of another in
+  // rank order.
+  Ref chain(Op op, const Ref &a, const Ref &b);
+  Ref ordered(Op op, const Ref &a, const Ref &b);
+  std::pair<unsigned, uint32_t> rank(const Ref &e) const;
   // def(index) of the lambda l, once per index.
   Ref reduce(const Ref &l, const Ref &index);
 
@@ -379,6 +388,9 @@ private:
   std::vector<MemoBucket> memoBuckets;
   uint32_t memoCount = 0;
   llvm::DenseMap<const void *, uint32_t> nodes;
+  // The symbols made during the walk, in order: with nodes, the order chain
+  // sorts operands in, the same on every run (ids are addresses).
+  llvm::DenseMap<const void *, uint32_t> symbols;
   // The constants' entries, which stay where they are, and each by value.
   std::deque<Term::Constant> constants;
   llvm::DenseMap<llvm::APInt, const Term::Constant *> bvs;

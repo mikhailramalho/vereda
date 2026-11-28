@@ -110,6 +110,7 @@ void Terms::releaseWalkTables() {
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
   decltype(nodes)().swap(nodes);
+  decltype(symbols)().swap(symbols);
   decltype(bvs)().swap(bvs);
   decltype(made)().swap(made);
   decltype(implied)().swap(implied);
@@ -386,7 +387,86 @@ Ref Terms::add(const Ref &a, const Ref &b) {
     return r;
   if (cb && cb->isZero()) return a;
   if (ca && ca->isZero()) return b;
-  return make({Op::Add, a, b});
+  return chain(Op::Add, a, b);
+}
+
+// Where e comes in the order normal forms sort operands in: symbols, then
+// nodes, each as made during the walk, so the same on every run (ids are
+// addresses); a term made outside the walk sorts last.
+std::pair<unsigned, uint32_t> Terms::rank(const Ref &e) const {
+  if (constant(e))
+    return {3, 0};
+  if (auto it = symbols.find(e.id()); it != symbols.end())
+    return {0, it->second};
+  if (auto it = nodes.find(e.id()); it != nodes.end())
+    return {1, it->second};
+  return {2, 0};
+}
+
+// a op b for a commutative, associative op (Add, Mul, BVAnd, BVOr, BVXor)
+// in one shape: the chain flattened (up to MaxOperands, past which the rest
+// stays one operand), its constants folded into one, the others sorted by
+// rank, then rebuilt left to right with the constant last, as udiv and urem
+// expect (x * c). Equal sums, products and masks then are one term, whatever
+// order and grouping the program wrote them in, and the solver need not
+// prove a bitvector product commutative, which bit-blasting makes hard
+// (#535). and and or drop repeated operands, xor drops pairs. Appending an
+// operand newer than the rest, as an accumulator does, reuses the chain
+// built so far and adds one node.
+Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
+  constexpr unsigned MaxOperands = 16;
+  unsigned w = a.width();
+  APInt k = op == Op::Mul ? APInt(w, 1) : op == Op::BVAnd ? APInt::getAllOnes(w) : APInt(w, 0);
+  const APInt identity = k;
+  llvm::SmallVector<Ref, MaxOperands> rest, work{b, a};
+  while (!work.empty()) {
+    Ref e = work.pop_back_val();
+    if (const APInt *c = constant(e)) {
+      switch (op) {
+      case Op::Add: k += *c; break;
+      case Op::Mul: k *= *c; break;
+      case Op::BVAnd: k &= *c; break;
+      case Op::BVOr: k |= *c; break;
+      default: k ^= *c; break;
+      }
+      continue;
+    }
+    const Node *n = node(e);
+    if (n && n->op == op && rest.size() + work.size() + 2 <= MaxOperands) {
+      work.push_back(n->b);
+      work.push_back(n->a);
+    } else {
+      rest.push_back(e);
+    }
+  }
+  if (((op == Op::Mul || op == Op::BVAnd) && k.isZero()) || (op == Op::BVOr && k.isAllOnes()))
+    return bv(k);
+  std::stable_sort(rest.begin(), rest.end(),
+                   [&](const Ref &x, const Ref &y) { return rank(x) < rank(y); });
+  if (op == Op::BVAnd || op == Op::BVOr) {
+    rest.erase(std::unique(rest.begin(), rest.end()), rest.end());
+  } else if (op == Op::BVXor) {
+    llvm::SmallVector<Ref, MaxOperands> odd;
+    for (const Ref &e : rest)
+      if (!odd.empty() && odd.back() == e)
+        odd.pop_back();
+      else
+        odd.push_back(e);
+    rest = std::move(odd);
+  }
+  if (rest.empty())
+    return bv(k);
+  Ref r = rest[0];
+  for (size_t i = 1; i < rest.size(); ++i)
+    r = make({op, r, rest[i]});
+  if (k != identity)
+    r = make({op, r, bv(k)});
+  return r;
+}
+
+// a op b for a commutative op, its operands in rank order (a constant last).
+Ref Terms::ordered(Op op, const Ref &a, const Ref &b) {
+  return rank(b) < rank(a) ? make({op, b, a}) : make({op, a, b});
 }
 
 Ref Terms::sub(const Ref &a, const Ref &b) {
@@ -394,6 +474,8 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
   if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return sub(x, y); }))
     return r;
   if (cb && cb->isZero()) return a;
+  // x - c is the sum x + (-c), so that its constant joins the chain's.
+  if (cb) return add(a, bv(-*cb));
   if (a == b) return bv(0, a.width());
   if (!ca && !cb) {
     const Node *x = node(a), *y = node(b);
@@ -471,7 +553,7 @@ Ref Terms::mul(const Ref &a, const Ref &b) {
   if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
   if (cb && cb->isOne()) return a;
   if (ca && ca->isOne()) return b;
-  return make({Op::Mul, a, b});
+  return chain(Op::Mul, a, b);
 }
 
 // Division by zero is left to the solver, whose semantics differ from APInt's.
@@ -528,7 +610,7 @@ Ref Terms::bvand(const Ref &a, const Ref &b) {
   if (cb && cb->isAllOnes()) return a;
   if (ca && ca->isAllOnes()) return b;
   if (a == b) return a;
-  return make({Op::BVAnd, a, b});
+  return chain(Op::BVAnd, a, b);
 }
 Ref Terms::bvor(const Ref &a, const Ref &b) {
   FOLD2(bv(*ca | *cb))
@@ -537,14 +619,14 @@ Ref Terms::bvor(const Ref &a, const Ref &b) {
   if (cb && cb->isZero()) return a;
   if (ca && ca->isZero()) return b;
   if (a == b) return a;
-  return make({Op::BVOr, a, b});
+  return chain(Op::BVOr, a, b);
 }
 Ref Terms::bvxor(const Ref &a, const Ref &b) {
   FOLD2(bv(*ca ^ *cb))
   if (cb && cb->isZero()) return a;
   if (ca && ca->isZero()) return b;
   if (a == b) return bv(0, a.width());
-  return make({Op::BVXor, a, b});
+  return chain(Op::BVXor, a, b);
 }
 Ref Terms::bvnot(const Ref &a) {
   if (const APInt *ca = constant(a)) return bv(~*ca);
@@ -669,7 +751,7 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
       return land(eq(extract(c, c.width() - 1, w), n->a), eq(extract(c, w - 1, 0), n->b));
     }
   }
-  return make({Op::Eq, a, b});
+  return ordered(Op::Eq, a, b);
 }
 
 Ref Terms::ult(const Ref &a, const Ref &b) {
@@ -788,12 +870,14 @@ Ref Terms::lxor(const Ref &a, const Ref &b) {
   if (ca) return ca->isOne() ? lnot(b) : b;
   if (cb) return cb->isOne() ? lnot(a) : a;
   if (a == b) return boolean(false);
-  return make({Op::Xor, a, b});
+  return ordered(Op::Xor, a, b);
 }
 
 Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
   if (isTrue(c) || a == b) return a;
   if (isFalse(c)) return b;
+  // One shape for a condition and its negation.
+  if (const Node *n = node(c); n && n->op == Op::Not) return ite(n->a, b, a);
   if (a.isBool()) {
     if (isTrue(a) && isFalse(b)) return c;
     if (isFalse(a) && isTrue(b)) return lnot(c);
@@ -811,12 +895,12 @@ Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
-  return make({Op::UAddO, a, b});
+  return ordered(Op::UAddO, a, b);
 }
 Ref Terms::saddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->sadd_ov(*cb, o), boolean(o)))
-  return make({Op::SAddO, a, b});
+  return ordered(Op::SAddO, a, b);
 }
 Ref Terms::usubo(const Ref &a, const Ref &b) {
   bool o;
@@ -831,12 +915,12 @@ Ref Terms::ssubo(const Ref &a, const Ref &b) {
 Ref Terms::umulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->umul_ov(*cb, o), boolean(o)))
-  return make({Op::UMulO, a, b});
+  return ordered(Op::UMulO, a, b);
 }
 Ref Terms::smulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->smul_ov(*cb, o), boolean(o)))
-  return make({Op::SMulO, a, b});
+  return ordered(Op::SMulO, a, b);
 }
 #undef FOLD2
 
