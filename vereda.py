@@ -159,6 +159,12 @@ def physical_lines(source, tmp):
     return copy, ["-fdebug-prefix-map=" + copy + "=" + source]
 
 
+def mentions(path, word):
+    """Whether the text of the file at path holds word."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return word in f.read()
+
+
 def compile_and_link(args, flags, inputs, tmp, run):
     """Compiles C with clang and Rust with rustc, and links several modules with
     llvm-link. Returns the IR file to verify, or None on failure."""
@@ -261,12 +267,17 @@ def main():
         entry, prop, required = read_property(args.property_file)
         sanitize.update(required)
         rest += ["--entry", entry, "--property", prop]
-        # As ESBMC's SV-COMP runs (esbmc-wrapper.py): no largest bound, so the
-        # time limit ends the run, and a step of 2. A step of 8 answered more
-        # of the tasks that stopped at bound 50 but skipped the small bounds
-        # where others fail (docs/survey/2026-11-24-k-step-2.md).
-        if "--incremental-bmc" in rest and not {"--max-k-step", "--unlimited-k-steps"} & set(rest):
-            rest += ["--unlimited-k-steps"] + ([] if "--k-step" in rest else ["--k-step", "2"])
+        # Incremental BMC is the binary's default unless a flag in off is
+        # given. Under it, as ESBMC's SV-COMP runs (esbmc-wrapper.py): no
+        # largest bound, so the time limit ends the run, and a step of 2. A
+        # step of 8 answered more of the tasks that stopped at bound 50 but
+        # skipped the small bounds where others fail
+        # (docs/survey/2026-11-24-k-step-2.md).
+        names = {a.partition("=")[0] for a in rest}
+        off = {"--no-incremental-bmc", "--unwind", "--unwindsetname"}
+        incremental = "--incremental-bmc" in names or not off & names
+        if incremental and not {"--max-k-step", "--unlimited-k-steps"} & names:
+            rest += ["--unlimited-k-steps"] + ([] if "--k-step" in names else ["--k-step", "2"])
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
         # Since clang 22, a trap's location is line 0 of an artificial
@@ -289,6 +300,13 @@ def main():
         return subprocess.call([binary, "--version"])
     if not inputs:
         fail("vereda.py: no input file (.c .i .rs .ll .bc)")
+    # A C source that sets the rounding mode is compiled with -frounding-math,
+    # so that clang keeps its floating-point operations as constrained
+    # intrinsics, which round as fesetround last set (models/fenv.c), instead
+    # of folding them to nearest. A plain text scan suffices: a source that
+    # only names fesetround loses some folding, nothing else.
+    if any(i.endswith((".c", ".i")) and mentions(i, "fesetround") for i in inputs):
+        flags.append("-frounding-math")
     if any(i.endswith(".rs") for i in inputs):
         if args.std is not None:
             fail("vereda.py: --std selects a C language standard and does not apply to Rust")
