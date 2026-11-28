@@ -337,8 +337,20 @@ camada::SMTExprRef Terms::build(const Node &n) {
   switch (n.op) {
   case Op::Add: return s.mkBVAdd(a, b);
   case Op::Sub: return s.mkBVSub(a, b);
-  case Op::Mul: return s.mkBVMul(a, b);
-  case Op::UDiv: return s.mkBVUDiv(a, b);
+  case Op::Mul:
+    // A product's constant is last (chain): by -1 is a negation, by a power
+    // of two a shift, as the program likely wrote them.
+    if (const APInt *k = constant(n.b)) {
+      if (k->isAllOnes())
+        return s.mkBVNeg(a);
+      if (k->isPowerOf2())
+        return s.mkBVShl(a, solverTerm(bv(k->logBase2(), k->getBitWidth())));
+    }
+    return s.mkBVMul(a, b);
+  case Op::UDiv:
+    if (const APInt *k = constant(n.b); k && k->isPowerOf2())
+      return s.mkBVLshr(a, solverTerm(bv(k->logBase2(), k->getBitWidth())));
+    return s.mkBVUDiv(a, b);
   case Op::SDiv: return s.mkBVSDiv(a, b);
   case Op::URem: return s.mkBVURem(a, b);
   case Op::SRem: return s.mkBVSRem(a, b);
@@ -441,8 +453,49 @@ Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
   }
   if (((op == Op::Mul || op == Op::BVAnd) && k.isZero()) || (op == Op::BVOr && k.isAllOnes()))
     return bv(k);
-  std::stable_sort(rest.begin(), rest.end(),
-                   [&](const Ref &x, const Ref &y) { return rank(x) < rank(y); });
+  // A constant times a sum distributes, so that sums are linear forms.
+  if (op == Op::Mul && rest.size() == 1 && !k.isOne())
+    if (const Node *n = node(rest[0]); n && n->op == Op::Add) {
+      Ref sum = bv(APInt(w, 0));
+      llvm::SmallVector<Ref, MaxOperands> terms{rest[0]};
+      while (!terms.empty()) {
+        Ref e = terms.pop_back_val();
+        if (const Node *m = node(e); m && m->op == Op::Add && terms.size() + 2 <= MaxOperands) {
+          terms.push_back(m->b);
+          terms.push_back(m->a);
+        } else {
+          sum = add(sum, mul(e, bv(k)));
+        }
+      }
+      return sum;
+    }
+  // A sum as a linear form: one coefficient per distinct operand, taken from
+  // a product's constant (x + 2x is 3x, x - x is 0).
+  if (op == Op::Add) {
+    llvm::SmallVector<std::pair<Ref, APInt>, MaxOperands> terms;
+    for (const Ref &e : rest) {
+      const Node *n = node(e);
+      const APInt *c = n && n->op == Op::Mul ? constant(n->b) : nullptr;
+      terms.push_back(c ? std::make_pair(n->a, *c) : std::make_pair(e, APInt(w, 1)));
+    }
+    std::stable_sort(terms.begin(), terms.end(),
+                     [&](const auto &x, const auto &y) { return rank(x.first) < rank(y.first); });
+    rest.clear();
+    for (size_t i = 0; i < terms.size();) {
+      APInt coef = terms[i].second;
+      size_t j = i + 1;
+      for (; j < terms.size() && terms[j].first == terms[i].first; ++j)
+        coef += terms[j].second;
+      if (coef.isOne())
+        rest.push_back(terms[i].first);
+      else if (!coef.isZero())
+        rest.push_back(make({Op::Mul, terms[i].first, bv(coef)}));
+      i = j;
+    }
+  }
+  if (op != Op::Add)
+    std::stable_sort(rest.begin(), rest.end(),
+                     [&](const Ref &x, const Ref &y) { return rank(x) < rank(y); });
   if (op == Op::BVAnd || op == Op::BVOr) {
     rest.erase(std::unique(rest.begin(), rest.end()), rest.end());
   } else if (op == Op::BVXor) {
@@ -474,42 +527,9 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
   if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return sub(x, y); }))
     return r;
   if (cb && cb->isZero()) return a;
-  // x - c is the sum x + (-c), so that its constant joins the chain's.
-  if (cb) return add(a, bv(-*cb));
   if (a == b) return bv(0, a.width());
-  if (!ca && !cb) {
-    const Node *x = node(a), *y = node(b);
-    if (x && x->op == Op::Sub && x->a == b)
-      return sub(bv(0, a.width()), x->b);
-    if (y && y->op == Op::Sub && y->a == a)
-      return y->b;
-    if (y && y->op == Op::Add) {
-      if (y->a == a) return sub(bv(0, a.width()), y->b);
-      if (y->b == a) return sub(bv(0, a.width()), y->a);
-    }
-    if (x && y && x->op == Op::Sub && y->op == Op::Sub && x->a == y->a)
-      return sub(y->b, x->b);
-    if (x && y && x->op == Op::Add && y->op == Op::Add) {
-      if (x->a == y->a) return sub(x->b, y->b);
-      if (x->a == y->b) return sub(x->b, y->a);
-      if (x->b == y->a) return sub(x->a, y->b);
-      if (x->b == y->b) return sub(x->a, y->a);
-    }
-  }
-  unsigned budget = 32;
-  if (Ref r = cancel(a, b, budget)) return r;
-  return make({Op::Sub, a, b});
-}
-
-Ref Terms::cancel(const Ref &sum, const Ref &part, unsigned &budget) {
-  if (sum == part) return bv(0, sum.width());
-  if (!budget) return {};
-  --budget;
-  if (const Node *n = node(sum); n && n->op == Op::Add) {
-    if (Ref r = cancel(n->a, part, budget)) return add(r, n->b);
-    if (Ref r = cancel(n->b, part, budget)) return add(n->a, r);
-  }
-  return {};
+  // a - b is the linear form a + (-1)b, whose terms cancel and merge (chain).
+  return add(a, mul(b, bv(APInt::getAllOnes(a.width()))));
 }
 
 bool Terms::isAdd(const Ref &e, Ref &a, Ref &b) const {
@@ -560,6 +580,14 @@ Ref Terms::mul(const Ref &a, const Ref &b) {
 Ref Terms::udiv(const Ref &a, const Ref &b) {
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb && !cb->isZero()) return bv(ca->udiv(*cb));
+  if (cb && cb->isOne()) return a;
+  // x / c1 / c2 is x / (c1 c2), and 0 when c1 c2 is past every x.
+  if (const Node *n = node(a); n && n->op == Op::UDiv && cb && !cb->isZero())
+    if (const APInt *c = constant(n->b); c && !c->isZero()) {
+      bool overflow;
+      APInt k = c->umul_ov(*cb, overflow);
+      return overflow ? bv(0, a.width()) : udiv(n->a, bv(k));
+    }
   // x * c / c is x when x * c does not wrap.
   if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
     if (const APInt *c = constant(n->b); c && *c == *cb)
@@ -569,6 +597,16 @@ Ref Terms::udiv(const Ref &a, const Ref &b) {
 Ref Terms::sdiv(const Ref &a, const Ref &b) {
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb && !cb->isZero()) return bv(ca->sdiv(*cb));
+  if (cb && cb->isOne()) return a;
+  // x / c1 / c2 is x / (c1 c2) for positive divisors whose product fits;
+  // not for a negative one, as INT_MIN / -1 wraps.
+  if (const Node *n = node(a); n && n->op == Op::SDiv && cb && cb->isStrictlyPositive())
+    if (const APInt *c = constant(n->b); c && c->isStrictlyPositive()) {
+      bool overflow;
+      APInt k = c->smul_ov(*cb, overflow);
+      if (!overflow)
+        return sdiv(n->a, bv(k));
+    }
   return make({Op::SDiv, a, b});
 }
 Ref Terms::urem(const Ref &a, const Ref &b) {
@@ -577,11 +615,20 @@ Ref Terms::urem(const Ref &a, const Ref &b) {
   if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
     if (const APInt *c = constant(n->b); c && *c == *cb)
       return bv(0, a.width());
+  // x % c1 % c2 is x % c2 when c2 divides c1.
+  if (const Node *n = node(a); n && n->op == Op::URem && cb && !cb->isZero())
+    if (const APInt *c = constant(n->b); c && !c->isZero() && c->urem(*cb).isZero())
+      return urem(n->a, b);
   return make({Op::URem, a, b});
 }
 Ref Terms::srem(const Ref &a, const Ref &b) {
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb && !cb->isZero()) return bv(ca->srem(*cb));
+  // x % c1 % c2 is x % c2 when c2 divides c1, both positive: each result has
+  // x's sign and the same residue.
+  if (const Node *n = node(a); n && n->op == Op::SRem && cb && cb->isStrictlyPositive())
+    if (const APInt *c = constant(n->b); c && c->isStrictlyPositive() && c->srem(*cb).isZero())
+      return srem(n->a, b);
   return make({Op::SRem, a, b});
 }
 
@@ -589,11 +636,15 @@ Ref Terms::srem(const Ref &a, const Ref &b) {
 Ref Terms::shl(const Ref &a, const Ref &b) {
   FOLD2(bv(ca->shl(*cb)))
   if (cb && cb->isZero()) return a;
+  // x << c is the product x 2^c (the solver gets the shift back, build).
+  if (cb) return cb->uge(a.width()) ? bv(0, a.width()) : mul(a, bv(APInt::getOneBitSet(a.width(), cb->getZExtValue())));
   return make({Op::Shl, a, b});
 }
 Ref Terms::lshr(const Ref &a, const Ref &b) {
   FOLD2(bv(ca->lshr(*cb)))
   if (cb && cb->isZero()) return a;
+  // x >> c is the quotient x / 2^c (the solver gets the shift back, build).
+  if (cb) return cb->uge(a.width()) ? bv(0, a.width()) : udiv(a, bv(APInt::getOneBitSet(a.width(), cb->getZExtValue())));
   return make({Op::LShr, a, b});
 }
 Ref Terms::ashr(const Ref &a, const Ref &b) {

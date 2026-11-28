@@ -346,7 +346,6 @@ private:
   void memoInsert(uint32_t idx, uint32_t h);
 
   const Node *node(const Ref &e) const;
-  Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
   // Whether c (1) or its negation (-1) is a conjunct of g, found going up
   // g's left spine of ands for a bounded number of steps; 0 when neither is.

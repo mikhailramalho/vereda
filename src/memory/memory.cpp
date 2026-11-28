@@ -275,7 +275,8 @@ Term Memory::equal(Term p, Term q) {
 std::optional<uint64_t> Memory::directBase(Term a, unsigned depth) const {
   if (auto it = baseToObj.find(a.id()); it != baseToObj.end())
     return objects[it->second].exposed ? std::optional<uint64_t>(it->second) : std::nullopt;
-  if (depth >= 4)
+  // Sums are chains of up to 16 operands, the oldest (a base) deepest.
+  if (depth >= 16)
     return std::nullopt;
   Term x, y;
   if (t.isAdd(a, x, y)) {
