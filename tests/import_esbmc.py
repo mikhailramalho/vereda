@@ -749,6 +749,8 @@ SKIPPED_TESTS = {
 LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, past "
                            "incremental BMC's largest bound, so it runs with --no-incremental-bmc")
 PRESERVED_TESTS = {
+    "csmith/csmith04": "retains the imported assume-at-bound run rather than summarising past its CRC loop",
+    "csmith/csmith07": "its imported failure is the CRC-table unwinding check, disabled by summaries",
     "esbmc/github_7597-chain-bound": LOOP_PAST_LARGEST_BOUND,
     "esbmc/github_7597-chain-bound_fail": LOOP_PAST_LARGEST_BOUND,
     "esbmc/github_7597-chain-dropped": LOOP_PAST_LARGEST_BOUND,

@@ -22,6 +22,24 @@ const Summary *Loops::summary(const Loop *l) {
   return it->second ? &*it->second : nullptr;
 }
 
+const SCEV *Loops::evolution(Value *v, const Loop *l) {
+  const SCEV *e = se.getSCEV(v);
+  if (!summary(l) || cache.find(l)->second->recurrences.empty())
+    return e;
+  return SCEVParameterRewriter::rewrite(e, se, cache.find(l)->second->recurrences);
+}
+
+// Fold completed inner loops, including recurrences recovered for their
+// accumulators, before deriving the enclosing loop's update.
+const SCEV *Loops::atScope(Value *v, const Loop *l) {
+  const SCEV *e = se.getSCEV(v);
+  for (const Loop *sub : l->getSubLoops()) {
+    if (summary(sub) && !cache.find(sub)->second->recurrences.empty())
+      e = SCEVParameterRewriter::rewrite(e, se, cache.find(sub)->second->recurrences);
+  }
+  return se.getSCEVAtScope(e, l);
+}
+
 // The walker encodes floats with the solver's own terms, which a summary
 // cannot rewrite for another index.
 static bool floating(const Instruction &inst) {
@@ -162,8 +180,7 @@ bool Loops::countsOnly(const Loop *l) {
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
-  if (threads || (!l->isInnermost() && !countsOnly(l)) || !l->getLoopPreheader() ||
-      !l->getLoopLatch() || !br ||
+  if (threads || !l->getLoopPreheader() || !l->getLoopLatch() || !br ||
       l->contains(br->getSuccessor(0)) == l->contains(br->getSuccessor(1)))
     return std::nullopt;
   Summary sum;
@@ -183,6 +200,14 @@ std::optional<Summary> Loops::match(const Loop *l) {
           return std::nullopt;
         sum.store = st;
       }
+  if (!l->isInnermost() && !countsOnly(l)) {
+    // Capture one dynamic store, not repeated writes inside an inner loop.
+    if (!sum.store || any_of(l->getSubLoops(), [&](const Loop *sub) {
+          return sub->contains(sum.store->getParent());
+        }))
+      return std::nullopt;
+    sum.boundedInner = true;
+  }
   const Value *object = nullptr;
   uint64_t size = 0;
   if (sum.store) {
@@ -242,6 +267,22 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
     return std::nullopt;
+  if (!l->isInnermost())
+    for (PHINode &phi : header->phis()) {
+      if (!phi.getType()->isIntegerTy())
+        continue;
+      auto *unknown = dyn_cast<SCEVUnknown>(se.getSCEV(&phi));
+      if (!unknown || unknown->getValue() != &phi)
+        continue;
+      const SCEV *next = atScope(phi.getIncomingValueForBlock(l->getLoopLatch()), l);
+      const SCEV *step = se.getMinusSCEV(next, unknown);
+      // Cancellation must remove every dependency on this iteration's state.
+      // The recurrence is bitvector addition, without a no-wrap assumption.
+      if (se.isLoopInvariant(step, l))
+        sum.recurrences[&phi] = se.getAddRecExpr(
+            se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())), step, l,
+            SCEV::FlagAnyWrap);
+    }
   return sum;
 }
 
