@@ -923,6 +923,9 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
       return land(eq(extract(c, c.width() - 1, w), n->a), eq(extract(c, w - 1, 0), n->b));
     }
   }
+  if (!a.isBool())
+    if (Ref r = pushed(Op::Eq, a, b))
+      return r;
   return ordered(Op::Eq, a, b);
 }
 
@@ -935,6 +938,7 @@ Ref Terms::ult(const Ref &a, const Ref &b) {
   // ule, slt and sle: x >= g with g a global still zero when loaded is true.
   if ((cb && cb->isZero()) || (ca && ca->isAllOnes())) return boolean(false);
   if (int o = order(a, b, false, false); o >= 0) return boolean(o);
+  if (Ref r = pushed(Op::Ult, a, b)) return r;
   return make({Op::Ult, a, b});
 }
 Ref Terms::ule(const Ref &a, const Ref &b) {
@@ -944,6 +948,7 @@ Ref Terms::ule(const Ref &a, const Ref &b) {
   if (a == b) return boolean(true);
   if ((ca && ca->isZero()) || (cb && cb->isAllOnes())) return boolean(true);
   if (int o = order(a, b, true, false); o >= 0) return boolean(o);
+  if (Ref r = pushed(Op::Ule, a, b)) return r;
   return make({Op::Ule, a, b});
 }
 Ref Terms::slt(const Ref &a, const Ref &b) {
@@ -953,6 +958,7 @@ Ref Terms::slt(const Ref &a, const Ref &b) {
   if (a == b) return boolean(false);
   if ((cb && cb->isMinSignedValue()) || (ca && ca->isMaxSignedValue())) return boolean(false);
   if (int o = order(a, b, false, true); o >= 0) return boolean(o);
+  if (Ref r = pushed(Op::Slt, a, b)) return r;
   return make({Op::Slt, a, b});
 }
 Ref Terms::sle(const Ref &a, const Ref &b) {
@@ -962,6 +968,7 @@ Ref Terms::sle(const Ref &a, const Ref &b) {
   if (a == b) return boolean(true);
   if ((ca && ca->isMinSignedValue()) || (cb && cb->isMaxSignedValue())) return boolean(true);
   if (int o = order(a, b, true, true); o >= 0) return boolean(o);
+  if (Ref r = pushed(Op::Sle, a, b)) return r;
   return make({Op::Sle, a, b});
 }
 
@@ -1060,6 +1067,13 @@ Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
   if (n && n->op == Op::Ite && n->c == b) return ite(land(c, n->a), n->b, b);
   n = node(b);
   if (n && n->op == Op::Ite && n->c == a) return ite(land(lnot(c), n->a), n->b, a);
+  // Each arm as its side of the condition sees it: given 0 < m, the arm
+  // ite(m < 0, 0, m) is m (given).
+  if (!a.isBool()) {
+    Ref p = given(a, c, true), q = given(b, c, false);
+    if (p != a || q != b)
+      return ite(c, p, q);
+  }
   // A condition and its negation with the arms swapped are one term (shaped).
   const Node *nc = node(c);
   if (nc && nc->op == Op::Not)
@@ -1775,8 +1789,13 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
   case Op::SSubO:
   case Op::UMulO:
   case Op::SMulO:
-    if (int d = decided(x, known); d >= 0)
+    if (int d = decided(x, known); d >= 0) {
       r = boolean(d);
+    } else {
+      auto [p, q] = go2(a, b);
+      if (p != a || q != b)
+        r = rebuild(*n, p, q, c);
+    }
     break;
   case Op::Not: r = lnot(go(a)); break;
   case Op::And: {
@@ -1825,17 +1844,63 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = select(arr, b);
     break;
   }
-  default: break;
+  case Op::Store: break;
+  default: { // arithmetic: its operands rebuilt, so that an ite inside folds
+    auto [p, q] = b ? go2(a, b) : std::make_pair(go(a), b);
+    if (p != a || q != b)
+      r = rebuild(*n, p, q, c);
+    break;
+  }
   }
   memo[x.id()] = r;
   return r;
 }
 
-Ref Terms::assuming(const Ref &e, Known known) {
+Ref Terms::assuming(const Ref &e, Known known, unsigned budget) {
   llvm::DenseMap<const void *, Ref> memo;
-  unsigned budget = 256;
   clearScratch(); // known stays as it is through the walk
-  return assumed(e, known, memo, budget);
+  bool outer = inAssuming;
+  inAssuming = true;
+  Ref r = assumed(e, known, memo, budget);
+  inAssuming = outer;
+  return r;
+}
+
+Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
+  if (inAssuming || constant(e) || !e.isBV())
+    return e;
+  llvm::SmallDenseMap<const void *, Bounds, 4> got;
+  auto none = [](const Ref &) -> std::optional<Bounds> { return std::nullopt; };
+  inAssuming = true; // narrow's range queries, too
+  narrow(cond, holds, none, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
+  inAssuming = false;
+  if (got.empty())
+    return e;
+  auto known = [&](const Ref &x) -> std::optional<Bounds> {
+    auto it = got.find(x.id());
+    return it == got.end() ? std::nullopt : std::optional<Bounds>(it->second);
+  };
+  return assuming(e, known, 64);
+}
+
+Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {
+  if (inAssuming)
+    return {};
+  const Node *na = node(a), *nb = node(b);
+  bool left = na && na->op == Op::Ite && !(constant(na->b) && constant(na->c));
+  bool right = nb && nb->op == Op::Ite && !(constant(nb->b) && constant(nb->c));
+  if (left == right) // neither, or both: which condition is not clear
+    return {};
+  const Node &n = left ? *na : *nb;
+  const Ref &s = left ? b : a;
+  Ref yes = given(s, n.a, true), no = given(s, n.a, false);
+  if (yes == s && no == s)
+    return {};
+  Node cmp{op};
+  auto build = [&](const Ref &side, const Ref &arm) {
+    return left ? rebuild(cmp, arm, side, Ref()) : rebuild(cmp, side, arm, Ref());
+  };
+  return ite(n.a, build(yes, n.b), build(no, n.c));
 }
 
 unsigned Terms::zeros(const Ref &e) {

@@ -939,7 +939,9 @@ void Encoder::encode(Instruction &inst) {
   } else {
     throw Unsupported(std::string("instruction ") + inst.getOpcodeName());
   }
-  bind(&inst, r);
+  // Every value as the path sees it: what its branches bound settles
+  // comparisons and ites inside it (Terms::assuming).
+  bind(&inst, assuming(r));
 }
 
 bool Encoder::fpIntrinsic(CallBase &c) {
