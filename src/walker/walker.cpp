@@ -1020,6 +1020,9 @@ private:
   static constexpr uint64_t UnrolledChecks = 256;
 
   bool summarise(Frame &frame, FunctionInfo &fi, Loop *l) {
+    // A transition requested inside l must still be visited.
+    if (iterated && l->contains(iterated))
+      return false;
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
     analysis::Loops &loops = loopsFor(fi, *header->getParent());
@@ -1029,6 +1032,31 @@ private:
         (found->nondet && opts.witness))
       return false;
     analysis::Summary sum = *found;
+    if (sum.boundedInner) {
+      SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
+      while (!nested.empty()) {
+        Loop *sub = nested.pop_back_val();
+        uint64_t work = 0, be = boundedBackedges(fi, sub, UnrolledChecks, work);
+        if (!be)
+          return false;
+        // The iteration we summarise must reach its store: a cut inner loop
+        // would otherwise leave an unwritten array at the outer loop's exit.
+        std::optional<int> pragma;
+        if (opts.pragmaBounds) {
+          pragma = getOptionalIntLoopAttribute(sub, "llvm.loop.unroll.count");
+          if (!pragma && getBooleanLoopAttribute(sub, "llvm.loop.unroll.enable"))
+            pragma = 0;
+        }
+        auto set = opts.loopBounds.find(
+            {header->getParent()->getName().str(), fi.loopNumber.lookup(sub)});
+        unsigned limit = pragma                         ? *pragma
+                         : set != opts.loopBounds.end() ? set->second
+                                                        : opts.unwind;
+        if (limit && be >= limit)
+          return false;
+        nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
+      }
+    }
     ScalarEvolution &se = loops.scev();
     // SCEV sees through the LCSSA phi that carries a value out of an
     // earlier loop, to an AddRec of that loop or a value in it: the phi's
@@ -1068,7 +1096,8 @@ private:
     SmallVector<Term, 2> first;
     SmallVector<std::pair<Value *, Term>, 4> last;
     auto at = [&](Value *v, const Term &n) {
-      return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n) : Term();
+      return se.isSCEVable(v->getType()) ? evaluate(frame, fi, loops.evolution(v, l), l, n)
+                                      : Term();
     };
     for (PHINode &phi : header->phis()) {
       if (walk)
