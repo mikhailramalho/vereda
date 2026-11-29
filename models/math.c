@@ -519,6 +519,7 @@ float nexttowardf(float x, long double y) {
   return x == y ? y : stepf(x, x < y);
 }
 long double nexttowardl(long double x, long double y) { return nextafterl(x, y); }
+
 // cbrt is the real cube root (C17 7.12.7.1, F.10.4.1): x scaled by a power
 // of 8 into [1, 8), seven Newton steps in long double, then scaled back
 // exactly; zeros, infinities and NaN come back as they are. cbrtf computes
@@ -603,3 +604,98 @@ long double hypotl(long double x, long double y) {
   else if (a < 0x1p-9000L) { a *= 0x1p9000L; b *= 0x1p9000L; s = 0x1p-9000L; }
   return s * __builtin_sqrtl(a * a + b * b);
 }
+
+// pow (C17 7.12.7.4) gives the special values of F.10.4.4. For an integer y
+// below 2^32 it squares and multiplies x over y's bits, left to right: every
+// intermediate is x^k for some k <= |y|, so the result is exact whenever x^y
+// is representable; otherwise the error grows with |y| (some 20 ulp at |y| =
+// 100, far more for x near 1). A normal power of two goes through scalbn, so
+// it is correctly rounded for any integer y (a subnormal one is exact
+// through the steps). A non-integer y, or an integer |y| >= 2^32, gives only
+// a nondet result bounded by 1 on the side x and y select, and a negative y
+// whose positive power overflows a nondet value below the smallest normal
+// one. The steps are written out, not looped, so that no unwinding bound
+// cuts them. powf computes in double, powl the same in long double.
+double __VERIFIER_nondet_double(void);
+long double __VERIFIER_nondet_long_double(void);
+void __VERIFIER_assume(int);
+static double between(double lo, double hi) {
+  double r = __VERIFIER_nondet_double();
+  __VERIFIER_assume(r >= lo && r <= hi);
+  return r;
+}
+static long double betweenl(long double lo, long double hi) {
+  long double r = __VERIFIER_nondet_long_double();
+  __VERIFIER_assume(r >= lo && r <= hi);
+  return r;
+}
+#define POW_STEP(i)                                                            \
+  p *= p;                                                                      \
+  if (n >> (i) & 1)                                                            \
+    p = n >> (i) >> 1 ? p * x : x;
+#define POW_STEP8(i)                                                           \
+  POW_STEP(i + 7) POW_STEP(i + 6) POW_STEP(i + 5) POW_STEP(i + 4)              \
+  POW_STEP(i + 3) POW_STEP(i + 2) POW_STEP(i + 1) POW_STEP(i)
+double pow(double x, double y) {
+  if (y == 0 || x == 1)
+    return 1;
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  double ax = __builtin_fabs(x), ay = __builtin_fabs(y), r;
+  if (__builtin_isinf(y))
+    return ax == 1 ? 1 : (ax > 1) == (y > 0) ? __builtin_inf() : 0;
+  int integer = __builtin_trunc(y) == y;
+  int odd = integer && ay < 0x1p53 && ((unsigned long long)ay & 1);
+  union dbits u = {ax};
+  if (ax == 0 || __builtin_isinf(x)) {
+    r = (ax == 0) == (y < 0) ? __builtin_inf() : 0;
+  } else if (!integer) {
+    if (x < 0)
+      return __builtin_nan("");
+    r = (ax > 1) == (y > 0) ? between(1, __builtin_inf()) : between(0, 1);
+  } else if (u.i << 12 == 0) {
+    int e = (int)(u.i >> 52) - 1023;
+    r = scalbn(1, e * (int)(ay < 4096 ? y : y < 0 ? -4096 : 4096));
+  } else if (ay >= 0x1p32) {
+    r = (ax > 1) == (y > 0) ? between(1, __builtin_inf()) : between(0, 1);
+  } else {
+    unsigned n = ay;
+    double p = 1;
+    POW_STEP8(24) POW_STEP8(16) POW_STEP8(8) POW_STEP8(0)
+    r = y >= 0 ? p : __builtin_isinf(p) ? between(0, 0x1p-1022) : 1 / p;
+  }
+  return odd ? __builtin_copysign(r, x) : r;
+}
+float powf(float x, float y) { return pow(x, y); }
+long double powl(long double x, long double y) {
+  if (y == 0 || x == 1)
+    return 1;
+  if (__builtin_isnan(x) || __builtin_isnan(y))
+    return x + y;
+  long double ax = __builtin_fabsl(x), ay = __builtin_fabsl(y), r;
+  if (__builtin_isinf(y))
+    return ax == 1 ? 1 : (ax > 1) == (y > 0) ? __builtin_infl() : 0;
+  int integer = __builtin_truncl(y) == y;
+  int odd = integer && ay < 0x1p64L && ((unsigned long long)ay & 1);
+  union lbits u = {ax};
+  if (ax == 0 || __builtin_isinf(x)) {
+    r = (ax == 0) == (y < 0) ? __builtin_infl() : 0;
+  } else if (!integer) {
+    if (x < 0)
+      return __builtin_nanl("");
+    r = (ax > 1) == (y > 0) ? betweenl(1, __builtin_infl()) : betweenl(0, 1);
+  } else if (u.i.m << 1 == 0) {
+    int e = (u.i.se & 0x7fff) - 16383;
+    r = scalbnl(1, e * (int)(ay < 32768 ? y : y < 0 ? -32768 : 32768));
+  } else if (ay >= 0x1p32L) {
+    r = (ax > 1) == (y > 0) ? betweenl(1, __builtin_infl()) : betweenl(0, 1);
+  } else {
+    unsigned n = ay;
+    long double p = 1;
+    POW_STEP8(24) POW_STEP8(16) POW_STEP8(8) POW_STEP8(0)
+    r = y >= 0 ? p : __builtin_isinf(p) ? betweenl(0, 0x1p-16382L) : 1 / p;
+  }
+  return odd ? __builtin_copysignl(r, x) : r;
+}
+#undef POW_STEP8
+#undef POW_STEP
