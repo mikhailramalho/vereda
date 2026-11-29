@@ -77,6 +77,11 @@ public:
   size_t size() const { return steps.size(); }
   void truncate(size_t n) { steps.resize(n); }
   bool empty() const { return steps.empty(); }
+  // Drop the deduplication tables used only while adding steps.
+  void releaseInternTables() {
+    decltype(locIds)().swap(locIds);
+    textIds = {};
+  }
 
 private:
   struct LocEq {
