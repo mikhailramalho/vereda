@@ -98,5 +98,4 @@ int main(void) {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/union-ptr-arith-bug
-// RUN: --unwind 5
 // EXPECT: ^VERIFICATION SUCCESSFUL$

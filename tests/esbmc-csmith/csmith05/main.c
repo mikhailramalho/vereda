@@ -149,7 +149,7 @@ FYI: the random generator makes assumptions about the integer size. See platform
 
 // Imported from ESBMC regression/csmith/csmith05
 // Needs: --enable-core-dump --interval-analysis --print-stack-traces --i386-linux --termination --no-library --max-inductive-step 2
-// RUN: --no-unwinding-assertions --unwind 15 --enable-core-dump --interval-analysis --print-stack-traces --i386-linux --termination --no-library --max-inductive-step 2
+// RUN: --enable-core-dump --interval-analysis --print-stack-traces --i386-linux --termination --no-library --max-inductive-step 2
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

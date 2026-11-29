@@ -182,5 +182,5 @@ ERROR : __VERIFIER_error();
 return ;
 }
 // Imported from ESBMC regression/esbmc/00_aiob_4_true-unreach-call
-// RUN: --solver z3 --ub-pointer-check=false --error-label ERROR --unwind 48
+// RUN: --solver z3 --ub-pointer-check=false --error-label ERROR
 // EXPECT: ^VERIFICATION SUCCESSFUL$

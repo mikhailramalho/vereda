@@ -22,7 +22,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/pointer_repr_struct_byte_big_endian
 // Needs: --big-endian
-// RUN: --unwind 2 --big-endian
+// RUN: --big-endian
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

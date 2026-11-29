@@ -27,7 +27,6 @@ assert(trans_preds(_-1, p(_,data(G,L1,_)), p(_,data(GP,L1P,_)), [G-GP=<0])),
 assert(trans_preds(_-2, p(_,data(G,_,L2)), p(_,data(GP,_,L2P)), [G-GP=<0])).
 */
 // Imported from ESBMC regression/esbmc-unix2/11_scale1
-// RUN: --unwind 10 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

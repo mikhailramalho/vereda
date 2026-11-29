@@ -16,7 +16,6 @@ int main() {
 } 
 
 // Imported from ESBMC regression/esbmc-unix2/11_spin2003
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

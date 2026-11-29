@@ -11,7 +11,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10991_bounds_fail
-// RUN: --unwind 2
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: memset length exceeds object bounds$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$

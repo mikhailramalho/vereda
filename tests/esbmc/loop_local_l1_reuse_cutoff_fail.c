@@ -21,6 +21,9 @@ int main()
   return g(2);
 }
 // Imported from ESBMC regression/esbmc/loop_local_l1_reuse_cutoff_fail
-// RUN: --unwind 1 --unwindsetname g:0:3 --multi-property
+// RUN: --multi-property
 // EXPECT: FAILED +\[g\.assertion\.2\]
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: FAILED +\[g\.assertion\.2\]
+// MODE: FUTURE
+// Vereda: verdict FAILED

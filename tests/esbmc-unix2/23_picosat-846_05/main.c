@@ -94,8 +94,7 @@ for(counter=0; counter<argc; counter++)
   return res;
 }
 // Imported from ESBMC regression/esbmc-unix2/23_picosat-846_05
-// Needs: --partial-loops
-// RUN: app.c picosat.c --unwind 1 --partial-loops --entry picosat_add -m32
+// RUN: app.c picosat.c --entry picosat_add -m32
 // FILES: app.c picosat.c
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

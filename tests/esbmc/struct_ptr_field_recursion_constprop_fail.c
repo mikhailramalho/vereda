@@ -30,5 +30,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/struct_ptr_field_recursion_constprop_fail
-// RUN: --unwind 2
-// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Without a bound it is safe: ESBMC (incremental BMC and k-induction) and Vereda agree; its imported failure was only ESBMC's bound.

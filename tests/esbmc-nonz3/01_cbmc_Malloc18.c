@@ -54,5 +54,4 @@ int main(void) {
 }
 
 // Imported from ESBMC regression/nonz3/01_cbmc_Malloc18
-// RUN: --unwind 3
 // EXPECT: ^VERIFICATION FAILED$

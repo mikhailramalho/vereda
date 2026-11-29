@@ -35,5 +35,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/struct_ptr_field_recursion_constprop
-// RUN: --unwind 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$

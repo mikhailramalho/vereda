@@ -15,5 +15,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/loop_simplify_erase_unsound_nonterminating
-// RUN: --unwind 5 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

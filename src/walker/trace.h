@@ -23,6 +23,8 @@ struct Step {
   bool isFloat = false; // a half, float, double, x86 long double or fp128,
                         // printed from its bits
   bool isPointer = false; // an object id above an offset (Trace::pointerBits)
+  bool isArtificial = false; // a variable the compiler made (a VLA's length):
+                             // its value sizes a VLA's indices, but it is no state
   // Interned indices into Trace's location and string tables: a long unrolled
   // loop repeats the same few source locations and variable names hundreds of
   // thousands of times.
@@ -73,17 +75,19 @@ public:
   void add(Step::Kind kind, encode::Term guard, uint32_t locId, uint32_t textId,
            encode::Term value = {}, bool isUnsigned = false, unsigned check = 0,
            const llvm::DIType *type = nullptr, encode::Term offset = {}, bool isFloat = false,
-           bool isPointer = false, const llvm::DIType *valueType = nullptr, uint64_t size = 0) {
-    steps.push_back({kind, isUnsigned, isFloat, isPointer, locId, textId, check, guard, value,
-                     type, offset, valueType, size});
+           bool isPointer = false, bool isArtificial = false,
+           const llvm::DIType *valueType = nullptr, uint64_t size = 0) {
+    steps.push_back({kind, isUnsigned, isFloat, isPointer, isArtificial, locId, textId, check, guard,
+                     value, type, offset, valueType, size});
   }
 
   void add(Step::Kind kind, encode::Term guard, const ir::SourceLoc &loc, llvm::StringRef text,
            encode::Term value = {}, bool isUnsigned = false, unsigned check = 0,
            const llvm::DIType *type = nullptr, encode::Term offset = {}, bool isFloat = false,
-           bool isPointer = false, const llvm::DIType *valueType = nullptr, uint64_t size = 0) {
+           bool isPointer = false, bool isArtificial = false,
+           const llvm::DIType *valueType = nullptr, uint64_t size = 0) {
     add(kind, guard, internLoc(loc), internText(text), value, isUnsigned, check, type, offset,
-        isFloat, isPointer, valueType, size);
+        isFloat, isPointer, isArtificial, valueType, size);
   }
 
   void nameObject(uint64_t object, ObjectName name) { names[object] = std::move(name); }

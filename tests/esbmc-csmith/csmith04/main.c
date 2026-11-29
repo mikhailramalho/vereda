@@ -2970,7 +2970,7 @@ FYI: the random generator makes assumptions about the integer size. See platform
 ********************* end of statistics **********************/
 
 // Imported from ESBMC regression/csmith/csmith04
-// RUN: --no-unwinding-assertions --unwind 15 --ub-div-by-zero-check=false -m32 --no-summarize-array-loops
+// RUN: --ub-div-by-zero-check=false -m32
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict SUCCESSFUL

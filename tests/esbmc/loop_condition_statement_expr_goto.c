@@ -13,5 +13,4 @@ out:
   return i;
 }
 // Imported from ESBMC regression/esbmc/loop_condition_statement_expr_goto
-// RUN: --unwind 6
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -386,7 +386,6 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/11_scull
-// RUN: --unwind 1 --no-unwinding-assertions
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

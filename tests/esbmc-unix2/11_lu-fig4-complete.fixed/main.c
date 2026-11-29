@@ -161,7 +161,6 @@ assert(trans_preds(_-1, p(_,data(__CNT__,__START_ASYNC__,_,_,_,_,_,_,_,_,_,_,_,_
 assert(trans_preds(_-2, p(_,data(__CNT__,__START_ASYNC__,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_)), p(_,data(C,D,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_)), [__START_ASYNC__-D=<0,__START_ASYNC__-D>=0,__CNT__-C=0,C>=1,C=<1])).
 */
 // Imported from ESBMC regression/esbmc-unix2/11_lu-fig4-complete.fixed
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

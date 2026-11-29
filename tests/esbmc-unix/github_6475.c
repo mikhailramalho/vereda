@@ -32,7 +32,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/github_6475
 // Needs: --deadlock-check --context-bound 4
-// RUN: --deadlock-check --unwind 4 --context-bound 4
+// RUN: --deadlock-check --context-bound 4
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*Deadlocked state.*$
