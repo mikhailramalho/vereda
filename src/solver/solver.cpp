@@ -356,33 +356,53 @@ Verdict decideNonIncremental(
           if (first == phase.end())
             return unknown(pending[0], "the solver's model violates no check");
           // Report the lowest failing check, as decide() does. Groups are
-          // in index order, so while one before first may fail too, ask for
-          // one of those: their disjunction implies the one asserted, so it
-          // only narrows the query. Where none can (or the solver cannot
-          // tell), drop that scope and ask again for a model violating first.
-          while (first != phase.begin()) {
-            ArrayRef<Group> lower = phase.take_front(first - phase.begin());
+          // in index order, so binary search over [lo, hi) for an earlier
+          // failing group: each slice's disjunction implies the one asserted,
+          // and popping after each step keeps the solver at push depth 1.
+          size_t lo = 0, hi = first - phase.begin();
+          bool needModel = false;
+          while (lo < hi) {
+            size_t mid = lo + (hi - lo + 1) / 2;
+            ArrayRef<Group> slice = phase.slice(lo, mid - lo);
             s.push();
-            s.addConstraint(disjunction(s, exprs(lower)));
+            s.addConstraint(disjunction(s, exprs(slice)));
             camada::CheckResult earlierResult = encode::checked(s, s.check());
-            if (earlierResult != camada::CheckResult::SAT) {
-              // Unsatisfiable: the disjunction already asserted covers lower,
+            if (earlierResult == camada::CheckResult::SAT) {
+              const Group *earlier = firstViolated(slice);
+              if (earlier == slice.end()) {
+                s.pop();
+                return unknown(pending[0], "the solver's model violates no check");
+              }
+              first = earlier;
+              hi = first - phase.begin();
+              if (lo == hi) {
+                needModel = false;
+                break;
+              }
+              s.pop();
+              needModel = true;
+            } else {
+              // Unsatisfiable: the disjunction already asserted covers slice,
               // so none of those groups can fail anywhere; unknown says nothing.
-              if (earlierResult == camada::CheckResult::UNSAT)
-                for (const Group &g : lower)
+              if (earlierResult == camada::CheckResult::UNSAT) {
+                for (const Group &g : slice)
                   for (size_t idx : g.indices)
                     v.status[idx] = Status::Holds;
-              s.pop();
-              s.addConstraint(first->expr);
-              if (encode::checked(s, s.check()) != camada::CheckResult::SAT)
-                return unknown(first->indices[0],
-                               "solver answered unknown: " + s.reasonUnknownDetail());
-              break;
+                s.pop();
+                lo = mid;
+                needModel = true;
+              } else {
+                s.pop();
+                needModel = true;
+                break;
+              }
             }
-            const Group *earlier = firstViolated(lower);
-            if (earlier == lower.end())
-              return unknown(pending[0], "the solver's model violates no check");
-            first = earlier;
+          }
+          if (needModel) {
+            s.addConstraint(first->expr);
+            if (encode::checked(s, s.check()) != camada::CheckResult::SAT)
+              return unknown(first->indices[0],
+                             "solver answered unknown: " + s.reasonUnknownDetail());
           }
           reportFirst(first->indices[0], /*callViolated=*/true);
           return v;
