@@ -807,6 +807,7 @@ PRESERVED_TESTS = {
     "esbmc-unix2/23_picosat-846_01": "FUTURE: ESBMC without a bound finds an invalid pointer dereference at bound 3 (#29); capped at --max-k-step 2 to stay well inside the test timeout",
     "esbmc/github_2312_8": "FUTURE as imported; capped at --max-k-step 30 to stay well inside the test timeout",
     "esbmc/github_199": "FUTURE as imported; capped at --max-k-step 144 to stay well inside the test timeout",
+    "esbmc/github_1069": "FUTURE as imported; capped at --max-k-step 48 to stay well inside the test timeout",
 }
 
 
