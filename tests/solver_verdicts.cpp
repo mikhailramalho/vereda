@@ -164,6 +164,61 @@ int main() {
     assert(reported == 2);
   }
 
+  // Non-incremental single-property solving narrows to the lowest failing
+  // group by binary search, keeping solver push depth at most 1 and preserving
+  // a satisfying model for the reported check.
+  {
+    struct Narrowing : camada::BitwuzlaSolver {
+      unsigned checks = 0, pushDepth = 0, maxPushDepth = 0;
+      camada::CheckResult checkImpl() override {
+        ++checks;
+        return camada::BitwuzlaSolver::checkImpl();
+      }
+      void pushImpl(unsigned nscopes) override {
+        pushDepth += nscopes;
+        if (pushDepth > maxPushDepth)
+          maxPushDepth = pushDepth;
+        camada::BitwuzlaSolver::pushImpl(nscopes);
+      }
+      void popImpl(unsigned nscopes) override {
+        pushDepth -= nscopes;
+        camada::BitwuzlaSolver::popImpl(nscopes);
+      }
+    };
+
+    auto *raw = new Narrowing();
+    camada::SMTSolverRef s{raw};
+    encode::Terms t{*s};
+    encode::Term x = t.symbol("x", s->mkBVSort(32));
+    t.addConstraint(t.uge(x, t.bv(6, 32)));
+    checks::Checks checks;
+    for (unsigned i = 0; i < 16; ++i)
+      checks.push_back({checks::Property::Assertion, {}, "", "", i, t.eq(x, t.bv(i, 32))});
+
+    size_t reportedIdx = ~size_t(0);
+    bool modelMatches = false;
+    bool used = false;
+    Verdict v = solver::decideNonIncremental(
+        t, checks, /*all=*/false, /*skipUnwindModel=*/false,
+        []() -> std::pair<encode::Terms *, const checks::Checks *> { return {nullptr, nullptr}; },
+        [&](encode::Terms &mt, const checks::Checks &mc, size_t idx, solver::Model &) {
+          reportedIdx = idx;
+          auto b = mt.solver().getBool(mt.solverTerm(mc[idx].violated));
+          modelMatches = b && b.value();
+        },
+        used);
+    assert(used);
+    assert(v.kind == Verdict::Violated);
+    assert(v.check == &checks[6]);
+    assert(reportedIdx == 6);
+    assert(modelMatches);
+    assert(raw->maxPushDepth <= 1);
+    for (size_t i = 0; i < 6; ++i)
+      assert(v.status[i] == Status::Holds);
+    assert(v.status[6] == Status::Fails);
+    for (size_t i = 7; i < 16; ++i)
+      assert(v.status[i] == Status::NotChecked);
+  }
   // Under all, the three checks one model violates get the same Model, whose
   // values are that model's (#559).
   for (bool incremental : {false, true}) {
