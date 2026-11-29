@@ -633,6 +633,8 @@ Ref Terms::extractConst(const Ref &e, unsigned hi, unsigned lo) {
   return {};
 }
 
+// Keep in step with extractConst, which predicts where this folds to a
+// constant without building terms.
 Ref Terms::extract(const Ref &a, unsigned hi, unsigned lo) {
   if (lo == 0 && hi + 1 == a.width()) return a;
   if (const APInt *ca = constant(a)) return bv(ca->extractBits(hi - lo + 1, lo));
