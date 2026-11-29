@@ -825,9 +825,22 @@ void Memory::flushObject(State &st, uint64_t o) {
     }
   }
   if (!shift) {
+    // One lookup and one address buffer per object, not per byte: whether
+    // the object has its own arrays cannot change while its bytes go there.
+    const State::Cell *own = st.separate.find({o, 0});
+    State::Cell arrays = own ? *own : State::Cell{st.data, st.prov};
+    APInt base = APInt(ObjBits + ptrBits, o) << ptrBits, at = base;
     st.known.forObject(o, [&](Key k, const State::Cell &c) {
-      storeArrays(st, k.first, ptr(k), c);
+      at = base;
+      at |= k.second;
+      Term p = t.bv(at);
+      arrays = own ? storeOwn(o, arrays, p, c)
+                   : State::Cell{t.store(arrays.data, p, c.data), t.store(arrays.prov, p, c.prov)};
     });
+    if (own)
+      st.separate.set({o, 0}, arrays);
+    else
+      st.data = arrays.data, st.prov = arrays.prov;
     return;
   }
   // An element moves whole, as one store; its bytes not known are the
