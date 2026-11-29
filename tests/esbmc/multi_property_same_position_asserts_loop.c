@@ -15,7 +15,7 @@ int main()
   return s;
 }
 // Imported from ESBMC regression/esbmc/multi_property_same_position_asserts_loop
-// RUN: --unwind 4 --multi-property
+// RUN: --multi-property
 // EXPECT: ^\s+PASSED\s+\[main\.array-bounds-violated\.\d+\]\s+line\s+13\s+array bounds violated: array `a' upper bound \[\([^)]*\)i < 4\]$
 // EXPECT: ^\s+FAILED\s+\[main\.array-bounds-violated\.\d+\]\s+line\s+13\s+array bounds violated: array `a' upper bound \[\([^)]*\)j < 4\]$
 // Vereda: unmet EXPECT: ^\s+PASSED\s+\[main\.array-bounds-violated\.\d+\]\s+line\s+13\s+array bounds violated: array `a' upper bound \[\([^)]*\)i < 4\]$

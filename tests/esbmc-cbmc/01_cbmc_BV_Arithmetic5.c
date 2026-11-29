@@ -16,5 +16,4 @@ int main()
   assert(r==7);
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_BV_Arithmetic5
-// RUN: --unwind 32
 // EXPECT: ^VERIFICATION SUCCESSFUL$

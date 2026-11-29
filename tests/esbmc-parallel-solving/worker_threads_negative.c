@@ -13,7 +13,7 @@ int main()
 }
 // Imported from ESBMC regression/parallel-solving/worker_threads_negative
 // Needs: --parallel-solving-threads -1
-// RUN: --unwind 41 --parallel-solving-threads -1
+// RUN: --parallel-solving-threads -1
 // MODE: FUTURE
 // EXPECT: ^Solving [0-9]+ VCCs in parallel, worker threads: 1$
 // EXPECT: ^VERIFICATION FAILED$

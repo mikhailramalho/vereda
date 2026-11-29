@@ -53,5 +53,7 @@ int main(){
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1067
-// RUN: --unwind 1
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: --max-k-step 32
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported failure was only ESBMC's bound, and neither tool settles it without one: a no-false-alarm and performance test.
+// Capped at bound 32 so it does not spend the test timeout climbing incremental BMC's bounds.

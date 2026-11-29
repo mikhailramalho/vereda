@@ -21,5 +21,4 @@ int main()
   __VERIFIER_assert(cur_idx == prv_idx); // end: idxs equal
 }
 // Imported from ESBMC regression/esbmc/github_interval_guard_phi
-// RUN: --unwind 5 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

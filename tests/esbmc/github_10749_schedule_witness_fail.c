@@ -24,7 +24,7 @@ int main(void) {
 }
 // Imported from ESBMC regression/esbmc/github_10749_schedule_witness_fail
 // Needs: --witness-output-yaml
-// RUN: --error-label ERROR --unwind 4 --witness-output-yaml -
+// RUN: --error-label ERROR --witness-output-yaml -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^    format_version: "2\.4"$

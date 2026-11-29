@@ -33,5 +33,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/builtin_clrsb
-// RUN: --ub-count-zero-check --unwind 32
+// RUN: --ub-count-zero-check
 // EXPECT: ^VERIFICATION SUCCESSFUL$

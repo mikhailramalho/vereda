@@ -35,5 +35,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/addressof_null_guard_unwind_invariant
-// RUN: --unwind 80
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -54,7 +54,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/01_cond_11
 // Needs: --context-bound 2 --deadlock-check
-// RUN: --unwind 2 --context-bound 2 --deadlock-check
+// RUN: --context-bound 2 --deadlock-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

@@ -20,7 +20,7 @@ int main() {
 }
 // Imported from ESBMC regression/goto-coverage/branch_cov_12
 // Needs: --branch-coverage-claims
-// RUN: --branch-coverage-claims --unwind 2
+// RUN: --branch-coverage-claims
 // MODE: FUTURE
 // EXPECT: ^Branches : 8
 // EXPECT: ^Reached : 8

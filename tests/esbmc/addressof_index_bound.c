@@ -16,5 +16,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/addressof_index_bound
-// RUN: --unwind 6
 // EXPECT: ^VERIFICATION SUCCESSFUL$

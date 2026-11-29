@@ -27,7 +27,7 @@ int main()
   sem_destroy(&worker_done);
 }
 // Imported from ESBMC regression/esbmc/github_6413-no-violation
-// RUN: --multi-property --unwind 4
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

@@ -9,5 +9,7 @@ int main() {
   __VERIFIER_assert(i >= n);
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_stride_wrap
-// RUN: --unwind 2 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

@@ -85,7 +85,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/04_bcnt
 // Needs: --no-library
-// RUN: --unwind 17 --no-library
+// RUN: --no-library
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

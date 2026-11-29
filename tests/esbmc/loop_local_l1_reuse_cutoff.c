@@ -21,5 +21,4 @@ int main()
   return g(2);
 }
 // Imported from ESBMC regression/esbmc/loop_local_l1_reuse_cutoff
-// RUN: --unwind 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$

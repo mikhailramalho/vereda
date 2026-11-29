@@ -25,5 +25,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_371_2
-// RUN: --no-unwinding-assertions --unwind 12
 // EXPECT: ^VERIFICATION FAILED$

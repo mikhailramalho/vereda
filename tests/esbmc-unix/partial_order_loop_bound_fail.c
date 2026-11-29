@@ -18,7 +18,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/partial_order_loop_bound_fail
 // Needs: --partial-order
-// RUN: --partial-order --unwind 2 --no-unwinding-assertions
+// RUN: --partial-order
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

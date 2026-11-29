@@ -11,5 +11,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/vla_size_loop_pointer
-// RUN: --unwind 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$

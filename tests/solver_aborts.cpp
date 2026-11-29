@@ -55,7 +55,9 @@ int main() {
 
   checks::Checks checks;
   checks.push_back({checks::Property::Assertion, {}, "", "", 1, x});
-  msg = thrown([&] { solver::decide(t, checks, false, false, [](const checks::Check &) {}); });
+  msg = thrown([&] {
+    solver::decide(t, checks, false, false, [](const checks::Check &, solver::Model &) {});
+  });
   assert(llvm::StringRef(msg).starts_with(encode::SolverAborted));
   return 0;
 }

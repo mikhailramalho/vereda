@@ -54,5 +54,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/addressof_null_guard_folds_fail
-// RUN: --unwind 20
 // EXPECT: ^VERIFICATION FAILED$

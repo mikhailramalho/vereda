@@ -4872,6 +4872,5 @@ int main(int argc, char *argv[])
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/04_bzip2smp_01
-// RUN: --unwind 2
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: THOROUGH

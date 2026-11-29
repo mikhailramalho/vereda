@@ -22,7 +22,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_9441_atomic_narrow_rmw_fail
-// RUN: -m64 --ub-pointer-check=false --ub-div-by-zero-check=false --vla-size-check=false --unwind 20
+// RUN: -m64 --ub-pointer-check=false --ub-div-by-zero-check=false --vla-size-check=false
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

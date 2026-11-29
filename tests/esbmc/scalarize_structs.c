@@ -84,7 +84,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/scalarize_structs
-// RUN: --unwind 4 --no-unwinding-assertions
 // MODE: FUTURE
 // EXPECT: ^Scalarized [0-9]+ struct variable\(s\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$

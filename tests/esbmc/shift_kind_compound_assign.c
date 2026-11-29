@@ -25,5 +25,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/shift_kind_compound_assign
-// RUN: --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

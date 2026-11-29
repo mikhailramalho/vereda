@@ -31,7 +31,7 @@ int main()
 
 }
 // Imported from ESBMC regression/linux/kernel_from_user_copy_valid
-// RUN: --unwind 200 --std gnu89
+// RUN: --std gnu89
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

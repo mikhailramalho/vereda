@@ -94,6 +94,9 @@ for(counter=0; counter<argc; counter++)
   return res;
 }
 // Imported from ESBMC regression/esbmc-unix2/23_picosat-846_01
-// RUN: --unwind 2
+// RUN: --max-k-step 2
 // FILES: app.c picosat.c
 // EXPECT: ^VERIFICATION FAILED$
+// ESBMC without a bound finds an invalid pointer dereference at bound 3; Vereda has no such check (#29).
+// MODE: FUTURE
+// Capped at bound 2 so it does not spend the test timeout climbing incremental BMC's bounds.

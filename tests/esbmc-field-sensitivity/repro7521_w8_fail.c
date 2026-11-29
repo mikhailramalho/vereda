@@ -25,5 +25,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/field-sensitivity/repro7521_w8_fail
-// RUN: --unwind 101 --solver z3
+// RUN: --solver z3
 // EXPECT: ^VERIFICATION FAILED$

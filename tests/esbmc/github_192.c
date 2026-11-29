@@ -18,5 +18,5 @@ int main()
   assert(linear_search(a, SIZE, 3));
 }
 // Imported from ESBMC regression/esbmc/github_192
-// RUN: -m32 --no-unwinding-assertions --unwind 1
+// RUN: -m32
 // EXPECT: ^VERIFICATION FAILED$
