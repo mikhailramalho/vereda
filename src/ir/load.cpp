@@ -1773,6 +1773,17 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
     checkFloatCasts(*models);
   if (alignmentCheck)
     checkAlignments(*models, false);
+  // A program calling a library function with a signature lowerCalls cannot
+  // convert (double remainder(double), ESBMC's github_10007) calls a
+  // function of its own, not the model, which stays unlinked so the call
+  // remains bodyless.
+  for (Function &f : *models)
+    if (Function *d = m.getFunction(f.getName()); d && d->isDeclaration() && !f.isDeclaration())
+      if (any_of(d->users(), [&](User *u) {
+            auto *c = dyn_cast<CallInst>(u);
+            return c && c->getCalledOperand() == d && !compatible(*c, f, m.getDataLayout());
+          }))
+        f.deleteBody();
   if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
     return createStringError(inconvertibleErrorCode(), "cannot link " + path);
   lowerCalls(m);

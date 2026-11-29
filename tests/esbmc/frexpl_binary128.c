@@ -20,6 +20,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/frexpl_binary128
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED
