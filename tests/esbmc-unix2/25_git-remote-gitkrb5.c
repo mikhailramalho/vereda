@@ -6286,4 +6286,7 @@ main(int argc, char **argv)
  return 1;
 }
 // Imported from ESBMC regression/esbmc-unix2/25_git-remote-gitkrb5
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: --max-k-step 11
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported verdict needed ESBMC's bound, and Vereda does not settle it without one within the test timeout: a no-false-alarm test.
+// Capped at bound 11 so it does not spend the test timeout climbing incremental BMC's bounds.

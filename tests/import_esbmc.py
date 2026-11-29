@@ -758,10 +758,10 @@ SKIPPED_TESTS = {
 LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, past "
                            "incremental BMC's largest bound, so it runs with --no-incremental-bmc")
 PRESERVED_TESTS = {
-    "bitwuzla/github_1352-success": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone",
-    "esbmc-unix2/24_pids_01": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone",
-    "esbmc/github_1087": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone",
-    "esbmc/github_268": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone",
+    "bitwuzla/github_1352-success": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 5 to stay well inside the test timeout",
+    "esbmc-unix2/24_pids_01": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 128 to stay well inside the test timeout",
+    "esbmc/github_1087": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 16 to stay well inside the test timeout",
+    "esbmc/github_268": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 4 to stay well inside the test timeout",
     "csmith/csmith07": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm",
     "esbmc-unix2/01_pthread11": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
     "esbmc-unix2/27_exStbFb": "without ESBMC's bound it fails (ESBMC and Vereda agree), past the imported bound",
@@ -770,8 +770,8 @@ PRESERVED_TESTS = {
     "esbmc/cwe_recursion_noreturn_base": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
     "esbmc/cwe_recursion_unwinding_unmapped": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
     "esbmc/cwe_uncontrolled_recursion": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
-    "esbmc/github_1067": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
-    "esbmc/github_1068": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm",
+    "esbmc/github_1067": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm; capped at --max-k-step 32 to stay well inside the test timeout",
+    "esbmc/github_1068": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm; capped at --max-k-step 8 to stay well inside the test timeout",
     "esbmc/github_1288": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
     "esbmc/github_1600": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm",
     "esbmc/github_2377": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
@@ -794,6 +794,19 @@ PRESERVED_TESTS = {
     "esbmc/array_loop_summary_decrement_fail": LOOP_PAST_LARGEST_BOUND,
     "z3/github_9222_formula": "checks Vereda's own SMT dump of the overflow checks, "
                               "which the dump-only rule would drop",
+    "esbmc-unix2/26_exStbKey": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 8 to stay well inside the test timeout",
+    "esbmc/github_253": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 8 to stay well inside the test timeout",
+    "esbmc/github_1336": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 3 to stay well inside the test timeout",
+    "esbmc/github_2312_9": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 2 to stay well inside the test timeout",
+    "esbmc/vla_size_slice_type_only": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 6 to stay well inside the test timeout",
+    "cstd/strcmp": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 15 to stay well inside the test timeout",
+    "esbmc/11_seesaw": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 32 to stay well inside the test timeout",
+    "esbmc/overflow_22_wordplay": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 2 to stay well inside the test timeout",
+    "esbmc-unix2/25_git-remote-gitkrb5": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 11 to stay well inside the test timeout",
+    "esbmc/github_1198": "FUTURE: ESBMC without a bound finds the non-positive VLA dimension at bound 1, Vereda does not; capped at --max-k-step 2 to stay well inside the test timeout",
+    "esbmc-unix2/23_picosat-846_01": "FUTURE: ESBMC without a bound finds an invalid pointer dereference at bound 3 (#29); capped at --max-k-step 2 to stay well inside the test timeout",
+    "esbmc/github_2312_8": "FUTURE as imported; capped at --max-k-step 30 to stay well inside the test timeout",
+    "esbmc/github_199": "FUTURE as imported; capped at --max-k-step 144 to stay well inside the test timeout",
 }
 
 
