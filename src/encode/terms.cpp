@@ -1536,15 +1536,16 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         r = rebuild(*n, p, q, c);
     }
     break;
-  case Op::Not: r = lnot(go(a)); break;
-  case Op::And: {
-    auto [p, q] = go2(a, b);
-    r = land(p, q);
-    break;
-  }
+  // A condition that does not fold stays as it is, shared with the path
+  // guards it came from: rebuilt without the conjuncts the facts hold, it
+  // repeated the guards, and freire1_valuebound2 solved 8 s -> over 60 s.
+  case Op::Not:
+  case Op::And:
   case Op::Or: {
-    auto [p, q] = go2(a, b);
-    r = lor(p, q);
+    auto [p, q] = n->op == Op::Not ? std::make_pair(go(a), b) : go2(a, b);
+    Ref s = n->op == Op::Not ? lnot(p) : n->op == Op::And ? land(p, q) : lor(p, q);
+    if (isTrue(s) || isFalse(s))
+      r = s;
     break;
   }
   case Op::Ite: {
