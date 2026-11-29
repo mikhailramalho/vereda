@@ -20,5 +20,4 @@ int main()
   assert(r1==1);
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_BV_Arithmetic2
-// RUN: --unwind 32
 // EXPECT: ^VERIFICATION SUCCESSFUL$

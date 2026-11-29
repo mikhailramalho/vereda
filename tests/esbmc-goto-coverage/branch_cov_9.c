@@ -47,7 +47,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/branch_cov_9
 // Needs: --branch-coverage-claims
-// RUN: --branch-coverage-claims --unwind 3 --no-unwinding-assertions
+// RUN: --branch-coverage-claims
 // MODE: FUTURE
 // EXPECT: ^Branches : 12
 // EXPECT: ^Reached : 11

@@ -50,5 +50,8 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1087
-// RUN: --unwind 1
+// RUN: --max-k-step 16
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: KNOWNBUG
+// Runs out of memory (4 GB) under incremental BMC once ESBMC's bound is gone.
+// Capped at bound 16 so it does not spend the test timeout climbing incremental BMC's bounds.

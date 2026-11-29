@@ -53,7 +53,6 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/11_time_var_mutex
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

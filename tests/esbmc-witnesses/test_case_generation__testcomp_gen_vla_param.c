@@ -26,7 +26,7 @@ int main()
 }
 // Imported from ESBMC regression/witnesses/test_case_generation/testcomp_gen_vla_param
 // Needs: --generate-testcase CHECK_FILE testcase.xml contains <testcase coversError="true">\n<input>2</input>\n<input>-?[0-9]+</input>\n<input>5</input>\n</testcase>
-// RUN: --generate-testcase --unwind 3 --no-unwinding-assertions
+// RUN: --generate-testcase
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

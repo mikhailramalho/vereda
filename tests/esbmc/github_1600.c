@@ -81,5 +81,5 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc/github_1600
-// RUN: --unwind 1
-// EXPECT: ^VERIFICATION FAILED$
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported failure was only ESBMC's bound. Vereda proves it safe without one; ESBMC does not finish, so only no false alarm is expected.

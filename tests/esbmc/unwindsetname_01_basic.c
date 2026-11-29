@@ -22,5 +22,4 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/unwindsetname_01_basic
-// RUN: --unwindsetname compute_sum:0:11
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -4447,5 +4447,5 @@ for(counter=0; counter<argc; counter++)
     return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/27_exStbFb
-// RUN: --unwind 1 --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^VERIFICATION FAILED$
+// Without a bound it fails: ESBMC (incremental BMC and k-induction) and Vereda find a bug past the imported bound.

@@ -595,6 +595,46 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
   return make({Op::Concat, hi, lo});
 }
 
+Ref Terms::extractConst(const Ref &e, unsigned hi, unsigned lo) {
+  if (const APInt *ce = constant(e))
+    return lo == 0 && hi + 1 == e.width() ? e : bv(ce->extractBits(hi - lo + 1, lo));
+  if (hi < zeros(e))
+    return bv(0, hi - lo + 1);
+  if (const Node *n = node(e)) {
+    switch (n->op) {
+    case Op::Ite: {
+      const Node *b = node(n->b), *c = node(n->c);
+      if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
+        return {};
+      if (Ref x = extractConst(n->b, hi, lo))
+        if (Ref y = extractConst(n->c, hi, lo); y && x == y)
+          return x;
+      return {};
+    }
+    case Op::Extract:
+      return extractConst(n->a, hi + n->y, lo + n->y);
+    case Op::Concat: {
+      unsigned w = n->b.width();
+      if (hi < w)
+        return extractConst(n->b, hi, lo);
+      if (lo >= w)
+        return extractConst(n->a, hi - w, lo - w);
+      return {};
+    }
+    case Op::ZExt:
+    case Op::SExt:
+      if (hi < n->a.width())
+        return extractConst(n->a, hi, lo);
+      return {};
+    default:
+      return {};
+    }
+  }
+  return {};
+}
+
+// Keep in step with extractConst, which predicts where this folds to a
+// constant without building terms.
 Ref Terms::extract(const Ref &a, unsigned hi, unsigned lo) {
   if (lo == 0 && hi + 1 == a.width()) return a;
   if (const APInt *ca = constant(a)) return bv(ca->extractBits(hi - lo + 1, lo));
@@ -612,9 +652,9 @@ Ref Terms::extract(const Ref &a, unsigned hi, unsigned lo) {
       const Node *b = node(n->b), *c = node(n->c);
       if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
         break;
-      Ref x = extract(n->b, hi, lo), y = extract(n->c, hi, lo);
-      if (constant(x) && constant(y))
-        return ite(n->a, x, y);
+      if (Ref x = extractConst(n->b, hi, lo))
+        if (Ref y = extractConst(n->c, hi, lo))
+          return ite(n->a, x, y);
       break;
     }
     case Op::Extract:
@@ -813,11 +853,18 @@ Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
   n = node(b);
   if (n && n->op == Op::Ite && n->c == a) return ite(land(lnot(c), n->a), n->b, a);
   // Each arm as its side of the condition sees it: given 0 < m, the arm
-  // ite(m < 0, 0, m) is m (given).
+  // ite(m < 0, 0, m) is m (given). Once: the arms given returns need not
+  // be ones it leaves alone, and rebuilding with them again never ended on
+  // zero_sum5.
   if (!a.isBool()) {
     Ref p = given(a, c, true), q = given(b, c, false);
-    if (p != a || q != b)
-      return ite(c, p, q);
+    if (p != a || q != b) {
+      bool outer = inAssuming;
+      inAssuming = true;
+      Ref r = ite(c, p, q);
+      inAssuming = outer;
+      return r;
+    }
   }
   return make({Op::Ite, c, a, b});
 }
@@ -1546,13 +1593,13 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
     break;
   case Op::Not: r = lnot(go(a)); break;
   case Op::And: {
-    auto [p, q] = go2(a, b);
-    r = land(p, q);
+    Ref p = go(a);
+    r = isFalse(p) ? p : land(p, go(b));
     break;
   }
   case Op::Or: {
-    auto [p, q] = go2(a, b);
-    r = lor(p, q);
+    Ref p = go(a);
+    r = isTrue(p) ? p : lor(p, go(b));
     break;
   }
   case Op::Ite: {
@@ -1561,18 +1608,38 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = go(isTrue(d) ? b : c);
     } else {
       auto [p, q] = go2(b, c);
-      r = ite(d, p, q);
+      // A guard that stays the same connective (And, Or or Not) keeps its
+      // original node, so phi ites remain shared with the path guards they
+      // came from (rebuilding stripped guard chains slowed freire1_valuebound2
+      // from 7 s to over 60 s), while other conditions and full collapses
+      // still simplify (keeping esbmc/32_floppy's solve speedup).
+      const Node *na = node(a), *nd = node(d);
+      bool guard = na && nd && na->op == nd->op &&
+                   (na->op == Op::And || na->op == Op::Or || na->op == Op::Not);
+      Ref cond = guard ? a : d;
+      if (cond != a || p != b || q != c)
+        r = ite(cond, p, q);
     }
     break;
   }
   case Op::Concat: {
     auto [p, q] = go2(a, b);
-    r = concat(p, q);
+    if (p != a || q != b)
+      r = concat(p, q);
     break;
   }
-  case Op::Extract: r = extract(go(a), hi, lo); break;
-  case Op::ZExt: r = zext(go(a), hi); break;
-  case Op::SExt: r = sext(go(a), hi); break;
+  case Op::Extract:
+    if (Ref p = go(a); p != a)
+      r = extract(p, hi, lo);
+    break;
+  case Op::ZExt:
+    if (Ref p = go(a); p != a)
+      r = zext(p, hi);
+    break;
+  case Op::SExt:
+    if (Ref p = go(a); p != a)
+      r = sext(p, hi);
+    break;
   case Op::Select: { // past the stores at indices b never equals
     Ref arr = a, i, v, at;
     while (budget && stored(arr, at, i, v)) {
@@ -1644,10 +1711,14 @@ Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {
   if (yes == s && no == s)
     return {};
   Node cmp{op};
+  bool outer = inAssuming;
+  inAssuming = true;
   auto build = [&](const Ref &side, const Ref &arm) {
     return left ? rebuild(cmp, arm, side, Ref()) : rebuild(cmp, side, arm, Ref());
   };
-  return ite(n.a, build(yes, n.b), build(no, n.c));
+  Ref r = ite(n.a, build(yes, n.b), build(no, n.c));
+  inAssuming = outer;
+  return r;
 }
 
 unsigned Terms::zeros(const Ref &e) {

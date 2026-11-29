@@ -26,7 +26,7 @@ int main()
 }
 // Imported from ESBMC regression/cvc/unknown_reason_reported
 // Needs: __ESBMC_forall
-// RUN: --solver cvc5 --unwind 2 --no-unwinding-assertions
+// RUN: --solver cvc5
 // MODE: FUTURE
 // EXPECT: ^WARNING: CVC5 v[0-9.]+ returned unknown: incomplete$
 // EXPECT: ^ERROR: SMT solver failed$

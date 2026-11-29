@@ -1,12 +1,15 @@
 // Non-incremental solving keeps a violation it found and never reports one
 // the solver's model does not show, whatever a later query answers.
 // Incremental solving asks the solver nothing about a constant unwinding check
-// under --incremental-bmc.
+// under --incremental-bmc. The checks one model violates share one
+// solver::Model.
 #undef NDEBUG
+#include "solver/model.h"
 #include "solver/solver.h"
 #include <camada/solvers/bitwuzlasolver.h>
 #include <cassert>
 #include <memory>
+#include <vector>
 
 using namespace vereda;
 using solver::Status;
@@ -63,7 +66,7 @@ Verdict decide(Query &q, bool all, std::unique_ptr<Query> &fresh) {
         fresh = std::make_unique<Query>(q.checks[1].property);
         return {&fresh->t, &fresh->checks};
       },
-      [](encode::Terms &, const checks::Checks &, size_t) {}, used);
+      [](encode::Terms &, const checks::Checks &, size_t, solver::Model &) {}, used);
 }
 } // namespace
 
@@ -132,7 +135,8 @@ int main() {
     encode::Terms t{*s};
     checks::Checks checks;
     checks.push_back({checks::Property::Unwinding, {}, "", "", 0, t.boolean(true)});
-    Verdict v = solver::decide(t, checks, false, true, [&](const checks::Check &) { ++reported; });
+    auto report = [&](const checks::Check &, solver::Model &) { ++reported; };
+    Verdict v = solver::decide(t, checks, false, true, report);
     assert(Counting::calls == 0);
     assert(v.kind == Verdict::Violated);
     assert(v.check == &checks[0]);
@@ -141,7 +145,7 @@ int main() {
 
     Counting::calls = 0;
     reported = 0;
-    v = solver::decide(t, checks, false, false, [&](const checks::Check &) { ++reported; });
+    v = solver::decide(t, checks, false, false, report);
     assert(Counting::calls == 1);
     assert(v.kind == Verdict::Violated);
     assert(v.check == &checks[0]);
@@ -151,12 +155,104 @@ int main() {
     Counting::calls = 0;
     reported = 0;
     checks.push_back({checks::Property::Unwinding, {}, "", "", 1, t.boolean(true)});
-    v = solver::decide(t, checks, true, true, [&](const checks::Check &) { ++reported; });
+    v = solver::decide(t, checks, true, true, report);
     assert(Counting::calls == 0);
     assert(v.kind == Verdict::Violated);
     assert(v.check == &checks[0]);
     assert(v.status[0] == Status::Fails);
     assert(v.status[1] == Status::Fails);
     assert(reported == 2);
+  }
+
+  // Non-incremental single-property solving narrows to the lowest failing
+  // group by binary search, keeping solver push depth at most 1 and preserving
+  // a satisfying model for the reported check.
+  {
+    struct Narrowing : camada::BitwuzlaSolver {
+      unsigned checks = 0, pushDepth = 0, maxPushDepth = 0;
+      camada::CheckResult checkImpl() override {
+        ++checks;
+        return camada::BitwuzlaSolver::checkImpl();
+      }
+      void pushImpl(unsigned nscopes) override {
+        pushDepth += nscopes;
+        if (pushDepth > maxPushDepth)
+          maxPushDepth = pushDepth;
+        camada::BitwuzlaSolver::pushImpl(nscopes);
+      }
+      void popImpl(unsigned nscopes) override {
+        pushDepth -= nscopes;
+        camada::BitwuzlaSolver::popImpl(nscopes);
+      }
+    };
+
+    auto *raw = new Narrowing();
+    camada::SMTSolverRef s{raw};
+    encode::Terms t{*s};
+    encode::Term x = t.symbol("x", s->mkBVSort(32));
+    t.addConstraint(t.uge(x, t.bv(6, 32)));
+    checks::Checks checks;
+    for (unsigned i = 0; i < 16; ++i)
+      checks.push_back({checks::Property::Assertion, {}, "", "", i, t.eq(x, t.bv(i, 32))});
+
+    size_t reportedIdx = ~size_t(0);
+    bool modelMatches = false;
+    bool used = false;
+    Verdict v = solver::decideNonIncremental(
+        t, checks, /*all=*/false, /*skipUnwindModel=*/false,
+        []() -> std::pair<encode::Terms *, const checks::Checks *> { return {nullptr, nullptr}; },
+        [&](encode::Terms &mt, const checks::Checks &mc, size_t idx, solver::Model &) {
+          reportedIdx = idx;
+          auto b = mt.solver().getBool(mt.solverTerm(mc[idx].violated));
+          modelMatches = b && b.value();
+        },
+        used);
+    assert(used);
+    assert(v.kind == Verdict::Violated);
+    assert(v.check == &checks[6]);
+    assert(reportedIdx == 6);
+    assert(modelMatches);
+    assert(raw->maxPushDepth <= 1);
+    for (size_t i = 0; i < 6; ++i)
+      assert(v.status[i] == Status::Holds);
+    assert(v.status[6] == Status::Fails);
+    for (size_t i = 7; i < 16; ++i)
+      assert(v.status[i] == Status::NotChecked);
+  }
+  // Under all, the three checks one model violates get the same Model, whose
+  // values are that model's (#559).
+  for (bool incremental : {false, true}) {
+    camada::SMTSolverRef s{new camada::BitwuzlaSolver()};
+    encode::Terms t{*s};
+    encode::Term x = t.symbol("x", s->mkBVSort(32));
+    checks::Checks checks;
+    checks.push_back({checks::Property::Assertion, {}, "", "", 1, t.eq(x, t.bv(1, 32))});
+    checks.push_back({checks::Property::Assertion, {}, "", "", 2, t.ult(x, t.bv(2, 32))});
+    checks.push_back({checks::Property::Assertion, {}, "", "", 3, t.ugt(x, t.bv(0, 32))});
+    t.addConstraint(t.eq(x, t.bv(1, 32)));
+    std::vector<solver::Model *> models;
+    auto seen = [&](solver::Model &m) {
+      models.push_back(&m);
+      const llvm::APInt *value = m.value(x);
+      assert(value && *value == 1);
+    };
+    bool used;
+    Verdict v =
+        incremental
+            ? solver::decide(t, checks, true, false,
+                             [&](const checks::Check &, solver::Model &m) { seen(m); })
+            : solver::decideNonIncremental(
+                  t, checks, true, false,
+                  []() -> std::pair<encode::Terms *, const checks::Checks *> {
+                    return {nullptr, nullptr};
+                  },
+                  [&](encode::Terms &, const checks::Checks &, size_t, solver::Model &m) {
+                    seen(m);
+                  },
+                  used);
+    assert(v.kind == Verdict::Violated);
+    assert(v.status[0] == Status::Fails && v.status[1] == Status::Fails &&
+           v.status[2] == Status::Fails);
+    assert(models.size() == 3 && models[0] == models[1] && models[1] == models[2]);
   }
 }

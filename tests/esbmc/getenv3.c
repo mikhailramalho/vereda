@@ -57,7 +57,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/getenv3
-// RUN: --unwind 30 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

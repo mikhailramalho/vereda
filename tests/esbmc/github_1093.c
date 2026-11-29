@@ -56,5 +56,4 @@ int main(void) {
     return EXIT_SUCCESS;
 }
 // Imported from ESBMC regression/esbmc/github_1093
-// RUN: --unwind 6
 // EXPECT: ^VERIFICATION FAILED$

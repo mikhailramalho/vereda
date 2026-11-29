@@ -20,7 +20,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/github_6479
 // Needs: --deadlock-check
-// RUN: --unwind 2 --deadlock-check
+// RUN: --deadlock-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

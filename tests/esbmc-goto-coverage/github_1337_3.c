@@ -34,7 +34,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/github_1337_3
 // Needs: --assertion-coverage
-// RUN: --unwind 1 --no-unwinding-assertions --assertion-coverage
+// RUN: --assertion-coverage
 // MODE: FUTURE
 // EXPECT: ^Total Asserts: 2
 // EXPECT: ^Reached Assertion Instances: 6

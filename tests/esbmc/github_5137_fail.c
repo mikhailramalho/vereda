@@ -22,7 +22,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_5137_fail
 // Needs: --ub-data-race-check --context-bound 2
-// RUN: --ub-data-race-check --context-bound 2 --unwind 2
+// RUN: --ub-data-race-check --context-bound 2
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*W/W data race on c:@arr.*$
 // MODE: FUTURE

@@ -33,7 +33,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/k_path_cov_9_witness_depth_cap_drops
 // Needs: --k-path-coverage=3 --k-path-witness-depth=2
-// RUN: --k-path-coverage=3 --k-path-witness-depth=2 --unwind 2 --no-unwinding-assertions
+// RUN: --k-path-coverage=3 --k-path-witness-depth=2
 // MODE: FUTURE
 // EXPECT: ^k-Path Witnesses : 2$
 // EXPECT: ^Reached : 2$

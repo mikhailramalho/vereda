@@ -22,5 +22,4 @@ int main()
   assert(*e.key == 1 && *e.value == 2);
 }
 // Imported from ESBMC regression/esbmc/pointer_repr_bytewise_copy
-// RUN: --unwind 129
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -105,5 +105,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_Goto6
-// RUN: --unwind 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$

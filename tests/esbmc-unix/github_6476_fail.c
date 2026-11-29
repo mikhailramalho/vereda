@@ -10,7 +10,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/github_6476_fail
 // Needs: --lock-order-check
-// RUN: --unwind 4 --lock-order-check
+// RUN: --lock-order-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: attempt to destroy a locked mutex

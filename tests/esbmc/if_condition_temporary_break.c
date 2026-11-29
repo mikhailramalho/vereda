@@ -11,5 +11,4 @@ int main()
   return b;
 }
 // Imported from ESBMC regression/esbmc/if_condition_temporary_break
-// RUN: --unwind 4
 // EXPECT: ^VERIFICATION SUCCESSFUL$

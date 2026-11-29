@@ -11,7 +11,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/github_6476
 // Needs: --lock-order-check
-// RUN: --unwind 4 --lock-order-check
+// RUN: --lock-order-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

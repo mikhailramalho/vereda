@@ -27,6 +27,11 @@ public:
 
   size_t size() const { return root ? nodeSize(root.get()) : 0; }
   bool same(const Trie &o) const { return root == o.root; }
+  bool hasObject(uint64_t o) const { return objectNode(o) != nullptr; }
+  size_t objectSize(uint64_t o) const {
+    const Node *n = objectNode(o);
+    return n ? nodeSize(n) : 0;
+  }
 
   const C *find(Key k) const {
     U u = pack(k);
@@ -39,7 +44,7 @@ public:
     }
     return n && n->prefix() == u ? &asLeaf(n)->cell : nullptr;
   }
-  void set(Key k, const C &c) { root = insert(root, pack(k), c); }
+  void set(Key k, const C &c) { setIn(root, pack(k), c); }
   void eraseObject(uint64_t o) { root = erase(root, pack({o, 0}), pack({o, ~uint64_t(0)})); }
   void eraseRange(uint64_t o, uint64_t lo, uint64_t hi) {
     root = erase(root, pack({o, lo}), pack({o, hi}));
@@ -187,6 +192,37 @@ private:
     return l == b->left ? t : branch(b->prefix(), b->bitPos, std::move(l), b->right);
   }
 
+  // insert, but changing in place the nodes no other map shares: down from
+  // slot while each node has one reference, so a map written again and
+  // again since it was last copied allocates only for new keys. At the
+  // first shared node it copies the rest of the path, as insert does, and
+  // so leaves every copy as it was. Whether the key is new, for the sizes.
+  static bool setIn(Ptr &slot, U k, const C &c) {
+    const Node *n = slot.get();
+    if (!n || n->refs != 1) {
+      size_t before = n ? nodeSize(n) : 0;
+      slot = insert(slot, k, c);
+      return nodeSize(slot.get()) != before;
+    }
+    if (!n->isBranch()) {
+      if (n->prefix() != k) {
+        slot = join(k, leaf(k, c), n->prefix(), std::move(slot));
+        return true;
+      }
+      if (!(asLeaf(n)->cell == c))
+        const_cast<Leaf *>(asLeaf(n))->cell = c;
+      return false;
+    }
+    auto *b = const_cast<Branch *>(asBranch(n));
+    if (!inside(k, b)) {
+      slot = join(k, leaf(k, c), b->prefix(), std::move(slot));
+      return true;
+    }
+    bool added = setIn((k & b->bit()) ? b->right : b->left, k, c);
+    b->size += added;
+    return added;
+  }
+
   // Removes the keys in [lo, hi].
   static Ptr erase(const Ptr &t, U lo, U hi) {
     if (!t)
@@ -203,6 +239,20 @@ private:
     if (!l || !r)
       return l ? l : r;
     return branch(b->prefix(), b->bitPos, std::move(l), std::move(r));
+  }
+
+  const Node *objectNode(uint64_t o) const {
+    U lo = pack({o, 0}), hi = pack({o, ~uint64_t(0)});
+    const Node *n = root.get();
+    while (n) {
+      if (last(n) < lo || n->prefix() > hi)
+        return nullptr;
+      if (lo <= n->prefix() && last(n) <= hi)
+        return n;
+      const Branch *b = asBranch(n);
+      n = (lo & b->bit()) ? b->right.get() : b->left.get();
+    }
+    return nullptr;
   }
 
   template <class F> static void each(const Node *n, F &&f) {

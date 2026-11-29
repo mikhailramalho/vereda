@@ -46,7 +46,7 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc-unix/02_bench_exp1x3_wvr
 // Needs: --context-bound 2
-// RUN: --unwind 2 --context-bound 2 --no-unwinding-assertions
+// RUN: --context-bound 2
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

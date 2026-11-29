@@ -105,5 +105,4 @@ int main(){
   assert(x < 2);
 }
 // Imported from ESBMC regression/esbmc-unix2/11_olstate
-// RUN: --unwind 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$
