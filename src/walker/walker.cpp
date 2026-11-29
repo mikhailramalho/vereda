@@ -2365,16 +2365,24 @@ private:
   }
 
   // The one value v takes where guard holds (0 if it holds nowhere), which
-  // the solver checks; folding terms as they are built settles most
-  // without it. None when v may take several.
+  // the solver checks unless folding terms as they are built, the path's
+  // bounds or a guard already found infeasible settle it. None when v may
+  // take several.
   std::optional<uint64_t> single(Term v, Term guard) {
     if (const APInt *c = t.constant(v))
       return c->getLimitedValue();
+    if (unsatGuards.contains(guard.id()))
+      return 0; // the path is infeasible
+    auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
+    if (std::optional<encode::Terms::Range> r = t.range(v, known); r && r->lo == r->hi)
+      return r->lo;
     // Symbolic memory-size queries can train the final solve (#452).
     t.preserveQueryState();
     camada::CheckResult feasible = encode::checked(s, s.checkSatAssuming({t.solverTerm(guard)}));
-    if (feasible == camada::CheckResult::UNSAT)
+    if (feasible == camada::CheckResult::UNSAT) {
+      unsatGuards.insert(guard.id());
       return 0; // the path is infeasible
+    }
     if (feasible != camada::CheckResult::SAT)
       return std::nullopt;
     auto model = s.getBVUnsigned(t.solverTerm(v));
@@ -2705,9 +2713,9 @@ private:
 
   // How many bytes a range of n bytes at the pointers ptrs can cover: n when
   // it is a constant, else the fewest bytes left in their objects, when
-  // these are constants and the solver shows n stays within them on this
-  // path (a larger n reads past an object, which the model's loop does byte
-  // by byte). None past Memory::MaxBytes.
+  // these are constants and the path's bounds or the solver show n stays
+  // within them on this path (a larger n reads past an object, which the
+  // model's loop does byte by byte). None past Memory::MaxBytes.
   std::optional<uint64_t> rangeBound(Term n, Term guard,
                                      std::initializer_list<Term> ptrs) {
     if (const APInt *k = t.constant(n))
@@ -2719,7 +2727,9 @@ private:
         return std::nullopt;
       bound = std::min(bound, (*size - *off).getZExtValue());
     }
-    Term over = t.ugt(n, t.bv(bound, n.width()));
+    Term over = enc.assuming(t.ugt(n, t.bv(bound, n.width())));
+    if (t.isFalse(over))
+      return bound;
     t.preserveQueryState();
     if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(over)})) !=
         camada::CheckResult::UNSAT)
