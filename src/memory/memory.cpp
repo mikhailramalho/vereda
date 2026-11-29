@@ -1345,7 +1345,7 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
     // A constant address: the bytes' keys are integers, so no address term
     // is built until a flush needs one. Offsets wrap at the pointer width.
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
-    bool hasFields = !fieldStorage.empty() && fieldStorage.count(k->first);
+    bool hasFields = fieldStorage.count(k->first);
     for (unsigned i = 0; i < n; ++i) {
       Key byteKey{k->first, (k->second + i) & mask};
       st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey,
@@ -2067,7 +2067,7 @@ void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
   Term prov = t.bv(IntProvenance, ObjBits);
   if (std::optional<Key> k = key(p)) {
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
-    bool hasFields = !fieldStorage.empty() && fieldStorage.count(k->first);
+    bool hasFields = fieldStorage.count(k->first);
     State::Cell cell{byte, prov};
     for (uint64_t i = 0; i < n; ++i) {
       Key byteKey{k->first, (k->second + i) & mask};
@@ -2492,7 +2492,7 @@ void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term 
   }
   uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
   if (std::optional<Key> k = key(p)) {
-    bool hasFields = !fieldStorage.empty() && fieldStorage.count(k->first);
+    bool hasFields = fieldStorage.count(k->first);
     for (uint64_t i = 0; i < bytes.size(); ++i) {
       Key byteKey{k->first, (k->second + i) & mask};
       st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, bytes[i]);
