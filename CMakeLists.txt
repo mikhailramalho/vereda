@@ -112,7 +112,9 @@ endif()
 # The C library models (models/*.c) as one bitcode file per pointer width,
 # next to the binary, already through the pass list ir runs; ir links in
 # the functions a program still calls after its own passes. -fno-builtin
-# keeps InstCombine from rewriting calls inside the models. No -g: without
+# keeps InstCombine from rewriting calls inside the models; -fno-math-errno
+# makes __builtin_sqrt, __builtin_fmod and the like the intrinsic or frem
+# the encoder computes, not a call to a library left without a body. No -g: without
 # debug records a model's assignments stay out of counterexamples, as
 # ESBMC's __ESBMC_HIDE label keeps its library's out (tests/vereda/
 # lib_hidden.c).
@@ -124,7 +126,7 @@ foreach(bits 32 64)
     get_filename_component(name "${src}" NAME_WE)
     set(bc "${CMAKE_BINARY_DIR}/models/${name}-${bits}.bc")
     add_custom_command(OUTPUT "${bc}"
-      COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin
+      COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin -fno-math-errno
               -fno-finite-loops -m${bits} "${src}" -o "${bc}.raw"
       COMMAND "${LLVM_TOOLS_BINARY_DIR}/opt" "${bc}.raw" -o "${bc}"
               "-passes=function(mem2reg,sroa,instcombine<no-verify-fixpoint>,scalarizer<load-store;variable-insert-extract>,loop-simplify,lcssa)"

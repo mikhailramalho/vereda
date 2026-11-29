@@ -16,7 +16,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10774_symbolic_fixedbv
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // RUN: --ub-div-by-zero-check=false
-// Vereda: verdict FAILED

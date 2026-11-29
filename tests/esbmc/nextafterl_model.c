@@ -22,6 +22,3 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/nextafterl_model
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

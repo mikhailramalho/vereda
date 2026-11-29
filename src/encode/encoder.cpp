@@ -1178,6 +1178,11 @@ bool Encoder::intrinsic(CallBase &c) {
                    t.ite((t.*less)(b, a), t.bv(1, w), t.bv(0, w))));
     return true;
   }
+  case Intrinsic::abs: { // the least value wraps to itself, poison or not, as nsw does
+    Term a = value(c.getArgOperand(0)), zero = t.bv(0, a.width());
+    bind(&c, t.ite(t.slt(a, zero), t.sub(zero, a), a));
+    return true;
+  }
   default: break;
   }
   Term (Terms::*overflow)(const Term &, const Term &) = nullptr;
