@@ -2581,10 +2581,15 @@ private:
       Type *ty = v->getType();
       bool isFloat = printedFloat(ty), isPointer = tracedPointer(ty);
       if (w->getDebugLoc() && ((ty->isIntegerTy() && !ty->isIntegerTy(1)) || isFloat || isPointer))
-        if (const NamedObject *var = namedObject(w->getPointerOperand()))
+        if (const NamedObject *var = namedObject(w->getPointerOperand())) {
+          uint64_t size = 0;
+          if (auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(w->getPointerOperand(), 0)))
+            if (std::optional<TypeSize> s = a->getAllocationSize(a->getDataLayout()))
+              size = s->getFixedValue();
           trace.add(Step::Assignment, guard, internLoc(*w), var->textId,
                     isPointer ? enc.value(v) : bits, false, 0, var->type, mem.offset(p),
-                    isFloat, isPointer);
+                    isFloat, isPointer, false, nullptr, size);
+        }
       return true;
     }
     if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) {
