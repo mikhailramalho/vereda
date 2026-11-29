@@ -371,8 +371,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   // Later solving phases need fresh instances to discard earlier properties.
   // The first phase keeps marked walk-query state unless --fresh-solver asks
   // to discard it (#452). Across incremental-BMC bounds, renewing is opt-in.
-  bool renew = !incrementalSolver && (!incrementalBMC || freshSolver) &&
-               solver.supports(camada::SolverFeature::Renew);
+  bool canRenew = solver.supports(camada::SolverFeature::Renew);
+  bool renewBeforeSolve = !incrementalSolver && (!incrementalBMC || freshSolver) && canRenew;
   progress((state->resumable() ? "Resuming " : "Walking ") + entry);
   vereda::util::Stopwatch walkTime;
   auto &terms = state->terms;
@@ -501,9 +501,9 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
       return BoundTooSmall;
     }
   }
-  bool useIncremental = incrementalSolver || (state->resumable() && !renew);
+  bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
   bool mayRewalk =
-      !useIncremental && !renew && (multiProperty || (hasNonConstAssert && hasNonConstUnwind));
+      !useIncremental && !canRenew && (multiProperty || (hasNonConstAssert && hasNonConstUnwind));
   if (releaseModule && !mayRewalk)
     releaseModule->reset();
 
@@ -554,7 +554,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   };
   std::unique_ptr<BMCState> freshState;
   bool initialSolverUsed = false;
-  if (renew)
+  if (renewBeforeSolve)
     terms.renew(/*force=*/freshSolver);
   vereda::solver::Verdict verdict =
       useIncremental
@@ -565,8 +565,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
           : vereda::solver::decideNonIncremental(
                 terms, checks, multiProperty, incrementalBMC,
                 [&]() -> std::pair<vereda::encode::Terms *, const vereda::checks::Checks *> {
-                  if (renew) {
-                    terms.renew();
+                  if (canRenew) {
+                    terms.renew(/*force=*/true);
                     return {&terms, &checks};
                   }
                   freshState.reset();
