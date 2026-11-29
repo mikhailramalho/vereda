@@ -347,6 +347,8 @@ private:
   void memoInsert(uint32_t idx, uint32_t h);
 
   const Node *node(const Ref &e) const;
+  // Constant result of extract(e, hi, lo), or null without building terms.
+  Ref extractConst(const Ref &e, unsigned hi, unsigned lo);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
   // Whether c (1) or its negation (-1) is a conjunct of g, found going up

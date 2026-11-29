@@ -595,6 +595,44 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
   return make({Op::Concat, hi, lo});
 }
 
+Ref Terms::extractConst(const Ref &e, unsigned hi, unsigned lo) {
+  if (const APInt *ce = constant(e))
+    return lo == 0 && hi + 1 == e.width() ? e : bv(ce->extractBits(hi - lo + 1, lo));
+  if (hi < zeros(e))
+    return bv(0, hi - lo + 1);
+  if (const Node *n = node(e)) {
+    switch (n->op) {
+    case Op::Ite: {
+      const Node *b = node(n->b), *c = node(n->c);
+      if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
+        return {};
+      if (Ref x = extractConst(n->b, hi, lo))
+        if (Ref y = extractConst(n->c, hi, lo); y && x == y)
+          return x;
+      return {};
+    }
+    case Op::Extract:
+      return extractConst(n->a, hi + n->y, lo + n->y);
+    case Op::Concat: {
+      unsigned w = n->b.width();
+      if (hi < w)
+        return extractConst(n->b, hi, lo);
+      if (lo >= w)
+        return extractConst(n->a, hi - w, lo - w);
+      return {};
+    }
+    case Op::ZExt:
+    case Op::SExt:
+      if (hi < n->a.width())
+        return extractConst(n->a, hi, lo);
+      return {};
+    default:
+      return {};
+    }
+  }
+  return {};
+}
+
 Ref Terms::extract(const Ref &a, unsigned hi, unsigned lo) {
   if (lo == 0 && hi + 1 == a.width()) return a;
   if (const APInt *ca = constant(a)) return bv(ca->extractBits(hi - lo + 1, lo));
@@ -612,9 +650,9 @@ Ref Terms::extract(const Ref &a, unsigned hi, unsigned lo) {
       const Node *b = node(n->b), *c = node(n->c);
       if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
         break;
-      Ref x = extract(n->b, hi, lo), y = extract(n->c, hi, lo);
-      if (constant(x) && constant(y))
-        return ite(n->a, x, y);
+      if (Ref x = extractConst(n->b, hi, lo))
+        if (Ref y = extractConst(n->c, hi, lo))
+          return ite(n->a, x, y);
       break;
     }
     case Op::Extract:

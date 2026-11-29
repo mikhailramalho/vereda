@@ -1444,51 +1444,106 @@ Term Memory::load(State &st, Term p, Type *ty) {
   // their known object IDs via an ite chain instead of flattening into memory.
   if (!key(p)) {
     if (const APInt *id = t.constant(object(p))) {
-      Term off = offset(p);
-      encode::Terms::Known bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
-      if (std::optional<encode::Terms::Range> r = t.range(off, bounds)) {
-        constexpr uint64_t MaxFoldDomain = 16;
-        // Larger uniform domains need no choice tree; bound their byte lookups.
-        constexpr uint64_t MaxFoldBytes = MinSeparate;
-        constexpr uint64_t MaxPtrChoices = 8;
-        uint64_t count = r->lo == r->hi ? 1 : (r->hi - r->lo) / r->stride + 1;
-        if (count >= 1 && (count <= MaxFoldDomain || count <= MaxFoldBytes / n)) {
-          uint64_t objId = id->getZExtValue();
-          bool allKnown = true;
-          for (uint64_t i = 0; i < count && allKnown; ++i) {
-            uint64_t pos = r->lo + i * r->stride;
-            for (unsigned b = 0; b < n; ++b)
-              if (!st.known.find({objId, (pos + b) & mask})) {
+      uint64_t objId = id->getZExtValue();
+      if (st.known.hasObject(objId)) {
+        Term off = offset(p);
+        encode::Terms::Known bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
+        if (std::optional<encode::Terms::Range> r = t.range(off, bounds)) {
+          constexpr uint64_t MaxFoldDomain = 16;
+          // Larger uniform domains need no choice tree; bound their byte lookups.
+          constexpr uint64_t MaxFoldBytes = MinSeparate;
+          constexpr uint64_t MaxPtrChoices = 8;
+          uint64_t count = r->lo == r->hi ? 1 : (r->hi - r->lo) / r->stride + 1;
+          if (count >= 1 && (count <= MaxFoldDomain || count <= MaxFoldBytes / n)) {
+            bool needChoices = ty->isPointerTy() && count <= MaxPtrChoices;
+            auto concatBytes = [&](const SmallVectorImpl<Term> &bs) {
+              Term bits = bs[0];
+              for (unsigned b = 1; b < n; ++b)
+                bits = t.concat(bs[b], bits);
+              return bits;
+            };
+            SmallVector<State::Cell, MaxPtrChoices> choiceCells;
+            SmallVector<SmallVector<Term, 8>, MaxPtrChoices> choiceBytes;
+            if (needChoices) {
+              choiceCells.reserve(count);
+              choiceBytes.reserve(count);
+            }
+            SmallVector<Term, 16> bytes0, cur;
+            bytes0.reserve(n);
+            cur.reserve(n);
+            State::Cell first0;
+            Term bits0;
+            bool allKnown = true, allSame = true;
+            for (uint64_t i = 0; i < count; ++i) {
+              uint64_t pos = r->lo + i * r->stride;
+              const State::Cell *first = st.known.find({objId, pos & mask});
+              if (!first) {
                 allKnown = false;
                 break;
               }
-          }
-          if (allKnown) {
-            SmallVector<std::pair<State::Cell, Term>, 16> raw;
-            raw.reserve(std::min(count, MaxFoldDomain));
-            bool allSame = true;
-            for (uint64_t i = 0; i < count; ++i) {
-              uint64_t pos = r->lo + i * r->stride;
-              State::Cell first = *st.known.find({objId, pos & mask});
-              Term bits = first.data;
-              for (unsigned b = 1; b < n; ++b)
-                bits = t.concat(st.known.find({objId, (pos + b) & mask})->data, bits);
-              if (i > 0 && (bits != raw[0].second ||
-                            (ty->isPointerTy() && first.prov != raw[0].first.prov)))
-                allSame = false;
-              if (!allSame && count > MaxFoldDomain)
+              cur.clear();
+              cur.push_back(first->data);
+              bool bytesMatch = i > 0 && !needChoices && first->data == bytes0[0];
+              for (unsigned b = 1; b < n; ++b) {
+                const State::Cell *c = st.known.find({objId, (pos + b) & mask});
+                if (!c) {
+                  allKnown = false;
+                  break;
+                }
+                cur.push_back(c->data);
+                if (bytesMatch && c->data != bytes0[b])
+                  bytesMatch = false;
+              }
+              if (!allKnown)
                 break;
-              if (i < MaxFoldDomain)
-                raw.emplace_back(first, bits);
+              if (needChoices) {
+                choiceCells.push_back(*first);
+                choiceBytes.emplace_back(cur.begin(), cur.end());
+              } else if (i == 0) {
+                first0 = *first;
+                bytes0 = cur;
+              } else {
+                if (ty->isPointerTy() && first->prov != first0.prov) {
+                  allSame = false;
+                  break;
+                }
+                if (!bytesMatch) {
+                  if (!bits0)
+                    bits0 = concatBytes(bytes0);
+                  if (concatBytes(cur) != bits0) {
+                    allSame = false;
+                    break;
+                  }
+                }
+              }
             }
-            if (allSame)
-              return finishLoad(raw[0].first, raw[0].second);
-            if (ty->isPointerTy() && count <= MaxPtrChoices) {
-              Term res = finishLoad(raw.back().first, raw.back().second);
-              for (uint64_t i = count - 1; i > 0; --i)
-                res = t.ite(t.eq(off, t.bv(r->lo + (i - 1) * r->stride, ptrBits)),
-                            finishLoad(raw[i - 1].first, raw[i - 1].second), res);
-              return res;
+            if (allKnown) {
+              if (!needChoices) {
+                if (allSame) {
+                  if (!bits0)
+                    bits0 = concatBytes(bytes0);
+                  return finishLoad(first0, bits0);
+                }
+              } else {
+                SmallVector<Term, MaxPtrChoices> choiceBits;
+                choiceBits.reserve(count);
+                bits0 = concatBytes(choiceBytes[0]);
+                choiceBits.push_back(bits0);
+                for (uint64_t i = 1; i < count; ++i) {
+                  Term bits = choiceBytes[i] == choiceBytes[0] ? bits0
+                                                               : concatBytes(choiceBytes[i]);
+                  if (bits != bits0 || choiceCells[i].prov != choiceCells[0].prov)
+                    allSame = false;
+                  choiceBits.push_back(bits);
+                }
+                if (allSame)
+                  return finishLoad(choiceCells[0], bits0);
+                Term res = finishLoad(choiceCells.back(), choiceBits.back());
+                for (uint64_t i = count - 1; i > 0; --i)
+                  res = t.ite(t.eq(off, t.bv(r->lo + (i - 1) * r->stride, ptrBits)),
+                              finishLoad(choiceCells[i - 1], choiceBits[i - 1]), res);
+                return res;
+              }
             }
           }
         }

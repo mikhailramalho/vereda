@@ -39,6 +39,19 @@ public:
     }
     return n && n->prefix() == u ? &asLeaf(n)->cell : nullptr;
   }
+  bool hasObject(uint64_t o) const {
+    U lo = pack({o, 0}), hi = pack({o, ~uint64_t(0)});
+    const Node *n = root.get();
+    while (n && n->isBranch()) {
+      const auto *b = asBranch(n);
+      if (last(n) < lo || n->prefix() > hi)
+        return false;
+      if (b->bitPos < 64)
+        return true;
+      n = (lo & b->bit()) ? b->right.get() : b->left.get();
+    }
+    return n && n->prefixHi == o;
+  }
   void set(Key k, const C &c) { root = insert(root, pack(k), c); }
   void eraseObject(uint64_t o) { root = erase(root, pack({o, 0}), pack({o, ~uint64_t(0)})); }
   void eraseRange(uint64_t o, uint64_t lo, uint64_t hi) {
