@@ -39,6 +39,9 @@ struct Step {
   encode::Term offset;
   // An assignment's own debug type, which says what a pointer points to.
   const llvm::DIType *valueType = nullptr;
+  // A store into a local of constant size: that size in bytes, from which
+  // the witness works out a VLA length the trace has no value for (#573).
+  uint64_t size = 0;
 };
 
 // The source variable, global or function an object is, for naming a
@@ -56,9 +59,9 @@ public:
   void add(Step::Kind kind, encode::Term guard, const ir::SourceLoc &loc, llvm::StringRef text,
            encode::Term value = {}, bool isUnsigned = false, unsigned check = 0,
            const llvm::DIType *type = nullptr, encode::Term offset = {}, bool isFloat = false,
-           bool isPointer = false, const llvm::DIType *valueType = nullptr) {
+           bool isPointer = false, const llvm::DIType *valueType = nullptr, uint64_t size = 0) {
     steps.push_back({kind, isUnsigned, isFloat, isPointer, internLoc(loc), internText(text),
-                     check, guard, value, type, offset, valueType});
+                     check, guard, value, type, offset, valueType, size});
   }
 
   void nameObject(uint64_t object, ObjectName name) { names[object] = std::move(name); }
