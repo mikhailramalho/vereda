@@ -925,6 +925,8 @@ void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Fie
 }
 
 Term Memory::fieldPointer(Term p, unsigned bytes) {
+  if (fieldStorage.empty())
+    return p;
   const APInt *id = t.constant(object(p));
   if (!id)
     return p;
@@ -1343,9 +1345,12 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
     // A constant address: the bytes' keys are integers, so no address term
     // is built until a flush needs one. Offsets wrap at the pointer width.
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
-    for (unsigned i = 0; i < n; ++i)
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))),
+    bool hasFields = !fieldStorage.empty() && fieldStorage.count(k->first);
+    for (unsigned i = 0; i < n; ++i) {
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey,
                    {t.extract(bits, 8 * i + 7, 8 * i), prov});
+    }
     if (st.known.size() > MaxKnown)
       flush(st);
     return;
@@ -2062,9 +2067,11 @@ void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
   Term prov = t.bv(IntProvenance, ObjBits);
   if (std::optional<Key> k = key(p)) {
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
+    bool hasFields = !fieldStorage.empty() && fieldStorage.count(k->first);
     State::Cell cell{byte, prov};
     for (uint64_t i = 0; i < n; ++i) {
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))), cell);
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, cell);
       if (st.known.size() > MaxKnown)
         flush(st);
     }
@@ -2485,8 +2492,10 @@ void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term 
   }
   uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
   if (std::optional<Key> k = key(p)) {
+    bool hasFields = !fieldStorage.empty() && fieldStorage.count(k->first);
     for (uint64_t i = 0; i < bytes.size(); ++i) {
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))), bytes[i]);
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, bytes[i]);
       if (st.known.size() > MaxKnown)
         flush(st);
     }
