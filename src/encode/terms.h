@@ -347,6 +347,11 @@ private:
   void memoInsert(uint32_t idx, uint32_t h);
 
   const Node *node(const Ref &e) const;
+  // Constant result of extract(e, hi, lo), or null without building terms.
+  // It must fold exactly where extract folds to a constant: the same rules,
+  // in the same order (extract's lift applies only to an ite with constant
+  // arms, which the Ite case here covers). A rule added to one goes into both.
+  Ref extractConst(const Ref &e, unsigned hi, unsigned lo);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
   // Whether c (1) or its negation (-1) is a conjunct of g, found going up
