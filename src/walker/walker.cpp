@@ -156,7 +156,7 @@ struct CallState {
   CallBase *call = nullptr;
   memory::State mem;
   encode::Encoder::Facts facts;
-  SmallVector<std::pair<const Value *, Term>, 0> bindings;
+  std::optional<encode::Encoder::BindingsMark> bindingsMark;
   SmallVector<std::pair<const Value *, Shadow>, 0> shadows;
   const CallBase *reachError = nullptr;
   const CallBase *site = nullptr;
@@ -239,8 +239,10 @@ public:
 
   void finalizeStopped() {
     if (stopped && !stopped->immediate &&
-        (t.constraintsEpoch() != stopped->epoch || mem.objectCount() != stopped->objects))
+        (t.constraintsEpoch() != stopped->epoch || mem.objectCount() != stopped->objects)) {
+      enc.discardCheckpoint();
       stopped.reset();
+    }
   }
 
   void advance(Function &f, unsigned bound) {
@@ -267,8 +269,8 @@ public:
     }
     // An immediate checkpoint saves neither the bindings nor the shadows:
     // nothing ran after it, so the live ones are still the prefix's.
-    if (saved.bindings)
-      enc.restoreBindings(std::move(*saved.bindings));
+    if (saved.bindingsMark)
+      enc.restoreCheckpoint(*saved.bindingsMark);
     if (!saved.immediate)
       shadows = std::move(saved.shadows);
     stack = std::move(saved.stack);
@@ -328,7 +330,7 @@ private:
     cp.recursionNumber = recursionNumber;
     cp.recursionsIn = recursionsIn;
     cp.summarised = summarised;
-    cp.bindings = enc.saveBindings();
+    cp.bindingsMark = enc.markCheckpoint();
     cp.shadows = shadows;
     cp.stack = stack;
     cp.varArgs = varArgs;
@@ -2130,12 +2132,7 @@ private:
     if (c.getDebugLoc())
       site = &c;
     if (depth > 0) {
-      for (Argument &arg : callee.args())
-        if (Term term = enc.bound(&arg))
-          context.bindings.push_back({&arg, term});
-      for (Instruction &inst : instructions(callee))
-        if (Term term = enc.bound(&inst))
-          context.bindings.push_back({&inst, term});
+      context.bindingsMark = enc.markBindings();
       if (opts.uninitCheck) {
         auto save = [&](const Value *v) {
           if (copyOnly(v))
@@ -2203,8 +2200,8 @@ private:
       result = result ? t.ite(r.guard, r.value, result) : r.value;
       st = i ? mem.ite(r.guard, r.mem, st) : r.mem;
     }
-    for (const auto &[v, term] : context.bindings)
-      enc.bind(v, term);
+    if (context.bindingsMark)
+      enc.restoreBindings(*context.bindingsMark);
     for (const auto &[v, shadow] : context.shadows)
       if (shadow.empty())
         shadows.erase(v);
@@ -2993,7 +2990,7 @@ private:
     DenseMap<const CallBase *, unsigned> recursionNumber;
     DenseMap<const Function *, unsigned> recursionsIn;
     SmallPtrSet<const Loop *, 8> summarised;
-    std::optional<encode::Encoder::Bindings> bindings;
+    std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
     size_t objects = 0;
