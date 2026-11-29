@@ -93,6 +93,7 @@ struct DbgAssign {
   bool isUnsigned;
   SourceLoc loc;
   const llvm::DIType *type; // of the variable, or of the member a fragment covers
+  bool artificial; // a variable the compiler made, such as a VLA's length
 };
 
 inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
@@ -142,7 +143,7 @@ inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
                       ? location(dvr->getDebugLoc(), function)
                       : SourceLoc{fileName(var->getFile(), var->getScope()), var->getLine(), 0,
                                   function.str()};
-  return DbgAssign{std::move(name), v, isUnsigned, std::move(loc), type};
+  return DbgAssign{std::move(name), v, isUnsigned, std::move(loc), type, var->isArtificial()};
 }
 
 // A conditional branch clang made for the condition of an if, while or for

@@ -1471,7 +1471,7 @@ private:
         if (const CachedDbgAssign *a = cachedDbgAssign(rec))
           if (Term v = traceValue(a->value))
             trace.add(Step::Assignment, guard, a->locId, a->textId, v, a->isUnsigned, 0, nullptr,
-                      {}, a->isFloat, a->isPointer, a->type);
+                      {}, a->isFloat, a->isPointer, a->artificial, a->type);
       if (isa<PHINode>(inst))
         continue;
       if (inst.isTerminator())
@@ -2636,6 +2636,7 @@ private:
     bool isUnsigned;
     bool isFloat;
     bool isPointer;
+    bool artificial;
     const DIType *type;
   };
 
@@ -2668,7 +2669,7 @@ private:
         Type *ty = a->value->getType();
         it->second = CachedDbgAssign{trace.internLoc(a->loc), trace.internText(a->name),
                                      a->value, a->isUnsigned, ty->isFloatingPointTy(),
-                                     ty->isPointerTy(), a->type};
+                                     ty->isPointerTy(), a->artificial, a->type};
       }
     }
     return it->second ? &*it->second : nullptr;
