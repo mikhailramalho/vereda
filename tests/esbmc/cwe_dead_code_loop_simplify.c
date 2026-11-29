@@ -12,7 +12,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/cwe_dead_code_loop_simplify
 // Needs: --dead-code-check
-// RUN: --dead-code-check --unwind 2
+// RUN: --dead-code-check
 // MODE: FUTURE
 // EXPECT: ^\[Dead code\]$
 // EXPECT: dead code: unreachable branch

@@ -13,7 +13,6 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/wchar_uchar_mbstate
 // Needs: REQUIRES uchar_h
-// RUN: 
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict FAILED

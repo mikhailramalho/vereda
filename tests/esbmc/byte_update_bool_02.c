@@ -9,5 +9,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/byte_update_bool_02
-// RUN: --no-unwinding-assertions --unwind 1
 // EXPECT: ^VERIFICATION FAILED$

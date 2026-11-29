@@ -20,5 +20,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/field_sensitive_ssa_split_copy_pointer
-// RUN: --unwind 6
 // EXPECT: ^VERIFICATION SUCCESSFUL$

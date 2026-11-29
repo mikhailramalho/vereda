@@ -13,5 +13,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/loop_simplify_step_dowhile
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

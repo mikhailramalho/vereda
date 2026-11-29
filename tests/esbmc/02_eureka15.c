@@ -13,5 +13,4 @@ int main(){
  L: assert(0);
 }
 // Imported from ESBMC regression/esbmc/02_eureka15
-// RUN: --unwind 5
 // EXPECT: ^VERIFICATION FAILED$

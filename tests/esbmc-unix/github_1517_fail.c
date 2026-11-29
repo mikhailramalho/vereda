@@ -25,7 +25,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/github_1517_fail
 // Needs: --ub-data-race-check --context-bound 2
-// RUN: --unwind 2 --no-unwinding-assertions --ub-data-race-check --context-bound 2
+// RUN: --ub-data-race-check --context-bound 2
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
 // Vereda: verdict none

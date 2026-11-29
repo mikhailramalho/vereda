@@ -17,6 +17,6 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc/math_exp01
-// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --unwind 20
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false
 // MODE: THOROUGH
 // EXPECT: ^VERIFICATION SUCCESSFUL$

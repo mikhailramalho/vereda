@@ -49,7 +49,7 @@ void generate_fortune(struct Player *player) {
 
 // Imported from ESBMC regression/esbmc/github_1513
 // Needs: --memory-leak-check
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --memory-leak-check --unwind 1 --multi-property --no-unwinding-assertions
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --memory-leak-check --multi-property
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

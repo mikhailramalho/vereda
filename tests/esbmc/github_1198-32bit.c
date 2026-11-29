@@ -131,5 +131,5 @@ int main() {
     return 0;
 } 
 // Imported from ESBMC regression/esbmc/github_1198-32bit
-// RUN: --unwind 1 -m32
+// RUN: -m32
 // EXPECT: ^VERIFICATION FAILED$

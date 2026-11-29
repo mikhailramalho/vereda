@@ -1604,7 +1604,7 @@ FYI: the random generator makes assumptions about the integer size. See platform
 
 // Imported from ESBMC regression/csmith/csmith03
 // Needs: --direct-interleavings --print-stack-traces
-// RUN: --no-unwinding-assertions --unwind 15 --direct-interleavings --print-stack-traces --z3
+// RUN: --direct-interleavings --print-stack-traces --z3
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

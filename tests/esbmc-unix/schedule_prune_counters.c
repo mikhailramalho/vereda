@@ -29,7 +29,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/schedule_prune_counters
 // Needs: --context-bound 3
-// RUN: --unwind 3 --context-bound 3
+// RUN: --context-bound 3
 // MODE: FUTURE
 // EXPECT: ^Schedule reduction: peak_threads 3, schedules_explored 40, pruned_by_mpor 38, pruned_by_hash 0, pruned_by_sleep 0, pruned_by_cs_bound \d+$
 // EXPECT: ^VERIFICATION SUCCESSFUL$

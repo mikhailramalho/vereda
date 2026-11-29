@@ -10,5 +10,4 @@ int main(void)
   return a[5];
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_native_body_vla_retype_01
-// RUN: --unwind 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$

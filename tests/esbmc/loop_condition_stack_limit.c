@@ -9,7 +9,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/loop_condition_stack_limit
 // Needs: --stack-limit 96
-// RUN: --unwind 2 --no-unwinding-assertions --stack-limit 96
+// RUN: --stack-limit 96
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

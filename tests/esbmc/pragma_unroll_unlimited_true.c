@@ -16,5 +16,4 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/pragma_unroll_unlimited_true
-// RUN: --unwind 3 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

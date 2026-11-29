@@ -38,7 +38,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_6382-default
 // Needs: --context-bound 2 --no-standard-checks
-// RUN: --multi-property --unwind 11 --context-bound 2 --no-standard-checks
+// RUN: --multi-property --context-bound 2 --no-standard-checks
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^ +PASSED .*Sem is not initialized$

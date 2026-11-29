@@ -18,7 +18,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/github_4715_irep2_bodies_cov_02
 // Needs: --assertion-coverage
-// RUN: --assertion-coverage --unwind 1 --no-unwinding-assertions
+// RUN: --assertion-coverage
 // MODE: FUTURE
 // EXPECT: ^Total Asserts: 1$
 // EXPECT: ^Reached Assertion Instances: 0$

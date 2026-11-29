@@ -15,5 +15,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/char_walk_symbolic_bound_fail
-// RUN: --unwind 9
 // EXPECT: ^VERIFICATION FAILED$

@@ -24,7 +24,7 @@ int main(void)
 // Imported from ESBMC regression/loop-invariants/github_5327_user_assertion
 // Needs: __ESBMC_loop_invariant
 // Needs: --loop-invariant-check
-// RUN: --loop-invariant-check --unwind 5
+// RUN: --loop-invariant-check
 // MODE: FUTURE
 // EXPECT: ^WARNING: Vacuous discharge: claim 'assertion
 // EXPECT: ^VERIFICATION UNKNOWN$
