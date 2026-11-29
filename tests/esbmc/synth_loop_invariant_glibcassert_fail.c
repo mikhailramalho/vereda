@@ -30,7 +30,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_glibcassert_fail
 // Needs: --synthesise-loop-invariants
-// RUN: --synthesise-loop-invariants --unwind 12
+// RUN: --synthesise-loop-invariants
 // MODE: FUTURE
 // EXPECT: ^Synthesised loop invariants for 1 loop$
 // EXPECT: loop invariant too weak to prove this claim

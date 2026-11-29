@@ -1,6 +1,7 @@
 // Stage solver: camada glue. Owns the solver choice and decides the checks.
 #pragma once
 #include "checks/checks.h"
+#include "solver/model.h"
 #include <camada/camada.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/Support/Error.h>
@@ -33,8 +34,9 @@ struct Verdict {
 // one while its model is available, and stops there unless all is set.
 // With skipUnwindModel, an unwinding check that folds to true fails without a solver call,
 // as in decideNonIncremental.
+// violated gets one Model per solver answer, shared by every check that answer violates.
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
-               llvm::function_ref<void(const checks::Check &)> violated);
+               llvm::function_ref<void(const checks::Check &, Model &)> violated);
 
 // Non-incremental mode: asserts each phase's disjunction directly and calls
 // check() without assumptions or push/pop. When a further query is needed
@@ -42,10 +44,11 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
 // freshWalk supplies a fresh solver, terms and checks for the same walk (the
 // same terms on a renewed solver, or those of a new walk).
 // Sets solverUsed if at least one check() call was made on the initial solver.
+// violated gets one Model per solver answer, shared by every check that answer violates.
 Verdict decideNonIncremental(
     encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
     llvm::function_ref<std::pair<encode::Terms *, const checks::Checks *>()> freshWalk,
-    llvm::function_ref<void(encode::Terms &, const checks::Checks &, size_t)> violated,
+    llvm::function_ref<void(encode::Terms &, const checks::Checks &, size_t, Model &)> violated,
     bool &solverUsed);
 
 } // namespace vereda::solver

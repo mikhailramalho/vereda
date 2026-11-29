@@ -25,5 +25,4 @@ for(__CRTMC_iter = 0; __CRTMC_iter < __CRTMC_lines_len; acall(line, __CRTMC_line
 return 0;
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_for4
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$

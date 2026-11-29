@@ -8,7 +8,7 @@ int main(void){ uint32_t n; __VERIFIER_assume(n>=2&&n<=4);
   assert(s == n - 1); return 0; }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_alias_counter
 // Needs: --synthesise-loop-invariants
-// RUN: --synthesise-loop-invariants --unwind 10
+// RUN: --synthesise-loop-invariants
 // MODE: FUTURE
 // EXPECT: \A(?![\s\S]*Synthesised loop invariants)[\s\S]*\Z
 // EXPECT: ^VERIFICATION SUCCESSFUL$

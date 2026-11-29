@@ -42,7 +42,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/github_6474_disjoint
 // Needs: --deadlock-check --context-bound 3
-// RUN: --deadlock-check --unwind 2 --context-bound 3
+// RUN: --deadlock-check --context-bound 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

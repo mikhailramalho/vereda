@@ -20,7 +20,6 @@ int main()
   assert(r4 == 6);
 }
 // Imported from ESBMC regression/esbmc/github_1174_hex
-// RUN: --unwind 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

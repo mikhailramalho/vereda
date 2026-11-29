@@ -31,5 +31,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/socket_recv_safe_true
-// RUN: --unwind 17
 // EXPECT: ^VERIFICATION SUCCESSFUL$

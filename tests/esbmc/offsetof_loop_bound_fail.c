@@ -16,5 +16,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/offsetof_loop_bound_fail
-// RUN: --unwind 6
 // EXPECT: ^VERIFICATION FAILED$

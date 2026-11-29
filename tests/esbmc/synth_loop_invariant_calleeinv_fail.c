@@ -31,7 +31,7 @@ int main(void)
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_calleeinv_fail
 // Needs: __ESBMC_loop_invariant
 // Needs: --synthesise-loop-invariants
-// RUN: --synthesise-loop-invariants --unwind 6 --multi-property
+// RUN: --synthesise-loop-invariants --multi-property
 // MODE: FUTURE
 // EXPECT: \A(?![\s\S]*Synthesised loop invariants)[\s\S]*\Z
 // EXPECT: ^  PASSED       \[main\.assertion\.\d+\]  line 25  loop invariant base case \[i <= 4\]$

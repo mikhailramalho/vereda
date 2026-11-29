@@ -104,7 +104,7 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc-unix2/15_parallel-misc-3
 // Needs: --context-bound 2 --no-por
-// RUN: --context-bound 2 --unwind 4  --no-por --no-unwinding-assertions
+// RUN: --context-bound 2 --no-por
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

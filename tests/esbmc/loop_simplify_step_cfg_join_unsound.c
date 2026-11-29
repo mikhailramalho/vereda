@@ -22,5 +22,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/loop_simplify_step_cfg_join_unsound
-// RUN: --unwind 5 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$

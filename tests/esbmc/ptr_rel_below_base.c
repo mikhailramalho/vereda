@@ -30,6 +30,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/ptr_rel_below_base
 // Needs: __ESBMC_POINTER_OFFSET
-// RUN: --unwind 10
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -29,5 +29,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/builtin_mem_rewrites
-// RUN: --unwind 12
 // EXPECT: ^VERIFICATION SUCCESSFUL$

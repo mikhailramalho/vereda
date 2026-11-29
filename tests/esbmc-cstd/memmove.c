@@ -8,5 +8,4 @@ int main ()
   return 0;
 }
 // Imported from ESBMC regression/cstd/memmove
-// RUN: --unwind 33
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -44,6 +44,6 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/floats/Float25
-// RUN: --unwind 5 --fp2bv
+// RUN: --fp2bv
 // MODE: THOROUGH
 // EXPECT: ^VERIFICATION SUCCESSFUL$

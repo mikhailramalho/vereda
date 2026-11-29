@@ -60,7 +60,7 @@ int main()
   //------------------------------------------------------------
 }
 // Imported from ESBMC regression/esbmc/github_6413
-// RUN: --multi-property --unwind 10
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

@@ -30,5 +30,4 @@ int main()
   }
 }
 // Imported from ESBMC regression/esbmc/goto_into_scope
-// RUN: --unwind 3 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

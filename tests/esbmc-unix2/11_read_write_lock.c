@@ -32,7 +32,6 @@ int main() {
   return 0;
 } 
 // Imported from ESBMC regression/esbmc-unix2/11_read_write_lock
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

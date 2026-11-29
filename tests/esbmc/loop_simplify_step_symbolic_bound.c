@@ -16,7 +16,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/loop_simplify_step_symbolic_bound
 // Needs: --interval-analysis
-// RUN: --interval-analysis --unwind 1 --no-unwinding-assertions
+// RUN: --interval-analysis
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

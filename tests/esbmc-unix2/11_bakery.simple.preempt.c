@@ -41,7 +41,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/11_bakery.simple.preempt
-// RUN: --unwind 2 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

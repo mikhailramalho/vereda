@@ -9,5 +9,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9498_counter
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

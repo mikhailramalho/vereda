@@ -58,5 +58,4 @@ int main()
 }
 
 // Imported from ESBMC regression/esbmc/11_cars
-// RUN: --unwind 3 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

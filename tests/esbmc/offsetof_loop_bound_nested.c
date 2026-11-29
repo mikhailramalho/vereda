@@ -16,5 +16,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/offsetof_loop_bound_nested
-// RUN: --unwind 16
 // EXPECT: ^VERIFICATION SUCCESSFUL$

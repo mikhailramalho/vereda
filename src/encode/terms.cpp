@@ -813,11 +813,18 @@ Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
   n = node(b);
   if (n && n->op == Op::Ite && n->c == a) return ite(land(lnot(c), n->a), n->b, a);
   // Each arm as its side of the condition sees it: given 0 < m, the arm
-  // ite(m < 0, 0, m) is m (given).
+  // ite(m < 0, 0, m) is m (given). Once: the arms given returns need not
+  // be ones it leaves alone, and rebuilding with them again never ended on
+  // zero_sum5.
   if (!a.isBool()) {
     Ref p = given(a, c, true), q = given(b, c, false);
-    if (p != a || q != b)
-      return ite(c, p, q);
+    if (p != a || q != b) {
+      bool outer = inAssuming;
+      inAssuming = true;
+      Ref r = ite(c, p, q);
+      inAssuming = outer;
+      return r;
+    }
   }
   return make({Op::Ite, c, a, b});
 }
@@ -1529,20 +1536,15 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         r = rebuild(*n, p, q, c);
     }
     break;
-  case Op::Not:
-    if (Ref p = go(a); p != a)
-      r = lnot(p);
-    break;
+  case Op::Not: r = lnot(go(a)); break;
   case Op::And: {
-    auto [p, q] = go2(a, b);
-    if (p != a || q != b)
-      r = land(p, q);
+    Ref p = go(a);
+    r = isFalse(p) ? p : land(p, go(b));
     break;
   }
   case Op::Or: {
-    auto [p, q] = go2(a, b);
-    if (p != a || q != b)
-      r = lor(p, q);
+    Ref p = go(a);
+    r = isTrue(p) ? p : lor(p, go(b));
     break;
   }
   case Op::Ite: {
@@ -1551,8 +1553,17 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = go(isTrue(d) ? b : c);
     } else {
       auto [p, q] = go2(b, c);
-      if (d != a || p != b || q != c)
-        r = ite(d, p, q);
+      // A guard that stays the same connective (And, Or or Not) keeps its
+      // original node, so phi ites remain shared with the path guards they
+      // came from (rebuilding stripped guard chains slowed freire1_valuebound2
+      // from 7 s to over 60 s), while other conditions and full collapses
+      // still simplify (keeping esbmc/32_floppy's solve speedup).
+      const Node *na = node(a), *nd = node(d);
+      bool guard = na && nd && na->op == nd->op &&
+                   (na->op == Op::And || na->op == Op::Or || na->op == Op::Not);
+      Ref cond = guard ? a : d;
+      if (cond != a || p != b || q != c)
+        r = ite(cond, p, q);
     }
     break;
   }
@@ -1645,10 +1656,14 @@ Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {
   if (yes == s && no == s)
     return {};
   Node cmp{op};
+  bool outer = inAssuming;
+  inAssuming = true;
   auto build = [&](const Ref &side, const Ref &arm) {
     return left ? rebuild(cmp, arm, side, Ref()) : rebuild(cmp, side, arm, Ref());
   };
-  return ite(n.a, build(yes, n.b), build(no, n.c));
+  Ref r = ite(n.a, build(yes, n.b), build(no, n.c));
+  inAssuming = outer;
+  return r;
 }
 
 unsigned Terms::zeros(const Ref &e) {

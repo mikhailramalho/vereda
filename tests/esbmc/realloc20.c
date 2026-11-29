@@ -30,7 +30,7 @@ void test_vector_growth()
 
 // Imported from ESBMC regression/esbmc/realloc20
 // Needs: --force-realloc-success
-// RUN: --force-malloc-success --force-realloc-success --function  test_vector_growth --unwind 21
+// RUN: --force-malloc-success --force-realloc-success --function test_vector_growth
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

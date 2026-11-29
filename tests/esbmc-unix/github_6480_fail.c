@@ -36,7 +36,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/github_6480_fail
 // Needs: --deadlock-check
-// RUN: --deadlock-check --unwind 2
+// RUN: --deadlock-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: Deadlocked state in pthread_join
