@@ -749,6 +749,8 @@ SKIPPED_TESTS = {
 LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, past "
                            "incremental BMC's largest bound, so it runs with --no-incremental-bmc")
 PRESERVED_TESTS = {
+    "esbmc-unix/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
+    "parallel-solving/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "csmith/csmith04": "retains the imported assume-at-bound run rather than summarising past its CRC loop",
     "csmith/csmith07": "its imported failure is the CRC-table unwinding check, disabled by summaries",
     "esbmc/github_7597-chain-bound": LOOP_PAST_LARGEST_BOUND,
