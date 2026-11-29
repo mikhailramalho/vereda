@@ -519,7 +519,6 @@ float nexttowardf(float x, long double y) {
   return x == y ? y : stepf(x, x < y);
 }
 long double nexttowardl(long double x, long double y) { return nextafterl(x, y); }
-
 // cbrt is the real cube root (C17 7.12.7.1, F.10.4.1): x scaled by a power
 // of 8 into [1, 8), seven Newton steps in long double, then scaled back
 // exactly; zeros, infinities and NaN come back as they are. cbrtf computes
