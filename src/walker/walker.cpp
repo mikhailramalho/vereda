@@ -205,8 +205,8 @@ public:
     });
     trace.pointerBits = mem.pointerBits();
     for (GlobalVariable &g : m.globals())
-      if (auto *var = namedObject(&g))
-        nameObject(mem.global(&g), {var->first, var->second, "", false});
+      if (const NamedObject *var = namedObject(&g))
+        nameObject(mem.global(&g), {var->name, var->type, "", false});
     for (Function &fn : m)
       if (Term p = mem.globalIfAny(&fn))
         nameObject(p, {fn.getName().str(), nullptr, "", true});
@@ -1423,11 +1423,10 @@ private:
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
       for (const DbgRecord &rec : inst.getDbgRecordRange())
-        if (std::optional<ir::DbgAssign> a = ir::dbgAssign(rec))
+        if (const CachedDbgAssign *a = cachedDbgAssign(rec))
           if (Term v = traceValue(a->value))
-            trace.add(Step::Assignment, guard, a->loc, a->name, v, a->isUnsigned, 0, nullptr, {},
-                      a->value->getType()->isFloatingPointTy(),
-                      a->value->getType()->isPointerTy(), a->type);
+            trace.add(Step::Assignment, guard, a->locId, a->textId, v, a->isUnsigned, 0, nullptr,
+                      {}, a->isFloat, a->isPointer, a->type);
       if (isa<PHINode>(inst))
         continue;
       if (inst.isTerminator())
@@ -1507,10 +1506,10 @@ private:
       Term c = enc.value(br->getCondition());
       Term taken[2] = {t.land(guard, c), t.land(guard, t.lnot(c))};
       if (opts.witness)
-        if (std::optional<ir::BranchSite> site = ir::branchSite(*br))
+        if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
-            if (site->taken[i] && !t.isFalse(taken[i]))
-              trace.add(Step::Branch, taken[i], site->loc, *site->taken[i] ? "true" : "false");
+            if (site->takenTextId[i] && !t.isFalse(taken[i]))
+              trace.add(Step::Branch, taken[i], site->locId, *site->takenTextId[i]);
       // Under --multi-property a path goes on past a failed sanitizer check,
       // as past a failed assertion, with the value the instruction computes.
       Term edge[2] = {c, t.lnot(c)};
@@ -1780,24 +1779,25 @@ private:
       return guard;
     }
     if (name.starts_with("__VERIFIER_nondet_")) {
+      const CachedNondetSite &nondet = cachedNondetSite(c, name);
       // In a summarised iteration, element k of values fresh per iteration,
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v =
           summary && summary->loop->contains(&c)
-              ? t.select(t.symbol(tag() + "#" + std::to_string(summaryCount) + "." +
+              ? t.select(t.symbol(nondet.tag + "#" + std::to_string(summaryCount) + "." +
                                       std::to_string(summary->nondets++),
                                   s.mkArraySort(s.mkBVSort(summary->index.width()),
                                                 enc.sort(c.getType()))),
                          summary->index)
-              : enc.fresh(c.getType(), tag());
+              : enc.fresh(c.getType(), nondet.tag);
       enc.bind(&c, v);
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without
       // a prototype, as in many SV-COMP tasks, is variadic and called
       // without the "...", but returns the same type.
       if (opts.witness && c.getType() == callee->getReturnType())
-        trace.add(Step::Call, guard, ir::location(c), name, v);
+        trace.add(Step::Call, guard, nondet.locId, nondet.textId, v);
       return guard;
     }
     if (name == "__VERIFIER_assume") {
@@ -2365,16 +2365,24 @@ private:
   }
 
   // The one value v takes where guard holds (0 if it holds nowhere), which
-  // the solver checks; folding terms as they are built settles most
-  // without it. None when v may take several.
+  // the solver checks unless folding terms as they are built, the path's
+  // bounds or a guard already found infeasible settle it. None when v may
+  // take several.
   std::optional<uint64_t> single(Term v, Term guard) {
     if (const APInt *c = t.constant(v))
       return c->getLimitedValue();
+    if (unsatGuards.contains(guard.id()))
+      return 0; // the path is infeasible
+    auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
+    if (std::optional<encode::Terms::Range> r = t.range(v, known); r && r->lo == r->hi)
+      return r->lo;
     // Symbolic memory-size queries can train the final solve (#452).
     t.preserveQueryState();
     camada::CheckResult feasible = encode::checked(s, s.checkSatAssuming({t.solverTerm(guard)}));
-    if (feasible == camada::CheckResult::UNSAT)
+    if (feasible == camada::CheckResult::UNSAT) {
+      unsatGuards.insert(guard.id());
       return 0; // the path is infeasible
+    }
     if (feasible != camada::CheckResult::SAT)
       return std::nullopt;
     auto model = s.getBVUnsigned(t.solverTerm(v));
@@ -2451,8 +2459,8 @@ private:
         // may have lowered to a dbg_value of its address; ESBMC checks no
         // other memory.
         std::string name;
-        if (auto *var = namedObject(ptr))
-          name = var->first;
+        if (const NamedObject *var = namedObject(ptr))
+          name = var->name;
         else if (auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(ptr)))
           for (DbgVariableRecord *d : findDVRValues(a))
             if (d->getExpression()->isDeref()) {
@@ -2498,9 +2506,9 @@ private:
       Type *ty = v->getType();
       bool isFloat = printedFloat(ty), isPointer = tracedPointer(ty);
       if (w->getDebugLoc() && ((ty->isIntegerTy() && !ty->isIntegerTy(1)) || isFloat || isPointer))
-        if (auto *var = namedObject(w->getPointerOperand()))
-          trace.add(Step::Assignment, guard, ir::location(*w), var->first,
-                    isPointer ? enc.value(v) : bits, false, 0, var->second, mem.offset(p),
+        if (const NamedObject *var = namedObject(w->getPointerOperand()))
+          trace.add(Step::Assignment, guard, internLoc(*w), var->textId,
+                    isPointer ? enc.value(v) : bits, false, 0, var->type, mem.offset(p),
                     isFloat, isPointer);
       return true;
     }
@@ -2540,9 +2548,87 @@ private:
       trace.nameObject(id->getZExtValue(), std::move(name));
   }
 
+  struct NamedObject {
+    std::string name;
+    const DIType *type;
+    uint32_t textId;
+  };
+
+  struct CachedDbgAssign {
+    uint32_t locId;
+    uint32_t textId;
+    const Value *value;
+    bool isUnsigned;
+    bool isFloat;
+    bool isPointer;
+    const DIType *type;
+  };
+
+  struct CachedBranchSite {
+    uint32_t locId;
+    std::optional<uint32_t> takenTextId[2];
+  };
+
+  struct CachedNondetSite {
+    std::string tag;
+    uint32_t locId = 0;
+    uint32_t textId = 0;
+  };
+
+  uint32_t internLoc(const DebugLoc &loc, const Function *fn) {
+    auto [it, inserted] = locIds.try_emplace({loc.get(), fn});
+    if (inserted)
+      it->second = trace.internLoc(ir::location(loc, fn->getName()));
+    return it->second;
+  }
+
+  uint32_t internLoc(const Instruction &inst) {
+    return internLoc(inst.getDebugLoc(), inst.getFunction());
+  }
+
+  const CachedDbgAssign *cachedDbgAssign(const DbgRecord &rec) {
+    auto [it, inserted] = dbgAssigns.try_emplace(&rec);
+    if (inserted) {
+      if (std::optional<ir::DbgAssign> a = ir::dbgAssign(rec)) {
+        Type *ty = a->value->getType();
+        it->second = CachedDbgAssign{trace.internLoc(a->loc), trace.internText(a->name),
+                                     a->value, a->isUnsigned, ty->isFloatingPointTy(),
+                                     ty->isPointerTy(), a->type};
+      }
+    }
+    return it->second ? &*it->second : nullptr;
+  }
+
+  const CachedBranchSite *cachedBranchSite(const CondBrInst &br) {
+    auto [it, inserted] = branchSites.try_emplace(&br);
+    if (inserted) {
+      if (std::optional<ir::BranchSite> site = ir::branchSite(br)) {
+        CachedBranchSite cached{trace.internLoc(site->loc), {}};
+        for (unsigned i = 0; i < 2; ++i)
+          if (site->taken[i])
+            cached.takenTextId[i] = trace.internText(*site->taken[i] ? "true" : "false");
+        it->second = cached;
+      }
+    }
+    return it->second ? &*it->second : nullptr;
+  }
+
+  const CachedNondetSite &cachedNondetSite(const CallBase &c, StringRef name) {
+    auto [it, inserted] = nondetSites.try_emplace(&c);
+    if (inserted) {
+      it->second.tag = name.str() + "@" + ir::location(c).str();
+      if (opts.witness) {
+        it->second.locId = internLoc(c);
+        it->second.textId = trace.internText(name);
+      }
+    }
+    return it->second;
+  }
+
   // The source variable whose memory p points into, when it is a global or
-  // a local kept in memory with a name in the debug info: name and type.
-  const std::pair<std::string, const DIType *> *namedObject(Value *p) {
+  // a local kept in memory with a name in the debug info: name, type and
+  // interned trace text id.
+  const NamedObject *namedObject(Value *p) {
     while (auto *g = dyn_cast<GEPOperator>(p))
       p = g->getPointerOperand();
     p = p->stripPointerCasts();
@@ -2551,13 +2637,17 @@ private:
       if (auto *gv = dyn_cast<GlobalVariable>(p)) {
         SmallVector<DIGlobalVariableExpression *, 1> vars;
         gv->getDebugInfo(vars);
-        if (!vars.empty())
-          it->second.emplace(vars[0]->getVariable()->getName().str(),
-                             vars[0]->getVariable()->getType());
+        if (!vars.empty()) {
+          StringRef name = vars[0]->getVariable()->getName();
+          it->second = NamedObject{name.str(), vars[0]->getVariable()->getType(),
+                                   trace.internText(name)};
+        }
       } else if (auto *a = dyn_cast<AllocaInst>(p)) {
         for (DbgVariableRecord *d : findDVRDeclares(a))
           if (!d->getExpression()->getNumElements()) {
-            it->second.emplace(d->getVariable()->getName().str(), d->getVariable()->getType());
+            StringRef name = d->getVariable()->getName();
+            it->second = NamedObject{name.str(), d->getVariable()->getType(),
+                                     trace.internText(name)};
             break;
           }
       }
@@ -2705,9 +2795,9 @@ private:
 
   // How many bytes a range of n bytes at the pointers ptrs can cover: n when
   // it is a constant, else the fewest bytes left in their objects, when
-  // these are constants and the solver shows n stays within them on this
-  // path (a larger n reads past an object, which the model's loop does byte
-  // by byte). None past Memory::MaxBytes.
+  // these are constants and the path's bounds or the solver show n stays
+  // within them on this path (a larger n reads past an object, which the
+  // model's loop does byte by byte). None past Memory::MaxBytes.
   std::optional<uint64_t> rangeBound(Term n, Term guard,
                                      std::initializer_list<Term> ptrs) {
     if (const APInt *k = t.constant(n))
@@ -2719,7 +2809,9 @@ private:
         return std::nullopt;
       bound = std::min(bound, (*size - *off).getZExtValue());
     }
-    Term over = t.ugt(n, t.bv(bound, n.width()));
+    Term over = enc.assuming(t.ugt(n, t.bv(bound, n.width())));
+    if (t.isFalse(over))
+      return bound;
     t.preserveQueryState();
     if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(over)})) !=
         camada::CheckResult::UNSAT)
@@ -2842,7 +2934,11 @@ private:
   DenseMap<const Value *, bool> exposes;  // exposed, per alloca, global and function
   DenseMap<const Value *, bool> copies;   // copyOnly, per load, argument and call
   DenseMap<const Value *, Shadow> shadows;
-  DenseMap<const Value *, std::optional<std::pair<std::string, const DIType *>>> namedObjects;
+  DenseMap<const Value *, std::optional<NamedObject>> namedObjects;
+  DenseMap<std::pair<const DILocation *, const Function *>, uint32_t> locIds;
+  DenseMap<const DbgRecord *, std::optional<CachedDbgAssign>> dbgAssigns;
+  DenseMap<const CondBrInst *, std::optional<CachedBranchSite>> branchSites;
+  DenseMap<const CallBase *, CachedNondetSite> nondetSites;
   SmallVector<Function *, 8> stack;
   SmallVector<VarArgs, 2> varArgs; // of the variadic frames on the stack, innermost last
   // The call to the reach_error being walked, if any: the witness puts a
