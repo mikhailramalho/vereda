@@ -813,11 +813,18 @@ Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
   n = node(b);
   if (n && n->op == Op::Ite && n->c == a) return ite(land(lnot(c), n->a), n->b, a);
   // Each arm as its side of the condition sees it: given 0 < m, the arm
-  // ite(m < 0, 0, m) is m (given).
+  // ite(m < 0, 0, m) is m (given). Once: the arms given returns need not
+  // be ones it leaves alone, and rebuilding with them again never ended on
+  // zero_sum5.
   if (!a.isBool()) {
     Ref p = given(a, c, true), q = given(b, c, false);
-    if (p != a || q != b)
-      return ite(c, p, q);
+    if (p != a || q != b) {
+      bool outer = inAssuming;
+      inAssuming = true;
+      Ref r = ite(c, p, q);
+      inAssuming = outer;
+      return r;
+    }
   }
   return make({Op::Ite, c, a, b});
 }
