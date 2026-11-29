@@ -279,7 +279,11 @@ public:
   // not, and, or, ite, concat, extract and extensions, over at most a
   // budget of nodes. Equal to e only where known's bounds hold, so it is
   // never cached here; e itself when nothing folds.
-  Ref assuming(const Ref &e, Known known);
+  Ref assuming(const Ref &e, Known known, unsigned budget = 256);
+  // e where cond holds (or fails, when !holds), as assuming rebuilds it
+  // under the bounds narrow finds in cond; e itself inside an assuming walk,
+  // whose range queries share one cache.
+  Ref given(const Ref &e, const Ref &cond, bool holds);
   // Symbol x is below limit, at least 1, wherever a term holding it is
   // read: the index of a summarised loop's iteration, whose terms count only
   // under its guard.
@@ -369,6 +373,12 @@ private:
   camada::SMTExprRef build(const Node &n);
   // n's operation applied to other operands.
   Ref rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c);
+  // Whether an assuming walk is running (given).
+  bool inAssuming = false;
+  // cmp(a, b) for a comparison op, pushed into an ite on either side whose
+  // condition says something about the other side: cmp(s, ite(c, x, y)) is
+  // ite(c, cmp(s given c, x), cmp(s given !c, y)). Null when it does not.
+  Ref pushed(Op op, const Ref &a, const Ref &b);
   // def(index) of the lambda l, once per index.
   Ref reduce(const Ref &l, const Ref &index);
 
