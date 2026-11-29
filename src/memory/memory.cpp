@@ -828,27 +828,41 @@ void Memory::flushObject(State &st, uint64_t o) {
       return;
     }
   }
-  std::optional<Key> last; // the element last moved
-  st.known.forObject(o, [&](Key k, const State::Cell &c) {
-    if (!shift)
-      return storeArrays(st, k.first, ptr(k), c);
-    // An element moves whole, as one store; its bytes not known are the
-    // array's. Keys come in order, so its other bytes follow this one.
-    // The array is read only for those: an element written whole needs no
-    // read.
-    Key e{k.first, k.second >> shift << shift};
-    if (last == e)
-      return;
-    last = e;
-    const State::Cell &own = *st.separate.find({e.first, 0});
-    Term i = t.bv(APInt(ptrBits - shift, e.second >> shift));
+  if (!shift) {
+    // One lookup and one address buffer per object, not per byte: whether
+    // the object has its own arrays cannot change while its bytes go there.
+    const State::Cell *own = st.separate.find({o, 0});
+    State::Cell arrays = own ? *own : State::Cell{st.data, st.prov};
+    APInt base = APInt(ObjBits + ptrBits, o) << ptrBits, at = base;
+    st.known.forObject(o, [&](Key k, const State::Cell &c) {
+      at = base;
+      at |= k.second;
+      Term p = t.bv(at);
+      arrays = own ? storeOwn(o, arrays, p, c)
+                   : State::Cell{t.store(arrays.data, p, c.data), t.store(arrays.prov, p, c.prov)};
+    });
+    if (own)
+      st.separate.set({o, 0}, arrays);
+    else
+      st.data = arrays.data, st.prov = arrays.prov;
+    return;
+  }
+  // An element moves whole, as one store; its bytes not known are the
+  // array's. Keys come in order, so an element's known bytes arrive
+  // together and are gathered as they pass, and the stores chain on data,
+  // which goes into separate once. The array is read only for the bytes not
+  // known: an element written whole needs no read.
+  std::optional<State::Cell> own; // looked up at the first known byte
+  Term data;
+  std::optional<uint64_t> at; // the offset of the element being gathered
+  const State::Cell *bytes[8] = {};
+  auto move = [&] {
+    Term i = t.bv(APInt(ptrBits - shift, *at >> shift));
     // Assemble constant elements directly so flush does not intern
     // intermediate 16/24/...-bit concat constants.
     uint64_t val = 0;
     bool allConst = true;
-    const State::Cell *bytes[8];
     for (unsigned j = 0; j < elemBytes; ++j) {
-      bytes[j] = st.known.find({e.first, e.second + j});
       const APInt *c = bytes[j] ? t.constant(bytes[j]->data) : nullptr;
       if (c)
         val |= c->getZExtValue() << (8 * j);
@@ -862,13 +876,31 @@ void Memory::flushObject(State &st, uint64_t o) {
       Term old;
       for (unsigned j = 0; j < elemBytes; ++j) {
         if (!bytes[j] && !old)
-          old = t.select(own.data, i);
+          old = t.select(data, i);
         Term byte = bytes[j] ? bytes[j]->data : t.extract(old, 8 * j + 7, 8 * j);
         elem = j ? t.concat(byte, elem) : byte;
       }
     }
-    st.separate.set({e.first, 0}, {t.store(own.data, i, elem), own.prov});
+    data = t.store(data, i, elem);
+  };
+  st.known.forObject(o, [&](Key k, const State::Cell &c) {
+    uint64_t e = k.second >> shift << shift;
+    if (!own) {
+      own = *st.separate.find({o, 0});
+      data = own->data;
+    }
+    if (at != e) {
+      if (at)
+        move();
+      at = e;
+      std::fill(std::begin(bytes), std::end(bytes), nullptr);
+    }
+    bytes[k.second - e] = &c;
   });
+  if (at) {
+    move();
+    st.separate.set({o, 0}, {data, own->prov});
+  }
 }
 
 void Memory::flush(State &st, std::optional<uint64_t> object) {
