@@ -134,7 +134,15 @@ std::optional<Terms::Bounds> Encoder::known(const Facts &facts, const Term &x) {
 Term Encoder::assuming(Term e) {
   if (!facts.size() || t.constant(e))
     return e;
-  return t.assuming(e, [&](const Term &x) { return known(facts, x); });
+  if (!assumedFacts.same(facts)) {
+    assumedCache.clear();
+    assumedFacts = facts;
+  }
+  if (auto it = assumedCache.find(e.id()); it != assumedCache.end())
+    return it->second;
+  Term r = t.assuming(e, [&](const Term &x) { return known(facts, x); });
+  assumedCache[e.id()] = r;
+  return r;
 }
 
 void Encoder::learn(const Term &cond, Facts &into) {
@@ -888,9 +896,6 @@ void Encoder::encode(Instruction &inst) {
     case CmpInst::ICMP_SLE: r = t.sle(a, b); break;
     default: throw Unsupported("predicate " + std::string(cmp->getPredicateName(cmp->getPredicate())));
     }
-    // The path's bounds settle it here; the term itself stays as it is
-    // for other paths.
-    r = assuming(r);
   } else if (auto *sel = dyn_cast<SelectInst>(&inst)) {
     r = t.ite(value(sel->getCondition()), value(sel->getTrueValue()),
                 value(sel->getFalseValue()));
