@@ -11,6 +11,7 @@
 #include <llvm/IR/Instruction.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/Support/Path.h>
+#include <deque>
 #include <optional>
 #include <string>
 
@@ -54,19 +55,19 @@ inline std::string joinedPath(llvm::StringRef dir, llvm::StringRef name) {
 // and a relative rest (#85), so the names are compared joined. Built once per
 // file and unit, as the walk asks again at every step: the metadata is
 // uniqued and lives as long as the driver's one LLVMContext.
-inline std::string fileName(const llvm::DIFile *file, const llvm::DILocalScope *scope) {
+inline const std::string &fileName(const llvm::DIFile *file, const llvm::DILocalScope *scope) {
   const llvm::DISubprogram *sp = scope->getSubprogram();
   const llvm::DICompileUnit *cu = sp ? sp->getUnit() : nullptr;
-  static llvm::DenseMap<std::pair<const llvm::DIFile *, const llvm::DICompileUnit *>, std::string>
-      cache;
-  auto [it, inserted] = cache.try_emplace({file, cu});
+  static std::deque<std::string> storage;
+  static llvm::DenseMap<std::pair<const llvm::DIFile *, const llvm::DICompileUnit *>, size_t> cache;
+  auto [it, inserted] = cache.try_emplace({file, cu}, storage.size());
   if (inserted) {
     std::string path = file ? joinedPath(file->getDirectory(), file->getFilename()) : "";
-    it->second = cu && path == joinedPath(cu->getDirectory(), cu->getFilename())
-                     ? cu->getFilename().str()
-                     : std::move(path);
+    storage.push_back(cu && path == joinedPath(cu->getDirectory(), cu->getFilename())
+                          ? cu->getFilename().str()
+                          : std::move(path));
   }
-  return it->second;
+  return storage[it->second];
 }
 
 inline SourceLoc location(const llvm::DebugLoc &loc, llvm::StringRef function) {

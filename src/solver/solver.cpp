@@ -74,7 +74,7 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
-               function_ref<void(const checks::Check &)> violated) {
+               function_ref<void(const checks::Check &, Model &)> violated) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
   // a bug within the bound is reported even where a loop is not unwound.
@@ -96,7 +96,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
       for (size_t j = idx + 1; j < checks.size(); ++j)
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
-      violated(checks[idx]);
+      Model model(s, t);
+      violated(checks[idx], model);
     };
 
     std::vector<Group> groups;
@@ -121,7 +122,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
           v.kind = Verdict::Violated;
           v.check = &checks[i];
         }
-        violated(checks[i]);
+        Model model(s, t);
+        violated(checks[i], model);
         continue;
       }
       auto [it, fresh] = byId.try_emplace(check.violated.id(), groups.size());
@@ -134,20 +136,22 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
         switch (encode::checked(s, s.checkSatAssuming({g.expr}))) {
-        case camada::CheckResult::SAT:
+        case camada::CheckResult::SAT: {
           if (!all) {
             reportFirst(g.indices[0]);
             return true;
           }
+          Model model(s, t);
           for (size_t idx : g.indices) {
             v.status[idx] = Status::Fails;
             if (!v.check) {
               v.kind = Verdict::Violated;
               v.check = &checks[idx];
             }
-            violated(checks[idx]);
+            violated(checks[idx], model);
           }
           break;
+        }
         case camada::CheckResult::UNSAT:
           for (size_t idx : g.indices)
             v.status[idx] = Status::Holds;
@@ -211,13 +215,14 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
           break;
         }
         std::sort(failed.begin(), failed.end());
+        Model model(s, t);
         for (size_t idx : failed) {
           v.status[idx] = Status::Fails;
           if (!v.check) {
             v.kind = Verdict::Violated;
             v.check = &checks[idx];
           }
-          violated(checks[idx]);
+          violated(checks[idx], model);
         }
         groups = std::move(next);
         break;
@@ -236,7 +241,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
 Verdict decideNonIncremental(
     encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
     function_ref<std::pair<encode::Terms *, const checks::Checks *>()> freshWalk,
-    function_ref<void(encode::Terms &, const checks::Checks &, size_t)> violated,
+    function_ref<void(encode::Terms &, const checks::Checks &, size_t, Model &)> violated,
     bool &solverUsed) {
   Verdict v;
   v.status.assign(checks.size(), Status::NotChecked);
@@ -271,8 +276,10 @@ Verdict decideNonIncremental(
       for (size_t j = idx + 1; j < checks.size(); ++j)
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
-      if (callViolated)
-        violated(*curT, *curChecks, idx);
+      if (callViolated) {
+        Model model(curT->solver(), *curT);
+        violated(*curT, *curChecks, idx, model);
+      }
     };
 
     std::vector<size_t> pending;
@@ -415,13 +422,14 @@ Verdict decideNonIncremental(
         if (failed.empty())
           return unknown(pending[0], "the solver's model violates no check");
         std::sort(failed.begin(), failed.end());
+        Model model(s, *curT);
         for (size_t idx : failed) {
           v.status[idx] = Status::Fails;
           if (!v.check) {
             v.kind = Verdict::Violated;
             v.check = &checks[idx];
           }
-          violated(*curT, *curChecks, idx);
+          violated(*curT, *curChecks, idx, model);
         }
         pending = std::move(next);
         break;
