@@ -508,10 +508,13 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
   bool mayRewalk =
       !useIncremental && !canRenew && (multiProperty || (hasNonConstAssert && hasNonConstUnwind));
-  if (!state->resumable() && !mayRewalk)
+  // A resumable walk still points into the IR, and an open unwinding check may
+  // ask for a larger bound, which walks the IR again.
+  if (!state->resumable() && !mayRewalk) {
     trace.releaseInternTables();
-  if (releaseModule && !mayRewalk && (!incrementalBMC || !hasOpenUnwind))
-    releaseModule->reset();
+    if (releaseModule && (!incrementalBMC || !hasOpenUnwind))
+      releaseModule->reset();
+  }
 
   progress("Solving with " + solver.getSolverNameAndVersion());
   vereda::util::Stopwatch solveTime;
