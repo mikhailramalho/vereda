@@ -498,7 +498,7 @@ Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
     return bv(k);
   if (op == Op::Mul && rest.size() == 1 && !k.isOne())
     if (const Node *n = node(rest[0]); n && (n->op == Op::Add || n->op == Op::Sub))
-      return linear({{rest[0], k}}, original);
+      return linear({{rest[0], k}}, [&] { return make({Op::Mul, rest[0], bv(k)}); });
   std::sort(rest.begin(), rest.end(),
             [](const Ref &x, const Ref &y) { return keyOf(x) < keyOf(y); });
   if (op == Op::BVAnd || op == Op::BVOr) {
@@ -549,7 +549,7 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
     APInt coef;
   };
   llvm::SmallVector<Part, MaxOperands> parts;
-  unsigned raw = 0, expanded = 0;
+  unsigned raw = 0, symbolic = 0, expanded = 0;
   while (!work.empty()) {
     auto [e, coef] = work.pop_back_val();
     if (const APInt *c = constant(e)) {
@@ -580,6 +580,7 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
       continue;
     }
     std::sort(fs.begin(), fs.end(), [](const Ref &x, const Ref &y) { return keyOf(x) < keyOf(y); });
+    ++symbolic;
     parts.push_back({std::move(fs), coef * m});
   }
   auto less = [](const Part &x, const Part &y) {
@@ -607,7 +608,10 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
       key.push_back(keyOf(f));
     appendWords(key, p.coef);
   }
-  if (merged.size() + !k.isZero() == raw)
+  // The key already combines constants. Keep a compound sum's solver shape
+  // unless symbolic summands merge or cancel; reassociation alone can hurt SAT.
+  if (merged.size() + !k.isZero() == raw ||
+      ((merged.size() > 1 || !k.isZero()) && merged.size() == symbolic))
     return shaped(std::move(key), original);
   return shaped(std::move(key), [&] {
     auto term = [&](const Part &p, const APInt &c) {
@@ -1467,6 +1471,11 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
       r = by >= width ? make(0, 0, 0)
                       : make(U(a->lo) << by, U(a->hi) << by, U(a->stride) << by);
     }
+    break;
+  case Op::UDiv:
+    // Constant logical shifts use UDiv internally, but retain their ranges.
+    if (const APInt *c = constant(n.b); c && c->isPowerOf2() && (a = get(n.a)))
+      r = right(*a, c->logBase2());
     break;
   case Op::LShr:
     if (const APInt *c = constant(n.b); c && (a = get(n.a)))
