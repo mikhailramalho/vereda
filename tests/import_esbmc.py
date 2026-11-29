@@ -758,6 +758,8 @@ SKIPPED_TESTS = {
 LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, past "
                            "incremental BMC's largest bound, so it runs with --no-incremental-bmc")
 PRESERVED_TESTS = {
+    "esbmc-unix/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
+    "parallel-solving/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "bitwuzla/github_1352-success": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 5 to stay well inside the test timeout",
     "esbmc-unix2/24_pids_01": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 128 to stay well inside the test timeout",
     "esbmc/github_1087": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 16 to stay well inside the test timeout",

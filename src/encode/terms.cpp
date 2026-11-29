@@ -1188,8 +1188,9 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
     bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul || n->op == Op::Concat;
     bool one = two || n->op == Op::Shl || n->op == Op::LShr || n->op == Op::Extract ||
                n->op == Op::ZExt || n->op == Op::SExt;
+    bool ite = n->op == Op::Ite;
     size_t before = stack.size();
-    for (const Ref &k : {one ? n->a : Ref(), two ? n->b : Ref()})
+    for (const Ref &k : {ite ? n->b : one ? n->a : Ref(), ite ? n->c : two ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
           !cache.count(k.id()))
         stack.push_back(k);
@@ -1262,6 +1263,13 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     if ((a = get(n.a)) && !(a->hi >> (n.a.width() - 1)))
       r = a;
     break;
+  case Op::Ite:
+    if (!(a = get(n.b)) || !(b = get(n.c)))
+      break;
+    r = make(std::min(a->lo, b->lo), std::max(a->hi, b->hi),
+             std::gcd(std::gcd(a->stride, b->stride),
+                      a->lo > b->lo ? a->lo - b->lo : b->lo - a->lo));
+    break;
   default:
     break;
   }
@@ -1304,8 +1312,10 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
     const Node *n = node(x);
     bool arith = n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
     bool ext = n && n->op == Op::SExt;
+    bool ite = n && n->op == Op::Ite;
     size_t before = stack.size();
-    for (const Ref &k : {arith || ext ? n->a : Ref(), arith ? n->b : Ref()})
+    for (const Ref &k :
+         {ite ? n->b : arith || ext ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
     if (stack.size() != before)
@@ -1330,6 +1340,11 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
         if (auto b = cache.lookup(n->b.id()))
           if (auto r = signedOp(n->op == Op::Add ? '+' : n->op == Op::Sub ? '-' : '*', *a, *b, w))
             meet(r->first, r->second);
+    if (ite) {
+      auto a = cache.lookup(n->b.id()), b = cache.lookup(n->c.id());
+      if (a && b)
+        meet(std::min(a->first, b->first), std::max(a->second, b->second));
+    }
     std::optional<std::pair<int64_t, int64_t>> r;
     if (lo <= hi)
       r = std::make_pair(lo, hi);
