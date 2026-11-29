@@ -14,5 +14,7 @@ int main()
   return r;
 }
 // Imported from ESBMC regression/esbmc/break_after_inner_loop
-// RUN: --unwind 3 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

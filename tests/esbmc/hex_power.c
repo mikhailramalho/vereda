@@ -10,5 +10,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/hex_power
-// RUN: --unwind 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$

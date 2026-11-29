@@ -67,7 +67,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix2/01_pthread54
 // Needs: --context-bound 2
-// RUN: --unwind 3 --context-bound 2
+// RUN: --context-bound 2
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

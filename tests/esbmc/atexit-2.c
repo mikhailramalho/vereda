@@ -34,7 +34,7 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc/atexit-2
 // Needs: --memory-leak-check
-// RUN: --memory-leak-check --force-malloc-success --no-unwinding-assertions --unwind 3
+// RUN: --memory-leak-check --force-malloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

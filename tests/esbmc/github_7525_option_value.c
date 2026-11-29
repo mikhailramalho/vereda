@@ -10,7 +10,7 @@ ERROR:
 }
 // Imported from ESBMC regression/esbmc/github_7525_option_value
 // Needs: --smtlib-solver-prog --all-claims
-// RUN: --smtlib-solver-prog --all-claims --unwind 1
+// RUN: --smtlib-solver-prog --all-claims
 // MODE: FUTURE
 // EXPECT: ^WARNING: .--smtlib-solver-prog. takes a value, so .--all-claims. was read as that value
 // EXPECT: ^VERIFICATION SUCCESSFUL$

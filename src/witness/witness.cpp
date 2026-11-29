@@ -11,6 +11,7 @@
 #include <llvm/Support/SHA256.h>
 #include <algorithm>
 #include <ctime>
+#include <llvm/ADT/DenseMap.h>
 #include <map>
 #include <random>
 #include <unordered_map>
@@ -355,6 +356,8 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   raw_string_ostream os(content);
   const walker::Step *target = nullptr;
   size_t lastBranching = std::string::npos; // where the last waypoint starts, if branching
+  // The input file of each interned location, or null.
+  DenseMap<uint32_t, const Source *> sourceByLoc;
   for (const walker::Step &step : trace) {
     bool isCheck = step.kind == walker::Step::Check;
     if ((isCheck && step.check != violated) || step.kind == walker::Step::Assignment ||
@@ -367,14 +370,19 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       break;
     }
     const ir::SourceLoc &stepLoc = trace.loc(step);
-    auto file = files.find(stepLoc.file);
-    if (file == files.end() || !stepLoc.line)
+    auto [src, fresh] = sourceByLoc.try_emplace(step.loc);
+    if (fresh) {
+      auto file = files.find(stepLoc.file);
+      src->second = file == files.end() ? nullptr : &file->second;
+    }
+    if (!src->second || !stepLoc.line)
       continue;
+    const Source &source = *src->second;
     if (step.kind == walker::Step::Branch) {
       auto [it, fresh] =
-          keywordCache.try_emplace(KeywordKey{&file->second, stepLoc.line, stepLoc.col});
+          keywordCache.try_emplace(KeywordKey{&source, stepLoc.line, stepLoc.col});
       if (fresh)
-        it->second = keyword(file->second, stepLoc.line, stepLoc.col);
+        it->second = keyword(source, stepLoc.line, stepLoc.col);
       if (it->second) {
         lastBranching = content.size();
         waypoint(os, "branching", stepLoc.file, it->second->first, it->second->second,
@@ -386,9 +394,9 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     if (!value.empty()) {
       lastBranching = std::string::npos;
       auto [it, fresh] =
-          retColCache.try_emplace(RetColKey{&file->second, stepLoc.line, stepLoc.col, step.text});
+          retColCache.try_emplace(RetColKey{&source, stepLoc.line, stepLoc.col, step.text});
       if (fresh)
-        it->second = returnColumn(file->second, stepLoc, trace.text(step));
+        it->second = returnColumn(source, stepLoc, trace.text(step));
       waypoint(os, "function_return", stepLoc.file, stepLoc.line, it->second, stepLoc.function,
                value);
     }

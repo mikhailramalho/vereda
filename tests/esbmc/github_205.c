@@ -31,7 +31,5 @@ int main()
 #endif
 }
 // Imported from ESBMC regression/esbmc/github_205
-// RUN: --max-k-step 5 -m32 --no-unwinding-assertions --unwind 1
-// MODE: FUTURE
+// RUN: --max-k-step 5 -m32
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

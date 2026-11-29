@@ -11,5 +11,4 @@ int main(void)
     assert(strcmp(dst, src));
 }
 // Imported from ESBMC regression/cstd/strcpy
-// RUN: --unwind 15
 // EXPECT: ^VERIFICATION SUCCESSFUL$

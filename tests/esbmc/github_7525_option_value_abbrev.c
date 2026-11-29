@@ -9,7 +9,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_7525_option_value_abbrev
 // Needs: --smtlib-solver-prog --show-loo
-// RUN: --smtlib-solver-prog --show-loo --unwind 1
+// RUN: --smtlib-solver-prog --show-loo
 // MODE: FUTURE
 // EXPECT: ^WARNING: .--smtlib-solver-prog. takes a value, so .--show-loo. was read as that value
 // EXPECT: ^VERIFICATION SUCCESSFUL$

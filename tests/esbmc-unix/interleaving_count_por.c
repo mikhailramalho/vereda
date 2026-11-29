@@ -32,7 +32,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/interleaving_count_por
 // Needs: --context-bound 3
-// RUN: --unwind 3 --context-bound 3
+// RUN: --context-bound 3
 // EXPECT: ^Number of generated interleavings: 40$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

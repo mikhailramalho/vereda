@@ -15,8 +15,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_6831_falsify_prepass_partial
-// Needs: --partial-loops --falsify-context-bound 1
-// RUN: --partial-loops --falsify-context-bound 1
+// Needs: --falsify-context-bound 1
+// RUN: --falsify-context-bound 1
 // MODE: FUTURE
 // EXPECT: ^Falsifying with context bound 1$
 // EXPECT: ^VERIFICATION SUCCESSFUL$

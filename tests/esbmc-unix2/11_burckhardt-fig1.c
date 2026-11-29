@@ -43,7 +43,6 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc-unix2/11_burckhardt-fig1
-// RUN: --unwind 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

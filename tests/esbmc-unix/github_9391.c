@@ -19,5 +19,5 @@ int main(int argc, char **argv)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_9391
-// RUN: --unwind 3 --multi-property
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$

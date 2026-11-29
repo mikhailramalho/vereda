@@ -12,5 +12,4 @@ int main() {
 
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_Recursion2
-// RUN: --no-unwinding-assertions --unwind 11
 // EXPECT: ^VERIFICATION SUCCESSFUL$

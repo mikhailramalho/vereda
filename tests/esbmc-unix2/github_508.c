@@ -21,5 +21,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/github_508
-// RUN: --unwind 5
 // EXPECT: ^VERIFICATION SUCCESSFUL$

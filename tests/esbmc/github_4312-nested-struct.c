@@ -31,7 +31,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_4312-nested-struct
 // Needs: --all-witnesses --max-witnesses 4
-// RUN: --all-witnesses --max-witnesses 4 --no-unwinding-assertions --unwind 1
+// RUN: --all-witnesses --max-witnesses 4
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \[Counterexamples - 4 witnesses\]

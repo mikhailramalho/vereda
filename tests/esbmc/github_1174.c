@@ -16,5 +16,4 @@ int main()
   assert(r < 2);
 }
 // Imported from ESBMC regression/esbmc/github_1174
-// RUN: --no-unwinding-assertions --unwind 1
 // EXPECT: ^VERIFICATION FAILED$

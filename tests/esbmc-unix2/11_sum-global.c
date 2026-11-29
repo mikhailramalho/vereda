@@ -49,7 +49,6 @@ assert(pc_preds(2, [[[inf|3],[5|sup]],[[inf|0],[2|sup]]], from)),
 assert(pc_preds(2, [[[4|4]],[[1|1]]], to)).
 */
 // Imported from ESBMC regression/esbmc-unix2/11_sum-global
-// RUN: --unwind 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

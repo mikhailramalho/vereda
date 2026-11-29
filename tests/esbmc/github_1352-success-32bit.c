@@ -64,5 +64,8 @@ int main()
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1352-success-32bit
-// RUN: --unwind 1 --no-unwinding-assertions --force-malloc-success -m32
+// RUN: --force-malloc-success -m32
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED

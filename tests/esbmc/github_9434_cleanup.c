@@ -34,7 +34,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9434_cleanup
-// RUN: -m64 --unwind 3
+// RUN: -m64
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

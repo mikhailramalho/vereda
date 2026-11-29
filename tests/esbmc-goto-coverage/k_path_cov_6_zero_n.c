@@ -18,7 +18,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/k_path_cov_6_zero_n
 // Needs: --k-path-coverage=0
-// RUN: --k-path-coverage=0 --unwind 2 --no-unwinding-assertions
+// RUN: --k-path-coverage=0
 // MODE: FUTURE
 // EXPECT: ^ERROR: --k-path-coverage=N requires 1 <= N <= 30 \(got 0\)$
 // Vereda: verdict none
