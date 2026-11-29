@@ -102,6 +102,10 @@ public:
   auto end() const { return steps.end(); }
   size_t size() const { return steps.size(); }
   void truncate(size_t n) { steps.resize(n); }
+  void truncateObjects(size_t from, size_t to) {
+    for (size_t id = from; id < to; ++id)
+      names.erase(id);
+  }
   bool empty() const { return steps.empty(); }
 
 private:
