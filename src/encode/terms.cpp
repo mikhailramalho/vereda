@@ -1553,13 +1553,15 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = go(isTrue(d) ? b : c);
     } else {
       auto [p, q] = go2(b, c);
-      // A conjunction that stays an And keeps its original node so phi ites
-      // remain shared with the path guards they came from (rebuilding stripped
-      // guard chains slowed freire1_valuebound2 from 7 s to over 60 s), while
-      // non-And conditions and full collapses still simplify (keeping
-      // esbmc/32_floppy's solve speedup).
+      // A guard that stays the same connective (And, Or or Not) keeps its
+      // original node, so phi ites remain shared with the path guards they
+      // came from (rebuilding stripped guard chains slowed freire1_valuebound2
+      // from 7 s to over 60 s), while other conditions and full collapses
+      // still simplify (keeping esbmc/32_floppy's solve speedup).
       const Node *na = node(a), *nd = node(d);
-      Ref cond = na && na->op == Op::And && nd && nd->op == Op::And ? a : d;
+      bool guard = na && nd && na->op == nd->op &&
+                   (na->op == Op::And || na->op == Op::Or || na->op == Op::Not);
+      Ref cond = guard ? a : d;
       if (cond != a || p != b || q != c)
         r = ite(cond, p, q);
     }
