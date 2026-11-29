@@ -2,6 +2,7 @@
 #pragma once
 #include "checks/checks.h"
 #include <camada/camada.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/Support/Error.h>
 #include <string>
@@ -33,8 +34,12 @@ struct Verdict {
 // one while its model is available, and stops there unless all is set.
 // With skipUnwindModel, an unwinding check that folds to true fails without a solver call,
 // as in decideNonIncremental.
+// When provedUnsat is non-null, checks whose violated term id is already in it
+// are skipped as Holds, and newly proved UNSAT term ids are inserted into it.
+// Only valid while t's global constraints grow monotonically.
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
-               llvm::function_ref<void(const checks::Check &)> violated);
+               llvm::function_ref<void(const checks::Check &)> violated,
+               llvm::DenseSet<const void *> *provedUnsat = nullptr);
 
 // Non-incremental mode: asserts each phase's disjunction directly and calls
 // check() without assumptions or push/pop. When a further query is needed
@@ -46,6 +51,6 @@ Verdict decideNonIncremental(
     encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
     llvm::function_ref<std::pair<encode::Terms *, const checks::Checks *>()> freshWalk,
     llvm::function_ref<void(encode::Terms &, const checks::Checks &, size_t)> violated,
-    bool &solverUsed);
+    bool &solverUsed, llvm::DenseSet<const void *> *provedUnsat = nullptr);
 
 } // namespace vereda::solver

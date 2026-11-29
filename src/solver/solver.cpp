@@ -74,7 +74,8 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
-               function_ref<void(const checks::Check &)> violated) {
+               function_ref<void(const checks::Check &)> violated,
+               DenseSet<const void *> *provedUnsat) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
   // a bug within the bound is reported even where a loop is not unwound.
@@ -106,6 +107,10 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
       if (check.isUnwinding() != unwinding)
         continue;
       if (t.isFalse(check.violated)) {
+        v.status[i] = Status::Holds;
+        continue;
+      }
+      if (provedUnsat && provedUnsat->count(check.violated.id())) {
         v.status[i] = Status::Holds;
         continue;
       }
@@ -149,6 +154,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
           }
           break;
         case camada::CheckResult::UNSAT:
+          if (provedUnsat)
+            provedUnsat->insert(checks[g.indices[0]].violated.id());
           for (size_t idx : g.indices)
             v.status[idx] = Status::Holds;
           break;
@@ -189,9 +196,12 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
         exprs.push_back(g.expr);
       switch (encode::checked(s, s.checkSatAssuming({disjunction(s, exprs)}))) {
       case camada::CheckResult::UNSAT:
-        for (const Group &g : groups)
+        for (const Group &g : groups) {
+          if (provedUnsat)
+            provedUnsat->insert(checks[g.indices[0]].violated.id());
           for (size_t idx : g.indices)
             v.status[idx] = Status::Holds;
+        }
         groups.clear();
         break;
       case camada::CheckResult::SAT: {
@@ -237,7 +247,7 @@ Verdict decideNonIncremental(
     encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
     function_ref<std::pair<encode::Terms *, const checks::Checks *>()> freshWalk,
     function_ref<void(encode::Terms &, const checks::Checks &, size_t)> violated,
-    bool &solverUsed) {
+    bool &solverUsed, DenseSet<const void *> *provedUnsat) {
   Verdict v;
   v.status.assign(checks.size(), Status::NotChecked);
   solverUsed = false;
@@ -280,6 +290,10 @@ Verdict decideNonIncremental(
       if (checks[i].isUnwinding() != unwinding)
         continue;
       if (curT->isFalse((*curChecks)[i].violated)) {
+        v.status[i] = Status::Holds;
+        continue;
+      }
+      if (provedUnsat && provedUnsat->count(checks[i].violated.id())) {
         v.status[i] = Status::Holds;
         continue;
       }
@@ -345,8 +359,11 @@ Verdict decideNonIncremental(
 
       switch (encode::checked(s, s.check())) {
       case camada::CheckResult::UNSAT:
-        for (size_t idx : pending)
+        for (size_t idx : pending) {
           v.status[idx] = Status::Holds;
+          if (provedUnsat)
+            provedUnsat->insert(checks[idx].violated.id());
+        }
         pending.clear();
         break;
       case camada::CheckResult::SAT: {
@@ -370,8 +387,11 @@ Verdict decideNonIncremental(
               // so none of those groups can fail anywhere; unknown says nothing.
               if (earlierResult == camada::CheckResult::UNSAT)
                 for (const Group &g : lower)
-                  for (size_t idx : g.indices)
+                  for (size_t idx : g.indices) {
                     v.status[idx] = Status::Holds;
+                    if (provedUnsat)
+                      provedUnsat->insert(checks[idx].violated.id());
+                  }
               s.pop();
               s.addConstraint(first->expr);
               if (encode::checked(s, s.check()) != camada::CheckResult::SAT)

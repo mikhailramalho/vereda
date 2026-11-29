@@ -10,6 +10,7 @@
 #include "witness/witness.h"
 #include "vereda-version.h"
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Config/llvm-config.h>
@@ -331,6 +332,9 @@ struct BMCState {
   std::unique_ptr<vereda::memory::Memory> memory;
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
+  // Check violated term ids proved UNSAT under terms' global constraints,
+  // which only grow while this state is reused across incremental-BMC bounds.
+  llvm::DenseSet<const void *> provedUnsat;
 
   BMCState(camada::SMTSolverRef solver, Function &fn, bool trackInit = false)
       : solver(std::move(solver)), terms(*this->solver),
@@ -469,7 +473,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   };
   bool hasNonConstAssert = false, hasNonConstUnwind = false;
   for (const vereda::checks::Check &c : checks) {
-    if (terms.isFalse(c.violated))
+    if (terms.isFalse(c.violated) || state->provedUnsat.count(c.violated.id()))
       continue;
     if (isAssertion(c))
       hasNonConstAssert = true;
@@ -484,7 +488,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     unsigned least = UINT_MAX;
     bool bounded = true;
     for (const vereda::checks::Check &c : checks) {
-      if (!c.isUnwinding() || terms.isFalse(c.violated))
+      if (!c.isUnwinding() || terms.isFalse(c.violated) ||
+          state->provedUnsat.count(c.violated.id()))
         continue;
       if (c.unwindsAt <= bound) {
         bounded = false;
@@ -556,12 +561,14 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   bool initialSolverUsed = false;
   if (renew)
     terms.renew(/*force=*/freshSolver);
+  auto *provedUnsat = retained ? &state->provedUnsat : nullptr;
   vereda::solver::Verdict verdict =
       useIncremental
           ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC,
                                    [&](const vereda::checks::Check &c) {
                                      onViolated(terms, checks, trace, &c - checks.data());
-                                   })
+                                   },
+                                   provedUnsat)
           : vereda::solver::decideNonIncremental(
                 terms, checks, multiProperty, incrementalBMC,
                 [&]() -> std::pair<vereda::encode::Terms *, const vereda::checks::Checks *> {
@@ -613,7 +620,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                       (&curTerms == &terms) ? trace : freshState->trace;
                   onViolated(curTerms, curChecks, curTrace, idx);
                 },
-                initialSolverUsed);
+                initialSolverUsed, provedUnsat);
   if (!traced)
     solvingTime();
 
