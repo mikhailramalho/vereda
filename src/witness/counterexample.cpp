@@ -195,6 +195,8 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     // has the term of the last one under this key, whose value lengths holds.
     if (!step.type && !step.isPointer && v && v->getActiveBits() <= 64)
       lengths[keyBuf] = v->getZExtValue();
+    if (step.isArtificial) // ESBMC shows no state for it
+      continue;
     LastValue::Kind kind;
     uint64_t val = 0;
     std::string wideBits;
