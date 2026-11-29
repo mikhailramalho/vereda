@@ -682,6 +682,9 @@ Term Memory::ptr(const Key &k) {
 }
 
 void Memory::flushObject(State &st, uint64_t o) {
+  uint64_t knownCount = st.known.objectSize(o);
+  if (knownCount == 0)
+    return;
   unsigned shift = shifts.lookup(o);
   unsigned elemBytes = 1u << shift;
   bool byOffset = owned.count(o);
@@ -690,6 +693,7 @@ void Memory::flushObject(State &st, uint64_t o) {
   // array is never read: use its dominant value or an exact compact function
   // of the index instead of a store chain over the nondet initial array.
   if (size && !size->isZero() && size->ule(MaxKnown) &&
+      knownCount == size->getZExtValue() &&
       (size->getZExtValue() & (elemBytes - 1)) == 0 &&
       (st.separate.find({o, 0}) || size->getZExtValue() >= MinSeparate)) {
     uint64_t n = size->getZExtValue();
@@ -869,10 +873,14 @@ void Memory::flushObject(State &st, uint64_t o) {
 
 void Memory::flush(State &st, std::optional<uint64_t> object) {
   if (object) {
+    if (!st.known.hasObject(*object))
+      return;
     flushObject(st, *object);
     st.known.eraseObject(*object);
     return;
   }
+  if (st.known.size() == 0)
+    return;
   std::vector<uint64_t> objs;
   st.known.forEach([&](Key k, const State::Cell &) {
     if (objs.empty() || objs.back() != k.first)
@@ -1165,6 +1173,8 @@ CellMap Memory::mergeSeparate(Term c, const State &a, const State &b) {
 }
 
 void Memory::prepare(State &st, Term p) {
+  if (st.known.size() == 0)
+    return;
   Term c, x, y;
   if (key(p) || t.split(p, c, x, y))
     return;
