@@ -1536,16 +1536,15 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         r = rebuild(*n, p, q, c);
     }
     break;
-  // A condition that does not fold stays as it is, shared with the path
-  // guards it came from: rebuilt without the conjuncts the facts hold, it
-  // repeated the guards, and freire1_valuebound2 solved 8 s -> over 60 s.
-  case Op::Not:
-  case Op::And:
+  case Op::Not: r = lnot(go(a)); break;
+  case Op::And: {
+    Ref p = go(a);
+    r = isFalse(p) ? p : land(p, go(b));
+    break;
+  }
   case Op::Or: {
-    auto [p, q] = n->op == Op::Not ? std::make_pair(go(a), b) : go2(a, b);
-    Ref s = n->op == Op::Not ? lnot(p) : n->op == Op::And ? land(p, q) : lor(p, q);
-    if (isTrue(s) || isFalse(s))
-      r = s;
+    Ref p = go(a);
+    r = isTrue(p) ? p : lor(p, go(b));
     break;
   }
   case Op::Ite: {
@@ -1554,7 +1553,15 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = go(isTrue(d) ? b : c);
     } else {
       auto [p, q] = go2(b, c);
-      r = ite(d, p, q);
+      // A conjunction that stays an And keeps its original node so phi ites
+      // remain shared with the path guards they came from (rebuilding stripped
+      // guard chains slowed freire1_valuebound2 from 7 s to over 60 s), while
+      // non-And conditions and full collapses still simplify (keeping
+      // esbmc/32_floppy's solve speedup).
+      const Node *na = node(a), *nd = node(d);
+      Ref cond = na && na->op == Op::And && nd && nd->op == Op::And ? a : d;
+      if (cond != a || p != b || q != c)
+        r = ite(cond, p, q);
     }
     break;
   }
@@ -1637,10 +1644,14 @@ Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {
   if (yes == s && no == s)
     return {};
   Node cmp{op};
+  bool outer = inAssuming;
+  inAssuming = true;
   auto build = [&](const Ref &side, const Ref &arm) {
     return left ? rebuild(cmp, arm, side, Ref()) : rebuild(cmp, side, arm, Ref());
   };
-  return ite(n.a, build(yes, n.b), build(no, n.c));
+  Ref r = ite(n.a, build(yes, n.b), build(no, n.c));
+  inAssuming = outer;
+  return r;
 }
 
 unsigned Terms::zeros(const Ref &e) {
