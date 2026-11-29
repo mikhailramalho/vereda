@@ -1300,25 +1300,29 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   // flush's stores for each, and a choice per byte of a large object copied
   // on both sides solved slower than a choice of arrays.
   State a = a0, b = b0;
-  std::set<uint64_t> moved;
+  llvm::SmallDenseSet<uint64_t, 8> moved;
   llvm::DenseMap<uint64_t, size_t> differ;
-  CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *, const State::Cell *) {
+  std::vector<std::tuple<Key, const State::Cell *, const State::Cell *>> diffs;
+  CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *x, const State::Cell *y) {
     if (++differ[k.first] == MaxChoices + 1)
       moved.insert(k.first);
+    diffs.emplace_back(k, x, y);
   });
   // Only the bytes whose cells differ need a choice; the rest stay as a has
   // them. A byte known on one side only reads the other side's arrays, which
   // the flushes below change only at other objects.
   std::vector<std::pair<Key, std::pair<State::Cell, State::Cell>>> sides;
-  CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *x, const State::Cell *y) {
+  for (auto [k, x, y] : diffs) {
     if (moved.count(k.first))
-      return;
+      continue;
     State::Cell xa = x ? *x : readByte(a, ptr(k)), yb = y ? *y : readByte(b, ptr(k));
     if (xa.data != yb.data && (t.arithmetic(xa.data) || t.arithmetic(yb.data)))
       moved.insert(k.first);
     sides.push_back({k, {xa, yb}});
-  });
-  for (uint64_t object : moved) {
+  }
+  llvm::SmallVector<uint64_t, 8> flushed(moved.begin(), moved.end());
+  llvm::sort(flushed); // id order: terms built in another order get other ids
+  for (uint64_t object : flushed) {
     flush(a, object);
     flush(b, object);
   }
