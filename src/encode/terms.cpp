@@ -1529,15 +1529,20 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         r = rebuild(*n, p, q, c);
     }
     break;
-  case Op::Not: r = lnot(go(a)); break;
+  case Op::Not:
+    if (Ref p = go(a); p != a)
+      r = lnot(p);
+    break;
   case Op::And: {
     auto [p, q] = go2(a, b);
-    r = land(p, q);
+    if (p != a || q != b)
+      r = land(p, q);
     break;
   }
   case Op::Or: {
     auto [p, q] = go2(a, b);
-    r = lor(p, q);
+    if (p != a || q != b)
+      r = lor(p, q);
     break;
   }
   case Op::Ite: {
@@ -1546,18 +1551,29 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = go(isTrue(d) ? b : c);
     } else {
       auto [p, q] = go2(b, c);
-      r = ite(d, p, q);
+      if (d != a || p != b || q != c)
+        r = ite(d, p, q);
     }
     break;
   }
   case Op::Concat: {
     auto [p, q] = go2(a, b);
-    r = concat(p, q);
+    if (p != a || q != b)
+      r = concat(p, q);
     break;
   }
-  case Op::Extract: r = extract(go(a), hi, lo); break;
-  case Op::ZExt: r = zext(go(a), hi); break;
-  case Op::SExt: r = sext(go(a), hi); break;
+  case Op::Extract:
+    if (Ref p = go(a); p != a)
+      r = extract(p, hi, lo);
+    break;
+  case Op::ZExt:
+    if (Ref p = go(a); p != a)
+      r = zext(p, hi);
+    break;
+  case Op::SExt:
+    if (Ref p = go(a); p != a)
+      r = sext(p, hi);
+    break;
   case Op::Select: { // past the stores at indices b never equals
     Ref arr = a, i, v, at;
     while (budget && stored(arr, at, i, v)) {
