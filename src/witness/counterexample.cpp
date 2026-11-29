@@ -164,9 +164,6 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     StringRef text = trace.text(step);
     bool isUnsigned = step.isUnsigned;
     const DIType *valueType = step.valueType;
-    if (!step.type && !step.isPointer) // a variable's value, which may be a VLA's length
-      if (const APInt *v = model.value(step.value); v && v->getActiveBits() <= 64)
-        lengths[(loc.function + "::" + text).str()] = v->getZExtValue();
     if (step.type) { // a store into memory: name the element or member written
       const APInt *off = model.value(step.offset);
       std::optional<std::string> path;
@@ -194,6 +191,10 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       continue;
 
     const APInt *v = model.value(step.value);
+    // A variable's value, which may be a VLA's length. A step skipped above
+    // has the term of the last one under this key, whose value lengths holds.
+    if (!step.type && !step.isPointer && v && v->getActiveBits() <= 64)
+      lengths[keyBuf] = v->getZExtValue();
     LastValue::Kind kind;
     uint64_t val = 0;
     std::string wideBits;
