@@ -29,6 +29,13 @@ int main() {
   assert(s == t.add(t.add(y, t.add(t.bv(1, 32), z)), x));
   assert(t.sub(x, t.bv(5, 32)) == t.add(t.bv(-5, 32), x));
   assert(t.sub(t.add(x, t.bv(7, 32)), t.bv(7, 32)) == x);
+  // Cancelling constants disappear even when more than one variable remains.
+  Term cancelA = t.symbol("cancel_a", word), cancelB = t.symbol("cancel_b", word);
+  Term cancelled = t.add(t.add(cancelA, three), t.sub(cancelB, three));
+  auto plainSum = (*solver)->mkBVAdd(t.solverTerm(cancelA), t.solverTerm(cancelB));
+  assert(*t.solverTerm(cancelled) == *plainSum);
+  assert(cancelled == t.add(cancelA, cancelB));
+  assert(t.sub(t.add(t.add(cancelA, cancelB), three), three) == t.add(cancelA, cancelB));
   // Sums are linear forms: x + 2x is 3x, y - x + x is y, (x + y) - (y + x)
   // is 0, and a constant times a sum distributes.
   assert(t.add(x, t.mul(x, t.bv(2, 32))) == t.mul(x, three));

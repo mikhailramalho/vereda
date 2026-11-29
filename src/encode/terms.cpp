@@ -424,8 +424,8 @@ std::pair<unsigned, uint32_t> Terms::rank(const Ref &e) const {
 // whose key is new keeps the shape it was built in, as the program, SCEV or
 // the walker wrote it: the solver's time on some formulas swings several
 // times over with no more than the order of commutative operands (#536), so
-// shapes change only where the normal form drops operands (a cancellation,
-// merged constants or coefficients), and there it is written in rank order,
+// shapes change only where the normal form drops operands (a cancellation
+// or merged coefficients), and there it is written in rank order,
 // constant last.
 Ref Terms::shaped(std::vector<uint64_t> key, llvm::function_ref<Ref()> build) {
   auto it = firstShapes.find(key);
@@ -536,10 +536,9 @@ Ref Terms::chain(Op op, const Ref &a, const Ref &b) {
 // The sum of each term times its coefficient (see shaped), keyed as a linear
 // form: Add and Sub chains (up to MaxOperands deep) and products read back
 // as terms and coefficients, equal terms merged (x + 2x is 3x, x - x is 0).
-// Where that drops operands the result is written with the positive terms
-// first, in rank order, then the negative ones subtracted, then the
-// constant: (p1 + p2) - n1 - n2 + c, Sub nodes that range, zero-bit and
-// overlap reasoning read and the solver gets as they are.
+// After cancellation or coefficient merging, a smaller sum is written as
+// (p1 + p2) - n1 - n2 + c, with terms in rank order. Its Sub nodes are read
+// by range, zero-bit and overlap reasoning and sent directly to the solver.
 Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
                   llvm::function_ref<Ref()> original) {
   unsigned w = work[0].first.width();
@@ -608,10 +607,9 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
       key.push_back(keyOf(f));
     appendWords(key, p.coef);
   }
-  // The key already combines constants. Keep a compound sum's solver shape
-  // unless symbolic summands merge or cancel; reassociation alone can hurt SAT.
-  if (merged.size() + !k.isZero() == raw ||
-      ((merged.size() > 1 || !k.isZero()) && merged.size() == symbolic))
+  // Combining nonzero constants needs only a canonical key. Rebuild when
+  // constants cancel away or symbolic summands merge; reassociation can hurt SAT.
+  if (merged.size() == symbolic && (!k.isZero() || raw == symbolic))
     return shaped(std::move(key), original);
   return shaped(std::move(key), [&] {
     auto term = [&](const Part &p, const APInt &c) {
