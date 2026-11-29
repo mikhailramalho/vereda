@@ -40,5 +40,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/field-sensitivity/local_writes_w512_fail
-// RUN: --unwind 201 --solver z3
+// RUN: --solver z3
 // EXPECT: ^VERIFICATION FAILED$

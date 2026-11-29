@@ -45,7 +45,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/github_5565_getopt_long_optarg_oob_fail
 // Needs: --malloc-zero-is-null
-// RUN: --force-malloc-success --malloc-zero-is-null --incremental-bmc --unwind 3
+// RUN: --force-malloc-success --malloc-zero-is-null --incremental-bmc
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

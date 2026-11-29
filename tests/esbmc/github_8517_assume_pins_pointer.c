@@ -34,5 +34,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8517_assume_pins_pointer
-// RUN: --unwind 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$

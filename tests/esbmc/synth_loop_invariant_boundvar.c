@@ -25,7 +25,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_boundvar
 // Needs: --synthesise-loop-invariants
-// RUN: --synthesise-loop-invariants --unwind 7
+// RUN: --synthesise-loop-invariants
 // MODE: FUTURE
 // EXPECT: \A(?![\s\S]*Synthesised loop invariants)[\s\S]*\Z
 // EXPECT: ^VERIFICATION SUCCESSFUL$

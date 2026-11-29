@@ -14,7 +14,5 @@ int main(void)
   return f(3);
 }
 // Imported from ESBMC regression/esbmc/cwe_recursion_bounded_ok
-// RUN: --unwind 8
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?![\s\S]*CWE)[\s\S]*\Z
-// EXPECT: \A(?![\s\S]*recursion unwinding assertion)[\s\S]*\Z

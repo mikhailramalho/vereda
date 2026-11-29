@@ -40,5 +40,4 @@ int main()
   assert(r == 15);
 }
 // Imported from ESBMC regression/esbmc/switch_into_scope
-// RUN: --unwind 4 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

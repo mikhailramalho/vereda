@@ -9,5 +9,4 @@ _start:
     }
 }
 // Imported from ESBMC regression/esbmc/github_7903_fail
-// RUN: --unwind 8
 // EXPECT: ^VERIFICATION FAILED$

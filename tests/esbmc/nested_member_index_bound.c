@@ -17,5 +17,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/nested_member_index_bound
-// RUN: --unwind 8
 // EXPECT: ^VERIFICATION SUCCESSFUL$

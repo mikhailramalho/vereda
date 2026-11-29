@@ -13,9 +13,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/unwind_truncation_warning
-// RUN: --unwind 3 --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^WARNING: the unwinding bound cut a loop short while unwinding checks were disabled
-// Vereda: unmet EXPECT: ^WARNING: the unwinding bound cut a loop short while unwinding checks were disabled
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// EXPECT: ^VERIFICATION FAILED$
+// Without a bound it fails: ESBMC (incremental BMC and k-induction) and Vereda find a bug past the imported bound.

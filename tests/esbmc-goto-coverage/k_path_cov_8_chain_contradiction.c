@@ -26,7 +26,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/k_path_cov_8_chain_contradiction
 // Needs: --k-path-coverage=3
-// RUN: --k-path-coverage=3 --unwind 2 --no-unwinding-assertions
+// RUN: --k-path-coverage=3
 // MODE: FUTURE
 // EXPECT: ^k-Path Witnesses : 6$
 // EXPECT: ^Spanning Set : 2$

@@ -16,7 +16,6 @@ int main()
   assert(r3 == 4);
 }
 // Imported from ESBMC regression/esbmc/github_1174_oct
-// RUN: --unwind 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

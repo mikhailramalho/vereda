@@ -8280,5 +8280,5 @@ NTSTATUS ZwClose(HANDLE Handle )
 }
 }
 // Imported from ESBMC regression/esbmc/32_floppy
-// RUN: --unwind 1 --ub-pointer-check=false --ub-div-by-zero-check=false --error-label ERROR
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --error-label ERROR
 // EXPECT: ^VERIFICATION FAILED$

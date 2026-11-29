@@ -13,7 +13,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/40_total_stack_recursion_true
 // Needs: --stack-limit 512 --total-stack-limit 1280
-// RUN: --unwind 6 --stack-limit 512 --total-stack-limit 1280
+// RUN: --stack-limit 512 --total-stack-limit 1280
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

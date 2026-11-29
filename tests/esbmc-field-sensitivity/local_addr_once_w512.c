@@ -41,5 +41,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/field-sensitivity/local_addr_once_w512
-// RUN: --unwind 201 --solver z3
+// RUN: --solver z3
 // EXPECT: ^VERIFICATION SUCCESSFUL$

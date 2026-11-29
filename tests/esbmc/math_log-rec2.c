@@ -31,7 +31,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/math_log-rec2
-// RUN: --unwind 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
 // Vereda: verdict FAILED

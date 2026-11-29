@@ -10,5 +10,4 @@ _start:
     }
 }
 // Imported from ESBMC regression/esbmc/github_7903_both_live
-// RUN: --unwind 8
 // EXPECT: ^VERIFICATION SUCCESSFUL$

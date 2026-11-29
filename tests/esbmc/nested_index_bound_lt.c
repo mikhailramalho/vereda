@@ -8,5 +8,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/nested_index_bound_lt
-// RUN: --unwind 8
 // EXPECT: ^VERIFICATION SUCCESSFUL$

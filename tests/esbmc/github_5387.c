@@ -19,5 +19,4 @@ int main(void)
   return r;
 }
 // Imported from ESBMC regression/esbmc/github_5387
-// RUN: --unwind 24
 // EXPECT: ^VERIFICATION FAILED$

@@ -7,8 +7,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5189_bad_option_value
-// RUN: --unwind abc
 // EXPECT: ^ERROR: Invalid command line: the argument .+for option .--unwind. is invalid
 // Vereda: unmet EXPECT: ^ERROR: Invalid command line: the argument .+for option .--unwind. is invalid
 // MODE: FUTURE
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

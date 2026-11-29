@@ -19,5 +19,5 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1408
-// RUN: --multi-property --unwind 3
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$

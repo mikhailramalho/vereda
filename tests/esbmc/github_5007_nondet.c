@@ -11,7 +11,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_5007_nondet
 // Needs: --k-induction --interval-analysis
-// RUN: --k-induction --interval-analysis --unwind 4
+// RUN: --k-induction --interval-analysis
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

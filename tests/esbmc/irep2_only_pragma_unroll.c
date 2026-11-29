@@ -26,5 +26,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/irep2_only_pragma_unroll
-// RUN: --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

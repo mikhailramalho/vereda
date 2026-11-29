@@ -7,7 +7,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/nested_index_bound_fail
 // Needs: --no-pointer-arith-check
-// RUN: --unwind 8 --no-pointer-arith-check
+// RUN: --no-pointer-arith-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: array bounds violated

@@ -18,7 +18,7 @@ int main()
 }
 // Imported from ESBMC regression/termination/termination15
 // Needs: --termination
-// RUN: --termination --unwind 3
+// RUN: --termination
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

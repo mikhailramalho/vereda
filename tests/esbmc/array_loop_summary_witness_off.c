@@ -13,7 +13,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_witness_off
 // Needs: --witness-output-yaml
-// RUN: --witness-output-yaml - --no-summarize-array-loops --unwind 101 --no-unwinding-assertions
+// RUN: --witness-output-yaml - --no-summarize-array-loops
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "branching"

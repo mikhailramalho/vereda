@@ -12,7 +12,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/addressof_index_bound_fail
 // Needs: --no-pointer-arith-check
-// RUN: --unwind 6 --no-pointer-arith-check
+// RUN: --no-pointer-arith-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: array bounds violated

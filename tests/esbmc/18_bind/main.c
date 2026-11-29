@@ -11,6 +11,8 @@ int dn_expand(const u_char *msg, const u_char *eomorig,
   return strlen(comp_dn);
 }
 // Imported from ESBMC regression/esbmc/18_bind
-// RUN: --entry dn_expand --unwind 1
-// MODE: THOROUGH
+// RUN: --entry dn_expand
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

@@ -11,7 +11,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_7525_option_value_fail
 // Needs: --smtlib-solver-prog
-// RUN: --smtlib-solver-prog --no-assertions --unwind 1
+// RUN: --smtlib-solver-prog --no-assertions
 // MODE: FUTURE
 // EXPECT: ^WARNING: .--smtlib-solver-prog. takes a value, so .--no-assertions. was read as that value
 // EXPECT: ^VERIFICATION FAILED$

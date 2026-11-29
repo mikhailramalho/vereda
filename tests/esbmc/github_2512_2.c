@@ -35,5 +35,5 @@ return 0;
 }
 
 // Imported from ESBMC regression/esbmc/github_2512_2
-// RUN: --force-malloc-success --unwind 1
+// RUN: --force-malloc-success
 // EXPECT: ^VERIFICATION SUCCESSFUL$
