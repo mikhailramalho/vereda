@@ -13,7 +13,7 @@ int main()
 }
 // Imported from ESBMC regression/parallel-solving/worker_threads_option
 // Needs: --parallel-solving-threads 2
-// RUN: --unwind 41 --parallel-solving-threads 2
+// RUN: --parallel-solving-threads 2
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

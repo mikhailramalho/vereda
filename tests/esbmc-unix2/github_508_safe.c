@@ -10,6 +10,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/github_508_safe
-// RUN: --unwind 101
 // MODE: THOROUGH
 // EXPECT: ^VERIFICATION SUCCESSFUL$

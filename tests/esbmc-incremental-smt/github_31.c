@@ -22,5 +22,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/incremental-smt/github_31
-// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --solver z3 --unwind 1
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --solver z3
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Without a bound it is safe: ESBMC (incremental BMC and k-induction) and Vereda agree; its imported failure was only ESBMC's bound.

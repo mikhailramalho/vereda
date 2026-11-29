@@ -47,7 +47,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/path_guard_subsumption_oracle
 // Needs: --check-guard-subsumption
-// RUN: --unwind 136 --no-unwinding-assertions --check-guard-subsumption
+// RUN: --check-guard-subsumption
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

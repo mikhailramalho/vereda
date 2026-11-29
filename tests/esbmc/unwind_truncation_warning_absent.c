@@ -11,6 +11,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/unwind_truncation_warning_absent
-// RUN: --unwind 11 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?!(.|\n)*the unwinding bound cut a loop short)

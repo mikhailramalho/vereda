@@ -21,7 +21,6 @@ int main()
 
 }
 // Imported from ESBMC regression/linux/kernel_from_user_copy_invalid
-// RUN: --unwind 200
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

@@ -38,5 +38,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/pointer_distinct_objects_fold
-// RUN: --unwind 301 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

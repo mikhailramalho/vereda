@@ -60,5 +60,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/null_fnptr_guard_const_fold
-// RUN: --unwind 30001 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

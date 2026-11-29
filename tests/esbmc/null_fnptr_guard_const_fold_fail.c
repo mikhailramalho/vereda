@@ -36,5 +36,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/null_fnptr_guard_const_fold_fail
-// RUN: --unwind 4
 // EXPECT: ^VERIFICATION FAILED$

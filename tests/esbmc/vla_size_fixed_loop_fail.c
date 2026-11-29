@@ -11,5 +11,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/vla_size_fixed_loop_fail
-// RUN: --unwind 4
 // EXPECT: ^VERIFICATION FAILED$

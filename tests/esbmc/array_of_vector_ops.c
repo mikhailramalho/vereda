@@ -26,5 +26,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/array_of_vector_ops
-// RUN: --unwind 5
 // EXPECT: ^VERIFICATION SUCCESSFUL$

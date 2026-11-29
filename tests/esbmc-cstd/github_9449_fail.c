@@ -12,7 +12,6 @@ int main(void)
   return r != 0;
 }
 // Imported from ESBMC regression/cstd/github_9449_fail
-// RUN: --unwind 20
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: dereference failure: array bounds violated: heap object$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$

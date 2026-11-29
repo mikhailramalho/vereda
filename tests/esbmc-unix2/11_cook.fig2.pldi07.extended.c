@@ -28,7 +28,6 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/11_cook.fig2.pldi07.extended
-// RUN: --unwind 1 --no-unwinding-assertions
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict UNKNOWN

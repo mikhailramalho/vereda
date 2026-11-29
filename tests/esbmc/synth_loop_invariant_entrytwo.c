@@ -22,7 +22,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_entrytwo
 // Needs: --synthesise-loop-invariants
-// RUN: --synthesise-loop-invariants --unwind 6
+// RUN: --synthesise-loop-invariants
 // MODE: FUTURE
 // EXPECT: ^Synthesised loop invariants for 1 loop$
 // EXPECT: ^VERIFICATION SUCCESSFUL$

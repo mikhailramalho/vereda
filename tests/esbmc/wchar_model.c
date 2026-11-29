@@ -53,7 +53,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/wchar_model
-// RUN: --unwind 16
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

@@ -23,6 +23,6 @@ int main(void)
 // Imported from ESBMC regression/loop-invariants/github_invariant_call_after_loop
 // Needs: __ESBMC_loop_invariant
 // Needs: --loop-invariant-check
-// RUN: --loop-invariant-check --unwind 4
+// RUN: --loop-invariant-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

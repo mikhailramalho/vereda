@@ -20,5 +20,4 @@ int main()
   assert(r==-4);
 }
 // Imported from ESBMC regression/esbmc/github_578_success5
-// RUN: --unwind 32
 // EXPECT: ^VERIFICATION SUCCESSFUL$

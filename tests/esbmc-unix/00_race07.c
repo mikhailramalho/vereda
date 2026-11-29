@@ -84,7 +84,7 @@ void *checkThread(void *param) {
 }
 
 // Imported from ESBMC regression/esbmc-unix/00_race07
-// RUN: --unwind 2 -m32
+// RUN: -m32
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict UNKNOWN

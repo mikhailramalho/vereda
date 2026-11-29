@@ -13,7 +13,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/cwe_dead_code_unwind_bound
 // Needs: --dead-code-check
-// RUN: --dead-code-check --unwind 4
+// RUN: --dead-code-check
 // MODE: FUTURE
 // EXPECT: ^\[Dead code\]$
 // EXPECT: unreachable up to the current unwinding bound

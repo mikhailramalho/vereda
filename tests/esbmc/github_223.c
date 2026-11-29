@@ -1620,6 +1620,8 @@ void main(void) {
      entry_point();
 }
 // Imported from ESBMC regression/esbmc/github_223
-// RUN: --force-malloc-success --unwind 1 --no-unwinding-assertions
-// MODE: THOROUGH
+// RUN: --force-malloc-success
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED

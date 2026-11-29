@@ -21,7 +21,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_10769_while_or_lines_fail
 // Needs: --witness-output-yaml
-// RUN: --unwind 10 --witness-output-yaml -
+// RUN: --witness-output-yaml -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)type: "branching"(?:(?!type:).)*?^\s+line: 18$

@@ -25,6 +25,6 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/floats/Float26
-// RUN: --unwind 5 --multi-property
+// RUN: --multi-property
 // MODE: THOROUGH
 // EXPECT: ^VERIFICATION FAILED$

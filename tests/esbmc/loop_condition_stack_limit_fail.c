@@ -9,7 +9,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/loop_condition_stack_limit_fail
 // Needs: --stack-limit 90
-// RUN: --unwind 2 --no-unwinding-assertions --stack-limit 90
+// RUN: --stack-limit 90
 // MODE: FUTURE
 // EXPECT: Stack limit property was violated when declaring big
 // EXPECT: ^VERIFICATION FAILED$

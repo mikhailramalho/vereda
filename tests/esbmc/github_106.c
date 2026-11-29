@@ -155,6 +155,6 @@ int main(int argc, char *argv[]){
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_106
-// RUN: --unwind 1 --multi-property
+// RUN: --multi-property
 // MODE: THOROUGH
 // EXPECT: ^VERIFICATION FAILED$

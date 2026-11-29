@@ -43,5 +43,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_3815_1
-// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --vla-size-check=false --multi-property --unwind 3 --no-unwinding-assertions
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --vla-size-check=false --multi-property
 // EXPECT: ^VERIFICATION SUCCESSFUL$

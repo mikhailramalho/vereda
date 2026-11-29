@@ -15,5 +15,4 @@ int main ()
   return 0;
 }
 // Imported from ESBMC regression/cstd/strchr_bug
-// RUN: --unwind 7
 // EXPECT: ^VERIFICATION FAILED$

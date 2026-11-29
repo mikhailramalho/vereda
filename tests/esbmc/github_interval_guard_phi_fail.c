@@ -21,8 +21,5 @@ int main()
   __VERIFIER_assert(cur_idx == prv_idx); // end: idxs equal
 }
 // Imported from ESBMC regression/esbmc/github_interval_guard_phi_fail
-// RUN: --unwind 3
-// EXPECT: ^VERIFICATION FAILED$
-// EXPECT: loop_idx_vfy = 3
-// MODE: FUTURE
-// Vereda: verdict FAILED
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Without a bound it is safe: ESBMC (incremental BMC and k-induction) and Vereda agree; its imported failure was only ESBMC's bound.
