@@ -118,5 +118,5 @@ FYI: the random generator makes assumptions about the integer size. See platform
 ********************* end of statistics **********************/
 
 // Imported from ESBMC regression/csmith/csmith07
-// RUN: --unwind 10
+// RUN: --unwind 10 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION FAILED$
