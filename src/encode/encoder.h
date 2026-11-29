@@ -30,8 +30,11 @@
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Value.h>
+#include <cassert>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace vereda::encode {
 
@@ -82,13 +85,112 @@ public:
   // The term bound to v, with facts applied, or a constant. Undef and
   // poison are a fresh value per use.
   Term value(const llvm::Value *v);
-  void bind(const llvm::Value *v, Term term) { env[v] = std::move(term); }
+  void bind(const llvm::Value *v, Term term) {
+    if (!checkpointActive && logDepth == 0) {
+      env[v] = std::move(term);
+      return;
+    }
+    auto [it, inserted] = env.try_emplace(v, std::move(term));
+    Term old;
+    if (!inserted) {
+      old = std::move(it->second);
+      it->second = std::move(term);
+    }
+    if (checkpointActive) {
+      checkpointSaved.try_emplace(v, old);
+      if (logDepth > 0)
+        suffixLog.emplace_back(v, std::move(old));
+    } else {
+      undoLog.emplace_back(v, std::move(old));
+    }
+  }
   // The term bound to v, or a null term.
   Term bound(const llvm::Value *v) const { return env.lookup(v); }
-  // A suspended loop's bindings, before walking a suffix that may rebind them.
-  using Bindings = llvm::DenseMap<const llvm::Value *, Term>;
-  Bindings saveBindings() const { return env; }
-  void restoreBindings(Bindings bindings) { env = std::move(bindings); }
+  // Undo-log marks for recursive calls and incremental BMC checkpoints,
+  // avoiding full env copies and per-instruction scans.
+  struct BindingsMark {
+    size_t pos = 0;
+    bool inSuffix = false;
+  };
+  struct CheckpointMark {
+    unsigned logDepth = 0;
+  };
+  BindingsMark markBindings() {
+    ++logDepth;
+    return checkpointActive ? BindingsMark{suffixLog.size(), true}
+                            : BindingsMark{undoLog.size(), false};
+  }
+  void restoreBindings(BindingsMark m) {
+    assert(logDepth > 0);
+    auto replay = [&](std::vector<std::pair<const llvm::Value *, Term>> &log, size_t to) {
+      for (size_t i = log.size(); i > to; --i) {
+        auto &[v, old] = log[i - 1];
+        if (old)
+          env[v] = std::move(old);
+        else
+          env.erase(v);
+      }
+      log.resize(to);
+    };
+    if (!checkpointActive) {
+      assert(!m.inSuffix);
+      replay(undoLog, m.pos);
+      --logDepth;
+      return;
+    }
+    if (m.inSuffix) {
+      replay(suffixLog, m.pos);
+      --logDepth;
+      return;
+    }
+    replay(suffixLog, 0);
+    assert(m.pos <= prefixCursor);
+    for (size_t i = prefixCursor; i > m.pos; --i) {
+      const llvm::Value *v = undoLog[i - 1].first;
+      const Term &old = undoLog[i - 1].second;
+      auto it = env.find(v);
+      if (it != env.end()) {
+        checkpointSaved.try_emplace(v, it->second);
+        if (old)
+          it->second = old;
+        else
+          env.erase(it);
+      } else {
+        checkpointSaved.try_emplace(v, Term{});
+        if (old)
+          env.try_emplace(v, old);
+      }
+    }
+    prefixCursor = m.pos;
+    --logDepth;
+  }
+  CheckpointMark markCheckpoint() {
+    assert(!checkpointActive);
+    checkpointActive = true;
+    prefixCursor = undoLog.size();
+    return CheckpointMark{logDepth};
+  }
+  void restoreCheckpoint(CheckpointMark m) {
+    assert(checkpointActive);
+    for (auto &[v, saved] : checkpointSaved) {
+      if (saved)
+        env[v] = std::move(saved);
+      else
+        env.erase(v);
+    }
+    checkpointSaved.clear();
+    suffixLog.clear();
+    checkpointActive = false;
+    logDepth = m.logDepth;
+  }
+  void discardCheckpoint() {
+    assert(checkpointActive);
+    checkpointActive = false;
+    checkpointSaved.clear();
+    suffixLog.clear();
+    assert(logDepth == 0);
+    undoLog.clear();
+  }
   // A value of type ty as the bits memory holds, and back: the identity
   // except for floats in the solver's theory.
   Term toBits(Term v, llvm::Type *ty);
@@ -177,7 +279,13 @@ private:
   camada::SMTSolver &s;
   memory::Memory &mem;
   camada::FPEncoding fpEncoding;
-  Bindings env;
+  llvm::DenseMap<const llvm::Value *, Term> env;
+  std::vector<std::pair<const llvm::Value *, Term>> undoLog;
+  std::vector<std::pair<const llvm::Value *, Term>> suffixLog;
+  llvm::DenseMap<const llvm::Value *, Term> checkpointSaved;
+  unsigned logDepth = 0;
+  size_t prefixCursor = 0;
+  bool checkpointActive = false;
   // In the solver's theory, one term per constant float, keyed by its bits
   // (so -0 and +0 stay apart), and the bits of each such term.
   llvm::DenseMap<std::pair<const llvm::fltSemantics *, llvm::APInt>, Term> floatTerms;

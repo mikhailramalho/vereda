@@ -123,7 +123,7 @@ Term Memory::fits(Term size) {
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind) {
   unsigned id = objects.size();
-  Term b = t.symbol("base#" + std::to_string(id), s.mkBVSort(ptrBits));
+  Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   baseToObj[b.id()] = id;
   Term e = t.add(b, size);
   // Ordered with a gap, aligned, not wrapping: objects never overlap, and a
@@ -174,6 +174,19 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   objects.push_back({b, size, exists, align, exposed, true, kind});
   end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space
   return ptr(obj, t.bv(0, ptrBits));
+}
+
+void Memory::rollbackObjects(const ObjectMark &mark) {
+  for (size_t id = mark.objects; id < objects.size(); ++id) {
+    baseToObj.erase(objects[id].base.id());
+    owned.erase(id);
+    shifts.erase(id);
+    fieldStorage.erase(id);
+    fieldOwners.erase(id);
+  }
+  objects.resize(mark.objects);
+  reserved = mark.reserved;
+  endBounded = mark.endBounded;
 }
 
 void Memory::allocateGlobals(const Module &m,
@@ -896,7 +909,7 @@ void Memory::own(State &st, Term p, unsigned bits) {
   if (shift)
     shifts[o] = shift;
   SMTSortRef offsets = s.mkBVSort(ptrBits - shift);
-  std::string n = std::to_string(o) + "#" + std::to_string(fresh);
+  std::string n = std::to_string(o) + "#" + std::to_string(fresh++);
   Term prov = t.bv(IntProvenance, ObjBits);
   State::Cell initial{t.symbol("object#" + n, s.mkArraySort(offsets, s.mkBVSort(bits))),
                       shift ? prov : t.constArray(offsets, prov)};
