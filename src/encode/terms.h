@@ -287,7 +287,11 @@ public:
   // Symbol x is below limit, at least 1, wherever a term holding it is
   // read: the index of a summarised loop's iteration, whose terms count only
   // under its guard.
-  void bound(const Ref &x, uint64_t limit) { bounds.try_emplace(x.id(), x, limit); }
+  void bound(const Ref &x, uint64_t limit) {
+    if (bounds.try_emplace(x.id(), x, limit).second)
+      for (GivenEntry &g : givenCache)
+        g.cond = nullptr;
+  }
   // Whether e has at most cap distinct nodes, leaves included.
   bool within(const Ref &e, unsigned cap) const;
 
@@ -310,7 +314,7 @@ private:
   // decide without clearing scratch, for queries under one known.
   int decided(const Ref &cmp, Known known);
   // One node of assuming's walk, memoised in memo, over budget nodes.
-  Ref assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
+  Ref assumed(const Ref &x, Known known, llvm::SmallDenseMap<const void *, Ref, 16> &memo,
               unsigned &budget);
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
@@ -375,6 +379,15 @@ private:
   Ref rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c);
   // Whether an assuming walk is running (given).
   bool inAssuming = false;
+  // Small ring cache for narrow(cond, holds, {}) results used by given(), so
+  // repeated ite(c, ...) calls over the same condition reuse the bounds.
+  struct GivenEntry {
+    const void *cond = nullptr;
+    bool holds = false;
+    llvm::SmallVector<std::pair<const void *, Bounds>, 4> got;
+  };
+  GivenEntry givenCache[4];
+  unsigned givenNext = 0;
   // cmp(a, b) for a comparison op, pushed into an ite on either side whose
   // condition says something about the other side: cmp(s, ite(c, x, y)) is
   // ite(c, cmp(s given c, x), cmp(s given !c, y)). Null when it does not.

@@ -128,6 +128,11 @@ void Terms::releaseWalkTables() {
   decltype(sranges)().swap(sranges);
   decltype(zeroBits)().swap(zeroBits);
   decltype(freeOf)().swap(freeOf);
+  for (GivenEntry &g : givenCache) {
+    g.cond = nullptr;
+    decltype(g.got)().swap(g.got);
+  }
+  givenNext = 0;
   walkDone = true;
 }
 
@@ -214,7 +219,7 @@ void Terms::literals(const Ref &cond, bool holds,
   // several paths costs one node of the budget, and the sides of an and
   // share the budget instead of the left one using it all.
   llvm::SmallVector<std::pair<Ref, bool>, 16> queue;
-  llvm::DenseSet<std::pair<const void *, unsigned>> seen;
+  llvm::SmallDenseSet<std::pair<const void *, unsigned>, 16> seen;
   auto push = [&](const Ref &x, bool h) {
     if (seen.insert({x.id(), h}).second)
       queue.emplace_back(x, h);
@@ -812,6 +817,8 @@ Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
   if (n && n->op == Op::Ite && n->c == b) return ite(land(c, n->a), n->b, b);
   n = node(b);
   if (n && n->op == Op::Ite && n->c == a) return ite(land(lnot(c), n->a), n->b, a);
+  if (Ref r = memoFind({Op::Ite, c.id(), a.id(), b.id(), 0, 0}))
+    return r;
   // Each arm as its side of the condition sees it: given 0 < m, the arm
   // ite(m < 0, 0, m) is m (given).
   if (!a.isBool()) {
@@ -1370,76 +1377,86 @@ int Terms::decided(const Ref &cmp, Known known) {
 
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set) {
-  // e's bounds under known as they are now.
-  auto now = [&](const Ref &e) {
-    unsigned w = e.width();
-    Bounds b{0, umax(w), smin(w), smax(w)};
-    clearScratch(); // set may have moved a bound since the last query
-    if (std::optional<Range> r = rangeOf(e, known))
-      b.ulo = r->lo, b.uhi = r->hi;
-    if (auto s = srange(e, known))
-      b.slo = s->first, b.shi = s->second;
-    if (std::optional<Bounds> f = known(e))
-      b.excluded = f->excluded;
-    return b;
-  };
-  // Gives e the bounds b, when they are tighter than was and hold some
-  // value, and an extension's operand the part of them it can take.
-  std::function<void(const Ref &, const Bounds &, Bounds)> update =
-      [&](const Ref &e, const Bounds &was, Bounds b) {
-    unsigned w = e.width();
-    auto excluded = [&](uint64_t v) { return llvm::is_contained(b.excluded, v); };
-    // Each order bounds the other on one side of the sign bit; twice
-    // carries a bound across both ways. An end on an excluded value moves
-    // past it, and past the next if that is excluded too.
-    for (int i = 0; i < 2; ++i) {
-      if (b.ulo > b.uhi || b.slo > b.shi)
+  if (known)
+    clearScratch();
+  struct Narrower {
+    Terms &self;
+    Known known;
+    llvm::function_ref<void(const Ref &, const Bounds &)> set;
+
+    // e's bounds under known as they are now.
+    Bounds now(const Ref &e) const {
+      unsigned w = e.width();
+      Bounds b{0, umax(w), smin(w), smax(w)};
+      if (std::optional<Range> r = self.rangeOf(e, known))
+        b.ulo = r->lo, b.uhi = r->hi;
+      if (auto s = self.srange(e, known))
+        b.slo = s->first, b.shi = s->second;
+      if (known)
+        if (std::optional<Bounds> f = known(e))
+          b.excluded = f->excluded;
+      return b;
+    }
+
+    // Gives e the bounds b, when they are tighter than was and hold some
+    // value, and an extension's operand the part of them it can take.
+    void update(const Ref &e, const Bounds &was, Bounds b) const {
+      unsigned w = e.width();
+      auto excluded = [&](uint64_t v) { return llvm::is_contained(b.excluded, v); };
+      // Each order bounds the other on one side of the sign bit; twice
+      // carries a bound across both ways. An end on an excluded value moves
+      // past it, and past the next if that is excluded too.
+      for (int i = 0; i < 2; ++i) {
+        if (b.ulo > b.uhi || b.slo > b.shi)
+          return;
+        if (oneSide(b.ulo, b.uhi, w))
+          b.slo = std::max(b.slo, toSigned(b.ulo, w)), b.shi = std::min(b.shi, toSigned(b.uhi, w));
+        if ((b.slo < 0) == (b.shi < 0))
+          b.ulo = std::max(b.ulo, toUnsigned(b.slo, w)), b.uhi = std::min(b.uhi, toUnsigned(b.shi, w));
+        while (b.ulo < b.uhi && excluded(b.ulo))
+          ++b.ulo;
+        while (b.ulo < b.uhi && excluded(b.uhi))
+          --b.uhi;
+        while (b.slo < b.shi && excluded(toUnsigned(b.slo, w)))
+          ++b.slo;
+        while (b.slo < b.shi && excluded(toUnsigned(b.shi, w)))
+          --b.shi;
+      }
+      // Only values strictly inside the bounds stay excluded, at most MaxExcluded.
+      llvm::erase_if(b.excluded, [&](uint64_t v) {
+        return v <= b.ulo || b.uhi <= v || toSigned(v, w) <= b.slo || b.shi <= toSigned(v, w);
+      });
+      if (b.excluded.size() > MaxExcluded)
+        b.excluded.resize(MaxExcluded);
+      if (b.ulo > b.uhi || b.slo > b.shi || b == was || self.constant(e))
         return;
-      if (oneSide(b.ulo, b.uhi, w))
-        b.slo = std::max(b.slo, toSigned(b.ulo, w)), b.shi = std::min(b.shi, toSigned(b.uhi, w));
-      if ((b.slo < 0) == (b.shi < 0))
-        b.ulo = std::max(b.ulo, toUnsigned(b.slo, w)), b.uhi = std::min(b.uhi, toUnsigned(b.shi, w));
-      while (b.ulo < b.uhi && excluded(b.ulo))
-        ++b.ulo;
-      while (b.ulo < b.uhi && excluded(b.uhi))
-        --b.uhi;
-      while (b.slo < b.shi && excluded(toUnsigned(b.slo, w)))
-        ++b.slo;
-      while (b.slo < b.shi && excluded(toUnsigned(b.shi, w)))
-        --b.shi;
+      set(e, b);
+      if (known)
+        self.clearScratch(); // set may have moved a bound since the last query
+      // zext(x) <= 9 is x <= 9, and sext(x) >= -3 is x >= -3 as signed numbers;
+      // zext(x) != 5 is x != 5, and sext(x) != -3 is x != -3.
+      const Node *x = self.node(e);
+      if (!x || (x->op != Op::ZExt && x->op != Op::SExt))
+        return;
+      Ref a = x->a;
+      unsigned aw = a.width();
+      Bounds ba = now(a), na = ba;
+      if (x->op == Op::ZExt)
+        na.ulo = std::max(ba.ulo, b.ulo), na.uhi = std::min(ba.uhi, b.uhi);
+      else
+        na.slo = std::max(ba.slo, b.slo), na.shi = std::min(ba.shi, b.shi);
+      for (uint64_t v : b.excluded) {
+        int64_t s = toSigned(v, w);
+        bool fits = x->op == Op::ZExt ? v <= umax(aw) : smin(aw) <= s && s <= smax(aw);
+        uint64_t va = x->op == Op::ZExt ? v : toUnsigned(s, aw);
+        if (fits && na.ulo < va && va < na.uhi && na.slo < toSigned(va, aw) &&
+            toSigned(va, aw) < na.shi && !llvm::is_contained(na.excluded, va) &&
+            na.excluded.size() < MaxExcluded)
+          na.excluded.push_back(va);
+      }
+      update(a, ba, na);
     }
-    // Only values strictly inside the bounds stay excluded, at most MaxExcluded.
-    llvm::erase_if(b.excluded, [&](uint64_t v) {
-      return v <= b.ulo || b.uhi <= v || toSigned(v, w) <= b.slo || b.shi <= toSigned(v, w);
-    });
-    if (b.excluded.size() > MaxExcluded)
-      b.excluded.resize(MaxExcluded);
-    if (b.ulo > b.uhi || b.slo > b.shi || b == was || constant(e))
-      return;
-    set(e, b);
-    // zext(x) <= 9 is x <= 9, and sext(x) >= -3 is x >= -3 as signed numbers;
-    // zext(x) != 5 is x != 5, and sext(x) != -3 is x != -3.
-    const Node *x = node(e);
-    if (!x || (x->op != Op::ZExt && x->op != Op::SExt))
-      return;
-    Ref a = x->a;
-    unsigned aw = a.width();
-    Bounds ba = now(a), na = ba;
-    if (x->op == Op::ZExt)
-      na.ulo = std::max(ba.ulo, b.ulo), na.uhi = std::min(ba.uhi, b.uhi);
-    else
-      na.slo = std::max(ba.slo, b.slo), na.shi = std::min(ba.shi, b.shi);
-    for (uint64_t v : b.excluded) {
-      int64_t s = toSigned(v, w);
-      bool fits = x->op == Op::ZExt ? v <= umax(aw) : smin(aw) <= s && s <= smax(aw);
-      uint64_t va = x->op == Op::ZExt ? v : toUnsigned(s, aw);
-      if (fits && na.ulo < va && va < na.uhi && na.slo < toSigned(va, aw) &&
-          toSigned(va, aw) < na.shi && !llvm::is_contained(na.excluded, va) &&
-          na.excluded.size() < MaxExcluded)
-        na.excluded.push_back(va);
-    }
-    update(a, ba, na);
-  };
+  } narrower{*this, known, set};
   literals(cond, holds, [&](const Node &n, bool h) {
     bool sign = n.op == Op::Slt || n.op == Op::Sle;
     if ((!sign && n.op != Op::Ult && n.op != Op::Ule && n.op != Op::Eq) || !n.a.isBV() ||
@@ -1447,12 +1464,12 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       return;
     unsigned w = n.a.width();
     if (n.op == Op::Eq) {
-      Bounds ba = now(n.a), bb = now(n.b);
+      Bounds ba = narrower.now(n.a), bb = narrower.now(n.b);
       if (h) { // a = b: each is within the other's bounds
         Bounds both{std::max(ba.ulo, bb.ulo), std::min(ba.uhi, bb.uhi),
                     std::max(ba.slo, bb.slo), std::min(ba.shi, bb.shi)};
-        update(n.a, ba, both);
-        update(n.b, bb, both);
+        narrower.update(n.a, ba, both);
+        narrower.update(n.b, bb, both);
         return;
       }
       // x != c excludes c; update moves an end that is c off it, and keeps
@@ -1463,7 +1480,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
         Bounds nb = b;
         if (!llvm::is_contained(nb.excluded, c.ulo))
           nb.excluded.push_back(c.ulo);
-        update(x, b, nb);
+        narrower.update(x, b, nb);
       };
       off(n.a, ba, bb);
       off(n.b, bb, ba);
@@ -1473,7 +1490,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     // b <= a.
     bool strict = (n.op == Op::Ult || n.op == Op::Slt) == h;
     const Ref &x = h ? n.a : n.b, &y = h ? n.b : n.a;
-    Bounds bx = now(x), by = now(y), nx = bx, ny = by;
+    Bounds bx = narrower.now(x), by = narrower.now(y), nx = bx, ny = by;
     // x <= max(y) - strict and y >= min(x) + strict; past the type's
     // limits, no execution takes the path.
     if (sign) {
@@ -1487,12 +1504,12 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       nx.uhi = std::min(bx.uhi, by.uhi - strict);
       ny.ulo = std::max(by.ulo, bx.ulo + strict);
     }
-    update(x, bx, nx);
-    update(y, by, ny);
+    narrower.update(x, bx, nx);
+    narrower.update(y, by, ny);
   });
 }
 
-Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
+Ref Terms::assumed(const Ref &x, Known known, llvm::SmallDenseMap<const void *, Ref, 16> &memo,
                    unsigned &budget) {
   const Node *n = node(x);
   if (!n || !budget)
@@ -1589,7 +1606,7 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
 }
 
 Ref Terms::assuming(const Ref &e, Known known, unsigned budget) {
-  llvm::DenseMap<const void *, Ref> memo;
+  llvm::SmallDenseMap<const void *, Ref, 16> memo;
   clearScratch(); // known stays as it is through the walk
   bool outer = inAssuming;
   inAssuming = true;
@@ -1601,16 +1618,38 @@ Ref Terms::assuming(const Ref &e, Known known, unsigned budget) {
 Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   if (inAssuming || constant(e) || !e.isBV())
     return e;
-  llvm::SmallDenseMap<const void *, Bounds, 4> got;
-  auto none = [](const Ref &) -> std::optional<Bounds> { return std::nullopt; };
-  inAssuming = true; // narrow's range queries, too
-  narrow(cond, holds, none, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
-  inAssuming = false;
-  if (got.empty())
+  GivenEntry *hit = nullptr;
+  for (GivenEntry &entry : givenCache) {
+    if (entry.cond == cond.id() && entry.holds == holds) {
+      hit = &entry;
+      break;
+    }
+  }
+  if (!hit) {
+    hit = &givenCache[givenNext++ & 3];
+    hit->cond = cond.id();
+    hit->holds = holds;
+    hit->got.clear();
+    inAssuming = true; // narrow's range queries, too
+    narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) {
+      for (auto &[id, cur] : hit->got) {
+        if (id == x.id()) {
+          cur = b;
+          return;
+        }
+      }
+      hit->got.emplace_back(x.id(), b);
+    });
+    inAssuming = false;
+  }
+  if (hit->got.empty())
     return e;
+  const auto &got = hit->got;
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
-    auto it = got.find(x.id());
-    return it == got.end() ? std::nullopt : std::optional<Bounds>(it->second);
+    for (const auto &[id, b] : got)
+      if (id == x.id())
+        return b;
+    return std::nullopt;
   };
   return assuming(e, known, 64);
 }
