@@ -15,6 +15,3 @@ int main(void)
 }
 // Imported from ESBMC regression/floats-regression/ieee_rem_remainder_bound
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

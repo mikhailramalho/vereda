@@ -67,6 +67,3 @@ int main()
 }
 // Imported from ESBMC regression/floats-regression/double-frexp-ldexp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED
