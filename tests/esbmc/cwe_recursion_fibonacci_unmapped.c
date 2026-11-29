@@ -14,7 +14,6 @@ int main(void)
   return fib(20);
 }
 // Imported from ESBMC regression/esbmc/cwe_recursion_fibonacci_unmapped
-// RUN: --unwind 4
-// EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  recursion unwinding assertion$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?![\s\S]*CWE)[\s\S]*\Z
+// Without a bound it is safe: ESBMC (incremental BMC and k-induction) and Vereda agree; its imported failure was only ESBMC's bound.

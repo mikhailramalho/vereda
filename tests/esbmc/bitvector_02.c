@@ -7,5 +7,4 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc/bitvector_02
 // Needs: REQUIRES bitint_wide
-// RUN: 
 // EXPECT: ^VERIFICATION FAILED$

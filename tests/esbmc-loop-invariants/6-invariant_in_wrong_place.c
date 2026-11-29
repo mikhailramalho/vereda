@@ -16,6 +16,6 @@ int main()
 // Imported from ESBMC regression/loop-invariants/6-invariant_in_wrong_place
 // Needs: __ESBMC_loop_invariant
 // Needs: --loop-invariant-check
-// RUN: --loop-invariant-check --multi-property --unwind 1 --no-unwinding-assertions
+// RUN: --loop-invariant-check --multi-property
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$

@@ -25,7 +25,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/loop_simplify_goto_into_body
-// RUN: --unwind 50 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

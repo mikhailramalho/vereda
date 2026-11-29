@@ -284,7 +284,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_1807
 // Needs: --force-realloc-success
-// RUN: --unwind 8 --no-unwinding-assertions --force-malloc-success --force-realloc-success
+// RUN: --force-malloc-success --force-realloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

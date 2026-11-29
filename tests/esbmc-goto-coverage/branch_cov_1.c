@@ -11,7 +11,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/branch_cov_1
 // Needs: --branch-function-coverage
-// RUN: --branch-function-coverage --unwind 2 --no-unwinding-assertions
+// RUN: --branch-function-coverage
 // MODE: FUTURE
 // EXPECT: ^Function Entry Points & Branches : 3
 // EXPECT: ^Reached : 2

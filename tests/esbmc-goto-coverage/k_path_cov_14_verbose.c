@@ -15,7 +15,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/k_path_cov_14_verbose
 // Needs: --k-path-coverage=2
-// RUN: --k-path-coverage=2 --unwind 2 --no-unwinding-assertions
+// RUN: --k-path-coverage=2
 // MODE: FUTURE
 // EXPECT: ^Current k-Path Coverage: 100%$
 // EXPECT: ^k-Path Coverage: 100%$

@@ -53,7 +53,6 @@ int main() {
   assert(g1+g2 <= 2*g);
 }
 // Imported from ESBMC regression/esbmc-unix2/11_sum-local.junk
-// RUN: --no-unwinding-assertions --unwind 3
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

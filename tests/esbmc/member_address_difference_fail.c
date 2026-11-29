@@ -15,5 +15,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/member_address_difference_fail
-// RUN: --unwind 6
 // EXPECT: ^VERIFICATION FAILED$

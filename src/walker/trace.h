@@ -23,6 +23,8 @@ struct Step {
   bool isFloat = false; // a half, float, double, x86 long double or fp128,
                         // printed from its bits
   bool isPointer = false; // an object id above an offset (Trace::pointerBits)
+  bool isArtificial = false; // a variable the compiler made (a VLA's length):
+                             // its value sizes a VLA's indices, but it is no state
   // Interned indices into Trace's location and string tables: a long unrolled
   // loop repeats the same few source locations and variable names hundreds of
   // thousands of times.
@@ -53,12 +55,36 @@ struct ObjectName {
 
 class Trace {
 public:
+  uint32_t internLoc(const ir::SourceLoc &l) {
+    auto [it, fresh] = locIds.try_emplace(l, static_cast<uint32_t>(locs.size()));
+    if (fresh)
+      locs.push_back(l);
+    return it->second;
+  }
+
+  uint32_t internText(llvm::StringRef s) {
+    auto [it, fresh] = textIds.try_emplace(s, static_cast<uint32_t>(texts.size()));
+    if (fresh)
+      texts.emplace_back(s);
+    return it->second;
+  }
+
+  void add(Step::Kind kind, encode::Term guard, uint32_t locId, uint32_t textId,
+           encode::Term value = {}, bool isUnsigned = false, unsigned check = 0,
+           const llvm::DIType *type = nullptr, encode::Term offset = {}, bool isFloat = false,
+           bool isPointer = false, bool isArtificial = false,
+           const llvm::DIType *valueType = nullptr) {
+    steps.push_back({kind, isUnsigned, isFloat, isPointer, isArtificial, locId, textId, check, guard,
+                     value, type, offset, valueType});
+  }
+
   void add(Step::Kind kind, encode::Term guard, const ir::SourceLoc &loc, llvm::StringRef text,
            encode::Term value = {}, bool isUnsigned = false, unsigned check = 0,
            const llvm::DIType *type = nullptr, encode::Term offset = {}, bool isFloat = false,
-           bool isPointer = false, const llvm::DIType *valueType = nullptr) {
-    steps.push_back({kind, isUnsigned, isFloat, isPointer, internLoc(loc), internText(text),
-                     check, guard, value, type, offset, valueType});
+           bool isPointer = false, bool isArtificial = false,
+           const llvm::DIType *valueType = nullptr) {
+    add(kind, guard, internLoc(loc), internText(text), value, isUnsigned, check, type, offset,
+        isFloat, isPointer, isArtificial, valueType);
   }
 
   void nameObject(uint64_t object, ObjectName name) { names[object] = std::move(name); }
@@ -95,20 +121,6 @@ private:
                                 llvm::StringRef(l.function));
     }
   };
-
-  uint32_t internLoc(const ir::SourceLoc &l) {
-    auto [it, fresh] = locIds.try_emplace(l, static_cast<uint32_t>(locs.size()));
-    if (fresh)
-      locs.push_back(l);
-    return it->second;
-  }
-
-  uint32_t internText(llvm::StringRef s) {
-    auto [it, fresh] = textIds.try_emplace(s, static_cast<uint32_t>(texts.size()));
-    if (fresh)
-      texts.emplace_back(s);
-    return it->second;
-  }
 
   std::deque<Step> steps;
   std::vector<ir::SourceLoc> locs;

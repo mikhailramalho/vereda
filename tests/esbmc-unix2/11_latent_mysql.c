@@ -61,5 +61,4 @@ void main() { // complete code for the main thread
   assert(res1 == res2);
 }
 // Imported from ESBMC regression/esbmc-unix2/11_latent_mysql
-// RUN: --unwind 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$

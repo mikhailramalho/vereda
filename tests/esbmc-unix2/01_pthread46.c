@@ -19,7 +19,6 @@ int main(){
 }
 
 // Imported from ESBMC regression/esbmc-unix2/01_pthread46
-// RUN: --unwind 2 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

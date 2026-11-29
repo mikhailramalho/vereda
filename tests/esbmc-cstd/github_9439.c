@@ -17,5 +17,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/cstd/github_9439
-// RUN: -m64 --unwind 20
+// RUN: -m64
 // EXPECT: ^VERIFICATION SUCCESSFUL$

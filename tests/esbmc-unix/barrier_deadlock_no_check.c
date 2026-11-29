@@ -22,7 +22,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/barrier_deadlock_no_check
-// RUN: --unwind 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

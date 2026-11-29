@@ -27,6 +27,11 @@ public:
 
   size_t size() const { return root ? nodeSize(root.get()) : 0; }
   bool same(const Trie &o) const { return root == o.root; }
+  bool hasObject(uint64_t o) const { return objectNode(o) != nullptr; }
+  size_t objectSize(uint64_t o) const {
+    const Node *n = objectNode(o);
+    return n ? nodeSize(n) : 0;
+  }
 
   const C *find(Key k) const {
     U u = pack(k);
@@ -203,6 +208,20 @@ private:
     if (!l || !r)
       return l ? l : r;
     return branch(b->prefix(), b->bitPos, std::move(l), std::move(r));
+  }
+
+  const Node *objectNode(uint64_t o) const {
+    U lo = pack({o, 0}), hi = pack({o, ~uint64_t(0)});
+    const Node *n = root.get();
+    while (n) {
+      if (last(n) < lo || n->prefix() > hi)
+        return nullptr;
+      if (lo <= n->prefix() && last(n) <= hi)
+        return n;
+      const Branch *b = asBranch(n);
+      n = (lo & b->bit()) ? b->right.get() : b->left.get();
+    }
+    return nullptr;
   }
 
   template <class F> static void each(const Node *n, F &&f) {

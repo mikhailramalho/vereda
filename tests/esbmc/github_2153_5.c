@@ -20,5 +20,4 @@ int main() {
   __VERIFIER_assert(0); // this should be reachable
 }
 // Imported from ESBMC regression/esbmc/github_2153_5
-// RUN: --no-unwinding-assertions --unwind 24
 // EXPECT: ^VERIFICATION FAILED$

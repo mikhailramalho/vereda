@@ -31,5 +31,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/promoted_unsigned_nonneg_fail
-// RUN: --unwind 2 --multi-property
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$

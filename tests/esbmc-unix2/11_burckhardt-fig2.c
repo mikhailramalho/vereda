@@ -19,7 +19,7 @@ int main() {
 
 // Imported from ESBMC regression/esbmc-unix2/11_burckhardt-fig2
 // Needs: --no-por
-// RUN: --unwind 10 --no-por
+// RUN: --no-por
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

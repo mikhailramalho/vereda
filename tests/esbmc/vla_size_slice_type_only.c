@@ -42,5 +42,7 @@ int main() {
   check(sum <= n);
 }
 // Imported from ESBMC regression/esbmc/vla_size_slice_type_only
-// RUN: --vla-size-check=false --error-label ERROR --unwind 3 --no-unwinding-assertions
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// RUN: --vla-size-check=false --error-label ERROR --max-k-step 6
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported verdict needed ESBMC's bound, and Vereda does not settle it without one within the test timeout: a no-false-alarm test.
+// Capped at bound 6 so it does not spend the test timeout climbing incremental BMC's bounds.

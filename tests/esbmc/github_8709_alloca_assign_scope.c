@@ -14,5 +14,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8709_alloca_assign_scope
-// RUN: --unwind 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$

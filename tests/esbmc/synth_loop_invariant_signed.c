@@ -6,7 +6,7 @@
 int main(void) { int n; int i = 0; while (i < n) i++; assert(i == n || n <= 0); return 0; }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_signed
 // Needs: --synthesise-loop-invariants
-// RUN: --synthesise-loop-invariants --unwind 14
+// RUN: --synthesise-loop-invariants
 // MODE: FUTURE
 // EXPECT: ^Synthesised loop invariants for 1 loop$
 // EXPECT: ^VERIFICATION SUCCESSFUL$

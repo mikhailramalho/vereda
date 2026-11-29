@@ -13,5 +13,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/wchar_model_fail
-// RUN: --unwind 8
 // EXPECT: ^VERIFICATION FAILED$

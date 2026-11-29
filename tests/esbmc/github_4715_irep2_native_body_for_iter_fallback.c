@@ -15,5 +15,4 @@ int main(void)
   return i;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_native_body_for_iter_fallback
-// RUN: --unwind 4 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

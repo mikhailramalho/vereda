@@ -682,6 +682,9 @@ Term Memory::ptr(const Key &k) {
 }
 
 void Memory::flushObject(State &st, uint64_t o) {
+  uint64_t knownCount = st.known.objectSize(o);
+  if (knownCount == 0)
+    return;
   unsigned shift = shifts.lookup(o);
   unsigned elemBytes = 1u << shift;
   bool byOffset = owned.count(o);
@@ -690,6 +693,7 @@ void Memory::flushObject(State &st, uint64_t o) {
   // array is never read: use its dominant value or an exact compact function
   // of the index instead of a store chain over the nondet initial array.
   if (size && !size->isZero() && size->ule(MaxKnown) &&
+      knownCount == size->getZExtValue() &&
       (size->getZExtValue() & (elemBytes - 1)) == 0 &&
       (st.separate.find({o, 0}) || size->getZExtValue() >= MinSeparate)) {
     uint64_t n = size->getZExtValue();
@@ -869,10 +873,14 @@ void Memory::flushObject(State &st, uint64_t o) {
 
 void Memory::flush(State &st, std::optional<uint64_t> object) {
   if (object) {
+    if (!st.known.hasObject(*object))
+      return;
     flushObject(st, *object);
     st.known.eraseObject(*object);
     return;
   }
+  if (st.known.size() == 0)
+    return;
   std::vector<uint64_t> objs;
   st.known.forEach([&](Key k, const State::Cell &) {
     if (objs.empty() || objs.back() != k.first)
@@ -925,6 +933,8 @@ void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Fie
 }
 
 Term Memory::fieldPointer(Term p, unsigned bytes) {
+  if (fieldStorage.empty())
+    return p;
   const APInt *id = t.constant(object(p));
   if (!id)
     return p;
@@ -1165,6 +1175,8 @@ CellMap Memory::mergeSeparate(Term c, const State &a, const State &b) {
 }
 
 void Memory::prepare(State &st, Term p) {
+  if (st.known.size() == 0)
+    return;
   Term c, x, y;
   if (key(p) || t.split(p, c, x, y))
     return;
@@ -1343,9 +1355,12 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
     // A constant address: the bytes' keys are integers, so no address term
     // is built until a flush needs one. Offsets wrap at the pointer width.
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
-    for (unsigned i = 0; i < n; ++i)
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))),
+    bool hasFields = fieldStorage.count(k->first);
+    for (unsigned i = 0; i < n; ++i) {
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey,
                    {t.extract(bits, 8 * i + 7, 8 * i), prov});
+    }
     if (st.known.size() > MaxKnown)
       flush(st);
     return;
@@ -2062,9 +2077,11 @@ void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
   Term prov = t.bv(IntProvenance, ObjBits);
   if (std::optional<Key> k = key(p)) {
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
+    bool hasFields = fieldStorage.count(k->first);
     State::Cell cell{byte, prov};
     for (uint64_t i = 0; i < n; ++i) {
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))), cell);
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, cell);
       if (st.known.size() > MaxKnown)
         flush(st);
     }
@@ -2485,8 +2502,10 @@ void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term 
   }
   uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
   if (std::optional<Key> k = key(p)) {
+    bool hasFields = fieldStorage.count(k->first);
     for (uint64_t i = 0; i < bytes.size(); ++i) {
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))), bytes[i]);
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, bytes[i]);
       if (st.known.size() > MaxKnown)
         flush(st);
     }

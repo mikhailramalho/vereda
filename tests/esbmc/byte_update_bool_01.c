@@ -9,5 +9,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/byte_update_bool_01
-// RUN: --unwind 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$

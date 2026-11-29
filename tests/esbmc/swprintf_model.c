@@ -22,7 +22,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/swprintf_model
-// RUN: --unwind 10 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

@@ -19,8 +19,7 @@ assert import_esbmc.translate('--data-races-check=false', '.') == (
     [], [], ['--ub-data-race-check=false'])
 assert import_esbmc.translate('--func work --unlimited-k-step --no-unwinding-assertion '
                              '--no-standard-check', '.') == (
-    ['--entry', 'work', '--unlimited-k-steps', '--no-unwinding-assertions',
-     '--ub-pointer-check=false', '--ub-div-by-zero-check=false', '--vla-size-check=false'],
+    ['--entry', 'work', '--unlimited-k-steps', '--ub-pointer-check=false', '--ub-div-by-zero-check=false', '--vla-size-check=false'],
     [], [])
 for flag in ('--cheri hybrid', '--goto2lean', '--ts-pdr', '--neurosym',
              '--bitwuzllob',
@@ -65,10 +64,11 @@ for esbmc, vereda in (
          ["--ub-signed-overflow-check", "--ub-shift-check", "--ub-float-cast-overflow-check",
           "--unsigned-overflow-check"])):
     assert import_esbmc.translate(esbmc, ".") == (vereda, [], []), esbmc
+# ESBMC's loop bounds go: imported tests run under incremental BMC.
 assert import_esbmc.translate("--error-label ERROR --unwind 1", ".") == (
-    ["--error-label", "ERROR", "--unwind", "1"], [], [])
+    ["--error-label", "ERROR"], [], [])
 assert import_esbmc.translate("--unwindsetname c:@F@f#:0:11 --unwindset 3:11", ".") == (
-    ["--unwindsetname", "c:@F@f#:0:11"], [], ["--unwindset", "3:11"])
+    [], [], [])
 for flag in ("--memory-leak-check", "--deadlock-check"):
     assert import_esbmc.translate(flag, ".") == ([], [], [flag])
 
@@ -236,7 +236,7 @@ for name in ("array_loop_summary_decrement", "array_loop_summary_decrement_fail"
         runs = [line.partition(":")[2].strip() for line in lines if line.startswith("// RUN:")]
         assert runs == [flags, (flags + " --no-summarize-array-loops").strip()], runs
 
-for flag in ('--unwindset f:0:3', '--data-races-check'):
+for flag in ('--data-races-check',):
     lines = import_esbmc.header('suite/semantic', 'CORE', flag, [], '.', [])
     assert '// MODE: FUTURE' in lines, lines
     assert any(line.startswith('// Needs:') for line in lines), lines
@@ -271,7 +271,7 @@ for args, run in (
 # Output-only and scheduling flags are dropped, --i386-macos is -m32, and a bare
 # "-" (stdin or stdout) goes with the flag before it, never into a Needs line.
 assert import_esbmc.translate("--smt-model --memstats --interactive-ileaves --schedule "
-                              "--i386-macos --unwind 3", ".") == (["-m32", "--unwind", "3"], [], [])
+                              "--i386-macos --unwind 3", ".") == (["-m32"], [], [])
 assert import_esbmc.translate("--claim-fingerprint-dump - --multi-property", ".") == (
     ["--multi-property"], [], [])
 for args, needs, run in (
@@ -282,7 +282,7 @@ for args, needs, run in (
     lines = import_esbmc.header("suite/dash", "CORE", args, [], ".", [])
     assert "// Needs: " + needs in lines and "// RUN: " + run in lines, lines
 # --timeout and its value go: run.py sets the time limit.
-assert import_esbmc.translate("--timeout 60s --unwind 2", ".") == (["--unwind", "2"], [], [])
+assert import_esbmc.translate("--timeout 60s --unwind 2", ".") == ([], [], [])
 assert import_esbmc.translate("--timeout=30 --k-induction", ".") == ([], [], ["--k-induction"])
 lines = import_esbmc.header("suite/timeout", "CORE", "--timeout 60s --k-induction", [], ".", [])
 assert "// Needs: --k-induction" in lines and "// RUN: --k-induction" in lines, lines

@@ -27,7 +27,7 @@ int main()
     copy_from_user(kernel_addr, user_addr, size);
 }
 // Imported from ESBMC regression/linux/user_from_user_fail
-// RUN: --unwind 200 --std gnu89
+// RUN: --std gnu89
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none
