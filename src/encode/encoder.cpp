@@ -458,6 +458,35 @@ camada::SMTExprRef Encoder::roundingFor(std::optional<RoundingMode> mode, Type *
                                  rm(camada::RM::ROUND_TO_ZERO, ty))));
 }
 
+std::optional<RoundingMode> Encoder::knownRounding(std::optional<RoundingMode> mode) {
+  RoundingMode m = mode.value_or(RoundingMode::Dynamic);
+  if (m != RoundingMode::Dynamic)
+    return m;
+  if (!dynamicRounding)
+    return RoundingMode::NearestTiesToEven;
+  const APInt *fe = t.constant(dynamicRounding);
+  if (!fe)
+    return std::nullopt;
+  switch (fe->getZExtValue()) { // as roundingFor's ite
+  case 0: return RoundingMode::NearestTiesToEven;
+  case 0x400: return RoundingMode::TowardNegative;
+  case 0x800: return RoundingMode::TowardPositive;
+  default: return RoundingMode::TowardZero;
+  }
+}
+
+Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
+  Type *ty = v->getType();
+  if (auto c = constFloat(v)) {
+    if (std::optional<RoundingMode> known = knownRounding(mode)) {
+      c->roundToIntegral(*known);
+      if (Term r = folded(*c, ty))
+        return r;
+    }
+  }
+  return bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty);
+}
+
 // An llvm.experimental.constrained intrinsic, as clang emits each
 // floating-point operation under -frounding-math: the operation, rounded as
 // its rounding argument says, where dynamic means __vereda_rounding's value
@@ -470,9 +499,6 @@ bool Encoder::constrained(CallBase &c) {
   auto arg = [&](unsigned i) { return c.getArgOperand(i); };
   Type *ty = c.getType();
   auto mode = [&] { return roundingFor(op->getRoundingMode(), ty); };
-  auto integral = [&](camada::SMTExprRef m) {
-    return bits(s.mkFPToIntegral(fp(arg(0)), m), ty);
-  };
   Term r;
   switch (op->getIntrinsicID()) {
   case Intrinsic::experimental_constrained_fadd:
@@ -498,21 +524,23 @@ bool Encoder::constrained(CallBase &c) {
     r = bits(s.mkFPSqrt(fp(arg(0)), mode()), ty);
     break;
   case Intrinsic::experimental_constrained_rint:
-  case Intrinsic::experimental_constrained_nearbyint: r = integral(mode()); break;
+  case Intrinsic::experimental_constrained_nearbyint:
+    r = integral(arg(0), op->getRoundingMode());
+    break;
   case Intrinsic::experimental_constrained_floor:
-    r = integral(rm(camada::RM::ROUND_TO_MINUS_INF, ty));
+    r = integral(arg(0), RoundingMode::TowardNegative);
     break;
   case Intrinsic::experimental_constrained_ceil:
-    r = integral(rm(camada::RM::ROUND_TO_PLUS_INF, ty));
+    r = integral(arg(0), RoundingMode::TowardPositive);
     break;
   case Intrinsic::experimental_constrained_trunc:
-    r = integral(rm(camada::RM::ROUND_TO_ZERO, ty));
+    r = integral(arg(0), RoundingMode::TowardZero);
     break;
   case Intrinsic::experimental_constrained_round:
-    r = integral(rm(camada::RM::ROUND_TO_AWAY, ty));
+    r = integral(arg(0), RoundingMode::NearestTiesToAway);
     break;
   case Intrinsic::experimental_constrained_roundeven:
-    r = integral(rm(camada::RM::ROUND_TO_EVEN, ty));
+    r = integral(arg(0), RoundingMode::NearestTiesToEven);
     break;
   case Intrinsic::experimental_constrained_fptrunc:
     if (useNative(arg(0)->getType()) != useNative(ty)) // long double: as castTo, RNE only
@@ -1018,10 +1046,6 @@ void Encoder::encode(Instruction &inst) {
 bool Encoder::fpIntrinsic(CallBase &c) {
   Intrinsic::ID id = c.getCalledFunction()->getIntrinsicID();
   auto arg = [&](unsigned i) { return c.getArgOperand(i); };
-  auto integral = [&](camada::RM mode) {
-    Type *ty = arg(0)->getType();
-    return bits(s.mkFPToIntegral(fp(arg(0)), rm(mode, ty)), ty);
-  };
   Term r;
   switch (id) {
   case Intrinsic::fabs:
@@ -1069,13 +1093,13 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     r = bits(s.mkFPFMA(fp(arg(0)), fp(arg(1)), fp(arg(2)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty);
     break;
   }
-  case Intrinsic::floor: r = integral(camada::RM::ROUND_TO_MINUS_INF); break;
-  case Intrinsic::ceil: r = integral(camada::RM::ROUND_TO_PLUS_INF); break;
-  case Intrinsic::trunc: r = integral(camada::RM::ROUND_TO_ZERO); break;
-  case Intrinsic::round: r = integral(camada::RM::ROUND_TO_AWAY); break;
-  case Intrinsic::rint:
+  case Intrinsic::floor: r = integral(arg(0), RoundingMode::TowardNegative); break;
+  case Intrinsic::ceil: r = integral(arg(0), RoundingMode::TowardPositive); break;
+  case Intrinsic::trunc: r = integral(arg(0), RoundingMode::TowardZero); break;
+  case Intrinsic::round: r = integral(arg(0), RoundingMode::NearestTiesToAway); break;
+  case Intrinsic::rint: // outside the constrained intrinsics, the default mode
   case Intrinsic::nearbyint:
-  case Intrinsic::roundeven: r = integral(camada::RM::ROUND_TO_EVEN); break;
+  case Intrinsic::roundeven: r = integral(arg(0), RoundingMode::NearestTiesToEven); break;
   case Intrinsic::minnum:
   case Intrinsic::maxnum: { // a NaN operand gives the other; -0 below +0, or either under nsz
     bool nsz = c.hasNoSignedZeros();

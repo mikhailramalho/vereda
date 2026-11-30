@@ -261,6 +261,11 @@ private:
   camada::SMTExprRef rm(camada::RM mode, llvm::Type *ty);
   // The rounding a constrained intrinsic's argument names, for ty.
   camada::SMTExprRef roundingFor(std::optional<llvm::RoundingMode> mode, llvm::Type *ty);
+  // The same rounding when it is known: a static one, or dynamic with
+  // __vereda_rounding unset or a constant.
+  std::optional<llvm::RoundingMode> knownRounding(std::optional<llvm::RoundingMode> mode);
+  // v rounded to an integral value in mode, folded when v and the mode are known.
+  Term integral(const llvm::Value *v, std::optional<llvm::RoundingMode> mode);
   bool constrained(llvm::CallBase &c);
   Term fcmp(llvm::CmpInst::Predicate p, const llvm::Value *a, const llvm::Value *b);
   // Whether the float with these bits is in one of the classes of mask, as
