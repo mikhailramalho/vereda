@@ -188,7 +188,7 @@ int main() {
   assert(t.isTrue(t.ult(phis, t.bv(256, 32))));
   assert(t.isTrue(t.slt(phis, t.bv(256, 32))));
 
-  // Under a path's bounds, one comparison looks into at most 64 ites
+  // Under a path's bounds, one comparison looks into at most 32 ites
   // (Terms::MaxKnownItes) in each walk, range's and srange's; past them the
   // chain's range on every path stands for it (#594). known is asked of each
   // term a walk visits: without the cap, one query asks it of the whole
@@ -197,10 +197,10 @@ int main() {
   unsigned asked = 0;
   auto counting = [&](const Term &x) { return ++asked, knownK(x); };
   assert(t.decide(t.ult(top, t.bv(256, 32)), counting) == 1);
-  assert(asked < 8 * 64);
+  assert(asked < 8 * 32);
   asked = 0;
   assert(t.decide(t.slt(top, t.bv(256, 32)), counting) == 1);
-  assert(asked < 8 * 64);
+  assert(asked < 8 * 32);
   assert(t.decide(t.ult(top, t.bv(256, 32)), {}) == -1);
   // = takes the unsigned range, then the signed one, each with its budget.
   Term topY = t.ite(guard(14), ky, phis);
