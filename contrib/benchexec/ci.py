@@ -5,11 +5,14 @@
       the sparse-checkout patterns of the sv-benchmarks directories the
       categories' set files name
   ci.py plan SVB TIMEOUT FILTER TOOLS CATEGORY...
-      splits each category's unreach-call tasks whose path (under c/) the
+      splits each category's tasks of its property whose path (under c/) the
       regular expression FILTER matches into shards, each of which runs
       every tool of the space-separated TOOLS in turn, writes each shard's
       tasks to SVB/c/<tool>.<shard>.set for each tool and prints the shard
       names as JSON
+  ci.py property SHARD
+      the property (the run definition of vereda.xml and esbmc.xml) of a
+      shard's tasks
   ci.py summary NEW [OLD]
       Markdown summary of the BenchExec results under NEW, per tool, the
       tools compared on the tasks they all answer correctly, and Vereda's
@@ -36,7 +39,26 @@ CATEGORIES = {
     "Heap": ["Heap", "LinkedLists"],
     "Loops": ["Loops", "VerifyThis-Loops"],
     "Recursive": ["Recursive", "VerifyThis-Recursive"],
+    # MemSafety's categories, which check valid-memsafety on set files of
+    # their own (ESBMC's SV-COMP27_valid-memsafety), and MemCleanup's main
+    # one, valid-memcleanup; SoftwareSystems are left out.
+    "MemSafety-Arrays": ["Arrays", "Heap-Termination", "VerifyThis-Loops", "VerifyThis-Recursive"],
+    "MemSafety-Heap": ["Heap"],
+    "MemSafety-LinkedLists": ["LinkedLists"],
+    "MemSafety-Other": ["Loops", "ControlFlow", "ControlFlow-Termination", "Recursive"],
+    "MemSafety-Juliet": ["Juliet"],
+    "MemCleanup": ["Heap", "Juliet", "LinkedLists", "VerifyThis-Loops", "VerifyThis-Recursive"],
 }
+
+
+def prop(category):
+    """The property a category, or a shard of it, checks."""
+    category = category.split(".")[0]
+    if category == "MemCleanup":
+        return "valid-memcleanup"
+    return "valid-memsafety" if category.startswith("MemSafety-") else "unreach-call"
+
+
 # Two tasks at a time on a runner's 4 cores (benchexec.yml's -N 2 and
 # vereda.xml's cpuCores), and at most 4.5 hours a shard even if every tool
 # runs every task to its time limit, within a job's 6.
@@ -58,15 +80,16 @@ def dirs(svb, categories):
     print(" ".join(f"/c/{name}/" for name in sorted(names)))
 
 
-def reach_tasks(svb, category, task_filter):
+def tasks_of(svb, category, task_filter):
     c = os.path.join(svb, "c")
+    prp = f"/{prop(category)}.prp"
     for pattern in patterns(svb, category):
         for path in glob.glob(os.path.join(c, pattern)):
             task = os.path.relpath(path, c)
             if re.search(task_filter, task):
                 with open(path, encoding="utf-8") as f:
                     properties = yaml.safe_load(f).get("properties", [])
-                if any(p["property_file"].endswith("/unreach-call.prp") for p in properties):
+                if any(p["property_file"].endswith(prp) for p in properties):
                     yield task
 
 
@@ -74,7 +97,7 @@ def plan(svb, timeout, task_filter, tools, categories):
     c = os.path.join(svb, "c")
     shards = []
     for category in categories:
-        tasks = sorted(set(reach_tasks(svb, category, task_filter)))
+        tasks = sorted(set(tasks_of(svb, category, task_filter)))
         n = math.ceil(len(tasks) * timeout * len(tools) / PARALLEL / BUDGET)
         print(f"{category}: {len(tasks)} tasks, {n} shards", file=sys.stderr)
         for i in range(n):
@@ -95,7 +118,9 @@ Run = collections.namedtuple("Run", "set category status expected cputime memory
 def load(directory):
     """{tool: {task: Run}} for the result files under directory, the tool as
     BenchExec names it (Vereda, ESBMC). A task is its path under
-    sv-benchmarks' c/, its set the category of the shard it ran in."""
+    sv-benchmarks' c/, followed by its property in brackets unless that is
+    unreach-call (a task may run for several), its set the category of the
+    shard it ran in."""
     runs = collections.defaultdict(dict)
     for path in glob.glob(os.path.join(directory, "**", "*.results.*.xml.bz2"), recursive=True):
         name = os.path.basename(path).split(".")[1]
@@ -104,6 +129,8 @@ def load(directory):
         for run in root.iter("run"):
             columns = {c.get("title"): c.get("value") for c in run.iter("column")}
             task = re.sub(r"^.*?/c/", "", run.get("name"))
+            if run.get("properties", "unreach-call") != "unreach-call":
+                task += f" [{run.get('properties')}]"
             runs[root.get("tool")][task] = Run(
                 name, columns.get("category"), columns.get("status"), run.get("expectedVerdict"),
                 float(columns.get("cputime", "0s").rstrip("s")),
@@ -202,6 +229,8 @@ def main():
     command, path, *rest = sys.argv[1:]
     if command == "dirs":
         dirs(path, rest)
+    elif command == "property":
+        print(prop(path))
     elif command == "plan":
         plan(path, float(rest[0]), rest[1], rest[2].split(), rest[3:])
     elif command == "summary":
