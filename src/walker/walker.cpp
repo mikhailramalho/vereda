@@ -1960,7 +1960,8 @@ private:
     if (isAssertFail(name, c.arg_size()) || name == "reach_error" || name == "__VERIFIER_error") {
       if (opts.assertions && counts(false))
         assertion(c, guard, name.str(), "");
-      return t.boolean(false);
+      // Under --multi-property the path goes on past the failure, as ESBMC's does.
+      return opts.multiProperty ? guard : t.boolean(false);
     }
     if (name == "__VERIFIER_assert" || (name == "assert" && c.arg_size() == 1)) {
       if (!opts.assertions)
