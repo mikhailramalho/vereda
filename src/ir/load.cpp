@@ -1017,6 +1017,41 @@ static void libmToIntrinsics(Module &m) {
   }
 }
 
+// Libm intrinsics the encoder has no case for, which InstCombine makes from
+// calls it proves leave errno alone, become calls to the libm function of
+// the same type again, so that linkModels links its model: llvm.log.f32 is
+// logf, .f64 log and .f80 logl. Other types, and frexp's struct, stay.
+static void intrinsicsToLibm(Module &m) {
+  static const std::pair<Intrinsic::ID, const char *> names[] = {
+      {Intrinsic::exp, "exp"},     {Intrinsic::exp2, "exp2"}, {Intrinsic::exp10, "exp10"},
+      {Intrinsic::log, "log"},     {Intrinsic::log2, "log2"}, {Intrinsic::log10, "log10"},
+      {Intrinsic::sin, "sin"},     {Intrinsic::cos, "cos"},   {Intrinsic::tan, "tan"},
+      {Intrinsic::asin, "asin"},   {Intrinsic::acos, "acos"}, {Intrinsic::atan, "atan"},
+      {Intrinsic::atan2, "atan2"}, {Intrinsic::sinh, "sinh"}, {Intrinsic::cosh, "cosh"},
+      {Intrinsic::tanh, "tanh"},   {Intrinsic::pow, "pow"},   {Intrinsic::ldexp, "ldexp"}};
+  for (Function &f : m) {
+    const auto *it = find_if(names, [&](const auto &n) { return n.first == f.getIntrinsicID(); });
+    if (it == std::end(names))
+      continue;
+    Type *ty = f.getReturnType();
+    const char *suffix = ty->isFloatTy()    ? "f"
+                         : ty->isDoubleTy() ? ""
+                         : ty->isX86_FP80Ty() ? "l"
+                                              : nullptr;
+    if (!suffix || (it->first == Intrinsic::ldexp && !f.getArg(1)->getType()->isIntegerTy(32)))
+      continue;
+    std::string name = std::string(it->second) + suffix;
+    Function *g = m.getFunction(name);
+    if (g && g->getFunctionType() != f.getFunctionType())
+      continue;
+    if (!g)
+      g = Function::Create(f.getFunctionType(), GlobalValue::ExternalLinkage, name, m);
+    for (User *u : make_early_inc_range(f.users()))
+      if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == &f)
+        c->setCalledFunction(g);
+  }
+}
+
 // The instructions an inline asm runs where it stands, joined by " ; ":
 // without labels, lock prefixes (one thread), or what it puts in other
 // sections, as the kernel does for its bug table, exception table and lock
@@ -2189,6 +2224,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                             "function(instcombine<no-verify-fixpoint>,"
                             "scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
+  intrinsicsToLibm(*module);
   dropSafeChecks(*module, "__vereda_check_divisor");
   dropSafeChecks(*module, "__vereda_check_count_zero");
   dropSafeChecks(*module, "__vereda_check_float_cast_overflow");
