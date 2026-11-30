@@ -1228,8 +1228,13 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
       if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
           !cache.count(k.id()))
         stack.push_back(k);
-    if (stack.size() != before)
+    if (stack.size() != before) {
+      if (!lookInto(knownItes, ite, known)) { // as on every path
+        stack.resize(before - 1);
+        cache.try_emplace(x.id(), shapes(x, {}));
+      }
       continue;
+    }
     stack.pop_back();
     cache.try_emplace(x.id(), shape(*n, x.width(), known));
   }
@@ -1352,8 +1357,14 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
          {ite ? n->b : arith || ext ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
-    if (stack.size() != before)
-      continue;
+    // Past the budget, an ite whose arms this query has not seen takes them
+    // as on every path.
+    bool cut = stack.size() != before;
+    if (cut) {
+      if (lookInto(knownSItes, ite, known))
+        continue;
+      stack.resize(before);
+    }
     stack.pop_back();
     unsigned w = x.width();
     int64_t lo = smin(w), hi = smax(w);
@@ -1361,6 +1372,9 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
       lo = std::max(lo, l);
       hi = std::min(hi, h);
     };
+    if (cut)
+      if (auto all = srange(x, {}))
+        meet(all->first, all->second);
     if (std::optional<Range> r = rangeOf(x, known); r && oneSide(r->lo, r->hi, w))
       meet(toSigned(r->lo, w), toSigned(r->hi, w));
     if (std::optional<Bounds> f = known ? known(x) : std::nullopt)
@@ -1412,6 +1426,8 @@ int Terms::decided(const Ref &cmp, Known known) {
   const Node *n = node(cmp);
   if (!n)
     return -1;
+  // Each comparison looks into its own ites; those seen stay in scratch.
+  knownItes = knownSItes = MaxKnownItes;
   switch (n->op) {
   case Op::Not: {
     int d = decided(n->a, known);

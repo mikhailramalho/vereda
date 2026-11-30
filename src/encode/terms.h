@@ -461,6 +461,19 @@ private:
   void clearScratch() {
     scratch.clear();
     sscratch.clear();
+    knownItes = knownSItes = MaxKnownItes;
+  }
+  // How many ites one query or comparison under known looks into, range's
+  // walk and srange's each. Past them an ite has its range on every path,
+  // which ranges and sranges keep, met with what known says of the ite
+  // itself: a chain of ites a state variable is joined into is otherwise
+  // walked again by every query under a path's facts (#594).
+  static constexpr unsigned MaxKnownItes = 32;
+  unsigned knownItes = MaxKnownItes, knownSItes = MaxKnownItes;
+  // Whether a walk under known goes on into the operands of a term it has
+  // not seen: any but an ite past the budget, which this counts.
+  static bool lookInto(unsigned &budget, bool ite, Known known) {
+    return !ite || !known || (budget && budget--);
   }
   // How many low bits of e, a sum or product, are known to be zero.
   unsigned zeros(const Ref &e);
