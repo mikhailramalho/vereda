@@ -1248,7 +1248,9 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
       continue;
     if (const APInt *id = t.constant(e)) {
       r.push_back(id->getZExtValue());
-    } else if (t.choice(e, c, x, y)) {
+    } else if (t.projectedChoice(e, c, x, y)) {
+      // Object IDs may be extracts of nested pointer choices. They still
+      // name private objects; do not fall back to exposed objects only.
       if (seen.insert(e.id()).second) {
         work.push_back(x);
         work.push_back(y);

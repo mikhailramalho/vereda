@@ -269,6 +269,18 @@ bool Terms::choice(const Ref &e, Ref &c, Ref &x, Ref &y) const {
   return true;
 }
 
+bool Terms::projectedChoice(const Ref &e, Ref &c, Ref &x, Ref &y) {
+  if (choice(e, c, x, y))
+    return true;
+  const Node *n = node(e);
+  if (!n || n->op != Op::Extract || !choice(n->a, c, x, y))
+    return false;
+  unsigned hi = n->x, lo = n->y;
+  x = extract(x, hi, lo);
+  y = extract(y, hi, lo);
+  return true;
+}
+
 bool Terms::stored(const Ref &e, Ref &a, Ref &i, Ref &v) const {
   const Node *n = node(e);
   if (!n || n->op != Op::Store)
