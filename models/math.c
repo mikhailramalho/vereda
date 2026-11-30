@@ -744,10 +744,6 @@ long lrint(double x) {
   return r >= (double)LONG_MIN && r < -(double)LONG_MIN ? (long)r : LONG_MIN;
 }
 
-// fdlibm's error analysis assumes each operation rounds on its own, so
-// clang must not fuse a multiply and an add into one fma below.
-#pragma STDC FP_CONTRACT OFF
-
 // The models below compute in double through fdlibm's code, ported from
 // musl (which takes it from FreeBSD's msun), and round once to float, which
 // keeps each one within one ulp of glibc on every float. fdlibm's notice:
