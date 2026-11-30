@@ -131,12 +131,17 @@ static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt
 // make the objects passed to the function exposed. A second argument says
 // whether the base may be null, so the walker makes the null claim only
 // where it did before (an alloca or a global has a null arg and no claim).
+// A third argument is the length in bytes (zero for the check to fire);
+// a fourth is a kind: 0=default, 1=DST memcpy/memmove, 2=SRC, 3=memcmp,
+// 4=memchr.
 static void checkDereferences(Module &m) {
   LLVMContext &ctx = m.getContext();
   auto *ptr = PointerType::getUnqual(ctx);
   FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref",
                                                Type::getVoidTy(ctx), ptr,
-                                               Type::getInt1Ty(ctx));
+                                               Type::getInt1Ty(ctx),
+                                               Type::getInt64Ty(ctx),
+                                               Type::getInt32Ty(ctx));
   auto *fn = cast<Function>(check.getCallee());
   // Not willreturn: an access to null after it is undefined behaviour, and
   // LLVM removes a call that surely returns before it, as the divisor check
@@ -145,8 +150,12 @@ static void checkDereferences(Module &m) {
   fn->setOnlyAccessesInaccessibleMemory();
   fn->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
   for (Function &f : m) {
+    // Loads, stores, atomics (kind 0, length 1).
     SmallVector<std::pair<Instruction *, Value *>, 16> accesses;
     for (Instruction &i : instructions(f)) {
+      // MemSetInst and MemTransferInst are handled below with their own kinds.
+      if (isa<MemSetInst>(&i) || isa<MemTransferInst>(&i))
+        continue;
       Value *p = getLoadStorePointerOperand(&i);
       if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
         p = rmw->getPointerOperand();
@@ -155,14 +164,89 @@ static void checkDereferences(Module &m) {
       if (p)
         accesses.push_back({&i, p});
     }
+    // MemTransferInst: dst (kind 1), src (kind 2).
+    for (Instruction &i : instructions(f))
+      if (auto *m = dyn_cast<MemTransferInst>(&i)) {
+        accesses.push_back({&i, m->getRawDest()});
+        accesses.push_back({&i, m->getRawSource()});
+      }
+    // MemSetInst: dst (kind 0).
+    for (Instruction &i : instructions(f))
+      if (auto *m = dyn_cast<MemSetInst>(&i))
+        accesses.push_back({&i, m->getRawDest()});
+    // Call-based memcpy, memmove, memset, memcmp, bcmp, memchr.
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallInst>(&i)) {
+        Function *callee = c->getCalledFunction();
+        if (!callee || c->arg_size() < 3)
+          continue;
+        StringRef name = callee->getName();
+        // llvm.mem* intrinsics are handled by the MemTransferInst/MemSetInst
+        // loops above; only process library calls (memcpy, memcmp, etc.).
+        if (callee->isIntrinsic())
+          continue;
+        bool isCopy = name == "memcpy" || name == "memmove";
+        bool isSet = name == "memset";
+        bool isCmp = name == "memcmp" || name == "bcmp";
+        bool isChr = name == "memchr";
+        if (!isCopy && !isSet && !isCmp && !isChr)
+          continue;
+        if (!c->getArgOperand(2)->getType()->isIntegerTy())
+          continue;
+        if (isCopy) {
+          accesses.push_back({&i, c->getArgOperand(0)});
+          accesses.push_back({&i, c->getArgOperand(1)});
+        } else if (isSet) {
+          accesses.push_back({&i, c->getArgOperand(0)});
+        } else if (isCmp) {
+          accesses.push_back({&i, c->getArgOperand(0)});
+          accesses.push_back({&i, c->getArgOperand(1)});
+        } else {
+          accesses.push_back({&i, c->getArgOperand(0)});
+        }
+      }
     if (accesses.empty())
       continue;
     DominatorTree dt(f);
-    for (auto [i, p] : accesses) {
+    for (auto &[i, p] : accesses) {
+      IRBuilder<> b(i);
+      // Determine kind.
+      unsigned kind = 0;
+      if (auto *m = dyn_cast<MemTransferInst>(i)) {
+        if (p == m->getRawDest()) kind = 1;
+        else kind = 2;
+      } else if (auto *m = dyn_cast<MemSetInst>(i)) {
+        kind = 0;
+      } else if (auto *c = dyn_cast<CallInst>(i)) {
+        StringRef name = c->getCalledFunction()->getName();
+        if (name == "memcpy" || name == "memmove") {
+          if (p == c->getArgOperand(0)) kind = 1;
+          else kind = 2;
+        } else if (name == "memset") {
+          kind = 0;
+        } else if (name == "memcmp" || name == "bcmp") {
+          kind = 3;
+        } else if (name == "memchr") {
+          kind = 4;
+        }
+      }
+      // Length: load/store/atomic get 1; MemTransferInst/MemSetInst use
+      // their length operand; call-based ops use arg 2.
+      ConstantInt *constLen = nullptr;
+      Value *varLen = nullptr;
+      if (auto *m = dyn_cast<MemTransferInst>(i))
+        varLen = m->getLength();
+      else if (auto *m = dyn_cast<MemSetInst>(i))
+        varLen = m->getLength();
+      else if (auto *c = dyn_cast<CallInst>(i))
+        varLen = c->getArgOperand(2);
+      if (varLen)
+        constLen = dyn_cast<ConstantInt>(varLen);
       bool maybeNull = false;
       if (Value *base = derefBase(p, i, &dt, maybeNull)) {
-        IRBuilder<> b(i);
-        b.CreateCall(check, {b.CreatePointerCast(base, ptr), b.getInt1(maybeNull)});
+        Value *vlen = varLen ? b.CreateZExtOrTrunc(varLen, Type::getInt64Ty(ctx)) : b.getInt64(1);
+        b.CreateCall(check, {b.CreatePointerCast(base, ptr), b.getInt1(maybeNull), vlen,
+                             b.getInt32(kind)});
       }
     }
   }
