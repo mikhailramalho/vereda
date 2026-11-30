@@ -81,3 +81,7 @@ The exact-baseline tests/bench.py comparison reports no regressions:
 These are local samples and show no material overall speed change. The
 concrete improvement is folding the demonstrated disjunctive bounds during
 the walk, with solver-equivalence coverage and bounded extra work.
+
+The imported sample (`-LE vereda -I 1,6500,61`, eight jobs, a five-minute
+cap) completed all 107 registered tests with 52 passes, 55 skips and
+zero failures in 67.14 s.
