@@ -14,6 +14,6 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_10973_va_arg_unstarted_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: missing va_start: va_arg on an uninitialised va_list
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: unmet EXPECT: missing va_start: va_arg on an uninitialised va_list
+// Vereda: verdict FAILED

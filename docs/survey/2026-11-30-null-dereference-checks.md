@@ -76,9 +76,22 @@ The 33 imported ESBMC tests whose expectation is a NULL dereference
 
 The tests whose other expectations also hold are promoted to CORE; those
 still unmet (a CWE line, ESBMC's frame for `__c11_atomic_store`, its
-`invalid pointer` wording, trace values) are re-marked FAILED. In the
-imported sample (`-I 1,8000,7`, 934 tests) seven more give their expected
-FAILED (six promoted, one re-marked) and none got worse. Five memory-model tests in `tests/vereda` that write through pointers
+`invalid pointer` wording, trace values) are re-marked FAILED.
+
+Across the whole imported suite, 36 further tests changed verdict: 33 now
+give their expected one (32 promoted to CORE or re-marked, among them three
+that pass now that `argc` is at least 1), and three expected SUCCESSFUL or
+no FAILED and are now KNOWNBUG with a note each:
+
+- `cstd/scanf-bug-2` writes through an unchecked `malloc` result; ESBMC
+  fails it too and marks it KNOWNBUG.
+- `esbmc/github_2673_roundtrip` truncates a 64-bit address to `int` and
+  back, which can give null in Vereda's layout (low 32 bits 0); the pointer
+  is not `a`'s address in a real run either.
+- `esbmc-unix2/26_exStbKey` calls `eventBuffer->GetEvent` unchecked after
+  setting `eventBuffer` through a function pointer whose target is unknown;
+  Vereda havocs the call, so `eventBuffer` may stay null, while ESBMC drops
+  the call and passes. Five memory-model tests in `tests/vereda` that write through pointers
 that may be null on purpose run with `--ub-pointer-check=false`.
 
 Under `--multi-property` a path goes on past a failed check, but

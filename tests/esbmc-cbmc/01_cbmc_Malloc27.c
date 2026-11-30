@@ -22,6 +22,3 @@ void really ( char* p )
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_Malloc27
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

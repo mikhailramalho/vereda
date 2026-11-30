@@ -21,6 +21,4 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc/github_2630_1
 // RUN: --multi-property
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict SUCCESSFUL
