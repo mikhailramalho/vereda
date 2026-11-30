@@ -58,6 +58,23 @@ int main() {
   check(t.lnot(p), choice, choice);
   check(p, t.eq(choice, t.bv(7, 32)), t.boolean(true));
 
+  // A range on a nested choice can rule out a constant arm, determining
+  // the guard even though no comparison against that guard was assumed.
+  Term inner = t.ite(q, t.bv(8466, 32), t.bv(8640, 32));
+  Term state = t.ite(p, inner, t.bv(8640, 32));
+  check(t.slt(state, t.bv(8513, 32)), p, t.boolean(true));
+  check(t.ult(state, t.bv(8513, 32)), p, t.boolean(true));
+  Term flipped = t.ite(p, t.bv(8640, 32), inner);
+  check(t.slt(flipped, t.bv(8513, 32)), p, t.boolean(false));
+  check(t.ult(flipped, t.bv(8513, 32)), p, t.boolean(false));
+  check(t.slt(state, t.bv(9000, 32)), p, p); // both arms fit
+  check(t.sgt(state, t.bv(8500, 32)), p, p); // either guard is possible
+  Term negative = t.ite(p, t.ite(q, t.bv(-3, 32), t.bv(-2, 32)), t.bv(5, 32));
+  check(t.slt(negative, t.bv(0, 32)), p, t.boolean(true));
+  Term unknown = t.symbol("unknown", (*solver)->mkBVSort(32));
+  Term mixed = t.ite(p, unknown, t.bv(8640, 32));
+  check(t.slt(mixed, t.bv(8513, 32)), p, t.boolean(true));
+
   enc.learn(p, enc.facts);
   auto parent = enc.facts;
   enc.learn(q, enc.facts);

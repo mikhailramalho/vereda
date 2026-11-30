@@ -190,11 +190,34 @@ void Encoder::learn(const Term &cond, Facts &into) {
     if (b)
       into.set(key(ry), {Term(), b});
   });
+  SmallVector<std::pair<Term, Terms::Bounds>, 4> choices;
   t.narrow(cond, true, [&](const Term &x) { return known(into, x); },
            [&](const Term &x, const Terms::Bounds &b) {
              if (Term r = root(into, x); !t.constant(r))
                into.set(key(r), {Term(), b});
+             Term g, yes, no;
+             if (t.choice(x, g, yes, no))
+               choices.emplace_back(x, b);
            });
+  // A bound excluding a choice arm also determines that choice's guard.
+  for (auto &[x, b] : choices) {
+    Term g, yes, no;
+    t.choice(x, g, yes, no);
+    auto outside = [&](const Term &arm) {
+      const APInt *v = t.constant(arm);
+      if (!v) return false;
+      uint64_t u = v->getZExtValue();
+      int64_t n = v->getSExtValue();
+      return u < b.ulo || u > b.uhi || n < b.slo || n > b.shi ||
+             llvm::is_contained(b.excluded, u);
+    };
+    bool a = outside(yes), c = outside(no);
+    if (a != c)
+      t.truths(g, !a, [&](const Term &v, bool holds) {
+        if (v.isBool() && !t.constant(v))
+          into.set(key(v), {t.boolean(holds), std::nullopt});
+      });
+  }
   t.truths(cond, true, [&](const Term &x, bool holds) {
     learnFloat(x, holds, into);
     if (x.isBool() && !t.constant(x))

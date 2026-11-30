@@ -100,3 +100,22 @@ benchmark of the delayed-branch change was flat on mem_store_chain_reads
 (8.10 to 8.04 s) and github_302 (7.07 to 7.28 s); 32_floppy moved from
 110.26 to 96.52 s, with peak memory 1,332 to 1,454 MB. These are individual
 benchmark measurements, not stable aggregate speedup claims.
+
+## Choice guards implied by bounds
+
+The OpenSSL query dump was only two input symbols: a signed comparison on
+`ite(g, ite(h, 8640, 8466), 8640)` required the result to be below 8513.
+The outer 8640 arm cannot satisfy the bound, so g must hold. The old facts
+kept a bound on the choice but never learned g. When narrowing a choice now
+excludes exactly one constant arm, the encoder records the required guard
+and its Boolean literals. This compares the constant's signed and unsigned
+values with the existing bounds and exclusions; it adds no solver query or
+new data expression. It intentionally leaves symbolic arms alone.
+
+Solver-equivalence unit cases cover both arm orders, signed and unsigned
+comparisons, negative constants, a symbolic surviving arm, cases where
+both guards remain possible, and fact restoration. The C reproducer goes
+from one check to zero; its feasible counterpart still fails. The full
+1,116-test Vereda suite has zero failures and the expected sprintf skip
+(77.50 s). The diagnostic probe's plain equality count went from 288 to 90;
+counts remain dependent on progress under the 10 s limit.
