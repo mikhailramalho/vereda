@@ -76,8 +76,8 @@ static cl::opt<bool> forceMallocSuccess("force-malloc-success",
                                         cl::desc("malloc never returns null"));
 static cl::opt<bool> ubPointerCheck(
     "ub-pointer-check",
-    cl::desc("Check writes into string literals and const objects, and frees (default on; "
-             "=false disables)"),
+    cl::desc("Check null dereferences, writes into string literals and const objects, and frees "
+             "(default on; =false disables)"),
     cl::init(true));
 static cl::opt<bool> noAssertions("no-assertions", cl::desc("Do not check user assertions"));
 static cl::opt<std::string> errorLabel("error-label", cl::value_desc("label"),
@@ -765,7 +765,8 @@ static int run(int argc, char **argv) {
                        ubCountZeroCheck && property == Property::All,
                        ubFloatCastOverflowCheck && property == Property::All,
                        ubAlignmentCheck && property == Property::All,
-                       ubUninitCheck && property == Property::All, errorLabel, unchecked);
+                       ubUninitCheck && property == Property::All,
+                       ubPointerCheck && property == Property::All, errorLabel, unchecked);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;

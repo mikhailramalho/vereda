@@ -34,6 +34,3 @@ void main() {
 // Imported from ESBMC regression/esbmc/github_3977
 // RUN: --solver z3
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

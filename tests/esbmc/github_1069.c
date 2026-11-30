@@ -245,7 +245,4 @@ return 0;
 // Imported from ESBMC regression/esbmc/github_1069
 // RUN: --max-k-step 48
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
 // Capped at bound 48 so it does not spend the test timeout climbing incremental BMC's bounds.

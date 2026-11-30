@@ -15,6 +15,3 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc/github_134
 // EXPECT: (?s)dereference failure.*^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: (?s)dereference failure.*^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict FAILED

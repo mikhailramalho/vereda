@@ -43,7 +43,8 @@ int main(void) {
         check(command + [str(source), "--unwind", "65"] + flags, 0, "VERIFICATION SUCCESSFUL")
 
     for builtin in ("clz", "ctz", "clzll", "ctzll"):
-        source.write_text(f"int main(int x, char **p) {{ int unused = __builtin_{builtin}(x); }}\n")
+        # x, main's argc, is at least 1: x - 1 may be zero.
+        source.write_text(f"int main(int x, char **p) {{ int unused = __builtin_{builtin}(x - 1); }}\n")
         for flags in ([flag], [flag, "--no-assertions"], [flag, "--incremental-solver"],
                       [flag, "--incremental-bmc"]):
             out = check(command + [str(source)] + flags, 1, "main.assertion.1")
@@ -54,7 +55,7 @@ int main(void) {
         check(command + [str(source), flag], 1, "main.assertion.1")
 
     # The source builtin is UB even when a later select masks its result.
-    source.write_text("int main(int x, char **p) { int r = __builtin_ctz(x); return x ? r : 0; }\n")
+    source.write_text("int main(int x, char **p) { x -= 1; int r = __builtin_ctz(x); return x ? r : 0; }\n")
     check(command + [str(source), flag], 1, "main.assertion.1")
     # Defined fallbacks and ffs must accept zero despite poison-on-zero IR lowering.
     source.write_text('''
