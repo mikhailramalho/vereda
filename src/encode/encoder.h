@@ -40,6 +40,7 @@
 #include <llvm/IR/Value.h>
 #include <cassert>
 #include <optional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -68,11 +69,27 @@ public:
   // what is built from it folds, and bounds (Terms::narrow), by which a
   // comparison of it folds as it is encoded. A term equal to a leaf keeps
   // no bounds of its own: the leaf's, at the end of the chain, are both
-  // terms'. Keyed by the term's id; terms live as long as the solver.
+  // terms'. Float intervals keep numeric endpoints and NaN separately; their
+  // keys include the format because fp2bv can interpret the same bits in
+  // different formats. Terms live as long as the solver.
+  struct FloatBounds {
+    llvm::APFloat lo, hi;
+    bool loOpen = false, hiOpen = false;
+    bool numeric = true, nan = true;
+    bool operator==(const FloatBounds &o) const {
+      return lo.bitwiseIsEqual(o.lo) && hi.bitwiseIsEqual(o.hi) &&
+             loOpen == o.loOpen && hiOpen == o.hiOpen && numeric == o.numeric && nan == o.nan;
+    }
+  };
   struct Fact {
     Term equal;
     std::optional<Terms::Bounds> bounds;
-    bool operator==(const Fact &o) const = default;
+    // Most facts are integer or Boolean; allocate float endpoints only when used.
+    std::shared_ptr<const FloatBounds> floating;
+    bool operator==(const Fact &o) const {
+      return equal == o.equal && bounds == o.bounds &&
+             (floating == o.floating || (floating && o.floating && *floating == *o.floating));
+    }
   };
   // The walker keeps them per path, in a persistent map (cellmap.h) that
   // each arrival copies as a pointer.
@@ -286,6 +303,16 @@ private:
              std::optional<llvm::RoundingMode> mode);
   bool constrained(llvm::CallBase &c);
   Term fcmp(llvm::CmpInst::Predicate p, const llvm::Value *a, const llvm::Value *b);
+  struct FloatComparison {
+    Term value;
+    llvm::APFloat constant;
+    llvm::CmpInst::Predicate predicate;
+  };
+  // Metadata only: answers remain in the path's Facts, never in this map.
+  llvm::DenseMap<const void *, FloatComparison> floatComparisons;
+  void learnFloat(const Term &condition, bool holds, Facts &into);
+  int decideFloat(const Term &condition) const;
+
   // Whether the float with these bits is in one of the classes of mask, as
   // llvm.is.fpclass takes it.
   Term fpClass(const Term &x, llvm::Type *ty, unsigned mask);
