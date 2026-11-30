@@ -9,9 +9,11 @@
 // sign tests; a NaN's bits there are some NaN. With fp2bv a float is the
 // bitvector of its bits everywhere, and an operation views it as camada's
 // bit-vector encoded float, which propagates NaN payloads as hardware does.
-// Operations round to nearest, ties to even, as C does by default, and on
-// constant operands fold with APFloat under the same rounding, so a value
-// computed from constants alone is a constant. A NaN result folds natively
+// Operations round to nearest, ties to even, as C does by default, or in
+// the mode a constrained intrinsic names (ir makes every operation of a
+// program that calls fesetround one), and on constant operands fold with
+// APFloat under the same rounding when it is known, so a value computed
+// from constants alone is a constant. A NaN result folds natively
 // to a NaN known as one, so that comparisons and operations on it fold too,
 // while its bits stay any NaN's; with fp2bv it does not fold, since its bits
 // are the encoding's. An x86_fp80 operation's NaN is the one x87 gives
@@ -238,8 +240,12 @@ private:
   Term replaceBits(Term v, unsigned low, Term part);
   Term toBool(Term bv);
   Term fromBool(Term b, unsigned width);
-  Term binary(unsigned opcode, const llvm::Value *lhs, const llvm::Value *rhs);
-  Term castTo(unsigned opcode, const llvm::Value *op, llvm::Type *dst);
+  // lhs opcode rhs; a floating-point result rounds in mode.
+  Term binary(unsigned opcode, const llvm::Value *lhs, const llvm::Value *rhs,
+              std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
+  // op cast to dst; a conversion that rounds rounds in mode.
+  Term castTo(unsigned opcode, const llvm::Value *op, llvm::Type *dst,
+              std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
   Term gep(const llvm::GEPOperator &g);
   camada::SMTSortRef fpSort(llvm::Type *ty);
   camada::SMTSortRef fpSort(llvm::Type *ty, camada::FPEncoding encoding);
@@ -273,6 +279,11 @@ private:
   std::optional<llvm::RoundingMode> knownRounding(std::optional<llvm::RoundingMode> mode);
   // v rounded to an integral value in mode, folded when v and the mode are known.
   Term integral(const llvm::Value *v, std::optional<llvm::RoundingMode> mode);
+  // The square root of v, and a * b + c with one rounding, rounded in mode
+  // and folded when the operands and the mode are known.
+  Term fpSqrt(const llvm::Value *v, std::optional<llvm::RoundingMode> mode);
+  Term fpFMA(const llvm::Value *a, const llvm::Value *b, const llvm::Value *c,
+             std::optional<llvm::RoundingMode> mode);
   bool constrained(llvm::CallBase &c);
   Term fcmp(llvm::CmpInst::Predicate p, const llvm::Value *a, const llvm::Value *b);
   // Whether the float with these bits is in one of the classes of mask, as
