@@ -723,7 +723,7 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
           work.emplace_back(n->b, depth + 1);
           work.emplace_back(n->c, depth + 1);
         }
-        if (constants && choice) {
+        if (constants) {
           // Choices can share subtrees. Memoize the comparison so the rewrite
           // stays linear in the validated DAG rather than its unfolded tree.
           llvm::DenseMap<const void *, Ref> folded;
@@ -1449,16 +1449,16 @@ int Terms::decide(const Ref &cmp, Known known) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, unsigned depth) {
-  if (depth == 0)
+  if (depth == 0) {
     decisionBudget = 64;
-  if (!decisionBudget || depth == 64)
+    knownItes = knownSItes = MaxKnownItes;
+  }
+  if (!decisionBudget)
     return -1;
   --decisionBudget;
   const Node *n = node(cmp);
   if (!n)
     return -1;
-  // Each comparison looks into its own ites; those seen stay in scratch.
-  knownItes = knownSItes = MaxKnownItes;
   switch (n->op) {
   case Op::Not: {
     int d = decided(n->a, known, depth + 1);
@@ -1471,10 +1471,10 @@ int Terms::decided(const Ref &cmp, Known known, unsigned depth) {
       return a;
     int b = decided(n->b, known, depth + 1);
     if (n->op == Op::And) {
-      if (a == 0 || b == 0) return 0;
+      if (b == 0) return 0;
       if (a == 1 && b == 1) return 1;
     } else {
-      if (a == 1 || b == 1) return 1;
+      if (b == 1) return 1;
       if (a == 0 && b == 0) return 0;
     }
     return -1;
