@@ -77,3 +77,26 @@ The existing Vereda suite passed all 1,113 registered tests with one expected
 skip (`lib_sprintf_overflow`), in 81.51 s on cores 40–79 with eight jobs.
 The two new delayed-branch regression tests passed separately after
 reconfiguration. No runtime speedup is claimed from the instrumented sweep.
+
+## Long assumptions
+
+Exact query dumps exposed a second cause: the 64-node literal budget stops
+inside long state-machine assumptions. In the combinations sample, an
+assumption requires a signed byte to be nonnegative and another byte to
+equal it. Some of the later equalities are outside the budget; a subsequent
+comparison of the equal byte with -1 stays open. Doubling the shared budget
+to 128 retains these facts. The walk still visits each (term, sign) once,
+and all branches of a condition share the limit. Unit coverage includes a
+40-conjunction chain and a large shared DAG to check the bound.
+
+An eight-task, 10-second diagnostic probe reduced direct equality hits from
+313 to 288 and total side-dead hits from 1,131 to 956. These are progress-
+dependent counts, not timings; the direct byte/-1 shape largely disappears.
+No exclusion-cap change was needed.
+
+The 128-node change passed the full Vereda suite with zero failures and
+one expected skip, plus the new bounded literal tests. An exact-base
+benchmark of the delayed-branch change was flat on mem_store_chain_reads
+(8.10 to 8.04 s) and github_302 (7.07 to 7.28 s); 32_floppy moved from
+110.26 to 96.52 s, with peak memory 1,332 to 1,454 MB. These are individual
+benchmark measurements, not stable aggregate speedup claims.

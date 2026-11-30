@@ -250,7 +250,7 @@ void Terms::collectLiterals(const Ref &cond, bool holds,
       queue.emplace_back(x, h);
   };
   push(cond, holds);
-  unsigned budget = 64;
+  unsigned budget = 128;
   for (size_t i = 0; i < queue.size() && budget; ++i) {
     auto [x, h] = queue[i];
     const Node *n = node(x);
