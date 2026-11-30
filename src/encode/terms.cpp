@@ -106,6 +106,8 @@ camada::SMTExprRef Terms::solverTerm(const Ref &e) {
 }
 
 void Terms::releaseWalkTables() {
+  litCond = Ref();
+  decltype(litList)().swap(litList);
   decltype(entries)().swap(entries);
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
@@ -222,6 +224,22 @@ bool Terms::within(const Ref &e, unsigned cap) const {
 
 void Terms::literals(const Ref &cond, bool holds,
                      llvm::function_ref<void(const Ref &, bool)> f) const {
+  // Encoder::learn asks for one condition's literals three times in a row
+  // (equalities, narrow, truths): the last list is kept and replayed.
+  if (!(litCond && litCond == cond && litHolds == holds)) {
+    litList.clear();
+    collectLiterals(cond, holds, litList);
+    litCond = cond;
+    litHolds = holds;
+  }
+  auto list = litList; // f may ask for another condition's
+  for (auto &[x, h] : list)
+    f(x, h);
+}
+
+void Terms::collectLiterals(const Ref &cond, bool holds,
+                            llvm::SmallVectorImpl<std::pair<Ref, bool>> &out) const {
+  auto f = [&](const Ref &x, bool h) { out.emplace_back(x, h); };
   // Breadth first, each term with each sign once: a subterm shared by
   // several paths costs one node of the budget, and the sides of an and
   // share the budget instead of the left one using it all.
