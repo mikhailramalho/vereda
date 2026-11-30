@@ -195,7 +195,9 @@ void Encoder::learn(const Term &cond, Facts &into) {
              if (Term r = root(into, x); !t.constant(r))
                into.set(key(r), {Term(), b});
              Term g, yes, no;
-             if (t.choice(x, g, yes, no))
+             // Keep inferred predicates small; learning large phi guards can
+             // reshape later formulas enough to hurt solver preprocessing.
+             if (t.choice(x, g, yes, no) && t.within(g, 4))
                choices.emplace_back(x, b);
            });
   // A bound excluding a choice arm also determines that choice's guard.

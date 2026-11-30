@@ -161,3 +161,77 @@ Cumulative validation after finite-set inference: all 1,120 registered
 Vereda tests complete with zero failures and one expected skip, in 75.56 s.
 The source test for finite membership changes from one contradictory check
 to zero, with the feasible member still reachable.
+
+## Boolean exclusions beside coarse joined intervals
+
+The remaining repeated `input == 2` example had interval [2,4], no numeric
+exclusions, but Boolean facts `input == 3` and `input == 4` both false.
+Relearning the whole guard recovers the singleton, but would repeat earlier
+work. A comparison against a constant now consults those Boolean facts
+when the other operand is a leaf whose interval contains at most eight
+values. If every other value is false, the equality is true. It does not
+expand data DAGs, query the solver, or reset the Boolean/ITE budgets for
+subdecisions. Tests cover a genuine singleton, an unknown alternative,
+the eight/nine-value boundary and a 64-bit interval ending at UINT64_MAX;
+the singleton's implication is also checked with the solver.
+
+## Limiting inferred guards and runtime
+
+Learning large compound phi guards changed 32_floppy's solver formula
+unhelpfully. On identical precompiled IR, base used 86.33 s CPU / 1,327 MB;
+the broader choice inference used 97.47 s / 1,729 MB. The finite-alternative
+rule was neutral in that comparison (the variant without it used 97.68 s /
+1,732 MB). Restricting inferred guards to four DAG nodes retains simple
+predicates and their negations and avoids these large guard rewrites.
+
+The restricted rules used 68.98 s CPU / 1,456 MB in a first run. A repeated
+pair on the same IR gave base 80.32 s CPU / 1,332 MB and head 67.21 s /
+1,456 MB (wall 80.54 to 67.36 s). Memory remains about nine percent higher,
+even though runtime improves; these are local measurements of one task.
+The bounded-guard unit case uses a symbolic arm so earlier global constant
+folding cannot bypass the guard-size limit.
+
+## Clean diagnostic comparison
+
+Used immutable base and head binaries on 32 tasks selected for frequent
+direct constant comparisons in the original sweep, with 15 s CPU per task.
+An earlier exploratory run overlapped binary rebuilds and is not used for
+this comparison. Base is cf4f4ab1, head contains all changes described here.
+
+| side-dead pattern | base | head |
+| --- | ---: | ---: |
+| eq(V,C) | 1,527 | 132 |
+| Not(eq(V,C)) | 956 | 30 |
+| all side-dead patterns | 5,477 | 1,598 |
+
+Counts depend on how far the instrumented walk gets and are not a speedup
+measurement. No sampled direct case had eight excluded values: increasing
+MaxExcluded is not supported by the evidence. The residual direct cases
+have broad intervals such as [1,6] and no Boolean exclusions for alternative
+values; the solver uses correlations in joined guards. General disjunction
+propagation remains #547; relational facts used by overflow checks remain
+#368. This completes #596's classification and fixes the demonstrated local
+fact losses, while retaining those broader tasks separately.
+
+Follow-up issues: #547, #368.
+
+## Final validation
+
+The final 1,120-test Vereda suite passed with zero failures and the one
+expected sprintf skip in 72.16 s. The corrected guard-size test and the
+UINT64_MAX boundary unit test also pass directly. A 107-test imported
+sample (`-LE vereda -I 1,6500,61`, eight jobs, capped at five minutes)
+completed with 52 passes, 55 skips and zero failures in 71.33 s.
+
+A short exact-base benchmark after all restrictions is flat:
+mem_store_chain_reads wall 8.19 to 8.15 s (1,186 MB both), github_302 wall
+7.25 to 7.24 s (294 MB both), and summary_matrix_product 0.13 to 0.12 s.
+The separate repeated 32_floppy pair is recorded above, including its
+remaining memory increase.
+
+A final six-task diagnostic probe (two ECA, two hardness and two hardware
+verification tasks, 30 s CPU each) leaves 25 plain equality hits and one
+negated plain equality hit. Most side-dead cases there are instead
+comparisons of bitwise or arithmetic expressions (3,201 bit-mask equality
+hits and 1,391 multiply/choice equality hits). These are not evidence for
+raising the per-term exclusion cap or retaining invalid facts at joins.

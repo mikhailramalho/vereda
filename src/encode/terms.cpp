@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <tuple>
 #include <llvm/ADT/Hashing.h>
 
 using llvm::APInt;
@@ -1543,6 +1544,25 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
       return 0;
     if (x && y && x->lo == x->hi && y->lo == y->hi) // one value each, the same
       return 1;
+    // A join can keep Boolean exclusions but only a coarse numeric hull.
+    // For a small leaf interval, those facts may exclude every other value.
+    if (truth && known)
+      for (auto [term, c, r] : {std::tuple(n->a, n->b, x), std::tuple(n->b, n->a, y)})
+        if (const APInt *v = constant(c); v && v->getBitWidth() <= 64 && leaf(term) &&
+            r && r->hi - r->lo < MaxExcluded && r->lo <= v->getZExtValue() &&
+            v->getZExtValue() <= r->hi) {
+          bool only = true;
+          for (uint64_t i = 0; i <= r->hi - r->lo; ++i) {
+            uint64_t value = r->lo + i;
+            if (value == v->getZExtValue()) continue;
+            Ref same = eq(term, bv(value, term.width()));
+            if (!isFalse(same) && truth(same) != 0) {
+              only = false;
+              break;
+            }
+          }
+          if (only) return 1;
+        }
     auto sx = srange(n->a, known), sy = srange(n->b, known);
     if (sx && sy && (sx->second < sy->first || sy->second < sx->first))
       return 0;

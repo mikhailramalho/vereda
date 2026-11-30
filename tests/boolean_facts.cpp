@@ -71,6 +71,10 @@ int main() {
   check(t.sgt(state, t.bv(8500, 32)), p, p); // either guard is possible
   Term negative = t.ite(p, t.ite(q, t.bv(-3, 32), t.bv(-2, 32)), t.bv(5, 32));
   check(t.slt(negative, t.bv(0, 32)), p, t.boolean(true));
+  Term largeGuard = t.land(t.land(p, q), r);
+  Term largeArm = t.symbol("largeArm", (*solver)->mkBVSort(32));
+  Term guardedState = t.ite(largeGuard, largeArm, t.bv(8640, 32));
+  check(t.slt(guardedState, t.bv(8513, 32)), p, p); // guard inference is bounded
   Term unknown = t.symbol("unknown", (*solver)->mkBVSort(32));
   Term mixed = t.ite(p, unknown, t.bv(8640, 32));
   check(t.slt(mixed, t.bv(8513, 32)), p, t.boolean(true));
@@ -106,6 +110,46 @@ int main() {
   for (unsigned n = 7; n <= 80; ++n)
     large = t.lor(large, t.eq(member, t.bv(n, 32)));
   check(large, t.eq(member, t.bv(99, 32)), t.eq(member, t.bv(99, 32)));
+
+  // A joined numeric hull can be coarser than the Boolean facts retained
+  // beside it. Recover the singleton without scanning the whole guard.
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(member, t.bv(3, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(member, t.bv(4, 32))), enc.facts);
+  enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, 4, 2, 4}});
+  assert(t.isTrue(enc.assuming(t.eq(member, t.bv(2, 32)))));
+  assert((*solver)->checkSatAssuming({
+             t.solverTerm(t.ule(t.bv(2, 32), member)),
+             t.solverTerm(t.ule(member, t.bv(4, 32))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(3, 32)))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(4, 32)))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(2, 32))))}) == camada::CheckResult::UNSAT);
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(member, t.bv(3, 32))), enc.facts);
+  enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, 4, 2, 4}});
+  assert(enc.assuming(t.eq(member, t.bv(2, 32))) == t.eq(member, t.bv(2, 32)));
+  enc.facts = {};
+
+  for (unsigned high : {9, 10}) {
+    enc.facts = {};
+    for (unsigned n = 3; n <= high; ++n)
+      enc.facts.set(Encoder::key(t.eq(member, t.bv(n, 32))),
+                    {t.boolean(false), std::nullopt});
+    enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, high, 2, high}});
+    Term eq = t.eq(member, t.bv(2, 32));
+    assert(enc.assuming(eq) == (high == 9 ? t.boolean(true) : eq));
+  }
+  enc.facts = {};
+
+  // Enumeration near UINT64_MAX uses offsets, without wrapping its loop.
+  enc.facts.set(Encoder::key(t.eq(wideMember, t.bv(-2, 64))),
+                {t.boolean(false), std::nullopt});
+  enc.facts.set(Encoder::key(t.eq(wideMember, t.bv(-1, 64))),
+                {t.boolean(false), std::nullopt});
+  enc.facts.set(Encoder::key(wideMember),
+                {Term(), Terms::Bounds{UINT64_MAX - 2, UINT64_MAX, -3, -1}});
+  assert(t.isTrue(enc.assuming(t.eq(wideMember, t.bv(-3, 64)))));
+  enc.facts = {};
 
   // Equal terms share exclusions learned before the equality, on either
   // root and across a later equality in the chain.
