@@ -2196,12 +2196,16 @@ private:
     reachError = context.reachError;
     site = context.site;
 
+    // Each return's guard past their union, which holds wherever the result
+    // and the memory are used, as block() merges arrivals.
     Term after = t.boolean(false), result;
+    for (const Return &r : frame.returns)
+      after = t.lor(after, r.guard);
     for (unsigned i = 0; i < frame.returns.size(); ++i) {
       const Return &r = frame.returns[i];
-      after = frame.returns.size() == 1 ? r.guard : t.lor(after, r.guard);
-      result = result ? t.ite(r.guard, r.value, result) : r.value;
-      st = i ? mem.ite(r.guard, r.mem, st) : r.mem;
+      Term cond = t.past(r.guard, after);
+      result = result ? t.ite(cond, r.value, result) : r.value;
+      st = i ? mem.ite(cond, r.mem, st) : r.mem;
     }
     for (const auto &[v, term] : context.bindings)
       enc.bind(v, term);
@@ -2218,7 +2222,7 @@ private:
       shadow.assign(mem.layout().getTypeStoreSize(c.getType()), t.boolean(true));
       for (const Return &r : frame.returns)
         for (size_t i = 0; i < shadow.size() && !r.shadow.empty(); ++i)
-          shadow[i] = t.ite(r.guard, r.shadow[i], shadow[i]);
+          shadow[i] = t.ite(t.past(r.guard, after), r.shadow[i], shadow[i]);
     }
     return after;
   }
