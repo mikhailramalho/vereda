@@ -61,6 +61,12 @@ public:
   template <class F> static void diff(const Trie &a, const Trie &b, F &&f) {
     diffNodes(a.root.get(), b.root.get(), f);
   }
+  // f(key, a's cell, b's cell or null) for each key of a whose cell b lacks
+  // or holds otherwise, without visiting the keys only b has: a cost in what
+  // a has apart from b, however much b has apart from a.
+  template <class F> static void diffLeft(const Trie &a, const Trie &b, F &&f) {
+    diffNodes<F &, false>(a.root.get(), b.root.get(), f);
+  }
 
 private:
   using U = unsigned __int128;
@@ -278,15 +284,36 @@ private:
     range(b->right.get(), lo, hi, f);
   }
 
-  template <class F> static void diffNodes(const Node *a, const Node *b, F &&f) {
+  // The cell at u below n, or null.
+  static const C *findIn(const Node *n, U u) {
+    while (n && n->isBranch()) {
+      const auto *b = asBranch(n);
+      if (!inside(u, b))
+        return nullptr;
+      n = (u & b->bit()) ? b->right.get() : b->left.get();
+    }
+    return n && n->prefix() == u ? &asLeaf(n)->cell : nullptr;
+  }
+
+  // Both false: only a's keys (diffLeft).
+  template <class F, bool Both = true>
+  static void diffNodes(const Node *a, const Node *b, F &&f) {
     if (a == b)
       return;
     auto onlyA = [&](const Node *n) {
       each(n, [&](Key k, const C &c) { f(k, &c, nullptr); });
     };
     auto onlyB = [&](const Node *n) {
-      each(n, [&](Key k, const C &c) { f(k, nullptr, &c); });
+      if constexpr (Both)
+        each(n, [&](Key k, const C &c) { f(k, nullptr, &c); });
     };
+    if constexpr (!Both)
+      if (a && !a->isBranch()) { // one key of a: look it up in b
+        const C *other = findIn(b, a->prefix());
+        if (!other || !(*other == asLeaf(a)->cell))
+          f(unpack(a->prefix()), &asLeaf(a)->cell, other);
+        return;
+      }
     if (!a || !b) {
       a ? onlyA(a) : onlyB(b);
       return;
@@ -308,29 +335,29 @@ private:
       if (!other || !(*other == l->cell)) {
         if (l == a)
           f(k, &l->cell, other);
-        else
+        else if (Both || other)
           f(k, other, &l->cell);
       }
       return;
     }
     const Branch *ba = asBranch(a), *bb = asBranch(b);
     if (ba->bitPos == bb->bitPos && ba->prefix() == bb->prefix()) {
-      diffNodes(ba->left.get(), bb->left.get(), f);
-      diffNodes(ba->right.get(), bb->right.get(), f);
+      diffNodes<F, Both>(ba->left.get(), bb->left.get(), f);
+      diffNodes<F, Both>(ba->right.get(), bb->right.get(), f);
     } else if (ba->bitPos > bb->bitPos && inside(bb->prefix(), ba)) { // b within one side of a
       if (bb->prefix() & ba->bit()) {
         onlyA(ba->left.get());
-        diffNodes(ba->right.get(), bb, f);
+        diffNodes<F, Both>(ba->right.get(), bb, f);
       } else {
-        diffNodes(ba->left.get(), bb, f);
+        diffNodes<F, Both>(ba->left.get(), bb, f);
         onlyA(ba->right.get());
       }
     } else if (bb->bitPos > ba->bitPos && inside(ba->prefix(), bb)) {
       if (ba->prefix() & bb->bit()) {
         onlyB(bb->left.get());
-        diffNodes(ba, bb->right.get(), f);
+        diffNodes<F, Both>(ba, bb->right.get(), f);
       } else {
-        diffNodes(ba, bb->left.get(), f);
+        diffNodes<F, Both>(ba, bb->left.get(), f);
         onlyB(bb->right.get());
       }
     } else {
