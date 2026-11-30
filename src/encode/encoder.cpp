@@ -1200,7 +1200,7 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     // twice. x - trunc(x) is exact, but +0 where it is zero, so the sign
     // is x's bit.
     Type *ty = arg(0)->getType();
-    Term whole = integral(camada::RM::ROUND_TO_ZERO);
+    Term whole = integral(arg(0), RoundingMode::TowardZero);
     Term frac = t.ite(t.fromSolver(s.mkFPIsInfinite(fp(arg(0)))),
                       floatValue(APFloat::getZero(*ieee(ty)), ty),
                       bits(s.mkFPSub(fp(arg(0)), fp(whole, ty),
