@@ -16,6 +16,4 @@ int main(void)
 }
 // Imported from ESBMC regression/bitwuzla/native_fp_nan_sign
 // RUN: --solver bitwuzla
-// MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict FAILED
