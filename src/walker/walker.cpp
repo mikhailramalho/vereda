@@ -2994,14 +2994,6 @@ private:
                               opts.property == Property::ValidMemSafety)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       memory::Memory::InvalidFree bad = mem.invalidFree(st, p);
-      // Under valid-memsafety a free of stack memory does not count: the
-      // object may be out of scope already, and SV-COMP then expects the
-      // dereference before it (valid-deref), which Vereda does not check
-      // yet (#635).
-      if (opts.property == Property::ValidMemSafety) {
-        bad.nonHeap = t.land(bad.nonHeap, t.lnot(bad.stack));
-        bad.offset = t.land(bad.offset, t.lnot(bad.stack));
-      }
       std::tuple<Term, const char *, checks::Property> reasons[] = {
           {bad.integer, "dereference failure: invalid pointer freed",
            checks::Property::InvalidFree},
