@@ -90,9 +90,12 @@ static void checkDivisors(Module &m) {
 // not null when q is. A loop's pointer that only advances from where it
 // starts has that start as its base: strcmp's s + k is not null when s is
 // (it can only wrap to null), and the start, coming from before the loop,
-// is defined at the access. Null when it needs no null check: an alloca or
-// a global, or a pointer known not null.
-static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt) {
+// is defined at the access. Alloca and global return nullptr (never freed;
+// stack lifetime is out of scope); otherwise the base is returned and
+// maybeNull set to whether the base may be null (isKnownNonZero with the
+// same SimplifyQuery as the null check).
+static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt,
+                        bool &maybeNull) {
   Value *base = getUnderlyingObject(p);
   for (unsigned budget = 8; budget; --budget) {
     auto *phi = dyn_cast<PHINode>(base);
@@ -110,10 +113,14 @@ static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt
       break;
     base = getUnderlyingObject(start);
   }
-  if (isa<AllocaInst, GlobalVariable>(base) ||
-      isKnownNonZero(base, SimplifyQuery(at->getModule()->getDataLayout(), dt, nullptr, at,
-                                         /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
+  // Into an alloca or a global, also through a choice of them (p = c ? &h :
+  // &g): never null, never freed.
+  SmallVector<const Value *, 4> objects;
+  getUnderlyingObjects(base, objects);
+  if (all_of(objects, [](const Value *o) { return isa<AllocaInst, GlobalVariable>(o); }))
     return nullptr;
+  maybeNull = !isKnownNonZero(base, SimplifyQuery(at->getModule()->getDataLayout(), dt, nullptr, at,
+                                                  /*UseInstrInfo=*/false, /*CanUseUndef=*/false));
   return base;
 }
 
@@ -121,11 +128,15 @@ static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt
 // when mem2reg or InstCombine removes the access (a read whose value is
 // unused). The check takes the base pointer itself, not a comparison with
 // null, which on a pointer a loop advances would capture its address and
-// make the objects passed to the function exposed.
+// make the objects passed to the function exposed. A second argument says
+// whether the base may be null, so the walker makes the null claim only
+// where it did before (an alloca or a global has a null arg and no claim).
 static void checkDereferences(Module &m) {
   LLVMContext &ctx = m.getContext();
   auto *ptr = PointerType::getUnqual(ctx);
-  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), ptr);
+  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref",
+                                               Type::getVoidTy(ctx), ptr,
+                                               Type::getInt1Ty(ctx));
   auto *fn = cast<Function>(check.getCallee());
   // Not willreturn: an access to null after it is undefined behaviour, and
   // LLVM removes a call that surely returns before it, as the divisor check
@@ -147,11 +158,13 @@ static void checkDereferences(Module &m) {
     if (accesses.empty())
       continue;
     DominatorTree dt(f);
-    for (auto [i, p] : accesses)
-      if (Value *base = derefBase(p, i, &dt)) {
+    for (auto [i, p] : accesses) {
+      bool maybeNull = false;
+      if (Value *base = derefBase(p, i, &dt, maybeNull)) {
         IRBuilder<> b(i);
-        b.CreateCall(check, {b.CreatePointerCast(base, ptr)});
+        b.CreateCall(check, {b.CreatePointerCast(base, ptr), b.getInt1(maybeNull)});
       }
+    }
   }
   if (fn->use_empty())
     fn->eraseFromParent();
@@ -162,7 +175,8 @@ static void checkDereferences(Module &m) {
 // instead, or goes where that is into an alloca or a global, or not null,
 // as after an earlier access through it or a test that it is not. Before
 // SROA, which leaves a local a check still uses in memory, and again after
-// InstCombine.
+// InstCombine. Replaces arg 0 with the base, and arg 1 with false when the
+// base is known not null; erases the call when base is alloca or global.
 static void settleDerefChecks(Module &m) {
   Function *check = m.getFunction("__vereda_check_deref");
   if (!check)
@@ -174,10 +188,15 @@ static void settleDerefChecks(Module &m) {
   for (auto &[f, list] : calls) {
     DominatorTree dt(*f);
     for (CallInst *call : list) {
-      if (Value *base = derefBase(call->getArgOperand(0), call, &dt))
-        call->setArgOperand(0, IRBuilder<>(call).CreatePointerCast(base, call->getArgOperand(0)->getType()));
-      else
+      bool maybeNull = false;
+      if (Value *base = derefBase(call->getArgOperand(0), call, &dt, maybeNull)) {
+        IRBuilder<> b(call);
+        call->setArgOperand(0, b.CreatePointerCast(base, call->getArgOperand(0)->getType()));
+        if (!maybeNull)
+          call->setArgOperand(1, b.getInt1(false));
+      } else {
         call->eraseFromParent();
+      }
     }
   }
   if (check->use_empty())
