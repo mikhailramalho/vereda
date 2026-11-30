@@ -390,9 +390,23 @@ Term Encoder::toBits(Term v, Type *ty) {
   if (auto it = floatBits.find(v.id());
       it != floatBits.end() && !APFloat(*sem, it->second).isNaN())
     return t.bv(it->second);
-  Term b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
-  if (ty->isX86_FP80Ty())
-    b = ieee79ToFP80(b);
+  Term b;
+  if (auto it = signOps.find(v.id()); it != signOps.end() && !ty->isX86_FP80Ty()) {
+    SignOp op = it->second; // toBits below may add to signOps
+    Term x = toBits(op.x, ty),
+         sign = t.bv(APInt::getSignMask(APFloat::semanticsSizeInBits(*sem)));
+    Term derived = op.kind == SignOp::Abs   ? t.bvand(x, t.bvnot(sign))
+                   : op.kind == SignOp::Neg ? t.bvxor(x, sign)
+                                            : t.bvor(t.bvand(x, t.bvnot(sign)),
+                                                     t.bvand(toBits(op.sign, ty), sign));
+    // Only a NaN's bits are free; any other value's are its own.
+    b = t.ite(t.fromSolver(s.mkFPIsNaN(t.solverTerm(v))), derived,
+              t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v))));
+  } else {
+    b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
+    if (ty->isX86_FP80Ty())
+      b = ieee79ToFP80(b);
+  }
   bitsFloat.try_emplace({b.id(), sem}, v);
   return b;
 }
@@ -451,6 +465,36 @@ Term Encoder::folded(const APFloat &r, Type *ty) {
 
 static bool isNaN(const std::optional<APFloat> &c) { return c && c->isNaN(); }
 
+// x87 gives an operation with one NaN operand that NaN with its quiet bit
+// (62) set, sign and payload kept, as camada's bit-vector encoding does. It
+// gives an invalid operation the negative default NaN and two NaNs the one
+// with the larger significand, where the encoding gives a positive NaN and
+// the first operand, and it rejects a non-canonical operand (bit 63, the
+// integer bit, not set exactly when the exponent is nonzero), so those do
+// not fold.
+Term Encoder::x87NaN(Type *ty, std::initializer_list<const Value *> ops) {
+  if (!ty->isX86_FP80Ty())
+    return Term();
+  std::optional<APInt> nan;
+  for (const Value *v : ops) {
+    const APInt *c = t.constant(value(v));
+    if (!c)
+      return Term();
+    uint64_t exp = c->extractBitsAsZExtValue(15, 64);
+    if ((*c)[63] != (exp != 0))
+      return Term();
+    if (exp == 0x7fff && !c->extractBits(63, 0).isZero()) {
+      if (nan)
+        return Term();
+      nan = *c;
+    }
+  }
+  if (!nan)
+    return Term();
+  nan->setBit(62);
+  return t.bv(*nan);
+}
+
 void Encoder::knownNaN(const Term &x, Type *ty) {
   floatBits.try_emplace(x.id(), APFloat::getQNaN(*ieee(ty)).bitcastToAPInt());
 }
@@ -508,6 +552,8 @@ std::optional<RoundingMode> Encoder::knownRounding(std::optional<RoundingMode> m
 
 Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   Type *ty = v->getType();
+  if (Term r = x87NaN(ty, {v}))
+    return r;
   if (auto c = constFloat(v)) {
     if (std::optional<RoundingMode> known = knownRounding(mode)) {
       c->roundToIntegral(*known);
@@ -532,6 +578,8 @@ Term Encoder::fpSqrt(const Value *v, std::optional<RoundingMode> mode) {
     if (r)
       return r;
   }
+  if (Term r = x87NaN(ty, {v}))
+    return r;
   return bits(s.mkFPSqrt(fp(v), roundingFor(mode, ty)), ty);
 }
 
@@ -832,6 +880,16 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
   }
   case Instruction::FPExt:
   case Instruction::FPTrunc: {
+    // x87 loads a float or double NaN quieted, its payload at the top of the
+    // significand; its bits are known only outside the solver's theory.
+    if (dst->isX86_FP80Ty() && (src->isFloatTy() || src->isDoubleTy()) && !useNative(src))
+      if (const APInt *c = t.constant(a); c && APFloat(*ieee(src), *c).isNaN()) {
+        unsigned frac = APFloat::semanticsPrecision(*ieee(src)) - 1;
+        APInt r = c->trunc(frac).zext(80).shl(63 - frac);
+        r.setBits(62, 79); // quiet bit, integer bit, exponent all ones
+        r.setBitVal(79, c->isSignBitSet());
+        return t.bv(r);
+      }
     std::optional<RoundingMode> known = knownRounding(mode);
     if (auto c = constFloat(op); c && ieee(dst) && known) {
       bool loses;
@@ -946,6 +1004,11 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
     } else if (useNative(ty) && (isNaN(x) || isNaN(y))) { // NaN in, NaN out
       return folded(x ? *x : *y, ty);
     }
+    // x87's NaN result, the same in every rounding mode. camada's fp.sub
+    // flips the sign of a NaN subtrahend, which x87 keeps.
+    if (x && y && (opcode != Instruction::FSub || !y->isNaN()))
+      if (Term r = x87NaN(ty, {lhs, rhs}))
+        return r;
     camada::SMTExprRef a = fp(lhs), b = fp(rhs), even = rm(camada::RM::ROUND_TO_EVEN, ty);
     switch (opcode) {
     case Instruction::FAdd: return bits(s.mkFPAdd(a, b, roundingFor(mode, ty)), ty);
@@ -1018,10 +1081,11 @@ void Encoder::encode(Instruction &inst) {
     auto c = constFloat(inst.getOperand(0));
     if (c && !c->isNaN())
       r = floatValue(-*c, inst.getType());
-    else
-      r = useNative(inst.getType()) && ieee(inst.getType())
-              ? t.fromSolver(s.mkFPNeg(t.solverTerm(a)))
-              : t.bvxor(a, t.bv(APInt::getSignMask(a.width())));
+    else if (useNative(inst.getType()) && ieee(inst.getType())) {
+      r = t.fromSolver(s.mkFPNeg(t.solverTerm(a)));
+      signOps.try_emplace(r.id(), SignOp{SignOp::Neg, a, Term()});
+    } else
+      r = t.bvxor(a, t.bv(APInt::getSignMask(a.width())));
     if (isNaN(c) && useNative(inst.getType()))
       knownNaN(r, inst.getType());
   } else if (auto *fc = dyn_cast<FCmpInst>(&inst)) {
@@ -1124,13 +1188,20 @@ bool Encoder::fpIntrinsic(CallBase &c) {
       auto c = constFloat(arg(0));
       if (c && !c->isNaN()) {
         r = floatValue(abs(*c), arg(0)->getType());
-        if (id == Intrinsic::copysign) // a constant sign folds the ite
+        if (id == Intrinsic::copysign) { // a constant sign folds the ite
           r = t.ite(signBit(arg(1)), floatValue(-abs(*c), arg(0)->getType()), r);
+          signOps.try_emplace(r.id(), SignOp{SignOp::Copy, a, value(arg(1))});
+        }
         break;
       }
       r = t.fromSolver(s.mkFPAbs(t.solverTerm(a)));
-      if (id == Intrinsic::copysign)
-        r = t.ite(signBit(arg(1)), t.fromSolver(s.mkFPNeg(t.solverTerm(r))), r);
+      signOps.try_emplace(r.id(), SignOp{SignOp::Abs, a, Term()});
+      if (id == Intrinsic::copysign) {
+        Term neg = t.fromSolver(s.mkFPNeg(t.solverTerm(r)));
+        signOps.try_emplace(neg.id(), SignOp{SignOp::Neg, r, Term()});
+        r = t.ite(signBit(arg(1)), neg, r);
+        signOps.try_emplace(r.id(), SignOp{SignOp::Copy, a, value(arg(1))});
+      }
       if (isNaN(c))
         knownNaN(r, arg(0)->getType());
       break;

@@ -21,8 +21,9 @@ OPEN = {
     ('sin', 'big'), ('cos', 'big'),
     # By design: pow's underflow branch gives a nondet value in a range (between, betweenl).
     ('pow', 'tiny'), ('powf', 'tiny'), ('powl', 'tiny'),
-    # A NaN reaching long double: x86_fp80 uses camada's bit-vector encoding, where a NaN's bits
-    # are the hardware's, so a NaN result there does not fold (src/encode/encoder.h).
+    # A double NaN extended to long double (atanl returns atan's result; the other two add their
+    # long double argument): natively the double NaN's bits are any NaN's, so the long double's,
+    # which x86_fp80's bit-vector encoding keeps exact, are unknown and do not fold (#603).
     ('atanl', 'nan'), ('nexttoward', 'nan'), ('nexttowardf', 'nan'),
 }
 

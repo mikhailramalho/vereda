@@ -729,6 +729,66 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
   if (a == b) return boolean(true);
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb) return boolean(*ca == *cb);
+  if (a.isBV() && b.isBV()) {
+    const Ref *c = ca ? &a : cb ? &b : nullptr;
+    const Ref &x = ca ? b : a;
+    if (c) {
+      const Node *choice = node(x);
+      const Node *yes = choice && choice->op == Op::Ite ? node(choice->b) : nullptr;
+      const Node *no = choice && choice->op == Op::Ite ? node(choice->c) : nullptr;
+      if ((yes && yes->op == Op::Ite) || (no && no->op == Op::Ite)) {
+        // A bounded tree of constant choices has a Boolean equivalent with
+        // one comparison at each leaf. Limit both depth and size to keep
+        // expansion linear for chains and bounded for wider DAGs. The
+        // size limit counts (term, depth) pairs, conservatively revisiting
+        // shared subtrees reached at different depths.
+        llvm::SmallVector<std::pair<Ref, unsigned>, 16> work{{x, 0}};
+        llvm::DenseSet<std::pair<const void *, unsigned>> seen;
+        bool constants = true;
+        while (!work.empty() && constants) {
+          auto [term, depth] = work.pop_back_val();
+          if (constant(term) || !seen.insert({term.id(), depth}).second)
+            continue;
+          const Node *n = node(term);
+          if (!n || n->op != Op::Ite || depth == 32 || seen.size() >= 128) {
+            constants = false;
+            break;
+          }
+          work.emplace_back(n->b, depth + 1);
+          work.emplace_back(n->c, depth + 1);
+        }
+        if (constants) {
+          // Choices can share subtrees. Memoize the comparison so the rewrite
+          // stays linear in the validated DAG rather than its unfolded tree.
+          llvm::DenseMap<const void *, Ref> folded;
+          const APInt target = *constant(*c);
+          auto fold = [&](auto &&self, const Ref &term) -> Ref {
+            if (const APInt *value = constant(term))
+              return boolean(target == *value);
+            if (auto it = folded.find(term.id()); it != folded.end())
+              return it->second;
+            const Node *n = node(term);
+            Ref guard = n->a, yes = n->b, no = n->c;
+            Ref result = ite(guard, self(self, yes), self(self, no));
+            folded.try_emplace(term.id(), result);
+            return result;
+          };
+          return fold(fold, x);
+        }
+      }
+
+      // When one arm is the compared constant, expose the guard only if the
+      // other arm is small enough that its comparison cannot duplicate a
+      // large data term.
+      if (choice && choice->op == Op::Ite) {
+        Ref guard = choice->a, yes = choice->b, no = choice->c;
+        if (yes == *c && within(no, 32))
+          return lor(guard, eq(no, *c));
+        if (no == *c && within(yes, 32))
+          return lor(lnot(guard), eq(yes, *c));
+      }
+    }
+  }
   if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return eq(x, y); }))
     return r;
   if (a.isBool()) {
@@ -1417,22 +1477,54 @@ int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known know
   return x && y ? settle(x->lo, x->hi, y->lo, y->hi) : -1;
 }
 
-int Terms::decide(const Ref &cmp, Known known) {
+int Terms::decide(const Ref &cmp, Known known, KnownBool truth) {
   clearScratch();
-  return decided(cmp, known);
+  return decided(cmp, known, truth);
 }
 
-int Terms::decided(const Ref &cmp, Known known) {
+int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth) {
+  if (depth == 0) {
+    decisionBudget = 64;
+    knownItes = knownSItes = MaxKnownItes;
+  }
+  if (!decisionBudget)
+    return -1;
+  --decisionBudget;
+  if (truth && !constant(cmp))
+    if (int d = truth(cmp); d >= 0)
+      return d;
   const Node *n = node(cmp);
   if (!n)
     return -1;
-  // Each comparison looks into its own ites; those seen stay in scratch.
-  knownItes = knownSItes = MaxKnownItes;
   switch (n->op) {
   case Op::Not: {
-    int d = decided(n->a, known);
+    int d = decided(n->a, known, truth, depth + 1);
     return d < 0 ? d : !d;
   }
+  case Op::And:
+  case Op::Or: {
+    int a = decided(n->a, known, truth, depth + 1);
+    if ((n->op == Op::And && a == 0) || (n->op == Op::Or && a == 1))
+      return a;
+    int b = decided(n->b, known, truth, depth + 1);
+    if (n->op == Op::And) {
+      if (b == 0) return 0;
+      if (a == 1 && b == 1) return 1;
+    } else {
+      if (b == 1) return 1;
+      if (a == 0 && b == 0) return 0;
+    }
+    return -1;
+  }
+  case Op::Ite:
+    if (n->b.isBool()) {
+      int c = decided(n->a, known, truth, depth + 1);
+      if (c >= 0)
+        return decided(c ? n->b : n->c, known, truth, depth + 1);
+      int a = decided(n->b, known, truth, depth + 1), b = decided(n->c, known, truth, depth + 1);
+      return a >= 0 && a == b ? a : -1;
+    }
+    return -1;
   case Op::Ult:
   case Op::Ule:
   case Op::Slt:
@@ -1645,7 +1737,7 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
   case Op::SSubO:
   case Op::UMulO:
   case Op::SMulO:
-    if (int d = decided(x, known); d >= 0) {
+    if (int d = decided(x, known, truth); d >= 0) {
       r = boolean(d);
     } else {
       auto [p, q] = go2(a, b);
@@ -1707,7 +1799,7 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
     while (budget && stored(arr, at, i, v)) {
       --budget;
       Ref same = eq(b, i);
-      int d = isTrue(same) ? 1 : isFalse(same) ? 0 : decided(same, known);
+      int d = isTrue(same) ? 1 : isFalse(same) ? 0 : decided(same, known, truth);
       if (d == 1) {
         r = v;
         break;
