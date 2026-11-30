@@ -22,6 +22,6 @@ int main(void)
 // Imported from ESBMC regression/esbmc/ptr_int_mul_unknown_wild
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*dereference failure: invalid pointer$
-// Vereda: unmet EXPECT: ^.*dereference failure: invalid pointer$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: unmet EXPECT: ^.*dereference failure: invalid pointer$
+// Vereda: verdict FAILED

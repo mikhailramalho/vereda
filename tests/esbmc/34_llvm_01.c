@@ -729,6 +729,3 @@ static void _GLOBAL__I_a(void) {
 
 // Imported from ESBMC regression/esbmc/34_llvm_01
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

@@ -15,4 +15,4 @@ int main(void)
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^\s*FAILED\s+\[__c11_atomic_store\.null-pointer-dereference\.1\]\s+line +9\s+dereference failure: NULL pointer$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED
