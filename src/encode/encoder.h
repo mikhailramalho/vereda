@@ -13,11 +13,12 @@
 // constant operands fold with APFloat under the same rounding, so a value
 // computed from constants alone is a constant. A NaN result folds natively
 // to a NaN known as one, so that comparisons and operations on it fold too,
-// while its bits stay any NaN's; with fp2bv (and for x86_fp80) it does not
-// fold, since its bits are the encoding's. A vector of integers, pointers or
-// floats is one bitvector with element 0 in the low bits, as memory lays it
-// out (an i1 element is one bit), and a bitcast to or from one keeps the
-// bits; the scalarizer leaves vectors only where they cross calls.
+// while its bits stay any NaN's; with fp2bv it does not fold, since its bits
+// are the encoding's, nor for x86_fp80 except where the encoding's bits are
+// x87's (x87NaN). A vector of integers, pointers or floats is one bitvector
+// with element 0 in the low bits, as memory lays it out (an i1 element is one
+// bit), and a bitcast to or from one keeps the bits; the scalarizer leaves
+// vectors only where they cross calls.
 #pragma once
 #include "encode/terms.h"
 #include "memory/memory.h"
@@ -285,6 +286,9 @@ private:
   // Records that x, a float of type ty in the solver's theory, is a NaN, so
   // that constFloat gives one for it; toBits still gives it any NaN's bits.
   void knownNaN(const Term &x, llvm::Type *ty);
+  // The NaN an x86_fp80 operation on the constants ops gives, where x87 and
+  // camada's encoding agree on its bits; null otherwise.
+  Term x87NaN(llvm::Type *ty, std::initializer_list<const llvm::Value *> ops);
 
   Terms &t;
   camada::SMTSolver &s;
