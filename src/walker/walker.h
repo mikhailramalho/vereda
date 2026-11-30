@@ -62,6 +62,7 @@ struct Options {
   // A #pragma unroll bounds its loop. Off under --incremental-bmc, whose
   // bound grows from walk to walk and a fixed one would never let it end.
   bool pragmaBounds = true;
+  bool pathFeasibilityChecks = true;
 };
 
 // Walks entry and everything it calls, binding values in the encoder and

@@ -83,6 +83,7 @@ struct Arrival {
   SmallVector<Term, 2> phiValues;
   memory::State mem;
   encode::Encoder::Facts facts;
+  unsigned conditions = 0;
 };
 
 // Under --ub-uninit-check, whether each byte of a value only copied
@@ -362,7 +363,7 @@ private:
 
   void finishBlock(Frame &frame, CallBase &call, Term guard, memory::State &st) {
     if (!t.isFalse(guard))
-      walkInstructions(frame, std::next(call.getIterator()), guard, st);
+      walkInstructions(frame, std::next(call.getIterator()), guard, st, 0);
     FunctionInfo &fi = info(*call.getFunction());
     finishRegion(frame, fi, fi.li.getLoopFor(call.getParent()), call.getParent());
   }
@@ -874,6 +875,8 @@ private:
   // during unrolling without --unwind, letting term folding end it instead.
   static constexpr uint64_t SmallConstantLoop = 64;
   static constexpr uint64_t MaxBoundedInsts = 16384;
+  // Check long-lived incremental paths before they merge at a CFG block.
+  static constexpr unsigned PathCheckInterval = 16;
 
   // Constant max backedge-taken count of l when l (and any nested subloops)
   // stay within the bounded-unroll trip and instruction budgets, else 0.
@@ -1450,6 +1453,19 @@ private:
       return;
     SmallVector<Arrival, 2> arrivals = std::move(it->second);
     frame.arrivals.erase(it);
+    for (auto a = arrivals.begin(); a != arrivals.end();) {
+      if (incremental && opts.pathFeasibilityChecks &&
+          a->conditions >= PathCheckInterval) {
+        if (unreachable(a->guard)) {
+          a = arrivals.erase(a);
+          continue;
+        }
+        a->conditions = 0;
+      }
+      ++a;
+    }
+    if (arrivals.empty())
+      return;
     Term guard = anyGuard(arrivals);
     enc.facts = common(arrivals);
     memory::State st = merged(arrivals, guard);
@@ -1466,10 +1482,14 @@ private:
       ++p;
     }
 
-    walkInstructions(frame, bb.begin(), guard, st);
+    unsigned conditions = 0;
+    for (const Arrival &a : arrivals)
+      conditions = std::max(conditions, a.conditions);
+    walkInstructions(frame, bb.begin(), guard, st, conditions);
   }
 
-  void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
+  void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st,
+                        unsigned conditions) {
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
       for (const DbgRecord &rec : inst.getDbgRecordRange())
@@ -1480,9 +1500,11 @@ private:
       if (isa<PHINode>(inst))
         continue;
       if (inst.isTerminator())
-        terminator(frame, inst, guard, st);
+        terminator(frame, inst, guard, st, conditions);
       else if (auto *c = dyn_cast<CallBase>(&inst)) {
+        Term before = guard;
         guard = call(frame, *c, guard, st);
+        conditions += guard != before;
         if (t.isFalse(guard))
           break;
         mem.setContext(guard); // the callee's blocks set their own
@@ -1538,10 +1560,10 @@ private:
 
   // Takes the edge from pred to succ, on which edge holds when it is given.
   void arrive(Frame &frame, BasicBlock *pred, BasicBlock *succ, Term guard,
-              const memory::State &st, Term edge = {}) {
+              const memory::State &st, Term edge = {}, unsigned conditions = 0) {
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
-    Arrival a{guard, {}, st, enc.facts};
+    Arrival a{guard, {}, st, enc.facts, conditions};
     if (edge)
       enc.learn(edge, a.facts);
     std::swap(enc.facts, a.facts); // the phis take their values on the edge
@@ -1551,13 +1573,14 @@ private:
     frame.arrivals[succ].push_back(std::move(a));
   }
 
-  void terminator(Frame &frame, Instruction &term, Term guard, const memory::State &st) {
+  void terminator(Frame &frame, Instruction &term, Term guard, const memory::State &st,
+                  unsigned conditions) {
     BasicBlock *bb = term.getParent();
     if (auto *br = dyn_cast<UncondBrInst>(&term)) {
-      arrive(frame, bb, br->getSuccessor(), guard, st);
+      arrive(frame, bb, br->getSuccessor(), guard, st, {}, conditions);
     } else if (auto *br = dyn_cast<CondBrInst>(&term)) {
       if (br->getSuccessor(0) == br->getSuccessor(1)) {
-        arrive(frame, bb, br->getSuccessor(0), guard, st);
+        arrive(frame, bb, br->getSuccessor(0), guard, st, {}, conditions);
         return;
       }
       Term c = enc.value(br->getCondition());
@@ -1576,13 +1599,13 @@ private:
             taken[1 - i] = guard;
             edge[1 - i] = Term();
           }
-      arrive(frame, bb, br->getSuccessor(0), taken[0], st, edge[0]);
-      arrive(frame, bb, br->getSuccessor(1), taken[1], st, edge[1]);
+      arrive(frame, bb, br->getSuccessor(0), taken[0], st, edge[0], conditions + 1);
+      arrive(frame, bb, br->getSuccessor(1), taken[1], st, edge[1], conditions + 1);
     } else if (auto *sw = dyn_cast<SwitchInst>(&term)) {
       Term cond = enc.value(sw->getCondition());
       if (const APInt *v = t.constant(cond)) {
         auto *ci = ConstantInt::get(sw->getContext(), *v);
-        arrive(frame, bb, sw->findCaseValue(ci)->getCaseSuccessor(), guard, st);
+        arrive(frame, bb, sw->findCaseValue(ci)->getCaseSuccessor(), guard, st, {}, conditions);
         return;
       }
       Term anyCase = t.boolean(false);
@@ -1596,7 +1619,7 @@ private:
       Term &d = taken[sw->getDefaultDest()];
       d = d ? t.lor(d, t.lnot(anyCase)) : t.lnot(anyCase);
       for (auto &[succ, to] : taken)
-        arrive(frame, bb, succ, t.land(guard, to), st, to);
+        arrive(frame, bb, succ, t.land(guard, to), st, to, conditions + 1);
     } else if (auto *ret = dyn_cast<ReturnInst>(&term)) {
       Value *v = ret->getReturnValue();
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),

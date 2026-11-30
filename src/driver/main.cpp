@@ -406,6 +406,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                      boundedLimit,
                                      loopBounds};
     walkOpts.pragmaBounds = !incrementalBMC;
+    walkOpts.pathFeasibilityChecks = !dumpSMTOnly;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
@@ -606,6 +607,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                                      boundedLimit,
                                                      loopBounds};
                   rewalkOpts.pragmaBounds = !incrementalBMC;
+                  rewalkOpts.pathFeasibilityChecks = !dumpSMTOnly;
                   if (Error e = vereda::walker::walk(fn, rewalkOpts, *freshState->encoder,
                                                      *freshState->memory, freshState->checks,
                                                      freshState->trace)) {

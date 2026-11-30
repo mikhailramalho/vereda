@@ -1,0 +1,13 @@
+# Periodic checks for infeasible paths
+
+Issue #598 asks whether checking path feasibility during incremental BMC can avoid walking paths that are infeasible but do not fold to false. Current main (`78467ea7`, including #610's Boolean path facts) still logged 58,149 whole-path-dead branch encounters across a selected set of 24 high-count ReachSafety tasks. These runs used the decided-guards instrumentation and all reached the 60-second CPU limit, so their counts show remaining opportunities but do not measure runtime savings.
+
+To estimate the upper bound, eight smaller tasks with at least 100 such encounters in the earlier sweep were compared three ways: current main; an experimental walker that checks each incoming path every 16 path conditions; and oracle replay that prunes every branch proven wholly infeasible by solver queries. The tasks complete quickly on current main. Summed walker-reported time was 0.82 s on main, 0.659 s with periodic checks, and 0.19 s with oracle replay. Summed solver time was 0.329 s, 0.123 s, and 0.092 s respectively. The runs reported 3,464, 2,200, and 1,714 symbols, with 43, 41, and 38 checks. Peak memory was 45, 46, and 44 MB for walking, and 53, 49, and 46 MB while solving.
+
+The periodic prototype improved the aggregate on this small sample, but individual results varied: four tasks improved in both walking and solving, while the product-lines cases added roughly 20–50 ms of walking. Oracle replay is an upper bound, not a proposed implementation: it issues a query at every branch and the instrumented recording pass took longer than the ordinary run. The sample is too small to characterize workload-wide effects; the performance CI results should be reviewed before tuning the interval further.
+
+An interval of 64 conditions did not help this sample: it reported 0.971 s walking, 0.365 s solving, and 3,252 symbols, approximately the same as or worse than main. The prototype was returned to 16 conditions for the comparison below.
+
+The prototype stores a per-arrival count of branch conditions and guards narrowed by calls, checking an arrival before a block merges it with other paths. It checks every 16 conditions and resets the count after a satisfiable result. The driver disables these checks for `--dump-smt-only`, which does not solve the formula and should not pay for feasibility queries. The current count restarts when a caller resumes after a function call or an incremental checkpoint; this only delays a query and does not change the result. The interval and accounting across summaries and nested calls remain limitations to consider when interpreting the performance CI results.
+
+Tracking issue: #598.
