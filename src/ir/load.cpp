@@ -30,6 +30,7 @@
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Support/FileSystem.h>
@@ -1014,6 +1015,62 @@ static void libmToIntrinsics(Module &m) {
         c->replaceAllUsesWith(r);
         c->eraseFromParent();
       }
+  }
+}
+
+// The functions the models (models-<bits>.bc in dir) define, read lazily:
+// their names, not their bodies.
+static StringSet<> modelled(StringRef dir, const DataLayout &dl) {
+  StringSet<> names;
+  SmallString<128> path(dir);
+  sys::path::append(path, "models-" + std::to_string(dl.getPointerSizeInBits()) + ".bc");
+  if (dir.empty() || !sys::fs::exists(path))
+    return names;
+  LLVMContext ctx;
+  SMDiagnostic diag;
+  if (std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, ctx))
+    for (const Function &f : *models)
+      if (!f.isDeclaration())
+        names.insert(f.getName());
+  return names;
+}
+
+// Libm intrinsics the encoder has no case for, which InstCombine makes from
+// calls it proves leave errno alone, become calls to the libm function of
+// the same type again, so that linkModels links its model: llvm.log.f32 is
+// logf, .f64 log and .f80 logl. Only where a model or the program defines
+// that function: a call with no body returns any value, which would turn a
+// task's UNKNOWN on the intrinsic into a wrong FALSE (esbmc/log10_model).
+// Other types, and frexp's struct, stay.
+static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
+  static const std::pair<Intrinsic::ID, const char *> names[] = {
+      {Intrinsic::exp, "exp"},     {Intrinsic::exp2, "exp2"}, {Intrinsic::exp10, "exp10"},
+      {Intrinsic::log, "log"},     {Intrinsic::log2, "log2"}, {Intrinsic::log10, "log10"},
+      {Intrinsic::sin, "sin"},     {Intrinsic::cos, "cos"},   {Intrinsic::tan, "tan"},
+      {Intrinsic::asin, "asin"},   {Intrinsic::acos, "acos"}, {Intrinsic::atan, "atan"},
+      {Intrinsic::atan2, "atan2"}, {Intrinsic::sinh, "sinh"}, {Intrinsic::cosh, "cosh"},
+      {Intrinsic::tanh, "tanh"},   {Intrinsic::pow, "pow"},   {Intrinsic::ldexp, "ldexp"}};
+  for (Function &f : m) {
+    const auto *it = find_if(names, [&](const auto &n) { return n.first == f.getIntrinsicID(); });
+    if (it == std::end(names))
+      continue;
+    Type *ty = f.getReturnType();
+    const char *suffix = ty->isFloatTy()    ? "f"
+                         : ty->isDoubleTy() ? ""
+                         : ty->isX86_FP80Ty() ? "l"
+                                              : nullptr;
+    if (!suffix || (it->first == Intrinsic::ldexp && !f.getArg(1)->getType()->isIntegerTy(32)))
+      continue;
+    std::string name = std::string(it->second) + suffix;
+    Function *g = m.getFunction(name);
+    if ((g && g->getFunctionType() != f.getFunctionType()) ||
+        (!models.contains(name) && (!g || g->isDeclaration())))
+      continue;
+    if (!g)
+      g = Function::Create(f.getFunctionType(), GlobalValue::ExternalLinkage, name, m);
+    for (User *u : make_early_inc_range(f.users()))
+      if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == &f)
+        c->setCalledFunction(g);
   }
 }
 
@@ -2189,6 +2246,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                             "function(instcombine<no-verify-fixpoint>,"
                             "scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
+  intrinsicsToLibm(*module, modelled(models, module->getDataLayout()));
   dropSafeChecks(*module, "__vereda_check_divisor");
   dropSafeChecks(*module, "__vereda_check_count_zero");
   dropSafeChecks(*module, "__vereda_check_float_cast_overflow");
