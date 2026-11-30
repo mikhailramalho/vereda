@@ -439,7 +439,7 @@ State Memory::initial() {
 
 Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
   Term no = t.boolean(false);
-  InvalidFree r{no, no, no, no};
+  InvalidFree r{no, no, no, no, no};
   Term obj = object(p), atStart = t.eq(offset(p), t.bv(0, ptrBits));
   for (uint64_t o : candidates(p)) {
     Term in = t.eq(obj, t.bv(o, ObjBits));
@@ -449,6 +449,8 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
       r.integer = t.lor(r.integer, t.land(in, t.lnot(atStart)));
     else if (objects[o].kind != Kind::Heap)
       r.nonHeap = t.lor(r.nonHeap, in);
+    if (o && o < objects.size() && objects[o].kind == Kind::Stack)
+      r.stack = t.lor(r.stack, in);
   }
   r.dead = freed(st, p);
   // Checked for every object, as ESBMC does: one not from the heap fails

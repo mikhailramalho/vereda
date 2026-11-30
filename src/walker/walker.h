@@ -20,6 +20,9 @@ enum class Property {
   UnreachCall, // a call to reach_error, whose body is not walked
   NoOverflow,  // a clang sanitizer check
   ValidFree,   // a free of a pointer no allocator returned, or already freed
+  // valid-memsafety, as far as Vereda checks it: an invalid free, a null
+  // dereference, a dereference of a freed object.
+  ValidMemSafety,
   // No failure: a path ends only by ending the run, and the unwinding and
   // recursion checks say whether the bound left some run unfinished.
   Termination,

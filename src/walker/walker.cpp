@@ -1999,7 +1999,7 @@ private:
     // says it may be by the second argument, nor into a heap object the
     // path already freed.
     if (name == "__vereda_check_deref") {
-      if (!counts(false))
+      if (!counts(false) && opts.property != Property::ValidMemSafety)
         return guard;
       Term p = enc.value(c.getArgOperand(0));
       Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne() ? mem.equal(p, mem.null())
@@ -2990,10 +2990,18 @@ private:
   // whose checks do not count still releases, but prunes nothing.
   Term free(CallBase &c, Term guard, memory::State &st, bool release) {
     Term p = enc.value(c.getArgOperand(0));
-    if (opts.pointerCheck &&
-        (opts.property == Property::All || opts.property == Property::ValidFree)) {
+    if (opts.pointerCheck && (opts.property == Property::All || opts.property == Property::ValidFree ||
+                              opts.property == Property::ValidMemSafety)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       memory::Memory::InvalidFree bad = mem.invalidFree(st, p);
+      // Under valid-memsafety a free of stack memory does not count: the
+      // object may be out of scope already, and SV-COMP then expects the
+      // dereference before it (valid-deref), which Vereda does not check
+      // yet (#635).
+      if (opts.property == Property::ValidMemSafety) {
+        bad.nonHeap = t.land(bad.nonHeap, t.lnot(bad.stack));
+        bad.offset = t.land(bad.offset, t.lnot(bad.stack));
+      }
       std::tuple<Term, const char *, checks::Property> reasons[] = {
           {bad.integer, "dereference failure: invalid pointer freed",
            checks::Property::InvalidFree},

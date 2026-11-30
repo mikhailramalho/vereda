@@ -71,6 +71,9 @@ PROPERTIES = {
     "G ! call(reach_error())": ("unreach-call", []),
     "G ! overflow": ("no-overflow", ["signed-integer-overflow"]),
     "F end": ("termination", []),
+    # valid-memsafety's three checks: the binary answers FALSE_FREE or
+    # FALSE_DEREF, and UNKNOWN for no violation (memtrack is not checked).
+    frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
 }
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
 
@@ -108,10 +111,13 @@ def read_property(path):
     property file. Exits on a property the binary cannot check."""
     with open(path, encoding="utf-8") as f:
         checks = [CHECK.fullmatch(line.strip()) for line in f if line.strip()]
-    formula = " ".join(checks[0].group(2).split()) if len(checks) == 1 and checks[0] else None
+    if not checks or not all(checks) or len({c.group(1) for c in checks}) != 1:
+        fail(f"vereda.py: unsupported property file {path}")
+    formulas = frozenset(" ".join(c.group(2).split()) for c in checks)
+    formula = next(iter(formulas)) if len(formulas) == 1 else formulas
     if formula not in PROPERTIES:
         fail(f"vereda.py: unsupported property in {path}; "
-             "supported: unreach-call, no-overflow, termination")
+             "supported: unreach-call, no-overflow, termination, valid-memsafety")
     return (checks[0].group(1),) + PROPERTIES[formula]
 
 

@@ -258,9 +258,10 @@ public:
   // Where free(p) is undefined in st (C17 7.22.3.3p2), by ESBMC's reasons:
   // p made from an integer, into an object not from the heap, not at the
   // start of its heap object, or into one the path already freed. All are
-  // false where p is null or starts a live heap object.
+  // false where p is null or starts a live heap object. stack: p is into a
+  // stack object, which may be out of scope (stack lifetime is unchecked).
   struct InvalidFree {
-    encode::Term integer, nonHeap, offset, dead;
+    encode::Term integer, nonHeap, offset, dead, stack;
   };
   InvalidFree invalidFree(const State &st, encode::Term p);
   // Where p points into a heap object the path freed (st.dead); false where
