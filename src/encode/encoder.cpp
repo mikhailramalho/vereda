@@ -605,24 +605,18 @@ Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
 }
 
-// For x86_fp80, convert between the 80-bit APInt representation and the
-// host's long double (x87 extended precision) so that we can use the
-// host's correctly-rounded math functions to fold constant ops.
+// x86_fp80 bits as the host's long double and back, where that is x87's
+// format: the host's sqrtl (fsqrt) and fmal (glibc's) give the target's
+// results, NaN bits included.
 #if __LDBL_MANT_DIG__ == 64
-static bool isNegativeFinite(long double x) {
-  return std::signbit(x) && !std::isnan(x) && !std::isinf(x) && x != 0.0L;
-}
-
 static long double toHost(const APInt &bits) {
-  long double x;
-  uint64_t w[2] = {0, 0};
-  std::memcpy(w, bits.getRawData(), 10);
-  std::memcpy(&x, w, 10);
+  long double x = 0;
+  std::memcpy(&x, bits.getRawData(), 10);
   return x;
 }
 
 static APInt fromHost(long double x) {
-  uint64_t w[2];
+  uint64_t w[2] = {0, 0};
   std::memcpy(w, &x, 10);
   return APInt(80, w);
 }
@@ -630,28 +624,20 @@ static APInt fromHost(long double x) {
 
 Term Encoder::fpSqrt(const Value *v, std::optional<RoundingMode> mode) {
   // APFloat has no square root; the host's is correctly rounded to nearest,
-  // for float and double, so only that mode folds. x87's NaN, for a NaN or
-  // a negative operand, is the same in every mode.
+  // for float, double and (on x87) long double, so only that mode folds.
+  // x87's NaN, for a NaN or a negative operand, is the same in every mode.
   Type *ty = v->getType();
   auto c = constFloat(v);
-  std::optional<RoundingMode> known = knownRounding(mode);
-  if (c && known && *known == RoundingMode::NearestTiesToEven) {
+  if (c && knownRounding(mode) == RoundingMode::NearestTiesToEven) {
     Term r;
     if (ty->isFloatTy())
       r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
     else if (ty->isDoubleTy())
       r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
 #if __LDBL_MANT_DIG__ == 64
-    else if (ty->isX86_FP80Ty()) {
-      // constFloat returns a generic NaN for a NaN whose bits are unknown,
-      // so take the bits directly from the term instead.
-      Term bits = value(v);
-      if (const APInt *b = t.constant(bits)) {
-        long double x = toHost(*b);
-        if (std::isnan(x) == false && isNegativeFinite(x) == false)
-          r = fromBits(t.bv(fromHost(std::sqrtl(x))), ty);
-      }
-    }
+    // The bits, not c: constFloat gives any NaN for one whose bits are unknown.
+    else if (const APInt *bits = ty->isX86_FP80Ty() ? t.constant(value(v)) : nullptr)
+      r = fromBits(t.bv(fromHost(sqrtl(toHost(*bits)))), ty);
 #endif
     if (r)
       return r;
@@ -672,17 +658,15 @@ Term Encoder::fpFMA(const Value *a, const Value *b, const Value *c,
       return r;
   }
 #if __LDBL_MANT_DIG__ == 64
-  // For x86_fp80 with NaN operands, APFloat's NaN bits are not x87's;
-  // fold with the host's fmal to get the correct x87 NaN result.
+  // A NaN result: APFloat's bits are not x87's, so glibc's fmal gives them.
   if (ty->isX86_FP80Ty() && known) {
-    Term ba = value(a), bb = value(b), bc = value(c);
-    const APInt *a_bits = t.constant(ba), *b_bits = t.constant(bb), *c_bits = t.constant(bc);
-    if (a_bits && b_bits && c_bits) {
-      long double aa = toHost(*a_bits), ab = toHost(*b_bits), ac = toHost(*c_bits);
-      if (std::isnan(aa) || std::isnan(ab) || std::isnan(ac)) {
-        Term r = fromBits(t.bv(fromHost(std::fmal(aa, ab, ac))), ty);
-        knownNaN(r, ty);
-        return r;
+    const APInt *x = t.constant(value(a)), *y = t.constant(value(b)), *z = t.constant(value(c));
+    if (x && y && z) {
+      long double r = fmal(toHost(*x), toHost(*y), toHost(*z));
+      if (std::isnan(r)) {
+        Term n = fromBits(t.bv(fromHost(r)), ty);
+        knownNaN(n, ty);
+        return n;
       }
     }
   }
