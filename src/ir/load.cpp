@@ -176,10 +176,12 @@ static void checkDereferences(Module &m) {
         continue;
       }
       // The library functions, as the models (built with -fno-builtin) and
-      // a program compiled so call them.
+      // a program compiled so call them: bodyless or a model, without debug
+      // info. A program's own memcpy is walked as written.
       auto *c = dyn_cast<CallInst>(&i);
       Function *callee = c ? c->getCalledFunction() : nullptr;
-      if (!callee || c->arg_size() != 3 || !c->getArgOperand(2)->getType()->isIntegerTy())
+      if (!callee || (!callee->isDeclaration() && callee->getSubprogram()) || c->arg_size() != 3 ||
+          !c->getArgOperand(2)->getType()->isIntegerTy())
         continue;
       StringRef name = callee->getName();
       Value *n = c->getArgOperand(2);
