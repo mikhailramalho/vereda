@@ -10,6 +10,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/Support/raw_ostream.h>
 #include <cmath>
+#include <cstring>
 
 using namespace llvm;
 using camada::SMTSortRef;
@@ -604,18 +605,54 @@ Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
 }
 
+// For x86_fp80, convert between the 80-bit APInt representation and the
+// host's long double (x87 extended precision) so that we can use the
+// host's correctly-rounded math functions to fold constant ops.
+#if __LDBL_MANT_DIG__ == 64
+static bool isNegativeFinite(long double x) {
+  return std::signbit(x) && !std::isnan(x) && !std::isinf(x) && x != 0.0L;
+}
+
+static long double toHost(const APInt &bits) {
+  long double x;
+  uint64_t w[2] = {0, 0};
+  std::memcpy(w, bits.getRawData(), 10);
+  std::memcpy(&x, w, 10);
+  return x;
+}
+
+static APInt fromHost(long double x) {
+  uint64_t w[2];
+  std::memcpy(w, &x, 10);
+  return APInt(80, w);
+}
+#endif
+
 Term Encoder::fpSqrt(const Value *v, std::optional<RoundingMode> mode) {
   // APFloat has no square root; the host's is correctly rounded to nearest,
   // for float and double, so only that mode folds. x87's NaN, for a NaN or
   // a negative operand, is the same in every mode.
   Type *ty = v->getType();
   auto c = constFloat(v);
-  if (c && knownRounding(mode) == RoundingMode::NearestTiesToEven) {
+  std::optional<RoundingMode> known = knownRounding(mode);
+  if (c && known && *known == RoundingMode::NearestTiesToEven) {
     Term r;
     if (ty->isFloatTy())
       r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
     else if (ty->isDoubleTy())
       r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
+#if __LDBL_MANT_DIG__ == 64
+    else if (ty->isX86_FP80Ty()) {
+      // constFloat returns a generic NaN for a NaN whose bits are unknown,
+      // so take the bits directly from the term instead.
+      Term bits = value(v);
+      if (const APInt *b = t.constant(bits)) {
+        long double x = toHost(*b);
+        if (std::isnan(x) == false && isNegativeFinite(x) == false)
+          r = fromBits(t.bv(fromHost(std::sqrtl(x))), ty);
+      }
+    }
+#endif
     if (r)
       return r;
   }
@@ -634,6 +671,22 @@ Term Encoder::fpFMA(const Value *a, const Value *b, const Value *c,
     if (Term r = folded(*x, ty))
       return r;
   }
+#if __LDBL_MANT_DIG__ == 64
+  // For x86_fp80 with NaN operands, APFloat's NaN bits are not x87's;
+  // fold with the host's fmal to get the correct x87 NaN result.
+  if (ty->isX86_FP80Ty() && known) {
+    Term ba = value(a), bb = value(b), bc = value(c);
+    const APInt *a_bits = t.constant(ba), *b_bits = t.constant(bb), *c_bits = t.constant(bc);
+    if (a_bits && b_bits && c_bits) {
+      long double aa = toHost(*a_bits), ab = toHost(*b_bits), ac = toHost(*c_bits);
+      if (std::isnan(aa) || std::isnan(ab) || std::isnan(ac)) {
+        Term r = fromBits(t.bv(fromHost(std::fmal(aa, ab, ac))), ty);
+        knownNaN(r, ty);
+        return r;
+      }
+    }
+  }
+#endif
   return bits(s.mkFPFMA(fp(a), fp(b), fp(c), roundingFor(mode, ty)), ty);
 }
 
