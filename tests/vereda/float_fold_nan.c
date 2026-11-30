@@ -1,7 +1,7 @@
 // Comparisons and class tests of a constant NaN fold as the encoding has
 // them: unordered, unequal to itself, true as a condition, skipped by fmin
-// and fmax. Operations that give a NaN do not fold, since its bits are the
-// encoding's (float_fold_nan_payload.c), but it is still a NaN.
+// and fmax. Operations that give a NaN fold to a NaN whose bits stay the
+// encoding's (float_fold_nan_payload.c, float_fold_nan_bits.c).
 // RUN: --unwind 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <math.h>
