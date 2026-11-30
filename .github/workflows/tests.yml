@@ -79,6 +79,22 @@ jobs:
       - name: Build
         run: ninja -C build
 
+      # The binary and the models it finds next to it, so that bench builds
+      # neither head (this run's, on a pull request) nor base (the run of the
+      # base commit's push to main).
+      - name: Pack the binary
+        run: |
+          mkdir tool
+          strip -o tool/vereda build/vereda
+          cp build/models-32.bc build/models-64.bc tool/
+          tar -cf vereda.tar tool
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vereda
+          path: vereda.tar
+          retention-days: 30
+
       - name: Test
         # Three at a time: each test may use REGRESS_MEMORY_LIMIT (4 GB), and
         # the runner has 16 GB. Each test's time and memory go to
@@ -100,9 +116,10 @@ jobs:
   # numbers from regression above (each test's time and memory), then the
   # base's from the Tests run on main, and screens them for tests whose
   # numbers differ. Those are measured again side by side on this runner with
-  # both binaries (tests/bench.py), including new tests and RUN
-  # configurations using head's fixture on base, since two suite runs on
-  # different machines are too noisy to compare alone. When main has no
+  # both binaries (tests/bench.py), head's from regression and base's from
+  # main's run when it has one (built here otherwise), including new tests
+  # and RUN configurations using head's fixture on base, since two suite runs
+  # on different machines are too noisy to compare alone. When main has no
   # numbers, it runs the base's suite here. It fails when head is much
   # slower, uses much more memory or times out, and posts the tests that got
   # better or worse. Verdicts are regression's job. It starts only once
@@ -117,8 +134,8 @@ jobs:
       contents: read
       pull-requests: write
       actions: read
-    # Two builds, and when needed the base's suite (about 30 minutes three at
-    # a time) and the side-by-side reruns.
+    # A base build and the base's suite (about 30 minutes three at a time)
+    # when main has no binary or numbers, and the side-by-side reruns.
     timeout-minutes: 150
     steps:
       # A pull request's head is the merge commit CI tests, and its first
@@ -156,32 +173,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib clang-23 lld-23 llvm-23-dev libpolly-23-dev
 
-      # LLVM, camada and mimalloc as head's configure found them, for base's
-      # build and for the benchmark.
-      - name: Build head
-        run: |
-          cmake -S head -B head/build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
-          ninja -C head/build
-          llvm_dir=$(sed -n 's/^LLVM_DIR:PATH=//p' head/build/CMakeCache.txt)
-          echo "LLVM=${llvm_dir%/lib/cmake/llvm}" >> "$GITHUB_ENV"
-          sed -n 's/^camada_DIR:PATH=/CAMADA_DIR=/p' head/build/CMakeCache.txt >> "$GITHUB_ENV"
-          sed -n 's/^MIMALLOC_SOURCE_DIR:PATH=/MIMALLOC=/p' head/build/CMakeCache.txt >> "$GITHUB_ENV"
-
-      # The same LLVM, camada, mimalloc, clang and lld as head, given
-      # explicitly, so a base from before configure found an installed LLVM
-      # builds the same; a base from before mimalloc ignores it.
-      - name: Build base
-        run: |
-          cmake -S base -B base/build -G Ninja \
-            -DLLVM_DIR=$LLVM/lib/cmake/llvm -Dcamada_DIR=$CAMADA_DIR -DMIMALLOC_SOURCE_DIR=$MIMALLOC \
-            -DCMAKE_C_COMPILER=$LLVM/bin/clang -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ \
-            -DCMAKE_LINKER_TYPE=LLD -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=$LLVM/bin/ld.lld
-          ninja -C base/build
-
       - uses: actions/download-artifact@v4
         with:
           name: regress-stats
           path: head-stats
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vereda
+
+      # Head's binary is regression's. Configuring still finds LLVM, camada
+      # and mimalloc, for a base build and the benchmark, and writes the
+      # clang and rustc paths vereda.py finds next to a binary.
+      - name: Head
+        run: |
+          cmake -S head -B head/build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
+          tar -xf vereda.tar
+          cp tool/* head/build/
+          llvm_dir=$(sed -n 's/^LLVM_DIR:PATH=//p' head/build/CMakeCache.txt)
+          echo "LLVM=${llvm_dir%/lib/cmake/llvm}" >> "$GITHUB_ENV"
+          sed -n 's/^camada_DIR:PATH=/CAMADA_DIR=/p' head/build/CMakeCache.txt >> "$GITHUB_ENV"
+          sed -n 's/^MIMALLOC_SOURCE_DIR:PATH=/MIMALLOC=/p' head/build/CMakeCache.txt >> "$GITHUB_ENV"
 
       # From the Tests run of the base commit's push to main, waiting up to 40
       # minutes for it if it is still running. A commit without a run is
@@ -209,12 +221,33 @@ jobs:
             if gh run download "$id" -R "$GITHUB_REPOSITORY" -n regress-stats -D base-stats; then
               echo "base numbers from $c, run $id: $(ls base-stats | wc -l) tests"
               echo "found=true" >> "$GITHUB_OUTPUT"
+              # Its binary too, which a run from before it was packed lacks.
+              if gh run download "$id" -R "$GITHUB_REPOSITORY" -n vereda -D base-tool; then
+                mkdir -p base/build
+                tar -xf base-tool/vereda.tar -C base-tool
+                cp base-tool/tool/* head/build/clang-path.txt head/build/rustc-path.txt base/build/
+                echo "tool=true" >> "$GITHUB_OUTPUT"
+              fi
             else
               rm -rf base-stats
               echo "run $id of $c has no numbers"
             fi
             break
           done
+
+      # Without main's binary: the same LLVM, camada, mimalloc, clang and lld
+      # as head, given explicitly, so a base from before configure found an
+      # installed LLVM builds the same; a base from before mimalloc ignores
+      # it. Stripped, as the packed binaries are.
+      - name: Build base
+        if: steps.base-stats.outputs.tool != 'true'
+        run: |
+          cmake -S base -B base/build -G Ninja \
+            -DLLVM_DIR=$LLVM/lib/cmake/llvm -Dcamada_DIR=$CAMADA_DIR -DMIMALLOC_SOURCE_DIR=$MIMALLOC \
+            -DCMAKE_C_COMPILER=$LLVM/bin/clang -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ \
+            -DCMAKE_LINKER_TYPE=LLD -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=$LLVM/bin/ld.lld
+          ninja -C base/build
+          strip base/build/vereda
 
       # Benchmark changed numbers and head-only tests/configurations, or run
       # the base's suite first when main had no numbers.

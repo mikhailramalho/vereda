@@ -2,7 +2,7 @@
 // RUN: --multi-property
 // RUN: --multi-property --fp2bv -DFP2BV
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Properties: 7 checked, 0 passed, 7 failed, 0 not checked
+// EXPECT: Properties: 9 checked, 0 passed, 9 failed, 0 not checked
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -20,12 +20,14 @@ static int is(long double x, uint16_t se, uint64_t sig) {
   u.x = x;
   return u.b.se == se && u.b.sig == sig;
 }
-long double one, two, qa, sa, sb;
+long double zero, one, two, qa, qb, sa, sb;
 double ds;
 void init(void) {
+  zero = 0.0L;
   one = 1.0L;
   two = 2.0L;
   qa = __builtin_nanl("5");
+  qb = -__builtin_nanl("9");
   sa = __builtin_nansl("3");
   sb = -__builtin_nansl("7");
   ds = -__builtin_nans("7");
@@ -38,6 +40,8 @@ int main(void) {
   __VERIFIER_assert(is(sqrtl(sb), 0xffff, 0xc000000000000000ull));
   __VERIFIER_assert(is(floorl(qa), 0x7fff, 0xc000000000000000ull));
   __VERIFIER_assert(is(nextafterl(sa, one), 0x7fff, 0x8000000000000003ull));
+  __VERIFIER_assert(is(zero / zero, 0x7fff, 0xc000000000000000ull));
+  __VERIFIER_assert(is(qa + qb, 0x7fff, 0xc000000000000005ull));
 #ifdef FP2BV
   __VERIFIER_assert(is(ds, 0xffff, 0xc000000000000007ull));
 #else

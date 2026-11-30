@@ -16,11 +16,13 @@
 // from constants alone is a constant. A NaN result folds natively
 // to a NaN known as one, so that comparisons and operations on it fold too,
 // while its bits stay any NaN's; with fp2bv it does not fold, since its bits
-// are the encoding's, nor for x86_fp80 except where the encoding's bits are
-// x87's (x87NaN). A vector of integers, pointers or floats is one bitvector
-// with element 0 in the low bits, as memory lays it out (an i1 element is one
-// bit), and a bitcast to or from one keeps the bits; the scalarizer leaves
-// vectors only where they cross calls.
+// are the encoding's. An x86_fp80 operation's NaN is the one x87 gives
+// (x87NaN), constant when its operands are; one whose bits are not known
+// (a native NaN widened, an operation on such a NaN) is still known as a
+// NaN and folds as a native one does. A vector of integers, pointers
+// or floats is one bitvector with element 0 in the low bits, as memory lays
+// it out (an i1 element is one bit), and a bitcast to or from one keeps the
+// bits; the scalarizer leaves vectors only where they cross calls.
 #pragma once
 #include "encode/terms.h"
 #include "memory/memory.h"
@@ -29,6 +31,7 @@
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/FloatingPointMode.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instruction.h>
@@ -294,12 +297,16 @@ private:
   // theory, whose bits are the hardware's (fp2bv, x86_fp80).
   Term floatValue(const llvm::APFloat &f, llvm::Type *ty);
   Term folded(const llvm::APFloat &r, llvm::Type *ty);
-  // Records that x, a float of type ty in the solver's theory, is a NaN, so
-  // that constFloat gives one for it; toBits still gives it any NaN's bits.
+  // Records that x, a float of type ty, is a NaN, so that constFloat gives
+  // one for it: in the solver's theory toBits still gives it any NaN's bits,
+  // and an x86_fp80 x keeps its own (fp80NaNs). Other types are not recorded.
   void knownNaN(const Term &x, llvm::Type *ty);
-  // The NaN an x86_fp80 operation on the constants ops gives, where x87 and
-  // camada's encoding agree on its bits; null otherwise.
-  Term x87NaN(llvm::Type *ty, std::initializer_list<const llvm::Value *> ops);
+  // The NaN x87 gives for an operation on the x86_fp80 values a and b (a
+  // twice for one operand) whose result is a NaN; constant for constants.
+  Term x87NaN(Term a, Term b);
+  // r, the result of such an operation, with x87's NaN where it is a NaN;
+  // r itself for a type other than x86_fp80.
+  Term x87(Term r, Term a, Term b, llvm::Type *ty);
 
   Terms &t;
   camada::SMTSolver &s;
@@ -317,6 +324,8 @@ private:
   // they say only that it is one (knownNaN), since toBits gives any NaN's.
   llvm::DenseMap<std::pair<const llvm::fltSemantics *, llvm::APInt>, Term> floatTerms;
   llvm::DenseMap<const void *, llvm::APInt> floatBits; // by Term id
+  // x86_fp80 values known to be NaN whose bits may not be, by Term id.
+  llvm::DenseSet<const void *> fp80NaNs;
   // The floating-point term a bit-vector from toBits() came from, keyed by
   // bit-vector Term id and IEEE format, so fromBits(toBits(v, ty), ty)
   // returns v without a round-trip through mkBVToIEEEFP.
