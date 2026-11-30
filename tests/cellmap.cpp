@@ -1,6 +1,7 @@
 // Trie (memory/cellmap.h) against std::map: random sets and erases, with
 // copies taken along the way that later writes to the original must leave
-// as they were, and diff reporting exactly the keys whose cells differ.
+// as they were, and diff reporting exactly the keys whose cells differ, and
+// diffLeft those of them the first map has.
 #undef NDEBUG // the checks are the test
 #include "memory/cellmap.h"
 #include <cassert>
@@ -56,6 +57,21 @@ static void checkDiff(const Map &a, const Ref &ra, const Map &b, const Ref &rb) 
     assert(!xy.first == !g->second.first && (!xy.first || *xy.first == *g->second.first));
     assert(!xy.second == !g->second.second && (!xy.second || *xy.second == *g->second.second));
   }
+  std::map<Key, std::pair<const int *, const int *>> left;
+  Map::diffLeft(a, b, [&](Key k, const int *x, const int *y) {
+    assert(x && !left.count(k));
+    left[k] = {x, y};
+  });
+  size_t inA = 0;
+  for (const auto &[k, xy] : want) {
+    if (!xy.first)
+      continue;
+    ++inA;
+    auto g = left.find(k);
+    assert(g != left.end() && *g->second.first == *xy.first);
+    assert(!xy.second == !g->second.second && (!xy.second || *xy.second == *g->second.second));
+  }
+  assert(left.size() == inA);
 }
 
 int main() {

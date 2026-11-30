@@ -210,6 +210,9 @@ public:
   // of the terms: never a float's fp.eq (+0 equals -0) nor anything opaque.
   void equalities(const Ref &cond, bool holds,
                   llvm::function_ref<void(const Ref &, const Ref &)> f);
+  // The condition and its implied Boolean literals, over a bounded walk.
+  void truths(const Ref &cond, bool holds,
+              llvm::function_ref<void(const Ref &, bool)> f) const;
   // Whether e is the solver's own term, which Terms built no node for: a
   // symbol, or an operation Terms does not model.
   bool leaf(const Ref &e) const { return e && !e.entry() && !node(e); }
@@ -243,6 +246,8 @@ public:
   static constexpr unsigned MaxExcluded = 8;
   // The bounds a path knows a term by, if any (encoder.h keeps them).
   using Known = llvm::function_ref<std::optional<Bounds>(const Ref &)>;
+  // A path's Boolean value: 0 or 1 when known, -1 otherwise.
+  using KnownBool = llvm::function_ref<int(const Ref &)>;
   // The values a term of at most 64 bits may take: lo + stride * i for
   // i = 0, 1, ... up to hi, with no wrap past its width (a strided
   // interval, as in value-set analysis). Known for constants, symbols given
@@ -279,7 +284,7 @@ public:
   // not, and, or, ite, concat, extract and extensions, over at most a
   // budget of nodes. Equal to e only where known's bounds hold, so it is
   // never cached here; e itself when nothing folds.
-  Ref assuming(const Ref &e, Known known, unsigned budget = 256);
+  Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {});
   // e where cond holds (or fails, when !holds), as assuming rebuilds it
   // under the bounds narrow finds in cond; e itself inside an assuming walk,
   // whose range queries share one cache.
@@ -293,12 +298,18 @@ public:
 
 private:
   struct Node;
-  // f(lit, holds) for each literal of cond (a node that is not a not, an
-  // and, an or nor a Bool ite with a constant arm), as cond being true, or
-  // false when !holds, makes it hold or fail, over at most 64 nodes, each
-  // walked once, nearer the top first.
+  // f(lit, holds) for each implied literal, expanding not, true and, false
+  // or and Bool ites whose constant arm forces a side. Other connectives
+  // stay opaque literals. At most 64 terms, each sign walked once, nearer
+  // the top first.
   void literals(const Ref &cond, bool holds,
-                llvm::function_ref<void(const Node &, bool)> f) const;
+                llvm::function_ref<void(const Ref &, bool)> f) const;
+  void collectLiterals(const Ref &cond, bool holds,
+                       llvm::SmallVectorImpl<std::pair<Ref, bool>> &out) const;
+  // literals' last condition and its list.
+  mutable Ref litCond;
+  mutable bool litHolds = false;
+  mutable llvm::SmallVector<std::pair<Ref, bool>, 16> litList;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that
@@ -312,7 +323,7 @@ private:
   unsigned decisionBudget = 64;
   // One node of assuming's walk, memoised in memo, over budget nodes.
   Ref assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
-              unsigned &budget);
+              unsigned &budget, KnownBool truth);
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
