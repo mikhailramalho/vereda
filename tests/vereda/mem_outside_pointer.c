@@ -1,3 +1,5 @@
+// RUN: --ub-pointer-check=false
+// The memory model, not the null checks: some writes go through pointers that may be null.
 // Pointers from outside the program (#137) point to no object whose address
 // the program keeps to itself: a call without a body returns one, main gets
 // argv, an address is made from an integer, a pointer is read from memory

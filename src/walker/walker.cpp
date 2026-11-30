@@ -216,6 +216,7 @@ public:
     for (const GlobalVariable &g : m.globals())
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
     mem.initialise(st, m, [this](const Constant *c) { return enc.value(c); });
+    mainArguments(f, st);
     errnoObject = m.getNamedGlobal("__vereda_errno");
     for (GlobalVariable &g : m.globals())
       if (g.isDeclaration() && !g.isConstant() && !g.getName().starts_with("__vereda_"))
@@ -409,6 +410,44 @@ private:
       return i < callee->arg_size() && !c->isByValArgument(i) && copyOnly(callee->getArg(i));
     });
     return copies[v] = copy;
+  }
+
+  // main's argv points to argc pointers to strings and a null one after
+  // them (C17 5.1.2.2.1p2): an object of its own, whose first MaxArgs + 1
+  // entries say so; past them the object ends. argc is at least 1, as ESBMC
+  // assumes: C allows 0, but programs read argv[0], the program's name,
+  // unchecked. envp, POSIX's third argument, is not null either.
+  static constexpr unsigned MaxArgs = 8;
+  void mainArguments(Function &f, memory::State &st) {
+    if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
+        !f.getArg(1)->getType()->isPointerTy())
+      return;
+    if (f.arg_size() >= 3 && f.getArg(2)->getType()->isPointerTy())
+      t.addConstraint(t.lnot(mem.equal(enc.value(f.getArg(2)), mem.null())));
+    Term argc = enc.value(f.getArg(0));
+    unsigned bits = mem.pointerBits(), w = argc.width();
+    uint64_t bytes = f.getParent()->getDataLayout().getPointerSize();
+    t.addConstraint(t.sle(t.bv(1, w), argc));
+    if (f.getArg(1)->use_empty())
+      return;
+    // Room for the entries modelled, up to argc's: a size growing with argc
+    // would bound argc by the largest object.
+    Term count = t.ite(t.slt(argc, t.bv(MaxArgs, w)), enc.resize(argc, bits, false),
+                       t.bv(MaxArgs, bits));
+    Term size = t.mul(t.add(count, t.bv(1, bits)), t.bv(bytes, bits));
+    Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)));
+    enc.bind(f.getArg(1), argv);
+    Type *ptrTy = f.getArg(1)->getType();
+    for (unsigned i = 0; i <= MaxArgs; ++i) {
+      Term at = mem.advance(argv, t.bv(i * bytes, bits));
+      Term arg = enc.fresh(ptrTy, "argv_" + std::to_string(i));
+      t.addConstraint(t.lnot(mem.equal(arg, mem.null())));
+      Term index = t.bv(i, w);
+      mem.store(st, at,
+                t.ite(t.slt(index, argc), arg,
+                      t.ite(t.eq(index, argc), mem.null(), mem.load(st, at, ptrTy))),
+                ptrTy);
+    }
   }
 
   bool exposed(const Value *v) {
@@ -1945,11 +1984,29 @@ private:
                 : isCount ? "__builtin_clz/ctz of zero is undefined"
                           : ir::checkComment(c, "floating-point conversion out of range on typecast"),
                 "", nullptr,
-                isDiv ? checks::Property::DivisionByZero
-                      : isCount ? checks::Property::CountZero
-                                : checks::Property::FloatCastOverflow);
+                isDiv     ? checks::Property::DivisionByZero
+                : isCount ? checks::Property::CountZero
+                          : checks::Property::FloatCastOverflow);
       if (opts.multiProperty) // goes on past a failure, as an assertion does
         return guard;
+      enc.learn(holds, enc.facts);
+      return t.land(guard, holds);
+    }
+    // A load or store through c's pointer argument follows (ir's
+    // checkDereferences): it must not be into the null object.
+    if (name == "__vereda_check_deref") {
+      if (!counts(false))
+        return guard;
+      Term null = mem.equal(enc.value(c.getArgOperand(0)), mem.null());
+      if (t.isFalse(null))
+        return guard;
+      // In a model, at the program's call to it.
+      assertion(c.getDebugLoc() || !site ? c : *site, t.land(guard, null),
+                "dereference failure: NULL pointer", "", nullptr,
+                checks::Property::NullDereference);
+      if (opts.multiProperty) // goes on past a failure, as an assertion does
+        return guard;
+      Term holds = t.lnot(null);
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }

@@ -1,3 +1,5 @@
+// RUN: --ub-pointer-check=false
+// The memory model, not the null checks: some writes go through pointers that may be null.
 // A byte written through a pointer made from a nondet integer cannot land in
 // an array of int elements (#107), as the program never gives its address
 // out (#137).

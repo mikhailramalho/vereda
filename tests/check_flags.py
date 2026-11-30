@@ -143,8 +143,9 @@ with tempfile.TemporaryDirectory() as directory:
     assert shift not in output and add in output, output
     # A trap that clang -O2 shares between a signed and an unsigned check
     # keeps the branches of the kind still on.
+    # argc is not negative: the unsigned add overflows for argc >= 3.
     source.write_text("int g;\nunsigned u;\nint main(int argc, char **argv) {"
-                      " g = argc + 7; u = (unsigned)argc + 3u; return argc + 9; }\n")
+                      " g = argc + 7; u = (unsigned)argc + 0xfffffffdu; return argc + 9; }\n")
     both = "-fsanitize=signed-integer-overflow,unsigned-integer-overflow"
     subprocess.run([clang, "-S", "-emit-llvm", "-O2", both,
                     both.replace("-fsanitize=", "-fsanitize-trap="), str(source), "-o", str(ir)],
@@ -157,7 +158,8 @@ with tempfile.TemporaryDirectory() as directory:
     # A division trap checks a divisor of zero or INT_MIN / -1, by what its
     # branch compares; div-by-zero, also the binary's own check, is listed once,
     # and --ub-div-by-zero-check=false leaves its trap out (#446).
-    source.write_text("int main(int argc, char **argv) { return 100 / argc; }\n")
+    # argc is at least 1: argc - 1 may be zero.
+    source.write_text("int main(int argc, char **argv) { return 100 / (argc - 1); }\n")
     unflagged = "assertions, unwinding-assertions, pointer, vla-size, "
     for sanitizer, status, flags, families in (
             ("integer-divide-by-zero", 1, [], defaults),
@@ -169,7 +171,8 @@ with tempfile.TemporaryDirectory() as directory:
                         "-fsanitize-trap=" + sanitizer, str(source), "-o", str(ir)], check=True)
         check([binary, str(ir)] + flags, status, "[INFO] Checks: " + families + "\n")
     # This unused load/division result is removed by IR preparation without a check.
-    source.write_text("int main(int n, char **argv) { int unused = 7 / n; return 0; }\n")
+    # n, main's argc, is at least 1 (as ESBMC assumes): n - 1 may be zero.
+    source.write_text("int main(int n, char **argv) { int unused = 7 / (n - 1); return 0; }\n")
     for flags in ([], ["-m32"], ["--no-assertions"], ["--incremental-solver"], ["--incremental-bmc"]):
         check(command + [str(source)] + flags, 1, "division by zero")
     check(command + [str(source), "--ub-div-by-zero-check=false"], 0, "VERIFICATION SUCCESSFUL")
@@ -183,7 +186,7 @@ with tempfile.TemporaryDirectory() as directory:
     output = check(command + [str(source), "--dump-smt-only"], 0, "set-logic")
     assert "base#" not in output, output
 
-    source.write_text("int main(int n, char **argv) { int unused = 7 / n; return 0; }\n")
+    source.write_text("int main(int n, char **argv) { int unused = 7 / (n - 1); return 0; }\n")
     check(command + [str(source), "--ub-div-by-zero-check=true"], 1, "division by zero")
     for flags, status in ((["--ub-div-by-zero-check=false", "--ub-div-by-zero-check"], 1),
                           (["--ub-div-by-zero-check", "--ub-div-by-zero-check=false"], 0)):
@@ -199,7 +202,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert "__vereda_check_divisor" not in prepared, prepared
     for integer, flags in (("long long", []), ("long long", ["-m32"]), ("__int128", []),
                            ("_BitInt(12)", []), ("_BitInt(129)", [])):
-        source.write_text(f"int main(int n, char **p) {{ {integer} d = n; return (int)(7 / d); }}\n")
+        source.write_text(f"int main(int n, char **p) {{ {integer} d = n - 1; return (int)(7 / d); }}\n")
         output = check(command + [str(source)] + flags, 1, "[main.division-by-zero.1]")
         assert "arithmetic-overflow." not in output, output
     source.write_text("int main(void) { int unused = 1 / 0; return 0; }\n")
@@ -263,11 +266,12 @@ with tempfile.TemporaryDirectory() as directory:
     output = check(command + [str(source), "--overflow-check"], 1, "VERIFICATION FAILED")
     assert "division-by-zero." not in output, output
     source.write_text("#include <limits.h>\nint main(int n, char **argv) {\n"
-                      " if (!n) return 7 / n; return INT_MIN / -1; }\n")
+                      " if (n == 1) return 7 / (n - 1); return INT_MIN / -1; }\n")
     output = check(command + [str(source), "--overflow-check", "--multi-property"],
                    1, "[main.division-by-zero.1]")
     assert "division-by-zero.2" not in output, output
-    source.write_text("int main(int n, char **argv) { return (unsigned)n + 1u; }\n")
+    # n, main's argc, is not negative: the add overflows for n >= 1.
+    source.write_text("int main(int n, char **argv) { return (unsigned)n + 0xffffffffu; }\n")
     check(command + [str(source)], 0, "VERIFICATION SUCCESSFUL")
     check(command + [str(source), "--unsigned-overflow-check"], 1, "arithmetic overflow on add")
     check(command + [str(source), "--overflow-check"], 1, "arithmetic overflow on add")
@@ -317,7 +321,7 @@ with tempfile.TemporaryDirectory() as directory:
     check(command + [str(source), "--unsigned-overflow-check"], 1, "VERIFICATION FAILED")
 
     source.write_text("extern void reach_error(void);\n"
-                      "int main(int n, char **argv) { int x = 7 / n; reach_error(); return x; }\n")
+                      "int main(int n, char **argv) { int x = 7 / (n - 1); reach_error(); return x; }\n")
     prop = tmp / "unreach.prp"
     prop.write_text("CHECK( init(main()), LTL(G ! call(reach_error())) )\n")
     check(command + [str(source), "--property-file", str(prop)], 1, "FALSE_REACH")
@@ -336,6 +340,15 @@ with tempfile.TemporaryDirectory() as directory:
         assert "VERIFICATION SUCCESSFUL" in output, output
         prepared = check(command + [str(source), "--dump-ir-only"] + flags, 0, "define")
         assert "__vereda_check_divisor" not in prepared, prepared
+
+    # Null checks go in only where they count: not under unreach-call or no-overflow.
+    source.write_text("static int get(int *p) { return *p; }\nint main(void) { return get(0); }\n")
+    for property_name in ("unreach-call", "no-overflow"):
+        prepared = check(command + [str(source), "--dump-ir-only", "--property", property_name], 0,
+                         "define")
+        assert "__vereda_check_deref" not in prepared, prepared
+    prepared = check(command + [str(source), "--dump-ir-only"], 0, "define")
+    assert "__vereda_check_deref" in prepared, prepared
 
     # User assertion selection must not disable completeness checks.
     source.write_text("int main(int n, char **argv) { while (n > 0) { --n; } }\n")

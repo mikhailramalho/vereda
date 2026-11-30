@@ -19,7 +19,4 @@ int main(int argc, char *argv[])
 // Imported from ESBMC regression/esbmc/github_2312_8
 // RUN: --max-k-step 30
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
 // Capped at bound 30 so it does not spend the test timeout climbing incremental BMC's bounds.
