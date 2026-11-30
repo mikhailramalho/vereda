@@ -381,10 +381,13 @@ Term Encoder::toBits(Term v, Type *ty) {
     SignOp op = it->second; // toBits below may add to signOps
     Term x = toBits(op.x, ty),
          sign = t.bv(APInt::getSignMask(APFloat::semanticsSizeInBits(*sem)));
-    b = op.kind == SignOp::Abs   ? t.bvand(x, t.bvnot(sign))
-        : op.kind == SignOp::Neg ? t.bvxor(x, sign)
-                                 : t.bvor(t.bvand(x, t.bvnot(sign)),
-                                          t.bvand(toBits(op.sign, ty), sign));
+    Term derived = op.kind == SignOp::Abs   ? t.bvand(x, t.bvnot(sign))
+                   : op.kind == SignOp::Neg ? t.bvxor(x, sign)
+                                            : t.bvor(t.bvand(x, t.bvnot(sign)),
+                                                     t.bvand(toBits(op.sign, ty), sign));
+    // Only a NaN's bits are free; any other value's are its own.
+    b = t.ite(t.fromSolver(s.mkFPIsNaN(t.solverTerm(v))), derived,
+              t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v))));
   } else {
     b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
     if (ty->isX86_FP80Ty())
