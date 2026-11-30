@@ -1601,7 +1601,8 @@ private:
         arrive(frame, bb, br->getSuccessor(0), guard, st);
         return;
       }
-      Term c = enc.value(br->getCondition());
+      // The comparison may precede assumptions that now settle it.
+      Term c = enc.assuming(enc.value(br->getCondition()));
       Term taken[2] = {t.land(guard, c), t.land(guard, t.lnot(c))};
       if (opts.witness)
         if (const CachedBranchSite *site = cachedBranchSite(*br))

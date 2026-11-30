@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <tuple>
 #include <llvm/ADT/Hashing.h>
 
 using llvm::APInt;
@@ -250,7 +251,7 @@ void Terms::collectLiterals(const Ref &cond, bool holds,
       queue.emplace_back(x, h);
   };
   push(cond, holds);
-  unsigned budget = 64;
+  unsigned budget = 128;
   for (size_t i = 0; i < queue.size() && budget; ++i) {
     auto [x, h] = queue[i];
     const Node *n = node(x);
@@ -1555,6 +1556,25 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
       return 0;
     if (x && y && x->lo == x->hi && y->lo == y->hi) // one value each, the same
       return 1;
+    // A join can keep Boolean exclusions but only a coarse numeric hull.
+    // For a small leaf interval, those facts may exclude every other value.
+    if (truth && known)
+      for (auto [term, c, r] : {std::tuple(n->a, n->b, x), std::tuple(n->b, n->a, y)})
+        if (const APInt *v = constant(c); v && v->getBitWidth() <= 64 && leaf(term) &&
+            r && r->hi - r->lo < MaxExcluded && r->lo <= v->getZExtValue() &&
+            v->getZExtValue() <= r->hi) {
+          bool only = true;
+          for (uint64_t i = 0; i <= r->hi - r->lo; ++i) {
+            uint64_t value = r->lo + i;
+            if (value == v->getZExtValue()) continue;
+            Ref same = eq(term, bv(value, term.width()));
+            if (!isFalse(same) && truth(same) != 0) {
+              only = false;
+              break;
+            }
+          }
+          if (only) return 1;
+        }
     auto sx = srange(n->a, known), sy = srange(n->b, known);
     if (sx && sy && (sx->second < sy->first || sy->second < sx->first))
       return 0;
@@ -1582,6 +1602,16 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   default:
     return -1;
   }
+}
+
+Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
+  Bounds both{std::max(a.ulo, b.ulo), std::min(a.uhi, b.uhi),
+              std::max(a.slo, b.slo), std::min(a.shi, b.shi)};
+  for (const Bounds *bound : {&a, &b})
+    for (uint64_t v : bound->excluded)
+      if (both.excluded.size() < MaxExcluded && !llvm::is_contained(both.excluded, v))
+        both.excluded.push_back(v);
+  return both;
 }
 
 void Terms::narrow(const Ref &cond, bool holds, Known known,
@@ -1656,10 +1686,76 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     }
     update(a, ba, na);
   };
+  // A disjunction of equalities bounds one term by the constants it can be.
+  // Share this extra search budget across all literals of the condition.
+  unsigned alternativeBudget = 64;
+  auto alternatives = [&](const Ref &lit, bool holds) {
+    llvm::SmallVector<std::pair<Ref, bool>, 8> work{{lit, holds}};
+    llvm::DenseSet<std::pair<const void *, unsigned>> seen;
+    Ref subject;
+    Bounds span{};
+    while (!work.empty()) {
+      auto [x, h] = work.pop_back_val();
+      if (!seen.insert({x.id(), h}).second)
+        continue;
+      if (!alternativeBudget)
+        return;
+      --alternativeBudget;
+      if (const APInt *v = constant(x)) {
+        if (v->isZero() == h) // this alternative cannot hold
+          continue;
+        return; // a true alternative leaves the term unrestricted
+      }
+      const Node *n = node(x);
+      if (!n) return;
+      if (n->op == Op::Not) {
+        work.emplace_back(n->a, !h);
+      } else if ((n->op == Op::Or && h) || (n->op == Op::And && !h)) {
+        work.emplace_back(n->a, h);
+        work.emplace_back(n->b, h);
+      } else if (n->op == Op::Ite && n->b.isBool() &&
+                 constant(n->b) && constant(n->b)->isZero() != h) {
+        work.emplace_back(n->a, true);
+        work.emplace_back(n->c, h);
+      } else if (n->op == Op::Ite && n->c.isBool() &&
+                 constant(n->c) && constant(n->c)->isZero() != h) {
+        work.emplace_back(n->a, false);
+        work.emplace_back(n->b, h);
+      } else if (n->op == Op::Eq && h && n->a.isBV() && n->a.width() <= 64) {
+        Ref term = n->a, c = n->b;
+        if (constant(term)) std::swap(term, c);
+        const APInt *v = constant(c);
+        if (!v || constant(term) || (subject && subject != term)) return;
+        uint64_t u = v->getZExtValue();
+        int64_t vSigned = v->getSExtValue();
+        if (!subject) {
+          subject = term;
+          span = Bounds{u, u, vSigned, vSigned};
+        } else {
+          span.ulo = std::min(span.ulo, u);
+          span.uhi = std::max(span.uhi, u);
+          span.slo = std::min(span.slo, vSigned);
+          span.shi = std::max(span.shi, vSigned);
+        }
+      } else return;
+    }
+    if (subject) {
+      Bounds before = now(subject), after = before;
+      after.ulo = std::max(after.ulo, span.ulo);
+      after.uhi = std::min(after.uhi, span.uhi);
+      after.slo = std::max(after.slo, span.slo);
+      after.shi = std::min(after.shi, span.shi);
+      update(subject, before, after);
+    }
+  };
   literals(cond, holds, [&](const Ref &lit, bool h) {
     const Node *p = node(lit);
     if (!p) return;
     const Node &n = *p;
+    if (n.op == Op::Or || n.op == Op::And || n.op == Op::Ite) {
+      alternatives(lit, h);
+      return;
+    }
     bool sign = n.op == Op::Slt || n.op == Op::Sle;
     if ((!sign && n.op != Op::Ult && n.op != Op::Ule && n.op != Op::Eq) || !n.a.isBV() ||
         n.a.width() > 64)
@@ -1668,8 +1764,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     if (n.op == Op::Eq) {
       Bounds ba = now(n.a), bb = now(n.b);
       if (h) { // a = b: each is within the other's bounds
-        Bounds both{std::max(ba.ulo, bb.ulo), std::min(ba.uhi, bb.uhi),
-                    std::max(ba.slo, bb.slo), std::min(ba.shi, bb.shi)};
+        Bounds both = intersect(ba, bb);
         update(n.a, ba, both);
         update(n.b, bb, both);
         return;
