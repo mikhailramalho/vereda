@@ -220,6 +220,8 @@ public:
   bool split(const Ref &e, Ref &c, Ref &x, Ref &y) const;
   // e as ite(c, x, y), whatever x and y are.
   bool choice(const Ref &e, Ref &c, Ref &x, Ref &y) const;
+  // A choice also hidden under an extract, projecting its arms lazily.
+  bool projectedChoice(const Ref &e, Ref &c, Ref &x, Ref &y);
   // One choice in an address sum, distributed over its additions.
   bool sumChoice(const Ref &e, Ref &c, Ref &x, Ref &y, unsigned depth = 0);
   // g past p: c when g is land(p, c), as guards grow; else g.
