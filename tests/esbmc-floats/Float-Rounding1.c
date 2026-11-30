@@ -53,6 +53,3 @@ int main (void)
 }
 // Imported from ESBMC regression/floats/Float-Rounding1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

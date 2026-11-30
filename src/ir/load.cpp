@@ -1018,6 +1018,63 @@ static void libmToIntrinsics(Module &m) {
   }
 }
 
+// A program that sets the rounding mode (calls fesetround) has each of its
+// scalar floating-point operations that rounds round in the current mode,
+// as hardware does, also where clang emitted a plain one (under #pragma
+// STDC FENV_ACCESS OFF, or a libm call libmToIntrinsics lowered): it
+// becomes the constrained intrinsic with dynamic rounding, which the
+// encoder rounds by __vereda_rounding (models/fenv.c). Before InstCombine,
+// which folds plain operations to nearest. The models, linked later, keep
+// rounding to nearest, as most of glibc's libm does.
+static void roundInCurrentMode(Module &m) {
+  Function *set = m.getFunction("fesetround");
+  if (!set || set->use_empty())
+    return;
+  static const std::pair<Intrinsic::ID, Intrinsic::ID> calls[] = {
+      {Intrinsic::sqrt, Intrinsic::experimental_constrained_sqrt},
+      {Intrinsic::fma, Intrinsic::experimental_constrained_fma},
+      {Intrinsic::fmuladd, Intrinsic::experimental_constrained_fmuladd},
+      {Intrinsic::rint, Intrinsic::experimental_constrained_rint},
+      {Intrinsic::nearbyint, Intrinsic::experimental_constrained_nearbyint}};
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f))) {
+      Type *ty = i.getType();
+      if (!ty->isFloatingPointTy())
+        continue;
+      IRBuilder<> b(&i);
+      b.setIsFPConstrained(true);
+      b.setDefaultConstrainedRounding(RoundingMode::Dynamic);
+      b.setDefaultConstrainedExcept(fp::ebIgnore);
+      Value *r = nullptr;
+      switch (i.getOpcode()) {
+      case Instruction::FAdd: r = b.CreateFAdd(i.getOperand(0), i.getOperand(1)); break;
+      case Instruction::FSub: r = b.CreateFSub(i.getOperand(0), i.getOperand(1)); break;
+      case Instruction::FMul: r = b.CreateFMul(i.getOperand(0), i.getOperand(1)); break;
+      case Instruction::FDiv: r = b.CreateFDiv(i.getOperand(0), i.getOperand(1)); break;
+      case Instruction::FPTrunc: r = b.CreateFPTrunc(i.getOperand(0), ty); break;
+      case Instruction::SIToFP: r = b.CreateSIToFP(i.getOperand(0), ty); break;
+      case Instruction::UIToFP: r = b.CreateUIToFP(i.getOperand(0), ty); break;
+      case Instruction::Call: {
+        Intrinsic::ID id = cast<CallInst>(i).getIntrinsicID();
+        const auto *it = find_if(calls, [&](const auto &p) { return p.first == id; });
+        if (it != std::end(calls)) {
+          SmallVector<Value *, 3> args(cast<CallInst>(i).args());
+          r = b.CreateConstrainedFPCall(Intrinsic::getOrInsertDeclaration(&m, it->second, {ty}),
+                                        args);
+        }
+        break;
+      }
+      default: break;
+      }
+      if (!r)
+        continue;
+      r->takeName(&i);
+      cast<Instruction>(r)->setDebugLoc(i.getDebugLoc());
+      i.replaceAllUsesWith(r);
+      i.eraseFromParent();
+    }
+}
+
 // The functions the models (models-<bits>.bc in dir) define, read lazily:
 // their names, not their bodies.
 static StringSet<> modelled(StringRef dir, const DataLayout &dl) {
@@ -2236,6 +2293,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   lowerCalls(*module); // before InstCombine, which folds tests of constants
   libmToIntrinsics(*module);
+  roundInCurrentMode(*module);
   lowerInlineAsm(*module);
   // Plain instcombine; the plan wants a "careful" one that folds
   // nothing on undefined behaviour. Revisit when a folded check shows up.
