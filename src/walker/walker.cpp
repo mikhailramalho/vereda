@@ -1512,14 +1512,21 @@ private:
   }
 
   // The facts (encoder.h) that hold on every one of paths: what a join keeps.
+  // From the path with the fewest facts, visiting only what it has apart
+  // from each other path: a loop's back edge carries every fact its
+  // iteration learned, which the join drops.
   template <typename Paths> static encode::Encoder::Facts common(const Paths &paths) {
     using encode::Encoder;
-    Encoder::Facts f = paths[0].facts;
-    for (const auto &p : drop_begin(paths)) {
+    const auto *least = &paths[0];
+    for (const auto &p : paths)
+      if (p.facts.size() < least->facts.size())
+        least = &p;
+    Encoder::Facts f = least->facts;
+    for (const auto &p : paths) {
+      if (&p == least)
+        continue;
       Encoder::Facts was = f; // keeps the nodes diff walks while f changes
-      Encoder::Facts::diff(was, p.facts, [&](auto k, const Encoder::Fact *a, const Encoder::Fact *b) {
-        if (!a)
-          return;
+      Encoder::Facts::diffLeft(was, p.facts, [&](auto k, const Encoder::Fact *a, const Encoder::Fact *b) {
         if (std::optional<Encoder::Fact> both = b ? Encoder::join(*a, *b) : std::nullopt)
           f.set(k, *both);
         else
