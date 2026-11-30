@@ -74,6 +74,24 @@ PROPERTIES = {
 }
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
 
+# glibc's <assert.h> declares __assert_fail noreturn, so clang puts unreachable
+# after the call; when the condition folds to false the code after it is dead.
+# Under --multi-property the path must go on past the assertion failure, so
+# vereda.py writes this header ahead of the system one. It includes glibc's
+# header (keeping static_assert, __ASSERT_FUNCTION, NDEBUG handling), then
+# redefines assert to call __assert_fail through a declaration that has no
+# noreturn attribute.
+ASSERT_HEADER = r"""#include_next <assert.h>
+#ifndef NDEBUG
+#undef assert
+extern void __vereda_assert_fail(const char *__restrict, const char *__restrict,
+    unsigned int, const char *__restrict)
+    __asm__("__assert_fail");
+#define assert(expr) ((void)sizeof((expr) ? 1 : 0), __extension__({ \
+    if (expr) ; else __vereda_assert_fail(#expr, __FILE__, __LINE__, __ASSERT_FUNCTION); }))
+#endif
+"""
+
 
 # Exit code of an error rather than a verdict, as the binary and ESBMC use;
 # 1 is VERIFICATION FAILED only.
@@ -350,6 +368,7 @@ def main():
     count_zero = False
     float_cast_overflow = False
     alignment = False
+    multi_property = False
     for flag in forwarded:
         name = flag.partition("=")[0]
         if name == "--ub-div-by-zero-check":
@@ -360,6 +379,8 @@ def main():
             float_cast_overflow = boolean(flag)
         if name == "--ub-alignment-check":
             alignment = boolean(flag)
+        if name == "--multi-property":
+            multi_property = boolean(flag)
     if any(i.endswith((".c", ".i")) for i in inputs) and selected.property == "all":
         if count_zero:
             flags += ["-fsanitize=builtin", "-fno-sanitize-recover=builtin",
@@ -394,6 +415,13 @@ def main():
     if any(i.endswith((".c", ".i")) for i in inputs):
         check_clang(args.clang, version.stdout)
     with tempfile.TemporaryDirectory() as tmp:
+        if multi_property and any(i.endswith((".c", ".i")) for i in inputs):
+            assert_dir = os.path.join(tmp, "_vereda_assert")
+            os.makedirs(assert_dir)
+            with open(os.path.join(assert_dir, "assert.h"), "w",
+                      encoding="utf-8") as f:
+                f.write(ASSERT_HEADER)
+            flags += ["-isystem", assert_dir]
         ir = compile_and_link(args, flags, inputs, tmp, run)
         if ir is None:
             return ERROR_EXIT
