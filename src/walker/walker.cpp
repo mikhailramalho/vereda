@@ -238,8 +238,7 @@ public:
   }
 
   void finalizeStopped() {
-    if (stopped && !stopped->immediate &&
-        (t.constraintsEpoch() != stopped->epoch || mem.objectCount() != stopped->objects)) {
+    if (stopped && !stopped->immediate && t.constraintsEpoch() != stopped->epoch) {
       enc.discardCheckpoint();
       stopped.reset();
     }
@@ -259,6 +258,10 @@ public:
     for (size_t j = 0; j < saved.checks; ++j)
       checks[j].violated = saved.violated[j];
     trace.truncate(saved.trace);
+    if (!saved.immediate && mem.objectCount() > saved.memMark.objects) {
+      trace.truncateObjects(saved.memMark.objects, mem.objectCount());
+      mem.rollbackObjects(saved.memMark);
+    }
     if (saved.immediate) {
       claims.erase({saved.loop, nullptr});
     } else {
@@ -339,7 +342,7 @@ private:
     for (const ActiveCall &caller : calls)
       cp.callers.push_back({*caller.frame, *caller.state});
     cp.epoch = t.constraintsEpoch();
-    cp.objects = mem.objectCount();
+    cp.memMark = mem.markObjects();
     stopped = std::move(cp);
   }
 
@@ -3002,7 +3005,7 @@ private:
     std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
-    size_t objects = 0;
+    memory::Memory::ObjectMark memMark;
     bool immediate = false;
   };
   std::optional<Stopped> stopped;

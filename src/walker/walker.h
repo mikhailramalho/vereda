@@ -101,8 +101,8 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the
 // suffix walked after it between bounds. A walk starts afresh at the next bound
-// when that suffix allocates objects or adds global solver constraints, or when
-// the first cut could not be saved (inside an array loop summary, say).
+// when that suffix adds global solver constraints, or when the first cut could
+// not be saved (inside an array loop summary, say).
 class Incremental {
 public:
   Incremental(llvm::Function &entry, const Options &opts, encode::Encoder &enc,
