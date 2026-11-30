@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Libc assertion failures end paths, remain checks in summaries and do not capture strings."""
+"""Libc assertion failures end paths (not under --multi-property), remain checks in
+summaries and do not capture strings."""
 from pathlib import Path
 import re
 import subprocess
@@ -36,9 +37,11 @@ with tempfile.TemporaryDirectory() as directory:
         # No noreturn attribute: the walker must enforce termination itself.
         source.write_text(prefix + "define i32 @main() {\n" + call +
                           " %unused = udiv i32 1, 0\n ret i32 0\n}\n")
-        for flags in ([], ["--multi-property"]):
+        # Under --multi-property the path goes on past the failure, as ESBMC's
+        # does, and reaches the division.
+        for flags, divides in (([], False), (["--multi-property"], True)):
             out = check(flags, 1, name)
-            assert "division by zero" not in out, out
+            assert ("division by zero" in out) == divides, out
         check(["--no-assertions"], 0, "VERIFICATION SUCCESSFUL")
         check(["--property", "no-overflow"], 0, "VERIFICATION SUCCESSFUL")
         ir = check(["--dump-ir-only"], 0, "captures(none)")
