@@ -7,7 +7,8 @@
 // and a level inside such a sum keeps its range after a query at the top.
 // An ite has the hull of its arms' ranges, unsigned and signed, alone, in
 // chains (100000 deep among them) and under a path's bounds, and none when
-// an arm has none.
+// an arm has none; under a path's bounds a query looks into a bounded number
+// of a chain's ites.
 #undef NDEBUG
 #include "encode/terms.h"
 #include "solver/solver.h"
@@ -186,5 +187,17 @@ int main() {
     phis = t.ite(t.symbol("p" + std::to_string(i), boolean), ib, phis);
   assert(t.isTrue(t.ult(phis, t.bv(256, 32))));
   assert(t.isTrue(t.slt(phis, t.bv(256, 32))));
+
+  // Under a path's bounds, one query looks into at most MaxKnownItes ites;
+  // past them the chain's range on every path stands for it, so 200 queries
+  // stay linear in the cap, not in the chain (#594): known is asked of each
+  // term a query visits. The ite on top still sees kx's bounds.
+  Term top = t.ite(guard(13), kx, phis);
+  unsigned asked = 0;
+  auto counting = [&](const Term &x) { return ++asked, knownK(x); };
+  for (int i = 0; i < 200; ++i)
+    assert(t.decide(t.ult(top, t.bv(256, 32)), counting) == 1);
+  assert(asked < 200 * 8 * 64); // 64: Terms::MaxKnownItes
+  assert(t.decide(t.ult(top, t.bv(256, 32)), {}) == -1);
   return 0;
 }

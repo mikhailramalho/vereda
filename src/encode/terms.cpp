@@ -1194,8 +1194,17 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
       if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
           !cache.count(k.id()))
         stack.push_back(k);
-    if (stack.size() != before)
+    if (stack.size() != before) {
+      if (!ite || !known) // an ite's arms count against knownItes
+        continue;
+      if (knownItes) {
+        --knownItes;
+        continue;
+      }
+      stack.resize(before - 1);
+      cache.try_emplace(x.id(), shapes(x, {}));
       continue;
+    }
     stack.pop_back();
     cache.try_emplace(x.id(), shape(*n, x.width(), known));
   }
@@ -1318,8 +1327,19 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
          {ite ? n->b : arith || ext ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
-    if (stack.size() != before)
-      continue;
+    // Past knownItes, an ite whose arms this query has not seen takes them
+    // as on every path.
+    bool cut = false;
+    if (stack.size() != before) {
+      if (!ite || !known)
+        continue;
+      if (knownItes) {
+        --knownItes;
+        continue;
+      }
+      stack.resize(before);
+      cut = true;
+    }
     stack.pop_back();
     unsigned w = x.width();
     int64_t lo = smin(w), hi = smax(w);
@@ -1327,6 +1347,9 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
       lo = std::max(lo, l);
       hi = std::min(hi, h);
     };
+    if (cut)
+      if (auto all = srange(x, {}))
+        meet(all->first, all->second);
     if (std::optional<Range> r = rangeOf(x, known); r && oneSide(r->lo, r->hi, w))
       meet(toSigned(r->lo, w), toSigned(r->hi, w));
     if (std::optional<Bounds> f = known ? known(x) : std::nullopt)
@@ -1340,7 +1363,7 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
         if (auto b = cache.lookup(n->b.id()))
           if (auto r = signedOp(n->op == Op::Add ? '+' : n->op == Op::Sub ? '-' : '*', *a, *b, w))
             meet(r->first, r->second);
-    if (ite) {
+    if (ite && !cut) {
       auto a = cache.lookup(n->b.id()), b = cache.lookup(n->c.id());
       if (a && b)
         meet(std::min(a->first, b->first), std::max(a->second, b->second));
