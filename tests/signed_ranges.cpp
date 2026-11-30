@@ -213,5 +213,19 @@ int main() {
   Term topB = t.ite(guard(15), kx, chainB);
   assert(t.isTrue(
       t.assuming(t.land(t.ult(top, t.bv(256, 32)), t.ult(topB, t.bv(256, 32))), knownK)));
+  // A Boolean decision shares those range budgets across its comparisons.
+  // Distinct chains prevent scratch-cache sharing from hiding a reset per arm.
+  Term conjunction = t.boolean(true);
+  for (unsigned j = 0; j < 12; ++j) {
+    Term branch = ia;
+    for (unsigned i = 0; i < 64; ++i)
+      branch = t.ite(t.symbol("budget" + std::to_string(j) + ":" + std::to_string(i), boolean),
+                     ib, branch);
+    branch = t.ite(t.symbol("budget-top" + std::to_string(j), boolean), kx, branch);
+    conjunction = t.land(conjunction, t.ult(branch, t.bv(256, 32)));
+  }
+  asked = 0;
+  t.decide(conjunction, counting);
+  assert(asked < 8 * 32);
   return 0;
 }
