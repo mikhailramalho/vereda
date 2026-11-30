@@ -1891,7 +1891,7 @@ Term Memory::into(Term obj, uint64_t o) {
       e = object(e);
     if (fromInteger.count(e.id()))
       return t.boolean(false);
-    if (!t.choice(e, c, x, y))
+    if (!t.projectedChoice(e, c, x, y))
       return t.eq(e, t.bv(o, ObjBits));
     if (Term r = memo.lookup(e.id()))
       return r;
