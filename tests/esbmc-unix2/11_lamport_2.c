@@ -21,7 +21,7 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc-unix2/11_lamport_2
 // Needs: --no-por
-// RUN: --unwind 1 --no-unwinding-assertions --no-por
+// RUN: --no-por
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

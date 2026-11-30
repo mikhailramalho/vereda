@@ -21,7 +21,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/counterexample_component_value_fail
-// RUN: --unwind 5 --no-unwinding-assertions
 // EXPECT: ^  s\.reading\[1\] = 3; // 00000000 00000000 00000000 00000011$
 // EXPECT: ^  s\.total = 3; // 00000000 00000000 00000000 00000011$
 // EXPECT: ^  s\.reading\[3\] = 9; // 00000000 00000000 00000000 00001001$

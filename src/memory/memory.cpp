@@ -123,7 +123,7 @@ Term Memory::fits(Term size) {
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind) {
   unsigned id = objects.size();
-  Term b = t.symbol("base#" + std::to_string(id), s.mkBVSort(ptrBits));
+  Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   baseToObj[b.id()] = id;
   Term e = t.add(b, size);
   // Ordered with a gap, aligned, not wrapping: objects never overlap, and a
@@ -174,6 +174,22 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   objects.push_back({b, size, exists, align, exposed, true, kind});
   end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space
   return ptr(obj, t.bv(0, ptrBits));
+}
+
+void Memory::rollbackObjects(const ObjectMark &mark) {
+  // Every map keyed by object id must be reset here: a later allocation
+  // reuses the ids rolled back, and would otherwise find the old object's
+  // entries. Add any new per-object map to this loop.
+  for (size_t id = mark.objects; id < objects.size(); ++id) {
+    baseToObj.erase(objects[id].base.id());
+    owned.erase(id);
+    shifts.erase(id);
+    fieldStorage.erase(id);
+    fieldOwners.erase(id);
+  }
+  objects.resize(mark.objects);
+  reserved = mark.reserved;
+  endBounded = mark.endBounded;
 }
 
 void Memory::allocateGlobals(const Module &m,
@@ -682,6 +698,9 @@ Term Memory::ptr(const Key &k) {
 }
 
 void Memory::flushObject(State &st, uint64_t o) {
+  uint64_t knownCount = st.known.objectSize(o);
+  if (knownCount == 0)
+    return;
   unsigned shift = shifts.lookup(o);
   unsigned elemBytes = 1u << shift;
   bool byOffset = owned.count(o);
@@ -690,6 +709,7 @@ void Memory::flushObject(State &st, uint64_t o) {
   // array is never read: use its dominant value or an exact compact function
   // of the index instead of a store chain over the nondet initial array.
   if (size && !size->isZero() && size->ule(MaxKnown) &&
+      knownCount == size->getZExtValue() &&
       (size->getZExtValue() & (elemBytes - 1)) == 0 &&
       (st.separate.find({o, 0}) || size->getZExtValue() >= MinSeparate)) {
     uint64_t n = size->getZExtValue();
@@ -824,27 +844,41 @@ void Memory::flushObject(State &st, uint64_t o) {
       return;
     }
   }
-  std::optional<Key> last; // the element last moved
-  st.known.forObject(o, [&](Key k, const State::Cell &c) {
-    if (!shift)
-      return storeArrays(st, k.first, ptr(k), c);
-    // An element moves whole, as one store; its bytes not known are the
-    // array's. Keys come in order, so its other bytes follow this one.
-    // The array is read only for those: an element written whole needs no
-    // read.
-    Key e{k.first, k.second >> shift << shift};
-    if (last == e)
-      return;
-    last = e;
-    const State::Cell &own = *st.separate.find({e.first, 0});
-    Term i = t.bv(APInt(ptrBits - shift, e.second >> shift));
+  if (!shift) {
+    // One lookup and one address buffer per object, not per byte: whether
+    // the object has its own arrays cannot change while its bytes go there.
+    const State::Cell *own = st.separate.find({o, 0});
+    State::Cell arrays = own ? *own : State::Cell{st.data, st.prov};
+    APInt base = APInt(ObjBits + ptrBits, o) << ptrBits, at = base;
+    st.known.forObject(o, [&](Key k, const State::Cell &c) {
+      at = base;
+      at |= k.second;
+      Term p = t.bv(at);
+      arrays = own ? storeOwn(o, arrays, p, c)
+                   : State::Cell{t.store(arrays.data, p, c.data), t.store(arrays.prov, p, c.prov)};
+    });
+    if (own)
+      st.separate.set({o, 0}, arrays);
+    else
+      st.data = arrays.data, st.prov = arrays.prov;
+    return;
+  }
+  // An element moves whole, as one store; its bytes not known are the
+  // array's. Keys come in order, so an element's known bytes arrive
+  // together and are gathered as they pass, and the stores chain on data,
+  // which goes into separate once. The array is read only for the bytes not
+  // known: an element written whole needs no read.
+  std::optional<State::Cell> own; // looked up at the first known byte
+  Term data;
+  std::optional<uint64_t> at; // the offset of the element being gathered
+  const State::Cell *bytes[8] = {};
+  auto move = [&] {
+    Term i = t.bv(APInt(ptrBits - shift, *at >> shift));
     // Assemble constant elements directly so flush does not intern
     // intermediate 16/24/...-bit concat constants.
     uint64_t val = 0;
     bool allConst = true;
-    const State::Cell *bytes[8];
     for (unsigned j = 0; j < elemBytes; ++j) {
-      bytes[j] = st.known.find({e.first, e.second + j});
       const APInt *c = bytes[j] ? t.constant(bytes[j]->data) : nullptr;
       if (c)
         val |= c->getZExtValue() << (8 * j);
@@ -858,21 +892,43 @@ void Memory::flushObject(State &st, uint64_t o) {
       Term old;
       for (unsigned j = 0; j < elemBytes; ++j) {
         if (!bytes[j] && !old)
-          old = t.select(own.data, i);
+          old = t.select(data, i);
         Term byte = bytes[j] ? bytes[j]->data : t.extract(old, 8 * j + 7, 8 * j);
         elem = j ? t.concat(byte, elem) : byte;
       }
     }
-    st.separate.set({e.first, 0}, {t.store(own.data, i, elem), own.prov});
+    data = t.store(data, i, elem);
+  };
+  st.known.forObject(o, [&](Key k, const State::Cell &c) {
+    uint64_t e = k.second >> shift << shift;
+    if (!own) {
+      own = *st.separate.find({o, 0});
+      data = own->data;
+    }
+    if (at != e) {
+      if (at)
+        move();
+      at = e;
+      std::fill(std::begin(bytes), std::end(bytes), nullptr);
+    }
+    bytes[k.second - e] = &c;
   });
+  if (at) {
+    move();
+    st.separate.set({o, 0}, {data, own->prov});
+  }
 }
 
 void Memory::flush(State &st, std::optional<uint64_t> object) {
   if (object) {
+    if (!st.known.hasObject(*object))
+      return;
     flushObject(st, *object);
     st.known.eraseObject(*object);
     return;
   }
+  if (st.known.size() == 0)
+    return;
   std::vector<uint64_t> objs;
   st.known.forEach([&](Key k, const State::Cell &) {
     if (objs.empty() || objs.back() != k.first)
@@ -896,7 +952,7 @@ void Memory::own(State &st, Term p, unsigned bits) {
   if (shift)
     shifts[o] = shift;
   SMTSortRef offsets = s.mkBVSort(ptrBits - shift);
-  std::string n = std::to_string(o) + "#" + std::to_string(fresh);
+  std::string n = std::to_string(o) + "#" + std::to_string(fresh++);
   Term prov = t.bv(IntProvenance, ObjBits);
   State::Cell initial{t.symbol("object#" + n, s.mkArraySort(offsets, s.mkBVSort(bits))),
                       shift ? prov : t.constArray(offsets, prov)};
@@ -925,6 +981,8 @@ void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Fie
 }
 
 Term Memory::fieldPointer(Term p, unsigned bytes) {
+  if (fieldStorage.empty())
+    return p;
   const APInt *id = t.constant(object(p));
   if (!id)
     return p;
@@ -1165,6 +1223,8 @@ CellMap Memory::mergeSeparate(Term c, const State &a, const State &b) {
 }
 
 void Memory::prepare(State &st, Term p) {
+  if (st.known.size() == 0)
+    return;
   Term c, x, y;
   if (key(p) || t.split(p, c, x, y))
     return;
@@ -1300,25 +1360,29 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   // flush's stores for each, and a choice per byte of a large object copied
   // on both sides solved slower than a choice of arrays.
   State a = a0, b = b0;
-  std::set<uint64_t> moved;
+  llvm::SmallDenseSet<uint64_t, 8> moved;
   llvm::DenseMap<uint64_t, size_t> differ;
-  CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *, const State::Cell *) {
+  std::vector<std::tuple<Key, const State::Cell *, const State::Cell *>> diffs;
+  CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *x, const State::Cell *y) {
     if (++differ[k.first] == MaxChoices + 1)
       moved.insert(k.first);
+    diffs.emplace_back(k, x, y);
   });
   // Only the bytes whose cells differ need a choice; the rest stay as a has
   // them. A byte known on one side only reads the other side's arrays, which
   // the flushes below change only at other objects.
   std::vector<std::pair<Key, std::pair<State::Cell, State::Cell>>> sides;
-  CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *x, const State::Cell *y) {
+  for (auto [k, x, y] : diffs) {
     if (moved.count(k.first))
-      return;
+      continue;
     State::Cell xa = x ? *x : readByte(a, ptr(k)), yb = y ? *y : readByte(b, ptr(k));
     if (xa.data != yb.data && (t.arithmetic(xa.data) || t.arithmetic(yb.data)))
       moved.insert(k.first);
     sides.push_back({k, {xa, yb}});
-  });
-  for (uint64_t object : moved) {
+  }
+  llvm::SmallVector<uint64_t, 8> flushed(moved.begin(), moved.end());
+  llvm::sort(flushed); // id order: terms built in another order get other ids
+  for (uint64_t object : flushed) {
     flush(a, object);
     flush(b, object);
   }
@@ -1343,9 +1407,12 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
     // A constant address: the bytes' keys are integers, so no address term
     // is built until a flush needs one. Offsets wrap at the pointer width.
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
-    for (unsigned i = 0; i < n; ++i)
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))),
+    bool hasFields = fieldStorage.count(k->first);
+    for (unsigned i = 0; i < n; ++i) {
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey,
                    {t.extract(bits, 8 * i + 7, 8 * i), prov});
+    }
     if (st.known.size() > MaxKnown)
       flush(st);
     return;
@@ -1444,51 +1511,106 @@ Term Memory::load(State &st, Term p, Type *ty) {
   // their known object IDs via an ite chain instead of flattening into memory.
   if (!key(p)) {
     if (const APInt *id = t.constant(object(p))) {
-      Term off = offset(p);
-      encode::Terms::Known bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
-      if (std::optional<encode::Terms::Range> r = t.range(off, bounds)) {
-        constexpr uint64_t MaxFoldDomain = 16;
-        // Larger uniform domains need no choice tree; bound their byte lookups.
-        constexpr uint64_t MaxFoldBytes = MinSeparate;
-        constexpr uint64_t MaxPtrChoices = 8;
-        uint64_t count = r->lo == r->hi ? 1 : (r->hi - r->lo) / r->stride + 1;
-        if (count >= 1 && (count <= MaxFoldDomain || count <= MaxFoldBytes / n)) {
-          uint64_t objId = id->getZExtValue();
-          bool allKnown = true;
-          for (uint64_t i = 0; i < count && allKnown; ++i) {
-            uint64_t pos = r->lo + i * r->stride;
-            for (unsigned b = 0; b < n; ++b)
-              if (!st.known.find({objId, (pos + b) & mask})) {
+      uint64_t objId = id->getZExtValue();
+      if (st.known.hasObject(objId)) {
+        Term off = offset(p);
+        encode::Terms::Known bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
+        if (std::optional<encode::Terms::Range> r = t.range(off, bounds)) {
+          constexpr uint64_t MaxFoldDomain = 16;
+          // Larger uniform domains need no choice tree; bound their byte lookups.
+          constexpr uint64_t MaxFoldBytes = MinSeparate;
+          constexpr uint64_t MaxPtrChoices = 8;
+          uint64_t count = r->lo == r->hi ? 1 : (r->hi - r->lo) / r->stride + 1;
+          if (count >= 1 && (count <= MaxFoldDomain || count <= MaxFoldBytes / n)) {
+            bool needChoices = ty->isPointerTy() && count <= MaxPtrChoices;
+            auto concatBytes = [&](const SmallVectorImpl<Term> &bs) {
+              Term bits = bs[0];
+              for (unsigned b = 1; b < n; ++b)
+                bits = t.concat(bs[b], bits);
+              return bits;
+            };
+            SmallVector<State::Cell, MaxPtrChoices> choiceCells;
+            SmallVector<SmallVector<Term, 8>, MaxPtrChoices> choiceBytes;
+            if (needChoices) {
+              choiceCells.reserve(count);
+              choiceBytes.reserve(count);
+            }
+            SmallVector<Term, 16> bytes0, cur;
+            bytes0.reserve(n);
+            cur.reserve(n);
+            State::Cell first0;
+            Term bits0;
+            bool allKnown = true, allSame = true;
+            for (uint64_t i = 0; i < count; ++i) {
+              uint64_t pos = r->lo + i * r->stride;
+              const State::Cell *first = st.known.find({objId, pos & mask});
+              if (!first) {
                 allKnown = false;
                 break;
               }
-          }
-          if (allKnown) {
-            SmallVector<std::pair<State::Cell, Term>, 16> raw;
-            raw.reserve(std::min(count, MaxFoldDomain));
-            bool allSame = true;
-            for (uint64_t i = 0; i < count; ++i) {
-              uint64_t pos = r->lo + i * r->stride;
-              State::Cell first = *st.known.find({objId, pos & mask});
-              Term bits = first.data;
-              for (unsigned b = 1; b < n; ++b)
-                bits = t.concat(st.known.find({objId, (pos + b) & mask})->data, bits);
-              if (i > 0 && (bits != raw[0].second ||
-                            (ty->isPointerTy() && first.prov != raw[0].first.prov)))
-                allSame = false;
-              if (!allSame && count > MaxFoldDomain)
+              cur.clear();
+              cur.push_back(first->data);
+              bool bytesMatch = i > 0 && !needChoices && first->data == bytes0[0];
+              for (unsigned b = 1; b < n; ++b) {
+                const State::Cell *c = st.known.find({objId, (pos + b) & mask});
+                if (!c) {
+                  allKnown = false;
+                  break;
+                }
+                cur.push_back(c->data);
+                if (bytesMatch && c->data != bytes0[b])
+                  bytesMatch = false;
+              }
+              if (!allKnown)
                 break;
-              if (i < MaxFoldDomain)
-                raw.emplace_back(first, bits);
+              if (needChoices) {
+                choiceCells.push_back(*first);
+                choiceBytes.emplace_back(cur.begin(), cur.end());
+              } else if (i == 0) {
+                first0 = *first;
+                bytes0 = cur;
+              } else {
+                if (ty->isPointerTy() && first->prov != first0.prov) {
+                  allSame = false;
+                  break;
+                }
+                if (!bytesMatch) {
+                  if (!bits0)
+                    bits0 = concatBytes(bytes0);
+                  if (concatBytes(cur) != bits0) {
+                    allSame = false;
+                    break;
+                  }
+                }
+              }
             }
-            if (allSame)
-              return finishLoad(raw[0].first, raw[0].second);
-            if (ty->isPointerTy() && count <= MaxPtrChoices) {
-              Term res = finishLoad(raw.back().first, raw.back().second);
-              for (uint64_t i = count - 1; i > 0; --i)
-                res = t.ite(t.eq(off, t.bv(r->lo + (i - 1) * r->stride, ptrBits)),
-                            finishLoad(raw[i - 1].first, raw[i - 1].second), res);
-              return res;
+            if (allKnown) {
+              if (!needChoices) {
+                if (allSame) {
+                  if (!bits0)
+                    bits0 = concatBytes(bytes0);
+                  return finishLoad(first0, bits0);
+                }
+              } else {
+                SmallVector<Term, MaxPtrChoices> choiceBits;
+                choiceBits.reserve(count);
+                bits0 = concatBytes(choiceBytes[0]);
+                choiceBits.push_back(bits0);
+                for (uint64_t i = 1; i < count; ++i) {
+                  Term bits = choiceBytes[i] == choiceBytes[0] ? bits0
+                                                               : concatBytes(choiceBytes[i]);
+                  if (bits != bits0 || choiceCells[i].prov != choiceCells[0].prov)
+                    allSame = false;
+                  choiceBits.push_back(bits);
+                }
+                if (allSame)
+                  return finishLoad(choiceCells[0], bits0);
+                Term res = finishLoad(choiceCells.back(), choiceBits.back());
+                for (uint64_t i = count - 1; i > 0; --i)
+                  res = t.ite(t.eq(off, t.bv(r->lo + (i - 1) * r->stride, ptrBits)),
+                              finishLoad(choiceCells[i - 1], choiceBits[i - 1]), res);
+                return res;
+              }
             }
           }
         }
@@ -2062,9 +2184,11 @@ void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
   Term prov = t.bv(IntProvenance, ObjBits);
   if (std::optional<Key> k = key(p)) {
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
+    bool hasFields = fieldStorage.count(k->first);
     State::Cell cell{byte, prov};
     for (uint64_t i = 0; i < n; ++i) {
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))), cell);
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, cell);
       if (st.known.size() > MaxKnown)
         flush(st);
     }
@@ -2485,8 +2609,10 @@ void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term 
   }
   uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
   if (std::optional<Key> k = key(p)) {
+    bool hasFields = fieldStorage.count(k->first);
     for (uint64_t i = 0; i < bytes.size(); ++i) {
-      st.known.set(*key(fieldPointer(ptr({k->first, (k->second + i) & mask}))), bytes[i]);
+      Key byteKey{k->first, (k->second + i) & mask};
+      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, bytes[i]);
       if (st.known.size() > MaxKnown)
         flush(st);
     }

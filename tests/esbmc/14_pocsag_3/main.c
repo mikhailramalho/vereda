@@ -521,7 +521,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/14_pocsag_3
 // Needs: --claim 3
-// RUN: --claim 3 --unwind 42
+// RUN: --claim 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

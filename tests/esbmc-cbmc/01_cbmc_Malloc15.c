@@ -25,5 +25,4 @@ int main(void) {
 	return 0;
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_Malloc15
-// RUN: --unwind 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$

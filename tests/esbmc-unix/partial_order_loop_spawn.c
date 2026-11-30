@@ -21,7 +21,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/partial_order_loop_spawn
 // Needs: --partial-order
-// RUN: --partial-order --unwind 4
+// RUN: --partial-order
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

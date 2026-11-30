@@ -23,7 +23,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/barrier_deadlock_no_check_fail
 // Needs: --deadlock-check
-// RUN: --unwind 2 --deadlock-check
+// RUN: --deadlock-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: Deadlocked state in pthread_barrier_wait

@@ -21,5 +21,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_3815_3
-// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --vla-size-check=false --unwind 3 --no-unwinding-assertions
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --vla-size-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$

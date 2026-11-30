@@ -100,6 +100,15 @@ public:
 
   unsigned pointerBits() const { return ptrBits; }
   size_t objectCount() const { return objects.size(); }
+  // Snapshot of the object table for rolling back suffix-only allocations in
+  // incremental BMC when no layout, bases, or sizes constraints were emitted.
+  struct ObjectMark {
+    size_t objects = 0;
+    uint64_t reserved = 1;
+    bool endBounded = true;
+  };
+  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded}; }
+  void rollbackObjects(const ObjectMark &mark);
   const llvm::DataLayout &layout() const { return dl; }
   camada::SMTSortRef pointerSort();
   encode::Term null();
@@ -424,6 +433,7 @@ private:
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
   unsigned fresh = 0;
+  unsigned nextBase = 1;
   bool trackInit = false;
   encode::Term context;
   bool initialising = false;

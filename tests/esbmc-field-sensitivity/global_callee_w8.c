@@ -34,5 +34,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/field-sensitivity/global_callee_w8
-// RUN: --unwind 201 --solver z3
+// RUN: --solver z3
 // EXPECT: ^VERIFICATION SUCCESSFUL$

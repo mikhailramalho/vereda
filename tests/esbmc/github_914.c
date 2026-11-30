@@ -155,7 +155,7 @@ int ludcmp(int nmax, int n, double eps)
 }
 // Imported from ESBMC regression/esbmc/github_914
 // Needs: --interval-analysis
-// RUN: --interval-analysis --no-unwinding-assertions --unwind 8
+// RUN: --interval-analysis
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

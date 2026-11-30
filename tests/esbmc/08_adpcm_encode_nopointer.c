@@ -147,5 +147,5 @@ void coder(int len)
 
 }
 // Imported from ESBMC regression/esbmc/08_adpcm_encode_nopointer
-// RUN: --unwind 42 --entry coder
+// RUN: --entry coder
 // EXPECT: ^VERIFICATION SUCCESSFUL$

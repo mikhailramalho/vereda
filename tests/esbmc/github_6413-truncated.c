@@ -61,7 +61,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_6413-truncated
 // Needs: --multi-property-interleavings 1
-// RUN: --multi-property --unwind 10 --multi-property-interleavings 1
+// RUN: --multi-property --multi-property-interleavings 1
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^This report is partial: the run stopped before every property reached

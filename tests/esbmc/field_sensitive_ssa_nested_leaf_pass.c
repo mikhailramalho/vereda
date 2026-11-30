@@ -21,7 +21,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/field_sensitive_ssa_nested_leaf_pass
-// RUN: --unwind 3
 // EXPECT: ^Field-sensitive SSA splits 9 struct object\(s\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^Field-sensitive SSA splits 9 struct object\(s\)$

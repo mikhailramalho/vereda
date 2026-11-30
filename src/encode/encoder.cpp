@@ -134,7 +134,15 @@ std::optional<Terms::Bounds> Encoder::known(const Facts &facts, const Term &x) {
 Term Encoder::assuming(Term e) {
   if (!facts.size() || t.constant(e))
     return e;
-  return t.assuming(e, [&](const Term &x) { return known(facts, x); });
+  if (!assumedFacts.same(facts)) {
+    assumedCache.clear();
+    assumedFacts = facts;
+  }
+  if (auto it = assumedCache.find(e.id()); it != assumedCache.end())
+    return it->second;
+  Term r = t.assuming(e, [&](const Term &x) { return known(facts, x); });
+  assumedCache[e.id()] = r;
+  return r;
 }
 
 void Encoder::learn(const Term &cond, Facts &into) {
@@ -545,52 +553,118 @@ bool Encoder::constrained(CallBase &c) {
 Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
   if (!ieee(ty))
     throw Unsupported("type " + describe(ty));
+  mask &= fcAllFlags;
+  if (!mask)
+    return t.boolean(false);
+  if (mask == fcAllFlags)
+    return t.boolean(true);
+  const fltSemantics &sem = *ieee(ty);
+  Term r = t.boolean(false);
   if (useNative(ty)) {
     // The theory has one NaN, so either NaN class means any NaN; the sign
     // of a zero is told by structural equality, which -0 and +0 fail.
-    const fltSemantics &sem = *ieee(ty);
-    Term zero = fromBits(t.bv(APFloat::getZero(sem).bitcastToAPInt()), ty);
-    Term negZero = fromBits(t.bv(APFloat::getZero(sem, true).bitcastToAPInt()), ty);
-    camada::SMTExprRef f = t.solverTerm(x), z = t.solverTerm(zero);
-    Term neg = t.fromSolver(s.mkFPLt(f, z)), pos = t.fromSolver(s.mkFPGt(f, z));
-    Term inf = t.fromSolver(s.mkFPIsInfinite(f)), normal = t.fromSolver(s.mkFPIsNormal(f));
-    Term sub = t.fromSolver(s.mkFPIsSubnormal(f));
-    const std::pair<unsigned, Term> classes[] = {
-        {fcNan, t.fromSolver(s.mkFPIsNaN(f))}, {fcNegInf, t.land(neg, inf)},
-        {fcNegNormal, t.land(neg, normal)}, {fcNegSubnormal, t.land(neg, sub)},
-        {fcNegZero, t.eq(x, negZero)},      {fcPosZero, t.eq(x, zero)},
-        {fcPosSubnormal, t.land(pos, sub)}, {fcPosNormal, t.land(pos, normal)},
-        {fcPosInf, t.land(pos, inf)}};
-    Term r = t.boolean(false);
-    for (auto &[bit, in] : classes)
-      if (mask & bit)
-        r = t.lor(r, in);
+    camada::SMTExprRef f = t.solverTerm(x);
+    Term zero, neg, pos;
+    auto getZero = [&]() -> const Term & {
+      if (!zero)
+        zero = fromBits(t.bv(APFloat::getZero(sem).bitcastToAPInt()), ty);
+      return zero;
+    };
+    auto getNeg = [&]() -> const Term & {
+      if (!neg)
+        neg = t.fromSolver(s.mkFPLt(f, t.solverTerm(getZero())));
+      return neg;
+    };
+    auto getPos = [&]() -> const Term & {
+      if (!pos)
+        pos = t.fromSolver(s.mkFPGt(f, t.solverTerm(getZero())));
+      return pos;
+    };
+    auto addSigned = [&](unsigned negBit, unsigned posBit, auto &&pred) {
+      unsigned bits = mask & (negBit | posBit);
+      if (!bits)
+        return;
+      Term p = pred();
+      if (bits == (negBit | posBit))
+        r = t.lor(r, p);
+      else if (bits == negBit)
+        r = t.lor(r, t.land(getNeg(), p));
+      else
+        r = t.lor(r, t.land(getPos(), p));
+    };
+    if (mask & fcNan)
+      r = t.lor(r, t.fromSolver(s.mkFPIsNaN(f)));
+    addSigned(fcNegInf, fcPosInf, [&] { return t.fromSolver(s.mkFPIsInfinite(f)); });
+    addSigned(fcNegNormal, fcPosNormal, [&] { return t.fromSolver(s.mkFPIsNormal(f)); });
+    addSigned(fcNegSubnormal, fcPosSubnormal, [&] { return t.fromSolver(s.mkFPIsSubnormal(f)); });
+    if (unsigned zeroBits = mask & fcZero) {
+      if (zeroBits == fcZero)
+        r = t.lor(r, t.fromSolver(s.mkFPIsZero(f)));
+      else if (zeroBits == fcNegZero)
+        r = t.lor(r, t.eq(x, fromBits(t.bv(APFloat::getZero(sem, true).bitcastToAPInt()), ty)));
+      else
+        r = t.lor(r, t.eq(x, getZero()));
+    }
     return r;
   }
-  const fltSemantics &sem = *ieee(ty);
   Term b = ty->isX86_FP80Ty() ? fp80ToIEEE79(x) : x;
   unsigned w = b.width(), sig = APFloat::semanticsPrecision(sem) - 1;
-  Term exp = t.extract(b, w - 2, sig), mant = t.extract(b, sig - 1, 0);
-  Term neg = t.eq(t.extract(b, w - 1, w - 1), t.bv(1, 1));
-  Term top = t.eq(exp, t.bvnot(t.bv(0, w - 1 - sig)));
-  Term low = t.eq(exp, t.bv(0, w - 1 - sig));
-  Term noMant = t.eq(mant, t.bv(0, sig));
-  Term nan = t.land(top, t.lnot(noMant));
-  Term quiet = t.eq(t.extract(b, sig - 1, sig - 1), t.bv(1, 1));
-  Term inf = t.land(top, noMant), zero = t.land(low, noMant);
-  Term sub = t.land(low, t.lnot(noMant));
-  Term normal = t.lnot(t.lor(top, low));
-  Term pos = t.lnot(neg);
-  const std::pair<unsigned, Term> classes[] = {
-      {fcSNan, t.land(nan, t.lnot(quiet))}, {fcQNan, t.land(nan, quiet)},
-      {fcNegInf, t.land(neg, inf)},         {fcNegNormal, t.land(neg, normal)},
-      {fcNegSubnormal, t.land(neg, sub)},   {fcNegZero, t.land(neg, zero)},
-      {fcPosZero, t.land(pos, zero)},       {fcPosSubnormal, t.land(pos, sub)},
-      {fcPosNormal, t.land(pos, normal)},   {fcPosInf, t.land(pos, inf)}};
-  Term r = t.boolean(false);
-  for (auto &[bit, in] : classes)
-    if (mask & bit)
-      r = t.lor(r, in);
+  Term exp, top, low, noMant, neg, pos;
+  auto getExp = [&]() -> const Term & {
+    if (!exp)
+      exp = t.extract(b, w - 2, sig);
+    return exp;
+  };
+  auto getTop = [&]() -> const Term & {
+    if (!top)
+      top = t.eq(getExp(), t.bvnot(t.bv(0, w - 1 - sig)));
+    return top;
+  };
+  auto getLow = [&]() -> const Term & {
+    if (!low)
+      low = t.eq(getExp(), t.bv(0, w - 1 - sig));
+    return low;
+  };
+  auto getNoMant = [&]() -> const Term & {
+    if (!noMant)
+      noMant = t.eq(t.extract(b, sig - 1, 0), t.bv(0, sig));
+    return noMant;
+  };
+  auto getNeg = [&]() -> const Term & {
+    if (!neg)
+      neg = t.eq(t.extract(b, w - 1, w - 1), t.bv(1, 1));
+    return neg;
+  };
+  auto getPos = [&]() -> const Term & {
+    if (!pos)
+      pos = t.lnot(getNeg());
+    return pos;
+  };
+  auto addSigned = [&](unsigned negBit, unsigned posBit, auto &&pred) {
+    unsigned bits = mask & (negBit | posBit);
+    if (!bits)
+      return;
+    Term p = pred();
+    if (bits == (negBit | posBit))
+      r = t.lor(r, p);
+    else if (bits == negBit)
+      r = t.lor(r, t.land(getNeg(), p));
+    else
+      r = t.lor(r, t.land(getPos(), p));
+  };
+  if (unsigned nanBits = mask & fcNan) {
+    Term nan = t.land(getTop(), t.lnot(getNoMant()));
+    if (nanBits == fcNan) {
+      r = t.lor(r, nan);
+    } else {
+      Term quiet = t.eq(t.extract(b, sig - 1, sig - 1), t.bv(1, 1));
+      r = t.lor(r, t.land(nan, nanBits == fcQNan ? quiet : t.lnot(quiet)));
+    }
+  }
+  addSigned(fcNegInf, fcPosInf, [&] { return t.land(getTop(), getNoMant()); });
+  addSigned(fcNegNormal, fcPosNormal, [&] { return t.lnot(t.lor(getTop(), getLow())); });
+  addSigned(fcNegSubnormal, fcPosSubnormal, [&] { return t.land(getLow(), t.lnot(getNoMant())); });
+  addSigned(fcNegZero, fcPosZero, [&] { return t.land(getLow(), getNoMant()); });
   return r;
 }
 
@@ -888,9 +962,6 @@ void Encoder::encode(Instruction &inst) {
     case CmpInst::ICMP_SLE: r = t.sle(a, b); break;
     default: throw Unsupported("predicate " + std::string(cmp->getPredicateName(cmp->getPredicate())));
     }
-    // The path's bounds settle it here; the term itself stays as it is
-    // for other paths.
-    r = assuming(r);
   } else if (auto *sel = dyn_cast<SelectInst>(&inst)) {
     r = t.ite(value(sel->getCondition()), value(sel->getTrueValue()),
                 value(sel->getFalseValue()));

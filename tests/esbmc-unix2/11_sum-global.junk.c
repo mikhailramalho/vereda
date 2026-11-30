@@ -47,7 +47,6 @@ int main() {
   assert(g1+g2 <= 2*g);
 }
 // Imported from ESBMC regression/esbmc-unix2/11_sum-global.junk
-// RUN: --unwind 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

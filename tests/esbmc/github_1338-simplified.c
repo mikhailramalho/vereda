@@ -106,5 +106,4 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1338-simplified
-// RUN: --unwind 4
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -246,8 +246,8 @@ public:
   // The values a term of at most 64 bits may take: lo + stride * i for
   // i = 0, 1, ... up to hi, with no wrap past its width (a strided
   // interval, as in value-set analysis). Known for constants, symbols given
-  // a bound, and add, sub, mul, logical shifts, extension, extract and
-  // concat of those, as offsets are built; null for anything else.
+  // a bound, and add, sub, mul, logical shifts, extension, extract, concat
+  // and ite of those, as offsets are built; null for anything else.
   // Comparisons fold by them.
   struct Range {
     uint64_t lo, hi, stride;
@@ -351,6 +351,11 @@ private:
   void memoInsert(uint32_t idx, uint32_t h);
 
   const Node *node(const Ref &e) const;
+  // Constant result of extract(e, hi, lo), or null without building terms.
+  // It must fold exactly where extract folds to a constant: the same rules,
+  // in the same order (extract's lift applies only to an ite with constant
+  // arms, which the Ite case here covers). A rule added to one goes into both.
+  Ref extractConst(const Ref &e, unsigned hi, unsigned lo);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
   // Whether c (1) or its negation (-1) is a conjunct of g, found going up
@@ -445,9 +450,10 @@ private:
   // sign) gives them (1), for none (0), or neither (-1).
   int order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known = {});
   // The least and greatest value of e as signed numbers: from its range
-  // when that does not cross the sign bit, the bounds known gives it, and
-  // the operand it sign-extends; null when there are none (a path no
-  // execution takes) or e is wider than 64 bits.
+  // when that does not cross the sign bit, the bounds known gives it, the
+  // operand it sign-extends, and the least and greatest of an ite's arms';
+  // null when there are none (a path no execution takes) or e is wider
+  // than 64 bits.
   std::optional<std::pair<int64_t, int64_t>> srange(const Ref &e, Known known);
   // The range of n, a term of width bits, from its operands' (range's work).
   std::optional<Range> shape(const Node &n, unsigned width, Known known);

@@ -18,7 +18,7 @@ int main()
    func2();
 }
 // Imported from ESBMC regression/esbmc/github_1890_3
-// RUN: --multi-property --no-unwinding-assertions --unwind 3
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \bdivision by zero\b
 // Vereda: unmet EXPECT: \bdivision by zero\b

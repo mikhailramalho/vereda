@@ -41,7 +41,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/k_path_cov_12_spanning_set
 // Needs: --k-path-coverage=3
-// RUN: --k-path-coverage=3 --unwind 2 --no-unwinding-assertions
+// RUN: --k-path-coverage=3
 // MODE: FUTURE
 // EXPECT: ^k-Path Witnesses : 14$
 // EXPECT: ^Spanning Set : 8$

@@ -21,7 +21,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/github_2072_2
 // Needs: --condition-coverage-claims --no-cov-asserts
-// RUN: --condition-coverage-claims --no-cov-asserts --unwind 10
+// RUN: --condition-coverage-claims --no-cov-asserts
 // MODE: FUTURE
 // EXPECT: ^Short Circuited Conditions:  2
 // EXPECT: ^COVERAGE ANALYSIS COMPLETE$

@@ -34,7 +34,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/cwe_deadlock
 // Needs: --context-bound 3 --deadlock-check
-// RUN: --unwind 3 --context-bound 3 --deadlock-check
+// RUN: --context-bound 3 --deadlock-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  Deadlocked state in pthread_mutex_lock$

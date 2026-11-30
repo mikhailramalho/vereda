@@ -2173,7 +2173,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (floatCastOverflowCheck)
     checkFloatCasts(*module);
   tagDeclaredAllocas(*module);
-  if (Error e = runPipeline(*module, "function(mem2reg,sroa)"))
+  // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
+  // as llvm.expect, which the walker does not know.
+  if (Error e = runPipeline(*module, "function(lower-expect,mem2reg,sroa)"))
     return std::move(e);
   lowerCalls(*module); // before InstCombine, which folds tests of constants
   libmToIntrinsics(*module);

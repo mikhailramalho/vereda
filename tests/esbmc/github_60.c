@@ -139,7 +139,6 @@ int main(int argc, char *argv[]){
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_60
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: !overflow
 // Vereda: unmet EXPECT: !overflow

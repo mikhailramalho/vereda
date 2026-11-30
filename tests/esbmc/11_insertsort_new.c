@@ -85,5 +85,4 @@ int main()
 
 	
 // Imported from ESBMC regression/esbmc/11_insertsort_new
-// RUN: --unwind 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$

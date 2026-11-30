@@ -19,7 +19,18 @@ LINEMARKER = re.compile(rb"^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+\b.*$", re.MULTILI
 IR_EXTS = (".ll", ".bc")
 
 CLANG_FLAGS = [
-    "-g", "-O0", "-emit-llvm", "-c",
+    "-g", "-emit-llvm", "-c",
+    # -O1's front end with no LLVM passes: unlike -O0, clang then emits the
+    # body of an inline-only definition (C11 6.7.4p7: `inline` without
+    # `extern`, or glibc's gnu_inline) as available_externally, instead of
+    # leaving a call to a function with no body. The other flags undo the
+    # rest of what -O1 changes in the front end, so that the IR is -O0's
+    # but for llvm.expect, which the binary lowers.
+    "-O1", "-Xclang", "-disable-llvm-passes", "-Xclang", "-disable-lifetime-markers",
+    "-fno-strict-aliasing", "-U__OPTIMIZE__", "-D__NO_INLINE__",
+    # Optimizing, clang shares one trap per sanitizer check kind in a function,
+    # which loses each check's line.
+    "-fno-sanitize-merge",
     # C11 lets the compiler assume loops without side effects terminate;
     # clang would mark them mustprogress and the binary rejects that.
     "-fno-finite-loops",

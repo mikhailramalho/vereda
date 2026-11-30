@@ -27,5 +27,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memset_inf_array
-// RUN: --unwind 8
 // EXPECT: ^VERIFICATION SUCCESSFUL$

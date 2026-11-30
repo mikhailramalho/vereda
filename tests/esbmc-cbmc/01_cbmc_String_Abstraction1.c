@@ -16,5 +16,4 @@ int main()
   assert(strlen(p)==2);
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_String_Abstraction1
-// RUN: --unwind 101
 // EXPECT: ^VERIFICATION SUCCESSFUL$

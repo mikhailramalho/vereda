@@ -473,7 +473,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/16_adpcm
 // Needs: --no-library
-// RUN: --unwind 100 --no-library
+// RUN: --no-library
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

@@ -28,7 +28,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/getenv
 // Needs: --memory-leak-check
-// RUN: --memory-leak-check --unwind 22
+// RUN: --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

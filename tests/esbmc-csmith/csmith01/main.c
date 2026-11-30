@@ -2714,8 +2714,8 @@ FYI: the random generator makes assumptions about the integer size. See platform
 ********************* end of statistics **********************/
 
 // Imported from ESBMC regression/csmith/csmith01
-// Needs: --no-standard-checks --partial-loops --all-claims
-// RUN: --no-standard-checks --partial-loops --all-claims --unwind 1
+// Needs: --no-standard-checks --all-claims
+// RUN: --no-standard-checks --all-claims
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
 // Vereda: verdict none

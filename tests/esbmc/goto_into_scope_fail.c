@@ -18,7 +18,6 @@ int main()
   assert(r == 5);
 }
 // Imported from ESBMC regression/esbmc/goto_into_scope_fail
-// RUN: --unwind 3 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

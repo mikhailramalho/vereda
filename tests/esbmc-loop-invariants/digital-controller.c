@@ -62,6 +62,6 @@ int main()
 // Imported from ESBMC regression/loop-invariants/digital-controller
 // Needs: __ESBMC_loop_invariant
 // Needs: --loop-invariant-check
-// RUN: --loop-invariant-check --unwind 10
+// RUN: --loop-invariant-check
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$

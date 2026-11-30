@@ -23,5 +23,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memcpy_symbolic_length
-// RUN: --unwind 20
 // EXPECT: ^VERIFICATION SUCCESSFUL$
