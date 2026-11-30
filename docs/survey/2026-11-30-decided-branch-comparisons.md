@@ -70,3 +70,10 @@ query overhead.
 This is a classification, not a complete census: the sample is small,
 instrumented, and stopped at 60 s per task. No performance or total-reach
 claim is made.
+
+## Validation
+
+The existing Vereda suite passed all 1,113 registered tests with one expected
+skip (`lib_sprintf_overflow`), in 81.51 s on cores 40–79 with eight jobs.
+The two new delayed-branch regression tests passed separately after
+reconfiguration. No runtime speedup is claimed from the instrumented sweep.
