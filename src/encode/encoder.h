@@ -58,7 +58,8 @@ public:
 
   camada::SMTSortRef sort(llvm::Type *ty);
   // What the path being walked knows of a term from its assumptions and
-  // branches: a term it equals (Terms::equalities), a bitvector constant or
+  // branches: a Boolean condition's truth value, a term it equals
+  // (Terms::equalities), a bitvector constant or
   // a leaf such as a symbol, which value() returns in its place so that
   // what is built from it folds, and bounds (Terms::narrow), by which a
   // comparison of it folds as it is encoded. A term equal to a leaf keeps

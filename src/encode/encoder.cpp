@@ -140,7 +140,17 @@ Term Encoder::assuming(Term e) {
   }
   if (auto it = assumedCache.find(e.id()); it != assumedCache.end())
     return it->second;
-  Term r = t.assuming(e, [&](const Term &x) { return known(facts, x); });
+  // Boolean facts fold Boolean values only (branch and check conditions):
+  // inside data, a pointer chosen by a guard the path knows, they would make
+  // each path store different terms, and a join then keeps every byte as a
+  // choice where both sides stored the same one (github_1069 went from 0.4
+  // to 3.3 GB by bound 25).
+  auto truth = [&](const Term &x) {
+    Term v = root(facts, x);
+    return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
+  };
+  Term r = e.isBool() ? t.assuming(e, [&](const Term &x) { return known(facts, x); }, 256, truth)
+                      : t.assuming(e, [&](const Term &x) { return known(facts, x); });
   assumedCache[e.id()] = r;
   return r;
 }
@@ -185,6 +195,10 @@ void Encoder::learn(const Term &cond, Facts &into) {
              if (Term r = root(into, x); !t.constant(r))
                into.set(key(r), {Term(), b});
            });
+  t.truths(cond, true, [&](const Term &x, bool holds) {
+    if (x.isBool() && !t.constant(x))
+      into.set(key(x), {t.boolean(holds), std::nullopt});
+  });
 }
 
 std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
