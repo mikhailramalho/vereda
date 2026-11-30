@@ -168,7 +168,10 @@ bool Terms::entails(const Ref &guard, const Ref &lit, unsigned depth, unsigned &
 
 void Terms::equalities(const Ref &cond, bool holds,
                        llvm::function_ref<void(const Ref &, const Ref &)> f) {
-  literals(cond, holds, [&](const Node &n, bool h) {
+  literals(cond, holds, [&](const Ref &lit, bool h) {
+    const Node *p = node(lit);
+    if (!p) return;
+    const Node &n = *p;
     if (n.op != Op::Eq || !h || !n.a.isBV())
       return;
     Ref x = n.a, c = n.b;
@@ -191,6 +194,15 @@ void Terms::equalities(const Ref &cond, bool holds,
   });
 }
 
+void Terms::truths(const Ref &cond, bool holds,
+                   llvm::function_ref<void(const Ref &, bool)> f) const {
+  f(cond, holds);
+  literals(cond, holds, [&](const Ref &lit, bool h) {
+    if (lit != cond)
+      f(lit, h);
+  });
+}
+
 bool Terms::within(const Ref &e, unsigned cap) const {
   llvm::SmallVector<Ref, 16> work{e};
   llvm::DenseSet<const void *> seen;
@@ -209,7 +221,7 @@ bool Terms::within(const Ref &e, unsigned cap) const {
 }
 
 void Terms::literals(const Ref &cond, bool holds,
-                     llvm::function_ref<void(const Node &, bool)> f) const {
+                     llvm::function_ref<void(const Ref &, bool)> f) const {
   // Breadth first, each term with each sign once: a subterm shared by
   // several paths costs one node of the budget, and the sides of an and
   // share the budget instead of the left one using it all.
@@ -224,9 +236,11 @@ void Terms::literals(const Ref &cond, bool holds,
   for (size_t i = 0; i < queue.size() && budget; ++i) {
     auto [x, h] = queue[i];
     const Node *n = node(x);
-    if (!n)
-      continue;
     --budget;
+    if (!n) {
+      f(x, h);
+      continue;
+    }
     switch (n->op) {
     case Op::Not: push(n->a, !h); break;
     case Op::And:
@@ -234,7 +248,8 @@ void Terms::literals(const Ref &cond, bool holds,
       if ((n->op == Op::And) == h) { // both sides hold, or both fail
         push(n->a, h);
         push(n->b, h);
-      }
+      } else
+        f(x, h);
       break;
     case Op::Ite: // a Bool ite with a constant arm: a && b, a || b
       if (constant(n->b) && constant(n->b)->isZero() == h) {
@@ -243,9 +258,10 @@ void Terms::literals(const Ref &cond, bool holds,
       } else if (constant(n->c) && constant(n->c)->isZero() == h) {
         push(n->a, true);
         push(n->b, h);
-      }
+      } else
+        f(x, h);
       break;
-    default: f(*n, h); break;
+    default: f(x, h); break;
     }
   }
 }
@@ -1502,7 +1518,10 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     }
     update(a, ba, na);
   };
-  literals(cond, holds, [&](const Node &n, bool h) {
+  literals(cond, holds, [&](const Ref &lit, bool h) {
+    const Node *p = node(lit);
+    if (!p) return;
+    const Node &n = *p;
     bool sign = n.op == Op::Slt || n.op == Op::Sle;
     if ((!sign && n.op != Op::Ult && n.op != Op::Ule && n.op != Op::Eq) || !n.a.isBV() ||
         n.a.width() > 64)
@@ -1555,16 +1574,25 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
 }
 
 Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
-                   unsigned &budget) {
-  const Node *n = node(x);
-  if (!n || !budget)
+                   unsigned &budget, KnownBool truth) {
+  if (!budget)
     return x;
   if (auto it = memo.find(x.id()); it != memo.end())
     return it->second;
+  if (truth && x.isBool() && !constant(x))
+    if (int d = truth(x); d >= 0) {
+      --budget;
+      Ref r = boolean(d);
+      memo[x.id()] = r;
+      return r;
+    }
+  const Node *n = node(x);
+  if (!n)
+    return x;
   --budget;
   // Operands in order, so that what the budget reaches does not depend on
   // the compiler.
-  auto go = [&](const Ref &e) { return assumed(e, known, memo, budget); };
+  auto go = [&](const Ref &e) { return assumed(e, known, memo, budget, truth); };
   auto go2 = [&](const Ref &e, const Ref &f) {
     Ref first = go(e);
     return std::make_pair(first, go(f));
@@ -1670,12 +1698,12 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
   return r;
 }
 
-Ref Terms::assuming(const Ref &e, Known known, unsigned budget) {
+Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth) {
   llvm::DenseMap<const void *, Ref> memo;
   clearScratch(); // known stays as it is through the walk
   bool outer = inAssuming;
   inAssuming = true;
-  Ref r = assumed(e, known, memo, budget);
+  Ref r = assumed(e, known, memo, budget, truth);
   inAssuming = outer;
   return r;
 }
