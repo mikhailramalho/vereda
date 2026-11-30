@@ -75,6 +75,36 @@ int main() {
   Term mixed = t.ite(p, unknown, t.bv(8640, 32));
   check(t.slt(mixed, t.bv(8513, 32)), p, t.boolean(true));
 
+  // Equal terms share exclusions learned before the equality, on either
+  // root and across a later equality in the chain.
+  Term a = t.symbol("a", (*solver)->mkBVSort(32));
+  Term b = t.symbol("b", (*solver)->mkBVSort(32));
+  Term c = t.symbol("c", (*solver)->mkBVSort(32));
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(a, t.bv(5, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(b, t.bv(6, 32))), enc.facts);
+  enc.learn(t.eq(a, b), enc.facts);
+  enc.learn(t.eq(b, c), enc.facts);
+  Term assumptions = t.land(t.land(t.lnot(t.eq(a, t.bv(5, 32))),
+                                   t.lnot(t.eq(b, t.bv(6, 32)))),
+                            t.land(t.eq(a, b), t.eq(b, c)));
+  for (Term x : {a, b, c})
+    for (unsigned n : {5, 6}) {
+      Term eq = t.eq(x, t.bv(n, 32));
+      assert(t.isFalse(enc.assuming(eq)));
+      assert((*solver)->checkSatAssuming({t.solverTerm(assumptions), t.solverTerm(eq)}) ==
+             camada::CheckResult::UNSAT);
+    }
+  enc.facts = {};
+  Term sumA = t.add(a, t.bv(7, 32)), sumB = t.add(b, t.bv(3, 32));
+  enc.learn(t.lnot(t.eq(sumA, t.bv(5, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(sumB, t.bv(6, 32))), enc.facts);
+  enc.learn(t.eq(sumA, sumB), enc.facts);
+  for (Term x : {sumA, sumB})
+    for (unsigned n : {5, 6})
+      assert(t.isFalse(enc.assuming(t.eq(x, t.bv(n, 32)))));
+  enc.facts = {};
+
   enc.learn(p, enc.facts);
   auto parent = enc.facts;
   enc.learn(q, enc.facts);

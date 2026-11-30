@@ -1572,6 +1572,16 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   }
 }
 
+Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
+  Bounds both{std::max(a.ulo, b.ulo), std::min(a.uhi, b.uhi),
+              std::max(a.slo, b.slo), std::min(a.shi, b.shi)};
+  for (const Bounds *bound : {&a, &b})
+    for (uint64_t v : bound->excluded)
+      if (both.excluded.size() < MaxExcluded && !llvm::is_contained(both.excluded, v))
+        both.excluded.push_back(v);
+  return both;
+}
+
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set) {
   // e's bounds under known as they are now.
@@ -1656,8 +1666,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     if (n.op == Op::Eq) {
       Bounds ba = now(n.a), bb = now(n.b);
       if (h) { // a = b: each is within the other's bounds
-        Bounds both{std::max(ba.ulo, bb.ulo), std::min(ba.uhi, bb.uhi),
-                    std::max(ba.slo, bb.slo), std::min(ba.shi, bb.shi)};
+        Bounds both = intersect(ba, bb);
         update(n.a, ba, both);
         update(n.b, bb, both);
         return;

@@ -119,3 +119,19 @@ from one check to zero; its feasible counterpart still fails. The full
 1,116-test Vereda suite has zero failures and the expected sprintf skip
 (77.50 s). The diagnostic probe's plain equality count went from 288 to 90;
 counts remain dependent on progress under the 10 s limit.
+
+## Exclusions across equalities
+
+The finite-set probe exposed an independent fact-loss bug. Both the
+encoder's equality-root merge and the term builder's equality narrowing
+intersected only interval endpoints, discarding previously learned
+exclusions. Learning `x != 5`, `y != 6`, then `x == y` therefore forgot both
+holes, even without a CFG join. Bounds intersection now unions the two
+exclusion sets, retaining the existing cap of eight. Both callers use the
+same intersection helper.
+
+A new unit test failed before this change and passes after it. It covers
+exclusions on both equality roots, a three-term equality chain, and two
+non-leaf sums (the narrowing-only route). The C reproducer changes from
+one check to zero, and its feasible counterpart still reports FAILED.
+The focused unit and source tests pass.

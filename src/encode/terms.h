@@ -244,6 +244,8 @@ public:
     bool operator==(const Bounds &) const = default;
   };
   static constexpr unsigned MaxExcluded = 8;
+  // What two simultaneous bounds require, including their excluded values.
+  static Bounds intersect(const Bounds &a, const Bounds &b);
   // The bounds a path knows a term by, if any (encoder.h keeps them).
   using Known = llvm::function_ref<std::optional<Bounds>(const Ref &)>;
   // A path's Boolean value: 0 or 1 when known, -1 otherwise.

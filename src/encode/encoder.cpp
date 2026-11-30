@@ -181,8 +181,7 @@ void Encoder::learn(const Term &cond, Facts &into) {
     if (!b) {
       b = a;
     } else if (a) {
-      Terms::Bounds both{std::max(a->ulo, b->ulo), std::min(a->uhi, b->uhi),
-                         std::max(a->slo, b->slo), std::min(a->shi, b->shi)};
+      Terms::Bounds both = Terms::intersect(*a, *b);
       if (both.ulo <= both.uhi && both.slo <= both.shi)
         b = both;
     }
