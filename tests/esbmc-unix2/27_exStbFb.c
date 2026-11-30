@@ -4448,4 +4448,7 @@ for(counter=0; counter<argc; counter++)
 }
 // Imported from ESBMC regression/esbmc-unix2/27_exStbFb
 // EXPECT: ^VERIFICATION FAILED$
-// Without a bound it fails: ESBMC (incremental BMC and k-induction) and Vereda find a bug past the imported bound.
+// MODE: KNOWNBUG
+// Without a bound ESBMC finds a NULL argv entry in strcmp, which its argv model allows and C does not;
+// Vereda found a write to a string constant through an mmap pointer only because a choice hid the
+// pointer's object (#613). Whether a real bug is reachable is #625.
