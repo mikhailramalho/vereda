@@ -11,8 +11,10 @@
 // bit-vector encoded float, which propagates NaN payloads as hardware does.
 // Operations round to nearest, ties to even, as C does by default, and on
 // constant operands fold with APFloat under the same rounding, so a value
-// computed from constants alone is a constant; a NaN result does not fold,
-// since its bits are the encoding's. A vector of integers, pointers or
+// computed from constants alone is a constant. A NaN result folds natively
+// to a NaN known as one, so that comparisons and operations on it fold too,
+// while its bits stay any NaN's; with fp2bv (and for x86_fp80) it does not
+// fold, since its bits are the encoding's. A vector of integers, pointers or
 // floats is one bitvector with element 0 in the low bits, as memory lays it
 // out (an i1 element is one bit), and a bitcast to or from one keeps the
 // bits; the scalarizer leaves vectors only where they cross calls.
@@ -261,6 +263,11 @@ private:
   camada::SMTExprRef rm(camada::RM mode, llvm::Type *ty);
   // The rounding a constrained intrinsic's argument names, for ty.
   camada::SMTExprRef roundingFor(std::optional<llvm::RoundingMode> mode, llvm::Type *ty);
+  // The same rounding when it is known: a static one, or dynamic with
+  // __vereda_rounding unset or a constant.
+  std::optional<llvm::RoundingMode> knownRounding(std::optional<llvm::RoundingMode> mode);
+  // v rounded to an integral value in mode, folded when v and the mode are known.
+  Term integral(const llvm::Value *v, std::optional<llvm::RoundingMode> mode);
   bool constrained(llvm::CallBase &c);
   Term fcmp(llvm::CmpInst::Predicate p, const llvm::Value *a, const llvm::Value *b);
   // Whether the float with these bits is in one of the classes of mask, as
@@ -270,10 +277,13 @@ private:
   // v's value when its term is a constant float of an IEEE format.
   std::optional<llvm::APFloat> constFloat(const llvm::Value *v);
   // The constant float f as a value of type ty, and the same for the result
-  // of an operation on constants, except null for a NaN, whose bits are the
-  // encoding's (any NaN natively, the hardware's with fp2bv).
+  // of an operation on constants, except null for a NaN outside the solver's
+  // theory, whose bits are the hardware's (fp2bv, x86_fp80).
   Term floatValue(const llvm::APFloat &f, llvm::Type *ty);
   Term folded(const llvm::APFloat &r, llvm::Type *ty);
+  // Records that x, a float of type ty in the solver's theory, is a NaN, so
+  // that constFloat gives one for it; toBits still gives it any NaN's bits.
+  void knownNaN(const Term &x, llvm::Type *ty);
 
   Terms &t;
   camada::SMTSolver &s;
@@ -287,7 +297,8 @@ private:
   size_t prefixCursor = 0;
   bool checkpointActive = false;
   // In the solver's theory, one term per constant float, keyed by its bits
-  // (so -0 and +0 stay apart), and the bits of each such term.
+  // (so -0 and +0 stay apart), and the bits of each such term; for a NaN
+  // they say only that it is one (knownNaN), since toBits gives any NaN's.
   llvm::DenseMap<std::pair<const llvm::fltSemantics *, llvm::APInt>, Term> floatTerms;
   llvm::DenseMap<const void *, llvm::APInt> floatBits; // by Term id
   // The floating-point term a bit-vector from toBits() came from, keyed by
