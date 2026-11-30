@@ -1,6 +1,7 @@
 // A memmove of a nondet size onto an overlapping range reads every source
 // byte before writing: a[4] gets the old a[2], both byte by byte (a small
-// object) and in the lambda (a large one, the size unbounded).
+// object) and in the lambda (a large one). The sizes are constrained to
+// stay within their objects so the bounds check of issue #463 passes.
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <string.h>
 extern unsigned __VERIFIER_nondet_uint(void);
@@ -20,6 +21,7 @@ int main(void) {
 
   big[0] = 1, big[1] = 2, big[2] = 3;
   unsigned m = __VERIFIER_nondet_uint();
+  __VERIFIER_assume(m <= 2046);
   memmove(big + 2, big, m);
   __VERIFIER_assert(m < 3 || big[4] == 3);
   __VERIFIER_assert(m < 1 || big[2] == 1);

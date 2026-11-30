@@ -9,6 +9,7 @@ char big[4096], other[4096];
 
 int main(void) {
   unsigned n = __VERIFIER_nondet_uint();
+  __VERIFIER_assume(n <= 4096);
   big[5] = 7;
   big[4000] = 9;
   other[0] = 3;
