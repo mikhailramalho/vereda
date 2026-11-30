@@ -465,34 +465,42 @@ Term Encoder::folded(const APFloat &r, Type *ty) {
 
 static bool isNaN(const std::optional<APFloat> &c) { return c && c->isNaN(); }
 
-// x87 gives an operation with one NaN operand that NaN with its quiet bit
-// (62) set, sign and payload kept, as camada's bit-vector encoding does. It
-// gives an invalid operation the negative default NaN and two NaNs the one
-// with the larger significand, where the encoding gives a positive NaN and
-// the first operand, and it rejects a non-canonical operand (bit 63, the
-// integer bit, not set exactly when the exponent is nonzero), so those do
-// not fold.
-Term Encoder::x87NaN(Type *ty, std::initializer_list<const Value *> ops) {
+// Whether x, an x86_fp80 value with its integer bit set, is a NaN.
+static Term fp80NaN(Terms &t, const Term &x) {
+  return t.land(t.eq(t.extract(x, 78, 64), t.bv(0x7fff, 15)),
+                t.lnot(t.eq(t.extract(x, 62, 0), t.bv(0, 63))));
+}
+
+// x87's rules, as measured on hardware (#605): an operand that is not
+// canonical (exponent nonzero, integer bit clear: a pseudo-NaN,
+// pseudo-infinity or unnormal) makes the operation invalid; one NaN operand
+// gives that NaN quieted (bit 62 set), sign and payload kept, on either
+// side; of two NaNs, a quiet one wins over a signalling one, then the
+// larger significand, then the positive one; an invalid operation gives the
+// negative default NaN FFFF C000000000000000.
+Term Encoder::x87NaN(Term a, Term b) {
+  auto invalid = [&](const Term &x) {
+    return t.land(t.lnot(t.eq(t.extract(x, 78, 64), t.bv(0, 15))),
+                  t.eq(t.extract(x, 63, 63), t.bv(0, 1)));
+  };
+  Term quiet = t.bv(APInt::getOneBitSet(80, 62));
+  Term qa = t.bvor(a, quiet), qb = t.bvor(b, quiet);
+  Term sigA = t.extract(qa, 63, 0), sigB = t.extract(qb, 63, 0);
+  Term quietA = t.extract(a, 62, 62), quietB = t.extract(b, 62, 62);
+  Term takeA = t.ite(t.eq(quietA, quietB),
+                     t.ite(t.eq(sigA, sigB), t.eq(t.extract(a, 79, 79), t.bv(0, 1)),
+                           t.ugt(sigA, sigB)),
+                     t.eq(quietA, t.bv(1, 1)));
+  Term def = t.bv(APInt::getHighBitsSet(80, 18));
+  return t.ite(t.lor(invalid(a), invalid(b)), def,
+               t.ite(fp80NaN(t, a), t.ite(fp80NaN(t, b), t.ite(takeA, qa, qb), qa),
+                     t.ite(fp80NaN(t, b), qb, def)));
+}
+
+Term Encoder::x87(Term r, Term a, Term b, Type *ty) {
   if (!ty->isX86_FP80Ty())
-    return Term();
-  std::optional<APInt> nan;
-  for (const Value *v : ops) {
-    const APInt *c = t.constant(value(v));
-    if (!c)
-      return Term();
-    uint64_t exp = c->extractBitsAsZExtValue(15, 64);
-    if ((*c)[63] != (exp != 0))
-      return Term();
-    if (exp == 0x7fff && !c->extractBits(63, 0).isZero()) {
-      if (nan)
-        return Term();
-      nan = *c;
-    }
-  }
-  if (!nan)
-    return Term();
-  nan->setBit(62);
-  return t.bv(*nan);
+    return r;
+  return t.ite(fp80NaN(t, r), x87NaN(a, b), r);
 }
 
 void Encoder::knownNaN(const Term &x, Type *ty) {
@@ -552,16 +560,17 @@ std::optional<RoundingMode> Encoder::knownRounding(std::optional<RoundingMode> m
 
 Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   Type *ty = v->getType();
-  if (Term r = x87NaN(ty, {v}))
-    return r;
+  Term x = value(v);
   if (auto c = constFloat(v)) {
+    if (c->isNaN() && ty->isX86_FP80Ty())
+      return x87NaN(x, x);
     if (std::optional<RoundingMode> known = knownRounding(mode)) {
       c->roundToIntegral(*known);
       if (Term r = folded(*c, ty))
         return r;
     }
   }
-  return bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty);
+  return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
 }
 
 // An llvm.experimental.constrained intrinsic, as clang emits each
@@ -579,16 +588,20 @@ bool Encoder::constrained(CallBase &c) {
   Term r;
   switch (op->getIntrinsicID()) {
   case Intrinsic::experimental_constrained_fadd:
-    r = bits(s.mkFPAdd(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = x87(bits(s.mkFPAdd(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
+            ty);
     break;
   case Intrinsic::experimental_constrained_fsub:
-    r = bits(s.mkFPSub(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = x87(bits(s.mkFPSub(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
+            ty);
     break;
   case Intrinsic::experimental_constrained_fmul:
-    r = bits(s.mkFPMul(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = x87(bits(s.mkFPMul(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
+            ty);
     break;
   case Intrinsic::experimental_constrained_fdiv:
-    r = bits(s.mkFPDiv(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = x87(bits(s.mkFPDiv(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
+            ty);
     break;
   case Intrinsic::experimental_constrained_frem: // exact, as fmod
     r = binary(Instruction::FRem, arg(0), arg(1));
@@ -598,7 +611,7 @@ bool Encoder::constrained(CallBase &c) {
     r = bits(s.mkFPFMA(fp(arg(0)), fp(arg(1)), fp(arg(2)), mode()), ty);
     break;
   case Intrinsic::experimental_constrained_sqrt:
-    r = bits(s.mkFPSqrt(fp(arg(0)), mode()), ty);
+    r = x87(bits(s.mkFPSqrt(fp(arg(0)), mode()), ty), value(arg(0)), value(arg(0)), ty);
     break;
   case Intrinsic::experimental_constrained_rint:
   case Intrinsic::experimental_constrained_nearbyint:
@@ -970,19 +983,18 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
       }
       if (Term r = folded(*x, ty))
         return r;
-      // camada's fp.sub flips the sign of a NaN subtrahend, which x87 keeps.
-      if (opcode != Instruction::FSub || !y->isNaN())
-        if (Term r = x87NaN(ty, {lhs, rhs}))
-          return r;
+      if (ty->isX86_FP80Ty())
+        return x87NaN(value(lhs), value(rhs));
     } else if (useNative(ty) && (isNaN(x) || isNaN(y))) { // NaN in, NaN out
       return folded(x ? *x : *y, ty);
     }
     camada::SMTExprRef a = fp(lhs), b = fp(rhs), even = rm(camada::RM::ROUND_TO_EVEN, ty);
+    Term result;
     switch (opcode) {
-    case Instruction::FAdd: return bits(s.mkFPAdd(a, b, even), ty);
-    case Instruction::FSub: return bits(s.mkFPSub(a, b, even), ty);
-    case Instruction::FMul: return bits(s.mkFPMul(a, b, even), ty);
-    case Instruction::FDiv: return bits(s.mkFPDiv(a, b, even), ty);
+    case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, even), ty); break;
+    case Instruction::FSub: result = bits(s.mkFPSub(a, b, even), ty); break;
+    case Instruction::FMul: result = bits(s.mkFPMul(a, b, even), ty); break;
+    case Instruction::FDiv: result = bits(s.mkFPDiv(a, b, even), ty); break;
     case Instruction::FRem: {
       // fp.rem is IEEE remainder, whose quotient rounds to nearest; frem is
       // C's fmod, whose quotient truncates. They differ where the remainder
@@ -1006,10 +1018,12 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
           s.mkAnd(s.mkNot(s.mkFPIsZero(r)), s.mkXor(xNeg, s.mkFPLt(r, zero)));
       camada::SMTExprRef res =
           s.mkIte(fix, s.mkIte(xNeg, s.mkFPSub(r, absY, e), s.mkFPAdd(r, absY, e)), r);
-      return bv ? fromBVFloat(res, ty) : bits(res, ty);
+      result = bv ? fromBVFloat(res, ty) : bits(res, ty);
+      break;
     }
     default: throw Unsupported(std::string("instruction ") + Instruction::getOpcodeName(opcode));
     }
+    return x87(result, value(lhs), value(rhs), ty);
   }
   bool isBool = lhs->getType()->isIntegerTy(1);
   Term a = value(lhs), b = value(rhs);
@@ -1189,10 +1203,11 @@ bool Encoder::fpIntrinsic(CallBase &c) {
       r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
     else if (c && ty->isDoubleTy())
       r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
+    Term x = value(arg(0));
+    if (c && ty->isX86_FP80Ty() && (c->isNaN() || (c->isNegative() && !c->isZero())))
+      r = x87NaN(x, x);
     if (!r)
-      r = x87NaN(ty, {arg(0)});
-    if (!r)
-      r = bits(s.mkFPSqrt(fp(arg(0)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty);
+      r = x87(bits(s.mkFPSqrt(fp(arg(0)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty), x, x, ty);
     break;
   }
   case Intrinsic::fma:
