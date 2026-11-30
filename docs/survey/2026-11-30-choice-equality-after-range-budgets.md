@@ -45,3 +45,16 @@ an aggregate gain on this sample, not an absence of regressions. In particular,
 the equality-learning risk documented in the prior entry remains: the rewrite
 removes a direct equality fact, and this measurement does not isolate whether
 that or the changed solver formula causes Problem06_label00's slowdown.
+
+## Minor review follow-up
+
+Measure the known-fact callback count in the shared-budget regression: it is
+77, so the suggested 32 + 12 bound is too tight. Tighten the test from less
+than 256 queries to at most 2 * 32 + 12 + 1 (77), allowing the current walk's
+repeated queries while rejecting per-chain budget resets.
+
+#610 is already on main. Recursive decisions added by #616 still do not consume
+its KnownBool callback; track that integration and path-isolation tests in
+#620, rather than expanding this PR.
+
+Follow-up issues: #620.

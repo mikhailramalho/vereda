@@ -226,6 +226,8 @@ int main() {
   }
   asked = 0;
   t.decide(conjunction, counting);
-  assert(asked < 8 * 32);
+  // Known is queried more than once per expanded choice. Allow the 77
+  // queries this walk needs, while rejecting a fresh budget for each chain.
+  assert(asked <= 2 * 32 + 12 + 1);
   return 0;
 }
