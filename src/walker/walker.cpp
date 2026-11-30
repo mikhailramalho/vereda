@@ -1999,7 +1999,7 @@ private:
     // says it may be by the second argument, nor into a heap object the
     // path already freed.
     if (name == "__vereda_check_deref") {
-      if (!counts(false))
+      if (!counts(false) && opts.property != Property::ValidMemSafety)
         return guard;
       Term p = enc.value(c.getArgOperand(0));
       Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne() ? mem.equal(p, mem.null())
@@ -2990,8 +2990,8 @@ private:
   // whose checks do not count still releases, but prunes nothing.
   Term free(CallBase &c, Term guard, memory::State &st, bool release) {
     Term p = enc.value(c.getArgOperand(0));
-    if (opts.pointerCheck &&
-        (opts.property == Property::All || opts.property == Property::ValidFree)) {
+    if (opts.pointerCheck && (opts.property == Property::All || opts.property == Property::ValidFree ||
+                              opts.property == Property::ValidMemSafety)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       memory::Memory::InvalidFree bad = mem.invalidFree(st, p);
       std::tuple<Term, const char *, checks::Property> reasons[] = {
