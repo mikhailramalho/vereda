@@ -604,6 +604,39 @@ Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
 }
 
+Term Encoder::fpSqrt(const Value *v, std::optional<RoundingMode> mode) {
+  // APFloat has no square root; the host's is correctly rounded to nearest,
+  // for float and double, so only that mode folds. x87's NaN, for a NaN or
+  // a negative operand, is the same in every mode.
+  Type *ty = v->getType();
+  auto c = constFloat(v);
+  if (c && knownRounding(mode) == RoundingMode::NearestTiesToEven) {
+    Term r;
+    if (ty->isFloatTy())
+      r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
+    else if (ty->isDoubleTy())
+      r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
+    if (r)
+      return r;
+  }
+  Term x = value(v);
+  if (c && ty->isX86_FP80Ty() && (c->isNaN() || (c->isNegative() && !c->isZero())))
+    return x87NaN(x, x);
+  return x87(bits(s.mkFPSqrt(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
+}
+
+Term Encoder::fpFMA(const Value *a, const Value *b, const Value *c,
+                    std::optional<RoundingMode> mode) {
+  Type *ty = a->getType();
+  std::optional<RoundingMode> known = knownRounding(mode);
+  if (auto x = constFloat(a), y = constFloat(b), z = constFloat(c); x && y && z && known) {
+    x->fusedMultiplyAdd(*y, *z, *known);
+    if (Term r = folded(*x, ty))
+      return r;
+  }
+  return bits(s.mkFPFMA(fp(a), fp(b), fp(c), roundingFor(mode, ty)), ty);
+}
+
 // An llvm.experimental.constrained intrinsic, as clang emits each
 // floating-point operation under -frounding-math: the operation, rounded as
 // its rounding argument says, where dynamic means __vereda_rounding's value
@@ -615,34 +648,29 @@ bool Encoder::constrained(CallBase &c) {
     return false;
   auto arg = [&](unsigned i) { return c.getArgOperand(i); };
   Type *ty = c.getType();
-  auto mode = [&] { return roundingFor(op->getRoundingMode(), ty); };
   Term r;
   switch (op->getIntrinsicID()) {
   case Intrinsic::experimental_constrained_fadd:
-    r = x87(bits(s.mkFPAdd(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
-            ty);
+    r = binary(Instruction::FAdd, arg(0), arg(1), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fsub:
-    r = x87(bits(s.mkFPSub(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
-            ty);
+    r = binary(Instruction::FSub, arg(0), arg(1), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fmul:
-    r = x87(bits(s.mkFPMul(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
-            ty);
+    r = binary(Instruction::FMul, arg(0), arg(1), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fdiv:
-    r = x87(bits(s.mkFPDiv(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
-            ty);
+    r = binary(Instruction::FDiv, arg(0), arg(1), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_frem: // exact, as fmod
     r = binary(Instruction::FRem, arg(0), arg(1));
     break;
   case Intrinsic::experimental_constrained_fma:
   case Intrinsic::experimental_constrained_fmuladd:
-    r = bits(s.mkFPFMA(fp(arg(0)), fp(arg(1)), fp(arg(2)), mode()), ty);
+    r = fpFMA(arg(0), arg(1), arg(2), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_sqrt:
-    r = x87(bits(s.mkFPSqrt(fp(arg(0)), mode()), ty), value(arg(0)), value(arg(0)), ty);
+    r = fpSqrt(arg(0), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_rint:
   case Intrinsic::experimental_constrained_nearbyint:
@@ -664,24 +692,20 @@ bool Encoder::constrained(CallBase &c) {
     r = integral(arg(0), RoundingMode::NearestTiesToEven);
     break;
   case Intrinsic::experimental_constrained_fptrunc:
-    if (useNative(arg(0)->getType()) != useNative(ty)) // long double: as castTo, RNE only
-      throw Unsupported("intrinsic " + c.getCalledFunction()->getName().str());
-    r = bits(s.mkFPToFP(fp(arg(0)), fpSort(ty), mode()), ty);
+    r = castTo(Instruction::FPTrunc, arg(0), ty, op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fpext: // exact
     r = castTo(Instruction::FPExt, arg(0), ty);
     break;
   case Intrinsic::experimental_constrained_sitofp:
-  case Intrinsic::experimental_constrained_uitofp: {
-    if (arg(0)->getType()->isIntegerTy(1) || !arg(0)->getType()->isIntegerTy())
+  case Intrinsic::experimental_constrained_uitofp:
+    if (!arg(0)->getType()->isIntegerTy())
       throw Unsupported("intrinsic " + c.getCalledFunction()->getName().str());
-    camada::SMTExprRef x = t.solverTerm(value(arg(0)));
-    r = bits(op->getIntrinsicID() == Intrinsic::experimental_constrained_sitofp
-                 ? s.mkSBVToFP(x, fpSort(ty), mode())
-                 : s.mkUBVToFP(x, fpSort(ty), mode()),
-             ty);
+    r = castTo(op->getIntrinsicID() == Intrinsic::experimental_constrained_sitofp
+                   ? Instruction::SIToFP
+                   : Instruction::UIToFP,
+               arg(0), ty, op->getRoundingMode());
     break;
-  }
   case Intrinsic::experimental_constrained_fptosi: // toward zero, whatever the mode
     r = castTo(Instruction::FPToSI, arg(0), ty);
     break;
@@ -991,7 +1015,8 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   }
 }
 
-Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
+Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
+                     std::optional<RoundingMode> mode) {
   Type *src = op->getType();
   Term a = value(op);
   switch (opcode) {
@@ -1016,15 +1041,16 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
   case Instruction::UIToFP: {
     if (src->isIntegerTy(1))
       a = opcode == Instruction::SIToFP ? t.ite(a, t.bv(-1, 1), t.bv(0, 1)) : fromBool(a, 1);
-    if (const APInt *c = t.constant(a); c && ieee(dst)) {
+    std::optional<RoundingMode> known = knownRounding(mode);
+    if (const APInt *c = t.constant(a); c && ieee(dst) && known) {
       APFloat r(*ieee(dst));
-      r.convertFromAPInt(*c, opcode == Instruction::SIToFP, APFloat::rmNearestTiesToEven);
+      r.convertFromAPInt(*c, opcode == Instruction::SIToFP, *known);
       return floatValue(r, dst);
     }
     camada::SMTExprRef x = t.solverTerm(a);
     return bits(opcode == Instruction::SIToFP
-                    ? s.mkSBVToFP(x, fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst))
-                    : s.mkUBVToFP(x, fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst)),
+                    ? s.mkSBVToFP(x, fpSort(dst), roundingFor(mode, dst))
+                    : s.mkUBVToFP(x, fpSort(dst), roundingFor(mode, dst)),
                 dst);
   }
   case Instruction::FPExt:
@@ -1040,22 +1066,23 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
         return t.bv(r);
       }
     auto c = constFloat(op);
-    if (c && ieee(dst)) {
+    if (std::optional<RoundingMode> known = knownRounding(mode); c && ieee(dst) && known) {
+      APFloat v = *c;
       bool loses;
-      c->convert(*ieee(dst), APFloat::rmNearestTiesToEven, &loses);
-      if (Term r = folded(*c, dst))
+      v.convert(*ieee(dst), *known, &loses);
+      if (Term r = folded(v, dst))
         return r;
     }
     Term r;
     if (useNative(src) != useNative(dst))
       // Converting between a native FP format and a BV-encoded one (x86_fp80 /
       // bfloat): do the conversion in camada's BV FP encoding so both sides
-      // share one encoding.
+      // share one encoding, with the rounding mode in that encoding too.
       r = fromBVFloat(s.mkFPToFP(bvFloat(a, src), fpSort(dst, camada::FPEncoding::BV),
-                                 s.mkRM(camada::RM::ROUND_TO_EVEN, camada::FPEncoding::BV)),
+                                 roundingFor(mode, useNative(src) ? dst : src)),
                       dst);
     else
-      r = bits(s.mkFPToFP(fp(op), fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst)), dst);
+      r = bits(s.mkFPToFP(fp(op), fpSort(dst), roundingFor(mode, dst)), dst);
     // A NaN that did not fold (a native one widened to x86_fp80) keeps the
     // encoding's bits, but is known to be a NaN.
     if (isNaN(c))
@@ -1140,22 +1167,27 @@ Term Encoder::isTrue(const Value *v) {
   return v->getType()->isIntegerTy(1) ? t : toBool(t);
 }
 
-Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
+Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
+                     std::optional<RoundingMode> mode) {
   if (lhs->getType()->isFloatingPointTy()) {
     Type *ty = lhs->getType();
     auto x = constFloat(lhs), y = constFloat(rhs);
     if (x && y) {
-      auto even = APFloat::rmNearestTiesToEven;
+      // Without a known mode only a NaN result folds: it is the same in
+      // every mode.
+      std::optional<RoundingMode> known = knownRounding(mode);
+      RoundingMode m = known.value_or(RoundingMode::NearestTiesToEven);
       switch (opcode) {
-      case Instruction::FAdd: x->add(*y, even); break;
-      case Instruction::FSub: x->subtract(*y, even); break;
-      case Instruction::FMul: x->multiply(*y, even); break;
-      case Instruction::FDiv: x->divide(*y, even); break;
+      case Instruction::FAdd: x->add(*y, m); break;
+      case Instruction::FSub: x->subtract(*y, m); break;
+      case Instruction::FMul: x->multiply(*y, m); break;
+      case Instruction::FDiv: x->divide(*y, m); break;
       case Instruction::FRem: x->mod(*y); break; // exact, truncating as fmod
       }
-      if (Term r = folded(*x, ty))
-        return r;
-      if (ty->isX86_FP80Ty())
+      if (known || x->isNaN())
+        if (Term r = folded(*x, ty))
+          return r;
+      if (ty->isX86_FP80Ty() && (known || x->isNaN()))
         return x87NaN(value(lhs), value(rhs));
     } else if (useNative(ty) && (isNaN(x) || isNaN(y))) { // NaN in, NaN out
       return folded(x ? *x : *y, ty);
@@ -1163,10 +1195,10 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
     camada::SMTExprRef a = fp(lhs), b = fp(rhs), even = rm(camada::RM::ROUND_TO_EVEN, ty);
     Term result;
     switch (opcode) {
-    case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, even), ty); break;
-    case Instruction::FSub: result = bits(s.mkFPSub(a, b, even), ty); break;
-    case Instruction::FMul: result = bits(s.mkFPMul(a, b, even), ty); break;
-    case Instruction::FDiv: result = bits(s.mkFPDiv(a, b, even), ty); break;
+    case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FSub: result = bits(s.mkFPSub(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FMul: result = bits(s.mkFPMul(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FDiv: result = bits(s.mkFPDiv(a, b, roundingFor(mode, ty)), ty); break;
     case Instruction::FRem: {
       // fp.rem is IEEE remainder, whose quotient rounds to nearest; frem is
       // C's fmod, whose quotient truncates. They differ where the remainder
@@ -1368,33 +1400,11 @@ bool Encoder::fpIntrinsic(CallBase &c) {
       knownNaN(r, arg(0)->getType());
     break;
   }
-  case Intrinsic::sqrt: {
-    // APFloat has no square root; the host's is correctly rounded, for
-    // float and double.
-    Type *ty = arg(0)->getType();
-    auto c = constFloat(arg(0));
-    if (c && ty->isFloatTy())
-      r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
-    else if (c && ty->isDoubleTy())
-      r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
-    Term x = value(arg(0));
-    if (c && ty->isX86_FP80Ty() && (c->isNaN() || (c->isNegative() && !c->isZero())))
-      r = x87NaN(x, x);
-    if (!r)
-      r = x87(bits(s.mkFPSqrt(fp(arg(0)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty), x, x, ty);
-    break;
-  }
+  case Intrinsic::sqrt: r = fpSqrt(arg(0), RoundingMode::NearestTiesToEven); break;
   case Intrinsic::fma:
-  case Intrinsic::fmuladd: { // fused: one rounding, which fmuladd allows
-    Type *ty = arg(0)->getType();
-    if (auto x = constFloat(arg(0)), y = constFloat(arg(1)), z = constFloat(arg(2)); x && y && z) {
-      x->fusedMultiplyAdd(*y, *z, APFloat::rmNearestTiesToEven);
-      if ((r = folded(*x, ty)))
-        break;
-    }
-    r = bits(s.mkFPFMA(fp(arg(0)), fp(arg(1)), fp(arg(2)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty);
+  case Intrinsic::fmuladd: // fused: one rounding, which fmuladd allows
+    r = fpFMA(arg(0), arg(1), arg(2), RoundingMode::NearestTiesToEven);
     break;
-  }
   case Intrinsic::floor: r = integral(arg(0), RoundingMode::TowardNegative); break;
   case Intrinsic::ceil: r = integral(arg(0), RoundingMode::TowardPositive); break;
   case Intrinsic::trunc: r = integral(arg(0), RoundingMode::TowardZero); break;
