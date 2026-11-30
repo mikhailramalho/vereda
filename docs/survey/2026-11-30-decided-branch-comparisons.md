@@ -135,3 +135,29 @@ exclusions on both equality roots, a three-term equality chain, and two
 non-leaf sums (the narrowing-only route). The C reproducer changes from
 one check to zero, and its feasible counterpart still reports FAILED.
 The focused unit and source tests pass.
+
+## Finite input alternatives
+
+The remaining input validation in the combinations sample rejects inputs
+unless they equal 1, 2, 3, 4, 5 or 6. The fact map did not retain the
+interval implied by this disjunction. A bounded alternative walk now
+recognises equalities of one bit-vector term to constants and intersects
+its facts with their signed and unsigned enclosing intervals. It handles
+Or, negated And and the Boolean ITE forms of those connectives, with one
+64-node budget shared by all literals in a narrowing call. It abandons an
+alternative set if any leaf is unsupported, refers to another term or
+exceeds the budget; it never keeps partial alternatives as a bound.
+
+The interval is an over-approximation and does not represent holes. Unit
+solver checks cover exclusions leaving a singleton, negated validation,
+negative constants, 64-bit values, sparse sets, mixed-variable alternatives,
+and budget exhaustion. The C regression drops its contradictory check,
+while the feasible counterpart remains a failure. In the diagnostic probe
+this improves available intervals but does not eliminate the residual
+input==2 example: it also depends on correlations with the state-machine
+variables at joins.
+
+Cumulative validation after finite-set inference: all 1,120 registered
+Vereda tests complete with zero failures and one expected skip, in 75.56 s.
+The source test for finite membership changes from one contradictory check
+to zero, with the feasible member still reachable.

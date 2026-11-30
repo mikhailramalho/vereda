@@ -75,6 +75,38 @@ int main() {
   Term mixed = t.ite(p, unknown, t.bv(8640, 32));
   check(t.slt(mixed, t.bv(8513, 32)), p, t.boolean(true));
 
+  // Alternatives for the same value imply their enclosing interval.
+  Term member = t.symbol("member", (*solver)->mkBVSort(32));
+  Term members = t.eq(member, t.bv(1, 32));
+  for (unsigned n = 2; n <= 6; ++n)
+    members = t.lor(members, t.eq(member, t.bv(n, 32)));
+  check(members, t.ult(member, t.bv(1, 32)), t.boolean(false));
+  check(members, t.ult(t.bv(6, 32), member), t.boolean(false));
+  Term remaining = members;
+  for (unsigned n : {1, 3, 4, 5, 6})
+    remaining = t.land(remaining, t.lnot(t.eq(member, t.bv(n, 32))));
+  check(remaining, t.eq(member, t.bv(2, 32)), t.boolean(true));
+  Term notMembers = t.lnot(t.eq(member, t.bv(1, 32)));
+  for (unsigned n = 2; n <= 6; ++n)
+    notMembers = t.land(notMembers, t.lnot(t.eq(member, t.bv(n, 32))));
+  check(t.lnot(notMembers), t.ult(t.bv(6, 32), member), t.boolean(false));
+  Term negativeMembers = t.lor(t.eq(member, t.bv(-3, 32)), t.eq(member, t.bv(-1, 32)));
+  check(negativeMembers, t.slt(t.bv(0, 32), member), t.boolean(false));
+  Term wideMember = t.symbol("wideMember", (*solver)->mkBVSort(64));
+  Term wideMembers = t.lor(t.eq(wideMember, t.bv(-3, 64)), t.eq(wideMember, t.bv(1, 64)));
+  check(wideMembers, t.slt(wideMember, t.bv(-3, 64)), t.boolean(false));
+  // The enclosing interval does not encode holes or correlations.
+  Term sparse = t.lor(t.eq(member, t.bv(1, 32)), t.eq(member, t.bv(6, 32)));
+  check(sparse, t.eq(member, t.bv(3, 32)), t.eq(member, t.bv(3, 32)));
+  Term otherMember = t.symbol("otherMember", (*solver)->mkBVSort(32));
+  Term unrelated = t.lor(t.eq(member, t.bv(1, 32)), t.eq(otherMember, t.bv(2, 32)));
+  check(unrelated, t.ult(member, t.bv(3, 32)), t.ult(member, t.bv(3, 32)));
+  // A large alternative DAG gives up within the shared search budget.
+  Term large = members;
+  for (unsigned n = 7; n <= 80; ++n)
+    large = t.lor(large, t.eq(member, t.bv(n, 32)));
+  check(large, t.eq(member, t.bv(99, 32)), t.eq(member, t.bv(99, 32)));
+
   // Equal terms share exclusions learned before the equality, on either
   // root and across a later equality in the chain.
   Term a = t.symbol("a", (*solver)->mkBVSort(32));

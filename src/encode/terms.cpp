@@ -1654,10 +1654,76 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     }
     update(a, ba, na);
   };
+  // A disjunction of equalities bounds one term by the constants it can be.
+  // Share this extra search budget across all literals of the condition.
+  unsigned alternativeBudget = 64;
+  auto alternatives = [&](const Ref &lit, bool holds) {
+    llvm::SmallVector<std::pair<Ref, bool>, 8> work{{lit, holds}};
+    llvm::DenseSet<std::pair<const void *, unsigned>> seen;
+    Ref subject;
+    Bounds span{};
+    while (!work.empty()) {
+      auto [x, h] = work.pop_back_val();
+      if (!seen.insert({x.id(), h}).second)
+        continue;
+      if (!alternativeBudget)
+        return;
+      --alternativeBudget;
+      if (const APInt *v = constant(x)) {
+        if (v->isZero() == h) // this alternative cannot hold
+          continue;
+        return; // a true alternative leaves the term unrestricted
+      }
+      const Node *n = node(x);
+      if (!n) return;
+      if (n->op == Op::Not) {
+        work.emplace_back(n->a, !h);
+      } else if ((n->op == Op::Or && h) || (n->op == Op::And && !h)) {
+        work.emplace_back(n->a, h);
+        work.emplace_back(n->b, h);
+      } else if (n->op == Op::Ite && n->b.isBool() &&
+                 constant(n->b) && constant(n->b)->isZero() != h) {
+        work.emplace_back(n->a, true);
+        work.emplace_back(n->c, h);
+      } else if (n->op == Op::Ite && n->c.isBool() &&
+                 constant(n->c) && constant(n->c)->isZero() != h) {
+        work.emplace_back(n->a, false);
+        work.emplace_back(n->b, h);
+      } else if (n->op == Op::Eq && h && n->a.isBV() && n->a.width() <= 64) {
+        Ref term = n->a, c = n->b;
+        if (constant(term)) std::swap(term, c);
+        const APInt *v = constant(c);
+        if (!v || constant(term) || (subject && subject != term)) return;
+        uint64_t u = v->getZExtValue();
+        int64_t vSigned = v->getSExtValue();
+        if (!subject) {
+          subject = term;
+          span = Bounds{u, u, vSigned, vSigned};
+        } else {
+          span.ulo = std::min(span.ulo, u);
+          span.uhi = std::max(span.uhi, u);
+          span.slo = std::min(span.slo, vSigned);
+          span.shi = std::max(span.shi, vSigned);
+        }
+      } else return;
+    }
+    if (subject) {
+      Bounds before = now(subject), after = before;
+      after.ulo = std::max(after.ulo, span.ulo);
+      after.uhi = std::min(after.uhi, span.uhi);
+      after.slo = std::max(after.slo, span.slo);
+      after.shi = std::min(after.shi, span.shi);
+      update(subject, before, after);
+    }
+  };
   literals(cond, holds, [&](const Ref &lit, bool h) {
     const Node *p = node(lit);
     if (!p) return;
     const Node &n = *p;
+    if (n.op == Op::Or || n.op == Op::And || n.op == Op::Ite) {
+      alternatives(lit, h);
+      return;
+    }
     bool sign = n.op == Op::Slt || n.op == Op::Sle;
     if ((!sign && n.op != Op::Ult && n.op != Op::Ule && n.op != Op::Eq) || !n.a.isBV() ||
         n.a.width() > 64)
