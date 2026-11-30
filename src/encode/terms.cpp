@@ -595,6 +595,46 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
   return make({Op::Concat, hi, lo});
 }
 
+Ref Terms::extractConst(const Ref &e, unsigned hi, unsigned lo) {
+  if (const APInt *ce = constant(e))
+    return lo == 0 && hi + 1 == e.width() ? e : bv(ce->extractBits(hi - lo + 1, lo));
+  if (hi < zeros(e))
+    return bv(0, hi - lo + 1);
+  if (const Node *n = node(e)) {
+    switch (n->op) {
+    case Op::Ite: {
+      const Node *b = node(n->b), *c = node(n->c);
+      if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
+        return {};
+      if (Ref x = extractConst(n->b, hi, lo))
+        if (Ref y = extractConst(n->c, hi, lo); y && x == y)
+          return x;
+      return {};
+    }
+    case Op::Extract:
+      return extractConst(n->a, hi + n->y, lo + n->y);
+    case Op::Concat: {
+      unsigned w = n->b.width();
+      if (hi < w)
+        return extractConst(n->b, hi, lo);
+      if (lo >= w)
+        return extractConst(n->a, hi - w, lo - w);
+      return {};
+    }
+    case Op::ZExt:
+    case Op::SExt:
+      if (hi < n->a.width())
+        return extractConst(n->a, hi, lo);
+      return {};
+    default:
+      return {};
+    }
+  }
+  return {};
+}
+
+// Keep in step with extractConst, which predicts where this folds to a
+// constant without building terms.
 Ref Terms::extract(const Ref &a, unsigned hi, unsigned lo) {
   if (lo == 0 && hi + 1 == a.width()) return a;
   if (const APInt *ca = constant(a)) return bv(ca->extractBits(hi - lo + 1, lo));
@@ -612,9 +652,9 @@ Ref Terms::extract(const Ref &a, unsigned hi, unsigned lo) {
       const Node *b = node(n->b), *c = node(n->c);
       if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
         break;
-      Ref x = extract(n->b, hi, lo), y = extract(n->c, hi, lo);
-      if (constant(x) && constant(y))
-        return ite(n->a, x, y);
+      if (Ref x = extractConst(n->b, hi, lo))
+        if (Ref y = extractConst(n->c, hi, lo))
+          return ite(n->a, x, y);
       break;
     }
     case Op::Extract:
@@ -1148,8 +1188,9 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
     bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul || n->op == Op::Concat;
     bool one = two || n->op == Op::Shl || n->op == Op::LShr || n->op == Op::Extract ||
                n->op == Op::ZExt || n->op == Op::SExt;
+    bool ite = n->op == Op::Ite;
     size_t before = stack.size();
-    for (const Ref &k : {one ? n->a : Ref(), two ? n->b : Ref()})
+    for (const Ref &k : {ite ? n->b : one ? n->a : Ref(), ite ? n->c : two ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
           !cache.count(k.id()))
         stack.push_back(k);
@@ -1222,6 +1263,13 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     if ((a = get(n.a)) && !(a->hi >> (n.a.width() - 1)))
       r = a;
     break;
+  case Op::Ite:
+    if (!(a = get(n.b)) || !(b = get(n.c)))
+      break;
+    r = make(std::min(a->lo, b->lo), std::max(a->hi, b->hi),
+             std::gcd(std::gcd(a->stride, b->stride),
+                      a->lo > b->lo ? a->lo - b->lo : b->lo - a->lo));
+    break;
   default:
     break;
   }
@@ -1264,8 +1312,10 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
     const Node *n = node(x);
     bool arith = n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
     bool ext = n && n->op == Op::SExt;
+    bool ite = n && n->op == Op::Ite;
     size_t before = stack.size();
-    for (const Ref &k : {arith || ext ? n->a : Ref(), arith ? n->b : Ref()})
+    for (const Ref &k :
+         {ite ? n->b : arith || ext ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
     if (stack.size() != before)
@@ -1290,6 +1340,11 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
         if (auto b = cache.lookup(n->b.id()))
           if (auto r = signedOp(n->op == Op::Add ? '+' : n->op == Op::Sub ? '-' : '*', *a, *b, w))
             meet(r->first, r->second);
+    if (ite) {
+      auto a = cache.lookup(n->b.id()), b = cache.lookup(n->c.id());
+      if (a && b)
+        meet(std::min(a->first, b->first), std::max(a->second, b->second));
+    }
     std::optional<std::pair<int64_t, int64_t>> r;
     if (lo <= hi)
       r = std::make_pair(lo, hi);
@@ -1569,12 +1624,22 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
   }
   case Op::Concat: {
     auto [p, q] = go2(a, b);
-    r = concat(p, q);
+    if (p != a || q != b)
+      r = concat(p, q);
     break;
   }
-  case Op::Extract: r = extract(go(a), hi, lo); break;
-  case Op::ZExt: r = zext(go(a), hi); break;
-  case Op::SExt: r = sext(go(a), hi); break;
+  case Op::Extract:
+    if (Ref p = go(a); p != a)
+      r = extract(p, hi, lo);
+    break;
+  case Op::ZExt:
+    if (Ref p = go(a); p != a)
+      r = zext(p, hi);
+    break;
+  case Op::SExt:
+    if (Ref p = go(a); p != a)
+      r = sext(p, hi);
+    break;
   case Op::Select: { // past the stores at indices b never equals
     Ref arr = a, i, v, at;
     while (budget && stored(arr, at, i, v)) {

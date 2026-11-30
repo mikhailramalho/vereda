@@ -5,6 +5,9 @@
 // sums 40 deep, past any fixed depth of 32, are bounded on every path when
 // first queried at their top and under a path's bounds, signed and unsigned,
 // and a level inside such a sum keeps its range after a query at the top.
+// An ite has the hull of its arms' ranges, unsigned and signed, alone, in
+// chains (100000 deep among them) and under a path's bounds, and none when
+// an arm has none.
 #undef NDEBUG
 #include "encode/terms.h"
 #include "solver/solver.h"
@@ -111,5 +114,77 @@ int main() {
   assert(t.decide(t.ult(u, t.bv(401, 32)), knownU) == 1);
   assert(t.decide(t.ult(u, t.bv(400, 32)), knownU) == -1);
   assert(t.decide(t.ult(u, t.bv(401, 32)), {}) == -1);
+
+  // ite(g, x, y) ranges from the least lo to the greatest hi, with a stride
+  // dividing both arms' strides and the distance between their lows.
+  auto boolean = (*solver)->mkBoolSort(), shortSort = (*solver)->mkBVSort(16);
+  auto guard = [&](int i) { return t.symbol("g" + std::to_string(i), boolean); };
+  auto is = [&](std::optional<Terms::Range> r, uint64_t lo, uint64_t hi, uint64_t stride) {
+    return r && r->lo == lo && r->hi == hi && r->stride == stride;
+  };
+  auto open = [&](const Term &cmp) { return !t.isTrue(cmp) && !t.isFalse(cmp); };
+  Term ia = t.zext(t.symbol("ia", byte), 24), ib = t.zext(t.symbol("ib", byte), 24);
+  assert(is(t.range(t.ite(guard(0), ia, t.bv(300, 32))), 0, 300, 1));
+  // Multiples of 4 from 0 and from 2 make multiples of 2.
+  Term four = t.shl(ia, t.bv(2, 32)), twoMore = t.add(t.shl(ib, t.bv(2, 32)), t.bv(2, 32));
+  assert(is(t.range(four), 0, 1020, 4) && is(t.range(twoMore), 2, 1022, 4));
+  assert(is(t.range(t.ite(guard(1), four, twoMore)), 0, 1022, 2));
+  // Two values, 3 and 7, are one stride apart.
+  assert(is(t.range(t.ite(guard(2), t.bv(3, 32), t.bv(7, 32))), 3, 7, 4));
+  // Three deep, every arm a multiple of 4 up to 1024.
+  Term chain = t.ite(guard(5), t.bv(12, 32),
+                     t.ite(guard(4), t.bv(4, 32), t.ite(guard(3), four, t.bv(1024, 32))));
+  assert(is(t.range(chain), 0, 1024, 4));
+  assert(t.isTrue(t.ult(chain, t.bv(1025, 32))));
+  assert(open(t.ult(chain, t.bv(1024, 32))));
+  // Two bytes are below 256; with a 16-bit arm the comparison stays open.
+  assert(t.isTrue(t.ult(t.ite(guard(6), ia, ib), t.bv(256, 32))));
+  assert(open(t.ult(t.ite(guard(7), ia, t.zext(t.symbol("ih", shortSort), 16)), t.bv(256, 32))));
+  // An arm with no range, a word nothing bounds, leaves the ite none.
+  Term free = t.ite(guard(8), ia, t.symbol("ix", word));
+  assert(!t.range(free));
+  assert(open(t.ult(free, t.bv(256, 32))));
+  // A sign-extended byte and a zero-extended one: [-128, 255] signed, and
+  // no unsigned range, as the first has none.
+  Term both = t.ite(guard(9), t.sext(t.symbol("is", byte), 24), ib);
+  assert(!t.range(both));
+  assert(t.isTrue(t.slt(both, t.bv(256, 32))) && t.isTrue(t.sle(t.bv(-128, 32), both)));
+  assert(open(t.slt(both, t.bv(255, 32))) && open(t.slt(t.bv(-128, 32), both)));
+
+  // Under a path's bounds: kx in [10, 20], ky in [-10, 10] signed, kz 5.
+  Term kx = t.symbol("kx", word), ky = t.symbol("ky", word), kz = t.symbol("kz", word);
+  auto knownK = [&](const Term &x) -> std::optional<Terms::Bounds> {
+    if (x == kx)
+      return Terms::Bounds{10, 20, 10, 20};
+    if (x == ky)
+      return Terms::Bounds{0, 0xffffffffu, -10, 10};
+    if (x == kz)
+      return Terms::Bounds{5, 5, 5, 5};
+    return std::nullopt;
+  };
+  Term narrowed = t.ite(guard(10), kx, t.bv(300, 32));
+  assert(!t.range(narrowed));
+  assert(is(t.range(narrowed, knownK), 10, 300, 1));
+  assert(t.decide(t.ult(narrowed, t.bv(301, 32)), knownK) == 1);
+  assert(t.decide(t.ult(narrowed, t.bv(300, 32)), knownK) == -1);
+  assert(t.decide(t.ule(t.bv(10, 32), narrowed), knownK) == 1);
+  assert(t.decide(t.ult(narrowed, t.bv(301, 32)), {}) == -1);
+  Term signedK = t.ite(guard(11), ky, ia);
+  assert(t.decide(t.slt(signedK, t.bv(256, 32)), knownK) == 1);
+  assert(t.decide(t.sle(t.bv(-10, 32), signedK), knownK) == 1);
+  assert(t.decide(t.slt(t.bv(-10, 32), signedK), knownK) == -1);
+  assert(t.decide(t.slt(signedK, t.bv(256, 32)), {}) == -1);
+  // Two arms of one value, 5, keep stride 0.
+  Term fives = t.ite(guard(12), t.bv(5, 32), kz);
+  assert(is(t.range(fives, knownK), 5, 5, 0));
+  assert(t.decide(t.eq(fives, t.bv(5, 32)), knownK) == 1);
+
+  // A phi chain 100000 deep, each level a byte or the level below: the
+  // walk must not recurse through it.
+  Term phis = ia;
+  for (int i = 0; i < 100000; ++i)
+    phis = t.ite(t.symbol("p" + std::to_string(i), boolean), ib, phis);
+  assert(t.isTrue(t.ult(phis, t.bv(256, 32))));
+  assert(t.isTrue(t.slt(phis, t.bv(256, 32))));
   return 0;
 }

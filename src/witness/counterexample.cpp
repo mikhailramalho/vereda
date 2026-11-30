@@ -8,6 +8,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringMap.h>
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/Support/MathExtras.h>
 #include <llvm/Support/WithColor.h>
 
 // glibc before 2.41 declares its *f128 functions for GCC only (clang counts
@@ -167,9 +168,40 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     if (step.type) { // a store into memory: name the element or member written
       const APInt *off = model.value(step.offset);
       std::optional<std::string> path;
-      auto length = [&](const DIVariable *var) -> std::optional<uint64_t> {
+      auto known = [&](const DIVariable *var) -> std::optional<uint64_t> {
         auto it = lengths.find((loc.function + "::" + var->getName()).str());
         return it == lengths.end() ? std::nullopt : std::optional<uint64_t>(it->second);
+      };
+      // A length the trace has no value for, as when the passes fold a
+      // pinned length into the allocation (#573), follows from the object's
+      // size when it is the only one missing: the size over the element's
+      // and the other lengths' product, if that divides it.
+      auto length = [&](const DIVariable *var) -> std::optional<uint64_t> {
+        if (std::optional<uint64_t> n = known(var))
+          return n;
+        auto *c = dyn_cast<DICompositeType>(ir::stripTypedefs(step.type));
+        if (!step.size || !c || !c->getBaseType())
+          return std::nullopt;
+        uint64_t rest = ir::stripTypedefs(c->getBaseType())->getSizeInBits() / 8;
+        bool found = false;
+        for (DINode *d : c->getElements())
+          if (auto *r = dyn_cast<DISubrange>(d)) {
+            auto *count = dyn_cast_if_present<ConstantInt *>(r->getCount());
+            auto *other = dyn_cast_if_present<DIVariable *>(r->getCount());
+            if (other == var) {
+              found = true;
+              continue;
+            }
+            std::optional<uint64_t> n = count   ? count->getZExtValue()
+                                        : other ? known(other)
+                                                : std::nullopt;
+            if (!n)
+              return std::nullopt;
+            rest = SaturatingMultiply(rest, *n);
+          }
+        if (!found || !rest || step.size % rest)
+          return std::nullopt;
+        return step.size / rest;
       };
       unsigned bytes = (step.isPointer ? trace.pointerBits : step.value.width()) / 8;
       if (off)

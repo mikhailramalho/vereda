@@ -294,6 +294,9 @@ private:
   // bit-vector Term id and IEEE format, so fromBits(toBits(v, ty), ty)
   // returns v without a round-trip through mkBVToIEEEFP.
   llvm::DenseMap<std::pair<const void *, const llvm::fltSemantics *>, Term> bitsFloat;
+  // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id.
+  Facts assumedFacts;
+  llvm::DenseMap<const void *, Term> assumedCache;
   unsigned freshCount = 0;
 };
 
