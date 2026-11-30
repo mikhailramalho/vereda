@@ -294,6 +294,15 @@ private:
   // bit-vector Term id and IEEE format, so fromBits(toBits(v, ty), ty)
   // returns v without a round-trip through mkBVToIEEEFP.
   llvm::DenseMap<std::pair<const void *, const llvm::fltSemantics *>, Term> bitsFloat;
+  // The floats fabs, fneg and copysign made in the solver's theory, by Term
+  // id, with their operands: such a result's bits are its operand's with the
+  // sign changed (toBits), NaN or not, which bits taken from the result
+  // itself would not keep for a NaN (#599).
+  struct SignOp {
+    enum Kind { Abs, Neg, Copy } kind;
+    Term x, sign; // sign: copysign's second operand
+  };
+  llvm::DenseMap<const void *, SignOp> signOps;
   // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id.
   Facts assumedFacts;
   llvm::DenseMap<const void *, Term> assumedCache;
