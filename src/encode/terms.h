@@ -452,11 +452,11 @@ private:
     sscratch.clear();
     knownItes = MaxKnownItes;
   }
-  // How many ites one query under known looks into, for range and srange.
-  // Past them an ite has its range on every path, which ranges and sranges
-  // keep, met with what known says of the ite itself: a chain of ites a
-  // state variable is joined into is otherwise walked again by every query
-  // under a path's facts (#594).
+  // How many ites one query or comparison under known looks into, for
+  // range and srange. Past them an ite has its range on every path, which
+  // ranges and sranges keep, met with what known says of the ite itself: a
+  // chain of ites a state variable is joined into is otherwise walked again
+  // by every query under a path's facts (#594).
   static constexpr unsigned MaxKnownItes = 64;
   unsigned knownItes = MaxKnownItes;
   // How many low bits of e, a sum or product, are known to be zero.

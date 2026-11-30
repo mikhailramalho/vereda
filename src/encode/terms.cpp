@@ -1401,6 +1401,8 @@ int Terms::decided(const Ref &cmp, Known known) {
   const Node *n = node(cmp);
   if (!n)
     return -1;
+  // Each comparison looks into its own ites; those seen stay in scratch.
+  knownItes = MaxKnownItes;
   switch (n->op) {
   case Op::Not: {
     int d = decided(n->a, known);
