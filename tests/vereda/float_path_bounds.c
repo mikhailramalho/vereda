@@ -1,6 +1,7 @@
 // RUN: --unwind 1
 // RUN: --unwind 1 --fp2bv
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: \(1 check,
 extern double __VERIFIER_nondet_double(void);
 extern void __VERIFIER_assume(int);
 extern void __VERIFIER_assert(int);
