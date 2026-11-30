@@ -390,9 +390,23 @@ Term Encoder::toBits(Term v, Type *ty) {
   if (auto it = floatBits.find(v.id());
       it != floatBits.end() && !APFloat(*sem, it->second).isNaN())
     return t.bv(it->second);
-  Term b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
-  if (ty->isX86_FP80Ty())
-    b = ieee79ToFP80(b);
+  Term b;
+  if (auto it = signOps.find(v.id()); it != signOps.end() && !ty->isX86_FP80Ty()) {
+    SignOp op = it->second; // toBits below may add to signOps
+    Term x = toBits(op.x, ty),
+         sign = t.bv(APInt::getSignMask(APFloat::semanticsSizeInBits(*sem)));
+    Term derived = op.kind == SignOp::Abs   ? t.bvand(x, t.bvnot(sign))
+                   : op.kind == SignOp::Neg ? t.bvxor(x, sign)
+                                            : t.bvor(t.bvand(x, t.bvnot(sign)),
+                                                     t.bvand(toBits(op.sign, ty), sign));
+    // Only a NaN's bits are free; any other value's are its own.
+    b = t.ite(t.fromSolver(s.mkFPIsNaN(t.solverTerm(v))), derived,
+              t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v))));
+  } else {
+    b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
+    if (ty->isX86_FP80Ty())
+      b = ieee79ToFP80(b);
+  }
   bitsFloat.try_emplace({b.id(), sem}, v);
   return b;
 }
@@ -989,10 +1003,11 @@ void Encoder::encode(Instruction &inst) {
     auto c = constFloat(inst.getOperand(0));
     if (c && !c->isNaN())
       r = floatValue(-*c, inst.getType());
-    else
-      r = useNative(inst.getType()) && ieee(inst.getType())
-              ? t.fromSolver(s.mkFPNeg(t.solverTerm(a)))
-              : t.bvxor(a, t.bv(APInt::getSignMask(a.width())));
+    else if (useNative(inst.getType()) && ieee(inst.getType())) {
+      r = t.fromSolver(s.mkFPNeg(t.solverTerm(a)));
+      signOps.try_emplace(r.id(), SignOp{SignOp::Neg, a, Term()});
+    } else
+      r = t.bvxor(a, t.bv(APInt::getSignMask(a.width())));
     if (isNaN(c) && useNative(inst.getType()))
       knownNaN(r, inst.getType());
   } else if (auto *fc = dyn_cast<FCmpInst>(&inst)) {
@@ -1095,13 +1110,20 @@ bool Encoder::fpIntrinsic(CallBase &c) {
       auto c = constFloat(arg(0));
       if (c && !c->isNaN()) {
         r = floatValue(abs(*c), arg(0)->getType());
-        if (id == Intrinsic::copysign) // a constant sign folds the ite
+        if (id == Intrinsic::copysign) { // a constant sign folds the ite
           r = t.ite(signBit(arg(1)), floatValue(-abs(*c), arg(0)->getType()), r);
+          signOps.try_emplace(r.id(), SignOp{SignOp::Copy, a, value(arg(1))});
+        }
         break;
       }
       r = t.fromSolver(s.mkFPAbs(t.solverTerm(a)));
-      if (id == Intrinsic::copysign)
-        r = t.ite(signBit(arg(1)), t.fromSolver(s.mkFPNeg(t.solverTerm(r))), r);
+      signOps.try_emplace(r.id(), SignOp{SignOp::Abs, a, Term()});
+      if (id == Intrinsic::copysign) {
+        Term neg = t.fromSolver(s.mkFPNeg(t.solverTerm(r)));
+        signOps.try_emplace(neg.id(), SignOp{SignOp::Neg, r, Term()});
+        r = t.ite(signBit(arg(1)), neg, r);
+        signOps.try_emplace(r.id(), SignOp{SignOp::Copy, a, value(arg(1))});
+      }
       if (isNaN(c))
         knownNaN(r, arg(0)->getType());
       break;
