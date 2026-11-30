@@ -4449,6 +4449,8 @@ for(counter=0; counter<argc; counter++)
 // Imported from ESBMC regression/esbmc-unix2/27_exStbFb
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: KNOWNBUG
+// Vereda: verdict FAILED
 // Without a bound ESBMC finds a NULL argv entry in strcmp, which its argv model allows and C does not;
 // Vereda found a write to a string constant through an mmap pointer only because a choice hid the
-// pointer's object (#613). Whether a real bug is reachable is #625.
+// pointer's object (#613), and now fails the null check of that pointer, since mmap has no model and
+// may return null, where a real mmap fails with MAP_FAILED. Whether a real bug is reachable is #625.
