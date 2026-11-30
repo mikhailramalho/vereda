@@ -11,8 +11,12 @@ Memory::into now uses projectedChoice after extracting the object ID, matching
 Memory::candidates. Its prior unsplit equality was exact, but the walks should
 recognize the same projected choices and retain the existing memoization.
 
-The full Vereda CTest suite completes 1,067 entries with zero failures and the
-existing lib_sprintf_overflow skip in 33.45 seconds. The earlier 934-entry
+The full Vereda CTest suite completes 1,073 entries with zero failures and the
+existing lib_sprintf_overflow skip in 29.47 seconds. The earlier 934-entry
 imported sample also has zero failures. ReachSafety BenchExec is requested
 before merging to inspect verdict changes across the benchmark suites; that
 external run is pending and must not be reported as completed validation.
+
+Integrate the independently pushed safe fixtures and newer main 0e1b20c1.
+Keep those fixtures rather than duplicate their passing cases; add the two
+inverted-assertion variants and retain the membership-walk change.
