@@ -1,24 +1,25 @@
 ; Libm intrinsics the encoder has no case for become calls to the libm
-; function of the same meaning and type, so that linkModels links its model;
-; frexp (a struct result), ldexp with a non-int exponent, half and fp128
-; stay intrinsics.
+; function of the same meaning and type where the models define it, so that
+; linkModels links its model; the others (no model: log, log10, exp2, sinh
+; and more) stay intrinsics and give UNKNOWN, as do frexp (a struct result),
+; ldexp with a non-int exponent, half and fp128.
 ; RUN: --dump-ir-only
 ; EXPECT: = call float @expf\(float %f32\)
-; EXPECT: = call double @exp2\(double %f64\)
-; EXPECT: = call x86_fp80 @exp10l\(x86_fp80 %f80\)
+; EXPECT: = call double @llvm\.exp2\.f64\(double %f64\)
+; EXPECT: = call x86_fp80 @llvm\.exp10\.f80\(x86_fp80 %f80\)
 ; EXPECT: = call float @logf\(float %f32\)
-; EXPECT: = call double @log\(double %f64\)
-; EXPECT: = call x86_fp80 @logl\(x86_fp80 %f80\)
-; EXPECT: = call float @log2f\(float %f32\)
-; EXPECT: = call double @log10\(double %f64\)
-; EXPECT: = call x86_fp80 @sinl\(x86_fp80 %f80\)
+; EXPECT: = call double @llvm\.log\.f64\(double %f64\)
+; EXPECT: = call x86_fp80 @llvm\.log\.f80\(x86_fp80 %f80\)
+; EXPECT: = call float @llvm\.log2\.f32\(float %f32\)
+; EXPECT: = call double @llvm\.log10\.f64\(double %f64\)
+; EXPECT: = call x86_fp80 @llvm\.sin\.f80\(x86_fp80 %f80\)
 ; EXPECT: = call double @cos\(double %f64\)
-; EXPECT: = call float @tanf\(float %f32\)
+; EXPECT: = call float @llvm\.tan\.f32\(float %f32\)
 ; EXPECT: = call double @asin\(double %f64\)
 ; EXPECT: = call x86_fp80 @acosl\(x86_fp80 %f80\)
 ; EXPECT: = call float @atanf\(float %f32\)
-; EXPECT: = call double @sinh\(double %f64\)
-; EXPECT: = call x86_fp80 @coshl\(x86_fp80 %f80\)
+; EXPECT: = call double @llvm\.sinh\.f64\(double %f64\)
+; EXPECT: = call x86_fp80 @llvm\.cosh\.f80\(x86_fp80 %f80\)
 ; EXPECT: = call float @tanhf\(float %f32\)
 ; EXPECT: = call double @atan2\(double %f64, double %f64\)
 ; EXPECT: = call float @powf\(float %f32, float %f32\)
@@ -28,7 +29,7 @@
 ; EXPECT: = call float @llvm\.ldexp\.f32\.i64\(float %f32, i64 %i64\)
 ; EXPECT: = call half @llvm\.log\.f16\(half %f16\)
 ; EXPECT: = call fp128 @llvm\.log\.f128\(fp128 %f128\)
-; EXPECT-NOT: @llvm\.(exp|exp2|exp10|log|log2|log10|sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|pow)\.f(32|64|80)\(
+; EXPECT-NOT: @llvm\.(exp\.f32|log\.f32|cos\.f64|asin\.f64|acos\.f80|atan\.f32|tanh\.f32|atan2\.f64|pow\.f32|pow\.f80)\(
 ; EXPECT-NOT: @llvm\.ldexp\.f32\.i32\(
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
