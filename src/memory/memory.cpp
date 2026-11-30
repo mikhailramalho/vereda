@@ -441,7 +441,6 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
   Term no = t.boolean(false);
   InvalidFree r{no, no, no, no};
   Term obj = object(p), atStart = t.eq(offset(p), t.bv(0, ptrBits));
-  Term heap = no;
   for (uint64_t o : candidates(p)) {
     Term in = t.eq(obj, t.bv(o, ObjBits));
     if (o >= objects.size())
@@ -450,16 +449,32 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
       r.integer = t.lor(r.integer, t.land(in, t.lnot(atStart)));
     else if (objects[o].kind != Kind::Heap)
       r.nonHeap = t.lor(r.nonHeap, in);
-    else
-      heap = t.lor(heap, in);
   }
-  // A pointer into an object exists where the object does, so dead alone
-  // tells a freed one; one read of it serves every candidate.
-  r.dead = t.land(heap, t.select(st.dead, obj));
+  r.dead = freed(st, p);
   // Checked for every object, as ESBMC does: one not from the heap fails
   // nonHeap too.
   r.offset = t.land(t.lnot(t.eq(obj, t.bv(0, ObjBits))), t.lnot(atStart));
   return r;
+}
+
+Term Memory::freed(const State &st, Term p) {
+  Term obj = object(p);
+  // For each heap candidate, the object is freed if the pointer's object
+  // matches that candidate and the dead array at the pointer's object ID
+  // is true. Using the pointer's object ID (rather than a constant) lets
+  // select fold through the store created by free when the pointer is
+  // concrete; when symbolic the term stays symbolic, which is correct.
+  Term anyHeap = t.boolean(false);
+  for (uint64_t o : candidates(p)) {
+    if (o == 0 || o >= objects.size())
+      continue;
+    if (objects[o].kind != Kind::Heap)
+      continue;
+    anyHeap = t.lor(anyHeap, t.eq(obj, t.bv(o, ObjBits)));
+  }
+  // anyHeap is false for null pointers and non-heap objects, which are
+  // never freed, so the result folds to false without consulting dead.
+  return t.land(anyHeap, t.select(st.dead, obj));
 }
 
 void Memory::free(State &st, Term p) {

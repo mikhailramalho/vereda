@@ -263,6 +263,9 @@ public:
     encode::Term integer, nonHeap, offset, dead;
   };
   InvalidFree invalidFree(const State &st, encode::Term p);
+  // Where p points into a heap object the path freed (st.dead); false where
+  // p is null, made from an integer, or into an object not from the heap.
+  encode::Term freed(const State &st, encode::Term p);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // A pointer into the memory outside the program, for havoc.
