@@ -94,3 +94,26 @@ Its per-query Ite budget initialization and this change's Boolean
 recursion/depth bound touch the same function and should be combined when the
 branches meet. The equality rewrite itself is separate from #594's range and
 shape walks.
+
+## Review: equality learning and Boolean decision cost
+
+Construction-time rewriting removes the Eq node from which Encoder::learn
+would otherwise record the selected state value. This can prevent later
+arithmetic, indices, or stores from using that direct equality fact. Compare
+the ten tasks in eca10.txt at a 300-second limit, three paired runs each,
+main b10cbdbe against implementation 3dc2147d, before choosing whether to move
+the rewrite into path-local decisions. Both builds solve the same three tasks;
+the other seven time out in both. Problem16_label43 improves from 227.80 to
+180.69 CPU seconds (-20.7%), Problem18_label45 from 127.79 to 120.92 (-5.4%),
+and Problem18_label03 from 137.62 to 137.05 (-0.4%, within the run spread).
+No task regresses in this sample, so retain construction-time rewriting.
+The sample does not establish that losing the direct equality fact is harmless
+for every later use of a state value.
+
+Boolean decisions now short-circuit And on false and Or on true, and share a
+64-call budget across each top-level decision. This bounds repeated visits to
+shared subterms independently of depth. When combining #604, initialize its
+range budgets only for the top-level decision, rather than resetting them on
+each recursive Boolean decision. Correct the C regression comment to match its
+states 0 through 3 and impossible state 4, and clarify that validation counts
+(term, depth) pairs.

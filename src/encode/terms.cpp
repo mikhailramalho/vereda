@@ -705,7 +705,9 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
       if ((yes && yes->op == Op::Ite) || (no && no->op == Op::Ite)) {
         // A bounded tree of constant choices has a Boolean equivalent with
         // one comparison at each leaf. Limit both depth and size to keep
-        // expansion linear for chains and bounded for wider DAGs.
+        // expansion linear for chains and bounded for wider DAGs. The
+        // size limit counts (term, depth) pairs, conservatively revisiting
+        // shared subtrees reached at different depths.
         llvm::SmallVector<std::pair<Ref, unsigned>, 16> work{{x, 0}};
         llvm::DenseSet<std::pair<const void *, unsigned>> seen;
         bool constants = true;
@@ -1433,8 +1435,11 @@ int Terms::decide(const Ref &cmp, Known known) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, unsigned depth) {
-  if (depth == 64)
+  if (depth == 0)
+    decisionBudget = 64;
+  if (!decisionBudget || depth == 64)
     return -1;
+  --decisionBudget;
   const Node *n = node(cmp);
   if (!n)
     return -1;
@@ -1446,6 +1451,8 @@ int Terms::decided(const Ref &cmp, Known known, unsigned depth) {
   case Op::And:
   case Op::Or: {
     int a = decided(n->a, known, depth + 1);
+    if ((n->op == Op::And && a == 0) || (n->op == Op::Or && a == 1))
+      return a;
     int b = decided(n->b, known, depth + 1);
     if (n->op == Op::And) {
       if (a == 0 || b == 0) return 0;

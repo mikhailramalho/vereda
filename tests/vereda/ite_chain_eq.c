@@ -1,7 +1,7 @@
 // RUN: --unwind 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// A volatile state takes only 0, 1, or 2; its nested constant choices fold
-// the impossible comparison with 3 before the walker reaches the assertion.
+// A volatile state takes only 0, 1, 2, or 3; its nested constant choices fold
+// the impossible comparison with 4 before the walker reaches the assertion.
 extern _Bool __VERIFIER_nondet_bool(void);
 extern void __VERIFIER_assert(int);
 
