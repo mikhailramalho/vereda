@@ -1195,6 +1195,24 @@ bool Encoder::fpIntrinsic(CallBase &c) {
   case Intrinsic::maximumnum:
     r = fpMinMax(id, value(arg(0)), value(arg(1)), arg(0)->getType());
     break;
+  case Intrinsic::modf: { // {fraction, integral part}, both with x's sign
+    // C17 F.10.3.12: an infinity's fraction is a zero, and a NaN gives NaN
+    // twice. x - trunc(x) is exact, but +0 where it is zero, so the sign
+    // is x's bit.
+    Type *ty = arg(0)->getType();
+    Term whole = integral(arg(0), RoundingMode::TowardZero);
+    Term frac = t.ite(t.fromSolver(s.mkFPIsInfinite(fp(arg(0)))),
+                      floatValue(APFloat::getZero(*ieee(ty)), ty),
+                      bits(s.mkFPSub(fp(arg(0)), fp(whole, ty),
+                                     rm(camada::RM::ROUND_TO_EVEN, ty)),
+                           ty));
+    Term sign = t.bv(APInt::getSignMask(packedWidth(ty)));
+    frac = fromBits(t.bvor(t.bvand(toBits(frac, ty), t.bvnot(sign)),
+                           t.bvand(toBits(value(arg(0)), ty), sign)),
+                    ty);
+    r = t.concat(toField(whole, ty), toField(frac, ty));
+    break;
+  }
   case Intrinsic::is_fpclass:
     // Natively either NaN class is any NaN, as fpClass has it; with fp2bv
     // fpClass reads the constant's bits and folds.
