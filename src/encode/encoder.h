@@ -234,7 +234,9 @@ private:
   Term toBool(Term bv);
   Term fromBool(Term b, unsigned width);
   Term binary(unsigned opcode, const llvm::Value *lhs, const llvm::Value *rhs);
-  Term castTo(unsigned opcode, const llvm::Value *op, llvm::Type *dst);
+  // op cast to dst; a conversion that rounds rounds in mode.
+  Term castTo(unsigned opcode, const llvm::Value *op, llvm::Type *dst,
+              std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
   Term gep(const llvm::GEPOperator &g);
   camada::SMTSortRef fpSort(llvm::Type *ty);
   camada::SMTSortRef fpSort(llvm::Type *ty, camada::FPEncoding encoding);

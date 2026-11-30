@@ -560,24 +560,20 @@ bool Encoder::constrained(CallBase &c) {
     r = integral(arg(0), RoundingMode::NearestTiesToEven);
     break;
   case Intrinsic::experimental_constrained_fptrunc:
-    if (useNative(arg(0)->getType()) != useNative(ty)) // long double: as castTo, RNE only
-      throw Unsupported("intrinsic " + c.getCalledFunction()->getName().str());
-    r = bits(s.mkFPToFP(fp(arg(0)), fpSort(ty), mode()), ty);
+    r = castTo(Instruction::FPTrunc, arg(0), ty, op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fpext: // exact
     r = castTo(Instruction::FPExt, arg(0), ty);
     break;
   case Intrinsic::experimental_constrained_sitofp:
-  case Intrinsic::experimental_constrained_uitofp: {
-    if (arg(0)->getType()->isIntegerTy(1) || !arg(0)->getType()->isIntegerTy())
+  case Intrinsic::experimental_constrained_uitofp:
+    if (!arg(0)->getType()->isIntegerTy())
       throw Unsupported("intrinsic " + c.getCalledFunction()->getName().str());
-    camada::SMTExprRef x = t.solverTerm(value(arg(0)));
-    r = bits(op->getIntrinsicID() == Intrinsic::experimental_constrained_sitofp
-                 ? s.mkSBVToFP(x, fpSort(ty), mode())
-                 : s.mkUBVToFP(x, fpSort(ty), mode()),
-             ty);
+    r = castTo(op->getIntrinsicID() == Intrinsic::experimental_constrained_sitofp
+                   ? Instruction::SIToFP
+                   : Instruction::UIToFP,
+               arg(0), ty, op->getRoundingMode());
     break;
-  }
   case Intrinsic::experimental_constrained_fptosi: // toward zero, whatever the mode
     r = castTo(Instruction::FPToSI, arg(0), ty);
     break;
@@ -754,7 +750,8 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   }
 }
 
-Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
+Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
+                     std::optional<RoundingMode> mode) {
   Type *src = op->getType();
   Term a = value(op);
   switch (opcode) {
@@ -779,34 +776,37 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
   case Instruction::UIToFP: {
     if (src->isIntegerTy(1))
       a = opcode == Instruction::SIToFP ? t.ite(a, t.bv(-1, 1), t.bv(0, 1)) : fromBool(a, 1);
-    if (const APInt *c = t.constant(a); c && ieee(dst)) {
+    std::optional<RoundingMode> known = knownRounding(mode);
+    if (const APInt *c = t.constant(a); c && ieee(dst) && known) {
       APFloat r(*ieee(dst));
-      r.convertFromAPInt(*c, opcode == Instruction::SIToFP, APFloat::rmNearestTiesToEven);
+      r.convertFromAPInt(*c, opcode == Instruction::SIToFP, *known);
       return floatValue(r, dst);
     }
     camada::SMTExprRef x = t.solverTerm(a);
     return bits(opcode == Instruction::SIToFP
-                    ? s.mkSBVToFP(x, fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst))
-                    : s.mkUBVToFP(x, fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst)),
+                    ? s.mkSBVToFP(x, fpSort(dst), roundingFor(mode, dst))
+                    : s.mkUBVToFP(x, fpSort(dst), roundingFor(mode, dst)),
                 dst);
   }
   case Instruction::FPExt:
-  case Instruction::FPTrunc:
-    if (auto c = constFloat(op); c && ieee(dst)) {
+  case Instruction::FPTrunc: {
+    std::optional<RoundingMode> known = knownRounding(mode);
+    if (auto c = constFloat(op); c && ieee(dst) && known) {
       bool loses;
-      c->convert(*ieee(dst), APFloat::rmNearestTiesToEven, &loses);
+      c->convert(*ieee(dst), *known, &loses);
       if (Term r = folded(*c, dst))
         return r;
     }
     if (useNative(src) != useNative(dst)) {
       // Converting between a native FP format and a BV-encoded one (x86_fp80 /
       // bfloat): do the conversion in camada's BV FP encoding so both sides
-      // share one encoding.
+      // share one encoding, with the rounding mode in that encoding too.
       return fromBVFloat(s.mkFPToFP(bvFloat(a, src), fpSort(dst, camada::FPEncoding::BV),
-                                    s.mkRM(camada::RM::ROUND_TO_EVEN, camada::FPEncoding::BV)),
+                                    roundingFor(mode, useNative(src) ? dst : src)),
                          dst);
     }
-    return bits(s.mkFPToFP(fp(op), fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst)), dst);
+    return bits(s.mkFPToFP(fp(op), fpSort(dst), roundingFor(mode, dst)), dst);
+  }
   default:
     break;
   }
