@@ -7,8 +7,8 @@
 // and a level inside such a sum keeps its range after a query at the top.
 // An ite has the hull of its arms' ranges, unsigned and signed, alone, in
 // chains (100000 deep among them) and under a path's bounds, and none when
-// an arm has none; under a path's bounds a query looks into a bounded number
-// of a chain's ites.
+// an arm has none; under a path's bounds a comparison looks into a bounded
+// number of a chain's ites.
 #undef NDEBUG
 #include "encode/terms.h"
 #include "solver/solver.h"
@@ -188,16 +188,30 @@ int main() {
   assert(t.isTrue(t.ult(phis, t.bv(256, 32))));
   assert(t.isTrue(t.slt(phis, t.bv(256, 32))));
 
-  // Under a path's bounds, one query looks into at most MaxKnownItes ites;
-  // past them the chain's range on every path stands for it, so 200 queries
-  // stay linear in the cap, not in the chain (#594): known is asked of each
-  // term a query visits. The ite on top still sees kx's bounds.
+  // Under a path's bounds, one comparison looks into at most 64 ites
+  // (Terms::MaxKnownItes) in each walk, range's and srange's; past them the
+  // chain's range on every path stands for it (#594). known is asked of each
+  // term a walk visits: without the cap, one query asks it of the whole
+  // chain. The ite on top still sees kx's and ky's bounds.
   Term top = t.ite(guard(13), kx, phis);
   unsigned asked = 0;
   auto counting = [&](const Term &x) { return ++asked, knownK(x); };
-  for (int i = 0; i < 200; ++i)
-    assert(t.decide(t.ult(top, t.bv(256, 32)), counting) == 1);
-  assert(asked < 200 * 8 * 64); // 64: Terms::MaxKnownItes
+  assert(t.decide(t.ult(top, t.bv(256, 32)), counting) == 1);
+  assert(asked < 8 * 64);
+  asked = 0;
+  assert(t.decide(t.slt(top, t.bv(256, 32)), counting) == 1);
+  assert(asked < 8 * 64);
   assert(t.decide(t.ult(top, t.bv(256, 32)), {}) == -1);
+  // = takes the unsigned range, then the signed one, each with its budget.
+  Term topY = t.ite(guard(14), ky, phis);
+  assert(t.decide(t.eq(topY, t.bv(-100, 32)), knownK) == 0);
+  // In one assuming walk each comparison has its own budget: after the
+  // first used its own on one chain, the second's top still sees kx's.
+  Term chainB = ia;
+  for (int i = 0; i < 1000; ++i)
+    chainB = t.ite(t.symbol("r" + std::to_string(i), boolean), ib, chainB);
+  Term topB = t.ite(guard(15), kx, chainB);
+  assert(t.isTrue(
+      t.assuming(t.land(t.ult(top, t.bv(256, 32)), t.ult(topB, t.bv(256, 32))), knownK)));
   return 0;
 }

@@ -1195,14 +1195,10 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
           !cache.count(k.id()))
         stack.push_back(k);
     if (stack.size() != before) {
-      if (!ite || !known) // an ite's arms count against knownItes
-        continue;
-      if (knownItes) {
-        --knownItes;
-        continue;
+      if (!lookInto(knownItes, ite, known)) { // as on every path
+        stack.resize(before - 1);
+        cache.try_emplace(x.id(), shapes(x, {}));
       }
-      stack.resize(before - 1);
-      cache.try_emplace(x.id(), shapes(x, {}));
       continue;
     }
     stack.pop_back();
@@ -1327,18 +1323,13 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
          {ite ? n->b : arith || ext ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
-    // Past knownItes, an ite whose arms this query has not seen takes them
+    // Past the budget, an ite whose arms this query has not seen takes them
     // as on every path.
-    bool cut = false;
-    if (stack.size() != before) {
-      if (!ite || !known)
+    bool cut = stack.size() != before;
+    if (cut) {
+      if (lookInto(knownSItes, ite, known))
         continue;
-      if (knownItes) {
-        --knownItes;
-        continue;
-      }
       stack.resize(before);
-      cut = true;
     }
     stack.pop_back();
     unsigned w = x.width();
@@ -1363,7 +1354,7 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
         if (auto b = cache.lookup(n->b.id()))
           if (auto r = signedOp(n->op == Op::Add ? '+' : n->op == Op::Sub ? '-' : '*', *a, *b, w))
             meet(r->first, r->second);
-    if (ite && !cut) {
+    if (ite) {
       auto a = cache.lookup(n->b.id()), b = cache.lookup(n->c.id());
       if (a && b)
         meet(std::min(a->first, b->first), std::max(a->second, b->second));
@@ -1402,7 +1393,7 @@ int Terms::decided(const Ref &cmp, Known known) {
   if (!n)
     return -1;
   // Each comparison looks into its own ites; those seen stay in scratch.
-  knownItes = MaxKnownItes;
+  knownItes = knownSItes = MaxKnownItes;
   switch (n->op) {
   case Op::Not: {
     int d = decided(n->a, known);
