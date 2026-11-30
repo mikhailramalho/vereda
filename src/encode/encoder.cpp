@@ -465,6 +465,36 @@ Term Encoder::folded(const APFloat &r, Type *ty) {
 
 static bool isNaN(const std::optional<APFloat> &c) { return c && c->isNaN(); }
 
+// x87 gives an operation with one NaN operand that NaN with its quiet bit
+// (62) set, sign and payload kept, as camada's bit-vector encoding does. It
+// gives an invalid operation the negative default NaN and two NaNs the one
+// with the larger significand, where the encoding gives a positive NaN and
+// the first operand, and it rejects a non-canonical operand (bit 63, the
+// integer bit, not set exactly when the exponent is nonzero), so those do
+// not fold.
+Term Encoder::x87NaN(Type *ty, std::initializer_list<const Value *> ops) {
+  if (!ty->isX86_FP80Ty())
+    return Term();
+  std::optional<APInt> nan;
+  for (const Value *v : ops) {
+    const APInt *c = t.constant(value(v));
+    if (!c)
+      return Term();
+    uint64_t exp = c->extractBitsAsZExtValue(15, 64);
+    if ((*c)[63] != (exp != 0))
+      return Term();
+    if (exp == 0x7fff && !c->extractBits(63, 0).isZero()) {
+      if (nan)
+        return Term();
+      nan = *c;
+    }
+  }
+  if (!nan)
+    return Term();
+  nan->setBit(62);
+  return t.bv(*nan);
+}
+
 void Encoder::knownNaN(const Term &x, Type *ty) {
   floatBits.try_emplace(x.id(), APFloat::getQNaN(*ieee(ty)).bitcastToAPInt());
 }
@@ -522,6 +552,8 @@ std::optional<RoundingMode> Encoder::knownRounding(std::optional<RoundingMode> m
 
 Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   Type *ty = v->getType();
+  if (Term r = x87NaN(ty, {v}))
+    return r;
   if (auto c = constFloat(v)) {
     if (std::optional<RoundingMode> known = knownRounding(mode)) {
       c->roundToIntegral(*known);
@@ -820,6 +852,16 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
   }
   case Instruction::FPExt:
   case Instruction::FPTrunc:
+    // x87 loads a float or double NaN quieted, its payload at the top of the
+    // significand; its bits are known only outside the solver's theory.
+    if (dst->isX86_FP80Ty() && (src->isFloatTy() || src->isDoubleTy()) && !useNative(src))
+      if (const APInt *c = t.constant(a); c && APFloat(*ieee(src), *c).isNaN()) {
+        unsigned frac = APFloat::semanticsPrecision(*ieee(src)) - 1;
+        APInt r = c->trunc(frac).zext(80).shl(63 - frac);
+        r.setBits(62, 79); // quiet bit, integer bit, exponent all ones
+        r.setBitVal(79, c->isSignBitSet());
+        return t.bv(r);
+      }
     if (auto c = constFloat(op); c && ieee(dst)) {
       bool loses;
       c->convert(*ieee(dst), APFloat::rmNearestTiesToEven, &loses);
@@ -928,6 +970,10 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
       }
       if (Term r = folded(*x, ty))
         return r;
+      // camada's fp.sub flips the sign of a NaN subtrahend, which x87 keeps.
+      if (opcode != Instruction::FSub || !y->isNaN())
+        if (Term r = x87NaN(ty, {lhs, rhs}))
+          return r;
     } else if (useNative(ty) && (isNaN(x) || isNaN(y))) { // NaN in, NaN out
       return folded(x ? *x : *y, ty);
     }
@@ -1143,6 +1189,8 @@ bool Encoder::fpIntrinsic(CallBase &c) {
       r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
     else if (c && ty->isDoubleTy())
       r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
+    if (!r)
+      r = x87NaN(ty, {arg(0)});
     if (!r)
       r = bits(s.mkFPSqrt(fp(arg(0)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty);
     break;
