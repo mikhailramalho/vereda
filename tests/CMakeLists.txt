@@ -103,6 +103,13 @@ if(TARGET libvereda)
             $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/opt"
             "${CMAKE_CURRENT_SOURCE_DIR}/vereda/loop_thread_phi_existing_edge.ll")
   set_tests_properties(vereda/ir_verify PROPERTIES LABELS vereda TIMEOUT 60)
+  # The models compile without FP contraction, as vereda.py compiles programs:
+  # no a * b + c may become llvm.fmuladd, which the encoder rounds once.
+  add_test(NAME vereda/models_unfused
+    COMMAND sh -c "! for bc; do \"$0\" -o - \"$bc\"; done | grep llvm.fmuladd"
+            "${LLVM_TOOLS_BINARY_DIR}/llvm-dis"
+            "${CMAKE_BINARY_DIR}/models-32.bc" "${CMAKE_BINARY_DIR}/models-64.bc")
+  set_tests_properties(vereda/models_unfused PROPERTIES LABELS vereda TIMEOUT 60)
 endif()
 
 file(GLOB suites LIST_DIRECTORIES true RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
