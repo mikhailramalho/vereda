@@ -191,4 +191,6 @@ cont:
   ret i32 %wide
 }
 ''')
-    check([binary, str(ir), flag], 1, "main.assertion.2")
+    # The preceding safe i32 guard may fold from x == 128; only the narrower
+    # cast must still fail, independently of the remaining property's number.
+    check([binary, str(ir), flag], 1, "floating-point conversion out of range")

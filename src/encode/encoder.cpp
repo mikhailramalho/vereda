@@ -147,7 +147,7 @@ Term Encoder::assuming(Term e) {
   // to 3.3 GB by bound 25).
   auto truth = [&](const Term &x) {
     Term v = root(facts, x);
-    return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
+    return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : decideFloat(x);
   };
   Term r = e.isBool() ? t.assuming(e, [&](const Term &x) { return known(facts, x); }, 256, truth)
                       : t.assuming(e, [&](const Term &x) { return known(facts, x); });
@@ -196,6 +196,7 @@ void Encoder::learn(const Term &cond, Facts &into) {
                into.set(key(r), {Term(), b});
            });
   t.truths(cond, true, [&](const Term &x, bool holds) {
+    learnFloat(x, holds, into);
     if (x.isBool() && !t.constant(x))
       into.set(key(x), {t.boolean(holds), std::nullopt});
   });
@@ -219,7 +220,22 @@ std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
             r.bounds->excluded.size() < Terms::MaxExcluded)
           r.bounds->excluded.push_back(v);
   }
-  if (!r.equal && !r.bounds)
+  if (a.floating && b.floating) {
+    FloatBounds f = *a.floating;
+    const FloatBounds &g = *b.floating;
+    if (!f.numeric) {
+      f = g;
+    } else if (g.numeric) {
+      auto lo = f.lo.compare(g.lo), hi = f.hi.compare(g.hi);
+      if (lo == APFloat::cmpGreaterThan) f.lo = g.lo, f.loOpen = g.loOpen;
+      else if (lo == APFloat::cmpEqual) f.loOpen &= g.loOpen;
+      if (hi == APFloat::cmpLessThan) f.hi = g.hi, f.hiOpen = g.hiOpen;
+      else if (hi == APFloat::cmpEqual) f.hiOpen &= g.hiOpen;
+    }
+    f.nan = a.floating->nan || g.nan;
+    r.floating = std::make_shared<FloatBounds>(std::move(f));
+  }
+  if (!r.equal && !r.bounds && !r.floating)
     return std::nullopt;
   return r;
 }
@@ -825,6 +841,113 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
   return r;
 }
 
+// Float facts use a separate key per interpretation: the same bits can be
+// viewed as different float formats under fp2bv.
+static Encoder::Facts::Key floatKey(Term value, const APFloat &constant) {
+  return {reinterpret_cast<uintptr_t>(value.id()),
+          reinterpret_cast<uintptr_t>(&constant.getSemantics())};
+}
+
+void Encoder::learnFloat(const Term &condition, bool holds, Facts &into) {
+  auto it = floatComparisons.find(condition.id());
+  if (it == floatComparisons.end())
+    return;
+  const FloatComparison &c = it->second;
+  auto k = floatKey(c.value, c.constant);
+  const Fact *old = into.find(k);
+  if (!old && !holds && c.predicate == CmpInst::FCMP_OEQ)
+    return; // One excluded value alone cannot narrow an interval.
+  FloatBounds b = old && old->floating
+                      ? *old->floating
+                      : FloatBounds{APFloat::getInf(c.constant.getSemantics(), true),
+                                    APFloat::getInf(c.constant.getSemantics())};
+  auto lower = [&](bool open) {
+    auto order = b.lo.compare(c.constant);
+    if (order == APFloat::cmpLessThan) b.lo = c.constant, b.loOpen = open;
+    else if (order == APFloat::cmpEqual) b.loOpen |= open;
+  };
+  auto upper = [&](bool open) {
+    auto order = b.hi.compare(c.constant);
+    if (order == APFloat::cmpGreaterThan) b.hi = c.constant, b.hiOpen = open;
+    else if (order == APFloat::cmpEqual) b.hiOpen |= open;
+  };
+  if (c.predicate == CmpInst::FCMP_UNO) {
+    if (holds) b.numeric = false;
+    else b.nan = false;
+  } else {
+    if (holds)
+      b.nan = false; // Negating an ordered comparison does not exclude NaN.
+    switch (c.predicate) {
+    case CmpInst::FCMP_OLT: holds ? upper(true) : lower(false); break;
+    case CmpInst::FCMP_OLE: holds ? upper(false) : lower(true); break;
+    case CmpInst::FCMP_OGT: holds ? lower(true) : upper(false); break;
+    case CmpInst::FCMP_OGE: holds ? lower(false) : upper(true); break;
+    case CmpInst::FCMP_OEQ:
+      if (holds) {
+        lower(false);
+        upper(false);
+      } else if (b.lo.compare(c.constant) == APFloat::cmpEqual &&
+                 b.hi.compare(c.constant) == APFloat::cmpEqual) {
+        b.numeric = false;
+      }
+      break;
+    default: llvm_unreachable("float bound predicate");
+    }
+    auto order = b.lo.compare(b.hi);
+    if (order == APFloat::cmpGreaterThan ||
+        (order == APFloat::cmpEqual && (b.loOpen || b.hiOpen)))
+      b.numeric = false;
+  }
+  if (old && old->floating && *old->floating == b)
+    return;
+  into.set(k, {Term(), std::nullopt, std::make_shared<FloatBounds>(std::move(b))});
+}
+
+int Encoder::decideFloat(const Term &condition) const {
+  auto it = floatComparisons.find(condition.id());
+  if (it == floatComparisons.end())
+    return -1;
+  const FloatComparison &c = it->second;
+  const Fact *fact = facts.find(floatKey(c.value, c.constant));
+  if (!fact || !fact->floating)
+    return -1;
+  const FloatBounds &b = *fact->floating;
+  if (!b.numeric && !b.nan)
+    return -1; // Contradictory assumptions need no arbitrary truth value here.
+  if (c.predicate == CmpInst::FCMP_UNO)
+    return !b.nan ? 0 : !b.numeric ? 1 : -1;
+  bool yes = false, no = !b.numeric;
+  if (b.numeric) {
+    auto lo = b.lo.compare(c.constant), hi = b.hi.compare(c.constant);
+    bool below = hi == APFloat::cmpLessThan || (hi == APFloat::cmpEqual && b.hiOpen);
+    bool above = lo == APFloat::cmpGreaterThan || (lo == APFloat::cmpEqual && b.loOpen);
+    switch (c.predicate) {
+    case CmpInst::FCMP_OLT:
+      yes = below;
+      no = lo == APFloat::cmpGreaterThan || lo == APFloat::cmpEqual;
+      break;
+    case CmpInst::FCMP_OLE:
+      yes = hi == APFloat::cmpLessThan || hi == APFloat::cmpEqual;
+      no = above;
+      break;
+    case CmpInst::FCMP_OGT:
+      yes = above;
+      no = hi == APFloat::cmpLessThan || hi == APFloat::cmpEqual;
+      break;
+    case CmpInst::FCMP_OGE:
+      yes = lo == APFloat::cmpGreaterThan || lo == APFloat::cmpEqual;
+      no = below;
+      break;
+    case CmpInst::FCMP_OEQ:
+      yes = lo == APFloat::cmpEqual && hi == APFloat::cmpEqual && !b.loOpen && !b.hiOpen;
+      no = below || above;
+      break;
+    default: llvm_unreachable("float bound predicate");
+    }
+  }
+  return no ? 0 : yes && !b.nan ? 1 : -1;
+}
+
 Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   if (p == CmpInst::FCMP_FALSE || p == CmpInst::FCMP_TRUE)
     return t.boolean(p == CmpInst::FCMP_TRUE);
@@ -837,27 +960,53 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   // SMT-LIB's fp.eq, fp.lt, fp.leq, fp.gt and fp.geq all return false on a
   // NaN, so ordered predicates hold directly and unordered ones are their
   // negations; only UNO, ORD, ONE and UEQ need explicit NaN checks.
+  auto ordered = [&](CmpInst::Predicate pred) {
+    camada::SMTExprRef raw;
+    switch (pred) {
+    case CmpInst::FCMP_OEQ: raw = s.mkFPEqual(a, b); break;
+    case CmpInst::FCMP_OLT: raw = s.mkFPLt(a, b); break;
+    case CmpInst::FCMP_OLE: raw = s.mkFPLe(a, b); break;
+    case CmpInst::FCMP_OGT: raw = s.mkFPGt(a, b); break;
+    case CmpInst::FCMP_OGE: raw = s.mkFPGe(a, b); break;
+    default: llvm_unreachable("ordered float comparison");
+    }
+    Term r = t.fromSolver(raw);
+    if ((ca || cb) && !t.constant(r))
+      floatComparisons.try_emplace(r.id(), FloatComparison{
+          ca ? value(rhs) : value(lhs), ca ? *ca : *cb,
+          ca ? CmpInst::getSwappedPredicate(pred) : pred});
+    return r;
+  };
+  auto nan = [&](const Value *v, const camada::SMTExprRef &f) {
+    if (auto constant = constFloat(v))
+      return t.boolean(constant->isNaN());
+    Term r = t.fromSolver(s.mkFPIsNaN(f));
+    if (!t.constant(r))
+      floatComparisons.try_emplace(r.id(), FloatComparison{
+          value(v), APFloat::getZero(v->getType()->getFltSemantics()), CmpInst::FCMP_UNO});
+    return r;
+  };
   switch (p) {
-  case CmpInst::FCMP_OEQ: return t.fromSolver(s.mkFPEqual(a, b));
-  case CmpInst::FCMP_OGT: return t.fromSolver(s.mkFPGt(a, b));
-  case CmpInst::FCMP_OGE: return t.fromSolver(s.mkFPGe(a, b));
-  case CmpInst::FCMP_OLT: return t.fromSolver(s.mkFPLt(a, b));
-  case CmpInst::FCMP_OLE: return t.fromSolver(s.mkFPLe(a, b));
-  case CmpInst::FCMP_UNE: return t.lnot(t.fromSolver(s.mkFPEqual(a, b)));
-  case CmpInst::FCMP_UGT: return t.lnot(t.fromSolver(s.mkFPLe(a, b)));
-  case CmpInst::FCMP_UGE: return t.lnot(t.fromSolver(s.mkFPLt(a, b)));
-  case CmpInst::FCMP_ULT: return t.lnot(t.fromSolver(s.mkFPGe(a, b)));
-  case CmpInst::FCMP_ULE: return t.lnot(t.fromSolver(s.mkFPGt(a, b)));
+  case CmpInst::FCMP_OEQ: return ordered(CmpInst::FCMP_OEQ);
+  case CmpInst::FCMP_OGT: return ordered(CmpInst::FCMP_OGT);
+  case CmpInst::FCMP_OGE: return ordered(CmpInst::FCMP_OGE);
+  case CmpInst::FCMP_OLT: return ordered(CmpInst::FCMP_OLT);
+  case CmpInst::FCMP_OLE: return ordered(CmpInst::FCMP_OLE);
+  case CmpInst::FCMP_UNE: return t.lnot(ordered(CmpInst::FCMP_OEQ));
+  case CmpInst::FCMP_UGT: return t.lnot(ordered(CmpInst::FCMP_OLE));
+  case CmpInst::FCMP_UGE: return t.lnot(ordered(CmpInst::FCMP_OLT));
+  case CmpInst::FCMP_ULT: return t.lnot(ordered(CmpInst::FCMP_OGE));
+  case CmpInst::FCMP_ULE: return t.lnot(ordered(CmpInst::FCMP_OGT));
   case CmpInst::FCMP_UNO:
   case CmpInst::FCMP_ORD:
   case CmpInst::FCMP_ONE:
   case CmpInst::FCMP_UEQ: {
-    Term unordered = t.lor(t.fromSolver(s.mkFPIsNaN(a)), t.fromSolver(s.mkFPIsNaN(b)));
+    Term unordered = t.lor(nan(lhs, a), nan(rhs, b));
     if (p == CmpInst::FCMP_UNO)
       return unordered;
     if (p == CmpInst::FCMP_ORD)
       return t.lnot(unordered);
-    Term eq = t.fromSolver(s.mkFPEqual(a, b));
+    Term eq = ordered(CmpInst::FCMP_OEQ);
     return p == CmpInst::FCMP_ONE ? t.land(t.lnot(unordered), t.lnot(eq))
                                   : t.lor(unordered, eq);
   }
