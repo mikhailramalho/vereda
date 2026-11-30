@@ -308,7 +308,7 @@ private:
   // select without the cache below.
   Ref uncached(const Ref &array, const Ref &index);
   // decide without clearing scratch, for queries under one known.
-  int decided(const Ref &cmp, Known known);
+  int decided(const Ref &cmp, Known known, unsigned depth = 0);
   // One node of assuming's walk, memoised in memo, over budget nodes.
   Ref assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
               unsigned &budget);

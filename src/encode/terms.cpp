@@ -695,6 +695,51 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
   if (a == b) return boolean(true);
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb) return boolean(*ca == *cb);
+  if (a.isBV() && b.isBV()) {
+    const Ref *c = ca ? &a : cb ? &b : nullptr;
+    const Ref &x = ca ? b : a;
+    if (c) {
+      const Node *choice = node(x);
+      const Node *yes = choice && choice->op == Op::Ite ? node(choice->b) : nullptr;
+      const Node *no = choice && choice->op == Op::Ite ? node(choice->c) : nullptr;
+      if ((yes && yes->op == Op::Ite) || (no && no->op == Op::Ite)) {
+        // A bounded tree of constant choices has a Boolean equivalent with
+        // one comparison at each leaf. Limit both depth and size to keep
+        // expansion linear for chains and bounded for wider DAGs.
+        llvm::SmallVector<std::pair<Ref, unsigned>, 16> work{{x, 0}};
+        llvm::DenseSet<std::pair<const void *, unsigned>> seen;
+        bool constants = true;
+        while (!work.empty() && constants) {
+          auto [term, depth] = work.pop_back_val();
+          if (constant(term) || !seen.insert({term.id(), depth}).second)
+            continue;
+          const Node *n = node(term);
+          if (!n || n->op != Op::Ite || depth == 32 || seen.size() >= 128) {
+            constants = false;
+            break;
+          }
+          work.emplace_back(n->b, depth + 1);
+          work.emplace_back(n->c, depth + 1);
+        }
+        if (constants && choice) {
+          Ref guard = choice->a, yes = choice->b, no = choice->c;
+          Ref yesEq = eq(*c, yes), noEq = eq(*c, no);
+          return ite(guard, yesEq, noEq);
+        }
+      }
+
+      // When one arm is the compared constant, expose the guard only if the
+      // other arm is small enough that its comparison cannot duplicate a
+      // large data term.
+      if (choice && choice->op == Op::Ite) {
+        Ref guard = choice->a, yes = choice->b, no = choice->c;
+        if (yes == *c && within(no, 32))
+          return lor(guard, eq(no, *c));
+        if (no == *c && within(yes, 32))
+          return lor(lnot(guard), eq(yes, *c));
+      }
+    }
+  }
   if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return eq(x, y); }))
     return r;
   if (a.isBool()) {
@@ -1374,15 +1419,39 @@ int Terms::decide(const Ref &cmp, Known known) {
   return decided(cmp, known);
 }
 
-int Terms::decided(const Ref &cmp, Known known) {
+int Terms::decided(const Ref &cmp, Known known, unsigned depth) {
+  if (depth == 64)
+    return -1;
   const Node *n = node(cmp);
   if (!n)
     return -1;
   switch (n->op) {
   case Op::Not: {
-    int d = decided(n->a, known);
+    int d = decided(n->a, known, depth + 1);
     return d < 0 ? d : !d;
   }
+  case Op::And:
+  case Op::Or: {
+    int a = decided(n->a, known, depth + 1);
+    int b = decided(n->b, known, depth + 1);
+    if (n->op == Op::And) {
+      if (a == 0 || b == 0) return 0;
+      if (a == 1 && b == 1) return 1;
+    } else {
+      if (a == 1 || b == 1) return 1;
+      if (a == 0 && b == 0) return 0;
+    }
+    return -1;
+  }
+  case Op::Ite:
+    if (n->b.isBool()) {
+      int c = decided(n->a, known, depth + 1);
+      if (c >= 0)
+        return decided(c ? n->b : n->c, known, depth + 1);
+      int a = decided(n->b, known, depth + 1), b = decided(n->c, known, depth + 1);
+      return a >= 0 && a == b ? a : -1;
+    }
+    return -1;
   case Op::Ult:
   case Op::Ule:
   case Op::Slt:
