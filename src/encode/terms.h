@@ -280,7 +280,8 @@ public:
   // bounded as the other side is; x on one side of a negated = with a
   // constant c on the other, which moves off c when c is an end of its
   // range and is excluded otherwise. A bound on an extension also bounds
-  // its operand.
+  // its operand. A disjunction keeps the hull of bounds each alternative
+  // implies, under shared split, depth and per-alternative term limits.
   void narrow(const Ref &cond, bool holds, Known known,
               llvm::function_ref<void(const Ref &, const Bounds &)> set);
   // e as known's path sees it: every comparison and overflow test decide
@@ -304,9 +305,12 @@ public:
 
 private:
   struct Node;
+  void narrow(const Ref &cond, bool holds, Known known,
+              llvm::function_ref<void(const Ref &, const Bounds &)> set,
+              unsigned &splits, unsigned depth);
   // f(lit, holds) for each implied literal, expanding not, true and, false
   // or and Bool ites whose constant arm forces a side. Other connectives
-  // stay opaque literals. At most 64 terms, each sign walked once, nearer
+  // stay opaque literals. At most 128 terms, each sign walked once, nearer
   // the top first.
   void literals(const Ref &cond, bool holds,
                 llvm::function_ref<void(const Ref &, bool)> f) const;

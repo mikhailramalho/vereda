@@ -1616,6 +1616,13 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set) {
+  unsigned splits = 4;
+  narrow(cond, holds, known, set, splits, 0);
+}
+
+void Terms::narrow(const Ref &cond, bool holds, Known known,
+                   llvm::function_ref<void(const Ref &, const Bounds &)> set,
+                   unsigned &splits, unsigned depth) {
   // e's bounds under known as they are now.
   auto now = [&](const Ref &e) {
     unsigned w = e.width();
@@ -1699,15 +1706,15 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       if (!seen.insert({x.id(), h}).second)
         continue;
       if (!alternativeBudget)
-        return;
+        return false;
       --alternativeBudget;
       if (const APInt *v = constant(x)) {
         if (v->isZero() == h) // this alternative cannot hold
           continue;
-        return; // a true alternative leaves the term unrestricted
+        return false; // a true alternative leaves the term unrestricted
       }
       const Node *n = node(x);
-      if (!n) return;
+      if (!n) return false;
       if (n->op == Op::Not) {
         work.emplace_back(n->a, !h);
       } else if ((n->op == Op::Or && h) || (n->op == Op::And && !h)) {
@@ -1725,7 +1732,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
         Ref term = n->a, c = n->b;
         if (constant(term)) std::swap(term, c);
         const APInt *v = constant(c);
-        if (!v || constant(term) || (subject && subject != term)) return;
+        if (!v || constant(term) || (subject && subject != term)) return false;
         uint64_t u = v->getZExtValue();
         int64_t vSigned = v->getSExtValue();
         if (!subject) {
@@ -1737,7 +1744,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
           span.slo = std::min(span.slo, vSigned);
           span.shi = std::max(span.shi, vSigned);
         }
-      } else return;
+      } else return false;
     }
     if (subject) {
       Bounds before = now(subject), after = before;
@@ -1747,13 +1754,83 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       after.shi = std::min(after.shi, span.shi);
       update(subject, before, after);
     }
+    return bool(subject);
+  };
+  auto disjunction = [&](const Ref &lit, bool h) {
+    const Node *n = node(lit);
+    bool choice = n->op == Op::Ite && n->b.isBool();
+    if ((!choice && !((n->op == Op::Or && h) || (n->op == Op::And && !h))) ||
+        !splits || depth >= 4 || !within(lit, 32))
+      return;
+    --splits;
+    using Local = llvm::SmallDenseMap<const void *, std::pair<Ref, Bounds>, 8>;
+    Local left, right;
+    auto analyze = [&](Local &facts, const Ref &arm, bool yes) {
+      auto localKnown = [&](const Ref &x) -> std::optional<Bounds> {
+        auto it = facts.find(x.id());
+        return it != facts.end() ? std::optional<Bounds>(it->second.second) : known(x);
+      };
+      auto keep = [&](const Ref &x, const Bounds &b) {
+        if (facts.size() < 16 || facts.count(x.id()))
+          facts[x.id()] = {x, b};
+      };
+      if (choice)
+        narrow(n->a, yes, localKnown, keep, splits, depth + 1);
+      narrow(arm, h, localKnown, keep, splits, depth + 1);
+    };
+    analyze(left, choice ? n->b : n->a, true);
+    analyze(right, choice ? n->c : n->b, false);
+    auto get = [&](const Local &facts, const Ref &x) -> std::optional<Bounds> {
+      if (auto it = facts.find(x.id()); it != facts.end())
+        return it->second.second;
+      if (const APInt *v = constant(x); v && v->getBitWidth() <= 64)
+        return Bounds{v->getZExtValue(), v->getZExtValue(), v->getSExtValue(), v->getSExtValue()};
+      return known(x);
+    };
+    auto join = [&](const Ref &x, const Bounds &a, const Bounds &b) {
+      Bounds hull{std::min(a.ulo, b.ulo), std::max(a.uhi, b.uhi),
+                  std::min(a.slo, b.slo), std::max(a.shi, b.shi)};
+      auto out = [&](const Bounds &bound, uint64_t v) {
+        int64_t sv = toSigned(v, x.width());
+        return v < bound.ulo || v > bound.uhi || sv < bound.slo || sv > bound.shi ||
+               llvm::is_contained(bound.excluded, v);
+      };
+      for (const Bounds *bound : {&a, &b})
+        for (uint64_t v : bound->excluded)
+          if (hull.excluded.size() < MaxExcluded && out(a, v) && out(b, v) &&
+              !llvm::is_contained(hull.excluded, v))
+            hull.excluded.push_back(v);
+      Bounds before = now(x);
+      update(x, before, intersect(before, hull));
+    };
+    for (const auto &[id, fact] : left)
+      if (auto b = get(right, fact.first))
+        join(fact.first, fact.second, *b);
+    // A pushed comparison bounds the data phi as well as its separate arms.
+    // Build its raw node: contextual ite folding would reenter narrow here.
+    if (choice) {
+      const Node *p = node(n->b), *q = node(n->c);
+      auto comparison = [](const Node *x) {
+        return x && (x->op == Op::Eq || x->op == Op::Ult || x->op == Op::Ule ||
+                     x->op == Op::Slt || x->op == Op::Sle);
+      };
+      if (comparison(p) && comparison(q))
+        for (auto [x, y] : {std::pair(p->a, q->a), std::pair(p->b, q->b)})
+          if (x.isBV() && y.isBV() && x.width() == y.width() && x.width() <= 64 &&
+              !(constant(x) && constant(y))) {
+            auto a = get(left, x), b = get(right, y);
+            if (a && b)
+              join(x == y ? x : make({Op::Ite, n->a, x, y}), *a, *b);
+          }
+    }
   };
   literals(cond, holds, [&](const Ref &lit, bool h) {
     const Node *p = node(lit);
     if (!p) return;
     const Node &n = *p;
     if (n.op == Op::Or || n.op == Op::And || n.op == Op::Ite) {
-      alternatives(lit, h);
+      if (!alternatives(lit, h))
+        disjunction(lit, h);
       return;
     }
     bool sign = n.op == Op::Slt || n.op == Op::Sle;
