@@ -17,6 +17,3 @@ int main(void)
 // RUN: -m64
 // EXPECT: ^\s*dereference failure: NULL pointer$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^\s*dereference failure: NULL pointer$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

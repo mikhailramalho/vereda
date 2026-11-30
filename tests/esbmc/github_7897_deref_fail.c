@@ -15,6 +15,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_7897_deref_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*dereference failure: NULL pointer$
-// Vereda: unmet EXPECT: ^.*dereference failure: NULL pointer$
-// MODE: FUTURE
-// Vereda: verdict FAILED

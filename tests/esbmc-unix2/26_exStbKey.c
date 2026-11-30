@@ -5204,3 +5204,8 @@ for(counter=0; counter<argc; counter++)
 // EXPECT-NOT: ^VERIFICATION FAILED$
 // Its imported verdict needed ESBMC's bound, and Vereda does not settle it without one within the test timeout: a no-false-alarm test.
 // Capped at bound 8 so it does not spend the test timeout climbing incremental BMC's bounds.
+// Vereda: unmet EXPECT-NOT: ^VERIFICATION FAILED$
+// MODE: KNOWNBUG
+// Vereda: verdict FAILED
+// eventBuffer is set by a call through dfb's function pointer, which Vereda havocs: it may stay null,
+// and the program calls eventBuffer->GetEvent unchecked. ESBMC drops that call and passes.

@@ -41,6 +41,3 @@ char * ap_cpystrn(char *dst, const char *src, size_t dst_size)
 // Imported from ESBMC regression/esbmc/17_apache
 // RUN: --entry ap_cpystrn
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

@@ -1,3 +1,5 @@
+// RUN: --ub-pointer-check=false
+// The memory model, not the null checks: some writes go through pointers that may be null.
 // An array with more than LLVM's default capture-tracking cap (100 uses) is
 // still owned and not exposed when its address does not escape.
 // EXPECT: ^VERIFICATION SUCCESSFUL$

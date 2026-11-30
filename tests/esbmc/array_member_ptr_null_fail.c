@@ -12,6 +12,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/array_member_ptr_null_fail
 // EXPECT: ^  dereference failure: NULL pointer$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  dereference failure: NULL pointer$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
