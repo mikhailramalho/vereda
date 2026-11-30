@@ -418,6 +418,8 @@ private:
   // assumes: C allows 0, but programs read argv[0], the program's name,
   // unchecked. envp, POSIX's third argument, is not null either.
   static constexpr unsigned MaxArgs = 8;
+  // Tells a use-after-free check from the null check at the same call.
+  static constexpr char freedCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -1993,20 +1995,31 @@ private:
       return t.land(guard, holds);
     }
     // A load or store through c's pointer argument follows (ir's
-    // checkDereferences): it must not be into the null object.
+    // checkDereferences): it must not be into the null object, which ir
+    // says it may be by the second argument, nor into a heap object the
+    // path already freed.
     if (name == "__vereda_check_deref") {
       if (!counts(false))
         return guard;
-      Term null = mem.equal(enc.value(c.getArgOperand(0)), mem.null());
-      if (t.isFalse(null))
-        return guard;
+      Term p = enc.value(c.getArgOperand(0));
+      Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne() ? mem.equal(p, mem.null())
+                                                                 : t.boolean(false);
+      Term freed = mem.freed(st, p);
       // In a model, at the program's call to it.
-      assertion(c.getDebugLoc() || !site ? c : *site, t.land(guard, null),
-                "dereference failure: NULL pointer", "", nullptr,
-                checks::Property::NullDereference);
-      if (opts.multiProperty) // goes on past a failure, as an assertion does
+      const Instruction &at = c.getDebugLoc() || !site ? c : *site;
+      Term holds = t.boolean(true);
+      if (!t.isFalse(null)) {
+        assertion(at, t.land(guard, null), "dereference failure: NULL pointer", "", nullptr,
+                  checks::Property::NullDereference);
+        holds = t.lnot(null);
+      }
+      if (!t.isFalse(freed)) {
+        assertion(at, t.land(guard, freed), "dereference failure: invalidated dynamic object",
+                  "", &freedCheck, checks::Property::UseAfterFree);
+        holds = t.land(holds, t.lnot(freed));
+      }
+      if (opts.multiProperty || t.isTrue(holds)) // goes on past a failure, as an assertion does
         return guard;
-      Term holds = t.lnot(null);
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
