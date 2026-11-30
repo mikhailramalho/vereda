@@ -1,8 +1,9 @@
 // memchr on a pointer that may be null, with a length of at least 1, fails,
-// worded as ESBMC's check on memchr.
+// worded as ESBMC's check on memchr. Its model's loop, run for a nondet length,
+// checks its reads too, and that check sorts first at the line.
 // RUN: -m64
 // RUN: -m32
-// EXPECT: ^  FAILED       \[main\.null-pointer-dereference\.1\]  line 18  dereference failure: NULL pointer on memchr$
+// EXPECT: ^  FAILED       \[main\.null-pointer-dereference\.\d\]  line 19  dereference failure: NULL pointer on memchr$
 // EXPECT: ^VERIFICATION FAILED$
 #include <string.h>
 

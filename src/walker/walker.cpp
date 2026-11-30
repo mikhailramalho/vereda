@@ -418,13 +418,9 @@ private:
   // assumes: C allows 0, but programs read argv[0], the program's name,
   // unchecked. envp, POSIX's third argument, is not null either.
   static constexpr unsigned MaxArgs = 8;
-  // Per-kind what pointers for null and freed claims (ir::load.cpp sends
-  // kind 0 for loads/stores/atomics and memset, 1=DST, 2=SRC, 3=memcmp,
-  // 4=memchr).  freedCheck[0] is reused for the freed claim when kind is
-  // 0; freed claims for other kinds get distinct entries.
-  static constexpr char nullCheck[5] = {};
-  static constexpr char freedCheck = 0;
-  static constexpr char freedChecks[5] = {freedCheck, 1, 2, 3, 4};
+  // Tell apart the null and use-after-free checks of one call, per kind of
+  // operand (ir's checkDereferences).
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {};
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -1999,45 +1995,36 @@ private:
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
-    // A load, store, atomic, or memory operation through c's pointer argument
-    // follows (ir's checkDereferences): it must not be into the null object,
-    // which ir says it may be by the second argument, nor into a heap object
-    // the path already freed.  Arguments: ptr, may-be-null, length (i64),
-    // kind (i32: 0=default, 1=DST, 2=SRC, 3=memcmp, 4=memchr).
+    // A load or store through c's pointer argument follows (ir's
+    // checkDereferences), or a memory operation of the length the third
+    // says: where it is not 0, it must not be into the null object, which
+    // ir says it may be by the second argument, nor into a heap object the
+    // path already freed. The fourth picks the null check's wording.
     if (name == "__vereda_check_deref") {
       if (!counts(false) && opts.property != Property::ValidMemSafety)
         return guard;
-      Term p = enc.value(c.getArgOperand(0));
+      static constexpr const char *nullComment[] = {
+          "dereference failure: NULL pointer", "dereference failure: NULL pointer on DST",
+          "dereference failure: NULL pointer on SRC", "dereference failure: NULL pointer on memcmp",
+          "dereference failure: NULL pointer on memchr"};
+      Term p = enc.value(c.getArgOperand(0)), length = enc.value(c.getArgOperand(2));
       unsigned kind = cast<ConstantInt>(c.getArgOperand(3))->getZExtValue();
-      // Zero length touches nothing: skip the checks.
-      Term len = enc.value(c.getArgOperand(2));
-      Term nonzero = t.lnot(t.eq(len, t.bv(0, len.width())));
-      // Null condition: nonzero and into the null object.
-      Term null = t.land(nonzero,
-                         cast<ConstantInt>(c.getArgOperand(1))->isOne()
-                           ? mem.equal(p, mem.null())
-                           : t.boolean(false));
-      // Freed condition: nonzero and into a freed object.
-      Term freed = t.land(nonzero, mem.freed(st, p));
+      Term touched = t.lnot(t.eq(length, t.bv(0, length.width())));
+      Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne()
+                      ? t.land(touched, mem.equal(p, mem.null()))
+                      : t.boolean(false);
+      Term freed = t.land(touched, mem.freed(st, p));
       // In a model, at the program's call to it.
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
-      // Null comment per kind.
-      static constexpr char nullComments[][45] = {
-          "dereference failure: NULL pointer",          // 0
-          "dereference failure: NULL pointer on DST",   // 1
-          "dereference failure: NULL pointer on SRC",   // 2
-          "dereference failure: NULL pointer on memcmp",// 3
-          "dereference failure: NULL pointer on memchr" // 4
-      };
       Term holds = t.boolean(true);
       if (!t.isFalse(null)) {
-        assertion(at, t.land(guard, null), nullComments[kind], "", &nullCheck[kind],
+        assertion(at, t.land(guard, null), nullComment[kind], "", &nullCheck[kind],
                   checks::Property::NullDereference);
         holds = t.lnot(null);
       }
       if (!t.isFalse(freed)) {
         assertion(at, t.land(guard, freed), "dereference failure: invalidated dynamic object",
-                  "", &freedChecks[kind], checks::Property::UseAfterFree);
+                  "", &freedCheck[kind], checks::Property::UseAfterFree);
         holds = t.land(holds, t.lnot(freed));
       }
       if (opts.multiProperty || t.isTrue(holds)) // goes on past a failure, as an assertion does
