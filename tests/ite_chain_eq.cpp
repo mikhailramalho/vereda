@@ -48,6 +48,17 @@ int main() {
   assert(t.eq(t.bv(2, 32), chain) == folded);
   equivalent(t.eq(t.bv(2, 32), chain), chain, t.bv(2, 32));
 
+  // Shared subtrees remain linear to rewrite rather than being expanded
+  // once for every path through the DAG.
+  Term shared = zero;
+  for (unsigned i = 0; i < 10; ++i) {
+    Term left = t.ite(g(50 + 3 * i), shared, t.bv(100 + 2 * i, 32));
+    Term right = t.ite(g(51 + 3 * i), shared, t.bv(101 + 2 * i, 32));
+    shared = t.ite(g(52 + 3 * i), left, right);
+  }
+  Term sharedEq = t.eq(shared, t.bv(100, 32));
+  equivalent(sharedEq, shared, t.bv(100, 32));
+
   Term small = t.ite(g(32), zero, t.ite(g(33), one, zero));
   Term smallExpected = t.ite(g(32), t.boolean(false), g(33));
   Term smallFold = t.eq(small, one);

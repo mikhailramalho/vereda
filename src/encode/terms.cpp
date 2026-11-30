@@ -722,9 +722,22 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
           work.emplace_back(n->c, depth + 1);
         }
         if (constants && choice) {
-          Ref guard = choice->a, yes = choice->b, no = choice->c;
-          Ref yesEq = eq(*c, yes), noEq = eq(*c, no);
-          return ite(guard, yesEq, noEq);
+          // Choices can share subtrees. Memoize the comparison so the rewrite
+          // stays linear in the validated DAG rather than its unfolded tree.
+          llvm::DenseMap<const void *, Ref> folded;
+          const APInt target = *constant(*c);
+          auto fold = [&](auto &&self, const Ref &term) -> Ref {
+            if (const APInt *value = constant(term))
+              return boolean(target == *value);
+            if (auto it = folded.find(term.id()); it != folded.end())
+              return it->second;
+            const Node *n = node(term);
+            Ref guard = n->a, yes = n->b, no = n->c;
+            Ref result = ite(guard, self(self, yes), self(self, no));
+            folded.try_emplace(term.id(), result);
+            return result;
+          };
+          return fold(fold, x);
         }
       }
 
