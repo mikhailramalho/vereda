@@ -451,9 +451,11 @@ std::optional<APFloat> Encoder::constFloat(const Value *v) {
     return std::nullopt;
   Term e = value(v);
   const APInt *c = nullptr;
-  if (!useNative(v->getType()))
+  if (!useNative(v->getType())) {
     c = t.constant(e);
-  else if (auto it = floatBits.find(e.id()); it != floatBits.end())
+    if (!c && fp80NaNs.contains(e.id()))
+      return APFloat::getQNaN(*sem);
+  } else if (auto it = floatBits.find(e.id()); it != floatBits.end())
     c = &it->second;
   if (!c)
     return std::nullopt;
@@ -481,8 +483,59 @@ Term Encoder::folded(const APFloat &r, Type *ty) {
 
 static bool isNaN(const std::optional<APFloat> &c) { return c && c->isNaN(); }
 
+// Whether x, an x86_fp80 value with its integer bit set, is a NaN.
+static Term fp80NaN(Terms &t, const Term &x) {
+  return t.land(t.eq(t.extract(x, 78, 64), t.bv(0x7fff, 15)),
+                t.lnot(t.eq(t.extract(x, 62, 0), t.bv(0, 63))));
+}
+
+// x87's rules, as measured on hardware (#605): an operand that is not
+// canonical (exponent nonzero, integer bit clear: a pseudo-NaN,
+// pseudo-infinity or unnormal) makes the operation invalid; one NaN operand
+// gives that NaN quieted (bit 62 set), sign and payload kept, on either
+// side; of two NaNs, a quiet one wins over a signalling one, then the
+// larger significand, then the positive one; an invalid operation gives the
+// negative default NaN FFFF C000000000000000.
+Term Encoder::x87NaN(Term a, Term b) {
+  auto invalid = [&](const Term &x) {
+    return t.land(t.lnot(t.eq(t.extract(x, 78, 64), t.bv(0, 15))),
+                  t.eq(t.extract(x, 63, 63), t.bv(0, 1)));
+  };
+  Term quiet = t.bv(APInt::getOneBitSet(80, 62));
+  Term qa = t.bvor(a, quiet), qb = t.bvor(b, quiet);
+  Term sigA = t.extract(qa, 63, 0), sigB = t.extract(qb, 63, 0);
+  Term quietA = t.extract(a, 62, 62), quietB = t.extract(b, 62, 62);
+  Term takeA = t.ite(t.eq(quietA, quietB),
+                     t.ite(t.eq(sigA, sigB), t.eq(t.extract(a, 79, 79), t.bv(0, 1)),
+                           t.ugt(sigA, sigB)),
+                     t.eq(quietA, t.bv(1, 1)));
+  Term def = t.bv(APInt::getHighBitsSet(80, 18));
+  Term r = t.ite(t.lor(invalid(a), invalid(b)), def,
+                 t.ite(fp80NaN(t, a), t.ite(fp80NaN(t, b), t.ite(takeA, qa, qb), qa),
+                       t.ite(fp80NaN(t, b), qb, def)));
+  fp80NaNs.insert(r.id()); // every choice is a NaN
+  return r;
+}
+
+Term Encoder::x87(Term r, Term a, Term b, Type *ty) {
+  if (!ty->isX86_FP80Ty())
+    return r;
+  Term n = t.ite(fp80NaN(t, r), x87NaN(a, b), r);
+  // A NaN operand gives a NaN, whether or not its bits are known.
+  auto known = [&](const Term &x) {
+    const APInt *c = t.constant(x);
+    return c ? APFloat(APFloat::x87DoubleExtended(), *c).isNaN() : fp80NaNs.contains(x.id());
+  };
+  if (known(a) || known(b))
+    fp80NaNs.insert(n.id());
+  return n;
+}
+
 void Encoder::knownNaN(const Term &x, Type *ty) {
-  floatBits.try_emplace(x.id(), APFloat::getQNaN(*ieee(ty)).bitcastToAPInt());
+  if (ty->isX86_FP80Ty())
+    fp80NaNs.insert(x.id());
+  else if (useNative(ty))
+    floatBits.try_emplace(x.id(), APFloat::getQNaN(*ieee(ty)).bitcastToAPInt());
 }
 
 Term Encoder::signBit(const Value *v) { return signBit(value(v), v->getType()); }
@@ -538,14 +591,17 @@ std::optional<RoundingMode> Encoder::knownRounding(std::optional<RoundingMode> m
 
 Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   Type *ty = v->getType();
+  Term x = value(v);
   if (auto c = constFloat(v)) {
+    if (c->isNaN() && ty->isX86_FP80Ty())
+      return x87NaN(x, x);
     if (std::optional<RoundingMode> known = knownRounding(mode)) {
       c->roundToIntegral(*known);
       if (Term r = folded(*c, ty))
         return r;
     }
   }
-  return bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty);
+  return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
 }
 
 // An llvm.experimental.constrained intrinsic, as clang emits each
@@ -563,16 +619,20 @@ bool Encoder::constrained(CallBase &c) {
   Term r;
   switch (op->getIntrinsicID()) {
   case Intrinsic::experimental_constrained_fadd:
-    r = bits(s.mkFPAdd(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = x87(bits(s.mkFPAdd(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
+            ty);
     break;
   case Intrinsic::experimental_constrained_fsub:
-    r = bits(s.mkFPSub(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = x87(bits(s.mkFPSub(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
+            ty);
     break;
   case Intrinsic::experimental_constrained_fmul:
-    r = bits(s.mkFPMul(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = x87(bits(s.mkFPMul(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
+            ty);
     break;
   case Intrinsic::experimental_constrained_fdiv:
-    r = bits(s.mkFPDiv(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = x87(bits(s.mkFPDiv(fp(arg(0)), fp(arg(1)), mode()), ty), value(arg(0)), value(arg(1)),
+            ty);
     break;
   case Intrinsic::experimental_constrained_frem: // exact, as fmod
     r = binary(Instruction::FRem, arg(0), arg(1));
@@ -582,7 +642,7 @@ bool Encoder::constrained(CallBase &c) {
     r = bits(s.mkFPFMA(fp(arg(0)), fp(arg(1)), fp(arg(2)), mode()), ty);
     break;
   case Intrinsic::experimental_constrained_sqrt:
-    r = bits(s.mkFPSqrt(fp(arg(0)), mode()), ty);
+    r = x87(bits(s.mkFPSqrt(fp(arg(0)), mode()), ty), value(arg(0)), value(arg(0)), ty);
     break;
   case Intrinsic::experimental_constrained_rint:
   case Intrinsic::experimental_constrained_nearbyint:
@@ -968,22 +1028,40 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
                 dst);
   }
   case Instruction::FPExt:
-  case Instruction::FPTrunc:
-    if (auto c = constFloat(op); c && ieee(dst)) {
+  case Instruction::FPTrunc: {
+    // x87 loads a float or double NaN quieted, its payload at the top of the
+    // significand; its bits are known only outside the solver's theory.
+    if (dst->isX86_FP80Ty() && (src->isFloatTy() || src->isDoubleTy()) && !useNative(src))
+      if (const APInt *c = t.constant(a); c && APFloat(*ieee(src), *c).isNaN()) {
+        unsigned frac = APFloat::semanticsPrecision(*ieee(src)) - 1;
+        APInt r = c->trunc(frac).zext(80).shl(63 - frac);
+        r.setBits(62, 79); // quiet bit, integer bit, exponent all ones
+        r.setBitVal(79, c->isSignBitSet());
+        return t.bv(r);
+      }
+    auto c = constFloat(op);
+    if (c && ieee(dst)) {
       bool loses;
       c->convert(*ieee(dst), APFloat::rmNearestTiesToEven, &loses);
       if (Term r = folded(*c, dst))
         return r;
     }
-    if (useNative(src) != useNative(dst)) {
+    Term r;
+    if (useNative(src) != useNative(dst))
       // Converting between a native FP format and a BV-encoded one (x86_fp80 /
       // bfloat): do the conversion in camada's BV FP encoding so both sides
       // share one encoding.
-      return fromBVFloat(s.mkFPToFP(bvFloat(a, src), fpSort(dst, camada::FPEncoding::BV),
-                                    s.mkRM(camada::RM::ROUND_TO_EVEN, camada::FPEncoding::BV)),
-                         dst);
-    }
-    return bits(s.mkFPToFP(fp(op), fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst)), dst);
+      r = fromBVFloat(s.mkFPToFP(bvFloat(a, src), fpSort(dst, camada::FPEncoding::BV),
+                                 s.mkRM(camada::RM::ROUND_TO_EVEN, camada::FPEncoding::BV)),
+                      dst);
+    else
+      r = bits(s.mkFPToFP(fp(op), fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst)), dst);
+    // A NaN that did not fold (a native one widened to x86_fp80) keeps the
+    // encoding's bits, but is known to be a NaN.
+    if (isNaN(c))
+      knownNaN(r, dst);
+    return r;
+  }
   default:
     break;
   }
@@ -1077,15 +1155,18 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
       }
       if (Term r = folded(*x, ty))
         return r;
+      if (ty->isX86_FP80Ty())
+        return x87NaN(value(lhs), value(rhs));
     } else if (useNative(ty) && (isNaN(x) || isNaN(y))) { // NaN in, NaN out
       return folded(x ? *x : *y, ty);
     }
     camada::SMTExprRef a = fp(lhs), b = fp(rhs), even = rm(camada::RM::ROUND_TO_EVEN, ty);
+    Term result;
     switch (opcode) {
-    case Instruction::FAdd: return bits(s.mkFPAdd(a, b, even), ty);
-    case Instruction::FSub: return bits(s.mkFPSub(a, b, even), ty);
-    case Instruction::FMul: return bits(s.mkFPMul(a, b, even), ty);
-    case Instruction::FDiv: return bits(s.mkFPDiv(a, b, even), ty);
+    case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, even), ty); break;
+    case Instruction::FSub: result = bits(s.mkFPSub(a, b, even), ty); break;
+    case Instruction::FMul: result = bits(s.mkFPMul(a, b, even), ty); break;
+    case Instruction::FDiv: result = bits(s.mkFPDiv(a, b, even), ty); break;
     case Instruction::FRem: {
       // fp.rem is IEEE remainder, whose quotient rounds to nearest; frem is
       // C's fmod, whose quotient truncates. They differ where the remainder
@@ -1109,10 +1190,12 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
           s.mkAnd(s.mkNot(s.mkFPIsZero(r)), s.mkXor(xNeg, s.mkFPLt(r, zero)));
       camada::SMTExprRef res =
           s.mkIte(fix, s.mkIte(xNeg, s.mkFPSub(r, absY, e), s.mkFPAdd(r, absY, e)), r);
-      return bv ? fromBVFloat(res, ty) : bits(res, ty);
+      result = bv ? fromBVFloat(res, ty) : bits(res, ty);
+      break;
     }
     default: throw Unsupported(std::string("instruction ") + Instruction::getOpcodeName(opcode));
     }
+    return x87(result, value(lhs), value(rhs), ty);
   }
   bool isBool = lhs->getType()->isIntegerTy(1);
   Term a = value(lhs), b = value(rhs);
@@ -1157,7 +1240,7 @@ void Encoder::encode(Instruction &inst) {
       signOps.try_emplace(r.id(), SignOp{SignOp::Neg, a, Term()});
     } else
       r = t.bvxor(a, t.bv(APInt::getSignMask(a.width())));
-    if (isNaN(c) && useNative(inst.getType()))
+    if (isNaN(c))
       knownNaN(r, inst.getType());
   } else if (auto *fc = dyn_cast<FCmpInst>(&inst)) {
     r = fcmp(fc->getPredicate(), fc->getOperand(0), fc->getOperand(1));
@@ -1281,6 +1364,8 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     r = t.bvand(a, t.bvnot(sign));
     if (id == Intrinsic::copysign)
       r = t.bvor(r, t.bvand(value(arg(1)), sign));
+    if (isNaN(constFloat(arg(0))))
+      knownNaN(r, arg(0)->getType());
     break;
   }
   case Intrinsic::sqrt: {
@@ -1292,8 +1377,11 @@ bool Encoder::fpIntrinsic(CallBase &c) {
       r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
     else if (c && ty->isDoubleTy())
       r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
+    Term x = value(arg(0));
+    if (c && ty->isX86_FP80Ty() && (c->isNaN() || (c->isNegative() && !c->isZero())))
+      r = x87NaN(x, x);
     if (!r)
-      r = bits(s.mkFPSqrt(fp(arg(0)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty);
+      r = x87(bits(s.mkFPSqrt(fp(arg(0)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty), x, x, ty);
     break;
   }
   case Intrinsic::fma:
@@ -1350,17 +1438,23 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     r = t.concat(toField(whole, ty), toField(frac, ty));
     break;
   }
-  case Intrinsic::is_fpclass:
+  case Intrinsic::is_fpclass: {
     // Natively either NaN class is any NaN, as fpClass has it; with fp2bv
-    // fpClass reads the constant's bits and folds.
-    if (auto c = constFloat(arg(0)); c && useNative(arg(0)->getType())) {
-      unsigned mask = cast<ConstantInt>(arg(1))->getZExtValue();
+    // fpClass reads the constant's bits and folds. An x86_fp80 NaN whose
+    // bits are not known folds where the mask has both NaN classes or none.
+    unsigned mask = cast<ConstantInt>(arg(1))->getZExtValue(), nanMask = mask & fcNan;
+    auto c = constFloat(arg(0));
+    if (c && useNative(arg(0)->getType())) {
       r = t.boolean(mask & (c->isNaN() ? fcNan : c->classify()));
       break;
     }
-    r = fpClass(value(arg(0)), arg(0)->getType(),
-                cast<ConstantInt>(arg(1))->getZExtValue());
+    if (isNaN(c) && !t.constant(value(arg(0))) && (nanMask == 0 || nanMask == fcNan)) {
+      r = t.boolean(nanMask);
+      break;
+    }
+    r = fpClass(value(arg(0)), arg(0)->getType(), mask);
     break;
+  }
   default:
     return false;
   }
