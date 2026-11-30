@@ -13,7 +13,8 @@
 namespace vereda::checks {
 
 enum class Property { Assertion, ArithmeticOverflow, Shift, DivisionByZero, CountZero, FloatCastOverflow, Alignment, UninitialisedRead, ArrayBounds,
-                      InvalidFree, FreeNonDynamic, FreeOffset, DoubleFree, Unwinding, Recursion };
+                      InvalidFree, FreeNonDynamic, FreeOffset, DoubleFree, NullDereference, Unwinding,
+                      Recursion };
 
 struct Check {
   Property property;
@@ -45,6 +46,7 @@ struct Check {
     case Property::FreeNonDynamic: return "free-non-dynamic-memory";
     case Property::FreeOffset: return "free-non-zero-offset";
     case Property::DoubleFree: return "invalidated-dynamic-object-freed";
+    case Property::NullDereference: return "null-pointer-dereference";
     default: return "assertion";
     }
   }

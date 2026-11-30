@@ -86,6 +86,104 @@ static void checkDivisors(Module &m) {
   }
 }
 
+// The base an access's offsets start from: q->b reads at q + 4, which is
+// not null when q is. A loop's pointer that only advances from where it
+// starts has that start as its base: strcmp's s + k is not null when s is
+// (it can only wrap to null), and the start, coming from before the loop,
+// is defined at the access. Null when it needs no null check: an alloca or
+// a global, or a pointer known not null.
+static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt) {
+  Value *base = getUnderlyingObject(p);
+  for (unsigned budget = 8; budget; --budget) {
+    auto *phi = dyn_cast<PHINode>(base);
+    Value *start = nullptr;
+    for (Value *in : phi ? phi->incoming_values() : ArrayRef<Use>()) {
+      if (getUnderlyingObject(in) == phi)
+        continue;
+      if (start && start != in) {
+        start = nullptr;
+        break;
+      }
+      start = in;
+    }
+    if (!start)
+      break;
+    base = getUnderlyingObject(start);
+  }
+  if (isa<AllocaInst, GlobalVariable>(base) ||
+      isKnownNonZero(base, SimplifyQuery(at->getModule()->getDataLayout(), dt, nullptr, at,
+                                         /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
+    return nullptr;
+  return base;
+}
+
+// Keep a check that each access's pointer is not into the null object even
+// when mem2reg or InstCombine removes the access (a read whose value is
+// unused). The check takes the base pointer itself, not a comparison with
+// null, which on a pointer a loop advances would capture its address and
+// make the objects passed to the function exposed.
+static void checkDereferences(Module &m) {
+  LLVMContext &ctx = m.getContext();
+  auto *ptr = PointerType::getUnqual(ctx);
+  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), ptr);
+  auto *fn = cast<Function>(check.getCallee());
+  // Not willreturn: an access to null after it is undefined behaviour, and
+  // LLVM removes a call that surely returns before it, as the divisor check
+  // is kept by declaring nothing.
+  fn->setDoesNotThrow();
+  fn->setOnlyAccessesInaccessibleMemory();
+  fn->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+  for (Function &f : m) {
+    SmallVector<std::pair<Instruction *, Value *>, 16> accesses;
+    for (Instruction &i : instructions(f)) {
+      Value *p = getLoadStorePointerOperand(&i);
+      if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
+        p = rmw->getPointerOperand();
+      else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&i))
+        p = x->getPointerOperand();
+      if (p)
+        accesses.push_back({&i, p});
+    }
+    if (accesses.empty())
+      continue;
+    DominatorTree dt(f);
+    for (auto [i, p] : accesses)
+      if (Value *base = derefBase(p, i, &dt)) {
+        IRBuilder<> b(i);
+        b.CreateCall(check, {b.CreatePointerCast(base, ptr)});
+      }
+  }
+  if (fn->use_empty())
+    fn->eraseFromParent();
+}
+
+// After mem2reg, a check made on a pointer read from a local
+// (q = &p->a[k]; *q) has the access's own pointer: it checks its base
+// instead, or goes where that is into an alloca or a global, or not null,
+// as after an earlier access through it or a test that it is not. Before
+// SROA, which leaves a local a check still uses in memory, and again after
+// InstCombine.
+static void settleDerefChecks(Module &m) {
+  Function *check = m.getFunction("__vereda_check_deref");
+  if (!check)
+    return;
+  MapVector<Function *, SmallVector<CallInst *, 8>> calls;
+  for (User *user : check->users())
+    if (auto *call = dyn_cast<CallInst>(user))
+      calls[call->getFunction()].push_back(call);
+  for (auto &[f, list] : calls) {
+    DominatorTree dt(*f);
+    for (CallInst *call : list) {
+      if (Value *base = derefBase(call->getArgOperand(0), call, &dt))
+        call->setArgOperand(0, IRBuilder<>(call).CreatePointerCast(base, call->getArgOperand(0)->getType()));
+      else
+        call->eraseFromParent();
+    }
+  }
+  if (check->use_empty())
+    check->eraseFromParent();
+}
+
 // Preserve checks even when the result is unused or the operand is constant zero.
 // Clang's defined-zero builtins mask the poison result with a select, sometimes
 // after a cast (clzg/ctzg) or an add (ffs).
@@ -1018,6 +1116,63 @@ static void libmToIntrinsics(Module &m) {
   }
 }
 
+// A program that sets the rounding mode (calls fesetround) has each of its
+// scalar floating-point operations that rounds round in the current mode,
+// as hardware does, also where clang emitted a plain one (under #pragma
+// STDC FENV_ACCESS OFF, or a libm call libmToIntrinsics lowered): it
+// becomes the constrained intrinsic with dynamic rounding, which the
+// encoder rounds by __vereda_rounding (models/fenv.c). Before InstCombine,
+// which folds plain operations to nearest. The models, linked later, keep
+// rounding to nearest, as most of glibc's libm does.
+static void roundInCurrentMode(Module &m) {
+  Function *set = m.getFunction("fesetround");
+  if (!set || set->use_empty())
+    return;
+  static const std::pair<Intrinsic::ID, Intrinsic::ID> calls[] = {
+      {Intrinsic::sqrt, Intrinsic::experimental_constrained_sqrt},
+      {Intrinsic::fma, Intrinsic::experimental_constrained_fma},
+      {Intrinsic::fmuladd, Intrinsic::experimental_constrained_fmuladd},
+      {Intrinsic::rint, Intrinsic::experimental_constrained_rint},
+      {Intrinsic::nearbyint, Intrinsic::experimental_constrained_nearbyint}};
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f))) {
+      Type *ty = i.getType();
+      if (!ty->isFloatingPointTy())
+        continue;
+      IRBuilder<> b(&i);
+      b.setIsFPConstrained(true);
+      b.setDefaultConstrainedRounding(RoundingMode::Dynamic);
+      b.setDefaultConstrainedExcept(fp::ebIgnore);
+      Value *r = nullptr;
+      switch (i.getOpcode()) {
+      case Instruction::FAdd: r = b.CreateFAdd(i.getOperand(0), i.getOperand(1)); break;
+      case Instruction::FSub: r = b.CreateFSub(i.getOperand(0), i.getOperand(1)); break;
+      case Instruction::FMul: r = b.CreateFMul(i.getOperand(0), i.getOperand(1)); break;
+      case Instruction::FDiv: r = b.CreateFDiv(i.getOperand(0), i.getOperand(1)); break;
+      case Instruction::FPTrunc: r = b.CreateFPTrunc(i.getOperand(0), ty); break;
+      case Instruction::SIToFP: r = b.CreateSIToFP(i.getOperand(0), ty); break;
+      case Instruction::UIToFP: r = b.CreateUIToFP(i.getOperand(0), ty); break;
+      case Instruction::Call: {
+        Intrinsic::ID id = cast<CallInst>(i).getIntrinsicID();
+        const auto *it = find_if(calls, [&](const auto &p) { return p.first == id; });
+        if (it != std::end(calls)) {
+          SmallVector<Value *, 3> args(cast<CallInst>(i).args());
+          r = b.CreateConstrainedFPCall(Intrinsic::getOrInsertDeclaration(&m, it->second, {ty}),
+                                        args);
+        }
+        break;
+      }
+      default: break;
+      }
+      if (!r)
+        continue;
+      r->takeName(&i);
+      cast<Instruction>(r)->setDebugLoc(i.getDebugLoc());
+      i.replaceAllUsesWith(r);
+      i.eraseFromParent();
+    }
+}
+
 // The functions the models (models-<bits>.bc in dir) define, read lazily:
 // their names, not their bodies.
 static StringSet<> modelled(StringRef dir, const DataLayout &dl) {
@@ -1810,7 +1965,7 @@ static Error runPipeline(Module &m, StringRef pipeline) {
 // models went through the same passes when built; calls into them whose
 // type differs from the definition are converted as lowerCalls does.
 static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool countZeroCheck,
-                        bool floatCastOverflowCheck, bool alignmentCheck) {
+                        bool floatCastOverflowCheck, bool alignmentCheck, bool derefCheck) {
   SmallString<128> path(dir);
   sys::path::append(path, "models-" + std::to_string(m.getDataLayout().getPointerSizeInBits()) +
                               ".bc");
@@ -1830,6 +1985,8 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
     checkFloatCasts(*models);
   if (alignmentCheck)
     checkAlignments(*models, false);
+  if (derefCheck)
+    checkDereferences(*models);
   // A program calling a library function with a signature lowerCalls cannot
   // convert (double remainder(double), ESBMC's github_10007) calls a
   // function of its own, not the model, which stays unlinked so the call
@@ -2196,7 +2353,7 @@ static bool promoteEntryGlobals(Module &m, StringRef entry) {
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
-                                       bool uninitCheck, StringRef errorLabel,
+                                       bool uninitCheck, bool derefCheck, StringRef errorLabel,
                                        const std::set<std::string> &uncheckedSanitizers) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
@@ -2229,13 +2386,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     checkCountZeros(*module);
   if (floatCastOverflowCheck)
     checkFloatCasts(*module);
+  if (derefCheck)
+    checkDereferences(*module);
   tagDeclaredAllocas(*module);
   // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
   // as llvm.expect, which the walker does not know.
-  if (Error e = runPipeline(*module, "function(lower-expect,mem2reg,sroa)"))
+  if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
+    return std::move(e);
+  settleDerefChecks(*module);
+  if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
   lowerCalls(*module); // before InstCombine, which folds tests of constants
   libmToIntrinsics(*module);
+  roundInCurrentMode(*module);
   lowerInlineAsm(*module);
   // Plain instcombine; the plan wants a "careful" one that folds
   // nothing on undefined behaviour. Revisit when a folded check shows up.
@@ -2250,6 +2413,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   dropSafeChecks(*module, "__vereda_check_divisor");
   dropSafeChecks(*module, "__vereda_check_count_zero");
   dropSafeChecks(*module, "__vereda_check_float_cast_overflow");
+  settleDerefChecks(*module);
   for (GlobalVariable *g : written)
     g->setConstant(true);
   // InstCombine drops safe sanitizer calls; discard their diagnostic globals
@@ -2269,7 +2433,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   dropUninitialisedRecords(*module);
   runAtexitHandlers(*module, entry);
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
-                           alignmentCheck))
+                           alignmentCheck, derefCheck))
     return std::move(e);
   if (promoteEntryGlobals(*module, entry))
     if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))

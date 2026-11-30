@@ -1,0 +1,50 @@
+# Starts a full BenchExec run on main, ReachSafety and MemSafety, every
+# night at 00:00 UTC-3 (03:00 UTC) when main's head has no BenchExec run
+# yet, so each morning has a baseline to compare pull requests against
+# (benchexec.yml's compare input).
+# The run compares itself with the last finished run on main that has
+# results, listing the tasks gained and lost since. A GITHUB_TOKEN may start
+# a workflow_dispatch run, unlike other events.
+name: Nightly BenchExec
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Start BenchExec on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SETS: >-
+            Arrays BitVectors Combinations ControlFlow ECA Floats Hardness Hardware Heap Loops
+            ProductLines Recursive Sequentialized XCSP
+            MemSafety-Arrays MemSafety-Heap MemSafety-LinkedLists MemSafety-Other MemSafety-Juliet
+            MemCleanup
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
+          runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow benchexec.yml --branch main \
+                   --event workflow_dispatch -L 50 --json databaseId,headSha,status,conclusion)
+          if jq -e --arg h "$head" 'any(.[]; .headSha == $h and .conclusion != "cancelled")' <<< "$runs" > /dev/null; then
+            echo "main $head already has a BenchExec run"
+            exit 0
+          fi
+          # A run that fails on a wrong verdict still has its results; one
+          # that failed earlier has none to compare with.
+          last=
+          for id in $(jq -r '.[] | select(.status == "completed" and (.conclusion == "success" or .conclusion == "failure")) | .databaseId' <<< "$runs"); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" \
+                 -q '.artifacts[] | select(.name == "results" and (.expired | not)) | .id' | grep -q .; then
+              last=$id
+              break
+            fi
+          done
+          gh workflow run benchexec.yml -R "$GITHUB_REPOSITORY" --ref main \
+            -f sets="$SETS" -f timeout=60 ${last:+-f compare=$last}
+          echo "started BenchExec on main $head${last:+, compared with run $last}"

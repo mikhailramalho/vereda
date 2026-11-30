@@ -267,8 +267,10 @@ public:
   // Whether cmp, an =, <, <= (unsigned or signed), an overflow test or the
   // negation of one, holds for every value the ranges of its sides take
   // under known (1), for none (0), or neither (-1). An overflow test is
-  // settled only when it cannot hold.
-  int decide(const Ref &cmp, Known known);
+  // settled only when it cannot hold. Not, and, or and Boolean ites are
+  // settled through their operands, where truth, the path's Boolean facts,
+  // also settles a condition it knows.
+  int decide(const Ref &cmp, Known known, KnownBool truth = {});
   // Calls set(x, b) for each term x that cond being true, or false when
   // !holds, bounds tighter than its range under known: x on one side of a
   // <, <= (unsigned or signed) or its negation, found as equalities finds
@@ -321,7 +323,8 @@ private:
   // select without the cache below.
   Ref uncached(const Ref &array, const Ref &index);
   // decide without clearing scratch, for queries under one known.
-  int decided(const Ref &cmp, Known known);
+  int decided(const Ref &cmp, Known known, KnownBool truth = {}, unsigned depth = 0);
+  unsigned decisionBudget = 64;
   // One node of assuming's walk, memoised in memo, over budget nodes.
   Ref assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
               unsigned &budget, KnownBool truth);

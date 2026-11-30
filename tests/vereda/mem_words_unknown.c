@@ -1,3 +1,5 @@
+// RUN: --ub-pointer-check=false
+// The memory model, not the null checks: some writes go through pointers that may be null.
 // A pointer made from a nondet integer does not point into an array of int
 // elements (#107) that the walker found read and written only whole, whose
 // address the program keeps (#137): a byte, or an int across two elements,

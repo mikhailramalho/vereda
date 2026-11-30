@@ -1,4 +1,5 @@
-# Runs Vereda on SV-COMP ReachSafety tasks with BenchExec, to catch verdict
+# Runs Vereda on SV-COMP ReachSafety and MemSafety tasks with BenchExec (each
+# category with its property, contrib/benchexec/ci.py), to catch verdict
 # changes: wrong answers and lost ones, and, with tools 'vereda esbmc', ESBMC
 # on the same tasks and runners, to compare the two. Started by hand:
 #   gh workflow run benchexec.yml --ref <branch> -f sets=Loops -f filter='^loops/'
@@ -35,7 +36,7 @@ on:
   workflow_dispatch:
     inputs:
       sets:
-        description: ReachSafety categories (sv-benchmarks set names; Heap, Loops and Recursive add LinkedLists and VerifyThis)
+        description: ReachSafety categories (sv-benchmarks set names; Heap, Loops and Recursive add LinkedLists and VerifyThis), or MemSafety-Arrays, -Heap, -LinkedLists, -Other, -Juliet and MemCleanup
         default: Arrays ControlFlow Heap Loops
       timeout:
         description: CPU time limit per task, in seconds
@@ -215,6 +216,7 @@ jobs:
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/benchexec-vereda/cgroup.procs > /dev/null
           exec benchexec contrib/benchexec/vereda.xml --name "$SHARD" --tool-directory tool \
+            -r "$(contrib/benchexec/ci.py property "$SHARD")" \
             -o results/ -N 2 -T "${TIMEOUT}s" --read-only-dir / --overlay-dir /home
 
       # As Vereda, from the tool's directory: BenchExec asks the wrapper for
@@ -228,6 +230,7 @@ jobs:
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/benchexec-esbmc/cgroup.procs > /dev/null
           exec benchexec ../contrib/benchexec/esbmc.xml --name "$SHARD" --tool-directory . \
+            -r "$(../contrib/benchexec/ci.py property "$SHARD")" \
             -o ../results/ -N 2 -T "${TIMEOUT}s" --read-only-dir / --overlay-dir /home
 
       # BenchExec exits 0 even when it ran nothing.
@@ -294,7 +297,7 @@ jobs:
           ESBMC: ${{ contains(inputs.tools, 'esbmc') && format(', ESBMC {0}', inputs.esbmc) || '' }}
         run: |
           {
-            echo "## ReachSafety $SETS"
+            echo "## SV-COMP $SETS"
             echo
             echo "Vereda $GITHUB_SHA$ESBMC, sv-benchmarks $REVISION, ${TIMEOUT} s per task${FILTER:+, tasks matching \`$FILTER\`}."
             echo "The tables are in the results artifact."

@@ -3,8 +3,10 @@
 in src/ir/load.cpp) folds on constant arguments (#590). Each is called on constants the walk sees
 but LLVM does not (stored to globals in another function, so clang cannot fold the call with the
 host's libm), and its result compared with a sentinel every type holds exactly; the call folds when
-the walk makes no symbol and the formula keeps no floating-point operation. Only the cases in OPEN
-may stay unfolded, and one of them that folds fails too, so the list stays exact."""
+the walk makes no symbol and the formula keeps no floating-point operation, or its check folds to
+false (widening a native NaN to long double takes its bits, and natively camada asserts what they
+are, an operation the call did not leave). Only the cases in OPEN may stay unfolded, and one of
+them that folds fails too, so the list stays exact."""
 import collections
 import concurrent.futures
 import os
@@ -21,9 +23,6 @@ OPEN = {
     ('sin', 'big'), ('cos', 'big'),
     # By design: pow's underflow branch gives a nondet value in a range (between, betweenl).
     ('pow', 'tiny'), ('powf', 'tiny'), ('powl', 'tiny'),
-    # A NaN reaching long double: x86_fp80 uses camada's bit-vector encoding, where a NaN's bits
-    # are the hardware's, so a NaN result there does not fold (src/encode/encoder.h).
-    ('atanl', 'nan'), ('nexttoward', 'nan'), ('nexttowardf', 'nan'),
 }
 
 functions = {}  # name -> (return type, parameter declarations)
@@ -102,7 +101,8 @@ def run(job):
         return name, case, 'no walk: ' + (out.strip().splitlines() or [''])[-1][:100]
     ops = collections.Counter(re.findall(r'\((fp\.[A-Za-z]+|_ to_fp(?:_unsigned)?|_ fp\.to_[su]bv)',
                                          p.stdout))
-    if walk.group(1) == '0' and not ops:
+    folded = re.search(r'^\(assert false\)\n\(check-sat\)', p.stdout, re.M)
+    if walk.group(1) == '0' and (folded or not ops):
         return name, case, None
     return name, case, f'{walk.group(1)} symbols ' + ' '.join(f'{o}:{n}' for o, n in ops.items())
 

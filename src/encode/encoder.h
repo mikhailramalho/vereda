@@ -9,14 +9,19 @@
 // sign tests; a NaN's bits there are some NaN. With fp2bv a float is the
 // bitvector of its bits everywhere, and an operation views it as camada's
 // bit-vector encoded float, which propagates NaN payloads as hardware does.
-// Operations round to nearest, ties to even, as C does by default, and on
-// constant operands fold with APFloat under the same rounding, so a value
-// computed from constants alone is a constant. A NaN result folds natively
+// Operations round to nearest, ties to even, as C does by default, or in
+// the mode a constrained intrinsic names (ir makes every operation of a
+// program that calls fesetround one), and on constant operands fold with
+// APFloat under the same rounding when it is known, so a value computed
+// from constants alone is a constant. A NaN result folds natively
 // to a NaN known as one, so that comparisons and operations on it fold too,
-// while its bits stay any NaN's; with fp2bv (and for x86_fp80) it does not
-// fold, since its bits are the encoding's. A vector of integers, pointers or
-// floats is one bitvector with element 0 in the low bits, as memory lays it
-// out (an i1 element is one bit), and a bitcast to or from one keeps the
+// while its bits stay any NaN's; with fp2bv it does not fold, since its bits
+// are the encoding's. An x86_fp80 operation's NaN is the one x87 gives
+// (x87NaN), constant when its operands are; one whose bits are not known
+// (a native NaN widened, an operation on such a NaN) is still known as a
+// NaN and folds as a native one does. A vector of integers, pointers
+// or floats is one bitvector with element 0 in the low bits, as memory lays
+// it out (an i1 element is one bit), and a bitcast to or from one keeps the
 // bits; the scalarizer leaves vectors only where they cross calls.
 #pragma once
 #include "encode/terms.h"
@@ -26,6 +31,7 @@
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/FloatingPointMode.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instruction.h>
@@ -34,6 +40,7 @@
 #include <llvm/IR/Value.h>
 #include <cassert>
 #include <optional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,11 +69,27 @@ public:
   // what is built from it folds, and bounds (Terms::narrow), by which a
   // comparison of it folds as it is encoded. A term equal to a leaf keeps
   // no bounds of its own: the leaf's, at the end of the chain, are both
-  // terms'. Keyed by the term's id; terms live as long as the solver.
+  // terms'. Float intervals keep numeric endpoints and NaN separately; their
+  // keys include the format because fp2bv can interpret the same bits in
+  // different formats. Terms live as long as the solver.
+  struct FloatBounds {
+    llvm::APFloat lo, hi;
+    bool loOpen = false, hiOpen = false;
+    bool numeric = true, nan = true;
+    bool operator==(const FloatBounds &o) const {
+      return lo.bitwiseIsEqual(o.lo) && hi.bitwiseIsEqual(o.hi) &&
+             loOpen == o.loOpen && hiOpen == o.hiOpen && numeric == o.numeric && nan == o.nan;
+    }
+  };
   struct Fact {
     Term equal;
     std::optional<Terms::Bounds> bounds;
-    bool operator==(const Fact &o) const = default;
+    // Most facts are integer or Boolean; allocate float endpoints only when used.
+    std::shared_ptr<const FloatBounds> floating;
+    bool operator==(const Fact &o) const {
+      return equal == o.equal && bounds == o.bounds &&
+             (floating == o.floating || (floating && o.floating && *floating == *o.floating));
+    }
   };
   // The walker keeps them per path, in a persistent map (cellmap.h) that
   // each arrival copies as a pointer.
@@ -234,8 +257,12 @@ private:
   Term replaceBits(Term v, unsigned low, Term part);
   Term toBool(Term bv);
   Term fromBool(Term b, unsigned width);
-  Term binary(unsigned opcode, const llvm::Value *lhs, const llvm::Value *rhs);
-  Term castTo(unsigned opcode, const llvm::Value *op, llvm::Type *dst);
+  // lhs opcode rhs; a floating-point result rounds in mode.
+  Term binary(unsigned opcode, const llvm::Value *lhs, const llvm::Value *rhs,
+              std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
+  // op cast to dst; a conversion that rounds rounds in mode.
+  Term castTo(unsigned opcode, const llvm::Value *op, llvm::Type *dst,
+              std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
   Term gep(const llvm::GEPOperator &g);
   camada::SMTSortRef fpSort(llvm::Type *ty);
   camada::SMTSortRef fpSort(llvm::Type *ty, camada::FPEncoding encoding);
@@ -269,8 +296,23 @@ private:
   std::optional<llvm::RoundingMode> knownRounding(std::optional<llvm::RoundingMode> mode);
   // v rounded to an integral value in mode, folded when v and the mode are known.
   Term integral(const llvm::Value *v, std::optional<llvm::RoundingMode> mode);
+  // The square root of v, and a * b + c with one rounding, rounded in mode
+  // and folded when the operands and the mode are known.
+  Term fpSqrt(const llvm::Value *v, std::optional<llvm::RoundingMode> mode);
+  Term fpFMA(const llvm::Value *a, const llvm::Value *b, const llvm::Value *c,
+             std::optional<llvm::RoundingMode> mode);
   bool constrained(llvm::CallBase &c);
   Term fcmp(llvm::CmpInst::Predicate p, const llvm::Value *a, const llvm::Value *b);
+  struct FloatComparison {
+    Term value;
+    llvm::APFloat constant;
+    llvm::CmpInst::Predicate predicate;
+  };
+  // Metadata only: answers remain in the path's Facts, never in this map.
+  llvm::DenseMap<const void *, FloatComparison> floatComparisons;
+  void learnFloat(const Term &condition, bool holds, Facts &into);
+  int decideFloat(const Term &condition) const;
+
   // Whether the float with these bits is in one of the classes of mask, as
   // llvm.is.fpclass takes it.
   Term fpClass(const Term &x, llvm::Type *ty, unsigned mask);
@@ -282,9 +324,16 @@ private:
   // theory, whose bits are the hardware's (fp2bv, x86_fp80).
   Term floatValue(const llvm::APFloat &f, llvm::Type *ty);
   Term folded(const llvm::APFloat &r, llvm::Type *ty);
-  // Records that x, a float of type ty in the solver's theory, is a NaN, so
-  // that constFloat gives one for it; toBits still gives it any NaN's bits.
+  // Records that x, a float of type ty, is a NaN, so that constFloat gives
+  // one for it: in the solver's theory toBits still gives it any NaN's bits,
+  // and an x86_fp80 x keeps its own (fp80NaNs). Other types are not recorded.
   void knownNaN(const Term &x, llvm::Type *ty);
+  // The NaN x87 gives for an operation on the x86_fp80 values a and b (a
+  // twice for one operand) whose result is a NaN; constant for constants.
+  Term x87NaN(Term a, Term b);
+  // r, the result of such an operation, with x87's NaN where it is a NaN;
+  // r itself for a type other than x86_fp80.
+  Term x87(Term r, Term a, Term b, llvm::Type *ty);
 
   Terms &t;
   camada::SMTSolver &s;
@@ -302,6 +351,8 @@ private:
   // they say only that it is one (knownNaN), since toBits gives any NaN's.
   llvm::DenseMap<std::pair<const llvm::fltSemantics *, llvm::APInt>, Term> floatTerms;
   llvm::DenseMap<const void *, llvm::APInt> floatBits; // by Term id
+  // x86_fp80 values known to be NaN whose bits may not be, by Term id.
+  llvm::DenseSet<const void *> fp80NaNs;
   // The floating-point term a bit-vector from toBits() came from, keyed by
   // bit-vector Term id and IEEE format, so fromBits(toBits(v, ty), ty)
   // returns v without a round-trip through mkBVToIEEEFP.

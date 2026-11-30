@@ -147,7 +147,7 @@ Term Encoder::assuming(Term e) {
   // to 3.3 GB by bound 25).
   auto truth = [&](const Term &x) {
     Term v = root(facts, x);
-    return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
+    return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : decideFloat(x);
   };
   Term r = e.isBool() ? t.assuming(e, [&](const Term &x) { return known(facts, x); }, 256, truth)
                       : t.assuming(e, [&](const Term &x) { return known(facts, x); });
@@ -196,6 +196,7 @@ void Encoder::learn(const Term &cond, Facts &into) {
                into.set(key(r), {Term(), b});
            });
   t.truths(cond, true, [&](const Term &x, bool holds) {
+    learnFloat(x, holds, into);
     if (x.isBool() && !t.constant(x))
       into.set(key(x), {t.boolean(holds), std::nullopt});
   });
@@ -219,7 +220,22 @@ std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
             r.bounds->excluded.size() < Terms::MaxExcluded)
           r.bounds->excluded.push_back(v);
   }
-  if (!r.equal && !r.bounds)
+  if (a.floating && b.floating) {
+    FloatBounds f = *a.floating;
+    const FloatBounds &g = *b.floating;
+    if (!f.numeric) {
+      f = g;
+    } else if (g.numeric) {
+      auto lo = f.lo.compare(g.lo), hi = f.hi.compare(g.hi);
+      if (lo == APFloat::cmpGreaterThan) f.lo = g.lo, f.loOpen = g.loOpen;
+      else if (lo == APFloat::cmpEqual) f.loOpen &= g.loOpen;
+      if (hi == APFloat::cmpLessThan) f.hi = g.hi, f.hiOpen = g.hiOpen;
+      else if (hi == APFloat::cmpEqual) f.hiOpen &= g.hiOpen;
+    }
+    f.nan = a.floating->nan || g.nan;
+    r.floating = std::make_shared<FloatBounds>(std::move(f));
+  }
+  if (!r.equal && !r.bounds && !r.floating)
     return std::nullopt;
   return r;
 }
@@ -435,9 +451,11 @@ std::optional<APFloat> Encoder::constFloat(const Value *v) {
     return std::nullopt;
   Term e = value(v);
   const APInt *c = nullptr;
-  if (!useNative(v->getType()))
+  if (!useNative(v->getType())) {
     c = t.constant(e);
-  else if (auto it = floatBits.find(e.id()); it != floatBits.end())
+    if (!c && fp80NaNs.contains(e.id()))
+      return APFloat::getQNaN(*sem);
+  } else if (auto it = floatBits.find(e.id()); it != floatBits.end())
     c = &it->second;
   if (!c)
     return std::nullopt;
@@ -465,8 +483,59 @@ Term Encoder::folded(const APFloat &r, Type *ty) {
 
 static bool isNaN(const std::optional<APFloat> &c) { return c && c->isNaN(); }
 
+// Whether x, an x86_fp80 value with its integer bit set, is a NaN.
+static Term fp80NaN(Terms &t, const Term &x) {
+  return t.land(t.eq(t.extract(x, 78, 64), t.bv(0x7fff, 15)),
+                t.lnot(t.eq(t.extract(x, 62, 0), t.bv(0, 63))));
+}
+
+// x87's rules, as measured on hardware (#605): an operand that is not
+// canonical (exponent nonzero, integer bit clear: a pseudo-NaN,
+// pseudo-infinity or unnormal) makes the operation invalid; one NaN operand
+// gives that NaN quieted (bit 62 set), sign and payload kept, on either
+// side; of two NaNs, a quiet one wins over a signalling one, then the
+// larger significand, then the positive one; an invalid operation gives the
+// negative default NaN FFFF C000000000000000.
+Term Encoder::x87NaN(Term a, Term b) {
+  auto invalid = [&](const Term &x) {
+    return t.land(t.lnot(t.eq(t.extract(x, 78, 64), t.bv(0, 15))),
+                  t.eq(t.extract(x, 63, 63), t.bv(0, 1)));
+  };
+  Term quiet = t.bv(APInt::getOneBitSet(80, 62));
+  Term qa = t.bvor(a, quiet), qb = t.bvor(b, quiet);
+  Term sigA = t.extract(qa, 63, 0), sigB = t.extract(qb, 63, 0);
+  Term quietA = t.extract(a, 62, 62), quietB = t.extract(b, 62, 62);
+  Term takeA = t.ite(t.eq(quietA, quietB),
+                     t.ite(t.eq(sigA, sigB), t.eq(t.extract(a, 79, 79), t.bv(0, 1)),
+                           t.ugt(sigA, sigB)),
+                     t.eq(quietA, t.bv(1, 1)));
+  Term def = t.bv(APInt::getHighBitsSet(80, 18));
+  Term r = t.ite(t.lor(invalid(a), invalid(b)), def,
+                 t.ite(fp80NaN(t, a), t.ite(fp80NaN(t, b), t.ite(takeA, qa, qb), qa),
+                       t.ite(fp80NaN(t, b), qb, def)));
+  fp80NaNs.insert(r.id()); // every choice is a NaN
+  return r;
+}
+
+Term Encoder::x87(Term r, Term a, Term b, Type *ty) {
+  if (!ty->isX86_FP80Ty())
+    return r;
+  Term n = t.ite(fp80NaN(t, r), x87NaN(a, b), r);
+  // A NaN operand gives a NaN, whether or not its bits are known.
+  auto known = [&](const Term &x) {
+    const APInt *c = t.constant(x);
+    return c ? APFloat(APFloat::x87DoubleExtended(), *c).isNaN() : fp80NaNs.contains(x.id());
+  };
+  if (known(a) || known(b))
+    fp80NaNs.insert(n.id());
+  return n;
+}
+
 void Encoder::knownNaN(const Term &x, Type *ty) {
-  floatBits.try_emplace(x.id(), APFloat::getQNaN(*ieee(ty)).bitcastToAPInt());
+  if (ty->isX86_FP80Ty())
+    fp80NaNs.insert(x.id());
+  else if (useNative(ty))
+    floatBits.try_emplace(x.id(), APFloat::getQNaN(*ieee(ty)).bitcastToAPInt());
 }
 
 Term Encoder::signBit(const Value *v) { return signBit(value(v), v->getType()); }
@@ -522,14 +591,50 @@ std::optional<RoundingMode> Encoder::knownRounding(std::optional<RoundingMode> m
 
 Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   Type *ty = v->getType();
+  Term x = value(v);
   if (auto c = constFloat(v)) {
+    if (c->isNaN() && ty->isX86_FP80Ty())
+      return x87NaN(x, x);
     if (std::optional<RoundingMode> known = knownRounding(mode)) {
       c->roundToIntegral(*known);
       if (Term r = folded(*c, ty))
         return r;
     }
   }
-  return bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty);
+  return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
+}
+
+Term Encoder::fpSqrt(const Value *v, std::optional<RoundingMode> mode) {
+  // APFloat has no square root; the host's is correctly rounded to nearest,
+  // for float and double, so only that mode folds. x87's NaN, for a NaN or
+  // a negative operand, is the same in every mode.
+  Type *ty = v->getType();
+  auto c = constFloat(v);
+  if (c && knownRounding(mode) == RoundingMode::NearestTiesToEven) {
+    Term r;
+    if (ty->isFloatTy())
+      r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
+    else if (ty->isDoubleTy())
+      r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
+    if (r)
+      return r;
+  }
+  Term x = value(v);
+  if (c && ty->isX86_FP80Ty() && (c->isNaN() || (c->isNegative() && !c->isZero())))
+    return x87NaN(x, x);
+  return x87(bits(s.mkFPSqrt(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
+}
+
+Term Encoder::fpFMA(const Value *a, const Value *b, const Value *c,
+                    std::optional<RoundingMode> mode) {
+  Type *ty = a->getType();
+  std::optional<RoundingMode> known = knownRounding(mode);
+  if (auto x = constFloat(a), y = constFloat(b), z = constFloat(c); x && y && z && known) {
+    x->fusedMultiplyAdd(*y, *z, *known);
+    if (Term r = folded(*x, ty))
+      return r;
+  }
+  return bits(s.mkFPFMA(fp(a), fp(b), fp(c), roundingFor(mode, ty)), ty);
 }
 
 // An llvm.experimental.constrained intrinsic, as clang emits each
@@ -543,30 +648,29 @@ bool Encoder::constrained(CallBase &c) {
     return false;
   auto arg = [&](unsigned i) { return c.getArgOperand(i); };
   Type *ty = c.getType();
-  auto mode = [&] { return roundingFor(op->getRoundingMode(), ty); };
   Term r;
   switch (op->getIntrinsicID()) {
   case Intrinsic::experimental_constrained_fadd:
-    r = bits(s.mkFPAdd(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = binary(Instruction::FAdd, arg(0), arg(1), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fsub:
-    r = bits(s.mkFPSub(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = binary(Instruction::FSub, arg(0), arg(1), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fmul:
-    r = bits(s.mkFPMul(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = binary(Instruction::FMul, arg(0), arg(1), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fdiv:
-    r = bits(s.mkFPDiv(fp(arg(0)), fp(arg(1)), mode()), ty);
+    r = binary(Instruction::FDiv, arg(0), arg(1), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_frem: // exact, as fmod
     r = binary(Instruction::FRem, arg(0), arg(1));
     break;
   case Intrinsic::experimental_constrained_fma:
   case Intrinsic::experimental_constrained_fmuladd:
-    r = bits(s.mkFPFMA(fp(arg(0)), fp(arg(1)), fp(arg(2)), mode()), ty);
+    r = fpFMA(arg(0), arg(1), arg(2), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_sqrt:
-    r = bits(s.mkFPSqrt(fp(arg(0)), mode()), ty);
+    r = fpSqrt(arg(0), op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_rint:
   case Intrinsic::experimental_constrained_nearbyint:
@@ -588,24 +692,20 @@ bool Encoder::constrained(CallBase &c) {
     r = integral(arg(0), RoundingMode::NearestTiesToEven);
     break;
   case Intrinsic::experimental_constrained_fptrunc:
-    if (useNative(arg(0)->getType()) != useNative(ty)) // long double: as castTo, RNE only
-      throw Unsupported("intrinsic " + c.getCalledFunction()->getName().str());
-    r = bits(s.mkFPToFP(fp(arg(0)), fpSort(ty), mode()), ty);
+    r = castTo(Instruction::FPTrunc, arg(0), ty, op->getRoundingMode());
     break;
   case Intrinsic::experimental_constrained_fpext: // exact
     r = castTo(Instruction::FPExt, arg(0), ty);
     break;
   case Intrinsic::experimental_constrained_sitofp:
-  case Intrinsic::experimental_constrained_uitofp: {
-    if (arg(0)->getType()->isIntegerTy(1) || !arg(0)->getType()->isIntegerTy())
+  case Intrinsic::experimental_constrained_uitofp:
+    if (!arg(0)->getType()->isIntegerTy())
       throw Unsupported("intrinsic " + c.getCalledFunction()->getName().str());
-    camada::SMTExprRef x = t.solverTerm(value(arg(0)));
-    r = bits(op->getIntrinsicID() == Intrinsic::experimental_constrained_sitofp
-                 ? s.mkSBVToFP(x, fpSort(ty), mode())
-                 : s.mkUBVToFP(x, fpSort(ty), mode()),
-             ty);
+    r = castTo(op->getIntrinsicID() == Intrinsic::experimental_constrained_sitofp
+                   ? Instruction::SIToFP
+                   : Instruction::UIToFP,
+               arg(0), ty, op->getRoundingMode());
     break;
-  }
   case Intrinsic::experimental_constrained_fptosi: // toward zero, whatever the mode
     r = castTo(Instruction::FPToSI, arg(0), ty);
     break;
@@ -741,6 +841,113 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
   return r;
 }
 
+// Float facts use a separate key per interpretation: the same bits can be
+// viewed as different float formats under fp2bv.
+static Encoder::Facts::Key floatKey(Term value, const APFloat &constant) {
+  return {reinterpret_cast<uintptr_t>(value.id()),
+          reinterpret_cast<uintptr_t>(&constant.getSemantics())};
+}
+
+void Encoder::learnFloat(const Term &condition, bool holds, Facts &into) {
+  auto it = floatComparisons.find(condition.id());
+  if (it == floatComparisons.end())
+    return;
+  const FloatComparison &c = it->second;
+  auto k = floatKey(c.value, c.constant);
+  const Fact *old = into.find(k);
+  if (!old && !holds && c.predicate == CmpInst::FCMP_OEQ)
+    return; // One excluded value alone cannot narrow an interval.
+  FloatBounds b = old && old->floating
+                      ? *old->floating
+                      : FloatBounds{APFloat::getInf(c.constant.getSemantics(), true),
+                                    APFloat::getInf(c.constant.getSemantics())};
+  auto lower = [&](bool open) {
+    auto order = b.lo.compare(c.constant);
+    if (order == APFloat::cmpLessThan) b.lo = c.constant, b.loOpen = open;
+    else if (order == APFloat::cmpEqual) b.loOpen |= open;
+  };
+  auto upper = [&](bool open) {
+    auto order = b.hi.compare(c.constant);
+    if (order == APFloat::cmpGreaterThan) b.hi = c.constant, b.hiOpen = open;
+    else if (order == APFloat::cmpEqual) b.hiOpen |= open;
+  };
+  if (c.predicate == CmpInst::FCMP_UNO) {
+    if (holds) b.numeric = false;
+    else b.nan = false;
+  } else {
+    if (holds)
+      b.nan = false; // Negating an ordered comparison does not exclude NaN.
+    switch (c.predicate) {
+    case CmpInst::FCMP_OLT: holds ? upper(true) : lower(false); break;
+    case CmpInst::FCMP_OLE: holds ? upper(false) : lower(true); break;
+    case CmpInst::FCMP_OGT: holds ? lower(true) : upper(false); break;
+    case CmpInst::FCMP_OGE: holds ? lower(false) : upper(true); break;
+    case CmpInst::FCMP_OEQ:
+      if (holds) {
+        lower(false);
+        upper(false);
+      } else if (b.lo.compare(c.constant) == APFloat::cmpEqual &&
+                 b.hi.compare(c.constant) == APFloat::cmpEqual) {
+        b.numeric = false;
+      }
+      break;
+    default: llvm_unreachable("float bound predicate");
+    }
+    auto order = b.lo.compare(b.hi);
+    if (order == APFloat::cmpGreaterThan ||
+        (order == APFloat::cmpEqual && (b.loOpen || b.hiOpen)))
+      b.numeric = false;
+  }
+  if (old && old->floating && *old->floating == b)
+    return;
+  into.set(k, {Term(), std::nullopt, std::make_shared<FloatBounds>(std::move(b))});
+}
+
+int Encoder::decideFloat(const Term &condition) const {
+  auto it = floatComparisons.find(condition.id());
+  if (it == floatComparisons.end())
+    return -1;
+  const FloatComparison &c = it->second;
+  const Fact *fact = facts.find(floatKey(c.value, c.constant));
+  if (!fact || !fact->floating)
+    return -1;
+  const FloatBounds &b = *fact->floating;
+  if (!b.numeric && !b.nan)
+    return -1; // Contradictory assumptions need no arbitrary truth value here.
+  if (c.predicate == CmpInst::FCMP_UNO)
+    return !b.nan ? 0 : !b.numeric ? 1 : -1;
+  bool yes = false, no = !b.numeric;
+  if (b.numeric) {
+    auto lo = b.lo.compare(c.constant), hi = b.hi.compare(c.constant);
+    bool below = hi == APFloat::cmpLessThan || (hi == APFloat::cmpEqual && b.hiOpen);
+    bool above = lo == APFloat::cmpGreaterThan || (lo == APFloat::cmpEqual && b.loOpen);
+    switch (c.predicate) {
+    case CmpInst::FCMP_OLT:
+      yes = below;
+      no = lo == APFloat::cmpGreaterThan || lo == APFloat::cmpEqual;
+      break;
+    case CmpInst::FCMP_OLE:
+      yes = hi == APFloat::cmpLessThan || hi == APFloat::cmpEqual;
+      no = above;
+      break;
+    case CmpInst::FCMP_OGT:
+      yes = above;
+      no = hi == APFloat::cmpLessThan || hi == APFloat::cmpEqual;
+      break;
+    case CmpInst::FCMP_OGE:
+      yes = lo == APFloat::cmpGreaterThan || lo == APFloat::cmpEqual;
+      no = below;
+      break;
+    case CmpInst::FCMP_OEQ:
+      yes = lo == APFloat::cmpEqual && hi == APFloat::cmpEqual && !b.loOpen && !b.hiOpen;
+      no = below || above;
+      break;
+    default: llvm_unreachable("float bound predicate");
+    }
+  }
+  return no ? 0 : yes && !b.nan ? 1 : -1;
+}
+
 Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   if (p == CmpInst::FCMP_FALSE || p == CmpInst::FCMP_TRUE)
     return t.boolean(p == CmpInst::FCMP_TRUE);
@@ -753,27 +960,53 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   // SMT-LIB's fp.eq, fp.lt, fp.leq, fp.gt and fp.geq all return false on a
   // NaN, so ordered predicates hold directly and unordered ones are their
   // negations; only UNO, ORD, ONE and UEQ need explicit NaN checks.
+  auto ordered = [&](CmpInst::Predicate pred) {
+    camada::SMTExprRef raw;
+    switch (pred) {
+    case CmpInst::FCMP_OEQ: raw = s.mkFPEqual(a, b); break;
+    case CmpInst::FCMP_OLT: raw = s.mkFPLt(a, b); break;
+    case CmpInst::FCMP_OLE: raw = s.mkFPLe(a, b); break;
+    case CmpInst::FCMP_OGT: raw = s.mkFPGt(a, b); break;
+    case CmpInst::FCMP_OGE: raw = s.mkFPGe(a, b); break;
+    default: llvm_unreachable("ordered float comparison");
+    }
+    Term r = t.fromSolver(raw);
+    if ((ca || cb) && !t.constant(r))
+      floatComparisons.try_emplace(r.id(), FloatComparison{
+          ca ? value(rhs) : value(lhs), ca ? *ca : *cb,
+          ca ? CmpInst::getSwappedPredicate(pred) : pred});
+    return r;
+  };
+  auto nan = [&](const Value *v, const camada::SMTExprRef &f) {
+    if (auto constant = constFloat(v))
+      return t.boolean(constant->isNaN());
+    Term r = t.fromSolver(s.mkFPIsNaN(f));
+    if (!t.constant(r))
+      floatComparisons.try_emplace(r.id(), FloatComparison{
+          value(v), APFloat::getZero(v->getType()->getFltSemantics()), CmpInst::FCMP_UNO});
+    return r;
+  };
   switch (p) {
-  case CmpInst::FCMP_OEQ: return t.fromSolver(s.mkFPEqual(a, b));
-  case CmpInst::FCMP_OGT: return t.fromSolver(s.mkFPGt(a, b));
-  case CmpInst::FCMP_OGE: return t.fromSolver(s.mkFPGe(a, b));
-  case CmpInst::FCMP_OLT: return t.fromSolver(s.mkFPLt(a, b));
-  case CmpInst::FCMP_OLE: return t.fromSolver(s.mkFPLe(a, b));
-  case CmpInst::FCMP_UNE: return t.lnot(t.fromSolver(s.mkFPEqual(a, b)));
-  case CmpInst::FCMP_UGT: return t.lnot(t.fromSolver(s.mkFPLe(a, b)));
-  case CmpInst::FCMP_UGE: return t.lnot(t.fromSolver(s.mkFPLt(a, b)));
-  case CmpInst::FCMP_ULT: return t.lnot(t.fromSolver(s.mkFPGe(a, b)));
-  case CmpInst::FCMP_ULE: return t.lnot(t.fromSolver(s.mkFPGt(a, b)));
+  case CmpInst::FCMP_OEQ: return ordered(CmpInst::FCMP_OEQ);
+  case CmpInst::FCMP_OGT: return ordered(CmpInst::FCMP_OGT);
+  case CmpInst::FCMP_OGE: return ordered(CmpInst::FCMP_OGE);
+  case CmpInst::FCMP_OLT: return ordered(CmpInst::FCMP_OLT);
+  case CmpInst::FCMP_OLE: return ordered(CmpInst::FCMP_OLE);
+  case CmpInst::FCMP_UNE: return t.lnot(ordered(CmpInst::FCMP_OEQ));
+  case CmpInst::FCMP_UGT: return t.lnot(ordered(CmpInst::FCMP_OLE));
+  case CmpInst::FCMP_UGE: return t.lnot(ordered(CmpInst::FCMP_OLT));
+  case CmpInst::FCMP_ULT: return t.lnot(ordered(CmpInst::FCMP_OGE));
+  case CmpInst::FCMP_ULE: return t.lnot(ordered(CmpInst::FCMP_OGT));
   case CmpInst::FCMP_UNO:
   case CmpInst::FCMP_ORD:
   case CmpInst::FCMP_ONE:
   case CmpInst::FCMP_UEQ: {
-    Term unordered = t.lor(t.fromSolver(s.mkFPIsNaN(a)), t.fromSolver(s.mkFPIsNaN(b)));
+    Term unordered = t.lor(nan(lhs, a), nan(rhs, b));
     if (p == CmpInst::FCMP_UNO)
       return unordered;
     if (p == CmpInst::FCMP_ORD)
       return t.lnot(unordered);
-    Term eq = t.fromSolver(s.mkFPEqual(a, b));
+    Term eq = ordered(CmpInst::FCMP_OEQ);
     return p == CmpInst::FCMP_ONE ? t.land(t.lnot(unordered), t.lnot(eq))
                                   : t.lor(unordered, eq);
   }
@@ -782,7 +1015,8 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   }
 }
 
-Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
+Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
+                     std::optional<RoundingMode> mode) {
   Type *src = op->getType();
   Term a = value(op);
   switch (opcode) {
@@ -807,34 +1041,54 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst) {
   case Instruction::UIToFP: {
     if (src->isIntegerTy(1))
       a = opcode == Instruction::SIToFP ? t.ite(a, t.bv(-1, 1), t.bv(0, 1)) : fromBool(a, 1);
-    if (const APInt *c = t.constant(a); c && ieee(dst)) {
+    std::optional<RoundingMode> known = knownRounding(mode);
+    if (const APInt *c = t.constant(a); c && ieee(dst) && known) {
       APFloat r(*ieee(dst));
-      r.convertFromAPInt(*c, opcode == Instruction::SIToFP, APFloat::rmNearestTiesToEven);
+      r.convertFromAPInt(*c, opcode == Instruction::SIToFP, *known);
       return floatValue(r, dst);
     }
     camada::SMTExprRef x = t.solverTerm(a);
     return bits(opcode == Instruction::SIToFP
-                    ? s.mkSBVToFP(x, fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst))
-                    : s.mkUBVToFP(x, fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst)),
+                    ? s.mkSBVToFP(x, fpSort(dst), roundingFor(mode, dst))
+                    : s.mkUBVToFP(x, fpSort(dst), roundingFor(mode, dst)),
                 dst);
   }
   case Instruction::FPExt:
-  case Instruction::FPTrunc:
-    if (auto c = constFloat(op); c && ieee(dst)) {
+  case Instruction::FPTrunc: {
+    // x87 loads a float or double NaN quieted, its payload at the top of the
+    // significand; its bits are known only outside the solver's theory.
+    if (dst->isX86_FP80Ty() && (src->isFloatTy() || src->isDoubleTy()) && !useNative(src))
+      if (const APInt *c = t.constant(a); c && APFloat(*ieee(src), *c).isNaN()) {
+        unsigned frac = APFloat::semanticsPrecision(*ieee(src)) - 1;
+        APInt r = c->trunc(frac).zext(80).shl(63 - frac);
+        r.setBits(62, 79); // quiet bit, integer bit, exponent all ones
+        r.setBitVal(79, c->isSignBitSet());
+        return t.bv(r);
+      }
+    auto c = constFloat(op);
+    if (std::optional<RoundingMode> known = knownRounding(mode); c && ieee(dst) && known) {
+      APFloat v = *c;
       bool loses;
-      c->convert(*ieee(dst), APFloat::rmNearestTiesToEven, &loses);
-      if (Term r = folded(*c, dst))
+      v.convert(*ieee(dst), *known, &loses);
+      if (Term r = folded(v, dst))
         return r;
     }
-    if (useNative(src) != useNative(dst)) {
+    Term r;
+    if (useNative(src) != useNative(dst))
       // Converting between a native FP format and a BV-encoded one (x86_fp80 /
       // bfloat): do the conversion in camada's BV FP encoding so both sides
-      // share one encoding.
-      return fromBVFloat(s.mkFPToFP(bvFloat(a, src), fpSort(dst, camada::FPEncoding::BV),
-                                    s.mkRM(camada::RM::ROUND_TO_EVEN, camada::FPEncoding::BV)),
-                         dst);
-    }
-    return bits(s.mkFPToFP(fp(op), fpSort(dst), rm(camada::RM::ROUND_TO_EVEN, dst)), dst);
+      // share one encoding, with the rounding mode in that encoding too.
+      r = fromBVFloat(s.mkFPToFP(bvFloat(a, src), fpSort(dst, camada::FPEncoding::BV),
+                                 roundingFor(mode, useNative(src) ? dst : src)),
+                      dst);
+    else
+      r = bits(s.mkFPToFP(fp(op), fpSort(dst), roundingFor(mode, dst)), dst);
+    // A NaN that did not fold (a native one widened to x86_fp80) keeps the
+    // encoding's bits, but is known to be a NaN.
+    if (isNaN(c))
+      knownNaN(r, dst);
+    return r;
+  }
   default:
     break;
   }
@@ -913,30 +1167,38 @@ Term Encoder::isTrue(const Value *v) {
   return v->getType()->isIntegerTy(1) ? t : toBool(t);
 }
 
-Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
+Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
+                     std::optional<RoundingMode> mode) {
   if (lhs->getType()->isFloatingPointTy()) {
     Type *ty = lhs->getType();
     auto x = constFloat(lhs), y = constFloat(rhs);
     if (x && y) {
-      auto even = APFloat::rmNearestTiesToEven;
+      // Without a known mode only a NaN result folds: it is the same in
+      // every mode.
+      std::optional<RoundingMode> known = knownRounding(mode);
+      RoundingMode m = known.value_or(RoundingMode::NearestTiesToEven);
       switch (opcode) {
-      case Instruction::FAdd: x->add(*y, even); break;
-      case Instruction::FSub: x->subtract(*y, even); break;
-      case Instruction::FMul: x->multiply(*y, even); break;
-      case Instruction::FDiv: x->divide(*y, even); break;
+      case Instruction::FAdd: x->add(*y, m); break;
+      case Instruction::FSub: x->subtract(*y, m); break;
+      case Instruction::FMul: x->multiply(*y, m); break;
+      case Instruction::FDiv: x->divide(*y, m); break;
       case Instruction::FRem: x->mod(*y); break; // exact, truncating as fmod
       }
-      if (Term r = folded(*x, ty))
-        return r;
+      if (known || x->isNaN())
+        if (Term r = folded(*x, ty))
+          return r;
+      if (ty->isX86_FP80Ty() && (known || x->isNaN()))
+        return x87NaN(value(lhs), value(rhs));
     } else if (useNative(ty) && (isNaN(x) || isNaN(y))) { // NaN in, NaN out
       return folded(x ? *x : *y, ty);
     }
     camada::SMTExprRef a = fp(lhs), b = fp(rhs), even = rm(camada::RM::ROUND_TO_EVEN, ty);
+    Term result;
     switch (opcode) {
-    case Instruction::FAdd: return bits(s.mkFPAdd(a, b, even), ty);
-    case Instruction::FSub: return bits(s.mkFPSub(a, b, even), ty);
-    case Instruction::FMul: return bits(s.mkFPMul(a, b, even), ty);
-    case Instruction::FDiv: return bits(s.mkFPDiv(a, b, even), ty);
+    case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FSub: result = bits(s.mkFPSub(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FMul: result = bits(s.mkFPMul(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FDiv: result = bits(s.mkFPDiv(a, b, roundingFor(mode, ty)), ty); break;
     case Instruction::FRem: {
       // fp.rem is IEEE remainder, whose quotient rounds to nearest; frem is
       // C's fmod, whose quotient truncates. They differ where the remainder
@@ -960,10 +1222,12 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
           s.mkAnd(s.mkNot(s.mkFPIsZero(r)), s.mkXor(xNeg, s.mkFPLt(r, zero)));
       camada::SMTExprRef res =
           s.mkIte(fix, s.mkIte(xNeg, s.mkFPSub(r, absY, e), s.mkFPAdd(r, absY, e)), r);
-      return bv ? fromBVFloat(res, ty) : bits(res, ty);
+      result = bv ? fromBVFloat(res, ty) : bits(res, ty);
+      break;
     }
     default: throw Unsupported(std::string("instruction ") + Instruction::getOpcodeName(opcode));
     }
+    return x87(result, value(lhs), value(rhs), ty);
   }
   bool isBool = lhs->getType()->isIntegerTy(1);
   Term a = value(lhs), b = value(rhs);
@@ -1008,7 +1272,7 @@ void Encoder::encode(Instruction &inst) {
       signOps.try_emplace(r.id(), SignOp{SignOp::Neg, a, Term()});
     } else
       r = t.bvxor(a, t.bv(APInt::getSignMask(a.width())));
-    if (isNaN(c) && useNative(inst.getType()))
+    if (isNaN(c))
       knownNaN(r, inst.getType());
   } else if (auto *fc = dyn_cast<FCmpInst>(&inst)) {
     r = fcmp(fc->getPredicate(), fc->getOperand(0), fc->getOperand(1));
@@ -1132,32 +1396,15 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     r = t.bvand(a, t.bvnot(sign));
     if (id == Intrinsic::copysign)
       r = t.bvor(r, t.bvand(value(arg(1)), sign));
+    if (isNaN(constFloat(arg(0))))
+      knownNaN(r, arg(0)->getType());
     break;
   }
-  case Intrinsic::sqrt: {
-    // APFloat has no square root; the host's is correctly rounded, for
-    // float and double.
-    Type *ty = arg(0)->getType();
-    auto c = constFloat(arg(0));
-    if (c && ty->isFloatTy())
-      r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
-    else if (c && ty->isDoubleTy())
-      r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
-    if (!r)
-      r = bits(s.mkFPSqrt(fp(arg(0)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty);
-    break;
-  }
+  case Intrinsic::sqrt: r = fpSqrt(arg(0), RoundingMode::NearestTiesToEven); break;
   case Intrinsic::fma:
-  case Intrinsic::fmuladd: { // fused: one rounding, which fmuladd allows
-    Type *ty = arg(0)->getType();
-    if (auto x = constFloat(arg(0)), y = constFloat(arg(1)), z = constFloat(arg(2)); x && y && z) {
-      x->fusedMultiplyAdd(*y, *z, APFloat::rmNearestTiesToEven);
-      if ((r = folded(*x, ty)))
-        break;
-    }
-    r = bits(s.mkFPFMA(fp(arg(0)), fp(arg(1)), fp(arg(2)), rm(camada::RM::ROUND_TO_EVEN, ty)), ty);
+  case Intrinsic::fmuladd: // fused: one rounding, which fmuladd allows
+    r = fpFMA(arg(0), arg(1), arg(2), RoundingMode::NearestTiesToEven);
     break;
-  }
   case Intrinsic::floor: r = integral(arg(0), RoundingMode::TowardNegative); break;
   case Intrinsic::ceil: r = integral(arg(0), RoundingMode::TowardPositive); break;
   case Intrinsic::trunc: r = integral(arg(0), RoundingMode::TowardZero); break;
@@ -1201,17 +1448,23 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     r = t.concat(toField(whole, ty), toField(frac, ty));
     break;
   }
-  case Intrinsic::is_fpclass:
+  case Intrinsic::is_fpclass: {
     // Natively either NaN class is any NaN, as fpClass has it; with fp2bv
-    // fpClass reads the constant's bits and folds.
-    if (auto c = constFloat(arg(0)); c && useNative(arg(0)->getType())) {
-      unsigned mask = cast<ConstantInt>(arg(1))->getZExtValue();
+    // fpClass reads the constant's bits and folds. An x86_fp80 NaN whose
+    // bits are not known folds where the mask has both NaN classes or none.
+    unsigned mask = cast<ConstantInt>(arg(1))->getZExtValue(), nanMask = mask & fcNan;
+    auto c = constFloat(arg(0));
+    if (c && useNative(arg(0)->getType())) {
       r = t.boolean(mask & (c->isNaN() ? fcNan : c->classify()));
       break;
     }
-    r = fpClass(value(arg(0)), arg(0)->getType(),
-                cast<ConstantInt>(arg(1))->getZExtValue());
+    if (isNaN(c) && !t.constant(value(arg(0))) && (nanMask == 0 || nanMask == fcNan)) {
+      r = t.boolean(nanMask);
+      break;
+    }
+    r = fpClass(value(arg(0)), arg(0)->getType(), mask);
     break;
+  }
   default:
     return false;
   }

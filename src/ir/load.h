@@ -21,6 +21,8 @@ namespace vereda::ir {
 // With floatCastOverflowCheck, checks out-of-range fptosi/fptoui before optimisation.
 // With alignmentCheck, preserves typed memory alignment checks before InstCombine.
 // With uninitCheck, keeps uninitialised locals in memory for read checking.
+// With derefCheck, preserves a not-null check of each access's pointer
+// before optimisation.
 // With errorLabel, reaching a C label of that name fails a check.
 // The clang sanitizer traps of the kinds in uncheckedSanitizers (as
 // -fsanitize= names them) are left out.
@@ -32,6 +34,7 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    bool floatCastOverflowCheck = false,
                                                    bool alignmentCheck = false,
                                                    bool uninitCheck = false,
+                                                   bool derefCheck = false,
                                                    llvm::StringRef errorLabel = "",
                                                    const std::set<std::string>
                                                        &uncheckedSanitizers = {});

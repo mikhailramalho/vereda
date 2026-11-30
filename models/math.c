@@ -300,8 +300,12 @@ long double logbl(long double x) {
 }
 
 // scalbn is x·2^n correctly rounded (C17 7.12.6.13), as musl computes it:
-// at most two scalings that cannot round, then one exact power of two.
+// at most two scalings that cannot round, then one exact power of two. It
+// rounds an overflow or underflow in the current mode, as glibc's does:
+// under FENV_ACCESS ON clang emits each operation as a constrained one,
+// which rounds as fesetround set (models/fenv.c).
 double scalbn(double x, int n) {
+#pragma STDC FENV_ACCESS ON
   double y = x;
   if (n > 1023) {
     y *= 0x1p1023;
@@ -327,6 +331,7 @@ double scalbn(double x, int n) {
   return y * u.f;
 }
 float scalbnf(float x, int n) {
+#pragma STDC FENV_ACCESS ON
   float y = x;
   if (n > 127) {
     y *= 0x1p127f;
@@ -352,6 +357,7 @@ float scalbnf(float x, int n) {
   return y * u.f;
 }
 long double scalbnl(long double x, int n) {
+#pragma STDC FENV_ACCESS ON
   long double y = x;
   if (n > 16383) {
     y *= 0x1p16383L;
