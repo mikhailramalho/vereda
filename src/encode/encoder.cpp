@@ -421,7 +421,24 @@ Term Encoder::floatValue(const APFloat &f, Type *ty) {
 }
 
 Term Encoder::folded(const APFloat &r, Type *ty) {
-  return r.isNaN() ? Term() : floatValue(r, ty);
+  if (!r.isNaN())
+    return floatValue(r, ty);
+  if (!useNative(ty))
+    return Term();
+  // The solver's NaN, whose bits are any NaN's: camada gives a term built
+  // from constant bits those bits.
+  const fltSemantics &sem = *ieee(ty);
+  unsigned precision = APFloat::semanticsPrecision(sem);
+  Term nan = t.fromSolver(s.mkNaN(false, APFloat::semanticsSizeInBits(sem) - precision,
+                                  precision, camada::FPEncoding::Native));
+  knownNaN(nan, ty);
+  return nan;
+}
+
+static bool isNaN(const std::optional<APFloat> &c) { return c && c->isNaN(); }
+
+void Encoder::knownNaN(const Term &x, Type *ty) {
+  floatBits.try_emplace(x.id(), APFloat::getQNaN(*ieee(ty)).bitcastToAPInt());
 }
 
 Term Encoder::signBit(const Value *v) { return signBit(value(v), v->getType()); }
@@ -699,8 +716,11 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
 Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   if (p == CmpInst::FCMP_FALSE || p == CmpInst::FCMP_TRUE)
     return t.boolean(p == CmpInst::FCMP_TRUE);
-  if (auto a = constFloat(lhs), b = constFloat(rhs); a && b)
-    return t.boolean(FCmpInst::compare(*a, *b, p));
+  auto ca = constFloat(lhs), cb = constFloat(rhs);
+  if (ca && cb)
+    return t.boolean(FCmpInst::compare(*ca, *cb, p));
+  if (isNaN(ca) || isNaN(cb)) // a NaN is unordered with anything
+    return t.boolean(CmpInst::isUnordered(p));
   camada::SMTExprRef a = fp(lhs), b = fp(rhs);
   // SMT-LIB's fp.eq, fp.lt, fp.leq, fp.gt and fp.geq all return false on a
   // NaN, so ordered predicates hold directly and unordered ones are their
@@ -867,7 +887,9 @@ Term Encoder::isTrue(const Value *v) {
 
 Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
   if (lhs->getType()->isFloatingPointTy()) {
-    if (auto x = constFloat(lhs), y = constFloat(rhs); x && y) {
+    Type *ty = lhs->getType();
+    auto x = constFloat(lhs), y = constFloat(rhs);
+    if (x && y) {
       auto even = APFloat::rmNearestTiesToEven;
       switch (opcode) {
       case Instruction::FAdd: x->add(*y, even); break;
@@ -876,10 +898,11 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs) {
       case Instruction::FDiv: x->divide(*y, even); break;
       case Instruction::FRem: x->mod(*y); break; // exact, truncating as fmod
       }
-      if (Term r = folded(*x, lhs->getType()))
+      if (Term r = folded(*x, ty))
         return r;
+    } else if (useNative(ty) && (isNaN(x) || isNaN(y))) { // NaN in, NaN out
+      return folded(x ? *x : *y, ty);
     }
-    Type *ty = lhs->getType();
     camada::SMTExprRef a = fp(lhs), b = fp(rhs), even = rm(camada::RM::ROUND_TO_EVEN, ty);
     switch (opcode) {
     case Instruction::FAdd: return bits(s.mkFPAdd(a, b, even), ty);
@@ -949,12 +972,15 @@ void Encoder::encode(Instruction &inst) {
     r = binary(inst.getOpcode(), inst.getOperand(0), inst.getOperand(1));
   } else if (inst.getOpcode() == Instruction::FNeg) { // flips the sign bit, NaN or not
     Term a = value(inst.getOperand(0));
-    if (auto c = constFloat(inst.getOperand(0)); c && !c->isNaN())
+    auto c = constFloat(inst.getOperand(0));
+    if (c && !c->isNaN())
       r = floatValue(-*c, inst.getType());
     else
       r = useNative(inst.getType()) && ieee(inst.getType())
               ? t.fromSolver(s.mkFPNeg(t.solverTerm(a)))
               : t.bvxor(a, t.bv(APInt::getSignMask(a.width())));
+    if (isNaN(c) && useNative(inst.getType()))
+      knownNaN(r, inst.getType());
   } else if (auto *fc = dyn_cast<FCmpInst>(&inst)) {
     r = fcmp(fc->getPredicate(), fc->getOperand(0), fc->getOperand(1));
   } else if (auto *cmp = dyn_cast<ICmpInst>(&inst)) {
@@ -1052,7 +1078,8 @@ bool Encoder::fpIntrinsic(CallBase &c) {
   case Intrinsic::copysign: { // operations on the sign, NaN or not
     Term a = value(arg(0));
     if (useNative(arg(0)->getType()) && ieee(arg(0)->getType())) {
-      if (auto c = constFloat(arg(0)); c && !c->isNaN()) {
+      auto c = constFloat(arg(0));
+      if (c && !c->isNaN()) {
         r = floatValue(abs(*c), arg(0)->getType());
         if (id == Intrinsic::copysign) // a constant sign folds the ite
           r = t.ite(signBit(arg(1)), floatValue(-abs(*c), arg(0)->getType()), r);
@@ -1061,6 +1088,8 @@ bool Encoder::fpIntrinsic(CallBase &c) {
       r = t.fromSolver(s.mkFPAbs(t.solverTerm(a)));
       if (id == Intrinsic::copysign)
         r = t.ite(signBit(arg(1)), t.fromSolver(s.mkFPNeg(t.solverTerm(r))), r);
+      if (isNaN(c))
+        knownNaN(r, arg(0)->getType());
       break;
     }
     Term sign = t.bv(APInt::getSignMask(a.width()));
