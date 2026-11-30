@@ -1,3 +1,4 @@
+#include <fenv.h>
 #include <limits.h>
 
 // Models of <math.h> classification functions, for calls that bypass the
@@ -6,6 +7,29 @@ int isnan(double x) { return x != x; }
 int isinf(double x) { return x == __builtin_inf() || x == -__builtin_inf(); }
 int isfinite(double x) { return !isnan(x) && !isinf(x); }
 int signbit(double x) { return __builtin_signbit(x); }
+
+// glibc's classification helpers, which the isnan, isinf, signbit and
+// fpclassify macros of an older glibc call: __isinf gives -1 for -inf, and
+// __fpclassify glibc's FP_NAN 0, FP_INFINITE 1, FP_ZERO 2, FP_SUBNORMAL 3
+// and FP_NORMAL 4.
+int __isnan(double x) { return x != x; }
+int __isnanf(float x) { return x != x; }
+int __isinf(double x) { return x == __builtin_inf() ? 1 : x == -__builtin_inf() ? -1 : 0; }
+int __isinff(float x) { return x == __builtin_inff() ? 1 : x == -__builtin_inff() ? -1 : 0; }
+int __signbit(double x) { return __builtin_signbit(x); }
+int __signbitf(float x) { return __builtin_signbitf(x); }
+int __fpclassify(double x) {
+  double a = __builtin_fabs(x);
+  return x != x ? 0 : a == __builtin_inf() ? 1 : a == 0 ? 2 : a < 0x1p-1022 ? 3 : 4;
+}
+int __fpclassifyf(float x) {
+  float a = __builtin_fabsf(x);
+  return x != x ? 0 : a == __builtin_inff() ? 1 : a == 0 ? 2 : a < 0x1p-126f ? 3 : 4;
+}
+int __fpclassifyl(long double x) {
+  long double a = __builtin_fabsl(x);
+  return x != x ? 0 : a == __builtin_infl() ? 1 : a == 0 ? 2 : a < 0x1p-16382L ? 3 : 4;
+}
 
 // The bits of each format, for the models that read or step them; long
 // double is the x87 format, whose mantissa m keeps an explicit integer bit.
@@ -698,3 +722,24 @@ long double powl(long double x, long double y) {
 }
 #undef POW_STEP8
 #undef POW_STEP
+
+// fdim is x - y when x > y and +0 otherwise, a NaN when either argument
+// is one (C17 7.12.12.1, F.10.9.1); nan is a quiet NaN whatever its tag,
+// which it never reads (7.12.11.2). lround rounds halfway cases away from
+// zero (7.12.9.7) and lrint in the rounding mode fesetround last set
+// (7.12.9.5, models/fenv.c); a NaN or a result outside long gives LONG_MIN,
+// as glibc on x86 does.
+double fdim(double x, double y) { return x <= y ? 0.0 : x - y; }
+double nan(const char *tagp) { return __builtin_nan(""); }
+long lround(double x) {
+  double r = __builtin_round(x);
+  return r >= (double)LONG_MIN && r < -(double)LONG_MIN ? (long)r : LONG_MIN;
+}
+extern int __vereda_rounding;
+long lrint(double x) {
+  double r = __vereda_rounding == FE_DOWNWARD     ? __builtin_floor(x)
+             : __vereda_rounding == FE_UPWARD     ? __builtin_ceil(x)
+             : __vereda_rounding == FE_TOWARDZERO ? __builtin_trunc(x)
+                                                  : __builtin_rint(x);
+  return r >= (double)LONG_MIN && r < -(double)LONG_MIN ? (long)r : LONG_MIN;
+}
