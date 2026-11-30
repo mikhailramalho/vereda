@@ -95,5 +95,42 @@ int main() {
   assert(!t.constant(mixedEq));
   equivalent(mixedEq, mixed, c);
 
+  // A path's Boolean facts settle the leaves of a Boolean decision, next to
+  // the comparisons its bounds settle (#620): y is in [0, 3].
+  Term b = g(50), y = t.symbol("y", bits);
+  auto upTo3 = [&](const Term &e) -> std::optional<Terms::Bounds> {
+    if (e == y)
+      return Terms::Bounds{0, 3, 0, 3};
+    return std::nullopt;
+  };
+  auto knows = [&](int v) {
+    return [&b, v](const Term &e) { return e == b ? v : -1; };
+  };
+  auto yes = knows(1), no = knows(0);
+  Term below5 = t.ult(y, t.bv(5, 32)), below2 = t.ult(y, t.bv(2, 32));
+  assert(t.decide(t.land(b, below5), upTo3) == -1);
+  assert(t.decide(t.land(b, below5), upTo3, yes) == 1);
+  assert(t.decide(t.land(b, below5), upTo3, no) == 0);
+  // Opposite facts on sibling paths, one after the other: nothing is kept.
+  assert(t.decide(t.land(b, below5), upTo3, yes) == 1);
+  assert(t.decide(t.lor(b, below2), upTo3, yes) == 1);
+  assert(t.decide(t.lor(b, below2), upTo3, no) == -1);
+  assert(t.decide(t.lor(t.lnot(b), below5), upTo3, no) == 1);
+  Term choose = t.ite(b, below5, below2);
+  assert(t.decide(choose, upTo3) == -1);
+  assert(t.decide(choose, upTo3, yes) == 1);
+  assert(t.decide(choose, upTo3, no) == -1);
+  assert(t.decide(t.ite(b, below2, below5), upTo3, no) == 1);
+
+  // A read past a store whose index is a chain of choices: the facts on its
+  // guards say the indices are equal, so the read is the value stored.
+  auto indices = (*solver)->mkBVSort(32);
+  Term memory = t.symbol("memory", (*solver)->mkArraySort(indices, bits));
+  Term at = t.ite(g(51), t.bv(5, 32), t.ite(g(52), t.bv(7, 32), t.bv(9, 32)));
+  Term stored = t.symbol("stored", bits), other = t.symbol("other", bits);
+  Term read = t.eq(t.select(t.store(memory, t.bv(5, 32), stored), at), other);
+  auto first = [&](const Term &e) { return e == g(51) ? 1 : -1; };
+  assert(t.assuming(read, upTo3, 256, first) == t.eq(stored, other));
+
   return 0;
 }

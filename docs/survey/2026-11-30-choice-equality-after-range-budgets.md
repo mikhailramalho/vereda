@@ -49,12 +49,27 @@ that or the changed solver formula causes Problem06_label00's slowdown.
 ## Minor review follow-up
 
 Measure the known-fact callback count in the shared-budget regression: it is
-77, so the suggested 32 + 12 bound is too tight. Tighten the test from less
-than 256 queries to at most 2 * 32 + 12 + 1 (77), allowing the current walk's
-repeated queries while rejecting per-chain budget resets.
+77, so the suggested 32 + 12 bound is too tight. The test asks for fewer than
+4 * 32 queries: room for the walk's repeated queries, far below the hundreds a
+fresh budget for each of the 12 chains would take.
 
-#610 is already on main. Recursive decisions added by #616 still do not consume
-its KnownBool callback; track that integration and path-isolation tests in
-#620, rather than expanding this PR.
+## Boolean path facts in recursive decisions (#620)
 
-Follow-up issues: #620.
+With #610 on main, a path also knows Boolean values (KnownBool). Terms::decide
+and decided now take that callback and consult it at every node of a Boolean
+decision before expanding it, so b && x < 5 is decided where the path knows b
+and the bounds settle x < 5. Terms::assumed passes it to the comparisons it
+decides and to the index equality of a read past a store, which #616's
+rewrite turns into a Boolean formula over the choice guards: a read whose
+index chain the path's guards settle now folds to the stored value. Encoder
+gives the callback only for Boolean values, as #610 does, so data terms stay
+the same on every path. Nothing is cached across calls: each answer comes from
+the callbacks of the call.
+
+Unit tests (tests/ite_chain_eq.cpp) decide known true and false leaves under
+and, or and a Boolean ite next to comparisons the bounds settle, opposite
+facts one call after the other, and the read past a store; removing either the
+leaf lookup or the store-read callback fails them. The Vereda suite (1,066)
+and the imported sample (934) pass on top of main 1439ead1.
+
+Follow-up issues: #620 (fixed here).

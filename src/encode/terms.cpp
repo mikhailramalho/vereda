@@ -1477,12 +1477,12 @@ int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known know
   return x && y ? settle(x->lo, x->hi, y->lo, y->hi) : -1;
 }
 
-int Terms::decide(const Ref &cmp, Known known) {
+int Terms::decide(const Ref &cmp, Known known, KnownBool truth) {
   clearScratch();
-  return decided(cmp, known);
+  return decided(cmp, known, truth);
 }
 
-int Terms::decided(const Ref &cmp, Known known, unsigned depth) {
+int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth) {
   if (depth == 0) {
     decisionBudget = 64;
     knownItes = knownSItes = MaxKnownItes;
@@ -1490,20 +1490,23 @@ int Terms::decided(const Ref &cmp, Known known, unsigned depth) {
   if (!decisionBudget)
     return -1;
   --decisionBudget;
+  if (truth && !constant(cmp))
+    if (int d = truth(cmp); d >= 0)
+      return d;
   const Node *n = node(cmp);
   if (!n)
     return -1;
   switch (n->op) {
   case Op::Not: {
-    int d = decided(n->a, known, depth + 1);
+    int d = decided(n->a, known, truth, depth + 1);
     return d < 0 ? d : !d;
   }
   case Op::And:
   case Op::Or: {
-    int a = decided(n->a, known, depth + 1);
+    int a = decided(n->a, known, truth, depth + 1);
     if ((n->op == Op::And && a == 0) || (n->op == Op::Or && a == 1))
       return a;
-    int b = decided(n->b, known, depth + 1);
+    int b = decided(n->b, known, truth, depth + 1);
     if (n->op == Op::And) {
       if (b == 0) return 0;
       if (a == 1 && b == 1) return 1;
@@ -1515,10 +1518,10 @@ int Terms::decided(const Ref &cmp, Known known, unsigned depth) {
   }
   case Op::Ite:
     if (n->b.isBool()) {
-      int c = decided(n->a, known, depth + 1);
+      int c = decided(n->a, known, truth, depth + 1);
       if (c >= 0)
-        return decided(c ? n->b : n->c, known, depth + 1);
-      int a = decided(n->b, known, depth + 1), b = decided(n->c, known, depth + 1);
+        return decided(c ? n->b : n->c, known, truth, depth + 1);
+      int a = decided(n->b, known, truth, depth + 1), b = decided(n->c, known, truth, depth + 1);
       return a >= 0 && a == b ? a : -1;
     }
     return -1;
@@ -1734,7 +1737,7 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
   case Op::SSubO:
   case Op::UMulO:
   case Op::SMulO:
-    if (int d = decided(x, known); d >= 0) {
+    if (int d = decided(x, known, truth); d >= 0) {
       r = boolean(d);
     } else {
       auto [p, q] = go2(a, b);
@@ -1796,7 +1799,7 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
     while (budget && stored(arr, at, i, v)) {
       --budget;
       Ref same = eq(b, i);
-      int d = isTrue(same) ? 1 : isFalse(same) ? 0 : decided(same, known);
+      int d = isTrue(same) ? 1 : isFalse(same) ? 0 : decided(same, known, truth);
       if (d == 1) {
         r = v;
         break;
