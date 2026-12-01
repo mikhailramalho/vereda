@@ -222,5 +222,5 @@ int main() {
   // Non-complementary arms do not distribute and rebuild the shared left node.
   Term shared = t.lor(s, t.land(g, p));
   Term nonComp = t.lor(shared, t.land(g, q));
-  assert(nonComp != t.lor(s, t.land(g, t.lor(p, q))));
+  assert(t.substitute(nonComp, shared, r) == t.lor(r, t.land(g, q)));
 }

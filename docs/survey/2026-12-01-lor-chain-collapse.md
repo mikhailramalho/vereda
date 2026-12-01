@@ -75,4 +75,4 @@ and 41 are >5% slower.
 solve time from 89.13 s to 37.68 s, and peak memory from 1,669 MB to
 1,485 MB. No regressions on the watch list; all 1,316 `vereda` tests pass.
 
-Follow-up issues: #653.
+The remaining `Not(And)` and `Not(Or)` shapes stay open under #653.
