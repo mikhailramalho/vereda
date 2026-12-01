@@ -382,10 +382,25 @@ private:
   // each; null when no operand is one, or two have different conditions.
   // Pointers from an allocation that may fail, ite(ok, p, null), stay
   // constant on each side through offsets, comparisons and memory.
+  // Separate depth caps for the three recursive simplification rewrites that
+  // can chain with input depth (eq on Concat, lor on shared-prefix Ands, and
+  // select on Ite arrays), so pathological inputs fall through to make()
+  // without order-dependent interaction between unrelated folds.
+  static constexpr unsigned MaxFoldDepth = 64;
+  unsigned eqConcatDepth = 0;
+  unsigned lorDepth = 0;
+  unsigned selectDepth = 0;
+  struct FoldGuard {
+    unsigned &depth;
+    explicit FoldGuard(unsigned &d) : depth(d) { ++depth; }
+    ~FoldGuard() { --depth; }
+  };
   template <typename F>
   Ref lift(const Ref &a, F &&f) {
     Ref c, x, y;
-    return split(a, c, x, y) ? ite(c, f(x), f(y)) : Ref();
+    if (!split(a, c, x, y))
+      return {};
+    return ite(c, f(x), f(y));
   }
   template <typename F>
   Ref lift(const Ref &a, const Ref &b, F &&f) {
