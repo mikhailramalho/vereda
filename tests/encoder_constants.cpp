@@ -77,7 +77,7 @@ int main() {
   mem.allocateGlobals(mod, [](const llvm::GlobalValue *) { return true; });
   llvm::Constant *base = llvm::ConstantExpr::getPtrToInt(g, i64);
   llvm::Constant *chain = base;
-  constexpr unsigned Depth = 20000;
+  constexpr unsigned Depth = 100000;
   for (unsigned i = 0; i < Depth; ++i)
     chain = llvm::ConstantExpr::getAdd(chain, base);
 
