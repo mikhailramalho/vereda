@@ -196,8 +196,9 @@ void Encoder::learn(const Term &cond, Facts &into) {
              if (Term r = root(into, x); !t.constant(r))
                into.set(key(r), {Term(), b});
            });
+  unsigned floatSplits = 4;
   t.truths(cond, true, [&](const Term &x, bool holds) {
-    learnFloat(x, holds, into);
+    learnFloat(x, holds, into, floatSplits);
     if (x.isBool() && !t.constant(x))
       into.set(key(x), {t.boolean(holds), std::nullopt});
   });
@@ -885,10 +886,28 @@ static Encoder::Facts::Key floatKey(Term value, const APFloat &constant) {
           reinterpret_cast<uintptr_t>(&constant.getSemantics())};
 }
 
-void Encoder::learnFloat(const Term &condition, bool holds, Facts &into) {
+void Encoder::learnFloat(const Term &condition, bool holds, Facts &into,
+                         unsigned &splits, unsigned depth) {
+  if (floatComparisons.empty()) return;
   auto it = floatComparisons.find(condition.id());
-  if (it == floatComparisons.end())
+  if (it == floatComparisons.end()) {
+    Term a, b;
+    if (!splits || depth >= 4 || !t.alternatives(condition, holds, a, b))
+      return;
+    --splits;
+    Facts before = into, left = before, right = before;
+    t.truths(a, true, [&](const Term &x, bool h) { learnFloat(x, h, left, splits, depth + 1); });
+    t.truths(b, true, [&](const Term &x, bool h) { learnFloat(x, h, right, splits, depth + 1); });
+    // Only changed floating facts need joining; the other branch may retain
+    // an outer bound, but a fact missing there cannot be inferred here.
+    Facts::diffLeft(left, before, [&](auto k, const Fact *l, const Fact *old) {
+      const Fact *r = right.find(k);
+      if (l && l->floating && r && r->floating)
+        if (auto both = join(*l, *r); both && (!old || *both != *old))
+          into.set(k, *both);
+    });
     return;
+  }
   const FloatComparison &c = it->second;
   auto k = floatKey(c.value, c.constant);
   const Fact *old = into.find(k);
