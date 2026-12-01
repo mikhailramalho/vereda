@@ -36,6 +36,7 @@ struct Writes {
   const Loop &l;
   SmallSetVector<const Value *, 4> objects;
   SmallPtrSet<const Function *, 8> walked;
+  SmallVector<const Function *, 8> pending;
 
   void instruction(const Instruction &inst) {
     SmallVector<const Value *, 2> targets;
@@ -69,8 +70,7 @@ struct Writes {
       throw Unsupported("a loop transition over an indirect call");
     if (!f->isDeclaration()) {
       if (walked.insert(f).second)
-        for (const Instruction &inst : instructions(*f))
-          instruction(inst);
+        pending.push_back(f);
       return;
     }
     StringRef name = f->getName();
@@ -92,10 +92,15 @@ struct Writes {
 } // namespace
 
 SmallSetVector<const Value *, 4> writtenObjects(const Loop &l) {
-  Writes w{l, {}, {}};
+  Writes w{l, {}, {}, {}};
   for (const BasicBlock *bb : l.blocks())
     for (const Instruction &inst : *bb)
       w.instruction(inst);
+  while (!w.pending.empty()) {
+    const Function *f = w.pending.pop_back_val();
+    for (const Instruction &inst : instructions(*f))
+      w.instruction(inst);
+  }
   return std::move(w.objects);
 }
 
