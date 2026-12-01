@@ -5,6 +5,12 @@
 // -128 to 255 (EOF included). Only the C locale is modelled: bytes outside
 // ASCII belong to no class and map to themselves. glibc keeps each class
 // bit byte-swapped on little-endian targets (_ISbit in <ctype.h>).
+
+// glibc's <time.h> declares timespec_get's argument nonnull. The
+// definition would take that over, and the dereference checks make no null
+// claim on a pointer known nonnull; an empty __nonnull, which glibc lets a
+// file define, keeps the claim.
+#define __nonnull(params)
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
