@@ -1052,8 +1052,19 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       return select(arr, index);
   }
   // A read where the last store wrote is the value stored.
-  if (const Node *n = node(arr); n && n->op == Op::Store && n->b == index)
-    return n->c;
+  const Node *last = node(arr);
+  if (last && last->op == Op::Store && last->b == index)
+    return last->c;
+  // Each arm just stored at the read index: select the values, without
+  // asking the solver to construct either complete array model.
+  if (last && last->op == Op::Ite) {
+    const Node *yes = node(last->b), *no = node(last->c);
+    if (yes && no && yes->op == Op::Store && no->op == Op::Store &&
+        yes->b == index && no->b == index) {
+      Ref guard = last->a, a = yes->c, b = no->c;
+      return ite(guard, a, b);
+    }
+  }
   // A read of a constant array is its value, at any index.
   unsigned steps = 256;
   if (const APInt *ci = constant(index))
