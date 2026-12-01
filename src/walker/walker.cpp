@@ -447,21 +447,18 @@ private:
     Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)));
     enc.bind(f.getArg(1), argv);
     Type *ptrTy = f.getArg(1)->getType();
-    // Each argument is a string of its own (C17 5.1.2.2.1p2): unknown bytes
-    // ending in a NUL, at most MaxArgBytes, so that reads through it have
-    // an object to be checked against, and none past its NUL is valid.
+    // Each argument is a string of its own (C17 5.1.2.2.1p2): an object of
+    // MaxArgBytes unknown bytes, the last 0, so that reads through it have
+    // an object to be checked against. A fixed size lets a read at a known
+    // offset settle its bounds check; one with the string's own length made
+    // the solver prove every strlen or strcmp step inside it (#677), at the
+    // price of reads past the NUL but inside the object going unreported.
     LLVMContext &ctx = f.getContext();
-    Type *sizeTy = Type::getIntNTy(ctx, bits);
     for (unsigned i = 0; i <= MaxArgs; ++i) {
       Term at = mem.advance(argv, t.bv(i * bytes, bits));
-      Term len = enc.fresh(sizeTy, "argv_size_" + std::to_string(i));
-      t.addConstraint(t.land(t.ule(t.bv(1, bits), len), t.ule(len, t.bv(MaxArgBytes, bits))));
-      Term arg = mem.allocate(len, 1, t.boolean(true), exposed(f.getArg(1)));
-      // Its last byte is 0 as a constraint on the bytes it starts with, not a
-      // store at a symbolic offset, which every later read would choose on.
-      t.addConstraint(t.eq(mem.load(st, mem.advance(arg, t.sub(len, t.bv(1, bits))),
-                                    Type::getInt8Ty(ctx)),
-                           t.bv(0, 8)));
+      Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)));
+      mem.store(st, mem.advance(arg, t.bv(MaxArgBytes - 1, bits)), t.bv(0, 8),
+                Type::getInt8Ty(ctx));
       // argv[0] is always an argument: argc is at least 1.
       Term index = t.bv(i, w);
       mem.store(st, at,
