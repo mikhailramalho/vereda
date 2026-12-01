@@ -16,6 +16,5 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_4715_irep2_native_body_vla_retype_02_fail
 // EXPECT: array bounds violated: array `a. upper bound
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: array bounds violated: array `a. upper bound
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

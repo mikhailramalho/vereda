@@ -418,9 +418,10 @@ private:
   // assumes: C allows 0, but programs read argv[0], the program's name,
   // unchecked. envp, POSIX's third argument, is not null either.
   static constexpr unsigned MaxArgs = 8;
+  static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {};
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, boundsCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -433,22 +434,37 @@ private:
     t.addConstraint(t.sle(t.bv(1, w), argc));
     if (f.getArg(1)->use_empty())
       return;
-    // Room for the entries modelled, up to argc's: a size growing with argc
-    // would bound argc by the largest object.
-    Term count = t.ite(t.slt(argc, t.bv(MaxArgs, w)), enc.resize(argc, bits, false),
-                       t.bv(MaxArgs, bits));
+    // argc + 1 entries, so that its bounds are checked, though only the
+    // first MaxArgs + 1 are modelled (#632). The count is capped where
+    // the object would no longer fit in a quarter of the address space (on
+    // 32-bit targets only), so as not to bound argc by the largest object.
+    uint64_t cap = (uint64_t(1) << (bits - 2)) / bytes - 1;
+    Term count = cap < (uint64_t(1) << (w - 1))
+                     ? t.ite(t.slt(argc, t.bv(cap, w)), enc.resize(argc, bits, false),
+                             t.bv(cap, bits))
+                     : enc.resize(argc, bits, false);
     Term size = t.mul(t.add(count, t.bv(1, bits)), t.bv(bytes, bits));
     Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)));
     enc.bind(f.getArg(1), argv);
     Type *ptrTy = f.getArg(1)->getType();
+    // Each argument is a string of its own (C17 5.1.2.2.1p2): an object of
+    // MaxArgBytes unknown bytes, the last 0, so that reads through it have
+    // an object to be checked against. A fixed size lets a read at a known
+    // offset settle its bounds check; one with the string's own length made
+    // the solver prove every strlen or strcmp step inside it (#677), at the
+    // price of reads past the NUL but inside the object going unreported.
+    LLVMContext &ctx = f.getContext();
     for (unsigned i = 0; i <= MaxArgs; ++i) {
       Term at = mem.advance(argv, t.bv(i * bytes, bits));
-      Term arg = enc.fresh(ptrTy, "argv_" + std::to_string(i));
-      t.addConstraint(t.lnot(mem.equal(arg, mem.null())));
+      Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)));
+      mem.store(st, mem.advance(arg, t.bv(MaxArgBytes - 1, bits)), t.bv(0, 8),
+                Type::getInt8Ty(ctx));
+      // argv[0] is always an argument: argc is at least 1.
       Term index = t.bv(i, w);
       mem.store(st, at,
-                t.ite(t.slt(index, argc), arg,
-                      t.ite(t.eq(index, argc), mem.null(), mem.load(st, at, ptrTy))),
+                i == 0 ? arg
+                       : t.ite(t.slt(index, argc), arg,
+                               t.ite(t.eq(index, argc), mem.null(), mem.load(st, at, ptrTy))),
                 ptrTy);
     }
   }
@@ -2492,6 +2508,29 @@ private:
           {&inst, what});
   }
 
+  // ESBMC's bounds check of an access of a ty at p where guard holds: the
+  // bytes must fit in p's object (Memory::outOfBounds), named by the
+  // object's kind. Gated as the other pointer checks; it prunes nothing.
+  void accessBounds(const Instruction &inst, Term guard, Term p, Type *ty) {
+    if (!opts.pointerCheck || (!counts(false) && opts.property != Property::ValidMemSafety))
+      return;
+    bool heap, scalar;
+    uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
+    // What the path's facts settle, as for a branch: an index the path
+    // bounds leaves no check.
+    Term violated = t.land(guard, enc.assuming(mem.outOfBounds(p, n, heap, scalar)));
+    if (t.isFalse(violated))
+      return;
+    assertion(inst.getDebugLoc() || !site ? inst : *site, violated,
+              scalar ? (heap ? "dereference failure: Access to object out of bounds: heap object"
+                             : "dereference failure: Access to object out of bounds")
+                     : (heap ? "dereference failure: array bounds violated: heap object"
+                             : "dereference failure: array bounds violated"),
+              "", &boundsCheck,
+              scalar ? (heap ? checks::Property::HeapObjectBounds : checks::Property::ObjectBounds)
+                     : (heap ? checks::Property::HeapArrayBounds : checks::Property::ArrayBounds));
+  }
+
   // A write at inst through p where guard holds, which fails where p points
   // into a string literal or an object defined const: one assertion for
   // the literals and one per such object, worded as ESBMC's pointer check.
@@ -2616,6 +2655,8 @@ private:
       Term size = zeroSize ? t.bv(0, bits)
                            : t.mul(enc.resize(count, bits, false), t.bv(elemSize, bits));
       Term p = mem.allocate(size, a->getAlign().value(), guard, exposed(a));
+      if (!a->getAllocatedType()->isArrayTy() && !a->isArrayAllocation())
+        mem.setScalar(p);
       if (const DILocalVariable *var = ir::declaredVariable(*a))
         nameObject(p, {var->getName().str(), var->getType(), a->getFunction()->getName().str(),
                        false});
@@ -2655,6 +2696,7 @@ private:
     // orders nothing.
     if (auto *l = dyn_cast<LoadInst>(&inst)) {
       Term p = enc.value(l->getPointerOperand());
+      accessBounds(inst, guard, p, l->getType());
       if (opts.uninitCheck && copyOnly(l)) {
         uint64_t bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
         shadows[l] = mem.initBytes(st, p, bytes);
@@ -2671,6 +2713,7 @@ private:
       Value *v = w->getValueOperand();
       Term p = enc.value(w->getPointerOperand());
       writes(*w, guard, p);
+      accessBounds(inst, guard, p, v->getType());
       Term bits = enc.toBits(enc.value(v), v->getType());
       mem.store(st, p, bits, v->getType());
       if (auto it = shadows.find(v); it != shadows.end())
@@ -2695,6 +2738,7 @@ private:
     }
     if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) {
       Term p = enc.value(rmw->getPointerOperand());
+      accessBounds(inst, guard, p, rmw->getType());
       checkInitRead(p, rmw->getPointerOperand(), rmw->getType());
       writes(inst, guard, p);
       atomicRMW(*rmw, st);
@@ -2705,6 +2749,7 @@ private:
       if (!ty->isIntegerTy() && !ty->isPointerTy())
         throw Unsupported("instruction " + encode::describe(&inst));
       Term p = enc.value(cx->getPointerOperand());
+      accessBounds(inst, guard, p, ty);
       checkInitRead(p, cx->getPointerOperand(), ty);
       Term old = mem.load(st, p, ty), expected = enc.value(cx->getCompareOperand());
       // Pointers compare as icmp eq compares them; i1 compares as BV1.

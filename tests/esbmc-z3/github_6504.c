@@ -23,6 +23,3 @@ int main()
 // RUN: --solver z3
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: dereference failure: array bounds violated: heap object
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

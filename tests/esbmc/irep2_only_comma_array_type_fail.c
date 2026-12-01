@@ -13,6 +13,5 @@ int main(void)
 // Imported from ESBMC regression/esbmc/irep2_only_comma_array_type_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: array bounds violated: array `g' upper bound
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED
