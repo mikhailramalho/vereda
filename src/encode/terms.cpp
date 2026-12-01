@@ -926,6 +926,30 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
     return b;
   if (andA && andB && na->a == nb->a)
     return land(na->a, lor(na->b, nb->b));
+  // Left-associated disjunction chains from if / else-if / else rejoin from the
+  // right when the last two arms collapse to their shared parent guard:
+  // ((x or (p and c)) or (p and not c)) folds to (x or p), cascading up the
+  // chain back to the guard before the cascade without rebuilding shared nodes.
+  if (na && na->op == Op::Or) {
+    const Ref &x = na->a, &y = na->b;
+    if (y == b)
+      return a;
+    const Node *ny = node(y);
+    if ((ny && ny->op == Op::Not && ny->a == b) ||
+        (nb && nb->op == Op::Not && nb->a == y))
+      return boolean(true);
+    bool andY = ny && ny->op == Op::And;
+    if (andB && nb->a == y)
+      return a;
+    if (andY && ny->a == b)
+      return lor(x, b);
+    if (andY && andB && ny->a == nb->a) {
+      const Node *nc1 = node(ny->b), *nc2 = node(nb->b);
+      if ((nc1 && nc1->op == Op::Not && nc1->a == nb->b) ||
+          (nc2 && nc2->op == Op::Not && nc2->a == ny->b))
+        return lor(x, ny->a);
+    }
+  }
   return make({Op::Or, a, b});
 }
 
