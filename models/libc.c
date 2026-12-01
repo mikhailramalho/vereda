@@ -88,6 +88,10 @@ time_t time(time_t *t) {
   return now;
 }
 
+// C17 7.27.2.2: time1 - time0 in seconds, computed in long double and then
+// rounded to double, as glibc's on x86, where a long double holds any time_t.
+double difftime(time_t time1, time_t time0) { return (long double)time1 - (long double)time0; }
+
 static const char wday_name[7][3] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 static const char mon_name[12][3] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
