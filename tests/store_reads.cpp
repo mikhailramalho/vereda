@@ -76,4 +76,79 @@ int main() {
   Term flags = t.ite(c, t.store(a, k, t.bv(1, 32)), t.store(other, k, t.bv(0, 32)));
   assert(t.eq(t.select(flags, k), t.bv(1, 32)) == c);
 
+  // Short byte-store suffixes resolve every byte, including modular wrap.
+  for (unsigned width : {8u, 32u, 64u}) for (unsigned encoded : {0u, 1u, 2u}) {
+    std::string tag = std::to_string(width) + "-prefix-" + std::to_string(encoded);
+    Term prefix = encoded == 2 ? t.symbol("object-" + tag, (*solver)->mkBVSort(32)) : t.bv(7, 32);
+    Term base = t.symbol("byte-index-" + tag, (*solver)->mkBVSort(width));
+    auto at = [&](unsigned offset) {
+      Term low = t.add(base, t.bv(offset, width));
+      return encoded ? t.concat(prefix, low) : low;
+    };
+    auto bytesSort = (*solver)->mkArraySort((*solver)->mkBVSort(at(0).width()),
+                                            (*solver)->mkBVSort(8));
+    Term left = t.symbol("bytes-left-" + tag, bytesSort);
+    Term right = t.symbol("bytes-right-" + tag, bytesSort);
+    for (unsigned count : {2u, 4u, 8u}) {
+      auto wordSort = (*solver)->mkBVSort(8 * count);
+      Term x = t.symbol("word-x-" + tag + std::to_string(count), wordSort);
+      Term y = t.symbol("word-y-" + tag + std::to_string(count), wordSort);
+      Term a = left, b = right;
+      for (unsigned byte = 0; byte < count; ++byte) {
+        a = t.store(a, at(byte), t.extract(x, 8 * byte + 7, 8 * byte));
+        Term reversed = t.add(t.bv(byte, width), base);
+        if (encoded) reversed = t.concat(prefix, reversed);
+        b = t.store(b, reversed, t.extract(y, 8 * byte + 7, 8 * byte));
+      }
+      Term choice = t.ite(c, a, b);
+      for (unsigned byte = 0; byte < count; ++byte) {
+        Term got = t.select(choice, at(byte));
+        Term expected = t.ite(c, t.extract(x, 8 * byte + 7, 8 * byte),
+                                 t.extract(y, 8 * byte + 7, 8 * byte));
+        assert(got == expected);
+        Term raw = t.fromSolver((*solver)->mkArraySelect(t.solverTerm(choice), t.solverTerm(at(byte))));
+        equal(raw, got);
+      }
+    }
+    // The ninth store is beyond the scan bound; keep the exact fallback.
+    Term a = left, b = right;
+    for (unsigned byte = 0; byte < 9; ++byte) {
+      a = t.store(a, at(byte), t.bv(42, 8));
+      b = t.store(b, at(byte), t.bv(43, 8));
+    }
+    Term choice = t.ite(c, a, b), got = t.select(choice, at(0));
+    assert(got != t.ite(c, t.bv(42, 8), t.bv(43, 8)));
+    equal(got, t.ite(c, t.bv(42, 8), t.bv(43, 8)));
+  }
+  // A possibly aliasing newer store blocks the scan, rather than disappearing.
+  Term unknown = t.symbol("unknown-index", indexSort), z = t.symbol("z", valueSort);
+  Term aliased = t.ite(c, t.store(t.store(original, k, v), unknown, z),
+                         t.store(t.store(other, k, w), unknown, z));
+  Term got = t.select(aliased, k), stale = t.ite(c, v, w);
+  assert(got != stale);
+  equal(got, t.ite(t.eq(unknown, k), z, stale));
+  assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(unknown, k)),
+                                    t.solverTerm(t.lnot(t.eq(got, stale)))}) == camada::CheckResult::SAT);
+  // Equivalent negative and wrapped displacements select the newest write.
+  Term byteIndex = t.symbol("wrapped", (*solver)->mkBVSort(8));
+  auto smallArrays = (*solver)->mkArraySort((*solver)->mkBVSort(8), valueSort);
+  Term small = t.symbol("small", smallArrays);
+  Term minus = t.sub(byteIndex, t.bv(1, 8)), plus = t.add(byteIndex, t.bv(255, 8));
+  Term overlap = t.ite(c, t.store(t.store(small, plus, v), minus, z),
+                          t.store(t.store(small, plus, w), minus, z));
+  assert(t.select(overlap, plus) == z);
+  equal(t.fromSolver((*solver)->mkArraySelect(t.solverTerm(overlap), t.solverTerm(plus))), z);
+
+  // Distinct symbolic prefixes can denote the same object; do not skip them.
+  Term objectA = t.symbol("object-a", (*solver)->mkBVSort(32));
+  Term objectB = t.symbol("object-b", (*solver)->mkBVSort(32));
+  Term pa = t.concat(objectA, k), pb = t.concat(objectB, k);
+  auto pointerArrays = (*solver)->mkArraySort((*solver)->mkBVSort(pa.width()), valueSort);
+  Term pointers = t.symbol("pointers", pointerArrays);
+  Term uncertain = t.ite(c, t.store(t.store(pointers, pa, v), pb, z),
+                            t.store(t.store(pointers, pa, w), pb, z));
+  Term selected = t.select(uncertain, pa);
+  assert(selected != stale);
+  equal(selected, t.ite(t.eq(objectA, objectB), z, stale));
+
 }
