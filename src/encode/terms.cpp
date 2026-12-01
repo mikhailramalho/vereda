@@ -205,6 +205,29 @@ void Terms::truths(const Ref &cond, bool holds,
   });
 }
 
+bool Terms::alternatives(const Ref &cond, bool holds, Ref &a, Ref &b) {
+  const Node *n = node(cond);
+  if (!n || !((n->op == Op::Or && holds) || (n->op == Op::And && !holds) ||
+              (n->op == Op::Ite && n->b.isBool())) || !within(cond, 32))
+    return false;
+  if (n->op == Op::Or) {
+    a = n->a; b = n->b;
+  } else if (n->op == Op::And) {
+    a = lnot(n->a); b = lnot(n->b);
+  } else {
+    Ref yes = holds ? n->b : lnot(n->b), no = holds ? n->c : lnot(n->c);
+    if (isFalse(yes) || isFalse(no)) return false;
+    if (isTrue(yes)) {
+      a = n->a; b = no;
+    } else if (isTrue(no)) {
+      a = lnot(n->a); b = yes;
+    } else {
+      a = land(n->a, yes); b = land(lnot(n->a), no);
+    }
+  }
+  return true;
+}
+
 bool Terms::within(const Ref &e, unsigned cap) const {
   llvm::SmallVector<Ref, 16> work{e};
   llvm::DenseSet<const void *> seen;

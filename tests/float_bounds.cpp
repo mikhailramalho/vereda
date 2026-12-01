@@ -52,6 +52,24 @@ int main() {
       enc.facts = {};
       assert(enc.assuming(expression) == expression);
     };
+    Term negative = t.land(cmp(CmpInst::FCMP_OGE, -10), cmp(CmpInst::FCMP_OLE, -1));
+    Term positive = t.land(cmp(CmpInst::FCMP_OGE, 1), cmp(CmpInst::FCMP_OLE, 10));
+    Term alternatives = t.lor(negative, positive);
+    check(alternatives, cmp(CmpInst::FCMP_UNO, 0), 0);
+    check(alternatives, cmp(CmpInst::FCMP_OLE, 10), 1);
+    check(alternatives, cmp(CmpInst::FCMP_OGE, -10), 1);
+    check(t.lnot(alternatives), cmp(CmpInst::FCMP_UNO, 0), -1);
+    Term arbitrary = t.symbol("unrelated", (*solver)->mkBoolSort());
+    check(t.lor(positive, arbitrary), cmp(CmpInst::FCMP_UNO, 0), -1);
+    check(t.ite(arbitrary, positive, negative), cmp(CmpInst::FCMP_UNO, 0), 0);
+    check(t.ite(arbitrary, positive, t.boolean(true)), cmp(CmpInst::FCMP_UNO, 0), -1);
+    Term deep = positive;
+    for (unsigned i = 0; i < 40; ++i)
+      deep = t.lor(t.land(t.symbol("guard" + std::to_string(i), (*solver)->mkBoolSort()), positive), deep);
+    check(deep, cmp(CmpInst::FCMP_UNO, 0), -1); // bounded fallback
+
+    check(t.lor(positive, cmp(CmpInst::FCMP_UEQ, 0)), cmp(CmpInst::FCMP_UNO, 0), -1);
+    check(t.lor(positive, t.lnot(cmp(CmpInst::FCMP_OLT, 0))), cmp(CmpInst::FCMP_UNO, 0), -1);
     Term interval = t.land(cmp(CmpInst::FCMP_OGE, 2), cmp(CmpInst::FCMP_OLE, 4));
     check(interval, cmp(CmpInst::FCMP_OLT, 5), 1);
     check(interval, cmp(CmpInst::FCMP_OGT, 1), 1);

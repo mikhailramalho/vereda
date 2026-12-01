@@ -310,7 +310,8 @@ private:
   };
   // Metadata only: answers remain in the path's Facts, never in this map.
   llvm::DenseMap<const void *, FloatComparison> floatComparisons;
-  void learnFloat(const Term &condition, bool holds, Facts &into);
+  void learnFloat(const Term &condition, bool holds, Facts &into, unsigned &splits,
+                  unsigned depth = 0);
   int decideFloat(const Term &condition) const;
 
   // Whether the float with these bits is in one of the classes of mask, as
