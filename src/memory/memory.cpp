@@ -934,24 +934,16 @@ void Memory::flushObject(State &st, uint64_t o) {
   }
 }
 
-void Memory::flush(State &st, std::optional<uint64_t> object) {
-  if (object) {
-    if (!st.known.hasObject(*object))
-      return;
-    flushObject(st, *object);
-    st.known.eraseObject(*object);
+void Memory::flush(State &st, uint64_t object) {
+  if (!st.known.hasObject(object))
     return;
-  }
-  if (st.known.size() == 0)
-    return;
-  std::vector<uint64_t> objs;
-  st.known.forEach([&](Key k, const State::Cell &) {
-    if (objs.empty() || objs.back() != k.first)
-      objs.push_back(k.first);
-  });
-  for (uint64_t o : objs)
-    flushObject(st, o);
-  st.known.clear();
+  flushObject(st, object);
+  st.known.eraseObject(object);
+}
+
+void Memory::trimKnown(State &st) {
+  while (st.known.size() > MaxKnown)
+    flush(st, *st.known.firstObject());
 }
 
 Term Memory::index(uint64_t object, Term at) {
@@ -1377,8 +1369,7 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c) {
     return;
   }
   st.known.set(*k, c);
-  if (st.known.size() > MaxKnown)
-    flush(st);
+  trimKnown(st);
 }
 
 State Memory::ite(Term c, const State &a0, const State &b0) {
@@ -1433,8 +1424,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
           mergeSeparate(c, a, b)};
   mergeInit(c, a, b, r);
   r.dead = t.ite(c, a.dead, b.dead);
-  if (r.known.size() > MaxKnown)
-    flush(r);
+  trimKnown(r);
   return r;
 }
 
@@ -1451,8 +1441,7 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
       st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey,
                    {t.extract(bits, 8 * i + 7, 8 * i), prov});
     }
-    if (st.known.size() > MaxKnown)
-      flush(st);
+    trimKnown(st);
     return;
   }
   prepare(st, p);
@@ -2227,8 +2216,7 @@ void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
     for (uint64_t i = 0; i < n; ++i) {
       Key byteKey{k->first, (k->second + i) & mask};
       st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, cell);
-      if (st.known.size() > MaxKnown)
-        flush(st);
+      trimKnown(st);
     }
     return;
   }
@@ -2651,8 +2639,7 @@ void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term 
     for (uint64_t i = 0; i < bytes.size(); ++i) {
       Key byteKey{k->first, (k->second + i) & mask};
       st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, bytes[i]);
-      if (st.known.size() > MaxKnown)
-        flush(st);
+      trimKnown(st);
     }
   } else {
     for (uint64_t i = 0; i < bytes.size(); ++i)
