@@ -459,10 +459,12 @@ private:
       Term arg = mem.allocate(len, 1, t.boolean(true), exposed(f.getArg(1)));
       mem.store(st, mem.advance(arg, t.sub(len, t.bv(1, bits))), t.bv(0, 8),
                 Type::getInt8Ty(ctx));
+      // argv[0] is always an argument: argc is at least 1.
       Term index = t.bv(i, w);
       mem.store(st, at,
-                t.ite(t.slt(index, argc), arg,
-                      t.ite(t.eq(index, argc), mem.null(), mem.load(st, at, ptrTy))),
+                i == 0 ? arg
+                       : t.ite(t.slt(index, argc), arg,
+                               t.ite(t.eq(index, argc), mem.null(), mem.load(st, at, ptrTy))),
                 ptrTy);
     }
   }
