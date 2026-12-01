@@ -2886,60 +2886,25 @@ private:
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
       Term dst = enc.value(c.getArgOperand(0)), v = enc.value(c.getArgOperand(1));
       Term len = enc.value(c.getArgOperand(2));
-
-      // Bounds check: length must fit within the destination (and source for
-      // copy).  ESBMC words this "dereference failure: memcpy/memset length
-      // exceeds object bounds".
+      // ESBMC's length checks: the bytes from dst, and from a copy's source,
+      // stay within their objects. Object 0, null or memory outside the
+      // program, has checks of its own.
       if (opts.pointerCheck && (counts(false) || opts.property == Property::ValidMemSafety)) {
-        unsigned bits = mem.pointerBits();
-        auto fits = [&](Term p, Term ln) {
-          Term obj = mem.object(p), off = mem.offset(p), sz = mem.size(obj);
-          Term zero = t.bv(0, obj.width());
-          return t.lor(t.eq(obj, zero),
-                       t.land(t.ule(off, sz), t.ule(ln, t.sub(sz, off))));
+        Term n = enc.resize(len, mem.pointerBits(), false);
+        auto fits = [&](Term p) {
+          Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
+          return t.lor(t.eq(obj, t.bv(0, obj.width())),
+                       t.land(t.ule(off, size), t.ule(n, t.sub(size, off))));
         };
-
-        if (std::optional<uint64_t> n = single(len, guard)) {
-          if (*n && copy) {
-            Term violated = t.land(guard, t.lnot(t.land(fits(dst, t.bv(*n, bits)),
-                                                       fits(v, t.bv(*n, bits)))));
-            if (!t.isFalse(violated)) {
-              const Instruction &at = c.getDebugLoc() || !site ? c : *site;
-              assertion(at, violated,
-                        "dereference failure: memcpy length exceeds object bounds", "",
-                        nullptr, checks::Property::MemcpyBounds);
-            }
-          } else if (*n && !copy) {
-            Term violated = t.land(guard, t.lnot(fits(dst, t.bv(*n, bits))));
-            if (!t.isFalse(violated)) {
-              const Instruction &at = c.getDebugLoc() || !site ? c : *site;
-              assertion(at, violated,
-                        "dereference failure: memset length exceeds object bounds", "",
-                        nullptr, checks::Property::MemsetBounds);
-            }
-          }
-        } else {
-          len = enc.resize(len, bits, false);
-          if (copy) {
-            Term violated = t.land(guard, t.lnot(t.land(fits(dst, len), fits(v, len))));
-            if (!t.isFalse(violated)) {
-              const Instruction &at = c.getDebugLoc() || !site ? c : *site;
-              assertion(at, violated,
-                        "dereference failure: memcpy length exceeds object bounds", "",
-                        nullptr, checks::Property::MemcpyBounds);
-            }
-          } else {
-            Term violated = t.land(guard, t.lnot(fits(dst, len)));
-            if (!t.isFalse(violated)) {
-              const Instruction &at = c.getDebugLoc() || !site ? c : *site;
-              assertion(at, violated,
-                        "dereference failure: memset length exceeds object bounds", "",
-                        nullptr, checks::Property::MemsetBounds);
-            }
-          }
-        }
+        Term violated = t.land(t.land(guard, t.lnot(t.eq(n, t.bv(0, n.width())))),
+                               t.lnot(copy ? t.land(fits(dst), fits(v)) : fits(dst)));
+        if (!t.isFalse(violated))
+          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+                    copy ? "dereference failure: memcpy length exceeds object bounds"
+                         : "dereference failure: memset length exceeds object bounds",
+                    "", nullptr,
+                    copy ? checks::Property::MemcpyBounds : checks::Property::MemsetBounds);
       }
-
       if (std::optional<uint64_t> n = single(len, guard)) {
         if (*n)
           writes(c, guard, dst);
@@ -2950,6 +2915,7 @@ private:
       } else {
         // Several sizes: the bytes below len change, at most as many as
         // dst's object has left where the solver shows len stays within it.
+        len = enc.resize(len, mem.pointerBits(), false);
         writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), dst);
         std::optional<uint64_t> bound = rangeBound(len, guard, {dst});
         if (copy)

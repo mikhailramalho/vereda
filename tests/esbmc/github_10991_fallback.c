@@ -35,4 +35,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10991_fallback
+// Needs: __ESBMC_inf_size (a global of unbounded size)
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED

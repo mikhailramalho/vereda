@@ -14,6 +14,3 @@ int main() {
 }
 // Imported from ESBMC regression/extensions/builtin_object_size6_fail
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
