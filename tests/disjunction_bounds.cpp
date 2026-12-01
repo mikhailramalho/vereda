@@ -22,11 +22,7 @@ int main() {
     auto it = facts.find(v.id());
     return it == facts.end() ? std::nullopt : std::optional<Terms::Bounds>(it->second.second);
   };
-  auto check = [&](Term condition, bool holds = true) {
-    facts.clear();
-    t.narrow(condition, holds, known, [&](const Term &v, const Terms::Bounds &b) {
-      facts[v.id()] = {v, b};
-    });
+  auto verify = [&](Term assumption) {
     for (const auto &[id, fact] : facts) {
       const auto &[v, b] = fact;
       unsigned w = v.width();
@@ -34,9 +30,16 @@ int main() {
       ok = t.land(ok, t.land(t.sle(t.bv(b.slo, w), v), t.sle(v, t.bv(b.shi, w))));
       for (uint64_t n : b.excluded)
         ok = t.land(ok, t.lnot(t.eq(v, t.bv(n, w))));
-      assert((*solver)->checkSatAssuming({t.solverTerm(holds ? condition : t.lnot(condition)),
-                                         t.solverTerm(t.lnot(ok))}) == camada::CheckResult::UNSAT);
+      assert((*solver)->checkSatAssuming({t.solverTerm(assumption),
+                                          t.solverTerm(t.lnot(ok))}) == camada::CheckResult::UNSAT);
     }
+  };
+  auto check = [&](Term condition, bool holds = true) {
+    facts.clear();
+    t.narrow(condition, holds, known, [&](const Term &v, const Terms::Bounds &b) {
+      facts[v.id()] = {v, b};
+    });
+    verify(holds ? condition : t.lnot(condition));
   };
   auto less = [&](Term a, int n) { return t.slt(a, t.bv(n, 32)); };
   auto greater = [&](Term a, int n) { return t.slt(t.bv(n, 32), a); };
@@ -72,6 +75,25 @@ int main() {
   // Branch-local facts cannot survive when a sibling permits any value.
   check(t.lor(p, less(x, 5)));
   assert(!known(x));
+
+  // An outer bound known before narrow must survive when one alternative lacks
+  // the term, without leaking the other alternative's tighter bound.
+  Term outer = t.land(t.sle(t.bv(0, 32), x), less(x, 10));
+  for (Term disj : {t.lor(less(x, 5), less(y, 3)), t.lor(less(y, 3), less(x, 5))}) {
+    facts.clear();
+    t.narrow(outer, true, known, [&](const Term &v, const Terms::Bounds &b) {
+      facts[v.id()] = {v, b};
+    });
+    t.narrow(disj, true, known, [&](const Term &v, const Terms::Bounds &b) {
+      facts[v.id()] = {v, b};
+    });
+    verify(t.land(outer, disj));
+    assert(t.decide(t.sle(t.bv(0, 32), x), known) == 1);
+    assert(t.decide(less(x, 10), known) == 1);
+    assert(t.decide(less(x, 5), known) == -1);
+    assert(!known(y));
+  }
+
   facts.clear();
   assert(t.decide(less(phi, -1), known) == -1);
   // Deep alternatives give up safely under the shared split/depth budgets.
