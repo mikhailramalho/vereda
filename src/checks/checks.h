@@ -48,6 +48,8 @@ struct Check {
     case Property::DoubleFree: return "invalidated-dynamic-object-freed";
     case Property::NullDereference: return "null-pointer-dereference";
     case Property::UseAfterFree: return "invalidated-dynamic-object";
+    case Property::MemcpyBounds: return "memcpy-out-of-bounds";
+    case Property::MemsetBounds: return "memset-out-of-bounds";
     default: return "assertion";
     }
   }
