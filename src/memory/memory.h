@@ -316,9 +316,11 @@ private:
   // null it may point to, each with where it does: from its known bytes'
   // provenance and the stores in the arrays that hold its bytes.
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>> pointers(const State &st);
-  // Moves the known bytes of object, or all known bytes, into the arrays.
-  void flush(State &st, std::optional<uint64_t> object = std::nullopt);
+  // Moves the known bytes of object into the arrays.
+  void flush(State &st, uint64_t object);
   void flushObject(State &st, uint64_t object);
+  // Evict objects in allocation order only until the known-byte cache fits.
+  void trimKnown(State &st);
   // Data-only reads may leave prov null; state updates and copies need both.
   State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true);
   // The byte at at from object's own arrays own, and those arrays with c
