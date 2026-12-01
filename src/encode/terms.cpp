@@ -1111,14 +1111,20 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
           const Node *n = node(at);
           if (!n) break;
           if (n->op == Op::Add && constant(n->b)) {
-            offset += *constant(n->b); at = n->a;
+            offset += *constant(n->b);
+            at = n->a;
           } else if (n->op == Op::Add && constant(n->a)) {
-            offset += *constant(n->a); at = n->b;
+            offset += *constant(n->a);
+            at = n->b;
           } else if (n->op == Op::Sub && constant(n->b)) {
-            offset -= *constant(n->b); at = n->a;
+            offset -= *constant(n->b);
+            at = n->a;
           } else break;
         }
-        if (const APInt *c = constant(at)) { offset += *c; at = {}; }
+        if (const APInt *c = constant(at)) {
+          offset += *c;
+          at = {};
+        }
         return Location{prefix, at, std::move(offset)};
       };
       Location wanted = location(index);

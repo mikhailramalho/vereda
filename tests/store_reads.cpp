@@ -106,7 +106,8 @@ int main() {
         Term expected = t.ite(c, t.extract(x, 8 * byte + 7, 8 * byte),
                                  t.extract(y, 8 * byte + 7, 8 * byte));
         assert(got == expected);
-        Term raw = t.fromSolver((*solver)->mkArraySelect(t.solverTerm(choice), t.solverTerm(at(byte))));
+        Term raw = t.fromSolver((*solver)->mkArraySelect(
+            t.solverTerm(choice), t.solverTerm(at(byte))));
         equal(raw, got);
       }
     }
