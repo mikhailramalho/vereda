@@ -386,30 +386,86 @@ private:
   // carries their initialisation to where they are stored, and checks them
   // when they are loaded again. Any other use checks at the load; a value
   // not used at all is not checked.
-  bool copyOnly(const Value *v) {
-    if (!isa<LoadInst, Argument, CallBase>(v) || v->use_empty())
+  bool copyOnly(const Value *root) {
+    if (!isa<LoadInst, Argument, CallBase>(root) || root->use_empty())
       return false;
-    if (auto it = copies.find(v); it != copies.end())
+    if (auto it = copies.find(root); it != copies.end())
       return it->second;
-    copies[v] = false; // a cycle through recursion is not a copy
-    bool copy = all_of(v->uses(), [&](const Use &u) {
-      if (isa<StoreInst>(u.getUser()))
-        return u.getOperandNo() == 0;
-      if (auto *r = dyn_cast<ReturnInst>(u.getUser())) {
-        const Function *f = r->getFunction();
-        return !f->use_empty() && all_of(f->uses(), [&](const Use &fu) {
-          auto *c = dyn_cast<CallBase>(fu.getUser());
-          return c && c->isCallee(&fu) && copyOnly(c);
-        });
+    struct Pending {
+      const Value *v;
+      SmallVector<const Value *, 4> deps;
+      bool ready;
+    };
+    SmallVector<Pending, 8> work;
+    work.push_back({root, {}, false});
+    while (!work.empty()) {
+      Pending cur = std::move(work.back());
+      work.pop_back();
+      if (cur.ready) {
+        copies[cur.v] = all_of(cur.deps, [&](const Value *d) { return copies.lookup(d); });
+        continue;
       }
-      auto *c = dyn_cast<CallBase>(u.getUser());
-      Function *callee = c ? c->getCalledFunction() : nullptr;
-      if (!callee || callee->isDeclaration() || !c->isArgOperand(&u))
-        return false;
-      unsigned i = c->getArgOperandNo(&u);
-      return i < callee->arg_size() && !c->isByValArgument(i) && copyOnly(callee->getArg(i));
-    });
-    return copies[v] = copy;
+      if (!isa<LoadInst, Argument, CallBase>(cur.v) || cur.v->use_empty()) {
+        copies[cur.v] = false;
+        continue;
+      }
+      if (copies.contains(cur.v))
+        continue;
+      copies[cur.v] = false; // a cycle through recursion is not a copy
+      SmallVector<const Value *, 4> deps;
+      bool ok = true;
+      for (const Use &u : cur.v->uses()) {
+        if (isa<StoreInst>(u.getUser())) {
+          if (u.getOperandNo() != 0) {
+            ok = false;
+            break;
+          }
+          continue;
+        }
+        if (auto *r = dyn_cast<ReturnInst>(u.getUser())) {
+          const Function *f = r->getFunction();
+          if (f->use_empty()) {
+            ok = false;
+            break;
+          }
+          for (const Use &fu : f->uses()) {
+            auto *c = dyn_cast<CallBase>(fu.getUser());
+            if (!c || !c->isCallee(&fu)) {
+              ok = false;
+              break;
+            }
+            deps.push_back(c);
+          }
+          if (!ok)
+            break;
+          continue;
+        }
+        auto *c = dyn_cast<CallBase>(u.getUser());
+        Function *callee = c ? c->getCalledFunction() : nullptr;
+        if (!callee || callee->isDeclaration() || !c->isArgOperand(&u)) {
+          ok = false;
+          break;
+        }
+        unsigned i = c->getArgOperandNo(&u);
+        if (i >= callee->arg_size() || c->isByValArgument(i)) {
+          ok = false;
+          break;
+        }
+        deps.push_back(callee->getArg(i));
+      }
+      if (!ok)
+        continue;
+      if (deps.empty()) {
+        copies[cur.v] = true;
+        continue;
+      }
+      SmallVector<const Value *, 4> toPush = deps;
+      work.push_back({cur.v, std::move(deps), true});
+      for (const Value *d : reverse(toPush))
+        if (!copies.contains(d))
+          work.push_back({d, {}, false});
+    }
+    return copies.lookup(root);
   }
 
   // main's argv points to argc pointers to strings and a null one after
@@ -562,15 +618,19 @@ private:
     return 0;
   }
 
-  static bool containsPointer(const Type *ty) {
-    if (ty->isPointerTy())
-      return true;
-    if (auto *st = dyn_cast<StructType>(ty))
-      return any_of(st->elements(), containsPointer);
-    if (auto *at = dyn_cast<ArrayType>(ty))
-      return containsPointer(at->getElementType());
-    if (auto *vt = dyn_cast<VectorType>(ty))
-      return containsPointer(vt->getElementType());
+  static bool containsPointer(const Type *root) {
+    SmallVector<const Type *, 8> work{root};
+    while (!work.empty()) {
+      const Type *ty = work.pop_back_val();
+      if (ty->isPointerTy())
+        return true;
+      if (auto *st = dyn_cast<StructType>(ty))
+        work.append(st->element_begin(), st->element_end());
+      else if (auto *at = dyn_cast<ArrayType>(ty))
+        work.push_back(at->getElementType());
+      else if (auto *vt = dyn_cast<VectorType>(ty))
+        work.push_back(vt->getElementType());
+    }
     return false;
   }
 
@@ -598,68 +658,86 @@ private:
   // its address is not exposed and does not escape, any global initialiser has
   // no pointer type, and every write reachable through getelementptrs from it
   // stores a non-pointer value, is a memset, or copies from another such object.
-  bool holdsNoPointers(const Value *v) {
-    if (auto it = noPointers.find(v); it != noPointers.end())
+  bool holdsNoPointers(const Value *root, const Value *assumeOk = nullptr) {
+    if (auto it = noPointers.find(root); it != noPointers.end())
       return it->second;
     SmallPtrSet<const Value *, 8> visiting;
-    bool ok = holdsNoPointers(v, visiting);
-    if (ok) {
-      for (const Value *u : visiting)
-        noPointers[u] = true;
-    } else {
-      noPointers[v] = false;
-    }
-    return ok;
-  }
-
-  bool holdsNoPointers(const Value *v, SmallPtrSetImpl<const Value *> &visiting) {
-    if (auto it = noPointers.find(v); it != noPointers.end())
-      return it->second;
-    if (!isa<AllocaInst>(v) && !isa<GlobalVariable>(v))
-      return false;
-    if (!visiting.insert(v).second)
-      return true;
-    if (auto *gv = dyn_cast<GlobalVariable>(v))
-      if (!gv->hasInitializer() || containsPointer(gv->getInitializer()->getType()))
-        return noPointers[v] = false;
-    if (exposed(v) || provenanceCaptured(v))
-      return noPointers[v] = false;
-    SmallVector<const Value *, 8> work{v};
-    SmallPtrSet<const Value *, 8> seen{v};
-    while (!work.empty()) {
-      const Value *p = work.pop_back_val();
-      for (const User *u : p->users()) {
-        if (isa<ICmpInst>(u) || isa<LoadInst>(u))
-          continue;
-        if (auto *g = dyn_cast<GEPOperator>(u)) {
-          if (seen.insert(g).second)
-            work.push_back(g);
-          continue;
+    if (assumeOk)
+      visiting.insert(assumeOk);
+    SmallVector<const Value *, 8> objWork{root};
+    bool ok = true;
+    while (!objWork.empty() && ok) {
+      const Value *v = objWork.pop_back_val();
+      if (auto it = noPointers.find(v); it != noPointers.end()) {
+        if (!it->second)
+          ok = false;
+        continue;
+      }
+      if (!isa<AllocaInst>(v) && !isa<GlobalVariable>(v)) {
+        ok = false;
+        break;
+      }
+      if (!visiting.insert(v).second)
+        continue;
+      if (auto *gv = dyn_cast<GlobalVariable>(v))
+        if (!gv->hasInitializer() || containsPointer(gv->getInitializer()->getType())) {
+          noPointers[v] = false;
+          ok = false;
+          break;
         }
-        if (auto *s = dyn_cast<StoreInst>(u)) {
-          if (s->getValueOperand() == p || containsPointer(s->getValueOperand()->getType()))
-            return noPointers[v] = false;
-          continue;
-        }
-        if (auto *c = dyn_cast<CallBase>(u)) {
-          if (marksOnly(c))
+      if (exposed(v) || provenanceCaptured(v)) {
+        noPointers[v] = false;
+        ok = false;
+        break;
+      }
+      SmallVector<const Value *, 8> work{v};
+      SmallPtrSet<const Value *, 8> seen{v};
+      while (!work.empty() && ok) {
+        const Value *p = work.pop_back_val();
+        for (const User *u : p->users()) {
+          if (isa<ICmpInst>(u) || isa<LoadInst>(u))
             continue;
-          bool isCopy = false;
-          if (isMemoryCopyOrSet(c, isCopy)) {
-            if (!isCopy && c->getArgOperand(0) == p)
+          if (auto *g = dyn_cast<GEPOperator>(u)) {
+            if (seen.insert(g).second)
+              work.push_back(g);
+            continue;
+          }
+          if (auto *s = dyn_cast<StoreInst>(u)) {
+            if (s->getValueOperand() == p || containsPointer(s->getValueOperand()->getType())) {
+              noPointers[v] = false;
+              ok = false;
+              break;
+            }
+            continue;
+          }
+          if (auto *c = dyn_cast<CallBase>(u)) {
+            if (marksOnly(c))
               continue;
-            if (isCopy && (c->getArgOperand(0) == p || c->getArgOperand(1) == p)) {
-              if (c->getArgOperand(0) == p &&
-                  !holdsNoPointers(getUnderlyingObject(c->getArgOperand(1)), visiting))
-                return noPointers[v] = false;
-              continue;
+            bool isCopy = false;
+            if (isMemoryCopyOrSet(c, isCopy)) {
+              if (!isCopy && c->getArgOperand(0) == p)
+                continue;
+              if (isCopy && (c->getArgOperand(0) == p || c->getArgOperand(1) == p)) {
+                if (c->getArgOperand(0) == p)
+                  objWork.push_back(getUnderlyingObject(c->getArgOperand(1)));
+                continue;
+              }
             }
           }
+          noPointers[v] = false;
+          ok = false;
+          break;
         }
-        return noPointers[v] = false;
       }
     }
-    return true;
+    if (ok) {
+      if (!assumeOk)
+        for (const Value *u : visiting)
+          noPointers[u] = true;
+    } else if (!assumeOk) {
+      noPointers[root] = false;
+    }
+    return ok;
   }
 
   // N for N = 16, 32 or 64 when every use of v and of the getelementptrs
@@ -706,10 +784,8 @@ private:
             bool isSrc = isCopy && c->getArgOperand(1) == p;
             if (len && (isDst || isSrc)) {
               ok = true;
-              if (isCopy && isDst) {
-                SmallPtrSet<const Value *, 8> visiting{v};
-                ok = holdsNoPointers(getUnderlyingObject(c->getArgOperand(1)), visiting);
-              }
+              if (isCopy && isDst)
+                ok = holdsNoPointers(getUnderlyingObject(c->getArgOperand(1)), v);
               if (ok)
                 lengths.push_back(len);
             }
@@ -857,7 +933,9 @@ private:
     // Initialisers and copies can carry pointer provenance even if a field
     // is only read as an integer in this module.
     bool supported = true;
-    auto pointers = [&](auto &&self, Type *ty, uint64_t at) -> void {
+    SmallVector<std::pair<Type *, uint64_t>, 8> typeWork{{type, 0}};
+    while (!typeWork.empty()) {
+      auto [ty, at] = typeWork.pop_back_val();
       if (ty->isPointerTy()) {
         supported &= ty->getPointerAddressSpace() == 0;
         uint64_t n = dl.getTypeStoreSize(ty).getFixedValue();
@@ -866,19 +944,18 @@ private:
       } else if (auto *s = dyn_cast<StructType>(ty)) {
         const StructLayout *layout = dl.getStructLayout(s);
         for (unsigned i = 0; i < s->getNumElements(); ++i)
-          self(self, s->getElementType(i), at + layout->getElementOffset(i));
+          typeWork.push_back({s->getElementType(i), at + layout->getElementOffset(i)});
       } else if (auto *a = dyn_cast<ArrayType>(ty)) {
         uint64_t step = dl.getTypeAllocSize(a->getElementType()).getFixedValue();
         if (step)
           for (uint64_t i = 0; i < a->getNumElements(); ++i)
-            self(self, a->getElementType(), at + i * step);
-      } else if (auto *v = dyn_cast<FixedVectorType>(ty)) {
-        uint64_t step = dl.getTypeStoreSize(v->getElementType()).getFixedValue();
-        for (unsigned i = 0; i < v->getNumElements(); ++i)
-          self(self, v->getElementType(), at + i * step);
+            typeWork.push_back({a->getElementType(), at + i * step});
+      } else if (auto *vec = dyn_cast<FixedVectorType>(ty)) {
+        uint64_t step = dl.getTypeStoreSize(vec->getElementType()).getFixedValue();
+        for (unsigned i = 0; i < vec->getNumElements(); ++i)
+          typeWork.push_back({vec->getElementType(), at + i * step});
       }
-    };
-    pointers(pointers, type, 0);
+    }
     if (!supported)
       return std::nullopt;
     for (auto &field : result.fields)
@@ -979,51 +1056,77 @@ private:
 
   // Constant max backedge-taken count of l when l (and any nested subloops)
   // stay within the bounded-unroll trip and instruction budgets, else 0.
-  uint64_t boundedBackedges(FunctionInfo &fi, Loop *l, unsigned maxTrips,
+  uint64_t boundedBackedges(FunctionInfo &fi, Loop *root, unsigned maxTrips,
                             uint64_t &workOut) {
     if (!maxTrips)
       return 0;
-    if (auto it = fi.boundedLoop.find({l, maxTrips}); it != fi.boundedLoop.end()) {
+    if (auto it = fi.boundedLoop.find({root, maxTrips}); it != fi.boundedLoop.end()) {
       if (it->second.first)
         workOut = it->second.second;
       return it->second.first;
     }
-    auto cache = [&](uint64_t be, uint64_t work) {
-      fi.boundedLoop[{l, maxTrips}] = {be, work};
-      if (be)
-        workOut = work;
-      return be;
-    };
-    auto &se = loopsFor(fi, *l->getHeader()->getParent()).scev();
-    auto *n = dyn_cast<SCEVConstant>(se.getConstantMaxBackedgeTakenCount(l));
-    if (!n || n->getAPInt().isZero() || n->getAPInt().ugt(maxTrips))
-      return cache(0, 0);
-    uint64_t be = n->getAPInt().getZExtValue();
-    uint64_t trips = be + 1;
-    uint64_t insts = 0;
-    for (BasicBlock *bb : l->blocks()) {
-      if (fi.loops && fi.li.getLoopFor(bb) != l)
+    auto &se = loopsFor(fi, *root->getHeader()->getParent()).scev();
+    SmallVector<std::pair<Loop *, bool>, 8> work{{root, false}};
+    while (!work.empty()) {
+      auto [l, ready] = work.pop_back_val();
+      if (fi.boundedLoop.contains({l, maxTrips}))
         continue;
-      for (Instruction &inst : *bb) {
-        ++insts;
-        if (auto *c = dyn_cast<CallBase>(&inst)) {
-          Function *callee = c->getCalledFunction();
-          if (callee && !callee->isDeclaration())
-            return cache(0, 0); // avoid multiplying through callee loops
-        }
+      if (!ready) {
+        work.push_back({l, true});
+        for (Loop *sub : l->getSubLoops())
+          if (!fi.boundedLoop.contains({sub, maxTrips}))
+            work.push_back({sub, false});
+        continue;
       }
+      auto cache = [&](uint64_t be, uint64_t w) { fi.boundedLoop[{l, maxTrips}] = {be, w}; };
+      auto *n = dyn_cast<SCEVConstant>(se.getConstantMaxBackedgeTakenCount(l));
+      if (!n || n->getAPInt().isZero() || n->getAPInt().ugt(maxTrips)) {
+        cache(0, 0);
+        continue;
+      }
+      uint64_t be = n->getAPInt().getZExtValue();
+      uint64_t trips = be + 1;
+      uint64_t insts = 0;
+      bool hasCall = false;
+      for (BasicBlock *bb : l->blocks()) {
+        if (fi.loops && fi.li.getLoopFor(bb) != l)
+          continue;
+        for (Instruction &inst : *bb) {
+          ++insts;
+          if (auto *c = dyn_cast<CallBase>(&inst)) {
+            Function *callee = c->getCalledFunction();
+            if (callee && !callee->isDeclaration()) {
+              hasCall = true; // avoid multiplying through callee loops
+              break;
+            }
+          }
+        }
+        if (hasCall)
+          break;
+      }
+      if (hasCall) {
+        cache(0, 0);
+        continue;
+      }
+      uint64_t bodyWork = insts;
+      bool ok = true;
+      for (Loop *sub : l->getSubLoops()) {
+        auto [subBe, subWork] = fi.boundedLoop.lookup({sub, maxTrips});
+        if (!subBe || trips * (subBe + 1) > maxTrips) {
+          ok = false;
+          break;
+        }
+        bodyWork += subWork;
+      }
+      if (!ok || trips * bodyWork > MaxBoundedInsts)
+        cache(0, 0);
+      else
+        cache(be, trips * bodyWork);
     }
-    uint64_t bodyWork = insts;
-    for (Loop *sub : l->getSubLoops()) {
-      uint64_t subWork = 0;
-      uint64_t subBe = boundedBackedges(fi, sub, maxTrips, subWork);
-      if (!subBe || trips * (subBe + 1) > maxTrips)
-        return cache(0, 0);
-      bodyWork += subWork;
-    }
-    if (trips * bodyWork > MaxBoundedInsts)
-      return cache(0, 0);
-    return cache(be, trips * bodyWork);
+    auto [be, totalWork] = fi.boundedLoop.lookup({root, maxTrips});
+    if (be)
+      workOut = totalWork;
+    return be;
   }
 
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
@@ -1399,88 +1502,123 @@ private:
   // The SCEV e in iteration k of l, counted from 0 as the header is
   // reached, or null for a form not handled here, a value of another loop
   // that is not one of l's inputs, or an AddRec of l when k is null.
-  Term evaluate(const Frame &frame, FunctionInfo &fi, const SCEV *e, const Loop *l,
-                      const Term &k) {
+  Term evaluate(const Frame &frame, FunctionInfo &fi, const SCEV *root, const Loop *l,
+                const Term &k) {
     ScalarEvolution &se = fi.loops->scev();
-    unsigned w = se.getTypeSizeInBits(e->getType()), ptrBits = mem.pointerBits();
-    bool pointer = e->getType()->isPointerTy();
-    if (w == 1) // an i1 is a Bool term
-      return {};
-    if (Term v = inputs.lookup(e))
-      return v;
-    SmallVector<Term, 4> ops;
-    for (const SCEV *op : e->operands()) {
-      ops.push_back(evaluate(frame, fi, op, l, k));
-      if (!ops.back())
+    unsigned ptrBits = mem.pointerBits();
+    DenseMap<const SCEV *, Term> memo;
+    SmallVector<std::pair<const SCEV *, bool>, 16> work{{root, false}};
+    while (!work.empty()) {
+      auto [e, ready] = work.pop_back_val();
+      if (memo.contains(e))
+        continue;
+      unsigned w = se.getTypeSizeInBits(e->getType());
+      if (w == 1) // an i1 is a Bool term
         return {};
-    }
-    auto fold = [&](auto f) {
-      Term r = ops[0];
-      for (unsigned i = 1; i < ops.size(); ++i)
-        r = f(r, ops[i]);
-      return r;
-    };
-    switch (e->getSCEVType()) {
-    case scConstant:
-      return t.bv(cast<SCEVConstant>(e)->getAPInt());
-    case scUnknown: {
-      Value *v = cast<SCEVUnknown>(e)->getValue();
-      if (isa<UndefValue>(v))
-        return {};
-      if (auto *i = dyn_cast<Instruction>(v); i && !current(fi.li, i, l))
-        return {};
-      return isa<Instruction>(v) || isa<Argument>(v) ? enc.bound(v) : enc.value(v);
-    }
-    case scPtrToInt:
-    case scPtrToAddr:
-      return enc.resize(mem.address(ops[0]), w, false);
-    case scTruncate:
-    case scZeroExtend:
-      return enc.resize(ops[0], w, false);
-    case scSignExtend:
-      return enc.resize(ops[0], w, true);
-    case scAddExpr: {
-      if (!pointer)
-        return fold([&](auto a, auto b) { return t.add(a, b); });
-      Term p, delta = t.bv(0, ptrBits);
-      for (unsigned i = 0; i < ops.size(); ++i)
-        if (e->operands()[i]->getType()->isPointerTy())
-          p = ops[i];
-        else
-          delta = t.add(delta, enc.resize(ops[i], ptrBits, true));
-      return mem.advance(p, delta);
-    }
-    case scMulExpr:
-      return fold([&](auto a, auto b) { return t.mul(a, b); });
-    case scUDivExpr:
-      return t.udiv(ops[0], ops[1]);
-    case scSMaxExpr:
-      return pointer ? Term() : fold([&](auto a, auto b) { return t.ite(t.sgt(a, b), a, b); });
-    case scUMaxExpr:
-      return pointer ? Term() : fold([&](auto a, auto b) { return t.ite(t.ugt(a, b), a, b); });
-    case scSMinExpr:
-      return pointer ? Term() : fold([&](auto a, auto b) { return t.ite(t.slt(a, b), a, b); });
-    case scUMinExpr:
-    case scSequentialUMinExpr:
-      return pointer ? Term() : fold([&](auto a, auto b) { return t.ite(t.ult(a, b), a, b); });
-    case scAddRecExpr: {
-      auto *ar = cast<SCEVAddRecExpr>(e);
-      // An enclosing loop's AddRec takes the iteration of it being walked.
-      Term n = k;
-      if (ar->getLoop() != l) {
-        auto it = frame.iteration.find(ar->getLoop());
-        n = it == frame.iteration.end() ? Term() : t.bv(APInt(64, it->second));
+      if (Term v = inputs.lookup(e)) {
+        memo[e] = v;
+        continue;
       }
-      if (!ar->isAffine() || !n)
+      if (!ready && !e->operands().empty()) {
+        work.push_back({e, true});
+        for (const SCEV *op : reverse(e->operands()))
+          if (!memo.contains(op))
+            work.push_back({op, false});
+        continue;
+      }
+      bool pointer = e->getType()->isPointerTy();
+      SmallVector<Term, 4> ops;
+      for (const SCEV *op : e->operands())
+        ops.push_back(memo.lookup(op));
+      auto fold = [&](auto f) {
+        Term r = ops[0];
+        for (unsigned i = 1; i < ops.size(); ++i)
+          r = f(r, ops[i]);
+        return r;
+      };
+      Term res;
+      switch (e->getSCEVType()) {
+      case scConstant:
+        res = t.bv(cast<SCEVConstant>(e)->getAPInt());
+        break;
+      case scUnknown: {
+        Value *v = cast<SCEVUnknown>(e)->getValue();
+        if (isa<UndefValue>(v))
+          return {};
+        if (auto *i = dyn_cast<Instruction>(v); i && !current(fi.li, i, l))
+          return {};
+        res = isa<Instruction>(v) || isa<Argument>(v) ? enc.bound(v) : enc.value(v);
+        break;
+      }
+      case scPtrToInt:
+      case scPtrToAddr:
+        res = enc.resize(mem.address(ops[0]), w, false);
+        break;
+      case scTruncate:
+      case scZeroExtend:
+        res = enc.resize(ops[0], w, false);
+        break;
+      case scSignExtend:
+        res = enc.resize(ops[0], w, true);
+        break;
+      case scAddExpr: {
+        if (!pointer) {
+          res = fold([&](auto a, auto b) { return t.add(a, b); });
+          break;
+        }
+        Term p, delta = t.bv(0, ptrBits);
+        for (unsigned i = 0; i < ops.size(); ++i)
+          if (e->operands()[i]->getType()->isPointerTy())
+            p = ops[i];
+          else
+            delta = t.add(delta, enc.resize(ops[i], ptrBits, true));
+        res = mem.advance(p, delta);
+        break;
+      }
+      case scMulExpr:
+        res = fold([&](auto a, auto b) { return t.mul(a, b); });
+        break;
+      case scUDivExpr:
+        res = t.udiv(ops[0], ops[1]);
+        break;
+      case scSMaxExpr:
+        res = pointer ? Term() : fold([&](auto a, auto b) { return t.ite(t.sgt(a, b), a, b); });
+        break;
+      case scUMaxExpr:
+        res = pointer ? Term() : fold([&](auto a, auto b) { return t.ite(t.ugt(a, b), a, b); });
+        break;
+      case scSMinExpr:
+        res = pointer ? Term() : fold([&](auto a, auto b) { return t.ite(t.slt(a, b), a, b); });
+        break;
+      case scUMinExpr:
+      case scSequentialUMinExpr:
+        res = pointer ? Term() : fold([&](auto a, auto b) { return t.ite(t.ult(a, b), a, b); });
+        break;
+      case scAddRecExpr: {
+        auto *ar = cast<SCEVAddRecExpr>(e);
+        // An enclosing loop's AddRec takes the iteration of it being walked.
+        Term n = k;
+        if (ar->getLoop() != l) {
+          auto it = frame.iteration.find(ar->getLoop());
+          n = it == frame.iteration.end() ? Term() : t.bv(APInt(64, it->second));
+        }
+        if (!ar->isAffine() || !n)
+          return {};
+        Term start = ops[0], step = ops[1];
+        if (pointer)
+          res = mem.advance(start, t.mul(enc.resize(step, ptrBits, true), enc.resize(n, ptrBits, false)));
+        else
+          res = t.add(start, t.mul(step, enc.resize(n, w, false)));
+        break;
+      }
+      default:
         return {};
-      Term start = ops[0], step = ops[1];
-      if (pointer)
-        return mem.advance(start, t.mul(enc.resize(step, ptrBits, true), enc.resize(n, ptrBits, false)));
-      return t.add(start, t.mul(step, enc.resize(n, w, false)));
+      }
+      if (!res)
+        return {};
+      memo[e] = res;
     }
-    default:
-      return {};
-    }
+    return memo.lookup(root);
   }
 
   enum class Unwound { Loop, Recursion };
