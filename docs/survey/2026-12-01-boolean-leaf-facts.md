@@ -9,17 +9,18 @@ Terms::pattern prints V for a solver term absent from Terms' node table.
 Native floating comparisons are built directly through camada and have
 no such node. Their native operators were hidden by this pattern.
 
-Extended the investigation logger in a separate worktree, leaving w569b
-unchanged. Each decided V row records the native SMT operator and expression,
-the LLVM condition and source location, which side is dead, positive and
-negative root facts, both forms after Encoder::assuming, whether direct
-FCmp operands have the same encoded value handle, and the left operand's
-floating fact. The diagnostic patch is kept under agent-651/logging.patch.
+For this diagnosis a one-off patch to the investigation logger made each
+decided V row record the native SMT operator and expression, the LLVM
+condition and source location, which side is dead, positive and negative
+root facts, both forms after Encoder::assuming, whether direct FCmp operands
+have the same encoded value handle, and the left operand's floating fact.
+Since then the investigation branch (5d17c8a0) names native floating-point
+comparisons in its patterns (fp.eq, fp.lt, ...), keeping V for symbols, so
+later sweeps do not take them for Boolean leaves.
 
 The baseline is origin/main 26d79d51, with LLVM 23.1.6 and camada 0.26.
 The investigation branch was merged with this main in the private diagnostic
-worktree. Fixtures are sv-benchmarks f3feef51. All work and scratch artifacts
-are under /tmp/claude-1000/agent-651; builds and runs use cores 0–39 only.
+worktree. Fixtures are sv-benchmarks f3feef51.
 
 Selected the three requested tasks, the remaining highest-count hardness
 tasks up to 24, and 16 additional tasks sampled with seed 651. Their original
@@ -38,16 +39,21 @@ The final pass classified 1,326 decided V occurrences:
 | fp.geq | 18 |
 | fp.gt | 3 |
 
-All are native floating predicates. No sampled V term has a symbol, array-read or integer-comparison SMT
-operator. 1,297 conditions originate at FCmp instructions; 29 originate at
-ICmp wrappers whose encoded result is a native FP predicate.
+All are native floating predicates. No sampled V term has a symbol,
+array-read or integer-comparison SMT operator. 1,297 conditions originate
+at FCmp instructions; 29 originate at ICmp wrappers whose encoded result
+is a native FP predicate.
 
-| direct FCmp group | occurrences | dead branch |
-| --- | ---: | --- |
-| fp.eq, identical encoded operands | 486 | false |
-| fp.lt, identical encoded operands | 227 | true |
-| other direct floating comparisons | 584 | varies |
-| predicates surfaced through ICmp wrappers | 29 | varies |
+| direct FCmp group | occurrences | solver s | dead branch |
+| --- | ---: | ---: | --- |
+| fp.eq, identical encoded operands | 486 | 16.7 | false |
+| fp.lt, identical encoded operands | 227 | 8.9 | true |
+| other direct floating comparisons | 584 | 34.0 | varies |
+| predicates surfaced through ICmp wrappers | 29 | 1.4 | varies |
+
+Of the 61.0 solver seconds these queries took, the identical-operand cases
+(#654) are 42% and the other direct comparisons (#655, #656 and what stays
+solver-derived) 56%.
 
 Of the identical-operand equality cases, 479 have floating facts that still
 permit NaN and seven have facts excluding NaN. For identical-operand strict
@@ -124,9 +130,10 @@ whole 584-case group is not assigned to one proposed rewrite. Track in #656.
 
 ## Scope and validation
 
-Each of the three issues was filed only after reproducing its gap on main.
-The scratch sources and verifier logs remain under agent-651/reproductions,
-and the 40-task detailed logs and classification JSON under agent-651/diag.
+Each of the three issues was filed only after reproducing its gap on main,
+and holds its reproduction program. #651's premise, that the path settles
+Not(V) but not V, came from reading the old pattern as a Boolean leaf; the
+issue closes with this entry, its work moving to #654, #655 and #656.
 The shared w569b worktree and the original sweep logs were read only.
 
 No production code changes, regression suite run or 200-task before/after
