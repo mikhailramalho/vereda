@@ -2,7 +2,7 @@
 // memcmp's, against the first operand here.
 // RUN: -m64
 // RUN: -m32
-// EXPECT: ^  FAILED       \[main\.assertion\.1\]  line 17  dereference failure: memcmp length exceeds object bounds$
+// EXPECT: ^  FAILED       \[main\.memcmp-out-of-bounds\.1\]  line 17  dereference failure: memcmp length exceeds object bounds$
 // EXPECT: ^VERIFICATION FAILED$
 #include <string.h>
 
