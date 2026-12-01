@@ -10,6 +10,6 @@ void func1(int y)
 // RUN: --entry func1
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \sarray (upper|lower) bound$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: \sarray (upper|lower) bound$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

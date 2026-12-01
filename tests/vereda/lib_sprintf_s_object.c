@@ -1,9 +1,11 @@
 // %s of an array that may hold no NUL stops at the array's end, as ESBMC's
 // model does: the text is at most as long as the bytes (or wide characters,
 // for %ls) from the pointer to the end of the array, and otherwise ends at
-// the first NUL.
-// RUN: --unwind 8
-// RUN: --unwind 8 -m32
+// the first NUL. Stopping there reads one character past the array, which
+// the pointer check reports (lib_sprintf_s_unterminated_fail), so it is off
+// here to test the lengths.
+// RUN: --unwind 8 --ub-pointer-check=false
+// RUN: --unwind 8 -m32 --ub-pointer-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdio.h>
 #include <wchar.h>

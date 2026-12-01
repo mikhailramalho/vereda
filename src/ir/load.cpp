@@ -8,6 +8,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CycleAnalysis.h>
+#include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -136,12 +137,11 @@ static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt
 // length is 0; the fourth, a kind, picks ESBMC's wording for the null
 // check: 0 an access or memset, 1 and 2 a copy's destination and source,
 // 3 memcmp or bcmp, 4 memchr.
-static void checkDereferences(Module &m) {
+static Function *derefCheckFunction(Module &m) {
   LLVMContext &ctx = m.getContext();
-  auto *ptr = PointerType::getUnqual(ctx);
-  auto *i64 = Type::getInt64Ty(ctx);
-  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), ptr,
-                                               Type::getInt1Ty(ctx), i64, Type::getInt32Ty(ctx));
+  FunctionCallee check =
+      m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), PointerType::getUnqual(ctx),
+                            Type::getInt1Ty(ctx), Type::getInt64Ty(ctx), Type::getInt32Ty(ctx));
   auto *fn = cast<Function>(check.getCallee());
   // Not willreturn: an access to null after it is undefined behaviour, and
   // LLVM removes a call that surely returns before it, as the divisor check
@@ -149,6 +149,14 @@ static void checkDereferences(Module &m) {
   fn->setDoesNotThrow();
   fn->setOnlyAccessesInaccessibleMemory();
   fn->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+  return fn;
+}
+
+static void checkDereferences(Module &m) {
+  LLVMContext &ctx = m.getContext();
+  auto *ptr = PointerType::getUnqual(ctx);
+  auto *i64 = Type::getInt64Ty(ctx);
+  Function *fn = derefCheckFunction(m), *check = fn;
   struct Access {
     Instruction *at;
     Value *p, *length;
@@ -207,6 +215,109 @@ static void checkDereferences(Module &m) {
   }
   if (fn->use_empty())
     fn->eraseFromParent();
+}
+
+// A load whose value is unused still reads its object, which must hold its
+// bytes and be alive, but InstCombine erases it. After mem2reg, which
+// leaves the loads of the locals it promotes unused, each such load becomes
+// __vereda_check_access(p, size), on which the walker makes a load's checks
+// and reads nothing. A volatile or atomic load stays, and so does one
+// LLVM knows is inside a live object (a local's field at a constant offset).
+static void checkUnusedLoads(Module &m) {
+  LLVMContext &ctx = m.getContext();
+  const DataLayout &dl = m.getDataLayout();
+  Function *check = nullptr;
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f))) {
+      auto *l = dyn_cast<LoadInst>(&i);
+      if (!l || !l->use_empty() || !l->isSimple() ||
+          isDereferenceablePointer(l->getPointerOperand(), l->getType(), SimplifyQuery(dl, l)))
+        continue;
+      if (!check) {
+        check = cast<Function>(m.getOrInsertFunction("__vereda_check_access", Type::getVoidTy(ctx),
+                                                     PointerType::getUnqual(ctx),
+                                                     Type::getInt64Ty(ctx))
+                                   .getCallee());
+        check->setDoesNotThrow();
+        check->setOnlyAccessesInaccessibleMemory();
+        check->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+      }
+      IRBuilder<> b(l);
+      b.CreateCall(check, {l->getPointerOperand(),
+                           b.getInt64(dl.getTypeStoreSize(l->getType()).getFixedValue())});
+      l->eraseFromParent();
+    }
+}
+
+// After mem2reg, an access to a local where its life may have ended (a
+// llvm.lifetime.end on some path to it with no lifetime.start after) is
+// often a load or store of the alloca itself, as in p = &a; } *p. SROA
+// would promote it, dropping the markers the walker ends its life by, and
+// with them the expired-local check. A deref check of length 0, which
+// claims nothing, on such an alloca keeps it in memory: SROA does not
+// promote an alloca a call takes. Made before each lifetime.end, it also
+// keeps InstCombine from erasing a start and an end with nothing between
+// them. settleDerefChecks erases it after InstCombine. A call taking the
+// alloca counts as an access, and such an alloca is marked
+// (AccessedAfterEnd), so that the walker follows its life.
+static void keepExpiredLocals(Module &m) {
+  Function *check = nullptr;
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    for (Instruction &i : f.getEntryBlock()) {
+      auto *a = dyn_cast<AllocaInst>(&i);
+      if (!a || none_of(a->users(), [](User *u) {
+            auto *ii = dyn_cast<IntrinsicInst>(u);
+            return ii && ii->getIntrinsicID() == Intrinsic::lifetime_end;
+          }))
+        continue;
+      SmallPtrSet<Instruction *, 8> accesses;
+      SmallVector<Value *, 8> pointers{a};
+      while (!pointers.empty())
+        for (User *u : pointers.pop_back_val()->users())
+          if (isa<GetElementPtrInst>(u))
+            pointers.push_back(u);
+          else if (auto *ui = dyn_cast<Instruction>(u);
+                   ui && (getLoadStorePointerOperand(ui) ||
+                          (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
+            accesses.insert(ui); // a call may read or write through it too
+      // Whether a's life may have ended where each block starts: a forward
+      // may-analysis, growing to a fixpoint.
+      auto run = [&](BasicBlock *b, bool dead, bool *accessed) {
+        for (Instruction &i : *b) {
+          auto *ii = dyn_cast<IntrinsicInst>(&i);
+          if (ii && ii->isLifetimeStartOrEnd() && ii->getArgOperand(0) == a)
+            dead = ii->getIntrinsicID() == Intrinsic::lifetime_end;
+          else if (dead && accesses.count(&i))
+            *accessed = true;
+        }
+        return dead;
+      };
+      SmallPtrSet<BasicBlock *, 16> deadIn;
+      SmallVector<BasicBlock *, 16> work;
+      for (BasicBlock &b : f)
+        work.push_back(&b);
+      bool accessed = false;
+      while (!work.empty()) {
+        BasicBlock *b = work.pop_back_val();
+        if (run(b, deadIn.contains(b), &accessed))
+          for (BasicBlock *next : successors(b))
+            if (deadIn.insert(next).second)
+              work.push_back(next);
+      }
+      if (!accessed)
+        continue;
+      if (!check)
+        check = derefCheckFunction(m);
+      a->setMetadata(AccessedAfterEnd, MDNode::get(m.getContext(), {}));
+      for (User *u : make_early_inc_range(a->users()))
+        if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->getIntrinsicID() == Intrinsic::lifetime_end) {
+          IRBuilder<> b(ii);
+          b.CreateCall(check, {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)});
+        }
+    }
+  }
 }
 
 // After mem2reg, a check made on a pointer read from a local
@@ -1554,7 +1665,7 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
       stores.push_back(st);
     else if (auto *ld = dyn_cast<LoadInst>(u); ld && ld->isSimple() && ld->getType() == ty)
       loads.push_back(ld);
-    else
+    else if (auto *ii = dyn_cast<IntrinsicInst>(u); !ii || !ii->isLifetimeStartOrEnd())
       return false;
   }
   return all_of(loads, [&](LoadInst *ld) {
@@ -1998,6 +2109,55 @@ static SmallVector<GlobalVariable *, 4> unconstantWritten(Module &m) {
   for (GlobalVariable *g : written)
     g->setConstant(false);
   return written.takeVector();
+}
+
+// InstCombine's library call simplification marks the strings strcmp,
+// strcpy, strdup or puts take nonnull, and then drops a null choice passed
+// to one as undefined behaviour, before the model, linked later, can check
+// it (#649). Until InstCombine has run, such a choice reaches a modelled
+// function through __vereda_keep_null, which InstCombine cannot see
+// through; keepNullChoices(m, {}) then puts the choice back, without the
+// nonnull marks InstCombine gave the argument.
+static void keepNullChoices(Module &m, const StringSet<> &models) {
+  if (Function *keep = m.getFunction("__vereda_keep_null")) {
+    for (User *u : make_early_inc_range(keep->users())) {
+      auto *k = cast<CallInst>(u);
+      for (Use &use : make_early_inc_range(k->uses()))
+        if (auto *c = dyn_cast<CallBase>(use.getUser()); c && c->isArgOperand(&use)) {
+          c->removeParamAttr(c->getArgOperandNo(&use), Attribute::NonNull);
+          c->removeParamAttr(c->getArgOperandNo(&use), Attribute::Dereferenceable);
+        }
+      k->replaceAllUsesWith(k->getArgOperand(0));
+      k->eraseFromParent();
+    }
+    keep->eraseFromParent();
+    return;
+  }
+  auto maybeNull = [](Value *v) {
+    if (auto *s = dyn_cast<SelectInst>(v))
+      return isa<ConstantPointerNull>(s->getTrueValue()) ||
+             isa<ConstantPointerNull>(s->getFalseValue());
+    auto *phi = dyn_cast<PHINode>(v);
+    return phi && any_of(phi->incoming_values(),
+                         [](Value *in) { return isa<ConstantPointerNull>(in); });
+  };
+  auto *ptr = PointerType::getUnqual(m.getContext());
+  FunctionCallee keep;
+  for (Function &f : m) {
+    if (!f.isDeclaration() || !models.contains(f.getName()))
+      continue;
+    for (User *u : f.users()) {
+      auto *c = dyn_cast<CallBase>(u);
+      if (!c || c->getCalledFunction() != &f)
+        continue;
+      for (Use &arg : c->args())
+        if (arg->getType()->isPointerTy() && maybeNull(arg)) {
+          if (!keep)
+            keep = m.getOrInsertFunction("__vereda_keep_null", ptr, ptr);
+          arg.set(IRBuilder<>(c).CreateCall(keep, {arg.get()}));
+        }
+    }
+  }
 }
 
 static Error runPipeline(Module &m, StringRef pipeline) {
@@ -2452,6 +2612,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
     return std::move(e);
   settleDerefChecks(*module);
+  if (derefCheck) {
+    checkUnusedLoads(*module);
+    keepExpiredLocals(*module);
+  }
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
   lowerCalls(*module); // before InstCombine, which folds tests of constants
@@ -2463,11 +2627,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // no-verify-fixpoint, as LLVM's own pipelines run it: a textual pipeline
   // otherwise aborts when InstCombine needs more than one iteration.
   SmallVector<GlobalVariable *, 4> written = unconstantWritten(*module);
+  StringSet<> modelledNames = modelled(models, module->getDataLayout());
+  keepNullChoices(*module, modelledNames);
   if (Error e = runPipeline(*module,
                             "function(instcombine<no-verify-fixpoint>,"
                             "scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
-  intrinsicsToLibm(*module, modelled(models, module->getDataLayout()));
+  keepNullChoices(*module, {});
+  intrinsicsToLibm(*module, modelledNames);
   dropSafeChecks(*module, "__vereda_check_divisor");
   dropSafeChecks(*module, "__vereda_check_count_zero");
   dropSafeChecks(*module, "__vereda_check_float_cast_overflow");

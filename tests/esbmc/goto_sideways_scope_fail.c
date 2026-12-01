@@ -17,6 +17,3 @@ int main()
 // Imported from ESBMC regression/esbmc/goto_sideways_scope_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: expired variable
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

@@ -477,7 +477,7 @@ private:
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, boundsCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, boundsCheck = 0, expiredCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -549,6 +549,43 @@ private:
     return it->second;
   }
 
+  // Whether the walk follows local a's life (llvm.lifetime): ir found an
+  // access to it that may come after its end (keepExpiredLocals), or its
+  // address, or one into it, goes somewhere it can outlive the local (a
+  // phi, a select, memory, a return, a call that may keep it). Any other
+  // local is never reached once its life ends, and following it would cost
+  // the path's dead array a store at every marker, which on
+  // esbmc-unix2/27_exStbFb's loop more than doubled the solve.
+  bool mortal(const AllocaInst &a) {
+    auto [it, inserted] = mortals.try_emplace(&a, true);
+    if (!inserted || a.getMetadata(ir::AccessedAfterEnd))
+      return it->second;
+    SmallVector<const Value *, 8> work{&a};
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      for (const Use &use : v->uses()) {
+        const User *u = use.getUser();
+        if (isa<GetElementPtrInst>(u)) {
+          work.push_back(u);
+          continue;
+        }
+        auto *store = dyn_cast<StoreInst>(u);
+        auto *call = dyn_cast<CallBase>(u);
+        bool stays =
+            isa<LoadInst, ICmpInst>(u) || (store && store->getValueOperand() != v) ||
+            (call && (marksOnly(call) ||
+                      (call->getCalledFunction() &&
+                       call->getCalledFunction()->getName().starts_with("__vereda_check_")) ||
+                      (call->isArgOperand(&use) &&
+                       !capturesAnyProvenance(
+                           CaptureComponents(call->getCaptureInfo(call->getArgOperandNo(&use)))))));
+        if (!stays)
+          return true;
+      }
+    }
+    return it->second = false;
+  }
+
   bool provenanceCaptured(const Value *v) {
     auto [it, inserted] = capturedProvenance.try_emplace(v, true);
     if (inserted)
@@ -595,6 +632,16 @@ private:
         work.push_back(vt->getElementType());
     }
     return false;
+  }
+
+  // A call that marks a local without reading or writing it: ir's
+  // __vereda_uninitialised and __vereda_check_access, or llvm.lifetime.
+  static bool marksOnly(const CallBase *c) {
+    const Function *f = c->getCalledFunction();
+    return f && (f->getName() == "__vereda_uninitialised" ||
+                 f->getName() == "__vereda_check_access" ||
+                 f->getIntrinsicID() == Intrinsic::lifetime_start ||
+                 f->getIntrinsicID() == Intrinsic::lifetime_end);
   }
 
   static bool isMemoryCopyOrSet(const CallBase *c, bool &isCopy) {
@@ -664,8 +711,7 @@ private:
             continue;
           }
           if (auto *c = dyn_cast<CallBase>(u)) {
-            if (c->getCalledFunction() &&
-                c->getCalledFunction()->getName() == "__vereda_uninitialised")
+            if (marksOnly(c))
               continue;
             bool isCopy = false;
             if (isMemoryCopyOrSet(c, isCopy)) {
@@ -730,8 +776,7 @@ private:
           }
         } else if (auto *c = dyn_cast<CallBase>(u)) {
           bool isCopy = false;
-          if (c->getCalledFunction() &&
-              c->getCalledFunction()->getName() == "__vereda_uninitialised") {
+          if (marksOnly(c)) {
             ok = true;
           } else if (isMemoryCopyOrSet(c, isCopy)) {
             auto *len = dyn_cast<ConstantInt>(c->getArgOperand(2));
@@ -847,9 +892,8 @@ private:
           if (store->getValueOperand() != at.value)
             access = store->getValueOperand()->getType();
         } else if (auto *call = dyn_cast<CallBase>(u)) {
-          if (call->getCalledFunction() &&
-              (call->getCalledFunction()->getName() == "__vereda_uninitialised" ||
-               call->getCalledFunction()->getName() == "__vereda_check_alignment"))
+          if (marksOnly(call) || (call->getCalledFunction() &&
+                                  call->getCalledFunction()->getName() == "__vereda_check_alignment"))
             continue;
           bool copy = false;
           if (at.value == v && bytes && isMemoryCopyOrSet(call, copy)) {
@@ -1908,8 +1952,26 @@ private:
       }
       if (enc.intrinsic(c) || memoryFunction(c, name, guard, st))
         return guard;
-      if (name.starts_with("llvm.lifetime") || name.starts_with("llvm.dbg") ||
-          name == "llvm.assume")
+      if (name.starts_with("llvm.lifetime")) {
+        auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+        if (!accessChecked() || !a || !mortal(*a))
+          return guard;
+        bool start = name.starts_with("llvm.lifetime.start");
+        Term p = enc.value(a);
+        std::vector<uint64_t> locals;
+        // A local whose life may have ended starts the next one as a new
+        // object (C17 6.2.4p6: each entry into its block makes one), so that
+        // pointers into the old one stay expired.
+        if (start && a->isStaticAlloca() && !t.isFalse(mem.expired(st, p, locals)) &&
+            renews(cast<IntrinsicInst>(c), *a))
+          newLocal(*a, t.bv(a->getDataLayout().getTypeAllocSize(a->getAllocatedType()),
+                            mem.pointerBits()),
+                   guard, st);
+        else
+          mem.setLive(st, p, start);
+        return guard;
+      }
+      if (name.starts_with("llvm.dbg") || name == "llvm.assume")
         return guard;
       if (name == "llvm.trap") // __builtin_trap: an abnormal end, not an error, as in ESBMC
         return t.boolean(false);
@@ -2158,6 +2220,14 @@ private:
         return guard;
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
+    }
+    // A load whose value was unused (ir's checkUnusedLoads): its checks,
+    // for the number of bytes the second argument says.
+    if (name == "__vereda_check_access") {
+      uint64_t bytes = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
+      accessChecks(c, guard, enc.value(c.getArgOperand(0)),
+                   Type::getIntNTy(c.getContext(), 8 * bytes), st);
+      return guard;
     }
     // A load or store through c's pointer argument follows (ir's
     // checkDereferences), or a memory operation of the length the third
@@ -2646,12 +2716,30 @@ private:
           {&inst, what});
   }
 
-  // ESBMC's bounds check of an access of a ty at p where guard holds: the
-  // bytes must fit in p's object (Memory::outOfBounds), named by the
-  // object's kind. Gated as the other pointer checks; it prunes nothing.
-  void accessBounds(const Instruction &inst, Term guard, Term p, Type *ty) {
-    if (!opts.pointerCheck || (!counts(false) && opts.property != Property::ValidMemSafety))
+  // Whether the expired-local and bounds checks are made: gated as the
+  // other pointer checks.
+  bool accessChecked() {
+    return opts.pointerCheck && (counts(false) || opts.property == Property::ValidMemSafety);
+  }
+
+  // ESBMC's checks of an access of a ty at p where guard holds, which prune
+  // nothing: p must not point into a local whose life ended
+  // (Memory::expired), named when it can be only one, and the bytes must
+  // fit in p's object (Memory::outOfBounds), named by the object's kind.
+  void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
+                    const memory::State &st) {
+    if (!accessChecked())
       return;
+    const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
+    std::vector<uint64_t> locals;
+    Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
+    if (!t.isFalse(expired)) {
+      std::string comment = "dereference failure: accessed expired variable pointer";
+      if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
+        comment += " `" + name->name + "'";
+      assertion(at, expired, std::move(comment), "", &expiredCheck,
+                checks::Property::ExpiredPointer);
+    }
     bool heap, scalar;
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     // What the path's facts settle, as for a branch: an index the path
@@ -2659,7 +2747,7 @@ private:
     Term violated = t.land(guard, enc.assuming(mem.outOfBounds(p, n, heap, scalar)));
     if (t.isFalse(violated))
       return;
-    assertion(inst.getDebugLoc() || !site ? inst : *site, violated,
+    assertion(at, violated,
               scalar ? (heap ? "dereference failure: Access to object out of bounds: heap object"
                              : "dereference failure: Access to object out of bounds")
                      : (heap ? "dereference failure: array bounds violated: heap object"
@@ -2762,6 +2850,41 @@ private:
 
   // alloca, load and store, and the atomics. Returns false for any other
   // instruction.
+  // A new object of size bytes for local a, which exists where guard holds,
+  // bound to a.
+  void newLocal(AllocaInst &a, Term size, Term guard, memory::State &st) {
+    Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
+    if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
+      mem.setScalar(p);
+    if (const DILocalVariable *var = ir::declaredVariable(a))
+      nameObject(p, {var->getName().str(), var->getType(), a.getFunction()->getName().str(),
+                     false});
+    ownObject(st, &a, p, a.getDataLayout());
+    if (opts.uninitCheck)
+      mem.markUninitialised(st, p);
+    enc.bind(&a, p);
+  }
+
+  // Whether lifetime.start s of a mortal local a starts a's next life as a
+  // new object (newLocal): s dominates every use of a outside the entry
+  // block (whose stores are its nondet initialiser) other than lifetime
+  // markers, so that every later use sees the new object.
+  bool renews(const IntrinsicInst &s, AllocaInst &a) {
+    auto [it, inserted] = renewing.try_emplace(&s, false);
+    if (!inserted)
+      return it->second;
+    const DominatorTree &dt = info(*a.getFunction()).dt;
+    const BasicBlock *entry = &a.getFunction()->getEntryBlock();
+    for (const Use &u : a.uses()) {
+      auto *user = cast<Instruction>(u.getUser());
+      auto *ii = dyn_cast<IntrinsicInst>(user);
+      if ((!ii || !ii->isLifetimeStartOrEnd()) && user->getParent() != entry &&
+          !dt.dominates(&s, u))
+        return false;
+    }
+    return it->second = true;
+  }
+
   bool memoryAccess(Instruction &inst, Term &guard, memory::State &st) {
     if (auto *a = dyn_cast<AllocaInst>(&inst)) {
       const DataLayout &dl = a->getDataLayout();
@@ -2792,16 +2915,7 @@ private:
       }
       Term size = zeroSize ? t.bv(0, bits)
                            : t.mul(enc.resize(count, bits, false), t.bv(elemSize, bits));
-      Term p = mem.allocate(size, a->getAlign().value(), guard, exposed(a));
-      if (!a->getAllocatedType()->isArrayTy() && !a->isArrayAllocation())
-        mem.setScalar(p);
-      if (const DILocalVariable *var = ir::declaredVariable(*a))
-        nameObject(p, {var->getName().str(), var->getType(), a->getFunction()->getName().str(),
-                       false});
-      ownObject(st, a, p, dl);
-      if (opts.uninitCheck)
-        mem.markUninitialised(st, p);
-      enc.bind(a, p);
+      newLocal(*a, size, guard, st);
       return true;
     }
     auto checkInitRead = [&](Term p, Value *ptr, Type *ty) {
@@ -2834,7 +2948,7 @@ private:
     // orders nothing.
     if (auto *l = dyn_cast<LoadInst>(&inst)) {
       Term p = enc.value(l->getPointerOperand());
-      accessBounds(inst, guard, p, l->getType());
+      accessChecks(inst, guard, p, l->getType(), st);
       if (opts.uninitCheck && copyOnly(l)) {
         uint64_t bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
         shadows[l] = mem.initBytes(st, p, bytes);
@@ -2851,7 +2965,7 @@ private:
       Value *v = w->getValueOperand();
       Term p = enc.value(w->getPointerOperand());
       writes(*w, guard, p);
-      accessBounds(inst, guard, p, v->getType());
+      accessChecks(inst, guard, p, v->getType(), st);
       Term bits = enc.toBits(enc.value(v), v->getType());
       mem.store(st, p, bits, v->getType());
       if (auto it = shadows.find(v); it != shadows.end())
@@ -2876,7 +2990,7 @@ private:
     }
     if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) {
       Term p = enc.value(rmw->getPointerOperand());
-      accessBounds(inst, guard, p, rmw->getType());
+      accessChecks(inst, guard, p, rmw->getType(), st);
       checkInitRead(p, rmw->getPointerOperand(), rmw->getType());
       writes(inst, guard, p);
       atomicRMW(*rmw, st);
@@ -2887,7 +3001,7 @@ private:
       if (!ty->isIntegerTy() && !ty->isPointerTy())
         throw Unsupported("instruction " + encode::describe(&inst));
       Term p = enc.value(cx->getPointerOperand());
-      accessBounds(inst, guard, p, ty);
+      accessChecks(inst, guard, p, ty, st);
       checkInitRead(p, cx->getPointerOperand(), ty);
       Term old = mem.load(st, p, ty), expected = enc.value(cx->getCompareOperand());
       // Pointers compare as icmp eq compares them; i1 compares as BV1.
@@ -3324,7 +3438,9 @@ private:
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
-  DenseMap<const Value *, unsigned> owns; // ownsArrays, per alloca and global
+  DenseMap<const Value *, unsigned> owns;       // ownsArrays, per alloca and global
+  DenseMap<const AllocaInst *, bool> mortals;   // mortal, per alloca
+  DenseMap<const Instruction *, bool> renewing; // renews, per lifetime.start
   DenseMap<const Value *, bool> exposes;  // exposed, per alloca, global and function
   DenseMap<const Value *, bool> capturedProvenance; // provenanceCaptured, per alloca and global
   DenseMap<const Value *, bool> noPointers;         // holdsNoPointers, per alloca and global
