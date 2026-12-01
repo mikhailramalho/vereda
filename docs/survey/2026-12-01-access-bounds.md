@@ -21,9 +21,20 @@ FALSE_DEREF.
 main's argv is now an object of argc + 1 entries (capped on 32-bit
 targets where it would no longer fit in a quarter of the address space),
 and each of its first nine entries points to a string object of its own,
-1 to 4,096 bytes ending in a NUL. Before, argv was cut at nine entries and
-its strings were unconstrained pointers, which bounds checks would have
-reported as out of bounds.
+4,096 unknown bytes ending in a NUL; `argv[0]` is stored as an argument
+outright, since argc is at least 1. Before, argv was cut at nine entries
+and its strings were unconstrained pointers, which bounds checks would
+have reported as out of bounds.
+
+A string object sized by its own symbolic length (1 to 4,096 bytes, its
+last byte 0) was tried first and dropped. Every `strlen`, `strcmp` or
+`atoi` step through such a string left a bounds check the solver had to
+prove, and CI's bench job flagged two imported tests. On the box's
+performance cores, main against that version against the fixed size:
+`esbmc-nonz3/01_cbmc_String_Abstraction6` 0.56, 3.46 and 0.32 s, and
+`esbmc-unix2/27_exStbFb` 66, 172 and 43 s. With a fixed size, a read at a
+known offset settles its check. A read past the string's NUL but inside
+its 4,096 bytes goes unreported, as it did before the bounds checks.
 
 `candidates` also gained a fix: a pointer `fromAddress` made is often a
 choice of the exposed objects its address may fall in, and was split
