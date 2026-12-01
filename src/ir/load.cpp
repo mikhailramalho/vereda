@@ -273,6 +273,7 @@ static void keepExpiredLocals(Module &m) {
         continue;
       if (!check)
         check = derefCheckFunction(m);
+      a->setMetadata(AccessedAfterEnd, MDNode::get(m.getContext(), {}));
       for (User *u : make_early_inc_range(a->users()))
         if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->getIntrinsicID() == Intrinsic::lifetime_end) {
           IRBuilder<> b(ii);

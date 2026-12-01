@@ -493,6 +493,43 @@ private:
     return it->second;
   }
 
+  // Whether the walk follows local a's life (llvm.lifetime): ir found an
+  // access to it that may come after its end (keepExpiredLocals), or its
+  // address, or one into it, goes somewhere it can outlive the local (a
+  // phi, a select, memory, a return, a call that may keep it). Any other
+  // local is never reached once its life ends, and following it would cost
+  // the path's dead array a store at every marker, which on
+  // esbmc-unix2/27_exStbFb's loop more than doubled the solve.
+  bool mortal(const AllocaInst &a) {
+    auto [it, inserted] = mortals.try_emplace(&a, true);
+    if (!inserted || a.getMetadata(ir::AccessedAfterEnd))
+      return it->second;
+    SmallVector<const Value *, 8> work{&a};
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      for (const Use &use : v->uses()) {
+        const User *u = use.getUser();
+        if (isa<GetElementPtrInst>(u)) {
+          work.push_back(u);
+          continue;
+        }
+        auto *store = dyn_cast<StoreInst>(u);
+        auto *call = dyn_cast<CallBase>(u);
+        bool stays =
+            isa<LoadInst, ICmpInst>(u) || (store && store->getValueOperand() != v) ||
+            (call && (marksOnly(call) ||
+                      (call->getCalledFunction() &&
+                       call->getCalledFunction()->getName().starts_with("__vereda_check_")) ||
+                      (call->isArgOperand(&use) &&
+                       !capturesAnyProvenance(
+                           CaptureComponents(call->getCaptureInfo(call->getArgOperandNo(&use)))))));
+        if (!stays)
+          return true;
+      }
+    }
+    return it->second = false;
+  }
+
   bool provenanceCaptured(const Value *v) {
     auto [it, inserted] = capturedProvenance.try_emplace(v, true);
     if (inserted)
@@ -1777,8 +1814,9 @@ private:
       if (enc.intrinsic(c) || memoryFunction(c, name, guard, st))
         return guard;
       if (name.starts_with("llvm.lifetime")) {
-        if (accessChecked())
-          mem.setLive(st, enc.value(c.getArgOperand(0)), name.starts_with("llvm.lifetime.start"));
+        auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+        if (accessChecked() && a && mortal(*a))
+          mem.setLive(st, enc.value(a), name.starts_with("llvm.lifetime.start"));
         return guard;
       }
       if (name.starts_with("llvm.dbg") || name == "llvm.assume")
@@ -3215,6 +3253,7 @@ private:
   bool threads = false;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
   DenseMap<const Value *, unsigned> owns; // ownsArrays, per alloca and global
+  DenseMap<const AllocaInst *, bool> mortals; // mortal, per alloca
   DenseMap<const Value *, bool> exposes;  // exposed, per alloca, global and function
   DenseMap<const Value *, bool> capturedProvenance; // provenanceCaptured, per alloca and global
   DenseMap<const Value *, bool> noPointers;         // holdsNoPointers, per alloca and global
