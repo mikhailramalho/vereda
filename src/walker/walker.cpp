@@ -7,7 +7,6 @@
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
-#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
@@ -1839,17 +1838,16 @@ private:
         return t.boolean(false);
       }
     }
-    // Check length against both objects for memcmp/bcmp, before stringFunction
-    // tries to handle them: the model's loop only runs when the length passes
-    // an object, but the bounds check is independent.
-    if (name == "memcmp" || name == "bcmp")
-      if (c.arg_size() == 3 && c.getArgOperand(0)->getType()->isPointerTy() &&
-          c.getArgOperand(1)->getType()->isPointerTy() &&
-          c.getArgOperand(2)->getType()->isIntegerTy())
-        lengthCheck(c, guard, enc.value(c.getArgOperand(2)),
-                    {enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1))},
-                    "dereference failure: memcmp length exceeds object bounds",
-                    checks::Property::MemcmpBounds);
+    // memcmp reads all n bytes of both objects (C17 7.24.4.1), whether the
+    // walker reads them whole below or the model's loop does.
+    if ((name == "memcmp" || name == "bcmp") && !callee->getSubprogram() && c.arg_size() == 3 &&
+        c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isPointerTy() &&
+        c.getArgOperand(2)->getType()->isIntegerTy())
+      lengthCheck(c, guard, enc.value(c.getArgOperand(2)),
+                  {enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1))},
+                  "dereference failure: memcmp length exceeds object bounds",
+                  checks::Property::MemcmpBounds);
     // memcmp, bcmp and memchr from the models (which have no debug info) or
     // bodyless: the walker reads the range whole, which costs no unwinding
     // (#67), and the model's loop runs only when it cannot. A program's own
@@ -2890,17 +2888,14 @@ private:
     enc.bind(&rmw, old);
   }
 
-  // Check the length of a memory function against one or more pointer
-  // operands: each must either be a null/outside object (checked separately)
-  // or have the length's bytes fit starting at its offset. Called for memcpy,
-  // memmove, memset, memcmp, and bcmp.
-  void lengthCheck(const CallBase &c, Term guard, Term len,
-                   ArrayRef<Term> ptrs, const char *comment,
-                   checks::Property property) {
+  // ESBMC's length checks of memory functions: the n bytes from each of
+  // ptrs stay within its object. Object 0, null or memory outside the
+  // program, has checks of its own.
+  void lengthCheck(const CallBase &c, Term guard, Term len, ArrayRef<Term> ptrs,
+                   const char *comment, checks::Property property) {
     if (!opts.pointerCheck || (!counts(false) && opts.property != Property::ValidMemSafety))
       return;
     Term n = enc.resize(len, mem.pointerBits(), false);
-    // Build the predicate "all pointers fit" as a single term.
     Term fitsAll = t.boolean(true);
     for (const Term &p : ptrs) {
       Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
@@ -2922,9 +2917,6 @@ private:
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
       Term dst = enc.value(c.getArgOperand(0)), v = enc.value(c.getArgOperand(1));
       Term len = enc.value(c.getArgOperand(2));
-      // ESBMC's length checks: the bytes from dst, and from a copy's source,
-      // stay within their objects. Object 0, null or memory outside the
-      // program, has checks of its own.
       if (copy)
         lengthCheck(c, guard, len, {dst, v},
                     "dereference failure: memcpy length exceeds object bounds",
