@@ -297,6 +297,9 @@ public:
   // read: the index of a summarised loop's iteration, whose terms count only
   // under its guard.
   void bound(const Ref &x, uint64_t limit) { bounds.try_emplace(x.id(), x, limit); }
+  // Two sufficient clauses whose disjunction is cond == holds. Only small
+  // Boolean connectives are split; forced single-arm choices stay opaque.
+  bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
   // Whether e has at most cap distinct nodes, leaves included.
   bool within(const Ref &e, unsigned cap) const;
 
