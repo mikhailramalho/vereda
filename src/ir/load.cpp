@@ -2078,6 +2078,55 @@ static SmallVector<GlobalVariable *, 4> unconstantWritten(Module &m) {
   return written.takeVector();
 }
 
+// InstCombine's library call simplification marks the strings strcmp,
+// strcpy, strdup or puts take nonnull, and then drops a null choice passed
+// to one as undefined behaviour, before the model, linked later, can check
+// it (#649). Until InstCombine has run, such a choice reaches a modelled
+// function through __vereda_keep_null, which InstCombine cannot see
+// through; keepNullChoices(m, {}) then puts the choice back, without the
+// nonnull marks InstCombine gave the argument.
+static void keepNullChoices(Module &m, const StringSet<> &models) {
+  if (Function *keep = m.getFunction("__vereda_keep_null")) {
+    for (User *u : make_early_inc_range(keep->users())) {
+      auto *k = cast<CallInst>(u);
+      for (Use &use : make_early_inc_range(k->uses()))
+        if (auto *c = dyn_cast<CallBase>(use.getUser()); c && c->isArgOperand(&use)) {
+          c->removeParamAttr(c->getArgOperandNo(&use), Attribute::NonNull);
+          c->removeParamAttr(c->getArgOperandNo(&use), Attribute::Dereferenceable);
+        }
+      k->replaceAllUsesWith(k->getArgOperand(0));
+      k->eraseFromParent();
+    }
+    keep->eraseFromParent();
+    return;
+  }
+  auto maybeNull = [](Value *v) {
+    if (auto *s = dyn_cast<SelectInst>(v))
+      return isa<ConstantPointerNull>(s->getTrueValue()) ||
+             isa<ConstantPointerNull>(s->getFalseValue());
+    auto *phi = dyn_cast<PHINode>(v);
+    return phi && any_of(phi->incoming_values(),
+                         [](Value *in) { return isa<ConstantPointerNull>(in); });
+  };
+  auto *ptr = PointerType::getUnqual(m.getContext());
+  FunctionCallee keep;
+  for (Function &f : m) {
+    if (!f.isDeclaration() || !models.contains(f.getName()))
+      continue;
+    for (User *u : f.users()) {
+      auto *c = dyn_cast<CallBase>(u);
+      if (!c || c->getCalledFunction() != &f)
+        continue;
+      for (Use &arg : c->args())
+        if (arg->getType()->isPointerTy() && maybeNull(arg)) {
+          if (!keep)
+            keep = m.getOrInsertFunction("__vereda_keep_null", ptr, ptr);
+          arg.set(IRBuilder<>(c).CreateCall(keep, {arg.get()}));
+        }
+    }
+  }
+}
+
 static Error runPipeline(Module &m, StringRef pipeline) {
   LoopAnalysisManager lam;
   FunctionAnalysisManager fam;
@@ -2543,11 +2592,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // no-verify-fixpoint, as LLVM's own pipelines run it: a textual pipeline
   // otherwise aborts when InstCombine needs more than one iteration.
   SmallVector<GlobalVariable *, 4> written = unconstantWritten(*module);
+  StringSet<> modelledNames = modelled(models, module->getDataLayout());
+  keepNullChoices(*module, modelledNames);
   if (Error e = runPipeline(*module,
                             "function(instcombine<no-verify-fixpoint>,"
                             "scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
-  intrinsicsToLibm(*module, modelled(models, module->getDataLayout()));
+  keepNullChoices(*module, {});
+  intrinsicsToLibm(*module, modelledNames);
   dropSafeChecks(*module, "__vereda_check_divisor");
   dropSafeChecks(*module, "__vereda_check_count_zero");
   dropSafeChecks(*module, "__vereda_check_float_cast_overflow");
