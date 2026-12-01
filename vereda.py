@@ -64,12 +64,14 @@ OVERFLOW = ("--ub-signed-overflow-check", "--unsigned-overflow-check")
 # implemented, so neither is one.
 UB_CHECKS = ("--ub-signed-overflow-check", "--ub-shift-check", "--ub-float-cast-overflow-check",
              "--ub-count-zero-check", "--ub-alignment-check", "--ub-uninit-check")
-# SV-COMP property formula -> (the binary's --property, sanitizers). Only
-# signed overflow: SV-COMP's no-overflow is a signed result out of range,
-# and clang's shift checks also flag negative operands, which are not.
+# SV-COMP property formula -> (the binary's --property, sanitizers). Signed
+# overflow and shifts: SV-COMP's no-overflow counts a left shift of an int
+# into or past its sign bit (byte_add, soft_float, display-bit), and on the
+# non-Juliet NoOverflows tasks clang's whole shift check, negative operands
+# and amounts included, adds no wrong FALSE (#664).
 PROPERTIES = {
     "G ! call(reach_error())": ("unreach-call", []),
-    "G ! overflow": ("no-overflow", ["signed-integer-overflow"]),
+    "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
     "F end": ("termination", []),
     # valid-memsafety's three checks: the binary answers FALSE_FREE or
     # FALSE_DEREF, and UNKNOWN for no violation (memtrack is not checked).
