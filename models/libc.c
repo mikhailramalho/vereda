@@ -79,6 +79,8 @@ int __vereda_errno;
 int *__errno_location(void) { return &__vereda_errno; }
 
 long __VERIFIER_nondet_long(void);
+int __VERIFIER_nondet_int(void);
+void __VERIFIER_assume(int);
 
 // Any time: the clock is outside the program.
 time_t time(time_t *t) {
@@ -91,6 +93,19 @@ time_t time(time_t *t) {
 // C17 7.27.2.2: time1 - time0 in seconds, computed in long double and then
 // rounded to double, as glibc's on x86, where a long double holds any time_t.
 double difftime(time_t time1, time_t time0) { return (long double)time1 - (long double)time0; }
+
+// C17 7.27.2.5: any time, with the nanoseconds below a second. glibc's
+// reads clock base - 1, so TIME_UTC, the realtime clock, always succeeds;
+// another base may fail, which returns 0 and leaves ts alone.
+int timespec_get(struct timespec *ts, int base) {
+  if (base != TIME_UTC && __VERIFIER_nondet_int())
+    return 0;
+  ts->tv_sec = __VERIFIER_nondet_long();
+  long ns = __VERIFIER_nondet_long();
+  __VERIFIER_assume(ns >= 0 && ns < 1000000000);
+  ts->tv_nsec = ns;
+  return base;
+}
 
 static const char wday_name[7][3] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 static const char mon_name[12][3] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
