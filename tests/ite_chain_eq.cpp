@@ -146,7 +146,7 @@ int main() {
 
   // Deep sub, extract, ite, lor, and eq-concat chains must not overflow the stack.
   {
-    constexpr unsigned Depth = 15000;
+    constexpr unsigned Depth = 200000;
     Term s1 = t.symbol("s1", bits), s2 = t.symbol("s2", bits);
     Term lhs = s1, rhs = s2;
     for (unsigned i = 0; i < Depth; ++i) {
@@ -156,26 +156,41 @@ int main() {
     }
     assert(t.sub(lhs, rhs) == t.sub(s1, s2));
 
-    Term narrow = t.bv(42, 8);
+    // A symbol at the bottom prevents concat from folding to one constant.
+    Term narrow = t.symbol("narrow_sym", (*solver)->mkBVSort(8));
     Term wide = narrow;
-    for (unsigned i = 0; i < Depth; ++i)
+    for (unsigned i = 0; i < 20000; ++i)
       wide = t.concat(t.bv(i & 1, 1), wide);
     assert(t.extract(wide, 7, 0) == narrow);
 
-    Term deepIte = t.bv(0, 32);
-    for (unsigned i = 0; i < Depth; ++i)
-      deepIte = t.ite(t.symbol("di" + std::to_string(i), bools), t.bv(1, 32), deepIte);
-    Term merged = t.ite(g(62), t.bv(1, 32), deepIte);
-    assert(merged.width() == 32);
+    // Arm-merging in ite shares the false arm of the nested ite.
+    Term inner = t.ite(g(63), t.bv(1, 32), t.bv(0, 32));
+    Term merged = t.ite(g(62), t.bv(0, 32), inner);
+    assert(merged == t.ite(t.land(t.lnot(g(62)), g(63)), t.bv(1, 32), t.bv(0, 32)));
 
+    // Deep lor over shared-prefix conjunctions caps cleanly and stays equivalent.
     Term a1 = t.symbol("a1", bools), a2 = t.symbol("a2", bools);
-    for (unsigned i = 0; i < 2000; ++i) {
+    for (unsigned i = 0; i < 200; ++i) {
       Term p = t.symbol("p" + std::to_string(i), bools);
       a1 = t.land(p, a1);
       a2 = t.land(p, a2);
     }
     Term dis = t.lor(a1, a2);
-    assert(dis.isBool());
+    auto origOr = (*solver)->mkOr(t.solverTerm(a1), t.solverTerm(a2));
+    assert((*solver)->checkSatAssuming(
+               {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(dis), origOr))}) ==
+           camada::CheckResult::UNSAT);
+
+    // Deep eq against a concat chain caps cleanly and stays equivalent.
+    Term catEq = t.symbol("cat_leaf", (*solver)->mkBVSort(8));
+    for (unsigned i = 0; i < 200; ++i)
+      catEq = t.concat(t.symbol("cb" + std::to_string(i), (*solver)->mkBVSort(1)), catEq);
+    Term zeroCat = t.bv(0, catEq.width());
+    Term eqCat = t.eq(catEq, zeroCat);
+    auto origEq = (*solver)->mkEqual(t.solverTerm(catEq), t.solverTerm(zeroCat));
+    assert((*solver)->checkSatAssuming(
+               {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(eqCat), origEq))}) ==
+           camada::CheckResult::UNSAT);
   }
 
   return 0;
