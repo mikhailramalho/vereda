@@ -1097,6 +1097,54 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       Ref guard = last->a, a = yes->c, b = no->c;
       return ite(guard, a, b);
     }
+    if (yes && no && yes->op == Op::Store && no->op == Op::Store && index.isBV()) {
+      struct Location { Ref prefix, base; APInt offset; };
+      auto location = [this](Ref at) {
+        Ref prefix;
+        // Compare offsets only under an identical concatenated prefix.
+        if (const Node *n = node(at); n && n->op == Op::Concat) {
+          prefix = n->a;
+          at = n->b;
+        }
+        APInt offset(at.width(), 0);
+        for (unsigned budget = 8; budget; --budget) {
+          const Node *n = node(at);
+          if (!n) break;
+          if (n->op == Op::Add && constant(n->b)) {
+            offset += *constant(n->b);
+            at = n->a;
+          } else if (n->op == Op::Add && constant(n->a)) {
+            offset += *constant(n->a);
+            at = n->b;
+          } else if (n->op == Op::Sub && constant(n->b)) {
+            offset -= *constant(n->b);
+            at = n->a;
+          } else break;
+        }
+        if (const APInt *c = constant(at)) {
+          offset += *c;
+          at = {};
+        }
+        return Location{prefix, at, std::move(offset)};
+      };
+      Location wanted = location(index);
+      auto readStore = [&](Ref array) -> Ref {
+        for (unsigned budget = 8; budget; --budget) {
+          const Node *n = node(array);
+          if (!n || n->op != Op::Store) return {};
+          if (n->b == index) return n->c;
+          Location at = location(n->b);
+          if (at.prefix != wanted.prefix || at.base != wanted.base ||
+              at.offset.getBitWidth() != wanted.offset.getBitWidth())
+            return {}; // this store may alias the read
+          if (at.offset == wanted.offset) return n->c;
+          array = n->a; // unequal modular displacements cannot alias
+        }
+        return {};
+      };
+      Ref guard = last->a, a = readStore(last->b), b = a ? readStore(last->c) : Ref();
+      if (a && b) return ite(guard, a, b);
+    }
   }
   // A read of a constant array is its value, at any index.
   unsigned steps = 256;
