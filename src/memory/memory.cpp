@@ -299,9 +299,14 @@ Term Memory::isNullMemo(Term root, DenseMap<const void *, Term> &memo) {
 
 Term Memory::isNull(Term p) {
   if (!nullEq.empty()) {
-    DenseMap<const void *, Term> memo;
-    if (Term r = isNullMemo(p, memo))
-      return r;
+    if (auto it = nullEq.find(p.id()); it != nullEq.end())
+      return it->second.second;
+    Term c, x, y;
+    if (t.choice(p, c, x, y)) {
+      DenseMap<const void *, Term> memo;
+      if (Term r = isNullMemo(p, memo))
+        return r;
+    }
   }
   return t.eq(p, null());
 }
