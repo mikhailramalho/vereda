@@ -43,58 +43,24 @@ Term Memory::offset(Term p) { return t.extract(p, ptrBits - 1, 0); }
 Term Memory::advance(Term p, Term delta) {
   return ptr(object(p), t.add(offset(p), delta));
 }
-namespace {
-// Evaluate a pure function over an ite-choice tree (via split or choice) using
-// an explicit post-order worklist and memo map so deep pointer/object chains
-// cannot overflow the native stack.
-template <typename Split, typename Leaf>
-encode::Term mapChoice(encode::Terms &t, encode::Term root, Split &&splitFn, Leaf &&leaf,
-                       DenseMap<const void *, encode::Term> &memo) {
-  SmallVector<std::pair<encode::Term, bool>, 16> work{{root, false}};
-  while (!work.empty()) {
-    auto [cur, ready] = work.pop_back_val();
-    if (memo.contains(cur.id()))
-      continue;
-    encode::Term c, x, y;
-    if (!splitFn(cur, c, x, y)) {
-      memo[cur.id()] = leaf(cur);
-      continue;
-    }
-    if (!ready) {
-      work.push_back({cur, true});
-      if (!memo.contains(y.id()))
-        work.push_back({y, false});
-      if (!memo.contains(x.id()))
-        work.push_back({x, false});
-      continue;
-    }
-    memo[cur.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
-  }
-  return memo.lookup(root.id());
-}
-} // namespace
-
 Term Memory::mask(Term p, Term m) {
   if (const APInt *mv = t.constant(m); mv && mv->isAllOnes())
     return p;
-  DenseMap<const void *, Term> memo;
-  return mapChoice(
-      t, p, [&](Term e, Term &c, Term &x, Term &y) { return t.split(e, c, x, y); },
-      [&](Term cur) {
-        Term obj = object(cur);
-        if (const APInt *id = t.constant(obj); id && id->ult(objects.size())) {
-          uint64_t o = id->getZExtValue();
-          if (o == 0)
-            return ptr(obj, t.bvand(offset(cur), m));
-          // When m only clears bits already zero in base(o), ((base + off) & m) - base == off & m.
-          uint64_t a = objects[o].align;
-          if (const APInt *mv = t.constant(m);
-              mv && a > 1 && isPowerOf2_64(a) && (~*mv).ult(a))
-            return ptr(obj, t.bvand(offset(cur), m));
-        }
-        return ptr(obj, t.sub(t.bvand(address(cur), m), base(obj)));
-      },
-      memo);
+  Term c, x, y;
+  if (t.split(p, c, x, y))
+    return t.ite(c, mask(x, m), mask(y, m));
+  Term obj = object(p);
+  if (const APInt *id = t.constant(obj); id && id->ult(objects.size())) {
+    uint64_t o = id->getZExtValue();
+    if (o == 0)
+      return ptr(obj, t.bvand(offset(p), m));
+    // When m only clears bits already zero in base(o), ((base + off) & m) - base == off & m.
+    uint64_t a = objects[o].align;
+    if (const APInt *mv = t.constant(m);
+        mv && a > 1 && isPowerOf2_64(a) && (~*mv).ult(a))
+      return ptr(obj, t.bvand(offset(p), m));
+  }
+  return ptr(obj, t.sub(t.bvand(address(p), m), base(obj)));
 }
 Term Memory::bytePtr(Term p, uint64_t i) {
   return i ? advance(p, t.bv(i, ptrBits)) : p;
@@ -115,44 +81,38 @@ void Memory::ensureLayout(uint64_t id) {
 }
 
 Term Memory::base(Term obj) {
-  DenseMap<const void *, Term> memo;
-  return mapChoice(
-      t, obj, [&](Term e, Term &c, Term &x, Term &y) { return t.split(e, c, x, y); },
-      [&](Term cur) {
-        if (const APInt *id = t.constant(cur); id && id->ult(objects.size())) {
-          uint64_t idx = id->getZExtValue();
-          ensureLayout(idx);
-          return objects[idx].base;
-        }
-        if (!bases) {
-          for (unsigned id = 1; id < objects.size(); ++id)
-            if (objects[id].exposed)
-              ensureLayout(id);
-          bases = t.symbol("bases", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
-          for (unsigned id = 0; id < objects.size(); ++id)
-            if (id == 0 || objects[id].exposed)
-              t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), objects[id].base));
-        }
-        return t.select(bases, cur);
-      },
-      memo);
+  Term c, x, y;
+  if (t.split(obj, c, x, y))
+    return t.ite(c, base(x), base(y));
+  if (const APInt *id = t.constant(obj); id && id->ult(objects.size())) {
+    uint64_t idx = id->getZExtValue();
+    ensureLayout(idx);
+    return objects[idx].base;
+  }
+  if (!bases) {
+    for (unsigned id = 1; id < objects.size(); ++id)
+      if (objects[id].exposed)
+        ensureLayout(id);
+    bases = t.symbol("bases", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+    for (unsigned id = 0; id < objects.size(); ++id)
+      if (id == 0 || objects[id].exposed)
+        t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), objects[id].base));
+  }
+  return t.select(bases, obj);
 }
 
 Term Memory::size(Term obj) {
-  DenseMap<const void *, Term> memo;
-  return mapChoice(
-      t, obj, [&](Term e, Term &c, Term &x, Term &y) { return t.split(e, c, x, y); },
-      [&](Term cur) {
-        if (const APInt *id = t.constant(cur); id && id->ult(objects.size()))
-          return objects[id->getZExtValue()].size;
-        if (!sizes) {
-          sizes = t.symbol("sizes", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
-          for (unsigned id = 0; id < objects.size(); ++id)
-            t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), objects[id].size));
-        }
-        return t.select(sizes, cur);
-      },
-      memo);
+  Term c, x, y;
+  if (t.split(obj, c, x, y))
+    return t.ite(c, size(x), size(y));
+  if (const APInt *id = t.constant(obj); id && id->ult(objects.size()))
+    return objects[id->getZExtValue()].size;
+  if (!sizes) {
+    sizes = t.symbol("sizes", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+    for (unsigned id = 0; id < objects.size(); ++id)
+      t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), objects[id].size));
+  }
+  return t.select(sizes, obj);
 }
 
 Term Memory::fits(Term size) {
@@ -272,17 +232,32 @@ Term Memory::globalIfAny(const GlobalValue *g) const {
 
 Term Memory::address(Term p) { return t.add(base(object(p)), offset(p)); }
 
-Term Memory::alignedMemo(Term p, uint64_t align, DenseMap<const void *, Term> &memo) {
-  return mapChoice(
-      t, p, [&](Term e, Term &c, Term &x, Term &y) { return t.choice(e, c, x, y); },
-      [&](Term cur) {
-        const APInt *id = t.constant(object(cur));
-        bool own = id && !id->isZero() && id->ult(objects.size()) &&
-                   objects[id->getZExtValue()].align >= align;
-        return t.eq(t.bvand(own ? offset(cur) : address(cur), t.bv(align - 1, ptrBits)),
-                    t.bv(0, ptrBits));
-      },
-      memo);
+Term Memory::alignedMemo(Term root, uint64_t align, DenseMap<const void *, Term> &memo) {
+  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
+  while (!work.empty()) {
+    auto [p, ready] = work.pop_back_val();
+    if (memo.contains(p.id()))
+      continue;
+    Term c, x, y;
+    if (!t.choice(p, c, x, y)) {
+      const APInt *id = t.constant(object(p));
+      bool own = id && !id->isZero() && id->ult(objects.size()) &&
+                 objects[id->getZExtValue()].align >= align;
+      memo[p.id()] = t.eq(t.bvand(own ? offset(p) : address(p), t.bv(align - 1, ptrBits)),
+                          t.bv(0, ptrBits));
+      continue;
+    }
+    if (!ready) {
+      work.push_back({p, true});
+      if (!memo.contains(y.id()))
+        work.push_back({y, false});
+      if (!memo.contains(x.id()))
+        work.push_back({x, false});
+      continue;
+    }
+    memo[p.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+  }
+  return memo.lookup(root.id());
 }
 
 Term Memory::aligned(Term p, uint64_t align) {
@@ -1428,109 +1403,70 @@ int Memory::side(const Term &c) {
   return t.entails(context, t.lnot(c)) ? 0 : -1;
 }
 
-State::Cell Memory::readByte(const State &st, Term root, bool withProvenance) {
-  struct Frame {
-    Term at, cond, x, y;
-    bool ready;
-    bool picked;
-  };
-  DenseMap<const void *, State::Cell> memo;
-  SmallVector<Frame, 16> work;
-  work.push_back({root, {}, {}, {}, false, false});
-  while (!work.empty()) {
-    Frame f = work.pop_back_val();
-    if (memo.contains(f.at.id()))
-      continue;
-    if (f.ready) {
-      if (f.picked) {
-        memo[f.at.id()] = memo.lookup(f.x.id());
-      } else {
-        State::Cell a = memo.lookup(f.x.id()), b = memo.lookup(f.y.id());
-        memo[f.at.id()] = {t.ite(f.cond, a.data, b.data),
-                           withProvenance ? t.ite(f.cond, a.prov, b.prov) : Term()};
-      }
-      continue;
-    }
-    Term mapped = fieldPointer(f.at);
-    Term c, x, y;
-    if (t.split(mapped, c, x, y)) { // one of two constant pointers
-      if (int pick = side(c); pick >= 0) {
-        Term chosen = pick ? x : y;
-        work.push_back({f.at, {}, chosen, {}, true, true});
-        if (!memo.contains(chosen.id()))
-          work.push_back({chosen, {}, {}, {}, false, false});
-        continue;
-      }
-      work.push_back({f.at, c, x, y, true, false});
-      if (!memo.contains(y.id()))
-        work.push_back({y, {}, {}, {}, false, false});
-      if (!memo.contains(x.id()))
-        work.push_back({x, {}, {}, {}, false, false});
-      continue;
-    }
-    if (std::optional<Key> k = key(mapped))
-      if (const State::Cell *cell = st.known.find(*k)) {
-        memo[f.at.id()] = *cell;
-        continue;
-      }
-    memo[f.at.id()] = readArrays(st, mapped, withProvenance);
+State::Cell Memory::readByte(const State &st, Term at, bool withProvenance) {
+  at = fieldPointer(at);
+  Term c, x, y;
+  if (t.split(at, c, x, y)) { // one of two constant pointers
+    if (int pick = side(c); pick >= 0)
+      return readByte(st, pick ? x : y, withProvenance);
+    State::Cell a = readByte(st, x, withProvenance), b = readByte(st, y, withProvenance);
+    return {t.ite(c, a.data, b.data), withProvenance ? t.ite(c, a.prov, b.prov) : Term()};
   }
-  return memo.lookup(root.id());
+  if (std::optional<Key> k = key(at))
+    if (const State::Cell *c = st.known.find(*k))
+      return *c;
+  return readArrays(st, at, withProvenance);
 }
 
-void Memory::writeByte(State &st, Term root, const State::Cell &rootCell) {
-  SmallVector<std::pair<Term, State::Cell>, 16> work{{root, rootCell}};
-  while (!work.empty()) {
-    auto [at, c] = work.pop_back_val();
-    at = fieldPointer(at);
-    Term cond, x, y;
-    if (t.split(at, cond, x, y)) { // each side keeps its old byte unless chosen
-      if (int pick = side(cond); pick >= 0) {
-        work.push_back({pick ? x : y, c});
-        continue;
-      }
-      State::Cell a = readByte(st, x), b = readByte(st, y);
-      work.push_back({y, {t.ite(cond, b.data, c.data), t.ite(cond, b.prov, c.prov)}});
-      work.push_back({x, {t.ite(cond, c.data, a.data), t.ite(cond, c.prov, a.prov)}});
-      continue;
+void Memory::writeByte(State &st, Term at, const State::Cell &c) {
+  at = fieldPointer(at);
+  Term cond, x, y;
+  if (t.split(at, cond, x, y)) { // each side keeps its old byte unless chosen
+    if (int pick = side(cond); pick >= 0) {
+      writeByte(st, pick ? x : y, c);
+      return;
     }
-    std::optional<Key> k = key(at);
-    if (!k) {
-      // The shared arrays take every write that may miss the separate
-      // objects; reads of a separate object never look there.
-      // A field array's own arrays are not what its fields read.
-      Term objTerm = object(at);
-      if (const APInt *obj = t.constant(objTerm)) {
-        if (fieldStorage.count(obj->getZExtValue()))
-          throw Unsupported("field array write with an unresolved offset");
-        storeArrays(st, obj->getZExtValue(), at, c);
-        continue;
-      }
-      bool shared = false;
-      for (uint64_t o : candidates(at)) {
-        const State::Cell *own = st.separate.find({o, 0});
-        if (!own) {
-          shared = true;
-          continue;
-        }
-        Term is = t.eq(objTerm, t.bv(o, ObjBits));
-        if (t.isFalse(is))
-          continue;
-        if (fieldStorage.count(o))
-          throw Unsupported("field array write with an unresolved offset");
-        State::Cell stored = storeOwn(o, *own, at, c);
-        st.separate.set({o, 0}, {t.ite(is, stored.data, own->data),
-                                 t.ite(is, stored.prov, own->prov)});
-      }
-      if (shared) {
-        st.data = t.store(st.data, at, c.data);
-        st.prov = t.store(st.prov, at, c.prov);
-      }
-      continue;
-    }
-    st.known.set(*k, c);
-    trimKnown(st);
+    State::Cell a = readByte(st, x), b = readByte(st, y);
+    writeByte(st, x, {t.ite(cond, c.data, a.data), t.ite(cond, c.prov, a.prov)});
+    writeByte(st, y, {t.ite(cond, b.data, c.data), t.ite(cond, b.prov, c.prov)});
+    return;
   }
+  std::optional<Key> k = key(at);
+  if (!k) {
+    // The shared arrays take every write that may miss the separate
+    // objects; reads of a separate object never look there.
+    // A field array's own arrays are not what its fields read.
+    Term objTerm = object(at);
+    if (const APInt *obj = t.constant(objTerm)) {
+      if (fieldStorage.count(obj->getZExtValue()))
+        throw Unsupported("field array write with an unresolved offset");
+      storeArrays(st, obj->getZExtValue(), at, c);
+      return;
+    }
+    bool shared = false;
+    for (uint64_t o : candidates(at)) {
+      const State::Cell *own = st.separate.find({o, 0});
+      if (!own) {
+        shared = true;
+        continue;
+      }
+      Term is = t.eq(objTerm, t.bv(o, ObjBits));
+      if (t.isFalse(is))
+        continue;
+      if (fieldStorage.count(o))
+        throw Unsupported("field array write with an unresolved offset");
+      State::Cell stored = storeOwn(o, *own, at, c);
+      st.separate.set({o, 0}, {t.ite(is, stored.data, own->data),
+                               t.ite(is, stored.prov, own->prov)});
+    }
+    if (shared) {
+      st.data = t.store(st.data, at, c.data);
+      st.prov = t.store(st.prov, at, c.prov);
+    }
+    return;
+  }
+  st.known.set(*k, c);
+  trimKnown(st);
 }
 
 State Memory::ite(Term c, const State &a0, const State &b0) {
@@ -1853,23 +1789,19 @@ void Memory::fill(State &st, Term p, Term byte) {
   fill(st, key(p)->first, byte);
 }
 
-void Memory::fill(State &st, uint64_t rootObj, Term byte) {
-  SmallVector<uint64_t, 4> work{rootObj};
-  while (!work.empty()) {
-    uint64_t o = work.pop_back_val();
-    if (trackInit)
-      markInitialisedObject(st, o);
-    if (auto it = fieldStorage.find(o); it != fieldStorage.end())
-      for (const FieldStorage &field : it->second.fields)
-        work.push_back(field.object);
-    st.known.eraseObject(o); // every byte is overwritten, so its known bytes are stale
-    unsigned shift = shifts.lookup(o);
-    SMTSortRef index = owned.count(o) ? s.mkBVSort(ptrBits - shift) : pointerSort();
-    Term elem = byte, prov = t.bv(IntProvenance, ObjBits);
-    for (unsigned j = 1; j < 1u << shift; ++j)
-      elem = t.concat(byte, elem);
-    st.separate.set({o, 0}, {t.constArray(index, elem), shift ? prov : t.constArray(index, prov)});
-  }
+void Memory::fill(State &st, uint64_t o, Term byte) {
+  if (trackInit)
+    markInitialisedObject(st, o);
+  if (auto it = fieldStorage.find(o); it != fieldStorage.end())
+    for (const FieldStorage &field : it->second.fields)
+      fill(st, field.object, byte);
+  st.known.eraseObject(o); // every byte is overwritten, so its known bytes are stale
+  unsigned shift = shifts.lookup(o);
+  SMTSortRef index = owned.count(o) ? s.mkBVSort(ptrBits - shift) : pointerSort();
+  Term elem = byte, prov = t.bv(IntProvenance, ObjBits);
+  for (unsigned j = 1; j < 1u << shift; ++j)
+    elem = t.concat(byte, elem);
+  st.separate.set({o, 0}, {t.constArray(index, elem), shift ? prov : t.constArray(index, prov)});
 }
 
 bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *name,
@@ -2171,114 +2103,84 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   }
 }
 
-void Memory::havocWith(State &st, Term rootPtr, std::optional<uint64_t> n, Term prov,
+void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
                        bool constants) {
-  auto havocLeafObj = [&](State &dst, Term p, uint64_t o) {
-    std::optional<Key> k = key(p);
-    // Null writes nothing; any other pointer with object 0 is into the memory
-    // outside the program, which the call may write as a whole.
-    if (o >= objects.size() || (o == 0 && k && k->second == 0) ||
-        (objects[o].constant && !constants))
-      return;
-    const APInt *size = t.constant(objects[o].size);
-    if (n && !(k && k->second == 0 && size && *size == *n)) { // part of the object
-      if (trackInit)
-        writeInitRange(dst, p, *n, t.boolean(true));
-      if (havocRange(dst, o, p, *n))
-        return;
-      if (*n > MaxBytes)
-        throw Unsupported("nondet contents for " + std::to_string(*n) + " bytes");
-      prepare(dst, p);
-      for (uint64_t i = 0; i < *n; ++i)
-        writeByte(dst, bytePtr(p, i), {t.symbol("havoc#" + std::to_string(fresh++), s.mkBVSort(8)),
-                                       t.bv(IntProvenance, ObjBits)});
+  Term c, x, y;
+  if (n && t.split(p, c, x, y)) {
+    if (int pick = side(c); pick >= 0) {
+      havocWith(st, pick ? x : y, n, prov, constants);
       return;
     }
-    havocObject(dst, o, prov);
-  };
-
-  struct SplitFrame {
-    Term cond, y;
-    State saved, yes;
-    bool second;
-  };
-  SmallVector<SplitFrame, 8> stack;
-  Term p = rootPtr;
-  for (;;) {
-    Term c, x, y;
-    if (n && t.split(p, c, x, y)) {
-      if (int pick = side(c); pick >= 0) {
-        p = pick ? x : y;
-        continue;
-      }
-      stack.push_back({c, y, st, {}, false});
-      p = x;
-      continue;
-    }
-    const APInt *obj = t.constant(object(p));
-    if (!obj) { // each object p may point into, where it does
-      Term objTerm = object(p);
-      for (uint64_t o : candidates(p)) {
-        if (o >= objects.size() || (objects[o].constant && !constants))
-          continue;
-        Term cond = t.eq(objTerm, t.bv(o, ObjBits));
-        if (o == 0)
-          cond = t.land(cond, t.lnot(isNull(p)));
-        if (t.isFalse(cond))
-          continue;
-        if (t.isTrue(cond)) {
-          if (!n)
-            havocObject(st, o, prov);
-          else
-            havocLeafObj(st, ptr(t.bv(o, ObjBits), offset(p)), o);
-          break;
-        }
-        State a = st;
-        if (!n)
-          havocObject(a, o, prov);
-        else
-          havocLeafObj(a, ptr(t.bv(o, ObjBits), offset(p)), o);
-        st = ite(cond, a, st);
-      }
-    } else {
-      havocLeafObj(st, p, obj->getZExtValue());
-    }
-    bool resume = false;
-    while (!stack.empty()) {
-      SplitFrame &f = stack.back();
-      if (!f.second) {
-        f.yes = std::move(st);
-        st = std::move(f.saved);
-        f.second = true;
-        p = f.y;
-        resume = true;
-        break;
-      }
-      st = ite(f.cond, f.yes, st);
-      stack.pop_back();
-    }
-    if (!resume)
-      return;
+    State a = st, b = st;
+    havocWith(a, x, n, prov, constants);
+    havocWith(b, y, n, prov, constants);
+    st = ite(c, a, b);
+    return;
   }
+  const APInt *obj = t.constant(object(p));
+  if (!obj) { // each object p may point into, where it does
+    Term objTerm = object(p);
+    for (uint64_t o : candidates(p)) {
+      if (o >= objects.size() || (objects[o].constant && !constants))
+        continue;
+      Term cond = t.eq(objTerm, t.bv(o, ObjBits));
+      if (o == 0)
+        cond = t.land(cond, t.lnot(isNull(p)));
+      if (t.isFalse(cond))
+        continue;
+      if (t.isTrue(cond)) {
+        if (!n)
+          havocObject(st, o, prov);
+        else
+          havocWith(st, ptr(t.bv(o, ObjBits), offset(p)), n, prov, constants);
+        return;
+      }
+      State a = st;
+      if (!n)
+        havocObject(a, o, prov);
+      else
+        havocWith(a, ptr(t.bv(o, ObjBits), offset(p)), n, prov, constants);
+      st = ite(cond, a, st);
+    }
+    return;
+  }
+  uint64_t o = obj->getZExtValue();
+  std::optional<Key> k = key(p);
+  // Null writes nothing; any other pointer with object 0 is into the memory
+  // outside the program, which the call may write as a whole.
+  if (o >= objects.size() || (o == 0 && k && k->second == 0) ||
+      (objects[o].constant && !constants))
+    return;
+  const APInt *size = t.constant(objects[o].size);
+  if (n && !(k && k->second == 0 && size && *size == *n)) { // part of the object
+    if (trackInit)
+      writeInitRange(st, p, *n, t.boolean(true));
+    if (havocRange(st, o, p, *n))
+      return;
+    if (*n > MaxBytes)
+      throw Unsupported("nondet contents for " + std::to_string(*n) + " bytes");
+    prepare(st, p);
+    for (uint64_t i = 0; i < *n; ++i)
+      writeByte(st, bytePtr(p, i), {t.symbol("havoc#" + std::to_string(fresh++), s.mkBVSort(8)),
+                                     t.bv(IntProvenance, ObjBits)});
+    return;
+  }
+  havocObject(st, o, prov);
 }
 
-void Memory::havocObject(State &st, uint64_t rootObj, Term prov) {
-  SmallVector<uint64_t, 4> work{rootObj};
-  while (!work.empty()) {
-    uint64_t o = work.pop_back_val();
-    if (trackInit)
-      markInitialisedObject(st, o);
-    if (auto it = fieldStorage.find(o); it != fieldStorage.end())
-      for (const FieldStorage &field : it->second.fields)
-        work.push_back(field.object);
-    unsigned shift = shifts.lookup(o); // an object of elements, as in fillObject
-    SMTSortRef index = owned.count(o) ? s.mkBVSort(ptrBits - shift) : pointerSort();
-    std::string id = std::to_string(fresh++);
-    st.known.eraseObject(o);
-    // An object of elements holds no pointer.
-    st.separate.set({o, 0}, {t.symbol("havoc#" + id, s.mkArraySort(index, s.mkBVSort(8 << shift))),
-                             shift ? t.bv(IntProvenance, ObjBits) : t.constArray(index, prov)});
-  }
+void Memory::havocObject(State &st, uint64_t o, Term prov) {
+  if (trackInit)
+    markInitialisedObject(st, o);
+  if (auto it = fieldStorage.find(o); it != fieldStorage.end())
+    for (const FieldStorage &field : it->second.fields)
+      havocObject(st, field.object, prov);
+  unsigned shift = shifts.lookup(o); // an object of elements, as in fillObject
+  SMTSortRef index = owned.count(o) ? s.mkBVSort(ptrBits - shift) : pointerSort();
+  std::string id = std::to_string(fresh++);
+  st.known.eraseObject(o);
+  // An object of elements holds no pointer.
+  st.separate.set({o, 0}, {t.symbol("havoc#" + id, s.mkArraySort(index, s.mkBVSort(8 << shift))),
+                           shift ? t.bv(IntProvenance, ObjBits) : t.constArray(index, prov)});
 }
 
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st) {
@@ -2420,9 +2322,9 @@ void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
     writeByte(st, bytePtr(p, i), {byte, prov});
 }
 
-bool Memory::copyArray(State &st, Term rootDst, Term src, uint64_t n, bool backing) {
+bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) {
   if (!backing)
-    for (Term p : {rootDst, src})
+    for (Term p : {dst, src})
       for (uint64_t o : candidates(p))
         if (fieldStorage.count(o))
           return false;
@@ -2431,292 +2333,252 @@ bool Memory::copyArray(State &st, Term rootDst, Term src, uint64_t n, bool backi
     return false;
   if (ptrBits < 64 && n >= (uint64_t(1) << ptrBits))
     return false;
-  {
-    Term c, x, y;
-    if (t.split(src, c, x, y)) {
-      if (int pick = side(c); pick >= 0)
-        src = pick ? x : y;
+  Term c, x, y;
+  if (t.split(dst, c, x, y)) {
+    int pick = side(c);
+    if (pick >= 0)
+      return copyArray(st, pick ? x : y, src, n);
+    State a = st, b = st;
+    if (!copyArray(a, x, src, n) || !copyArray(b, y, src, n))
+      return false;
+    st = ite(c, a, b);
+    return true;
+  }
+  if (t.split(src, c, x, y)) {
+    if (int pick = side(c); pick >= 0)
+      src = pick ? x : y;
+  }
+  const APInt *dstObjId = t.constant(object(dst));
+  if (!dstObjId || dstObjId->isZero() || dstObjId->uge(objects.size()))
+    return false;
+  uint64_t dstObj = dstObjId->getZExtValue();
+  // Objects already backed by their own array benefit from a lambda copy well
+  // below MinSeparate (e.g. memmove on a 1000-byte array inside a loop).
+  if (n < MinSeparate && !owned.count(dstObj) && !st.separate.find({dstObj, 0}))
+    return false;
+
+  // Flush all objects src may point into so their arrays are up to date.
+  std::vector<uint64_t> srcObjs = candidates(src);
+  for (uint64_t o : srcObjs)
+    flush(st, o);
+
+  Term dstOff = offset(dst);
+  const APInt *dstOffC = t.constant(dstOff);
+  const APInt *dstSize = t.constant(objects[dstObj].size);
+  bool wholeDst = dstOffC && dstOffC->isZero() && dstSize && *dstSize == n;
+  Term intProv = t.bv(IntProvenance, ObjBits);
+
+  // Fast path 1: whole-object copy between two owned objects with matching
+  // element width reuses src's arrays directly.
+  if (wholeDst && owned.count(dstObj)) {
+    if (const APInt *srcObjId = t.constant(object(src))) {
+      uint64_t srcObj = srcObjId->getZExtValue();
+      const APInt *srcOffC = t.constant(offset(src));
+      if (srcOffC && srcOffC->isZero() && owned.count(srcObj) &&
+          shifts.lookup(dstObj) == shifts.lookup(srcObj)) {
+        if (const State::Cell *srcOwn = st.separate.find({srcObj, 0})) {
+          st.known.eraseObject(dstObj);
+          st.separate.set({dstObj, 0}, *srcOwn);
+          return true;
+        }
+      }
     }
   }
-  auto copyLeaf = [&](State &st, Term dst) -> bool {
-    const APInt *dstObjId = t.constant(object(dst));
-    if (!dstObjId || dstObjId->isZero() || dstObjId->uge(objects.size()))
-      return false;
-    uint64_t dstObj = dstObjId->getZExtValue();
-    // Objects already backed by their own array benefit from a lambda copy well
-    // below MinSeparate (e.g. memmove on a 1000-byte array inside a loop).
-    if (n < MinSeparate && !owned.count(dstObj) && !st.separate.find({dstObj, 0}))
-      return false;
 
-    // Flush all objects src may point into so their arrays are up to date.
-    std::vector<uint64_t> srcObjs = candidates(src);
-    for (uint64_t o : srcObjs)
-      flush(st, o);
+  unsigned shift = shifts.lookup(dstObj);
+  unsigned elemBytes = 1u << shift;
 
-    Term dstOff = offset(dst);
-    const APInt *dstOffC = t.constant(dstOff);
-    const APInt *dstSize = t.constant(objects[dstObj].size);
-    bool wholeDst = dstOffC && dstOffC->isZero() && dstSize && *dstSize == n;
-    Term intProv = t.bv(IntProvenance, ObjBits);
-
-    // Fast path 1: whole-object copy between two owned objects with matching
-    // element width reuses src's arrays directly.
-    if (wholeDst && owned.count(dstObj)) {
-      if (const APInt *srcObjId = t.constant(object(src))) {
-        uint64_t srcObj = srcObjId->getZExtValue();
-        const APInt *srcOffC = t.constant(offset(src));
-        if (srcOffC && srcOffC->isZero() && owned.count(srcObj) &&
-            shifts.lookup(dstObj) == shifts.lookup(srcObj)) {
-          if (const State::Cell *srcOwn = st.separate.find({srcObj, 0})) {
-            st.known.eraseObject(dstObj);
-            st.separate.set({dstObj, 0}, *srcOwn);
-            return true;
-          }
-        }
-      }
-    }
-
-    unsigned shift = shifts.lookup(dstObj);
-    unsigned elemBytes = 1u << shift;
-
-    // Fast path 2: whole-object copy from a constant-filled object becomes a
-    // constant-array fill of dst.
-    if (wholeDst && srcObjs.size() == 1) {
-      if (const State::Cell *srcOwn = st.separate.find({srcObjs[0], 0})) {
-        unsigned srcShift = shifts.lookup(srcObjs[0]);
-        if (!srcShift) {
-          if (Term fillByte = t.filledWith(srcOwn->data);
-              fillByte && t.filledWith(srcOwn->prov) == intProv) {
-            fill(st, dstObj, fillByte);
-            return true;
-          }
-        } else if (srcShift == shift) {
-          if (Term fillElem = t.filledWith(srcOwn->data)) {
-            st.known.eraseObject(dstObj);
-            st.separate.set({dstObj, 0},
-                            {t.constArray(s.mkBVSort(ptrBits - shift), fillElem), intProv});
-            return true;
-          }
-        }
-      }
-    }
-
-    // An element-width destination array requires element-aligned offset and
-    // length; unaligned copies fall back to byte-by-byte.
-    if (shift && ((n & (elemBytes - 1)) != 0 ||
-                  !t.isTrue(t.eq(t.extract(dstOff, shift - 1, 0), t.bv(0, shift)))))
-      return false;
-
-    // For a partial copy, dstObj's bytes outside [dstOff, dstOff + n) must be in
-    // its arrays before wrapping them in a lambda. For a whole-object copy, all
-    // known bytes of dstObj are overwritten (and if dstObj was in srcObjs, it
-    // was already flushed above).
-    if (wholeDst)
-      st.known.eraseObject(dstObj);
-    else
-      flush(st, dstObj);
-
-    // Snapshot the pre-copy state for reading src, which preserves memmove
-    // overlap semantics when dstObj == srcObj.
-    State srcState = st;
-    srcState.known.clear();
-
-    const State::Cell *own = st.separate.find({dstObj, 0});
-    State::Cell below = own ? *own : State::Cell{st.data, st.prov};
-    bool byOffset = owned.count(dstObj);
-    SMTSortRef indexSort = byOffset ? s.mkBVSort(ptrBits - shift) : pointerSort();
-    Term dstObjTerm = t.bv(dstObj, ObjBits);
-
-    auto offsetOf = [=, this](const Term &j) {
-      return !byOffset ? offset(j) : shift ? t.concat(j, t.bv(0, shift)) : j;
-    };
-
-    // True when j is definitely outside the copied range [dstOff, dstOff + n),
-    // so select forwards straight to below without instantiating the lambda.
-    std::function<bool(const Term &)> misses;
-    if (!wholeDst) {
-      misses = [=, this](const Term &j) {
-        if (!byOffset && t.isFalse(t.eq(object(j), dstObjTerm)))
+  // Fast path 2: whole-object copy from a constant-filled object becomes a
+  // constant-array fill of dst.
+  if (wholeDst && srcObjs.size() == 1) {
+    if (const State::Cell *srcOwn = st.separate.find({srcObjs[0], 0})) {
+      unsigned srcShift = shifts.lookup(srcObjs[0]);
+      if (!srcShift) {
+        if (Term fillByte = t.filledWith(srcOwn->data);
+            fillByte && t.filledWith(srcOwn->prov) == intProv) {
+          fill(st, dstObj, fillByte);
           return true;
-        if (!dstOffC)
-          return false;
-        std::optional<encode::Terms::Range> v = t.range(offsetOf(j));
-        if (!v)
-          return false;
-        using U = unsigned __int128;
-        U lo = dstOffC->getZExtValue(), end = lo + U(n);
-        return end <= (U(1) << ptrBits) && (v->hi < lo || v->lo >= end);
-      };
+        }
+      } else if (srcShift == shift) {
+        if (Term fillElem = t.filledWith(srcOwn->data)) {
+          st.known.eraseObject(dstObj);
+          st.separate.set({dstObj, 0},
+                          {t.constArray(s.mkBVSort(ptrBits - shift), fillElem), intProv});
+          return true;
+        }
+      }
     }
+  }
 
-    // When dst is an element array and src is a single owned element array of
-    // the same width at an aligned offset, read elements directly with one select.
-    const State::Cell *directSrc = nullptr;
-    uint64_t directSrcObj = 0;
-    if (shift && srcObjs.size() == 1 && shifts.lookup(srcObjs[0]) == shift &&
-        t.isTrue(t.eq(t.extract(offset(src), shift - 1, 0), t.bv(0, shift)))) {
-      directSrcObj = srcObjs[0];
-      directSrc = srcState.separate.find({directSrcObj, 0});
-    }
-    Term directSrcData = directSrc ? directSrc->data : Term();
+  // An element-width destination array requires element-aligned offset and
+  // length; unaligned copies fall back to byte-by-byte.
+  if (shift && ((n & (elemBytes - 1)) != 0 ||
+                !t.isTrue(t.eq(t.extract(dstOff, shift - 1, 0), t.bv(0, shift)))))
+    return false;
 
-    Term len = t.bv(n, ptrBits);
-    auto inRange = [=, this](const Term &j) -> std::pair<Term, Term> {
-      Term off = offsetOf(j);
-      Term d = t.sub(off, dstOff);
-      if (wholeDst)
-        return {t.boolean(true), d};
-      return {t.ult(d, len), d};
+  // For a partial copy, dstObj's bytes outside [dstOff, dstOff + n) must be in
+  // its arrays before wrapping them in a lambda. For a whole-object copy, all
+  // known bytes of dstObj are overwritten (and if dstObj was in srcObjs, it
+  // was already flushed above).
+  if (wholeDst)
+    st.known.eraseObject(dstObj);
+  else
+    flush(st, dstObj);
+
+  // Snapshot the pre-copy state for reading src, which preserves memmove
+  // overlap semantics when dstObj == srcObj.
+  State srcState = st;
+  srcState.known.clear();
+
+  const State::Cell *own = st.separate.find({dstObj, 0});
+  State::Cell below = own ? *own : State::Cell{st.data, st.prov};
+  bool byOffset = owned.count(dstObj);
+  SMTSortRef indexSort = byOffset ? s.mkBVSort(ptrBits - shift) : pointerSort();
+  Term dstObjTerm = t.bv(dstObj, ObjBits);
+
+  auto offsetOf = [=, this](const Term &j) {
+    return !byOffset ? offset(j) : shift ? t.concat(j, t.bv(0, shift)) : j;
+  };
+
+  // True when j is definitely outside the copied range [dstOff, dstOff + n),
+  // so select forwards straight to below without instantiating the lambda.
+  std::function<bool(const Term &)> misses;
+  if (!wholeDst) {
+    misses = [=, this](const Term &j) {
+      if (!byOffset && t.isFalse(t.eq(object(j), dstObjTerm)))
+        return true;
+      if (!dstOffC)
+        return false;
+      std::optional<encode::Terms::Range> v = t.range(offsetOf(j));
+      if (!v)
+        return false;
+      using U = unsigned __int128;
+      U lo = dstOffC->getZExtValue(), end = lo + U(n);
+      return end <= (U(1) << ptrBits) && (v->hi < lo || v->lo >= end);
     };
+  }
 
-    std::string id = std::to_string(fresh++);
-    Term newData = t.lambda(
-        s.mkArraySort(indexSort, s.mkBVSort(8u << shift)), "copy#" + id,
+  // When dst is an element array and src is a single owned element array of
+  // the same width at an aligned offset, read elements directly with one select.
+  const State::Cell *directSrc = nullptr;
+  uint64_t directSrcObj = 0;
+  if (shift && srcObjs.size() == 1 && shifts.lookup(srcObjs[0]) == shift &&
+      t.isTrue(t.eq(t.extract(offset(src), shift - 1, 0), t.bv(0, shift)))) {
+    directSrcObj = srcObjs[0];
+    directSrc = srcState.separate.find({directSrcObj, 0});
+  }
+  Term directSrcData = directSrc ? directSrc->data : Term();
+
+  Term len = t.bv(n, ptrBits);
+  auto inRange = [=, this](const Term &j) -> std::pair<Term, Term> {
+    Term off = offsetOf(j);
+    Term d = t.sub(off, dstOff);
+    if (wholeDst)
+      return {t.boolean(true), d};
+    return {t.ult(d, len), d};
+  };
+
+  std::string id = std::to_string(fresh++);
+  Term newData = t.lambda(
+      s.mkArraySort(indexSort, s.mkBVSort(8u << shift)), "copy#" + id,
+      [=, this](const Term &j) {
+        auto [in, d] = inRange(j);
+        if (t.isFalse(in))
+          return t.select(below.data, j);
+        Term srcAt = advance(src, d);
+        Term srcVal;
+        if (directSrcData) {
+          srcVal = t.select(directSrcData, index(directSrcObj, srcAt));
+        } else {
+          srcVal = readArrays(srcState, srcAt, false).data;
+          for (unsigned b = 1; b < elemBytes; ++b)
+            srcVal = t.concat(readArrays(srcState, bytePtr(srcAt, b), false).data, srcVal);
+        }
+        return t.isTrue(in) ? srcVal : t.ite(in, srcVal, t.select(below.data, j));
+      },
+      wholeDst ? Term() : below.data, misses);
+
+  if (shift) {
+    st.separate.set({dstObj, 0}, {newData, intProv});
+    return true;
+  }
+
+  // If no src candidate can hold a pointer and below.prov holds none (or is
+  // overwritten whole), the destination's provenance stays a constant array.
+  llvm::SmallVector<ProvEdge, 2> provEdges;
+  bool srcHasPointers = false;
+  for (uint64_t o : srcObjs) {
+    if (shifts.count(o))
+      continue;
+    const State::Cell *so = srcState.separate.find({o, 0});
+    Term arr = so ? so->prov : srcState.prov;
+    if (t.filledWith(arr) == intProv)
+      continue;
+    srcHasPointers = true;
+    provEdges.push_back({arr, o, so && owned.count(o)});
+  }
+
+  Term newProv;
+  if (!srcHasPointers && (wholeDst || t.filledWith(below.prov) == intProv)) {
+    newProv = t.constArray(indexSort, intProv);
+  } else {
+    newProv = t.lambda(
+        s.mkArraySort(indexSort, s.mkBVSort(ObjBits)), "copy_provenance#" + id,
         [=, this](const Term &j) {
           auto [in, d] = inRange(j);
           if (t.isFalse(in))
-            return t.select(below.data, j);
-          Term srcAt = advance(src, d);
-          Term srcVal;
-          if (directSrcData) {
-            srcVal = t.select(directSrcData, index(directSrcObj, srcAt));
-          } else {
-            srcVal = readArrays(srcState, srcAt, false).data;
-            for (unsigned b = 1; b < elemBytes; ++b)
-              srcVal = t.concat(readArrays(srcState, bytePtr(srcAt, b), false).data, srcVal);
-          }
-          return t.isTrue(in) ? srcVal : t.ite(in, srcVal, t.select(below.data, j));
+            return t.select(below.prov, j);
+          Term srcProv = srcHasPointers ? readArrays(srcState, advance(src, d)).prov : intProv;
+          return t.isTrue(in) ? srcProv : t.ite(in, srcProv, t.select(below.prov, j));
         },
-        wholeDst ? Term() : below.data, misses);
-
-    if (shift) {
-      st.separate.set({dstObj, 0}, {newData, intProv});
-      return true;
-    }
-
-    // If no src candidate can hold a pointer and below.prov holds none (or is
-    // overwritten whole), the destination's provenance stays a constant array.
-    llvm::SmallVector<ProvEdge, 2> provEdges;
-    bool srcHasPointers = false;
-    for (uint64_t o : srcObjs) {
-      if (shifts.count(o))
-        continue;
-      const State::Cell *so = srcState.separate.find({o, 0});
-      Term arr = so ? so->prov : srcState.prov;
-      if (t.filledWith(arr) == intProv)
-        continue;
-      srcHasPointers = true;
-      provEdges.push_back({arr, o, so && owned.count(o)});
-    }
-
-    Term newProv;
-    if (!srcHasPointers && (wholeDst || t.filledWith(below.prov) == intProv)) {
-      newProv = t.constArray(indexSort, intProv);
-    } else {
-      newProv = t.lambda(
-          s.mkArraySort(indexSort, s.mkBVSort(ObjBits)), "copy_provenance#" + id,
-          [=, this](const Term &j) {
-            auto [in, d] = inRange(j);
-            if (t.isFalse(in))
-              return t.select(below.prov, j);
-            Term srcProv = srcHasPointers ? readArrays(srcState, advance(src, d)).prov : intProv;
-            return t.isTrue(in) ? srcProv : t.ite(in, srcProv, t.select(below.prov, j));
-          },
-          wholeDst ? Term() : below.prov, misses);
-      if (!wholeDst)
-        provEdges.push_back({below.prov, std::nullopt, byOffset});
-      provBelow[newProv.id()] = {newProv, std::move(provEdges)};
-    }
-
-    st.separate.set({dstObj, 0}, {newData, newProv});
-    return true;
-  };
-
-  struct SplitFrame {
-    Term cond, y;
-    State saved, yes;
-    bool second;
-  };
-  SmallVector<SplitFrame, 8> stack;
-  State workSt = st;
-  Term dst = rootDst;
-  for (;;) {
-    Term c, x, y;
-    if (t.split(dst, c, x, y)) {
-      int pick = side(c);
-      if (pick >= 0) {
-        dst = pick ? x : y;
-        continue;
-      }
-      stack.push_back({c, y, workSt, {}, false});
-      dst = x;
-      continue;
-    }
-    if (!copyLeaf(workSt, dst))
-      return false;
-    bool resume = false;
-    while (!stack.empty()) {
-      SplitFrame &f = stack.back();
-      if (!f.second) {
-        f.yes = std::move(workSt);
-        workSt = std::move(f.saved);
-        f.second = true;
-        dst = f.y;
-        resume = true;
-        break;
-      }
-      workSt = ite(f.cond, f.yes, workSt);
-      stack.pop_back();
-    }
-    if (!resume) {
-      st = std::move(workSt);
-      return true;
-    }
+        wholeDst ? Term() : below.prov, misses);
+    if (!wholeDst)
+      provEdges.push_back({below.prov, std::nullopt, byOffset});
+    provBelow[newProv.id()] = {newProv, std::move(provEdges)};
   }
+
+  st.separate.set({dstObj, 0}, {newData, newProv});
+  return true;
 }
 
-void Memory::copy(State &st, Term rootDst, Term rootSrc, uint64_t rootN) {
-  SmallVector<std::tuple<Term, Term, uint64_t>, 4> work{{rootDst, rootSrc, rootN}};
-  while (!work.empty()) {
-    auto [dst, src, n] = work.pop_back_val();
-    if (!n || dst == src)
-      continue;
-    if (trackInit)
-      copyInitBytes(st, dst, src, n);
-    auto d = key(dst), s = key(src);
-    if (d && s && d->second == 0 && s->second == 0) {
-      auto to = fieldStorage.find(d->first), from = fieldStorage.find(s->first);
-      if (to != fieldStorage.end() && from != fieldStorage.end() &&
-          to->second.shift == from->second.shift &&
-          to->second.fields.size() == from->second.fields.size()) {
-        const APInt *ds = t.constant(objects[d->first].size);
-        const APInt *ss = t.constant(objects[s->first].size);
-        std::vector<std::pair<FieldStorage, FieldStorage>> pairs;
-        if (ds && ss && *ds == n && *ss == n)
-          for (const auto &a : to->second.fields)
-            for (const auto &b : from->second.fields)
-              if (a.field.offset == b.field.offset && a.field.bytes == b.field.bytes)
-                pairs.emplace_back(a, b);
-        if (pairs.size() == to->second.fields.size()) {
-          for (const auto &[a, b] : reverse(pairs))
-            work.push_back({ptr(t.bv(a.object, ObjBits), t.bv(0, ptrBits)),
-                            ptr(t.bv(b.object, ObjBits), t.bv(0, ptrBits)),
-                            (n >> to->second.shift) * a.field.bytes});
-          // The original backing still preserves padding and unobserved fields.
-          if (copyArray(st, dst, src, n, true))
-            continue;
-        }
+void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
+  if (!n || dst == src)
+    return;
+  if (trackInit)
+    copyInitBytes(st, dst, src, n);
+  auto d = key(dst), s = key(src);
+  if (d && s && d->second == 0 && s->second == 0) {
+    auto to = fieldStorage.find(d->first), from = fieldStorage.find(s->first);
+    if (to != fieldStorage.end() && from != fieldStorage.end() &&
+        to->second.shift == from->second.shift &&
+        to->second.fields.size() == from->second.fields.size()) {
+      const APInt *ds = t.constant(objects[d->first].size);
+      const APInt *ss = t.constant(objects[s->first].size);
+      std::vector<std::pair<FieldStorage, FieldStorage>> pairs;
+      if (ds && ss && *ds == n && *ss == n)
+        for (const auto &a : to->second.fields)
+          for (const auto &b : from->second.fields)
+            if (a.field.offset == b.field.offset && a.field.bytes == b.field.bytes)
+              pairs.emplace_back(a, b);
+      if (pairs.size() == to->second.fields.size()) {
+        for (const auto &[a, b] : pairs)
+          copy(st, ptr(t.bv(a.object, ObjBits), t.bv(0, ptrBits)),
+               ptr(t.bv(b.object, ObjBits), t.bv(0, ptrBits)),
+               (n >> to->second.shift) * a.field.bytes);
+        // The original backing still preserves padding and unobserved fields.
+        if (copyArray(st, dst, src, n, true))
+          return;
       }
     }
-    if (copyArray(st, dst, src, n))
-      continue;
-    if (n > MaxBytes)
-      throw Unsupported("a copy of " + std::to_string(n) + " bytes");
-    // Read everything first, so overlapping ranges copy as memmove does.
-    prepare(st, src);
-    prepare(st, dst);
-    writeBytes(st, dst, readBytes(st, src, n));
   }
+  if (copyArray(st, dst, src, n))
+    return;
+  if (n > MaxBytes)
+    throw Unsupported("a copy of " + std::to_string(n) + " bytes");
+  // Read everything first, so overlapping ranges copy as memmove does.
+  prepare(st, src);
+  prepare(st, dst);
+  writeBytes(st, dst, readBytes(st, src, n));
 }
 
 void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t> bound) {
@@ -2898,20 +2760,13 @@ void Memory::initialise(State &st, const Module &m,
   initialising = false;
 }
 
-bool Memory::hasPadding(Type *root) const {
-  SmallVector<Type *, 8> work{root};
-  while (!work.empty()) {
-    Type *ty = work.pop_back_val();
-    if (auto *st_ = dyn_cast<StructType>(ty)) {
-      if (dl.getStructLayout(st_)->hasPadding())
-        return true;
-      work.append(st_->element_begin(), st_->element_end());
-    } else if (auto *at = dyn_cast<ArrayType>(ty)) {
-      if (dl.getTypeAllocSize(at->getElementType()) != dl.getTypeStoreSize(at->getElementType()))
-        return true;
-      work.push_back(at->getElementType());
-    }
-  }
+bool Memory::hasPadding(Type *ty) const {
+  if (auto *st_ = dyn_cast<StructType>(ty))
+    return dl.getStructLayout(st_)->hasPadding() ||
+           llvm::any_of(st_->elements(), [this](Type *e) { return hasPadding(e); });
+  if (auto *at = dyn_cast<ArrayType>(ty))
+    return hasPadding(at->getElementType()) ||
+           dl.getTypeAllocSize(at->getElementType()) != dl.getTypeStoreSize(at->getElementType());
   return false;
 }
 
@@ -2945,85 +2800,82 @@ static const Constant *splatElement(const Constant *c, uint64_t &count) {
   return c;
 }
 
-void Memory::storeConstant(State &st, Term rootPtr, const Constant *rootConst,
+void Memory::storeConstant(State &st, Term p, const Constant *c,
                            const std::function<Term(const Constant *)> &valueOf) {
-  SmallVector<std::pair<Term, const Constant *>, 16> work{{rootPtr, rootConst}};
-  while (!work.empty()) {
-    auto [p, c] = work.pop_back_val();
-    Type *ty = c->getType();
-    if (isa<UndefValue>(c)) // also poison: leave the contents nondet
-      continue;
-    if (c->isNullValue()) {
-      fillOrSet(st, p, t.bv(0, 8), dl.getTypeStoreSize(ty).getFixedValue());
-      continue;
-    }
-    if (auto *cf = dyn_cast<ConstantFP>(c)) { // memory holds a float's bits
-      store(st, p, t.bv(cf->getValueAPF().bitcastToAPInt()), ty);
-      continue;
-    }
-    if (ty->isIntegerTy() || ty->isPointerTy()) {
-      store(st, p, valueOf(c), ty);
-      continue;
-    }
-    if (auto *st_ = dyn_cast<StructType>(ty)) {
-      const StructLayout *layout = dl.getStructLayout(st_);
-      for (unsigned i = st_->getNumElements(); i-- > 0;)
-        work.push_back({bytePtr(p, layout->getElementOffset(i)), c->getAggregateElement(i)});
-      continue;
-    }
-    if (auto *at = dyn_cast<ArrayType>(ty)) {
-      uint64_t count = 0;
-      if (const Constant *elem = splatElement(c, count)) {
-        if (isa<UndefValue>(elem))
-          continue;
-        if (elem->isNullValue()) {
-          fillOrSet(st, p, t.bv(0, 8), dl.getTypeAllocSize(ty).getFixedValue());
-          continue;
-        }
-        Type *elemTy = elem->getType();
-        uint64_t elemStride = dl.getTypeAllocSize(elemTy);
-        if (elemTy->isIntegerTy() || elemTy->isFloatingPointTy()) {
-          Term bits;
-          if (auto *cf = dyn_cast<ConstantFP>(elem)) {
-            bits = t.bv(cf->getValueAPF().bitcastToAPInt());
-          } else {
-            bits = valueOf(elem);
-            unsigned sb = storeBits(dl, elemTy);
-            if (elemTy->isIntegerTy(1))
-              bits = t.ite(bits, t.bv(1, 8), t.bv(0, 8));
-            else if (bits.width() < sb)
-              bits = t.zext(bits, sb - bits.width());
-          }
-          if (fillElementRange(st, p, bits, elemStride, count))
-            continue;
-        }
-      }
-      uint64_t stride = dl.getTypeAllocSize(at->getElementType());
-      for (uint64_t i = at->getNumElements(); i-- > 0;)
-        work.push_back({bytePtr(p, i * stride), c->getAggregateElement(i)});
-      continue;
-    }
-    // A vector's elements go where the scalarizer's element pointers read
-    // them, one alloc size apart.
-    if (auto *vt = dyn_cast<FixedVectorType>(ty);
-        vt && dl.getTypeSizeInBits(vt->getElementType()) % 8 == 0) {
-      uint64_t stride = dl.getTypeAllocSize(vt->getElementType());
-      for (unsigned i = vt->getNumElements(); i-- > 0;)
-        work.push_back({bytePtr(p, i * stride), c->getAggregateElement(i)});
-      continue;
-    }
-    // A vector of i1 packs its elements, element i in bit i, as store has it.
-    if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
-      Term bits;
-      for (unsigned i = 0; i < vt->getNumElements(); ++i) {
-        Term bit = t.ite(valueOf(c->getAggregateElement(i)), t.bv(1, 1), t.bv(0, 1));
-        bits = bits ? t.concat(bit, bits) : bit;
-      }
-      store(st, p, bits, ty);
-      continue;
-    }
-    throw Unsupported("global initialiser of this type");
+  Type *ty = c->getType();
+  if (isa<UndefValue>(c)) // also poison: leave the contents nondet
+    return;
+  if (c->isNullValue()) {
+    fillOrSet(st, p, t.bv(0, 8), dl.getTypeStoreSize(ty).getFixedValue());
+    return;
   }
+  if (auto *cf = dyn_cast<ConstantFP>(c)) { // memory holds a float's bits
+    store(st, p, t.bv(cf->getValueAPF().bitcastToAPInt()), ty);
+    return;
+  }
+  if (ty->isIntegerTy() || ty->isPointerTy()) {
+    store(st, p, valueOf(c), ty);
+    return;
+  }
+  if (auto *st_ = dyn_cast<StructType>(ty)) {
+    const StructLayout *layout = dl.getStructLayout(st_);
+    for (unsigned i = 0; i < st_->getNumElements(); ++i)
+      storeConstant(st, bytePtr(p, layout->getElementOffset(i)), c->getAggregateElement(i),
+                    valueOf);
+    return;
+  }
+  if (auto *at = dyn_cast<ArrayType>(ty)) {
+    uint64_t count = 0;
+    if (const Constant *elem = splatElement(c, count)) {
+      if (isa<UndefValue>(elem))
+        return;
+      if (elem->isNullValue()) {
+        fillOrSet(st, p, t.bv(0, 8), dl.getTypeAllocSize(ty).getFixedValue());
+        return;
+      }
+      Type *elemTy = elem->getType();
+      uint64_t elemStride = dl.getTypeAllocSize(elemTy);
+      if (elemTy->isIntegerTy() || elemTy->isFloatingPointTy()) {
+        Term bits;
+        if (auto *cf = dyn_cast<ConstantFP>(elem)) {
+          bits = t.bv(cf->getValueAPF().bitcastToAPInt());
+        } else {
+          bits = valueOf(elem);
+          unsigned sb = storeBits(dl, elemTy);
+          if (elemTy->isIntegerTy(1))
+            bits = t.ite(bits, t.bv(1, 8), t.bv(0, 8));
+          else if (bits.width() < sb)
+            bits = t.zext(bits, sb - bits.width());
+        }
+        if (fillElementRange(st, p, bits, elemStride, count))
+          return;
+      }
+    }
+    uint64_t stride = dl.getTypeAllocSize(at->getElementType());
+    for (uint64_t i = 0; i < at->getNumElements(); ++i)
+      storeConstant(st, bytePtr(p, i * stride), c->getAggregateElement(i), valueOf);
+    return;
+  }
+  // A vector's elements go where the scalarizer's element pointers read
+  // them, one alloc size apart.
+  if (auto *vt = dyn_cast<FixedVectorType>(ty);
+      vt && dl.getTypeSizeInBits(vt->getElementType()) % 8 == 0) {
+    uint64_t stride = dl.getTypeAllocSize(vt->getElementType());
+    for (unsigned i = 0; i < vt->getNumElements(); ++i)
+      storeConstant(st, bytePtr(p, i * stride), c->getAggregateElement(i), valueOf);
+    return;
+  }
+  // A vector of i1 packs its elements, element i in bit i, as store has it.
+  if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
+    Term bits;
+    for (unsigned i = 0; i < vt->getNumElements(); ++i) {
+      Term bit = t.ite(valueOf(c->getAggregateElement(i)), t.bv(1, 1), t.bv(0, 1));
+      bits = bits ? t.concat(bit, bits) : bit;
+    }
+    store(st, p, bits, ty);
+    return;
+  }
+  throw Unsupported("global initialiser of this type");
 }
 
 } // namespace vereda::memory
