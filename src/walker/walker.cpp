@@ -540,7 +540,8 @@ private:
   static bool marksOnly(const CallBase *c) {
     const Function *f = c->getCalledFunction();
     return f && (f->getName() == "__vereda_uninitialised" ||
-                 f->getName() == "__vereda_check_access" || f->getIntrinsicID() == Intrinsic::lifetime_start ||
+                 f->getName() == "__vereda_check_access" ||
+                 f->getIntrinsicID() == Intrinsic::lifetime_start ||
                  f->getIntrinsicID() == Intrinsic::lifetime_end);
   }
 
