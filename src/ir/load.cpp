@@ -8,6 +8,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CycleAnalysis.h>
+#include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -214,6 +215,38 @@ static void checkDereferences(Module &m) {
   }
   if (fn->use_empty())
     fn->eraseFromParent();
+}
+
+// A load whose value is unused still reads its object, which must hold its
+// bytes and be alive, but InstCombine erases it. After mem2reg, which
+// leaves the loads of the locals it promotes unused, each such load becomes
+// __vereda_check_access(p, size), on which the walker makes a load's checks
+// and reads nothing. A volatile or atomic load stays, and so does one
+// LLVM knows is inside a live object (a local's field at a constant offset).
+static void checkUnusedLoads(Module &m) {
+  LLVMContext &ctx = m.getContext();
+  const DataLayout &dl = m.getDataLayout();
+  Function *check = nullptr;
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f))) {
+      auto *l = dyn_cast<LoadInst>(&i);
+      if (!l || !l->use_empty() || !l->isSimple() ||
+          isDereferenceablePointer(l->getPointerOperand(), l->getType(), SimplifyQuery(dl, l)))
+        continue;
+      if (!check) {
+        check = cast<Function>(m.getOrInsertFunction("__vereda_check_access", Type::getVoidTy(ctx),
+                                                     PointerType::getUnqual(ctx),
+                                                     Type::getInt64Ty(ctx))
+                                   .getCallee());
+        check->setDoesNotThrow();
+        check->setOnlyAccessesInaccessibleMemory();
+        check->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+      }
+      IRBuilder<> b(l);
+      b.CreateCall(check, {l->getPointerOperand(),
+                           b.getInt64(dl.getTypeStoreSize(l->getType()).getFixedValue())});
+      l->eraseFromParent();
+    }
 }
 
 // After mem2reg, an access to a local where its life may have ended (a
@@ -2525,8 +2558,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
     return std::move(e);
   settleDerefChecks(*module);
-  if (derefCheck)
+  if (derefCheck) {
+    checkUnusedLoads(*module);
     keepExpiredLocals(*module);
+  }
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
   lowerCalls(*module); // before InstCombine, which folds tests of constants
