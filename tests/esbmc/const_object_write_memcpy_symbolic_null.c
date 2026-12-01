@@ -16,6 +16,3 @@ int main()
 // EXPECT: \A(?![\s\S]*FAILED[^\n]*write access to const object)
 // EXPECT: FAILED[^\n]*NULL pointer on DST
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: FAILED[^\n]*NULL pointer on DST
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
