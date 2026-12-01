@@ -222,7 +222,9 @@ static void checkDereferences(Module &m) {
 // would promote it, dropping the markers the walker ends its life by, and
 // with them the expired-local check. A deref check of length 0, which
 // claims nothing, on such an alloca keeps it in memory: SROA does not
-// promote an alloca a call takes. settleDerefChecks erases it after SROA.
+// promote an alloca a call takes. Made before each lifetime.end, it also
+// keeps InstCombine from erasing a start and an end with nothing between
+// them. settleDerefChecks erases it after InstCombine.
 static void keepExpiredLocals(Module &m) {
   Function *check = nullptr;
   for (Function &f : m) {
@@ -271,8 +273,11 @@ static void keepExpiredLocals(Module &m) {
         continue;
       if (!check)
         check = derefCheckFunction(m);
-      IRBuilder<> b(a->getNextNode());
-      b.CreateCall(check, {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)});
+      for (User *u : make_early_inc_range(a->users()))
+        if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->getIntrinsicID() == Intrinsic::lifetime_end) {
+          IRBuilder<> b(ii);
+          b.CreateCall(check, {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)});
+        }
     }
   }
 }
