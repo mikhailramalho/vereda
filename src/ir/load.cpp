@@ -136,12 +136,11 @@ static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt
 // length is 0; the fourth, a kind, picks ESBMC's wording for the null
 // check: 0 an access or memset, 1 and 2 a copy's destination and source,
 // 3 memcmp or bcmp, 4 memchr.
-static void checkDereferences(Module &m) {
+static Function *derefCheckFunction(Module &m) {
   LLVMContext &ctx = m.getContext();
-  auto *ptr = PointerType::getUnqual(ctx);
-  auto *i64 = Type::getInt64Ty(ctx);
-  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), ptr,
-                                               Type::getInt1Ty(ctx), i64, Type::getInt32Ty(ctx));
+  FunctionCallee check =
+      m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), PointerType::getUnqual(ctx),
+                            Type::getInt1Ty(ctx), Type::getInt64Ty(ctx), Type::getInt32Ty(ctx));
   auto *fn = cast<Function>(check.getCallee());
   // Not willreturn: an access to null after it is undefined behaviour, and
   // LLVM removes a call that surely returns before it, as the divisor check
@@ -149,6 +148,14 @@ static void checkDereferences(Module &m) {
   fn->setDoesNotThrow();
   fn->setOnlyAccessesInaccessibleMemory();
   fn->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+  return fn;
+}
+
+static void checkDereferences(Module &m) {
+  LLVMContext &ctx = m.getContext();
+  auto *ptr = PointerType::getUnqual(ctx);
+  auto *i64 = Type::getInt64Ty(ctx);
+  Function *fn = derefCheckFunction(m), *check = fn;
   struct Access {
     Instruction *at;
     Value *p, *length;
@@ -207,6 +214,67 @@ static void checkDereferences(Module &m) {
   }
   if (fn->use_empty())
     fn->eraseFromParent();
+}
+
+// After mem2reg, an access to a local where its life may have ended (a
+// llvm.lifetime.end on some path to it with no lifetime.start after) is
+// often a load or store of the alloca itself, as in p = &a; } *p. SROA
+// would promote it, dropping the markers the walker ends its life by, and
+// with them the expired-local check. A deref check of length 0, which
+// claims nothing, on such an alloca keeps it in memory: SROA does not
+// promote an alloca a call takes. settleDerefChecks erases it after SROA.
+static void keepExpiredLocals(Module &m) {
+  Function *check = nullptr;
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    for (Instruction &i : f.getEntryBlock()) {
+      auto *a = dyn_cast<AllocaInst>(&i);
+      if (!a || none_of(a->users(), [](User *u) {
+            auto *ii = dyn_cast<IntrinsicInst>(u);
+            return ii && ii->getIntrinsicID() == Intrinsic::lifetime_end;
+          }))
+        continue;
+      SmallPtrSet<Instruction *, 8> accesses;
+      SmallVector<Value *, 8> pointers{a};
+      while (!pointers.empty())
+        for (User *u : pointers.pop_back_val()->users())
+          if (isa<GetElementPtrInst>(u))
+            pointers.push_back(u);
+          else if (auto *ui = dyn_cast<Instruction>(u); ui && getLoadStorePointerOperand(ui))
+            accesses.insert(ui);
+      // Whether a's life may have ended where each block starts: a forward
+      // may-analysis, growing to a fixpoint.
+      auto run = [&](BasicBlock *b, bool dead, bool *accessed) {
+        for (Instruction &i : *b) {
+          auto *ii = dyn_cast<IntrinsicInst>(&i);
+          if (ii && ii->isLifetimeStartOrEnd() && ii->getArgOperand(0) == a)
+            dead = ii->getIntrinsicID() == Intrinsic::lifetime_end;
+          else if (dead && accesses.count(&i))
+            *accessed = true;
+        }
+        return dead;
+      };
+      SmallPtrSet<BasicBlock *, 16> deadIn;
+      SmallVector<BasicBlock *, 16> work;
+      for (BasicBlock &b : f)
+        work.push_back(&b);
+      bool accessed = false;
+      while (!work.empty()) {
+        BasicBlock *b = work.pop_back_val();
+        if (run(b, deadIn.contains(b), &accessed))
+          for (BasicBlock *next : successors(b))
+            if (deadIn.insert(next).second)
+              work.push_back(next);
+      }
+      if (!accessed)
+        continue;
+      if (!check)
+        check = derefCheckFunction(m);
+      IRBuilder<> b(a->getNextNode());
+      b.CreateCall(check, {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)});
+    }
+  }
 }
 
 // After mem2reg, a check made on a pointer read from a local
@@ -1554,7 +1622,7 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
       stores.push_back(st);
     else if (auto *ld = dyn_cast<LoadInst>(u); ld && ld->isSimple() && ld->getType() == ty)
       loads.push_back(ld);
-    else
+    else if (auto *ii = dyn_cast<IntrinsicInst>(u); !ii || !ii->isLifetimeStartOrEnd())
       return false;
   }
   return all_of(loads, [&](LoadInst *ld) {
@@ -2452,6 +2520,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
     return std::move(e);
   settleDerefChecks(*module);
+  if (derefCheck)
+    keepExpiredLocals(*module);
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
   lowerCalls(*module); // before InstCombine, which folds tests of constants

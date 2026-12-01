@@ -25,8 +25,9 @@ CLANG_FLAGS = [
     # `extern`, or glibc's gnu_inline) as available_externally, instead of
     # leaving a call to a function with no body. The other flags undo the
     # rest of what -O1 changes in the front end, so that the IR is -O0's
-    # but for llvm.expect, which the binary lowers.
-    "-O1", "-Xclang", "-disable-llvm-passes", "-Xclang", "-disable-lifetime-markers",
+    # but for llvm.expect, which the binary lowers, and the lifetime markers,
+    # which end a local's life where its block or function ends.
+    "-O1", "-Xclang", "-disable-llvm-passes",
     "-fno-strict-aliasing", "-U__OPTIMIZE__", "-D__NO_INLINE__",
     # Optimizing, clang shares one trap per sanitizer check kind in a function,
     # which loses each check's line.

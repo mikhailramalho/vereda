@@ -164,7 +164,8 @@ struct BranchSite {
 inline std::optional<BranchSite> branchSite(const llvm::CondBrInst &br) {
   static const std::pair<llvm::StringRef, bool> blocks[] = {
       {"if.then", true},    {"if.else", false}, {"if.end", false}, {"while.body", true},
-      {"while.end", false}, {"for.body", true}, {"for.end", false}};
+      {"while.end", false}, {"for.body", true}, {"for.end", false},
+      {"for.cond.cleanup", false}}; // the lifetime markers of a for's own variables
   BranchSite site;
   bool isIf = false;
   for (unsigned i = 0; i < 2; ++i)

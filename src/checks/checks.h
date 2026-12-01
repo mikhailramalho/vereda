@@ -14,7 +14,7 @@ namespace vereda::checks {
 
 enum class Property { Assertion, ArithmeticOverflow, Shift, DivisionByZero, CountZero, FloatCastOverflow, Alignment, UninitialisedRead, ArrayBounds,
                       InvalidFree, FreeNonDynamic, FreeOffset, DoubleFree, NullDereference,
-                      UseAfterFree, MemcpyBounds, MemsetBounds, MemcmpBounds, HeapArrayBounds, ObjectBounds, HeapObjectBounds, Unwinding, Recursion };
+                      UseAfterFree, MemcpyBounds, MemsetBounds, MemcmpBounds, HeapArrayBounds, ObjectBounds, HeapObjectBounds, ExpiredPointer, Unwinding, Recursion };
 
 struct Check {
   Property property;
@@ -45,6 +45,7 @@ struct Check {
     case Property::HeapArrayBounds: return "heap-array-bounds-violated";
     case Property::ObjectBounds: return "object-out-of-bounds";
     case Property::HeapObjectBounds: return "heap-object-out-of-bounds";
+    case Property::ExpiredPointer: return "expired-pointer-dereference";
     case Property::InvalidFree: return "invalid-pointer-freed";
     case Property::FreeNonDynamic: return "free-non-dynamic-memory";
     case Property::FreeOffset: return "free-non-zero-offset";

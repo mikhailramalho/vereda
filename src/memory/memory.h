@@ -268,6 +268,11 @@ public:
   encode::Term freed(const State &st, encode::Term p);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
+  // Where p points into a local whose life ended (setLive); locals gets
+  // the locals it may point into.
+  encode::Term expired(const State &st, encode::Term p, std::vector<uint64_t> &locals);
+  // Starts or ends the life of the local p points into (llvm.lifetime).
+  void setLive(State &st, encode::Term p, bool live);
   // Where an access of n bytes at p does not fit in the object p points
   // into: never object 0 (null, or memory outside the program), an object
   // fromAddress made, an unchecked one, or the exposed objects a pointer read
