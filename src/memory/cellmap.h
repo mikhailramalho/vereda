@@ -12,6 +12,7 @@
 #include "encode/terms.h"
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 namespace vereda::memory {
@@ -27,6 +28,14 @@ public:
 
   size_t size() const { return root ? nodeSize(root.get()) : 0; }
   bool same(const Trie &o) const { return root == o.root; }
+  // The lowest object id, without visiting its bytes.
+  std::optional<uint64_t> firstObject() const {
+    const Node *n = root.get();
+    if (!n) return std::nullopt;
+    while (n->isBranch() && n->bitPos >= 64)
+      n = asBranch(n)->left.get();
+    return n->prefixHi;
+  }
   bool hasObject(uint64_t o) const { return objectNode(o) != nullptr; }
   size_t objectSize(uint64_t o) const {
     const Node *n = objectNode(o);

@@ -17,6 +17,8 @@ using Ref = std::map<Key, int>;
 
 static void check(const Map &m, const Ref &r) {
   assert(m.size() == r.size());
+  assert(m.firstObject() == (r.empty() ? std::nullopt :
+                             std::optional<uint64_t>(r.begin()->first.first)));
   for (const auto &[k, v] : r) {
     const int *c = m.find(k);
     assert(c && *c == v);
