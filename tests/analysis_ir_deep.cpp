@@ -30,7 +30,7 @@ int main() {
         mod, i32, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
         llvm::ConstantInt::get(i32, 0), "g");
 
-    constexpr unsigned Depth = 20000;
+    constexpr unsigned Depth = 100000;
     std::vector<llvm::Function *> fns;
     fns.reserve(Depth);
     for (unsigned i = 0; i < Depth; ++i)
@@ -81,6 +81,8 @@ int main() {
   }
 
   // 2. Deep DIDerivedType chain (20,000 pointer layers) in ir::sameType().
+  //    At -O2 the compiler turns the original tail recursion into a loop, so
+  //    this case only exercises stack depth in unoptimised (-O0) builds.
   {
     llvm::LLVMContext ctx;
     llvm::Module mod("deep_debug", ctx);
@@ -89,7 +91,7 @@ int main() {
     dib.createCompileUnit(llvm::dwarf::DW_LANG_C11, file, "test", false, "", 0);
     llvm::DIType *a = dib.createBasicType("int", 32, llvm::dwarf::DW_ATE_signed);
     llvm::DIType *b = dib.createBasicType("int", 32, llvm::dwarf::DW_ATE_signed);
-    constexpr unsigned Depth = 20000;
+    constexpr unsigned Depth = 100000;
     for (unsigned i = 0; i < Depth; ++i) {
       a = dib.createPointerType(a, 64);
       b = dib.createPointerType(b, 64);
@@ -112,8 +114,11 @@ define i32 @main(i32 %x) {
 entry:
   ret i32 %x
 dead:
-  %self = and i1 %self, true
-  br i1 %self, label %cont, label %trap
+  %z = icmp ne i32 %x, 0
+  %o = icmp ne i32 %x, -1
+  %self = and i1 %self, %z
+  %c = and i1 %self, %o
+  br i1 %c, label %cont, label %trap
 trap:
   call void @llvm.ubsantrap(i8 3)
   unreachable
