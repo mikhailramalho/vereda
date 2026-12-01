@@ -21,7 +21,7 @@ from pathlib import Path
 with open(os.environ["CONFIG_TEST_LOG"], "a") as log:
     log.write(json.dumps(dict(args=sys.argv[1:], cwd=os.getcwd())) + "\\n")
 if "--slow" in sys.argv:
-    time.sleep(2)
+    time.sleep(60)
 if "--oom-verdict" in sys.argv:
     print("VERIFICATION SUCCESSFUL")
     print("out of memory")
@@ -54,10 +54,10 @@ class Configurations(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
-    def execute(self, *extra):
+    def execute(self, *extra, timeout=60):
         return subprocess.run([sys.executable, str(Path(run.__file__).resolve()),
                                "--vereda", str(self.frontend), "--bin", "unused",
-                               "--clang", "unused", "--timeout", "0.5", *extra,
+                               "--clang", "unused", "--timeout", str(timeout), *extra,
                                str(self.test)], capture_output=True, text=True, check=False)
 
     def calls(self):
@@ -153,9 +153,12 @@ class Configurations(unittest.TestCase):
             self.assertEqual(self.execute("--run-index", index).returncode, 2)
 
     def test_timeout_is_recorded_without_losing_next_run(self):
+        # Give the slow run 5 s to time out and the ordinary run 5 s — far more
+        # than it needs even under load.  The slow front-end sleeps 60 s;
+        # run.py kills it at the timeout, so this test never waits long.
         self.test.write_text("// RUN: --slow\n// RUN:\n"
                              "// EXPECT: ^VERIFICATION SUCCESSFUL$\n")
-        result = self.execute()
+        result = self.execute(timeout=5)
         self.assertEqual(result.returncode, run.SKIPPED, result.stdout)
         self.assertEqual(len(self.calls()), 2)
         first = json.loads((self.stats / "suite__sample.json").read_text())
