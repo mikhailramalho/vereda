@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory() as directory:
              defaults + ", float-cast-overflow, count-zero"),
             (["--property", "unreach-call", "--ub-shift-check"], "reach-error, unwinding-assertions"),
             (["--property", "valid-free"], "unwinding-assertions, valid-free"),
-            (["--property-file", str(overflow)], "unwinding-assertions, signed-overflow"),
+            (["--property-file", str(overflow)], "unwinding-assertions, shift, signed-overflow"),
             (["--property", "termination"], "unwinding-assertions"),
             # An error label counts where the walker counts it.
             (["--error-label", "ERROR"],

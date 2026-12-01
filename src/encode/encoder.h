@@ -303,6 +303,8 @@ private:
              std::optional<llvm::RoundingMode> mode);
   bool constrained(llvm::CallBase &c);
   Term fcmp(llvm::CmpInst::Predicate p, const llvm::Value *a, const llvm::Value *b);
+  Term fcmp(llvm::CmpInst::Predicate p, Term a, Term b, llvm::Type *ty,
+            unsigned &splits, bool arm = false);
   struct FloatComparison {
     Term value;
     llvm::APFloat constant;
@@ -310,7 +312,8 @@ private:
   };
   // Metadata only: answers remain in the path's Facts, never in this map.
   llvm::DenseMap<const void *, FloatComparison> floatComparisons;
-  void learnFloat(const Term &condition, bool holds, Facts &into);
+  void learnFloat(const Term &condition, bool holds, Facts &into, unsigned &splits,
+                  unsigned depth = 0);
   int decideFloat(const Term &condition) const;
 
   // Whether the float with these bits is in one of the classes of mask, as
@@ -319,6 +322,7 @@ private:
   bool fpIntrinsic(llvm::CallBase &c);
   // v's value when its term is a constant float of an IEEE format.
   std::optional<llvm::APFloat> constFloat(const llvm::Value *v);
+  std::optional<llvm::APFloat> constFloat(Term value, llvm::Type *ty);
   // The constant float f as a value of type ty, and the same for the result
   // of an operation on constants, except null for a NaN outside the solver's
   // theory, whose bits are the hardware's (fp2bv, x86_fp80).
