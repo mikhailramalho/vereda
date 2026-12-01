@@ -42,6 +42,6 @@ FIFO without the fold exceeded 120 CPU seconds in #578; its complete counterexam
 
 All nine counterexample sections of array_ptr_single_elem_init-2 (three repetitions each of main, main plus fold and FIFO plus fold) are byte-for-byte identical: 95,734,234 bytes, SHA-256 79c29bb56516e71d42f69e1f8cc29d6f36e23be6bf5b2be7e3d054e915a02087. They report the same all-zero nondeterministic inputs. Compiling the original fixture with a nondeterministic function returning zero reproduces its assertion failure natively, with core dumps disabled.
 
-The regression performance sample reported no regressions: store-chain wall 15.08 to 14.24 s, github_302 9.48 to 9.11 s, lib_expf_false 7.63 to 7.30 s, lib_sinf_false 7.35 to 7.27 s. These individual measurements are not used to claim unrelated speedups. Raw runs, captured query and rejected experiments are under /tmp/claude-1000/agent-666/work/measure.
+The regression performance sample reported no regressions: store-chain wall 15.08 to 14.24 s, github_302 9.48 to 9.11 s, lib_expf_false 7.63 to 7.30 s, lib_sinf_false 7.35 to 7.27 s. These individual measurements are not used to claim unrelated speedups.
 
 Follow-up issues: #578 requires remeasurement of selective flushing now that this blocker is removed; #668 tracks byte-backed word reads through short store suffixes.
