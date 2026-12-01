@@ -539,8 +539,8 @@ private:
   // __vereda_uninitialised and __vereda_check_access, or llvm.lifetime.
   static bool marksOnly(const CallBase *c) {
     const Function *f = c->getCalledFunction();
-    return f && (f->getName() == "__vereda_uninitialised" || f->getName() == "__vereda_check_access" ||
-                 f->getIntrinsicID() == Intrinsic::lifetime_start ||
+    return f && (f->getName() == "__vereda_uninitialised" ||
+                 f->getName() == "__vereda_check_access" || f->getIntrinsicID() == Intrinsic::lifetime_start ||
                  f->getIntrinsicID() == Intrinsic::lifetime_end);
   }
 
