@@ -2895,6 +2895,25 @@ private:
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
       Term dst = enc.value(c.getArgOperand(0)), v = enc.value(c.getArgOperand(1));
       Term len = enc.value(c.getArgOperand(2));
+      // ESBMC's length checks: the bytes from dst, and from a copy's source,
+      // stay within their objects. Object 0, null or memory outside the
+      // program, has checks of its own.
+      if (opts.pointerCheck && (counts(false) || opts.property == Property::ValidMemSafety)) {
+        Term n = enc.resize(len, mem.pointerBits(), false);
+        auto fits = [&](Term p) {
+          Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
+          return t.lor(t.eq(obj, t.bv(0, obj.width())),
+                       t.land(t.ule(off, size), t.ule(n, t.sub(size, off))));
+        };
+        Term violated = t.land(t.land(guard, t.lnot(t.eq(n, t.bv(0, n.width())))),
+                               t.lnot(copy ? t.land(fits(dst), fits(v)) : fits(dst)));
+        if (!t.isFalse(violated))
+          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+                    copy ? "dereference failure: memcpy length exceeds object bounds"
+                         : "dereference failure: memset length exceeds object bounds",
+                    "", nullptr,
+                    copy ? checks::Property::MemcpyBounds : checks::Property::MemsetBounds);
+      }
       if (std::optional<uint64_t> n = single(len, guard)) {
         if (*n)
           writes(c, guard, dst);

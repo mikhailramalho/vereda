@@ -13,6 +13,3 @@ int main()
 // Imported from ESBMC regression/esbmc/github_10991_bounds_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: memset length exceeds object bounds$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
