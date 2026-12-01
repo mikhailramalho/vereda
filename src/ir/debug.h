@@ -164,7 +164,8 @@ struct BranchSite {
 inline std::optional<BranchSite> branchSite(const llvm::CondBrInst &br) {
   static const std::pair<llvm::StringRef, bool> blocks[] = {
       {"if.then", true},    {"if.else", false}, {"if.end", false}, {"while.body", true},
-      {"while.end", false}, {"for.body", true}, {"for.end", false}};
+      {"while.end", false}, {"for.body", true}, {"for.end", false},
+      {"for.cond.cleanup", false}}; // the lifetime markers of a for's own variables
   BranchSite site;
   bool isIf = false;
   for (unsigned i = 0; i < 2; ++i)
@@ -298,6 +299,10 @@ inline const llvm::DILocalVariable *declaredVariable(const llvm::AllocaInst &a) 
   const llvm::MDNode *md = a.getMetadata(DeclaredVariable);
   return md ? llvm::dyn_cast<llvm::DILocalVariable>(md->getOperand(0)) : nullptr;
 }
+
+// The metadata on an alloca that may be accessed where its life has ended
+// (load.cpp, keepExpiredLocals), whose life the walker therefore follows.
+inline constexpr const char *AccessedAfterEnd = "vereda.accessed-after-end";
 
 // What a pointer of debug type ty points to: its base type, null for void *
 // (or for ty not a pointer).
