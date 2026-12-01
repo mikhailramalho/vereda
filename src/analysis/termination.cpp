@@ -24,9 +24,9 @@ struct Prover {
   DenseMap<const Function *, bool> visited{}; // false while on the call stack
   Termination result{};
 
-  void visit(Function &f);
+  void visit(Function &entry);
   static void boundInclusive(Loop &l, const DominatorTree &dt);
-  void call(CallBase &c);
+  void call(CallBase &c, SmallVectorImpl<Function *> &callees);
   static void note(std::string &why, const Twine &reason) {
     if (why.empty())
       why = reason.str();
@@ -62,7 +62,7 @@ static bool jumps(StringRef name) {
                                  name);
 }
 
-void Prover::call(CallBase &c) {
+void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   auto *callee = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
   std::string at = " at " + ir::location(c).display();
   // ir lowers indirect calls to direct ones and the inline assembly it knows.
@@ -76,8 +76,10 @@ void Prover::call(CallBase &c) {
   // SCEV would take the condition as known, which C leaves undefined when false.
   if (callee->getIntrinsicID() == Intrinsic::assume)
     return note(result.unbounded, "__builtin_assume" + at);
-  if (!callee->isDeclaration())
-    return visit(*callee);
+  if (!callee->isDeclaration()) {
+    callees.push_back(callee);
+    return;
+  }
   // A bodyless function that does not return blocks, which does not violate
   // termination (sv-benchmarks' properties/termination.md); one that calls
   // back into the program might run a loop of it.
@@ -128,30 +130,41 @@ void Prover::boundInclusive(Loop &l, const DominatorTree &dt) {
   }
 }
 
-void Prover::visit(Function &f) {
-  if (auto it = visited.find(&f); it != visited.end()) {
-    if (!it->second)
-      note(result.unbounded, "recursion through " + demangle(f.getName()));
-    return;
+void Prover::visit(Function &entry) {
+  SmallVector<std::pair<Function *, bool>, 16> work{{&entry, false}};
+  while (!work.empty()) {
+    auto [f, leaving] = work.pop_back_val();
+    if (leaving) {
+      visited[f] = true;
+      continue;
+    }
+    if (auto it = visited.find(f); it != visited.end()) {
+      if (!it->second)
+        note(result.unbounded, "recursion through " + demangle(f->getName()));
+      continue;
+    }
+    visited[f] = false;
+    work.push_back({f, true});
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    // ir makes every cycle a natural loop; one that is not would escape LoopInfo.
+    ReversePostOrderTraversal<Function *> rpot(f);
+    if (containsIrreducibleCFG<BasicBlock *>(rpot, li))
+      note(result.unseen, "irreducible control flow in " + demangle(f->getName()));
+    Loops loops(*f, dt, li, tlii, {}, false);
+    for (Loop *l : li.getLoopsInPreorder())
+      boundInclusive(*l, dt);
+    for (Loop *l : li.getLoopsInPreorder())
+      if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)))
+        note(result.unbounded, "SCEV cannot bound the loop at " +
+                                   ir::location(l->getStartLoc(), f->getName()).display());
+    SmallVector<Function *, 8> callees;
+    for (Instruction &inst : instructions(*f))
+      if (auto *c = dyn_cast<CallBase>(&inst))
+        call(*c, callees);
+    for (Function *callee : reverse(callees))
+      work.push_back({callee, false});
   }
-  visited[&f] = false;
-  DominatorTree dt(f);
-  LoopInfo li(dt);
-  // ir makes every cycle a natural loop; one that is not would escape LoopInfo.
-  ReversePostOrderTraversal<Function *> rpot(&f);
-  if (containsIrreducibleCFG<BasicBlock *>(rpot, li))
-    note(result.unseen, "irreducible control flow in " + demangle(f.getName()));
-  Loops loops(f, dt, li, tlii, {}, false);
-  for (Loop *l : li.getLoopsInPreorder())
-    boundInclusive(*l, dt);
-  for (Loop *l : li.getLoopsInPreorder())
-    if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)))
-      note(result.unbounded, "SCEV cannot bound the loop at " +
-                                 ir::location(l->getStartLoc(), f.getName()).display());
-  for (Instruction &inst : instructions(f))
-    if (auto *c = dyn_cast<CallBase>(&inst))
-      call(*c);
-  visited[&f] = true;
 }
 
 Termination termination(Function &entry) {
