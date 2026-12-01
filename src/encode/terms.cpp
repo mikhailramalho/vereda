@@ -909,24 +909,56 @@ Ref Terms::land(const Ref &a, const Ref &b) {
   return make({Op::And, a, b});
 }
 Ref Terms::lor(const Ref &a, const Ref &b) {
-  if (isTrue(a) || isTrue(b)) return boolean(true);
-  if (isFalse(a)) return b;
-  if (isFalse(b) || a == b) return a;
-  const Node *na = node(a), *nb = node(b);
-  if ((na && na->op == Op::Not && na->a == b) ||
-      (nb && nb->op == Op::Not && nb->a == a))
-    return boolean(true);
-  // Branches rejoining, as ESBMC's guard |= with the one-conjunct suffixes
-  // it sees in practice: (p and x) or (p and y) is p and (x or y), so an
-  // if/else diamond joins back to p, and p or (p and x) is p.
-  bool andA = na && na->op == Op::And, andB = nb && nb->op == Op::And;
-  if (andB && nb->a == a)
-    return a;
-  if (andA && na->a == b)
-    return b;
-  if (andA && andB && na->a == nb->a)
-    return land(na->a, lor(na->b, nb->b));
-  return make({Op::Or, a, b});
+  Ref lhs = a, rhs = b;
+  for (;;) {
+    if (isTrue(lhs) || isTrue(rhs)) return boolean(true);
+    if (isFalse(lhs)) return rhs;
+    if (isFalse(rhs) || lhs == rhs) return lhs;
+    const Node *na = node(lhs), *nb = node(rhs);
+    if ((na && na->op == Op::Not && na->a == rhs) ||
+        (nb && nb->op == Op::Not && nb->a == lhs))
+      return boolean(true);
+    // Branches rejoining, as ESBMC's guard |= with the one-conjunct suffixes
+    // it sees in practice: (p and x) or (p and y) is p and (x or y), so an
+    // if/else diamond joins back to p, and p or (p and x) is p.
+    bool andA = na && na->op == Op::And, andB = nb && nb->op == Op::And;
+    if (andB && nb->a == lhs)
+      return lhs;
+    if (andA && na->a == rhs)
+      return rhs;
+    if (andA && andB && na->a == nb->a)
+      return land(na->a, lor(na->b, nb->b));
+    // Left-associated disjunction chains from if / else-if / else rejoin from the
+    // right when the last two arms collapse to their shared parent guard:
+    // ((x or (p and c)) or (p and not c)) folds to (x or p), cascading up the
+    // chain back to the guard before the cascade without rebuilding shared nodes.
+    if (na && na->op == Op::Or) {
+      Ref x = na->a, y = na->b;
+      if (y == rhs)
+        return lhs;
+      const Node *ny = node(y);
+      if ((ny && ny->op == Op::Not && ny->a == rhs) ||
+          (nb && nb->op == Op::Not && nb->a == y))
+        return boolean(true);
+      bool andY = ny && ny->op == Op::And;
+      if (andB && nb->a == y)
+        return lhs;
+      if (andY && ny->a == rhs) {
+        lhs = x;
+        continue;
+      }
+      if (andY && andB && ny->a == nb->a) {
+        const Node *nc1 = node(ny->b), *nc2 = node(nb->b);
+        if ((nc1 && nc1->op == Op::Not && nc1->a == nb->b) ||
+            (nc2 && nc2->op == Op::Not && nc2->a == ny->b)) {
+          lhs = x;
+          rhs = ny->a;
+          continue;
+        }
+      }
+    }
+    return make({Op::Or, lhs, rhs});
+  }
 }
 
 // Guards grow as land(parent, condition), a chain down the left side; the

@@ -198,4 +198,29 @@ int main() {
   enc.facts = {};
   assert(enc.assuming(t.land(p, q)) == t.land(p, q));
   assert(!t.isTrue(t.land(p, q)));
+
+  // Left-associated disjunction chains from if / else-if / else collapse from
+  // the right back to the enclosing guard, while non-complementary arms keep
+  // their existing left node shared.
+  Term g = t.symbol("g", boolean), s = t.symbol("s", boolean);
+  Term g0 = t.land(g, p);
+  Term e0 = t.land(g, t.lnot(p));
+  Term g1 = t.land(e0, q);
+  Term e1 = t.land(e0, t.lnot(q));
+  Term g2 = t.land(e1, r);
+  Term e2 = t.land(e1, t.lnot(r));
+  Term joined = t.lor(t.lor(t.lor(g0, g1), g2), e2);
+  assert(joined == g);
+  Term pq = t.lor(p, q);
+  assert(t.lor(pq, q) == pq);
+  assert(t.isTrue(t.lor(pq, t.lnot(q))));
+  assert(t.lor(pq, t.land(q, r)) == pq);
+  assert(t.lor(t.lor(p, t.land(q, r)), q) == pq);
+  // Complementary right child with a non-matching left child collapses only
+  // the complementary pair.
+  assert(t.lor(t.lor(s, t.land(g, p)), t.land(g, t.lnot(p))) == t.lor(s, g));
+  // Non-complementary arms do not distribute and rebuild the shared left node.
+  Term shared = t.lor(s, t.land(g, p));
+  Term nonComp = t.lor(shared, t.land(g, q));
+  assert(t.substitute(nonComp, shared, r) == t.lor(r, t.land(g, q)));
 }
