@@ -15,6 +15,5 @@ int main(void)
 // Imported from ESBMC regression/esbmc/irep2_only_pragma_unroll_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: array bounds violated: array `a' upper bound
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

@@ -7,6 +7,3 @@ int main(void) {
 // Imported from ESBMC regression/esbmc/no_pointer_check_1_fail
 // RUN: --force-malloc-success
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

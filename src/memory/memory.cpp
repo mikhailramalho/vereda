@@ -6,6 +6,7 @@
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <set>
 #include <vector>
@@ -198,6 +199,13 @@ void Memory::allocateGlobals(const Module &m,
     uint64_t size = dl.getTypeAllocSize(g.getValueType());
     globals[&g] = allocate(t.bv(size, ptrBits), g.getPointerAlignment(dl).value(),
                            t.boolean(true), exposed(&g), Kind::Static);
+    objects.back().scalar = !g.getValueType()->isArrayTy();
+    // The program is compiled with debug info, the models without: a
+    // global with none that is no string literal is the models' own.
+    llvm::SmallVector<llvm::DIGlobalVariableExpression *, 1> vars;
+    g.getDebugInfo(vars);
+    objects.back().unchecked = (size == 0 && g.isDeclaration()) ||
+                               (vars.empty() && !g.hasGlobalUnnamedAddr() && !g.isDeclaration());
     if (g.isConstant())
       objects.back().constant = &g;
   }
@@ -455,6 +463,37 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
   // nonHeap too.
   r.offset = t.land(t.lnot(t.eq(obj, t.bv(0, ObjBits))), t.lnot(atStart));
   return r;
+}
+
+Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
+  Term obj = object(p), real = t.boolean(false);
+  heap = scalar = true;
+  bool any = false;
+  // An object read from memory with no known provenance could be any
+  // exposed one: only the objects p is known to point into are checked.
+  bool read = false;
+  for (uint64_t o : candidates(p, /*integers=*/false, &read)) {
+    if (o == 0 || o >= objects.size() || objects[o].unchecked)
+      continue;
+    real = t.lor(real, t.eq(obj, t.bv(o, ObjBits)));
+    const APInt *size = t.constant(objects[o].size);
+    heap &= objects[o].kind == Kind::Heap;
+    scalar &= objects[o].kind == Kind::Heap ? size && size->getZExtValue() == n
+                                            : objects[o].scalar;
+    any = true;
+  }
+  if (!any) {
+    heap = scalar = false;
+    return t.boolean(false);
+  }
+  Term size = this->size(obj), len = t.bv(n, ptrBits);
+  Term fits = t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
+  return t.land(real, t.lnot(fits));
+}
+
+void Memory::setScalar(Term p) {
+  if (const APInt *id = t.constant(object(p)); id && id->ult(objects.size()))
+    objects[id->getZExtValue()].scalar = true;
 }
 
 Term Memory::freed(const State &st, Term p) {
@@ -1269,9 +1308,15 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
     Term e = work.back(), c, x, y;
     work.pop_back();
     // A choice of pointers whose sides are not constant keeps its object
-    // inside, out of reach of object(): split the pointer first.
-    if (e.width() != ObjBits && !t.choice(e, c, x, y))
-      e = object(e);
+    // inside, out of reach of object(): split the pointer first. A pointer
+    // fromAddress made is often such a choice of the exposed objects its
+    // address may fall in, so whether it is one is asked before splitting.
+    if (e.width() != ObjBits) {
+      if (!integers && fromInteger.count(object(e).id()))
+        continue;
+      if (!t.choice(e, c, x, y))
+        e = object(e);
+    }
     if (!integers && fromInteger.count(e.id()))
       continue;
     if (const APInt *id = t.constant(e)) {

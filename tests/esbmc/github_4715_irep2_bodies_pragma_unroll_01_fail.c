@@ -18,6 +18,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_bodies_pragma_unroll_01_fail
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

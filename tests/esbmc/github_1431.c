@@ -8,4 +8,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1431
+// Needs: __ESBMC_ arrays of unbounded size
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED

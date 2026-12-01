@@ -24,6 +24,3 @@ int main()
 // Imported from ESBMC regression/bitwuzla/buf-overflow-subobject
 // RUN: --solver bitwuzla
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

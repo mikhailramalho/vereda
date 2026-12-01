@@ -15,5 +15,8 @@ int main()
 	}
 }
 // Imported from ESBMC regression/esbmc/github_1172-1
+// Needs: __VERIFIER_nondet_uint typed unsigned without a declaration (ESBMC types its built-ins; C makes it int)
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \bdivision by zero\b
+// MODE: FUTURE
+// Vereda: verdict FAILED

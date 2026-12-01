@@ -24,6 +24,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/vsprintf_va_list_args_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: array bounds violated
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
