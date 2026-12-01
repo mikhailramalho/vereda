@@ -60,4 +60,20 @@ int main() {
   equal(alias, tail);
   equal(t.select(before, t.bv(0, 64)), old);
   assert(t.store(tail, t.bv(1, 64), t.bv(41, 32)) == before);
+  // Read-over-write through a choice never needs either complete array value.
+  Term other = t.symbol("other", arraySort), w = t.symbol("w", valueSort);
+  for (Term at : {t.bv(700, 64), k}) {
+    Term chosen = t.ite(c, t.store(a, at, v), t.store(other, at, w));
+    Term expected = t.ite(c, v, w);
+    assert(t.select(chosen, at) == expected);
+    Term raw = t.fromSolver((*solver)->mkArraySelect(t.solverTerm(chosen), t.solverTerm(at)));
+    equal(raw, expected);
+    Term mismatched = t.ite(c, t.store(a, at, v), t.store(other, t.bv(701, 64), w));
+    equal(t.select(mismatched, at),
+          t.ite(c, v, t.select(t.store(other, t.bv(701, 64), w), at)));
+  }
+  // Different constant arms fold all the way through a comparison.
+  Term flags = t.ite(c, t.store(a, k, t.bv(1, 32)), t.store(other, k, t.bv(0, 32)));
+  assert(t.eq(t.select(flags, k), t.bv(1, 32)) == c);
+
 }
