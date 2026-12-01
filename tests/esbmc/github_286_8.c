@@ -8,6 +8,3 @@ int main(void) {
 }
 // Imported from ESBMC regression/esbmc/github_286_8
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

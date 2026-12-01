@@ -14,6 +14,3 @@ int main()
 // Imported from ESBMC regression/esbmc/github_9895_printf_expired
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: dereference failure: accessed expired variable pointer `buf'
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

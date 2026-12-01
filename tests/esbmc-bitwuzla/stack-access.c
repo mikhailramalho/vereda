@@ -26,6 +26,3 @@ int main()
 // Imported from ESBMC regression/bitwuzla/stack-access
 // RUN: --solver bitwuzla
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

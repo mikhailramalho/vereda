@@ -91,7 +91,9 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
   if (f->isIntrinsic())
     return name.starts_with("llvm.ubsantrap")
                ? counted.traps
-               : f->getIntrinsicID() == Intrinsic::prefetch || f->doesNotAccessMemory();
+               : f->getIntrinsicID() == Intrinsic::prefetch ||
+                     f->getIntrinsicID() == Intrinsic::lifetime_start ||
+                     f->getIntrinsicID() == Intrinsic::lifetime_end || f->doesNotAccessMemory();
   if ((name == "reach_error" || name == "__vereda_error_label") && counted.reachError)
     return true;
   // A loop in the callee may not end, which would stop the loop being

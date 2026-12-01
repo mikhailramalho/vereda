@@ -516,6 +516,21 @@ Term Memory::freed(const State &st, Term p) {
   return t.land(anyHeap, t.select(st.dead, obj));
 }
 
+Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
+  Term obj = object(p), any = t.boolean(false);
+  for (uint64_t o : candidates(p)) {
+    if (o == 0 || o >= objects.size() || objects[o].kind != Kind::Stack)
+      continue;
+    any = t.lor(any, t.eq(obj, t.bv(o, ObjBits)));
+    locals.push_back(o);
+  }
+  return t.land(any, t.select(st.dead, obj));
+}
+
+void Memory::setLive(State &st, Term p, bool live) {
+  st.dead = t.store(st.dead, object(p), t.boolean(!live));
+}
+
 void Memory::free(State &st, Term p) {
   // free(NULL) does nothing; object 0 stays live, the array constant.
   Term obj = object(p);
