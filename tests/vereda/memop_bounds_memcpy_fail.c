@@ -2,7 +2,7 @@
 // to its size pass (the length is nondet, at most size + 1).
 // RUN: -m64
 // RUN: -m32
-// EXPECT: ^  FAILED       \[main\.memcpy-out-of-bounds\.1\]  line 20  dereference failure: memcpy length exceeds object bounds$
+// EXPECT: ^  FAILED       \[main\.assertion\.1\]  line 20  dereference failure: memcpy length exceeds object bounds$
 // EXPECT: ^VERIFICATION FAILED$
 #include <stdlib.h>
 #include <string.h>

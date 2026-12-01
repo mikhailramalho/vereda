@@ -2,7 +2,7 @@
 // ESBMC; the destination is large enough.
 // RUN: -m64 --multi-property
 // RUN: -m32 --multi-property
-// EXPECT: ^  FAILED       \[main\.memcpy-out-of-bounds\.1\]  line 16  dereference failure: memcpy length exceeds object bounds$
+// EXPECT: ^  FAILED       \[main\.assertion\.1\]  line 16  dereference failure: memcpy length exceeds object bounds$
 // EXPECT: ^VERIFICATION FAILED$
 #include <string.h>
 

@@ -2,7 +2,7 @@
 // length together pass its end: offset 3 and length 6 into 8 bytes.
 // RUN: -m64
 // RUN: -m32
-// EXPECT: ^  FAILED       \[main\.memset-out-of-bounds\.1\]  line 21  dereference failure: memset length exceeds object bounds$
+// EXPECT: ^  FAILED       \[main\.assertion\.1\]  line 21  dereference failure: memset length exceeds object bounds$
 // EXPECT: ^VERIFICATION FAILED$
 #include <stdlib.h>
 #include <string.h>
