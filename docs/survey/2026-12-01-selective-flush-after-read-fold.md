@@ -32,6 +32,6 @@ The regression performance runner reported no regressions across six cases. mem_
 
 All 1,302 Vereda tests passed with -j8 (101.56 seconds). The imported sample registered 164 tests: 79 passed, 85 skipped, no failures (10.27 seconds). The new cache-pressure and minimum-object tests pass on the merged branch. A -j16 suite run hit the test_configurations fixture's artificial 0.5-second timeout; its isolated retry passed unchanged, as did the full -j8 run. #670 records that independent test-harness flake; this PR does not change it.
 
-Raw logs, immutable binaries and scripts are under /tmp/claude-1000/agent-578/work/measure/resumed, with the baseline worktree at /tmp/claude-1000/agent-578/base. The PR depends on #669 and should merge only after that prerequisite. The earlier conditional-current-object and model-reader experiments remain rejected and are not included.
+The prerequisite read-over-write fix (#669) has landed on main and is included in this branch. The earlier conditional-current-object and model-reader experiments remain rejected and are not included.
 
 Follow-up issues: #666 is addressed by prerequisite PR #669; #668 tracks the wider byte-backed read fold; #670 tracks the mock-timeout flake. The remaining selective-eviction part of #578 is implemented here.
