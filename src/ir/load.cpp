@@ -582,12 +582,15 @@ static bool guardsAbs(const CallBase &trap) {
 // with 0, or INT_MIN / -1, through ands, ors and selects.
 static void divremKinds(Value *v, std::set<std::string> &names) {
   SmallVector<Value *, 4> conditions{v};
+  DenseSet<const Value *> seen;
   while (!conditions.empty()) {
     auto *cond = dyn_cast<Instruction>(conditions.pop_back_val());
-    if (auto *cmp = dyn_cast_or_null<ICmpInst>(cond)) {
+    if (!cond || !seen.insert(cond).second)
+      continue;
+    if (auto *cmp = dyn_cast<ICmpInst>(cond)) {
       if (auto *k = dyn_cast<ConstantInt>(cmp->getOperand(1)))
         names.insert(k->isZero() ? "integer-divide-by-zero" : "signed-integer-overflow");
-    } else if (cond && cond->getType()->isIntegerTy(1) &&
+    } else if (cond->getType()->isIntegerTy(1) &&
                (cond->getOpcode() == Instruction::And || cond->getOpcode() == Instruction::Or ||
                 isa<SelectInst>(cond))) {
       conditions.append(cond->op_begin(), cond->op_end());
@@ -602,23 +605,26 @@ static Value *keptDivremCondition(Value *cond, const std::set<std::string> &off)
   SmallVector<std::pair<Value *, bool>, 8> work{{cond, false}};
   while (!work.empty()) {
     auto [v, ready] = work.pop_back_val();
-    if (kept.contains(v))
-      continue;
-    auto *i = dyn_cast<BinaryOperator>(v);
-    if (!i || i->getOpcode() != Instruction::And) {
-      std::set<std::string> names;
-      divremKinds(v, names);
-      bool dropped = !names.empty() &&
-                     all_of(names, [&](const std::string &n) { return off.count(n); });
-      kept[v] = dropped ? nullptr : v;
-      continue;
-    }
     if (!ready) {
+      if (kept.contains(v))
+        continue;
+      auto *i = dyn_cast<BinaryOperator>(v);
+      if (!i || i->getOpcode() != Instruction::And) {
+        std::set<std::string> names;
+        divremKinds(v, names);
+        bool dropped = !names.empty() &&
+                       all_of(names, [&](const std::string &n) { return off.count(n); });
+        kept[v] = dropped ? nullptr : v;
+        continue;
+      }
+      // Placeholder breaks cycles from self-referencing `and`s in unreachable code.
+      kept[v] = v;
       work.push_back({v, true});
       work.push_back({i->getOperand(1), false});
       work.push_back({i->getOperand(0), false});
       continue;
     }
+    auto *i = cast<BinaryOperator>(v);
     Value *x = i->getOperand(0), *y = i->getOperand(1);
     Value *a = kept[x], *b = kept[y];
     if (a == x && b == y)
