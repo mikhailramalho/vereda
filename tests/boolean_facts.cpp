@@ -58,6 +58,129 @@ int main() {
   check(t.lnot(p), choice, choice);
   check(p, t.eq(choice, t.bv(7, 32)), t.boolean(true));
 
+  // A range on a nested choice can rule out a constant arm, determining
+  // the guard even though no comparison against that guard was assumed.
+  Term inner = t.ite(q, t.bv(8466, 32), t.bv(8640, 32));
+  Term state = t.ite(p, inner, t.bv(8640, 32));
+  check(t.slt(state, t.bv(8513, 32)), p, t.boolean(true));
+  check(t.ult(state, t.bv(8513, 32)), p, t.boolean(true));
+  Term flipped = t.ite(p, t.bv(8640, 32), inner);
+  check(t.slt(flipped, t.bv(8513, 32)), p, t.boolean(false));
+  check(t.ult(flipped, t.bv(8513, 32)), p, t.boolean(false));
+  check(t.slt(state, t.bv(9000, 32)), p, p); // both arms fit
+  check(t.sgt(state, t.bv(8500, 32)), p, p); // either guard is possible
+  Term negative = t.ite(p, t.ite(q, t.bv(-3, 32), t.bv(-2, 32)), t.bv(5, 32));
+  check(t.slt(negative, t.bv(0, 32)), p, t.boolean(true));
+  Term largeGuard = t.land(t.land(p, q), r);
+  Term largeArm = t.symbol("largeArm", (*solver)->mkBVSort(32));
+  Term guardedState = t.ite(largeGuard, largeArm, t.bv(8640, 32));
+  check(t.slt(guardedState, t.bv(8513, 32)), p, p); // guard inference is bounded
+  Term unknown = t.symbol("unknown", (*solver)->mkBVSort(32));
+  Term mixed = t.ite(p, unknown, t.bv(8640, 32));
+  check(t.slt(mixed, t.bv(8513, 32)), p, t.boolean(true));
+
+  // Alternatives for the same value imply their enclosing interval.
+  Term member = t.symbol("member", (*solver)->mkBVSort(32));
+  Term members = t.eq(member, t.bv(1, 32));
+  for (unsigned n = 2; n <= 6; ++n)
+    members = t.lor(members, t.eq(member, t.bv(n, 32)));
+  check(members, t.ult(member, t.bv(1, 32)), t.boolean(false));
+  check(members, t.ult(t.bv(6, 32), member), t.boolean(false));
+  Term remaining = members;
+  for (unsigned n : {1, 3, 4, 5, 6})
+    remaining = t.land(remaining, t.lnot(t.eq(member, t.bv(n, 32))));
+  check(remaining, t.eq(member, t.bv(2, 32)), t.boolean(true));
+  Term notMembers = t.lnot(t.eq(member, t.bv(1, 32)));
+  for (unsigned n = 2; n <= 6; ++n)
+    notMembers = t.land(notMembers, t.lnot(t.eq(member, t.bv(n, 32))));
+  check(t.lnot(notMembers), t.ult(t.bv(6, 32), member), t.boolean(false));
+  Term negativeMembers = t.lor(t.eq(member, t.bv(-3, 32)), t.eq(member, t.bv(-1, 32)));
+  check(negativeMembers, t.slt(t.bv(0, 32), member), t.boolean(false));
+  Term wideMember = t.symbol("wideMember", (*solver)->mkBVSort(64));
+  Term wideMembers = t.lor(t.eq(wideMember, t.bv(-3, 64)), t.eq(wideMember, t.bv(1, 64)));
+  check(wideMembers, t.slt(wideMember, t.bv(-3, 64)), t.boolean(false));
+  // The enclosing interval does not encode holes or correlations.
+  Term sparse = t.lor(t.eq(member, t.bv(1, 32)), t.eq(member, t.bv(6, 32)));
+  check(sparse, t.eq(member, t.bv(3, 32)), t.eq(member, t.bv(3, 32)));
+  Term otherMember = t.symbol("otherMember", (*solver)->mkBVSort(32));
+  Term unrelated = t.lor(t.eq(member, t.bv(1, 32)), t.eq(otherMember, t.bv(2, 32)));
+  check(unrelated, t.ult(member, t.bv(3, 32)), t.ult(member, t.bv(3, 32)));
+  // A large alternative DAG gives up within the shared search budget.
+  Term large = members;
+  for (unsigned n = 7; n <= 80; ++n)
+    large = t.lor(large, t.eq(member, t.bv(n, 32)));
+  check(large, t.eq(member, t.bv(99, 32)), t.eq(member, t.bv(99, 32)));
+
+  // A joined numeric hull can be coarser than the Boolean facts retained
+  // beside it. Recover the singleton without scanning the whole guard.
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(member, t.bv(3, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(member, t.bv(4, 32))), enc.facts);
+  enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, 4, 2, 4}});
+  assert(t.isTrue(enc.assuming(t.eq(member, t.bv(2, 32)))));
+  assert((*solver)->checkSatAssuming({
+             t.solverTerm(t.ule(t.bv(2, 32), member)),
+             t.solverTerm(t.ule(member, t.bv(4, 32))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(3, 32)))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(4, 32)))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(2, 32))))}) == camada::CheckResult::UNSAT);
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(member, t.bv(3, 32))), enc.facts);
+  enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, 4, 2, 4}});
+  assert(enc.assuming(t.eq(member, t.bv(2, 32))) == t.eq(member, t.bv(2, 32)));
+  enc.facts = {};
+
+  for (unsigned high : {9, 10}) {
+    enc.facts = {};
+    for (unsigned n = 3; n <= high; ++n)
+      enc.facts.set(Encoder::key(t.eq(member, t.bv(n, 32))),
+                    {t.boolean(false), std::nullopt});
+    enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, high, 2, high}});
+    Term eq = t.eq(member, t.bv(2, 32));
+    assert(enc.assuming(eq) == (high == 9 ? t.boolean(true) : eq));
+  }
+  enc.facts = {};
+
+  // Enumeration near UINT64_MAX uses offsets, without wrapping its loop.
+  enc.facts.set(Encoder::key(t.eq(wideMember, t.bv(-2, 64))),
+                {t.boolean(false), std::nullopt});
+  enc.facts.set(Encoder::key(t.eq(wideMember, t.bv(-1, 64))),
+                {t.boolean(false), std::nullopt});
+  enc.facts.set(Encoder::key(wideMember),
+                {Term(), Terms::Bounds{UINT64_MAX - 2, UINT64_MAX, -3, -1}});
+  assert(t.isTrue(enc.assuming(t.eq(wideMember, t.bv(-3, 64)))));
+  enc.facts = {};
+
+  // Equal terms share exclusions learned before the equality, on either
+  // root and across a later equality in the chain.
+  Term a = t.symbol("a", (*solver)->mkBVSort(32));
+  Term b = t.symbol("b", (*solver)->mkBVSort(32));
+  Term c = t.symbol("c", (*solver)->mkBVSort(32));
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(a, t.bv(5, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(b, t.bv(6, 32))), enc.facts);
+  enc.learn(t.eq(a, b), enc.facts);
+  enc.learn(t.eq(b, c), enc.facts);
+  Term assumptions = t.land(t.land(t.lnot(t.eq(a, t.bv(5, 32))),
+                                   t.lnot(t.eq(b, t.bv(6, 32)))),
+                            t.land(t.eq(a, b), t.eq(b, c)));
+  for (Term x : {a, b, c})
+    for (unsigned n : {5, 6}) {
+      Term eq = t.eq(x, t.bv(n, 32));
+      assert(t.isFalse(enc.assuming(eq)));
+      assert((*solver)->checkSatAssuming({t.solverTerm(assumptions), t.solverTerm(eq)}) ==
+             camada::CheckResult::UNSAT);
+    }
+  enc.facts = {};
+  Term sumA = t.add(a, t.bv(7, 32)), sumB = t.add(b, t.bv(3, 32));
+  enc.learn(t.lnot(t.eq(sumA, t.bv(5, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(sumB, t.bv(6, 32))), enc.facts);
+  enc.learn(t.eq(sumA, sumB), enc.facts);
+  for (Term x : {sumA, sumB})
+    for (unsigned n : {5, 6})
+      assert(t.isFalse(enc.assuming(t.eq(x, t.bv(n, 32)))));
+  enc.facts = {};
+
   enc.learn(p, enc.facts);
   auto parent = enc.facts;
   enc.learn(q, enc.facts);
