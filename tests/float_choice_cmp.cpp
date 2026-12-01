@@ -86,6 +86,12 @@ int main() {
         default: llvm_unreachable("predicate");
         }
       };
+      // Settling only the x arm must leave the FP choice inside the comparison.
+      // This shape matters for piecewise library functions such as expf/sinf.
+      if (arbitrary && !bv && width != 80) {
+        Term partial = cmp(CmpInst::FCMP_OGT, choice, x);
+        assert(*t.solverTerm(partial) == *s.mkFPGt(selected, fx));
+      }
       for (unsigned i = CmpInst::FIRST_FCMP_PREDICATE; i <= CmpInst::LAST_FCMP_PREDICATE; ++i) {
         auto p = static_cast<CmpInst::Predicate>(i);
         for (bool swapped : {false, true}) {

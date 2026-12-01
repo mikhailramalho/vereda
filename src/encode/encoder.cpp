@@ -997,7 +997,7 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   return fcmp(p, value(lhs), value(rhs), lhs->getType(), splits);
 }
 
-Term Encoder::fcmp(CmpInst::Predicate p, Term left, Term right, Type *ty, unsigned &splits) {
+Term Encoder::fcmp(CmpInst::Predicate p, Term left, Term right, Type *ty, unsigned &splits, bool arm) {
   auto ca = constFloat(left, ty), cb = constFloat(right, ty);
   if (ca && cb)
     return t.boolean(FCmpInst::compare(*ca, *cb, p));
@@ -1009,8 +1009,8 @@ Term Encoder::fcmp(CmpInst::Predicate p, Term left, Term right, Type *ty, unsign
   bool choice = onLeft || t.choice(right, guard, yes, no);
   if (splits && choice && t.within(onLeft ? left : right, 32)) {
     --splits;
-    Term a = fcmp(p, onLeft ? yes : left, onLeft ? right : yes, ty, splits);
-    Term b = fcmp(p, onLeft ? no : left, onLeft ? right : no, ty, splits);
+    Term a = fcmp(p, onLeft ? yes : left, onLeft ? right : yes, ty, splits, true);
+    Term b = fcmp(p, onLeft ? no : left, onLeft ? right : no, ty, splits, true);
     auto under = [&](Term result, Term condition) {
       llvm::SmallVector<std::pair<Term, bool>, 8> literals;
       t.truths(condition, true, [&](const Term &x, bool holds) {
@@ -1029,8 +1029,9 @@ Term Encoder::fcmp(CmpInst::Predicate p, Term left, Term right, Type *ty, unsign
     };
     a = under(a, guard);
     b = under(b, t.lnot(guard));
-    // Keep the opaque comparison unless distributing actually settles an arm.
-    if (t.constant(a) || t.constant(b)) return t.ite(guard, a, b);
+    // Keep the opaque comparison unless both arms settle; moving a symbolic
+    // FP comparison outside the choice can make bit-blasting much slower.
+    if (t.constant(a) && t.constant(b)) return t.ite(guard, a, b);
   }
   camada::SMTExprRef a = fp(left, ty), b = fp(right, ty);
   // SMT-LIB's fp.eq, fp.lt, fp.leq, fp.gt and fp.geq all return false on a
@@ -1038,12 +1039,16 @@ Term Encoder::fcmp(CmpInst::Predicate p, Term left, Term right, Type *ty, unsign
   // negations; only UNO, ORD, ONE and UEQ need explicit NaN checks.
   auto ordered = [&](CmpInst::Predicate pred) {
     camada::SMTExprRef raw;
+    // Normalize only speculative arms for matching an existing strict-order
+    // guard. A nonconstant arm is discarded, preserving the original formula.
     switch (pred) {
     case CmpInst::FCMP_OEQ: raw = s.mkFPEqual(a, b); break;
     case CmpInst::FCMP_OLT: raw = s.mkFPLt(a, b); break;
     case CmpInst::FCMP_OLE: raw = s.mkFPLe(a, b); break;
-    case CmpInst::FCMP_OGT: raw = s.mkFPLt(b, a); break;
-    case CmpInst::FCMP_OGE: raw = s.mkFPLe(b, a); break;
+    case CmpInst::FCMP_OGT:
+      raw = arm ? s.mkFPLt(b, a) : s.mkFPGt(a, b); break;
+    case CmpInst::FCMP_OGE:
+      raw = arm ? s.mkFPLe(b, a) : s.mkFPGe(a, b); break;
     default: llvm_unreachable("ordered float comparison");
     }
     Term r = t.fromSolver(raw);

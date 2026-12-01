@@ -303,7 +303,8 @@ private:
              std::optional<llvm::RoundingMode> mode);
   bool constrained(llvm::CallBase &c);
   Term fcmp(llvm::CmpInst::Predicate p, const llvm::Value *a, const llvm::Value *b);
-  Term fcmp(llvm::CmpInst::Predicate p, Term a, Term b, llvm::Type *ty, unsigned &splits);
+  Term fcmp(llvm::CmpInst::Predicate p, Term a, Term b, llvm::Type *ty,
+            unsigned &splits, bool arm = false);
   struct FloatComparison {
     Term value;
     llvm::APFloat constant;
