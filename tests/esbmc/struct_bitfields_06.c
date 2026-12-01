@@ -48,6 +48,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/struct_bitfields_06
 // RUN: --force-malloc-success
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

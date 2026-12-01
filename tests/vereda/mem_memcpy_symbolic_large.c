@@ -1,6 +1,8 @@
 // A memcpy of a size with no bound into an object too large to write byte
 // by byte is a lambda over the destination's bytes: those below the size
-// come from the source, the others, known bytes included, stay.
+// come from the source, the others, known bytes included, stay. Pointer
+// checks are off: a size past the object is memop_bounds_*'s (#463).
+// RUN: --ub-pointer-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <string.h>
 extern unsigned __VERIFIER_nondet_uint(void);

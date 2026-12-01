@@ -27,4 +27,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memset_inf_array
+// Needs: __ESBMC_inf_size (a global of unbounded size)
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED
