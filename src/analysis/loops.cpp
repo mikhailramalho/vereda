@@ -16,9 +16,25 @@ Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryIn
     : tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
 
 const Summary *Loops::summary(const Loop *l) {
+  if (auto it = cache.find(l); it != cache.end())
+    return it->second ? &*it->second : nullptr;
+  // Populate inner loops first in post-order so match(), countsOnly() and
+  // atScope() read cached subloop summaries instead of recursing.
+  SmallVector<std::pair<const Loop *, bool>, 8> work{{l, false}};
+  while (!work.empty()) {
+    auto [cur, ready] = work.pop_back_val();
+    if (cache.contains(cur))
+      continue;
+    if (!ready) {
+      work.push_back({cur, true});
+      for (const Loop *sub : cur->getSubLoops())
+        if (!cache.contains(sub))
+          work.push_back({sub, false});
+      continue;
+    }
+    cache.try_emplace(cur, match(cur));
+  }
   auto it = cache.find(l);
-  if (it == cache.end())
-    it = cache.try_emplace(l, match(l)).first;
   return it->second ? &*it->second : nullptr;
 }
 
@@ -34,8 +50,9 @@ const SCEV *Loops::evolution(Value *v, const Loop *l) {
 const SCEV *Loops::atScope(Value *v, const Loop *l) {
   const SCEV *e = se.getSCEV(v);
   for (const Loop *sub : l->getSubLoops()) {
-    if (summary(sub) && !cache.find(sub)->second->recurrences.empty())
-      e = SCEVParameterRewriter::rewrite(e, se, cache.find(sub)->second->recurrences);
+    auto it = cache.find(sub);
+    if (it != cache.end() && it->second && !it->second->recurrences.empty())
+      e = SCEVParameterRewriter::rewrite(e, se, it->second->recurrences);
   }
   return se.getSCEVAtScope(e, l);
 }
@@ -177,7 +194,10 @@ bool Loops::countsOnly(const Loop *l) {
     for (Instruction &inst : *bb)
       if (isa<StoreInst, LoadInst>(inst) || (isa<CallBase>(inst) && !isa<IntrinsicInst>(inst)))
         return false;
-  return all_of(l->getSubLoops(), [&](const Loop *sub) { return summary(sub); });
+  return all_of(l->getSubLoops(), [&](const Loop *sub) {
+    auto it = cache.find(sub);
+    return it != cache.end() && it->second.has_value();
+  });
 }
 
 std::optional<Summary> Loops::match(const Loop *l) {

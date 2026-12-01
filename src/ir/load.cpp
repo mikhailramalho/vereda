@@ -356,27 +356,30 @@ static void settleDerefChecks(Module &m) {
 // Preserve checks even when the result is unused or the operand is constant zero.
 // Clang's defined-zero builtins mask the poison result with a select, sometimes
 // after a cast (clzg/ctzg) or an add (ffs).
-static bool maskedCountZero(Value *v, Value *arg, unsigned &budget) {
-  if (!budget || v->use_empty())
-    return false;
-  --budget;
-  for (User *u : v->users()) {
-    auto *op = dyn_cast<BinaryOperator>(u);
-    if (isa<CastInst>(u) || (op && op->getOpcode() == Instruction::Add)) {
-      if (!maskedCountZero(u, arg, budget))
+static bool maskedCountZero(Value *root, Value *arg, unsigned budget) {
+  SmallVector<Value *, 8> work{root};
+  while (!work.empty()) {
+    Value *v = work.pop_back_val();
+    if (!budget || v->use_empty())
+      return false;
+    --budget;
+    for (User *u : v->users()) {
+      auto *op = dyn_cast<BinaryOperator>(u);
+      if (isa<CastInst>(u) || (op && op->getOpcode() == Instruction::Add)) {
+        work.push_back(u);
+        continue;
+      }
+      auto *sel = dyn_cast<SelectInst>(u);
+      auto *cmp = sel ? dyn_cast<ICmpInst>(sel->getCondition()) : nullptr;
+      if (!cmp || !cmp->isEquality() || cmp->getOperand(0) != arg ||
+          !isa<Constant>(cmp->getOperand(1)) ||
+          !cast<Constant>(cmp->getOperand(1))->isNullValue())
         return false;
-      continue;
+      bool zeroOnTrue = cmp->getPredicate() == ICmpInst::ICMP_EQ;
+      if ((zeroOnTrue ? sel->getFalseValue() : sel->getTrueValue()) != v ||
+          (zeroOnTrue ? sel->getTrueValue() : sel->getFalseValue()) == v)
+        return false;
     }
-    auto *sel = dyn_cast<SelectInst>(u);
-    auto *cmp = sel ? dyn_cast<ICmpInst>(sel->getCondition()) : nullptr;
-    if (!cmp || !cmp->isEquality() || cmp->getOperand(0) != arg ||
-        !isa<Constant>(cmp->getOperand(1)) ||
-        !cast<Constant>(cmp->getOperand(1))->isNullValue())
-      return false;
-    bool zeroOnTrue = cmp->getPredicate() == ICmpInst::ICMP_EQ;
-    if ((zeroOnTrue ? sel->getFalseValue() : sel->getTrueValue()) != v ||
-        (zeroOnTrue ? sel->getTrueValue() : sel->getFalseValue()) == v)
-      return false;
   }
   return true;
 }
@@ -396,8 +399,7 @@ static void checkCountZeros(Module &m) {
       Value *arg = c->getArgOperand(0);
       if (!arg->getType()->isIntegerTy() && !isa<FixedVectorType>(arg->getType()))
         continue;
-      unsigned budget = 32;
-      if (maskedCountZero(c, arg, budget))
+      if (maskedCountZero(c, arg, 32))
         continue;
       if (isKnownNonZero(arg, SimplifyQuery(m.getDataLayout(), &dt, nullptr, c,
                                            /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
@@ -691,12 +693,15 @@ static bool guardsAbs(const CallBase &trap) {
 // with 0, or INT_MIN / -1, through ands, ors and selects.
 static void divremKinds(Value *v, std::set<std::string> &names) {
   SmallVector<Value *, 4> conditions{v};
+  DenseSet<const Value *> seen;
   while (!conditions.empty()) {
     auto *cond = dyn_cast<Instruction>(conditions.pop_back_val());
-    if (auto *cmp = dyn_cast_or_null<ICmpInst>(cond)) {
+    if (!cond || !seen.insert(cond).second)
+      continue;
+    if (auto *cmp = dyn_cast<ICmpInst>(cond)) {
       if (auto *k = dyn_cast<ConstantInt>(cmp->getOperand(1)))
         names.insert(k->isZero() ? "integer-divide-by-zero" : "signed-integer-overflow");
-    } else if (cond && cond->getType()->isIntegerTy(1) &&
+    } else if (cond->getType()->isIntegerTy(1) &&
                (cond->getOpcode() == Instruction::And || cond->getOpcode() == Instruction::Or ||
                 isa<SelectInst>(cond))) {
       conditions.append(cond->op_begin(), cond->op_end());
@@ -707,21 +712,40 @@ static void divremKinds(Value *v, std::set<std::string> &names) {
 // cond, the condition under which a division passes its trap, without the
 // conjuncts that check only kinds in off (#446). Null when none is left.
 static Value *keptDivremCondition(Value *cond, const std::set<std::string> &off) {
-  auto *i = dyn_cast<BinaryOperator>(cond);
-  if (!i || i->getOpcode() != Instruction::And) {
-    std::set<std::string> names;
-    divremKinds(cond, names);
-    bool dropped = !names.empty() &&
-                   all_of(names, [&](const std::string &n) { return off.count(n); });
-    return dropped ? nullptr : cond;
+  DenseMap<Value *, Value *> kept;
+  SmallVector<std::pair<Value *, bool>, 8> work{{cond, false}};
+  while (!work.empty()) {
+    auto [v, ready] = work.pop_back_val();
+    if (!ready) {
+      if (kept.contains(v))
+        continue;
+      auto *i = dyn_cast<BinaryOperator>(v);
+      if (!i || i->getOpcode() != Instruction::And) {
+        std::set<std::string> names;
+        divremKinds(v, names);
+        bool dropped = !names.empty() &&
+                       all_of(names, [&](const std::string &n) { return off.count(n); });
+        kept[v] = dropped ? nullptr : v;
+        continue;
+      }
+      // Placeholder breaks cycles from self-referencing `and`s in unreachable code.
+      kept[v] = v;
+      work.push_back({v, true});
+      work.push_back({i->getOperand(1), false});
+      work.push_back({i->getOperand(0), false});
+      continue;
+    }
+    auto *i = cast<BinaryOperator>(v);
+    Value *x = i->getOperand(0), *y = i->getOperand(1);
+    Value *a = kept[x], *b = kept[y];
+    if (a == x && b == y)
+      kept[v] = v;
+    else if (!a || !b)
+      kept[v] = a ? a : b;
+    else
+      kept[v] = BinaryOperator::CreateAnd(a, b, "", i->getIterator());
   }
-  Value *x = i->getOperand(0), *y = i->getOperand(1);
-  Value *a = keptDivremCondition(x, off), *b = keptDivremCondition(y, off);
-  if (a == x && b == y)
-    return cond;
-  if (!a || !b)
-    return a ? a : b;
-  return BinaryOperator::CreateAnd(a, b, "", i->getIterator());
+  return kept[cond];
 }
 
 // The sanitizers, as -fsanitize= names them, that the branch from pred
@@ -2304,24 +2328,32 @@ static void pruneUnreachable(Module &m, StringRef entry) {
   SmallPtrSet<const GlobalValue *, 32> reachable;
   SmallPtrSet<const Constant *, 32> seenConsts;
   SmallVector<const GlobalValue *, 64> work;
-  auto mark = [&](auto &self, const Value *v) -> void {
-    if (auto *gv = dyn_cast<GlobalValue>(v)) {
-      if (reachable.insert(gv).second)
-        work.push_back(gv);
-    } else if (auto *c = dyn_cast<Constant>(v)) {
-      if (!isa<ConstantData>(c) && seenConsts.insert(c).second)
-        for (const Use &u : c->operands())
-          self(self, u.get());
+  SmallVector<const Constant *, 16> constWork;
+  auto mark = [&](const Value *rootVal) {
+    auto enqueue = [&](const Value *v) {
+      if (auto *gv = dyn_cast<GlobalValue>(v)) {
+        if (reachable.insert(gv).second)
+          work.push_back(gv);
+      } else if (auto *c = dyn_cast<Constant>(v)) {
+        if (!isa<ConstantData>(c) && seenConsts.insert(c).second)
+          constWork.push_back(c);
+      }
+    };
+    enqueue(rootVal);
+    while (!constWork.empty()) {
+      const Constant *c = constWork.pop_back_val();
+      for (const Use &u : c->operands())
+        enqueue(u.get());
     }
   };
 
-  mark(mark, root);
+  mark(root);
   for (StringRef special : {"llvm.used", "llvm.compiler.used"})
     if (GlobalVariable *g = m.getNamedGlobal(special))
-      mark(mark, g);
+      mark(g);
   for (GlobalValue &g : m.global_values())
     if (runsAtLoad(g))
-      mark(mark, &g);
+      mark(&g);
   // A C library model linked later may call a library function the program
   // defines, as realloc calls malloc; the program's definition must stay, or
   // the model's or the walker's would replace it.
@@ -2329,29 +2361,29 @@ static void pruneUnreachable(Module &m, StringRef entry) {
   LibFunc lf;
   for (Function &f : m)
     if (!f.isDeclaration() && !f.hasLocalLinkage() && tlii.getLibFunc(f.getName(), lf))
-      mark(mark, &f);
+      mark(&f);
 
   while (!work.empty()) {
     const GlobalValue *gv = work.pop_back_val();
     if (auto *f = dyn_cast<Function>(gv)) {
       if (f->hasPersonalityFn())
-        mark(mark, f->getPersonalityFn());
+        mark(f->getPersonalityFn());
       if (f->hasPrefixData())
-        mark(mark, f->getPrefixData());
+        mark(f->getPrefixData());
       if (f->hasPrologueData())
-        mark(mark, f->getPrologueData());
+        mark(f->getPrologueData());
       for (const Instruction &inst : instructions(*f))
         for (const Use &u : inst.operands())
-          mark(mark, u.get());
+          mark(u.get());
     } else if (auto *g = dyn_cast<GlobalVariable>(gv)) {
       if (g->hasInitializer())
-        mark(mark, g->getInitializer());
+        mark(g->getInitializer());
     } else if (auto *a = dyn_cast<GlobalAlias>(gv)) {
       if (const Constant *aliasee = a->getAliasee())
-        mark(mark, aliasee);
+        mark(aliasee);
     } else if (auto *ifunc = dyn_cast<GlobalIFunc>(gv)) {
       if (const Constant *resolver = ifunc->getResolver())
-        mark(mark, resolver);
+        mark(resolver);
     }
   }
 

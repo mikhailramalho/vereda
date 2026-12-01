@@ -314,17 +314,22 @@ inline const llvm::DIType *pointee(const llvm::DIType *ty) {
 // Whether a and b, without typedefs and qualifiers, are one C type. Each
 // compile unit has its own nodes, so types are compared by what C compares.
 inline bool sameType(const llvm::DIType *a, const llvm::DIType *b) {
-  a = stripTypedefs(a);
-  b = stripTypedefs(b);
-  if (a == b)
-    return true;
-  if (!a || !b || a->getTag() != b->getTag() || a->getSizeInBits() != b->getSizeInBits())
-    return false;
-  if (auto *x = llvm::dyn_cast<llvm::DIBasicType>(a))
-    return x->getName() == b->getName();
-  if (auto *x = llvm::dyn_cast<llvm::DIDerivedType>(a))
-    return sameType(x->getBaseType(), llvm::cast<llvm::DIDerivedType>(b)->getBaseType());
-  return !a->getName().empty() && a->getName() == b->getName();
+  for (;;) {
+    a = stripTypedefs(a);
+    b = stripTypedefs(b);
+    if (a == b)
+      return true;
+    if (!a || !b || a->getTag() != b->getTag() || a->getSizeInBits() != b->getSizeInBits())
+      return false;
+    if (auto *x = llvm::dyn_cast<llvm::DIBasicType>(a))
+      return x->getName() == b->getName();
+    if (auto *x = llvm::dyn_cast<llvm::DIDerivedType>(a)) {
+      a = x->getBaseType();
+      b = llvm::cast<llvm::DIDerivedType>(b)->getBaseType();
+      continue;
+    }
+    return !a->getName().empty() && a->getName() == b->getName();
+  }
 }
 
 // The path from a variable of debug type ty to the subobject of type target
