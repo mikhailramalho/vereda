@@ -13,6 +13,3 @@ int main()
 // Imported from ESBMC regression/esbmc/memcmp_null_operand_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: NULL pointer on memcmp$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

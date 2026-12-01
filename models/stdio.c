@@ -186,3 +186,25 @@ int pclose(FILE *s) {
   free(s);
   return __VERIFIER_nondet_int();
 }
+
+// C17 7.21.7.9: puts writes a string and a newline to stdout, returning a
+// nonnegative value or EOF.  A volatile read of the first byte is enough to
+// check that s is not null and not freed; reading further costs an unwinding
+// bound in every program that calls puts.
+int puts(const char *s) {
+  (void)*(const volatile char *)s;
+  int r = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= 0 || r == EOF);
+  return r;
+}
+
+// C17 7.21.7.4: fputs writes a string to a stream, returning a nonnegative
+// value or EOF.  It reads the first byte of s the same way puts does, and
+// does nothing with stream.
+int fputs(const char *s, FILE *stream) {
+  (void)*(const volatile char *)s;
+  (void)stream;
+  int r = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= 0 || r == EOF);
+  return r;
+}

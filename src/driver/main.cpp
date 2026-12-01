@@ -175,6 +175,9 @@ static cl::opt<Property> property(
                clEnumValN(Property::NoOverflow, "no-overflow", "a clang sanitizer check"),
                clEnumValN(Property::ValidFree, "valid-free",
                           "a free of a pointer no allocator returned, or already freed"),
+               clEnumValN(Property::ValidMemSafety, "valid-memsafety",
+                          "an invalid free, a null dereference or a dereference of a freed "
+                          "object; never TRUE, as memtrack and bounds are not checked"),
                clEnumValN(Property::Termination, "termination",
                           "every run ends: TRUE when SCEV bounds every loop and nothing "
                           "recurses, or when the bound unwinds every loop; never FALSE")),
@@ -294,6 +297,8 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("pointer");
   if (property == Property::ValidFree)
     on.push_back("valid-free");
+  if (property == Property::ValidMemSafety)
+    on.push_back("valid-memsafety");
   if (all && ubDivByZeroCheck)
     on.push_back("div-by-zero");
   if (all && vlaSizeCheck)
@@ -682,15 +687,26 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     outs() << "\n";
     // A failed unwinding assertion is no violation of the property, nor any
     // failure of termination, which shows no non-termination.
+    auto deref = [&] {
+      vereda::checks::Property p = verdict.check->property;
+      return p == vereda::checks::Property::NullDereference ||
+             p == vereda::checks::Property::UseAfterFree ||
+             p == vereda::checks::Property::MemcpyBounds ||
+             p == vereda::checks::Property::MemsetBounds ||
+             p == vereda::checks::Property::MemcmpBounds;
+    };
     svcomp(!bug || property == Property::Termination ? "UNKNOWN"
            : property == Property::UnreachCall ? "FALSE_REACH"
-           : property == Property::ValidFree   ? "FALSE_FREE"
-                                               : "FALSE_OVERFLOW");
+           : property == Property::ValidFree ||
+                   (property == Property::ValidMemSafety && !deref()) ? "FALSE_FREE"
+           : property == Property::ValidMemSafety ? "FALSE_DEREF"
+                                                  : "FALSE_OVERFLOW");
     return finish(1);
   }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
   outs() << "\n";
-  svcomp("TRUE");
+  // Memory tracking and bounds are not checked: no violation is no proof.
+  svcomp(property == Property::ValidMemSafety ? "UNKNOWN" : "TRUE");
   return finish(0);
 }
 
@@ -719,8 +735,10 @@ static int run(int argc, char **argv) {
     errs() << "vereda: --no-assertions conflicts with --property unreach-call\n";
     return ErrorExit;
   }
-  if (!ubPointerCheck && property == Property::ValidFree) {
-    errs() << "vereda: --ub-pointer-check=false conflicts with --property valid-free\n";
+  if (!ubPointerCheck &&
+      (property == Property::ValidFree || property == Property::ValidMemSafety)) {
+    errs() << "vereda: --ub-pointer-check=false conflicts with --property "
+           << (property == Property::ValidFree ? "valid-free" : "valid-memsafety") << "\n";
     return ErrorExit;
   }
   SmallVector<StringRef, 4> sets;
@@ -766,7 +784,9 @@ static int run(int argc, char **argv) {
                        ubFloatCastOverflowCheck && property == Property::All,
                        ubAlignmentCheck && property == Property::All,
                        ubUninitCheck && property == Property::All,
-                       ubPointerCheck && property == Property::All, errorLabel, unchecked);
+                       ubPointerCheck && (property == Property::All ||
+                                          property == Property::ValidMemSafety),
+                       errorLabel, unchecked);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;

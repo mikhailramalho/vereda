@@ -206,6 +206,29 @@ void Terms::truths(const Ref &cond, bool holds,
   });
 }
 
+bool Terms::alternatives(const Ref &cond, bool holds, Ref &a, Ref &b) {
+  const Node *n = node(cond);
+  if (!n || !((n->op == Op::Or && holds) || (n->op == Op::And && !holds) ||
+              (n->op == Op::Ite && n->b.isBool())) || !within(cond, 32))
+    return false;
+  if (n->op == Op::Or) {
+    a = n->a; b = n->b;
+  } else if (n->op == Op::And) {
+    a = lnot(n->a); b = lnot(n->b);
+  } else {
+    Ref yes = holds ? n->b : lnot(n->b), no = holds ? n->c : lnot(n->c);
+    if (isFalse(yes) || isFalse(no)) return false;
+    if (isTrue(yes)) {
+      a = n->a; b = no;
+    } else if (isTrue(no)) {
+      a = lnot(n->a); b = yes;
+    } else {
+      a = land(n->a, yes); b = land(lnot(n->a), no);
+    }
+  }
+  return true;
+}
+
 bool Terms::within(const Ref &e, unsigned cap) const {
   llvm::SmallVector<Ref, 16> work{e};
   llvm::DenseSet<const void *> seen;
@@ -1030,8 +1053,19 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       return select(arr, index);
   }
   // A read where the last store wrote is the value stored.
-  if (const Node *n = node(arr); n && n->op == Op::Store && n->b == index)
-    return n->c;
+  const Node *last = node(arr);
+  if (last && last->op == Op::Store && last->b == index)
+    return last->c;
+  // Each arm just stored at the read index: select the values, without
+  // asking the solver to construct either complete array model.
+  if (last && last->op == Op::Ite) {
+    const Node *yes = node(last->b), *no = node(last->c);
+    if (yes && no && yes->op == Op::Store && no->op == Op::Store &&
+        yes->b == index && no->b == index) {
+      Ref guard = last->a, a = yes->c, b = no->c;
+      return ite(guard, a, b);
+    }
+  }
   // A read of a constant array is its value, at any index.
   unsigned steps = 256;
   if (const APInt *ci = constant(index))
@@ -1696,7 +1730,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
   // A disjunction of equalities bounds one term by the constants it can be.
   // Share this extra search budget across all literals of the condition.
   unsigned alternativeBudget = 64;
-  auto alternatives = [&](const Ref &lit, bool holds) {
+  auto constantAlternatives = [&](const Ref &lit, bool holds) {
     llvm::SmallVector<std::pair<Ref, bool>, 8> work{{lit, holds}};
     llvm::DenseSet<std::pair<const void *, unsigned>> seen;
     Ref subject;
@@ -1829,7 +1863,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     if (!p) return;
     const Node &n = *p;
     if (n.op == Op::Or || n.op == Op::And || n.op == Op::Ite) {
-      if (!alternatives(lit, h))
+      if (!constantAlternatives(lit, h))
         disjunction(lit, h);
       return;
     }

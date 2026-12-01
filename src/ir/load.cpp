@@ -131,12 +131,17 @@ static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt
 // make the objects passed to the function exposed. A second argument says
 // whether the base may be null, so the walker makes the null claim only
 // where it did before (an alloca or a global has a null arg and no claim).
+// A memory operation (memcpy, memset, memcmp, ...) has a check per pointer
+// operand, which the third argument, its length, makes hold where the
+// length is 0; the fourth, a kind, picks ESBMC's wording for the null
+// check: 0 an access or memset, 1 and 2 a copy's destination and source,
+// 3 memcmp or bcmp, 4 memchr.
 static void checkDereferences(Module &m) {
   LLVMContext &ctx = m.getContext();
   auto *ptr = PointerType::getUnqual(ctx);
-  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref",
-                                               Type::getVoidTy(ctx), ptr,
-                                               Type::getInt1Ty(ctx));
+  auto *i64 = Type::getInt64Ty(ctx);
+  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), ptr,
+                                               Type::getInt1Ty(ctx), i64, Type::getInt32Ty(ctx));
   auto *fn = cast<Function>(check.getCallee());
   // Not willreturn: an access to null after it is undefined behaviour, and
   // LLVM removes a call that surely returns before it, as the divisor check
@@ -144,25 +149,59 @@ static void checkDereferences(Module &m) {
   fn->setDoesNotThrow();
   fn->setOnlyAccessesInaccessibleMemory();
   fn->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+  struct Access {
+    Instruction *at;
+    Value *p, *length;
+    unsigned kind;
+  };
   for (Function &f : m) {
-    SmallVector<std::pair<Instruction *, Value *>, 16> accesses;
+    SmallVector<Access, 16> accesses;
     for (Instruction &i : instructions(f)) {
       Value *p = getLoadStorePointerOperand(&i);
       if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
         p = rmw->getPointerOperand();
       else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&i))
         p = x->getPointerOperand();
-      if (p)
-        accesses.push_back({&i, p});
+      if (p) {
+        accesses.push_back({&i, p, ConstantInt::get(i64, 1), 0});
+        continue;
+      }
+      if (auto *mt = dyn_cast<MemTransferInst>(&i)) {
+        accesses.push_back({&i, mt->getRawDest(), mt->getLength(), 1});
+        accesses.push_back({&i, mt->getRawSource(), mt->getLength(), 2});
+        continue;
+      }
+      if (auto *ms = dyn_cast<MemSetInst>(&i)) {
+        accesses.push_back({&i, ms->getRawDest(), ms->getLength(), 0});
+        continue;
+      }
+      // The library functions, as the models (built with -fno-builtin) and
+      // a program compiled so call them: bodyless or a model, without debug
+      // info. A program's own memcpy is walked as written.
+      auto *c = dyn_cast<CallInst>(&i);
+      Function *callee = c ? c->getCalledFunction() : nullptr;
+      if (!callee || (!callee->isDeclaration() && callee->getSubprogram()) || c->arg_size() != 3 ||
+          !c->getArgOperand(2)->getType()->isIntegerTy())
+        continue;
+      StringRef name = callee->getName();
+      Value *n = c->getArgOperand(2);
+      bool copy = name == "memcpy" || name == "memmove";
+      bool compare = name == "memcmp" || name == "bcmp";
+      if (copy || compare || name == "memset" || name == "memchr")
+        accesses.push_back({&i, c->getArgOperand(0), n,
+                            copy ? 1u : compare ? 3u : name == "memchr" ? 4u : 0u});
+      if (copy || compare)
+        accesses.push_back({&i, c->getArgOperand(1), n, copy ? 2u : 3u});
     }
     if (accesses.empty())
       continue;
     DominatorTree dt(f);
-    for (auto [i, p] : accesses) {
+    for (auto [i, p, length, kind] : accesses) {
       bool maybeNull = false;
       if (Value *base = derefBase(p, i, &dt, maybeNull)) {
         IRBuilder<> b(i);
-        b.CreateCall(check, {b.CreatePointerCast(base, ptr), b.getInt1(maybeNull)});
+        b.CreateCall(check, {b.CreatePointerCast(base, ptr), b.getInt1(maybeNull),
+                             b.CreateZExtOrTrunc(length, i64), b.getInt32(kind)});
       }
     }
   }

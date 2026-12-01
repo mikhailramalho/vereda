@@ -1,6 +1,8 @@
 // A memmove of a nondet size onto an overlapping range reads every source
 // byte before writing: a[4] gets the old a[2], both byte by byte (a small
-// object) and in the lambda (a large one, the size unbounded).
+// object) and in the lambda (a large one, the size unbounded). Pointer
+// checks are off: a size past the object is memop_bounds_*'s (#463).
+// RUN: --ub-pointer-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <string.h>
 extern unsigned __VERIFIER_nondet_uint(void);
