@@ -41,11 +41,13 @@ size_t __vereda_object_size(const void *p);
 static size_t string(char *s, size_t cap, size_t len, const void *p, int wide, int prec,
                      int width, int left) {
 #define AT(i) (wide ? (char)((const wchar_t *)p)[i] : ((const char *)p)[i])
-  // A string with no NUL in its object ends at the object's end, as in
-  // ESBMC's model: its length never passes what is left of the object.
+  // A string with no NUL in its object reads one character past the
+  // object's end, which the bounds check reports (C17 7.21.6.1p8: without
+  // a precision covering it, the array must hold a NUL), and stops there, so
+  // that its length never passes what is left of the object.
   size_t room = __vereda_object_size(p) / (wide ? sizeof(wchar_t) : 1);
   int n = 0;
-  while ((prec < 0 || n < prec) && (size_t)n < room && AT(n))
+  while ((prec < 0 || n < prec) && AT(n) && (size_t)n < room)
     ++n;
   if (!left)
     PAD(' ', width - n);
