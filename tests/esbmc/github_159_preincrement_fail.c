@@ -12,6 +12,3 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc/github_159_preincrement_fail
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

@@ -575,10 +575,11 @@ private:
   }
 
   // A call that marks a local without reading or writing it: ir's
-  // __vereda_uninitialised, or llvm.lifetime.
+  // __vereda_uninitialised and __vereda_check_access, or llvm.lifetime.
   static bool marksOnly(const CallBase *c) {
     const Function *f = c->getCalledFunction();
     return f && (f->getName() == "__vereda_uninitialised" ||
+                 f->getName() == "__vereda_check_access" ||
                  f->getIntrinsicID() == Intrinsic::lifetime_start ||
                  f->getIntrinsicID() == Intrinsic::lifetime_end);
   }
@@ -2081,6 +2082,14 @@ private:
         return guard;
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
+    }
+    // A load whose value was unused (ir's checkUnusedLoads): its checks,
+    // for the number of bytes the second argument says.
+    if (name == "__vereda_check_access") {
+      uint64_t bytes = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
+      accessChecks(c, guard, enc.value(c.getArgOperand(0)),
+                   Type::getIntNTy(c.getContext(), 8 * bytes), st);
+      return guard;
     }
     // A load or store through c's pointer argument follows (ir's
     // checkDereferences), or a memory operation of the length the third
