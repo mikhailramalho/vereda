@@ -14,6 +14,3 @@ int main()
 // Imported from ESBMC regression/esbmc/loop_local_l1_reuse_address_fail
 // EXPECT: FAILED +\[main\.expired-pointer-dereference\.1\]
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: FAILED +\[main\.expired-pointer-dereference\.1\]
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

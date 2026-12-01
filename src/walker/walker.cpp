@@ -1775,8 +1775,22 @@ private:
       if (enc.intrinsic(c) || memoryFunction(c, name, guard, st))
         return guard;
       if (name.starts_with("llvm.lifetime")) {
-        if (accessChecked())
-          mem.setLive(st, enc.value(c.getArgOperand(0)), name.starts_with("llvm.lifetime.start"));
+        if (!accessChecked())
+          return guard;
+        bool start = name.starts_with("llvm.lifetime.start");
+        Term p = enc.value(c.getArgOperand(0));
+        auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+        std::vector<uint64_t> locals;
+        // A local whose life may have ended starts the next one as a new
+        // object (C17 6.2.4p6: each entry into its block makes one), so that
+        // pointers into the old one stay expired.
+        if (start && a && a->isStaticAlloca() && !t.isFalse(mem.expired(st, p, locals)) &&
+            renews(cast<IntrinsicInst>(c), *a))
+          newLocal(*a, t.bv(a->getDataLayout().getTypeAllocSize(a->getAllocatedType()),
+                            mem.pointerBits()),
+                   guard, st);
+        else
+          mem.setLive(st, p, start);
         return guard;
       }
       if (name.starts_with("llvm.dbg") || name == "llvm.assume")
@@ -2650,6 +2664,62 @@ private:
 
   // alloca, load and store, and the atomics. Returns false for any other
   // instruction.
+  // A new object of size bytes for local a, which exists where guard holds,
+  // bound to a.
+  void newLocal(AllocaInst &a, Term size, Term guard, memory::State &st) {
+    Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
+    if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
+      mem.setScalar(p);
+    if (const DILocalVariable *var = ir::declaredVariable(a))
+      nameObject(p, {var->getName().str(), var->getType(), a.getFunction()->getName().str(),
+                     false});
+    ownObject(st, &a, p, a.getDataLayout());
+    if (opts.uninitCheck)
+      mem.markUninitialised(st, p);
+    enc.bind(&a, p);
+  }
+
+  // Whether lifetime.start s of local a starts a's next life as a new
+  // object (newLocal): s dominates every use of a outside the entry block
+  // (whose stores are its nondet initialiser) other than lifetime markers,
+  // so that every later use sees the new object; and a's address, or an
+  // address into it, goes somewhere other than a load, a store through it,
+  // a comparison or one of ir's checks (a phi, a select, memory, a call),
+  // from where it may be read after the life ends.
+  bool renews(const IntrinsicInst &s, AllocaInst &a) {
+    auto [it, inserted] = renewing.try_emplace(&s, false);
+    if (!inserted)
+      return it->second;
+    const DominatorTree &dt = info(*a.getFunction()).dt;
+    const BasicBlock *entry = &a.getFunction()->getEntryBlock();
+    for (const Use &u : a.uses()) {
+      auto *user = cast<Instruction>(u.getUser());
+      auto *ii = dyn_cast<IntrinsicInst>(user);
+      if ((!ii || !ii->isLifetimeStartOrEnd()) && user->getParent() != entry &&
+          !dt.dominates(&s, u))
+        return false;
+    }
+    SmallVector<const Value *, 8> work{&a};
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      for (const User *u : v->users()) {
+        if (isa<GetElementPtrInst>(u)) {
+          work.push_back(u);
+          continue;
+        }
+        auto *store = dyn_cast<StoreInst>(u);
+        auto *call = dyn_cast<CallBase>(u);
+        bool stays = isa<LoadInst, ICmpInst>(u) || (store && store->getValueOperand() != v) ||
+                     (call && (marksOnly(call) || (call->getCalledFunction() &&
+                                                   call->getCalledFunction()->getName().starts_with(
+                                                       "__vereda_check_"))));
+        if (!stays)
+          return it->second = true;
+      }
+    }
+    return false;
+  }
+
   bool memoryAccess(Instruction &inst, Term &guard, memory::State &st) {
     if (auto *a = dyn_cast<AllocaInst>(&inst)) {
       const DataLayout &dl = a->getDataLayout();
@@ -2680,16 +2750,7 @@ private:
       }
       Term size = zeroSize ? t.bv(0, bits)
                            : t.mul(enc.resize(count, bits, false), t.bv(elemSize, bits));
-      Term p = mem.allocate(size, a->getAlign().value(), guard, exposed(a));
-      if (!a->getAllocatedType()->isArrayTy() && !a->isArrayAllocation())
-        mem.setScalar(p);
-      if (const DILocalVariable *var = ir::declaredVariable(*a))
-        nameObject(p, {var->getName().str(), var->getType(), a->getFunction()->getName().str(),
-                       false});
-      ownObject(st, a, p, dl);
-      if (opts.uninitCheck)
-        mem.markUninitialised(st, p);
-      enc.bind(a, p);
+      newLocal(*a, size, guard, st);
       return true;
     }
     auto checkInitRead = [&](Term p, Value *ptr, Type *ty) {
@@ -3212,7 +3273,8 @@ private:
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
-  DenseMap<const Value *, unsigned> owns; // ownsArrays, per alloca and global
+  DenseMap<const Value *, unsigned> owns;      // ownsArrays, per alloca and global
+  DenseMap<const Instruction *, bool> renewing; // renews, per lifetime.start
   DenseMap<const Value *, bool> exposes;  // exposed, per alloca, global and function
   DenseMap<const Value *, bool> capturedProvenance; // provenanceCaptured, per alloca and global
   DenseMap<const Value *, bool> noPointers;         // holdsNoPointers, per alloca and global
