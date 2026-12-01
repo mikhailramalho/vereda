@@ -457,8 +457,11 @@ private:
       Term len = enc.fresh(sizeTy, "argv_size_" + std::to_string(i));
       t.addConstraint(t.land(t.ule(t.bv(1, bits), len), t.ule(len, t.bv(MaxArgBytes, bits))));
       Term arg = mem.allocate(len, 1, t.boolean(true), exposed(f.getArg(1)));
-      mem.store(st, mem.advance(arg, t.sub(len, t.bv(1, bits))), t.bv(0, 8),
-                Type::getInt8Ty(ctx));
+      // Its last byte is 0 as a constraint on the bytes it starts with, not a
+      // store at a symbolic offset, which every later read would choose on.
+      t.addConstraint(t.eq(mem.load(st, mem.advance(arg, t.sub(len, t.bv(1, bits))),
+                                    Type::getInt8Ty(ctx)),
+                           t.bv(0, 8)));
       // argv[0] is always an argument: argc is at least 1.
       Term index = t.bv(i, w);
       mem.store(st, at,
