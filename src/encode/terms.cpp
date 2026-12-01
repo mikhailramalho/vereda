@@ -1723,7 +1723,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
   // A disjunction of equalities bounds one term by the constants it can be.
   // Share this extra search budget across all literals of the condition.
   unsigned alternativeBudget = 64;
-  auto alternatives = [&](const Ref &lit, bool holds) {
+  auto constantAlternatives = [&](const Ref &lit, bool holds) {
     llvm::SmallVector<std::pair<Ref, bool>, 8> work{{lit, holds}};
     llvm::DenseSet<std::pair<const void *, unsigned>> seen;
     Ref subject;
@@ -1787,7 +1787,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     if (!p) return;
     const Node &n = *p;
     if (n.op == Op::Or || n.op == Op::And || n.op == Op::Ite) {
-      alternatives(lit, h);
+      constantAlternatives(lit, h);
       return;
     }
     bool sign = n.op == Op::Slt || n.op == Op::Sle;
