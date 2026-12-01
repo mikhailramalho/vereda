@@ -277,9 +277,19 @@ std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
 Term Encoder::value(const Value *v) {
   if (auto it = env.find(v); it != env.end())
     return root(facts, it->second);
-  if (constCache)
-    if (auto it = constCache->find(v); it != constCache->end())
+  if (constEval) {
+    if (auto it = constEval->cached.find(v); it != constEval->cached.end())
       return it->second;
+    if (auto it = constEval->undef.find(v); it != constEval->undef.end() && !it->second.empty())
+      return it->second.pop_back_val();
+  }
+  auto isLeaf = [&](const Value *val) -> bool {
+    if (isa<ConstantInt, UndefValue, ConstantPointerNull, GlobalVariable, Function>(val))
+      return true;
+    if (auto *cf = dyn_cast<ConstantFP>(val))
+      return ieee(cf->getType()) != nullptr;
+    return false;
+  };
   auto encodeLeaf = [&](const Value *val) -> Term {
     if (auto *ci = dyn_cast<ConstantInt>(val))
       return ci->getBitWidth() == 1 ? t.boolean(ci->isOne()) : t.bv(ci->getValue());
@@ -287,20 +297,23 @@ Term Encoder::value(const Value *v) {
       return fresh(val->getType(), "undef");
     if (isa<ConstantPointerNull>(val))
       return mem.null();
-    if (auto *cf = dyn_cast<ConstantFP>(val); cf && ieee(cf->getType()))
+    if (auto *cf = dyn_cast<ConstantFP>(val))
       return floatValue(cf->getValueAPF(), cf->getType());
     if (auto *g = dyn_cast<GlobalVariable>(val))
       return mem.global(g);
-    if (auto *f = dyn_cast<Function>(val))
-      return mem.global(f);
-    return {};
+    return mem.global(cast<Function>(val));
   };
-  if (Term leaf = encodeLeaf(v))
-    return leaf;
+  if (isLeaf(v))
+    return encodeLeaf(v);
 
+  auto isPackedAggregate = [&](const Value *val) {
+    Type *ty = val->getType();
+    return (vectorElementWidth(ty) || (ty->isStructTy() && packedWidth(ty))) &&
+           isa<Constant>(val);
+  };
   auto encodeCompound = [&](const Value *val) -> Term {
     Type *ty = val->getType();
-    if ((vectorElementWidth(ty) || (ty->isStructTy() && packedWidth(ty))) && isa<Constant>(val)) {
+    if (isPackedAggregate(val)) {
       auto *c = cast<Constant>(val);
       unsigned n = ty->isStructTy() ? ty->getStructNumElements()
                                     : cast<FixedVectorType>(ty)->getNumElements();
@@ -326,48 +339,97 @@ Term Encoder::value(const Value *v) {
     throw Unsupported("value " + describe(val));
   };
 
-  if (constCache)
+  if (constEval)
+    return encodeCompound(v);
+
+  // Fast path: when every direct operand is a leaf or already in env (the
+  // common case for constant GEPs and flat aggregates), evaluate directly
+  // without allocating worklist maps.
+  auto isSimple = [&](const Value *op) { return !op || env.contains(op) || isLeaf(op); };
+  bool allSimple = true;
+  if (isPackedAggregate(v)) {
+    auto *c = cast<Constant>(v);
+    Type *ty = v->getType();
+    unsigned n = ty->isStructTy() ? ty->getStructNumElements()
+                                  : cast<FixedVectorType>(ty)->getNumElements();
+    for (unsigned i = 0; i < n; ++i)
+      if (!isSimple(c->getAggregateElement(i))) {
+        allSimple = false;
+        break;
+      }
+  } else if (auto *ce = dyn_cast<ConstantExpr>(v)) {
+    for (const Use &u : ce->operands())
+      if (!isSimple(u.get())) {
+        allSimple = false;
+        break;
+      }
+  }
+  if (allSimple)
     return encodeCompound(v);
 
   // Evaluate nested constant expressions and packed aggregate constants
   // bottom-up so value/gep/castTo/binary never recurse with expression depth.
-  DenseMap<const Value *, Term> local;
-  struct CacheScope {
-    const DenseMap<const Value *, Term> *&slot;
-    const DenseMap<const Value *, Term> *prev;
-    ~CacheScope() { slot = prev; }
-  } scope{constCache, constCache};
-  constCache = &local;
+  // Nodes whose subtree holds an undef/poison are not cached in eval.cached,
+  // so every occurrence produces fresh undef symbols.
+  ConstEval eval;
+  DenseSet<const Value *> hasUndef;
+  struct EvalScope {
+    ConstEval *&slot;
+    ConstEval *prev;
+    ~EvalScope() { slot = prev; }
+  } scope{constEval, constEval};
+  constEval = &eval;
 
   SmallVector<std::pair<const Value *, bool>, 16> work{{v, false}};
   while (!work.empty()) {
     auto [cur, ready] = work.pop_back_val();
-    if (env.contains(cur) || local.contains(cur))
-      continue;
-    if (isa<ConstantInt, UndefValue, ConstantPointerNull, ConstantFP, GlobalVariable, Function>(cur))
+    if (env.contains(cur) || eval.cached.contains(cur) || isLeaf(cur))
       continue;
     if (!ready) {
       work.push_back({cur, true});
-      Type *ty = cur->getType();
-      if ((vectorElementWidth(ty) || (ty->isStructTy() && packedWidth(ty))) &&
-          isa<Constant>(cur)) {
+      if (isPackedAggregate(cur)) {
         auto *c = cast<Constant>(cur);
+        Type *ty = cur->getType();
         unsigned n = ty->isStructTy() ? ty->getStructNumElements()
                                       : cast<FixedVectorType>(ty)->getNumElements();
         for (unsigned i = 0; i < n; ++i)
           if (Constant *e = c->getAggregateElement(i))
-            if (!env.contains(e) && !local.contains(e))
+            if (!env.contains(e) && !eval.cached.contains(e) && !isLeaf(e))
               work.push_back({e, false});
       } else if (auto *ce = dyn_cast<ConstantExpr>(cur)) {
         for (const Use &u : reverse(ce->operands()))
-          if (!env.contains(u.get()) && !local.contains(u.get()))
+          if (!env.contains(u.get()) && !eval.cached.contains(u.get()) && !isLeaf(u.get()))
             work.push_back({u.get(), false});
       }
       continue;
     }
-    local[cur] = encodeCompound(cur);
+    bool undefSubtree = false;
+    auto checkUndef = [&](const Value *op) {
+      if (op && (isa<UndefValue>(op) || hasUndef.contains(op)))
+        undefSubtree = true;
+    };
+    if (isPackedAggregate(cur)) {
+      auto *c = cast<Constant>(cur);
+      Type *ty = cur->getType();
+      unsigned n = ty->isStructTy() ? ty->getStructNumElements()
+                                    : cast<FixedVectorType>(ty)->getNumElements();
+      for (unsigned i = 0; i < n; ++i)
+        checkUndef(c->getAggregateElement(i));
+    } else if (auto *ce = dyn_cast<ConstantExpr>(cur)) {
+      for (const Use &u : ce->operands())
+        checkUndef(u.get());
+    }
+    Term r = encodeCompound(cur);
+    if (undefSubtree) {
+      hasUndef.insert(cur);
+      eval.undef[cur].push_back(std::move(r));
+    } else {
+      eval.cached[cur] = std::move(r);
+    }
   }
-  return local.lookup(v);
+  if (auto it = eval.cached.find(v); it != eval.cached.end())
+    return it->second;
+  return eval.undef[v].pop_back_val();
 }
 
 Term Encoder::resize(Term v, unsigned width, bool isSigned) {

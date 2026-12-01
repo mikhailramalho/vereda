@@ -344,7 +344,11 @@ private:
   memory::Memory &mem;
   camada::FPEncoding fpEncoding;
   llvm::DenseMap<const llvm::Value *, Term> env;
-  const llvm::DenseMap<const llvm::Value *, Term> *constCache = nullptr;
+  struct ConstEval {
+    llvm::DenseMap<const llvm::Value *, Term> cached;
+    llvm::DenseMap<const llvm::Value *, llvm::SmallVector<Term, 2>> undef;
+  };
+  ConstEval *constEval = nullptr;
   std::vector<std::pair<const llvm::Value *, Term>> undoLog;
   std::vector<std::pair<const llvm::Value *, Term>> suffixLog;
   llvm::DenseMap<const llvm::Value *, Term> checkpointSaved;
