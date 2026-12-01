@@ -14,7 +14,7 @@ namespace vereda::checks {
 
 enum class Property { Assertion, ArithmeticOverflow, Shift, DivisionByZero, CountZero, FloatCastOverflow, Alignment, UninitialisedRead, ArrayBounds,
                       InvalidFree, FreeNonDynamic, FreeOffset, DoubleFree, NullDereference,
-                      UseAfterFree, MemcpyBounds, MemsetBounds, Unwinding, Recursion };
+                      UseAfterFree, MemcpyBounds, MemsetBounds, MemcmpBounds, Unwinding, Recursion };
 
 struct Check {
   Property property;
@@ -50,6 +50,7 @@ struct Check {
     case Property::UseAfterFree: return "invalidated-dynamic-object";
     case Property::MemcpyBounds: return "memcpy-out-of-bounds";
     case Property::MemsetBounds: return "memset-out-of-bounds";
+    case Property::MemcmpBounds: return "memcmp-out-of-bounds";
     default: return "assertion";
     }
   }
