@@ -665,85 +665,157 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
   return make({Op::Concat, hi, lo});
 }
 
-Ref Terms::extractConst(const Ref &e, unsigned hi, unsigned lo) {
-  if (const APInt *ce = constant(e))
-    return lo == 0 && hi + 1 == e.width() ? e : bv(ce->extractBits(hi - lo + 1, lo));
-  if (hi < zeros(e))
-    return bv(0, hi - lo + 1);
-  if (const Node *n = node(e)) {
+Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
+  auto peel = [&](Ref cur, unsigned h, unsigned l) -> Ref {
+    for (;;) {
+      if (const APInt *ce = constant(cur))
+        return l == 0 && h + 1 == cur.width() ? cur : bv(ce->extractBits(h - l + 1, l));
+      if (h < zeros(cur))
+        return bv(0, h - l + 1);
+      const Node *n = node(cur);
+      if (!n)
+        return {};
+      switch (n->op) {
+      case Op::Extract:
+        h += n->y;
+        l += n->y;
+        cur = n->a;
+        continue;
+      case Op::Concat: {
+        unsigned w = n->b.width();
+        if (h < w) {
+          cur = n->b;
+          continue;
+        }
+        if (l >= w) {
+          h -= w;
+          l -= w;
+          cur = n->a;
+          continue;
+        }
+        return {};
+      }
+      case Op::ZExt:
+      case Op::SExt:
+        if (h < n->a.width()) {
+          cur = n->a;
+          continue;
+        }
+        return {};
+      default:
+        return {};
+      }
+    }
+  };
+  Ref e = root;
+  for (;;) {
+    if (const APInt *ce = constant(e))
+      return lo == 0 && hi + 1 == e.width() ? e : bv(ce->extractBits(hi - lo + 1, lo));
+    if (hi < zeros(e))
+      return bv(0, hi - lo + 1);
+    const Node *n = node(e);
+    if (!n)
+      return {};
     switch (n->op) {
     case Op::Ite: {
       const Node *b = node(n->b), *c = node(n->c);
       if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
         return {};
-      if (Ref x = extractConst(n->b, hi, lo))
-        if (Ref y = extractConst(n->c, hi, lo); y && x == y)
+      if (Ref x = peel(n->b, hi, lo))
+        if (Ref y = peel(n->c, hi, lo); y && x == y)
           return x;
       return {};
     }
     case Op::Extract:
-      return extractConst(n->a, hi + n->y, lo + n->y);
+      hi += n->y;
+      lo += n->y;
+      e = n->a;
+      continue;
     case Op::Concat: {
       unsigned w = n->b.width();
-      if (hi < w)
-        return extractConst(n->b, hi, lo);
-      if (lo >= w)
-        return extractConst(n->a, hi - w, lo - w);
+      if (hi < w) {
+        e = n->b;
+        continue;
+      }
+      if (lo >= w) {
+        hi -= w;
+        lo -= w;
+        e = n->a;
+        continue;
+      }
       return {};
     }
     case Op::ZExt:
     case Op::SExt:
-      if (hi < n->a.width())
-        return extractConst(n->a, hi, lo);
+      if (hi < n->a.width()) {
+        e = n->a;
+        continue;
+      }
       return {};
     default:
       return {};
     }
   }
-  return {};
 }
 
 // Keep in step with extractConst, which predicts where this folds to a
 // constant without building terms.
-Ref Terms::extract(const Ref &a, unsigned hi, unsigned lo) {
-  if (lo == 0 && hi + 1 == a.width()) return a;
-  if (const APInt *ca = constant(a)) return bv(ca->extractBits(hi - lo + 1, lo));
-  if (hi < zeros(a)) return bv(0, hi - lo + 1);
-  if (Ref r = lift(a, [&](const Ref &x) { return extract(x, hi, lo); }))
-    return r;
-  if (const Node *n = node(a)) {
-    switch (n->op) {
-    case Op::Ite: {
-      // A field that is constant on both sides of a choice of structs, as
-      // the pointer of { ptr, i64 } joined where only the i64 is not: the
-      // pointer stays a choice of known objects, not one read from memory.
-      // Not through a side that is a choice too, which would walk a chain
-      // of joins again at every extract.
-      const Node *b = node(n->b), *c = node(n->c);
-      if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
+Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
+  Ref a = root;
+  for (;;) {
+    if (lo == 0 && hi + 1 == a.width()) return a;
+    if (const APInt *ca = constant(a)) return bv(ca->extractBits(hi - lo + 1, lo));
+    if (hi < zeros(a)) return bv(0, hi - lo + 1);
+    if (Ref r = lift(a, [&](const Ref &x) { return extract(x, hi, lo); }))
+      return r;
+    if (const Node *n = node(a)) {
+      switch (n->op) {
+      case Op::Ite: {
+        // A field that is constant on both sides of a choice of structs, as
+        // the pointer of { ptr, i64 } joined where only the i64 is not: the
+        // pointer stays a choice of known objects, not one read from memory.
+        // Not through a side that is a choice too, which would walk a chain
+        // of joins again at every extract.
+        const Node *b = node(n->b), *c = node(n->c);
+        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
+          break;
+        if (Ref x = extractConst(n->b, hi, lo))
+          if (Ref y = extractConst(n->c, hi, lo))
+            return ite(n->a, x, y);
         break;
-      if (Ref x = extractConst(n->b, hi, lo))
-        if (Ref y = extractConst(n->c, hi, lo))
-          return ite(n->a, x, y);
-      break;
+      }
+      case Op::Extract:
+        hi += n->y;
+        lo += n->y;
+        a = n->a;
+        continue;
+      case Op::Concat: {
+        unsigned w = n->b.width();
+        if (hi < w) {
+          a = n->b;
+          continue;
+        }
+        if (lo >= w) {
+          hi -= w;
+          lo -= w;
+          a = n->a;
+          continue;
+        }
+        break;
+      }
+      case Op::ZExt:
+      case Op::SExt:
+        if (hi < n->a.width()) {
+          a = n->a;
+          continue;
+        }
+        break;
+      default:
+        break;
+      }
     }
-    case Op::Extract:
-      return extract(n->a, hi + n->y, lo + n->y);
-    case Op::Concat: {
-      unsigned w = n->b.width();
-      if (hi < w) return extract(n->b, hi, lo);
-      if (lo >= w) return extract(n->a, hi - w, lo - w);
-      break;
-    }
-    case Op::ZExt:
-    case Op::SExt:
-      if (hi < n->a.width()) return extract(n->a, hi, lo);
-      break;
-    default:
-      break;
-    }
+    return make({Op::Extract, a, {}, {}, hi, lo});
   }
-  return make({Op::Extract, a, {}, {}, hi, lo});
 }
 
 Ref Terms::zext(const Ref &a, unsigned n) {
@@ -816,7 +888,8 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
       // When one arm is the compared constant, expose the guard only if the
       // other arm is small enough that its comparison cannot duplicate a
       // large data term.
-      if (choice && choice->op == Op::Ite) {
+      if (choice && choice->op == Op::Ite && foldDepth < MaxFoldDepth) {
+        FoldGuard guardDepth(foldDepth);
         Ref guard = choice->a, yes = choice->b, no = choice->c;
         if (yes == *c && within(no, 32))
           return lor(guard, eq(no, *c));
@@ -830,11 +903,12 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
   if (a.isBool()) {
     if (ca) return ca->isOne() ? b : lnot(b);
     if (cb) return cb->isOne() ? a : lnot(a);
-  } else if (ca || cb) {
+  } else if ((ca || cb) && foldDepth < MaxFoldDepth) {
     // A constant against a concat compares part by part, so a pointer to a
     // known object is never equal to null or to another object's pointer.
     const Ref &c = ca ? a : b, &x = ca ? b : a;
     if (const Node *n = node(x); n && n->op == Op::Concat) {
+      FoldGuard guardDepth(foldDepth);
       unsigned w = n->b.width();
       return land(eq(extract(c, c.width() - 1, w), n->a), eq(extract(c, w - 1, 0), n->b));
     }
@@ -926,8 +1000,10 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
       return lhs;
     if (andA && na->a == rhs)
       return rhs;
-    if (andA && andB && na->a == nb->a)
+    if (andA && andB && na->a == nb->a && foldDepth < MaxFoldDepth) {
+      FoldGuard guard(foldDepth);
       return land(na->a, lor(na->b, nb->b));
+    }
     // Left-associated disjunction chains from if / else-if / else rejoin from the
     // right when the last two arms collapse to their shared parent guard:
     // ((x or (p and c)) or (p and not c)) folds to (x or p), cascading up the
@@ -1000,35 +1076,45 @@ Ref Terms::lxor(const Ref &a, const Ref &b) {
   return make({Op::Xor, a, b});
 }
 
-Ref Terms::ite(const Ref &c, const Ref &a, const Ref &b) {
-  if (isTrue(c) || a == b) return a;
-  if (isFalse(c)) return b;
-  if (a.isBool()) {
-    if (isTrue(a) && isFalse(b)) return c;
-    if (isFalse(a) && isTrue(b)) return lnot(c);
-  }
-  // An arm that is an ite sharing the other arm merges into one condition,
-  // so that a choice of constants (a phi of malloc's result and null) stays
-  // one ite that split sees.
-  const Node *n = node(a);
-  if (n && n->op == Op::Ite && n->c == b) return ite(land(c, n->a), n->b, b);
-  n = node(b);
-  if (n && n->op == Op::Ite && n->c == a) return ite(land(lnot(c), n->a), n->b, a);
-  // Each arm as its side of the condition sees it: given 0 < m, the arm
-  // ite(m < 0, 0, m) is m (given). Once: the arms given returns need not
-  // be ones it leaves alone, and rebuilding with them again never ended on
-  // zero_sum5.
-  if (!a.isBool()) {
-    Ref p = given(a, c, true), q = given(b, c, false);
-    if (p != a || q != b) {
-      bool outer = inAssuming;
-      inAssuming = true;
-      Ref r = ite(c, p, q);
-      inAssuming = outer;
-      return r;
+Ref Terms::ite(const Ref &c0, const Ref &a0, const Ref &b0) {
+  Ref c = c0, a = a0, b = b0;
+  for (;;) {
+    if (isTrue(c) || a == b) return a;
+    if (isFalse(c)) return b;
+    if (a.isBool()) {
+      if (isTrue(a) && isFalse(b)) return c;
+      if (isFalse(a) && isTrue(b)) return lnot(c);
     }
+    // An arm that is an ite sharing the other arm merges into one condition,
+    // so that a choice of constants (a phi of malloc's result and null) stays
+    // one ite that split sees.
+    if (const Node *n = node(a); n && n->op == Op::Ite && n->c == b) {
+      c = land(c, n->a);
+      a = n->b;
+      continue;
+    }
+    if (const Node *n = node(b); n && n->op == Op::Ite && n->c == a) {
+      c = land(lnot(c), n->a);
+      b = a;
+      a = n->b;
+      continue;
+    }
+    // Each arm as its side of the condition sees it: given 0 < m, the arm
+    // ite(m < 0, 0, m) is m (given). Once: the arms given returns need not
+    // be ones it leaves alone, and rebuilding with them again never ended on
+    // zero_sum5.
+    if (!a.isBool()) {
+      Ref p = given(a, c, true), q = given(b, c, false);
+      if (p != a || q != b) {
+        bool outer = inAssuming;
+        inAssuming = true;
+        Ref r = ite(c, p, q);
+        inAssuming = outer;
+        return r;
+      }
+    }
+    return make({Op::Ite, c, a, b});
   }
-  return make({Op::Ite, c, a, b});
 }
 
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
@@ -1110,11 +1196,12 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
   // A read of a non-nested ite whose arms include a lambda (or two constant
   // arrays) reduces each arm directly instead of constraining the lambda
   // array symbol at every read index.
-  if (const Node *n = node(arr); n && n->op == Op::Ite) {
+  if (const Node *n = node(arr); n && n->op == Op::Ite && foldDepth < MaxFoldDepth) {
     const Node *nb = node(n->b), *nc = node(n->c);
     bool flat = (!nb || nb->op != Op::Ite) && (!nc || nc->op != Op::Ite);
     if (flat && ((!lambdas.empty() && (lambdas.count(n->b.id()) || lambdas.count(n->c.id()))) ||
                  (filled.count(n->b.id()) && filled.count(n->c.id())))) {
+      FoldGuard guard(foldDepth);
       Ref c = n->a, b = n->b, d = n->c;
       return ite(c, select(b, index), select(d, index));
     }

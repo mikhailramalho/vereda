@@ -382,18 +382,35 @@ private:
   // each; null when no operand is one, or two have different conditions.
   // Pointers from an allocation that may fail, ite(ok, p, null), stay
   // constant on each side through offsets, comparisons and memory.
+  // Cap mutually recursive simplification folds so pathological ite/concat
+  // chains fall through to make() instead of overflowing the native stack.
+  static constexpr unsigned MaxFoldDepth = 64;
+  unsigned foldDepth = 0;
+  struct FoldGuard {
+    unsigned &depth;
+    explicit FoldGuard(unsigned &d) : depth(d) { ++depth; }
+    ~FoldGuard() { --depth; }
+  };
   template <typename F>
   Ref lift(const Ref &a, F &&f) {
+    if (foldDepth >= MaxFoldDepth)
+      return {};
     Ref c, x, y;
-    return split(a, c, x, y) ? ite(c, f(x), f(y)) : Ref();
+    if (!split(a, c, x, y))
+      return {};
+    FoldGuard guard(foldDepth);
+    return ite(c, f(x), f(y));
   }
   template <typename F>
   Ref lift(const Ref &a, const Ref &b, F &&f) {
+    if (foldDepth >= MaxFoldDepth)
+      return {};
     Ref ca, cb, ax = a, ay = a, bx = b, by = b;
     bool sa = split(a, ca, ax, ay), sb = split(b, cb, bx, by);
     if ((!sa && !sb) || (sa && sb && ca != cb) || (!sa && !constant(a)) ||
         (!sb && !constant(b)))
       return {};
+    FoldGuard guard(foldDepth);
     return ite(sa ? ca : cb, f(ax, bx), f(ay, by));
   }
   camada::SMTExprRef build(const Node &n);
