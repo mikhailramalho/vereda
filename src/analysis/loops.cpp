@@ -92,7 +92,8 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
     auto *ok = dyn_cast<ConstantInt>(c.getArgOperand(0));
     return (ok && ok->isOne()) || counted.preconditions;
   }
-  if (name == "__vereda_check_alignment" || name == "__vereda_check_deref")
+  if (name == "__vereda_check_alignment" || name == "__vereda_check_deref" ||
+      name == "__vereda_check_access")
     return counted.preconditions;
   if (name == "__ubsan_handle_divrem_overflow_abort")
     return counted.preconditions && counted.traps;
@@ -108,7 +109,9 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
   if (f->isIntrinsic())
     return name.starts_with("llvm.ubsantrap")
                ? counted.traps
-               : f->getIntrinsicID() == Intrinsic::prefetch || f->doesNotAccessMemory();
+               : f->getIntrinsicID() == Intrinsic::prefetch ||
+                     f->getIntrinsicID() == Intrinsic::lifetime_start ||
+                     f->getIntrinsicID() == Intrinsic::lifetime_end || f->doesNotAccessMemory();
   if ((name == "reach_error" || name == "__vereda_error_label") && counted.reachError)
     return true;
   // A loop in the callee may not end, which would stop the loop being
