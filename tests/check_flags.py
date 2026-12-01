@@ -293,7 +293,7 @@ with tempfile.TemporaryDirectory() as directory:
                       "  r += (int)__VERIFIER_nondet_double();\n"
                       "  r += __builtin_ctz(n);\n"
                       "  long b[2] = {0, 0};\n"
-                      "  r += *(int *)((char *)b + n % 4);\n"
+                      "  r += *(int *)((char *)b + (unsigned)n % 4);\n"
                       "  int u;\n"
                       "  r += u;\n"
                       "  return r;\n"

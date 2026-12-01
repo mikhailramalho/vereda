@@ -15,6 +15,3 @@ int main(int argc, char **argv)
 // Imported from ESBMC regression/bitwuzla/buf-overflow
 // RUN: --solver bitwuzla
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

@@ -268,6 +268,15 @@ public:
   encode::Term freed(const State &st, encode::Term p);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
+  // Where an access of n bytes at p does not fit in the object p points
+  // into: never object 0 (null, or memory outside the program), an object
+  // fromAddress made, an unchecked one, or the exposed objects a pointer read
+  // from memory with no known provenance might be in. heap and scalar
+  // say whether every object checked is from the heap, and is no array (on
+  // the heap, an object of exactly n bytes when its size is constant).
+  encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
+  // Marks the object p starts as a scalar, for outOfBounds.
+  void setScalar(encode::Term p);
   // A pointer into the memory outside the program, for havoc.
   encode::Term outside() { return advance(null(), t.bv(1, ptrBits)); }
   static constexpr uint64_t MaxBytes = 1 << 20;
@@ -384,6 +393,10 @@ private:
     // The constant global or the function the object is, if either, which
     // the program may not write.
     const llvm::GlobalValue *constant = nullptr;
+    // Not an array (a scalar or a struct), which names its bounds failure as
+    // ESBMC does; and never bounds-checked: a global declared without a
+    // size, or one of the library models' own (their tables).
+    bool scalar = false, unchecked = false;
   };
 
   encode::Terms &t;

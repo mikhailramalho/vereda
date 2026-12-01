@@ -11,6 +11,5 @@ int main()
 // RUN: --incremental-bmc
 // EXPECT: file ([A-Za-z]:)?/esbmc-vfs/libc/library/string\.c line \d+ column \d+ function memcpy
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: file ([A-Za-z]:)?/esbmc-vfs/libc/library/string\.c line \d+ column \d+ function memcpy
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

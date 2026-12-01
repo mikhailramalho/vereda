@@ -8,6 +8,3 @@ int main()
 // Imported from ESBMC regression/esbmc/github_11021_memccpy_overflow
 // RUN: --solver z3
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

@@ -13,6 +13,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_10941_short_circuit_fail
 // EXPECT: array bounds violated
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: array bounds violated
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

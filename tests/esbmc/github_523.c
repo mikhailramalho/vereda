@@ -25,6 +25,3 @@ int main()
 // Imported from ESBMC regression/esbmc/github_523
 // EXPECT: dereference failure: Access to object out of bounds
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: dereference failure: Access to object out of bounds
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
