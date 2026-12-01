@@ -286,12 +286,14 @@ void *memalign(size_t align, size_t n) {
 void *valloc(size_t n) { return aligned_alloc(4096, n); }
 
 // Quotient and remainder, truncated toward zero (C17 7.22.6.2); imaxdiv is
-// <inttypes.h>'s (C17 7.8.2.2). A struct result of a bodyless call is
-// unsupported, so these need their bodies.
+// <inttypes.h>'s (C17 7.8.2.2). imaxabs (C17 7.8.2.1) gives the absolute
+// value; its INTMAX_MIN case is undefined. A struct result of a bodyless
+// call is unsupported, so these need their bodies.
 div_t div(int n, int d) { return (div_t){n / d, n % d}; }
 ldiv_t ldiv(long n, long d) { return (ldiv_t){n / d, n % d}; }
 lldiv_t lldiv(long long n, long long d) { return (lldiv_t){n / d, n % d}; }
 imaxdiv_t imaxdiv(intmax_t n, intmax_t d) { return (imaxdiv_t){n / d, n % d}; }
+intmax_t imaxabs(intmax_t n) { return n < 0 ? -n : n; }
 
 // atoi, atol and atoll share one reader; it accumulates in unsigned long long,
 // so the model wraps where an out-of-range result is undefined in C.
