@@ -300,6 +300,10 @@ inline const llvm::DILocalVariable *declaredVariable(const llvm::AllocaInst &a) 
   return md ? llvm::dyn_cast<llvm::DILocalVariable>(md->getOperand(0)) : nullptr;
 }
 
+// The metadata on an alloca that may be accessed where its life has ended
+// (load.cpp, keepExpiredLocals), whose life the walker therefore follows.
+inline constexpr const char *AccessedAfterEnd = "vereda.accessed-after-end";
+
 // What a pointer of debug type ty points to: its base type, null for void *
 // (or for ty not a pointer).
 inline const llvm::DIType *pointee(const llvm::DIType *ty) {

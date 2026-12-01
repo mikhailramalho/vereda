@@ -257,7 +257,9 @@ static void checkUnusedLoads(Module &m) {
 // claims nothing, on such an alloca keeps it in memory: SROA does not
 // promote an alloca a call takes. Made before each lifetime.end, it also
 // keeps InstCombine from erasing a start and an end with nothing between
-// them. settleDerefChecks erases it after InstCombine.
+// them. settleDerefChecks erases it after InstCombine. A call taking the
+// alloca counts as an access, and such an alloca is marked
+// (AccessedAfterEnd), so that the walker follows its life.
 static void keepExpiredLocals(Module &m) {
   Function *check = nullptr;
   for (Function &f : m) {
@@ -276,8 +278,10 @@ static void keepExpiredLocals(Module &m) {
         for (User *u : pointers.pop_back_val()->users())
           if (isa<GetElementPtrInst>(u))
             pointers.push_back(u);
-          else if (auto *ui = dyn_cast<Instruction>(u); ui && getLoadStorePointerOperand(ui))
-            accesses.insert(ui);
+          else if (auto *ui = dyn_cast<Instruction>(u);
+                   ui && (getLoadStorePointerOperand(ui) ||
+                          (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
+            accesses.insert(ui); // a call may read or write through it too
       // Whether a's life may have ended where each block starts: a forward
       // may-analysis, growing to a fixpoint.
       auto run = [&](BasicBlock *b, bool dead, bool *accessed) {
@@ -306,6 +310,7 @@ static void keepExpiredLocals(Module &m) {
         continue;
       if (!check)
         check = derefCheckFunction(m);
+      a->setMetadata(AccessedAfterEnd, MDNode::get(m.getContext(), {}));
       for (User *u : make_early_inc_range(a->users()))
         if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->getIntrinsicID() == Intrinsic::lifetime_end) {
           IRBuilder<> b(ii);
