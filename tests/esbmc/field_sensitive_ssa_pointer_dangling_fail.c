@@ -20,8 +20,9 @@ int main(void)
   return g->a;
 }
 // Imported from ESBMC regression/esbmc/field_sensitive_ssa_pointer_dangling_fail
+// Vereda: unmet EXPECT: ^Field-sensitive SSA splits 1 struct object\(s\)$
 // MODE: FUTURE
 // EXPECT: ^Field-sensitive SSA splits 1 struct object\(s\)$
 // EXPECT: ^  dereference failure: accessed expired variable pointer `s'$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED
