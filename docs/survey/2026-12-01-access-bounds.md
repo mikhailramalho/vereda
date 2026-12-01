@@ -83,3 +83,5 @@ A read whose value is never used, such as `(void)a[i]`, is removed by
 mem2reg and InstCombine before the walker sees it, so it gets no bounds
 check. The null check keeps such reads through `__vereda_check_deref`;
 the bounds check would need the same.
+
+Follow-up issues: #675.
