@@ -692,7 +692,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
       return p == vereda::checks::Property::NullDereference ||
              p == vereda::checks::Property::UseAfterFree ||
              p == vereda::checks::Property::MemcpyBounds ||
-             p == vereda::checks::Property::MemsetBounds;
+             p == vereda::checks::Property::MemsetBounds ||
+             p == vereda::checks::Property::MemcmpBounds;
     };
     svcomp(!bug || property == Property::Termination ? "UNKNOWN"
            : property == Property::UnreachCall ? "FALSE_REACH"

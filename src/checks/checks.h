@@ -14,7 +14,7 @@ namespace vereda::checks {
 
 enum class Property { Assertion, ArithmeticOverflow, Shift, DivisionByZero, CountZero, FloatCastOverflow, Alignment, UninitialisedRead, ArrayBounds,
                       InvalidFree, FreeNonDynamic, FreeOffset, DoubleFree, NullDereference,
-                      UseAfterFree, MemcpyBounds, MemsetBounds, Unwinding, Recursion };
+                      UseAfterFree, MemcpyBounds, MemsetBounds, MemcmpBounds, Unwinding, Recursion };
 
 struct Check {
   Property property;
