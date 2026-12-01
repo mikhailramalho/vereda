@@ -41,7 +41,8 @@ struct Prover {
 // the program.
 static bool callsNothing(StringRef name) {
   return name.starts_with("__VERIFIER_") || name.starts_with("__ubsan_handle_") ||
-         is_contained<StringRef>({"__vereda_check_alignment", "__vereda_check_count_zero",
+         is_contained<StringRef>({"__vereda_check_access", "__vereda_check_alignment",
+                                  "__vereda_check_count_zero",
                                   "__vereda_check_deref", "__vereda_check_divisor",
                                   "__vereda_check_float_cast_overflow",
                                   "__vereda_havoc", "__vereda_object_size",
