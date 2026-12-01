@@ -993,7 +993,8 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
     return t.boolean(FCmpInst::compare(*ca, *cb, p));
   if (isNaN(ca) || isNaN(cb)) // a NaN is unordered with anything
     return t.boolean(CmpInst::isUnordered(p));
-  camada::SMTExprRef a = fp(lhs), b = fp(rhs);
+  Term left = value(lhs), right = value(rhs);
+  camada::SMTExprRef a = fp(left, lhs->getType()), b = fp(right, rhs->getType());
   // SMT-LIB's fp.eq, fp.lt, fp.leq, fp.gt and fp.geq all return false on a
   // NaN, so ordered predicates hold directly and unordered ones are their
   // negations; only UNO, ORD, ONE and UEQ need explicit NaN checks.
@@ -1023,6 +1024,27 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
           value(v), APFloat::getZero(v->getType()->getFltSemantics()), CmpInst::FCMP_UNO});
     return r;
   };
+  // IEEE strict self-order is false even for NaN; the other reflexive
+  // predicates either have a fixed result or depend only on NaN.
+  if (left == right || a.get() == b.get()) {
+    switch (p) {
+    case CmpInst::FCMP_OLT:
+    case CmpInst::FCMP_OGT: return t.boolean(false);
+    case CmpInst::FCMP_ULE:
+    case CmpInst::FCMP_UGE: return t.boolean(true);
+    case CmpInst::FCMP_ONE: return t.boolean(false);
+    case CmpInst::FCMP_UEQ: return t.boolean(true);
+    case CmpInst::FCMP_OEQ:
+    case CmpInst::FCMP_OLE:
+    case CmpInst::FCMP_OGE:
+    case CmpInst::FCMP_ORD: return t.lnot(nan(lhs, a));
+    case CmpInst::FCMP_UNE:
+    case CmpInst::FCMP_ULT:
+    case CmpInst::FCMP_UGT:
+    case CmpInst::FCMP_UNO: return nan(lhs, a);
+    default: break;
+    }
+  }
   switch (p) {
   case CmpInst::FCMP_OEQ: return ordered(CmpInst::FCMP_OEQ);
   case CmpInst::FCMP_OGT: return ordered(CmpInst::FCMP_OGT);
