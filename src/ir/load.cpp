@@ -90,9 +90,12 @@ static void checkDivisors(Module &m) {
 // not null when q is. A loop's pointer that only advances from where it
 // starts has that start as its base: strcmp's s + k is not null when s is
 // (it can only wrap to null), and the start, coming from before the loop,
-// is defined at the access. Null when it needs no null check: an alloca or
-// a global, or a pointer known not null.
-static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt) {
+// is defined at the access. Alloca and global return nullptr (never freed;
+// stack lifetime is out of scope); otherwise the base is returned and
+// maybeNull set to whether the base may be null (isKnownNonZero with the
+// same SimplifyQuery as the null check).
+static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt,
+                        bool &maybeNull) {
   Value *base = getUnderlyingObject(p);
   for (unsigned budget = 8; budget; --budget) {
     auto *phi = dyn_cast<PHINode>(base);
@@ -110,10 +113,14 @@ static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt
       break;
     base = getUnderlyingObject(start);
   }
-  if (isa<AllocaInst, GlobalVariable>(base) ||
-      isKnownNonZero(base, SimplifyQuery(at->getModule()->getDataLayout(), dt, nullptr, at,
-                                         /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
+  // Into an alloca or a global, also through a choice of them (p = c ? &h :
+  // &g): never null, never freed.
+  SmallVector<const Value *, 4> objects;
+  getUnderlyingObjects(base, objects);
+  if (all_of(objects, [](const Value *o) { return isa<AllocaInst, GlobalVariable>(o); }))
     return nullptr;
+  maybeNull = !isKnownNonZero(base, SimplifyQuery(at->getModule()->getDataLayout(), dt, nullptr, at,
+                                                  /*UseInstrInfo=*/false, /*CanUseUndef=*/false));
   return base;
 }
 
@@ -121,11 +128,20 @@ static Value *derefBase(Value *p, const Instruction *at, const DominatorTree *dt
 // when mem2reg or InstCombine removes the access (a read whose value is
 // unused). The check takes the base pointer itself, not a comparison with
 // null, which on a pointer a loop advances would capture its address and
-// make the objects passed to the function exposed.
+// make the objects passed to the function exposed. A second argument says
+// whether the base may be null, so the walker makes the null claim only
+// where it did before (an alloca or a global has a null arg and no claim).
+// A memory operation (memcpy, memset, memcmp, ...) has a check per pointer
+// operand, which the third argument, its length, makes hold where the
+// length is 0; the fourth, a kind, picks ESBMC's wording for the null
+// check: 0 an access or memset, 1 and 2 a copy's destination and source,
+// 3 memcmp or bcmp, 4 memchr.
 static void checkDereferences(Module &m) {
   LLVMContext &ctx = m.getContext();
   auto *ptr = PointerType::getUnqual(ctx);
-  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), ptr);
+  auto *i64 = Type::getInt64Ty(ctx);
+  FunctionCallee check = m.getOrInsertFunction("__vereda_check_deref", Type::getVoidTy(ctx), ptr,
+                                               Type::getInt1Ty(ctx), i64, Type::getInt32Ty(ctx));
   auto *fn = cast<Function>(check.getCallee());
   // Not willreturn: an access to null after it is undefined behaviour, and
   // LLVM removes a call that surely returns before it, as the divisor check
@@ -133,25 +149,61 @@ static void checkDereferences(Module &m) {
   fn->setDoesNotThrow();
   fn->setOnlyAccessesInaccessibleMemory();
   fn->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+  struct Access {
+    Instruction *at;
+    Value *p, *length;
+    unsigned kind;
+  };
   for (Function &f : m) {
-    SmallVector<std::pair<Instruction *, Value *>, 16> accesses;
+    SmallVector<Access, 16> accesses;
     for (Instruction &i : instructions(f)) {
       Value *p = getLoadStorePointerOperand(&i);
       if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
         p = rmw->getPointerOperand();
       else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&i))
         p = x->getPointerOperand();
-      if (p)
-        accesses.push_back({&i, p});
+      if (p) {
+        accesses.push_back({&i, p, ConstantInt::get(i64, 1), 0});
+        continue;
+      }
+      if (auto *mt = dyn_cast<MemTransferInst>(&i)) {
+        accesses.push_back({&i, mt->getRawDest(), mt->getLength(), 1});
+        accesses.push_back({&i, mt->getRawSource(), mt->getLength(), 2});
+        continue;
+      }
+      if (auto *ms = dyn_cast<MemSetInst>(&i)) {
+        accesses.push_back({&i, ms->getRawDest(), ms->getLength(), 0});
+        continue;
+      }
+      // The library functions, as the models (built with -fno-builtin) and
+      // a program compiled so call them: bodyless or a model, without debug
+      // info. A program's own memcpy is walked as written.
+      auto *c = dyn_cast<CallInst>(&i);
+      Function *callee = c ? c->getCalledFunction() : nullptr;
+      if (!callee || (!callee->isDeclaration() && callee->getSubprogram()) || c->arg_size() != 3 ||
+          !c->getArgOperand(2)->getType()->isIntegerTy())
+        continue;
+      StringRef name = callee->getName();
+      Value *n = c->getArgOperand(2);
+      bool copy = name == "memcpy" || name == "memmove";
+      bool compare = name == "memcmp" || name == "bcmp";
+      if (copy || compare || name == "memset" || name == "memchr")
+        accesses.push_back({&i, c->getArgOperand(0), n,
+                            copy ? 1u : compare ? 3u : name == "memchr" ? 4u : 0u});
+      if (copy || compare)
+        accesses.push_back({&i, c->getArgOperand(1), n, copy ? 2u : 3u});
     }
     if (accesses.empty())
       continue;
     DominatorTree dt(f);
-    for (auto [i, p] : accesses)
-      if (Value *base = derefBase(p, i, &dt)) {
+    for (auto [i, p, length, kind] : accesses) {
+      bool maybeNull = false;
+      if (Value *base = derefBase(p, i, &dt, maybeNull)) {
         IRBuilder<> b(i);
-        b.CreateCall(check, {b.CreatePointerCast(base, ptr)});
+        b.CreateCall(check, {b.CreatePointerCast(base, ptr), b.getInt1(maybeNull),
+                             b.CreateZExtOrTrunc(length, i64), b.getInt32(kind)});
       }
+    }
   }
   if (fn->use_empty())
     fn->eraseFromParent();
@@ -162,7 +214,8 @@ static void checkDereferences(Module &m) {
 // instead, or goes where that is into an alloca or a global, or not null,
 // as after an earlier access through it or a test that it is not. Before
 // SROA, which leaves a local a check still uses in memory, and again after
-// InstCombine.
+// InstCombine. Replaces arg 0 with the base, and arg 1 with false when the
+// base is known not null; erases the call when base is alloca or global.
 static void settleDerefChecks(Module &m) {
   Function *check = m.getFunction("__vereda_check_deref");
   if (!check)
@@ -174,10 +227,15 @@ static void settleDerefChecks(Module &m) {
   for (auto &[f, list] : calls) {
     DominatorTree dt(*f);
     for (CallInst *call : list) {
-      if (Value *base = derefBase(call->getArgOperand(0), call, &dt))
-        call->setArgOperand(0, IRBuilder<>(call).CreatePointerCast(base, call->getArgOperand(0)->getType()));
-      else
+      bool maybeNull = false;
+      if (Value *base = derefBase(call->getArgOperand(0), call, &dt, maybeNull)) {
+        IRBuilder<> b(call);
+        call->setArgOperand(0, b.CreatePointerCast(base, call->getArgOperand(0)->getType()));
+        if (!maybeNull)
+          call->setArgOperand(1, b.getInt1(false));
+      } else {
         call->eraseFromParent();
+      }
     }
   }
   if (check->use_empty())

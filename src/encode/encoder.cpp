@@ -10,6 +10,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/Support/raw_ostream.h>
 #include <cmath>
+#include <cstring>
 
 using namespace llvm;
 using camada::SMTSortRef;
@@ -219,8 +220,9 @@ void Encoder::learn(const Term &cond, Facts &into) {
           into.set(key(v), {t.boolean(holds), std::nullopt});
       });
   }
+  unsigned floatSplits = 4;
   t.truths(cond, true, [&](const Term &x, bool holds) {
-    learnFloat(x, holds, into);
+    learnFloat(x, holds, into, floatSplits);
     if (x.isBool() && !t.constant(x))
       into.set(key(x), {t.boolean(holds), std::nullopt});
   });
@@ -473,9 +475,14 @@ std::optional<APFloat> Encoder::constFloat(const Value *v) {
   const fltSemantics *sem = ieee(v->getType());
   if (!sem || isa<UndefValue>(v)) // undef is a fresh symbol per use
     return std::nullopt;
-  Term e = value(v);
+  return constFloat(value(v), v->getType());
+}
+
+std::optional<APFloat> Encoder::constFloat(Term e, Type *ty) {
+  const fltSemantics *sem = ieee(ty);
+  if (!sem) return std::nullopt;
   const APInt *c = nullptr;
-  if (!useNative(v->getType())) {
+  if (!useNative(ty)) {
     c = t.constant(e);
     if (!c && fp80NaNs.contains(e.id()))
       return APFloat::getQNaN(*sem);
@@ -628,10 +635,27 @@ Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
   return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
 }
 
+// x86_fp80 bits as the host's long double and back, where that is x87's
+// format: the host's sqrtl (fsqrt) and fmal (glibc's) give the target's
+// results, NaN bits included.
+#if __LDBL_MANT_DIG__ == 64
+static long double toHost(const APInt &bits) {
+  long double x = 0;
+  std::memcpy(&x, bits.getRawData(), 10);
+  return x;
+}
+
+static APInt fromHost(long double x) {
+  uint64_t w[2] = {0, 0};
+  std::memcpy(w, &x, 10);
+  return APInt(80, w);
+}
+#endif
+
 Term Encoder::fpSqrt(const Value *v, std::optional<RoundingMode> mode) {
   // APFloat has no square root; the host's is correctly rounded to nearest,
-  // for float and double, so only that mode folds. x87's NaN, for a NaN or
-  // a negative operand, is the same in every mode.
+  // for float, double and (on x87) long double, so only that mode folds.
+  // x87's NaN, for a NaN or a negative operand, is the same in every mode.
   Type *ty = v->getType();
   auto c = constFloat(v);
   if (c && knownRounding(mode) == RoundingMode::NearestTiesToEven) {
@@ -640,6 +664,11 @@ Term Encoder::fpSqrt(const Value *v, std::optional<RoundingMode> mode) {
       r = folded(APFloat(std::sqrt(c->convertToFloat())), ty);
     else if (ty->isDoubleTy())
       r = folded(APFloat(std::sqrt(c->convertToDouble())), ty);
+#if __LDBL_MANT_DIG__ == 64
+    // The bits, not c: constFloat gives any NaN for one whose bits are unknown.
+    else if (const APInt *bits = ty->isX86_FP80Ty() ? t.constant(value(v)) : nullptr)
+      r = fromBits(t.bv(fromHost(sqrtl(toHost(*bits)))), ty);
+#endif
     if (r)
       return r;
   }
@@ -658,6 +687,20 @@ Term Encoder::fpFMA(const Value *a, const Value *b, const Value *c,
     if (Term r = folded(*x, ty))
       return r;
   }
+#if __LDBL_MANT_DIG__ == 64
+  // A NaN result: APFloat's bits are not x87's, so glibc's fmal gives them.
+  if (ty->isX86_FP80Ty() && known) {
+    const APInt *x = t.constant(value(a)), *y = t.constant(value(b)), *z = t.constant(value(c));
+    if (x && y && z) {
+      long double r = fmal(toHost(*x), toHost(*y), toHost(*z));
+      if (std::isnan(r)) {
+        Term n = fromBits(t.bv(fromHost(r)), ty);
+        knownNaN(n, ty);
+        return n;
+      }
+    }
+  }
+#endif
   return bits(s.mkFPFMA(fp(a), fp(b), fp(c), roundingFor(mode, ty)), ty);
 }
 
@@ -872,10 +915,28 @@ static Encoder::Facts::Key floatKey(Term value, const APFloat &constant) {
           reinterpret_cast<uintptr_t>(&constant.getSemantics())};
 }
 
-void Encoder::learnFloat(const Term &condition, bool holds, Facts &into) {
+void Encoder::learnFloat(const Term &condition, bool holds, Facts &into,
+                         unsigned &splits, unsigned depth) {
+  if (floatComparisons.empty()) return;
   auto it = floatComparisons.find(condition.id());
-  if (it == floatComparisons.end())
+  if (it == floatComparisons.end()) {
+    Term a, b;
+    if (!splits || depth >= 4 || !t.alternatives(condition, holds, a, b))
+      return;
+    --splits;
+    Facts before = into, left = before, right = before;
+    t.truths(a, true, [&](const Term &x, bool h) { learnFloat(x, h, left, splits, depth + 1); });
+    t.truths(b, true, [&](const Term &x, bool h) { learnFloat(x, h, right, splits, depth + 1); });
+    // Only changed floating facts need joining; the other branch may retain
+    // an outer bound, but a fact missing there cannot be inferred here.
+    Facts::diffLeft(left, before, [&](auto k, const Fact *l, const Fact *old) {
+      const Fact *r = right.find(k);
+      if (l && l->floating && r && r->floating)
+        if (auto both = join(*l, *r); both && (!old || *both != *old))
+          into.set(k, *both);
+    });
     return;
+  }
   const FloatComparison &c = it->second;
   auto k = floatKey(c.value, c.constant);
   const Fact *old = into.find(k);
@@ -975,41 +1036,101 @@ int Encoder::decideFloat(const Term &condition) const {
 Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   if (p == CmpInst::FCMP_FALSE || p == CmpInst::FCMP_TRUE)
     return t.boolean(p == CmpInst::FCMP_TRUE);
-  auto ca = constFloat(lhs), cb = constFloat(rhs);
+  unsigned splits = 4;
+  return fcmp(p, value(lhs), value(rhs), lhs->getType(), splits);
+}
+
+Term Encoder::fcmp(CmpInst::Predicate p, Term left, Term right, Type *ty, unsigned &splits, bool arm) {
+  auto ca = constFloat(left, ty), cb = constFloat(right, ty);
   if (ca && cb)
     return t.boolean(FCmpInst::compare(*ca, *cb, p));
   if (isNaN(ca) || isNaN(cb)) // a NaN is unordered with anything
     return t.boolean(CmpInst::isUnordered(p));
-  camada::SMTExprRef a = fp(lhs), b = fp(rhs);
+  // Only small choices are explored, sharing one budget across both operands.
+  Term guard, yes, no;
+  bool onLeft = t.choice(left, guard, yes, no);
+  bool choice = onLeft || t.choice(right, guard, yes, no);
+  if (splits && choice && t.within(onLeft ? left : right, 32)) {
+    --splits;
+    Term a = fcmp(p, onLeft ? yes : left, onLeft ? right : yes, ty, splits, true);
+    Term b = fcmp(p, onLeft ? no : left, onLeft ? right : no, ty, splits, true);
+    auto under = [&](Term result, Term condition) {
+      llvm::SmallVector<std::pair<Term, bool>, 8> literals;
+      t.truths(condition, true, [&](const Term &x, bool holds) {
+        if (literals.size() < 32) literals.emplace_back(x, holds);
+      });
+      auto truth = [&](const Term &x) {
+        for (auto &[lit, holds] : literals)
+          // Backend expression identity also recognizes separately wrapped FP
+          // predicates; this is structural equality, never a solver query.
+          if (*t.solverTerm(x) == *t.solverTerm(lit)) return int(holds);
+        return -1;
+      };
+      return t.assuming(result, [](const Term &) -> std::optional<Terms::Bounds> {
+        return std::nullopt;
+      }, 32, truth);
+    };
+    a = under(a, guard);
+    b = under(b, t.lnot(guard));
+    // Keep the opaque comparison unless both arms settle; moving a symbolic
+    // FP comparison outside the choice can make bit-blasting much slower.
+    if (t.constant(a) && t.constant(b)) return t.ite(guard, a, b);
+  }
+  camada::SMTExprRef a = fp(left, ty), b = fp(right, ty);
   // SMT-LIB's fp.eq, fp.lt, fp.leq, fp.gt and fp.geq all return false on a
   // NaN, so ordered predicates hold directly and unordered ones are their
   // negations; only UNO, ORD, ONE and UEQ need explicit NaN checks.
   auto ordered = [&](CmpInst::Predicate pred) {
     camada::SMTExprRef raw;
+    // Normalize only speculative arms for matching an existing strict-order
+    // guard. A nonconstant arm is discarded, preserving the original formula.
     switch (pred) {
     case CmpInst::FCMP_OEQ: raw = s.mkFPEqual(a, b); break;
     case CmpInst::FCMP_OLT: raw = s.mkFPLt(a, b); break;
     case CmpInst::FCMP_OLE: raw = s.mkFPLe(a, b); break;
-    case CmpInst::FCMP_OGT: raw = s.mkFPGt(a, b); break;
-    case CmpInst::FCMP_OGE: raw = s.mkFPGe(a, b); break;
+    case CmpInst::FCMP_OGT:
+      raw = arm ? s.mkFPLt(b, a) : s.mkFPGt(a, b); break;
+    case CmpInst::FCMP_OGE:
+      raw = arm ? s.mkFPLe(b, a) : s.mkFPGe(a, b); break;
     default: llvm_unreachable("ordered float comparison");
     }
     Term r = t.fromSolver(raw);
     if ((ca || cb) && !t.constant(r))
       floatComparisons.try_emplace(r.id(), FloatComparison{
-          ca ? value(rhs) : value(lhs), ca ? *ca : *cb,
+          ca ? right : left, ca ? *ca : *cb,
           ca ? CmpInst::getSwappedPredicate(pred) : pred});
     return r;
   };
-  auto nan = [&](const Value *v, const camada::SMTExprRef &f) {
-    if (auto constant = constFloat(v))
+  auto nan = [&](Term v, const camada::SMTExprRef &f) {
+    if (auto constant = constFloat(v, ty))
       return t.boolean(constant->isNaN());
     Term r = t.fromSolver(s.mkFPIsNaN(f));
     if (!t.constant(r))
       floatComparisons.try_emplace(r.id(), FloatComparison{
-          value(v), APFloat::getZero(v->getType()->getFltSemantics()), CmpInst::FCMP_UNO});
+          v, APFloat::getZero(ty->getFltSemantics()), CmpInst::FCMP_UNO});
     return r;
   };
+  // IEEE strict self-order is false even for NaN; the other reflexive
+  // predicates either have a fixed result or depend only on NaN.
+  if (left == right || a.get() == b.get()) {
+    switch (p) {
+    case CmpInst::FCMP_OLT:
+    case CmpInst::FCMP_OGT: return t.boolean(false);
+    case CmpInst::FCMP_ULE:
+    case CmpInst::FCMP_UGE: return t.boolean(true);
+    case CmpInst::FCMP_ONE: return t.boolean(false);
+    case CmpInst::FCMP_UEQ: return t.boolean(true);
+    case CmpInst::FCMP_OEQ:
+    case CmpInst::FCMP_OLE:
+    case CmpInst::FCMP_OGE:
+    case CmpInst::FCMP_ORD: return t.lnot(nan(left, a));
+    case CmpInst::FCMP_UNE:
+    case CmpInst::FCMP_ULT:
+    case CmpInst::FCMP_UGT:
+    case CmpInst::FCMP_UNO: return nan(left, a);
+    default: break;
+    }
+  }
   switch (p) {
   case CmpInst::FCMP_OEQ: return ordered(CmpInst::FCMP_OEQ);
   case CmpInst::FCMP_OGT: return ordered(CmpInst::FCMP_OGT);
@@ -1025,7 +1146,7 @@ Term Encoder::fcmp(CmpInst::Predicate p, const Value *lhs, const Value *rhs) {
   case CmpInst::FCMP_ORD:
   case CmpInst::FCMP_ONE:
   case CmpInst::FCMP_UEQ: {
-    Term unordered = t.lor(nan(lhs, a), nan(rhs, b));
+    Term unordered = t.lor(nan(left, a), nan(right, b));
     if (p == CmpInst::FCMP_UNO)
       return unordered;
     if (p == CmpInst::FCMP_ORD)

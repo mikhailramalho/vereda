@@ -11,6 +11,3 @@ int main()
 // Imported from ESBMC regression/esbmc/memcmp_symbolic_len_fail
 // EXPECT: ^  FAILED .*dereference failure: memcmp length exceeds object bounds$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  FAILED .*dereference failure: memcmp length exceeds object bounds$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

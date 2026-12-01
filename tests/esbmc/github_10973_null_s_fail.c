@@ -16,8 +16,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10973_null_s_fail
-// EXPECT: ^VERIFICATION FAILED$
-// EXPECT: dereference failure: NULL pointer
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// ESBMC fails here, but no sanitizer reports %s of a null pointer (clang's
+// and, with -fno-builtin, gcc's ASan and UBSan both print it), and glibc
+// prints "(null)", which the printf model does too (#631).
+// EXPECT: ^VERIFICATION SUCCESSFUL$

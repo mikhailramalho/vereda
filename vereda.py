@@ -64,13 +64,18 @@ OVERFLOW = ("--ub-signed-overflow-check", "--unsigned-overflow-check")
 # implemented, so neither is one.
 UB_CHECKS = ("--ub-signed-overflow-check", "--ub-shift-check", "--ub-float-cast-overflow-check",
              "--ub-count-zero-check", "--ub-alignment-check", "--ub-uninit-check")
-# SV-COMP property formula -> (the binary's --property, sanitizers). Only
-# signed overflow: SV-COMP's no-overflow is a signed result out of range,
-# and clang's shift checks also flag negative operands, which are not.
+# SV-COMP property formula -> (the binary's --property, sanitizers). Signed
+# overflow and shifts: SV-COMP's no-overflow counts a left shift of an int
+# into or past its sign bit (byte_add, soft_float, display-bit), and on the
+# non-Juliet NoOverflows tasks clang's whole shift check, negative operands
+# and amounts included, adds no wrong FALSE (#664).
 PROPERTIES = {
     "G ! call(reach_error())": ("unreach-call", []),
-    "G ! overflow": ("no-overflow", ["signed-integer-overflow"]),
+    "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
     "F end": ("termination", []),
+    # valid-memsafety's three checks: the binary answers FALSE_FREE or
+    # FALSE_DEREF, and UNKNOWN for no violation (memtrack is not checked).
+    frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
 }
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
 
@@ -108,10 +113,13 @@ def read_property(path):
     property file. Exits on a property the binary cannot check."""
     with open(path, encoding="utf-8") as f:
         checks = [CHECK.fullmatch(line.strip()) for line in f if line.strip()]
-    formula = " ".join(checks[0].group(2).split()) if len(checks) == 1 and checks[0] else None
+    if not checks or not all(checks) or len({c.group(1) for c in checks}) != 1:
+        fail(f"vereda.py: unsupported property file {path}")
+    formulas = frozenset(" ".join(c.group(2).split()) for c in checks)
+    formula = next(iter(formulas)) if len(formulas) == 1 else formulas
     if formula not in PROPERTIES:
         fail(f"vereda.py: unsupported property in {path}; "
-             "supported: unreach-call, no-overflow, termination")
+             "supported: unreach-call, no-overflow, termination, valid-memsafety")
     return (checks[0].group(1),) + PROPERTIES[formula]
 
 

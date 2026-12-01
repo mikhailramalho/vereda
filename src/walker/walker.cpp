@@ -418,6 +418,9 @@ private:
   // assumes: C allows 0, but programs read argv[0], the program's name,
   // unchecked. envp, POSIX's third argument, is not null either.
   static constexpr unsigned MaxArgs = 8;
+  // Tell apart the null and use-after-free checks of one call, per kind of
+  // operand (ir's checkDereferences).
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {};
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -1836,6 +1839,16 @@ private:
         return t.boolean(false);
       }
     }
+    // memcmp reads all n bytes of both objects (C17 7.24.4.1), whether the
+    // walker reads them whole below or the model's loop does.
+    if ((name == "memcmp" || name == "bcmp") && !callee->getSubprogram() && c.arg_size() == 3 &&
+        c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isPointerTy() &&
+        c.getArgOperand(2)->getType()->isIntegerTy())
+      lengthCheck(c, guard, enc.value(c.getArgOperand(2)),
+                  {enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1))},
+                  "dereference failure: memcmp length exceeds object bounds",
+                  checks::Property::MemcmpBounds);
     // memcmp, bcmp and memchr from the models (which have no debug info) or
     // bodyless: the walker reads the range whole, which costs no unwinding
     // (#67), and the model's loop runs only when it cannot. A program's own
@@ -1993,20 +2006,39 @@ private:
       return t.land(guard, holds);
     }
     // A load or store through c's pointer argument follows (ir's
-    // checkDereferences): it must not be into the null object.
+    // checkDereferences), or a memory operation of the length the third
+    // says: where it is not 0, it must not be into the null object, which
+    // ir says it may be by the second argument, nor into a heap object the
+    // path already freed. The fourth picks the null check's wording.
     if (name == "__vereda_check_deref") {
-      if (!counts(false))
+      if (!counts(false) && opts.property != Property::ValidMemSafety)
         return guard;
-      Term null = mem.equal(enc.value(c.getArgOperand(0)), mem.null());
-      if (t.isFalse(null))
-        return guard;
+      static constexpr const char *nullComment[] = {
+          "dereference failure: NULL pointer", "dereference failure: NULL pointer on DST",
+          "dereference failure: NULL pointer on SRC", "dereference failure: NULL pointer on memcmp",
+          "dereference failure: NULL pointer on memchr"};
+      Term p = enc.value(c.getArgOperand(0)), length = enc.value(c.getArgOperand(2));
+      unsigned kind = cast<ConstantInt>(c.getArgOperand(3))->getZExtValue();
+      Term touched = t.lnot(t.eq(length, t.bv(0, length.width())));
+      Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne()
+                      ? t.land(touched, mem.equal(p, mem.null()))
+                      : t.boolean(false);
+      Term freed = t.land(touched, mem.freed(st, p));
       // In a model, at the program's call to it.
-      assertion(c.getDebugLoc() || !site ? c : *site, t.land(guard, null),
-                "dereference failure: NULL pointer", "", nullptr,
-                checks::Property::NullDereference);
-      if (opts.multiProperty) // goes on past a failure, as an assertion does
+      const Instruction &at = c.getDebugLoc() || !site ? c : *site;
+      Term holds = t.boolean(true);
+      if (!t.isFalse(null)) {
+        assertion(at, t.land(guard, null), nullComment[kind], "", &nullCheck[kind],
+                  checks::Property::NullDereference);
+        holds = t.lnot(null);
+      }
+      if (!t.isFalse(freed)) {
+        assertion(at, t.land(guard, freed), "dereference failure: invalidated dynamic object",
+                  "", &freedCheck[kind], checks::Property::UseAfterFree);
+        holds = t.land(holds, t.lnot(freed));
+      }
+      if (opts.multiProperty || t.isTrue(holds)) // goes on past a failure, as an assertion does
         return guard;
-      Term holds = t.lnot(null);
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
@@ -2865,6 +2897,27 @@ private:
     enc.bind(&rmw, old);
   }
 
+  // ESBMC's length checks of memory functions: the n bytes from each of
+  // ptrs stay within its object. Object 0, null or memory outside the
+  // program, has checks of its own.
+  void lengthCheck(const CallBase &c, Term guard, Term len, ArrayRef<Term> ptrs,
+                   const char *comment, checks::Property property) {
+    if (!opts.pointerCheck || (!counts(false) && opts.property != Property::ValidMemSafety))
+      return;
+    Term n = enc.resize(len, mem.pointerBits(), false);
+    Term fitsAll = t.boolean(true);
+    for (const Term &p : ptrs) {
+      Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
+      fitsAll = t.land(fitsAll,
+                       t.lor(t.eq(obj, t.bv(0, obj.width())),
+                             t.land(t.ule(off, size), t.ule(n, t.sub(size, off)))));
+    }
+    Term violated = t.land(t.land(guard, t.lnot(t.eq(n, t.bv(0, n.width())))),
+                           t.lnot(fitsAll));
+    if (!t.isFalse(violated))
+      assertion(c.getDebugLoc() || !site ? c : *site, violated, comment, "", nullptr, property);
+  }
+
   // memcpy, memmove and memset, as intrinsics or library calls.
   // Returns false for any other function.
   bool memoryFunction(CallBase &c, StringRef name, Term guard, memory::State &st) {
@@ -2873,6 +2926,14 @@ private:
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
       Term dst = enc.value(c.getArgOperand(0)), v = enc.value(c.getArgOperand(1));
       Term len = enc.value(c.getArgOperand(2));
+      if (copy)
+        lengthCheck(c, guard, len, {dst, v},
+                    "dereference failure: memcpy length exceeds object bounds",
+                    checks::Property::MemcpyBounds);
+      else
+        lengthCheck(c, guard, len, {dst},
+                    "dereference failure: memset length exceeds object bounds",
+                    checks::Property::MemsetBounds);
       if (std::optional<uint64_t> n = single(len, guard)) {
         if (*n)
           writes(c, guard, dst);
@@ -2977,8 +3038,8 @@ private:
   // whose checks do not count still releases, but prunes nothing.
   Term free(CallBase &c, Term guard, memory::State &st, bool release) {
     Term p = enc.value(c.getArgOperand(0));
-    if (opts.pointerCheck &&
-        (opts.property == Property::All || opts.property == Property::ValidFree)) {
+    if (opts.pointerCheck && (opts.property == Property::All || opts.property == Property::ValidFree ||
+                              opts.property == Property::ValidMemSafety)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       memory::Memory::InvalidFree bad = mem.invalidFree(st, p);
       std::tuple<Term, const char *, checks::Property> reasons[] = {
