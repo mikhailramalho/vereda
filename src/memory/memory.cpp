@@ -232,20 +232,32 @@ Term Memory::globalIfAny(const GlobalValue *g) const {
 
 Term Memory::address(Term p) { return t.add(base(object(p)), offset(p)); }
 
-Term Memory::alignedMemo(Term p, uint64_t align, DenseMap<const void *, Term> &memo) {
-  if (auto it = memo.find(p.id()); it != memo.end())
-    return it->second;
-  Term c, x, y, r;
-  if (t.choice(p, c, x, y)) {
-    r = t.ite(c, alignedMemo(x, align, memo), alignedMemo(y, align, memo));
-  } else {
-    const APInt *id = t.constant(object(p));
-    bool own = id && !id->isZero() && id->ult(objects.size()) &&
-               objects[id->getZExtValue()].align >= align;
-    r = t.eq(t.bvand(own ? offset(p) : address(p), t.bv(align - 1, ptrBits)), t.bv(0, ptrBits));
+Term Memory::alignedMemo(Term root, uint64_t align, DenseMap<const void *, Term> &memo) {
+  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
+  while (!work.empty()) {
+    auto [p, ready] = work.pop_back_val();
+    if (memo.contains(p.id()))
+      continue;
+    Term c, x, y;
+    if (!t.choice(p, c, x, y)) {
+      const APInt *id = t.constant(object(p));
+      bool own = id && !id->isZero() && id->ult(objects.size()) &&
+                 objects[id->getZExtValue()].align >= align;
+      memo[p.id()] = t.eq(t.bvand(own ? offset(p) : address(p), t.bv(align - 1, ptrBits)),
+                          t.bv(0, ptrBits));
+      continue;
+    }
+    if (!ready) {
+      work.push_back({p, true});
+      if (!memo.contains(y.id()))
+        work.push_back({y, false});
+      if (!memo.contains(x.id()))
+        work.push_back({x, false});
+      continue;
+    }
+    memo[p.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
   }
-  memo[p.id()] = r;
-  return r;
+  return memo.lookup(root.id());
 }
 
 Term Memory::aligned(Term p, uint64_t align) {
@@ -253,27 +265,48 @@ Term Memory::aligned(Term p, uint64_t align) {
   return alignedMemo(p, align, memo);
 }
 
-Term Memory::isNullMemo(Term p, DenseMap<const void *, Term> &memo) {
-  if (auto it = nullEq.find(p.id()); it != nullEq.end())
-    return it->second.second;
-  if (auto it = memo.find(p.id()); it != memo.end())
-    return it->second;
-  Term c, x, y;
-  if (!t.choice(p, c, x, y))
-    return {};
-  Term lx = isNullMemo(x, memo), ly = isNullMemo(y, memo);
-  Term r;
-  if (lx || ly)
-    r = t.ite(c, lx ? lx : t.eq(x, null()), ly ? ly : t.eq(y, null()));
-  memo[p.id()] = r;
-  return r;
+Term Memory::isNullMemo(Term root, DenseMap<const void *, Term> &memo) {
+  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
+  while (!work.empty()) {
+    auto [p, ready] = work.pop_back_val();
+    if (memo.contains(p.id()))
+      continue;
+    if (auto it = nullEq.find(p.id()); it != nullEq.end()) {
+      memo[p.id()] = it->second.second;
+      continue;
+    }
+    Term c, x, y;
+    if (!t.choice(p, c, x, y)) {
+      memo[p.id()] = {};
+      continue;
+    }
+    if (!ready) {
+      work.push_back({p, true});
+      if (!memo.contains(y.id()))
+        work.push_back({y, false});
+      if (!memo.contains(x.id()))
+        work.push_back({x, false});
+      continue;
+    }
+    Term lx = memo.lookup(x.id()), ly = memo.lookup(y.id());
+    Term r;
+    if (lx || ly)
+      r = t.ite(c, lx ? lx : t.eq(x, null()), ly ? ly : t.eq(y, null()));
+    memo[p.id()] = r;
+  }
+  return memo.lookup(root.id());
 }
 
 Term Memory::isNull(Term p) {
   if (!nullEq.empty()) {
-    DenseMap<const void *, Term> memo;
-    if (Term r = isNullMemo(p, memo))
-      return r;
+    if (auto it = nullEq.find(p.id()); it != nullEq.end())
+      return it->second.second;
+    Term c, x, y;
+    if (t.choice(p, c, x, y)) {
+      DenseMap<const void *, Term> memo;
+      if (Term r = isNullMemo(p, memo))
+        return r;
+    }
   }
   return t.eq(p, null());
 }
@@ -335,103 +368,127 @@ Term Memory::fromAddress(Term a) {
   return fromAddress(a, budget, memo);
 }
 
-Term Memory::fromAddress(Term a, unsigned &budget,
+Term Memory::fromAddress(Term root, unsigned &budget,
                          llvm::DenseMap<const void *, Term> &memo) {
-  // Address 0 is null: objects start above 0 (end starts at 1), so no
-  // allocated object can hold 0.
-  if (const APInt *v = t.constant(a); v && v->isZero())
-    return null();
-  if (auto it = memo.find(a.id()); it != memo.end())
-    return it->second;
-  // Fast path: an address built directly from an exposed object's base often
-  // folds to that object without scanning every exposed object.
-  if (std::optional<uint64_t> id = directBase(a)) {
-    ensureLayout(*id);
-    const Object &o = objects[*id];
-    Term x = t.sub(a, o.base);
-    Term within = t.ule(x, o.size);
-    if (known) {
-      int d = t.decide(within, known);
-      if (d >= 0)
-        within = t.boolean(d);
-    }
-    Term inside = t.land(o.exists, within);
-    if (t.isTrue(inside) || (context && t.entails(context, inside))) {
-      Term r = ptr(t.bv(*id, ObjBits), x);
-      memo[a.id()] = r;
-      return r;
-    }
-  }
-  // Only split an ite address when at least one branch can fold (to null or a
-  // known base); splitting purely symbolic branches would duplicate the
-  // exposed-object scan for every leaf.
-  if (budget) {
-    unsigned probe = budget;
-    llvm::DenseSet<const void *> seen;
-    Term c, left, right;
-    if (hasFoldableAddress(a, probe, seen) && t.sumChoice(a, c, left, right)) {
-      if (int pick = side(c); pick >= 0) {
-        Term r = fromAddress(pick ? left : right, budget, memo);
-        memo[a.id()] = r;
-        return r;
-      }
-      --budget;
-      Term x = fromAddress(left, budget, memo), y = fromAddress(right, budget, memo);
-      Term r = t.ite(c, x, y);
-      memo[a.id()] = r;
-      return r;
-    }
-  }
-  // One comparison per exposed object created so far. The object and the
-  // offset are built apart, so that object() of the result is a choice
-  // among constants.
-  Term obj = t.bv(0, ObjBits), off = a; // null, or outside the program
-  for (unsigned id = 1; id < objects.size(); ++id) {
-    if (!objects[id].exposed)
+  struct Frame {
+    Term a, cond, left, right;
+    bool ready;
+    bool picked;
+  };
+  SmallVector<Frame, 16> work;
+  work.push_back({root, {}, {}, {}, false, false});
+  while (!work.empty()) {
+    Frame f = work.pop_back_val();
+    Term a = f.a;
+    if (memo.contains(a.id()))
       continue;
-    ensureLayout(id);
-    const Object &o = objects[id];
-    // One past the end still belongs to the object: the gap keeps it unique.
-    // Only an object the path allocated holds an address: elsewhere its base
-    // is free, and address 0 could land in it as a non-null pointer. Where
-    // it exists its end does not wrap, so a is in it iff a - base <= size,
-    // which folds for a base plus a bounded offset; where that is true
-    // no other object holds a.
-    Term x = t.sub(a, o.base);
-    Term within = t.ule(x, o.size);
-    if (known) {
-      int d = t.decide(within, known);
-      if (d >= 0)
-        within = t.boolean(d);
+    if (f.ready) {
+      memo[a.id()] = f.picked ? memo.lookup(f.left.id())
+                              : t.ite(f.cond, memo.lookup(f.left.id()), memo.lookup(f.right.id()));
+      continue;
     }
-    // An object smaller than its alignment stays in one block, including one past.
-    // Compare that block and its low bits instead of range-testing a full subtraction.
-    if (const APInt *size = t.constant(o.size);
-        size && o.align > 1 && llvm::isPowerOf2_64(o.align) && size->ult(o.align) &&
-        llvm::Log2_64(o.align) < ptrBits && !t.isTrue(within) && !t.isFalse(within)) {
-      unsigned low = llvm::Log2_64(o.align);
-      within = t.land(t.eq(t.extract(a, ptrBits - 1, low), t.extract(o.base, ptrBits - 1, low)),
-                      t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
+    // Address 0 is null: objects start above 0 (end starts at 1), so no
+    // allocated object can hold 0.
+    if (const APInt *v = t.constant(a); v && v->isZero()) {
+      memo[a.id()] = null();
+      continue;
     }
-    Term inside = t.land(o.exists, within);
-    if (t.isTrue(inside) || (context && t.entails(context, inside))) {
-      Term r = ptr(t.bv(id, ObjBits), x);
-      memo[a.id()] = r;
-      return r;
+    // Fast path: an address built directly from an exposed object's base often
+    // folds to that object without scanning every exposed object.
+    if (std::optional<uint64_t> id = directBase(a)) {
+      ensureLayout(*id);
+      const Object &o = objects[*id];
+      Term x = t.sub(a, o.base);
+      Term within = t.ule(x, o.size);
+      if (known) {
+        int d = t.decide(within, known);
+        if (d >= 0)
+          within = t.boolean(d);
+      }
+      Term inside = t.land(o.exists, within);
+      if (t.isTrue(inside) || (context && t.entails(context, inside))) {
+        memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
+        continue;
+      }
     }
-    obj = t.ite(inside, t.bv(id, ObjBits), obj);
-    off = t.ite(inside, x, off);
+    // Only split an ite address when at least one branch can fold (to null or a
+    // known base); splitting purely symbolic branches would duplicate the
+    // exposed-object scan for every leaf.
+    if (budget) {
+      unsigned probe = budget;
+      llvm::DenseSet<const void *> seen;
+      Term c, left, right;
+      if (hasFoldableAddress(a, probe, seen) && t.sumChoice(a, c, left, right)) {
+        if (int pick = side(c); pick >= 0) {
+          Term chosen = pick ? left : right;
+          work.push_back({a, {}, chosen, {}, true, true});
+          if (!memo.contains(chosen.id()))
+            work.push_back({chosen, {}, {}, {}, false, false});
+          continue;
+        }
+        --budget;
+        work.push_back({a, c, left, right, true, false});
+        if (!memo.contains(right.id()))
+          work.push_back({right, {}, {}, {}, false, false});
+        if (!memo.contains(left.id()))
+          work.push_back({left, {}, {}, {}, false, false});
+        continue;
+      }
+    }
+    // One comparison per exposed object created so far. The object and the
+    // offset are built apart, so that object() of the result is a choice
+    // among constants.
+    Term obj = t.bv(0, ObjBits), off = a; // null, or outside the program
+    bool matched = false;
+    for (unsigned id = 1; id < objects.size(); ++id) {
+      if (!objects[id].exposed)
+        continue;
+      ensureLayout(id);
+      const Object &o = objects[id];
+      // One past the end still belongs to the object: the gap keeps it unique.
+      // Only an object the path allocated holds an address: elsewhere its base
+      // is free, and address 0 could land in it as a non-null pointer. Where
+      // it exists its end does not wrap, so a is in it iff a - base <= size,
+      // which folds for a base plus a bounded offset; where that is true
+      // no other object holds a.
+      Term x = t.sub(a, o.base);
+      Term within = t.ule(x, o.size);
+      if (known) {
+        int d = t.decide(within, known);
+        if (d >= 0)
+          within = t.boolean(d);
+      }
+      // An object smaller than its alignment stays in one block, including one past.
+      // Compare that block and its low bits instead of range-testing a full subtraction.
+      if (const APInt *size = t.constant(o.size);
+          size && o.align > 1 && llvm::isPowerOf2_64(o.align) && size->ult(o.align) &&
+          llvm::Log2_64(o.align) < ptrBits && !t.isTrue(within) && !t.isFalse(within)) {
+        unsigned low = llvm::Log2_64(o.align);
+        within = t.land(t.eq(t.extract(a, ptrBits - 1, low), t.extract(o.base, ptrBits - 1, low)),
+                        t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
+      }
+      Term inside = t.land(o.exists, within);
+      if (t.isTrue(inside) || (context && t.entails(context, inside))) {
+        memo[a.id()] = ptr(t.bv(id, ObjBits), x);
+        matched = true;
+        break;
+      }
+      obj = t.ite(inside, t.bv(id, ObjBits), obj);
+      off = t.ite(inside, x, off);
+    }
+    if (matched)
+      continue;
+    // What object() of the result folds to, which concat may have joined
+    // with the offset's choices.
+    Term r = ptr(obj, off);
+    if (Term o = object(r); !t.constant(o))
+      fromInteger[o.id()] = o;
+    // No allocated object holds address 0, so fromAddress(a) == null() iff a == 0.
+    if (!t.constant(r))
+      nullEq[r.id()] = {r, t.eq(a, t.bv(0, ptrBits))};
+    memo[a.id()] = r;
   }
-  // What object() of the result folds to, which concat may have joined
-  // with the offset's choices.
-  Term r = ptr(obj, off);
-  if (Term o = object(r); !t.constant(o))
-    fromInteger[o.id()] = o;
-  // No allocated object holds address 0, so fromAddress(a) == null() iff a == 0.
-  if (!t.constant(r))
-    nullEq[r.id()] = {r, t.eq(a, t.bv(0, ptrBits))};
-  memo[a.id()] = r;
-  return r;
+  return memo.lookup(root.id());
 }
 
 State Memory::initial() {
