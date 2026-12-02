@@ -450,13 +450,37 @@ camada::SMTExprRef Terms::build(const Node &n) {
   if (ca && cb)                                                                      \
     return fn;
 
-Ref Terms::add(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca + *cb))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return add(x, y); }))
-    return r;
-  if (cb && cb->isZero()) return a;
-  if (ca && ca->isZero()) return b;
-  return make({Op::Add, a, b});
+Ref Terms::add(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    const APInt *ca = constant(a), *cb = constant(b);
+    if (ca && cb) return bv(*ca + *cb);
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return add(x, y); }))
+      return r;
+    if (cb && cb->isZero()) return a;
+    if (ca && ca->isZero()) return b;
+    // Fold local constant chains (x +/- c1) + c2 without reordering x (#704).
+    if (ca || cb) {
+      const Ref &x = ca ? b : a;
+      const APInt &c2 = ca ? *ca : *cb;
+      if (const Node *n = node(x); n && (n->op == Op::Add || n->op == Op::Sub)) {
+        if (const APInt *c1 = constant(n->b)) {
+          a = n->a;
+          b = bv(n->op == Op::Add ? *c1 + c2 : c2 - *c1);
+          continue;
+        }
+        if (const APInt *c1 = constant(n->a)) {
+          if (n->op == Op::Add) {
+            a = n->b;
+            b = bv(*c1 + c2);
+            continue;
+          }
+          return sub(bv(*c1 + c2), n->b);
+        }
+      }
+    }
+    return make({Op::Add, a, b});
+  }
 }
 
 Ref Terms::sub(const Ref &a, const Ref &b) {
@@ -468,6 +492,25 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
       return r;
     if (cb && cb->isZero()) return lhs;
     if (lhs == rhs) return bv(0, lhs.width());
+    // Fold local constant chains (x +/- c1) - c2 without reordering x (#704).
+    if (cb) {
+      if (const Node *n = node(lhs); n && (n->op == Op::Add || n->op == Op::Sub)) {
+        if (const APInt *c1 = constant(n->b)) {
+          if (n->op == Op::Add)
+            return add(n->a, bv(*c1 - *cb));
+          lhs = n->a;
+          rhs = bv(*c1 + *cb);
+          continue;
+        }
+        if (const APInt *c1 = constant(n->a)) {
+          if (n->op == Op::Add)
+            return add(n->b, bv(*c1 - *cb));
+          lhs = bv(*c1 - *cb);
+          rhs = n->b;
+          continue;
+        }
+      }
+    }
     if (!ca && !cb) {
       const Node *x = node(lhs), *y = node(rhs);
       if (x && x->op == Op::Sub && x->a == rhs) {

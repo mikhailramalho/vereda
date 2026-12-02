@@ -27,5 +27,18 @@ int main() {
   for (int i = 0; i < 40; ++i)
     e = t.add(e, e);
   assert(t.extract(e, 2, 0) == t.bv(0, 3));
+
+  // Local constant folding on (x +/- c1) +/- c2 preserves x verbatim and
+  // exposes combined trailing zero bits (#704).
+  Term x = t.symbol("p", word), y = t.symbol("q", word);
+  Term sum = t.add(x, y);
+  assert(t.sub(t.add(sum, t.bv(4, 64)), t.bv(4, 64)) == sum);
+  assert(t.add(t.sub(sum, t.bv(4, 64)), t.bv(4, 64)) == sum);
+  assert(t.add(t.add(sum, t.bv(4, 64)), t.bv(6, 64)) == t.add(sum, t.bv(10, 64)));
+  assert(t.sub(t.sub(sum, t.bv(4, 64)), t.bv(6, 64)) == t.sub(sum, t.bv(10, 64)));
+  assert(t.add(t.sub(t.bv(4, 64), x), t.bv(6, 64)) == t.sub(t.bv(10, 64), x));
+  assert(t.sub(t.sub(t.bv(10, 64), x), t.bv(4, 64)) == t.sub(t.bv(6, 64), x));
+  Term aligned = t.sub(t.add(t.mul(x, t.bv(8, 64)), t.bv(20, 64)), t.bv(4, 64));
+  assert(t.extract(aligned, 2, 0) == t.bv(0, 3));
   return 0;
 }
