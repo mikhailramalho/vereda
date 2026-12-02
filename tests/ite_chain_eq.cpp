@@ -132,5 +132,66 @@ int main() {
   auto first = [&](const Term &e) { return e == g(51) ? 1 : -1; };
   assert(t.assuming(read, upTo3, 256, first) == t.eq(stored, other));
 
+  // extractConst looks through a choice nested inside a concat inside a choice.
+  {
+    Term obj = t.bv(7, 16);
+    Term off1 = t.symbol("off1", (*solver)->mkBVSort(16));
+    Term off2 = t.symbol("off2", (*solver)->mkBVSort(16));
+    Term off3 = t.symbol("off3", (*solver)->mkBVSort(16));
+    Term innerPtr = t.ite(g(60), t.concat(obj, off1), t.concat(obj, off2));
+    Term wrapped = t.concat(innerPtr, t.bv(0, 8));
+    Term outerPtr = t.ite(g(61), wrapped, t.concat(t.concat(obj, off3), t.bv(0, 8)));
+    assert(t.extract(outerPtr, 39, 24) == obj);
+  }
+
+  // Deep sub, extract, ite, lor, and eq-concat chains must not overflow the stack.
+  {
+    constexpr unsigned Depth = 200000;
+    Term s1 = t.symbol("s1", bits), s2 = t.symbol("s2", bits);
+    Term lhs = s1, rhs = s2;
+    for (unsigned i = 0; i < Depth; ++i) {
+      Term k = t.symbol("k" + std::to_string(i), bits);
+      lhs = t.add(k, lhs);
+      rhs = t.add(k, rhs);
+    }
+    assert(t.sub(lhs, rhs) == t.sub(s1, s2));
+
+    // A symbol at the bottom prevents concat from folding to one constant.
+    Term narrow = t.symbol("narrow_sym", (*solver)->mkBVSort(8));
+    Term wide = narrow;
+    for (unsigned i = 0; i < 20000; ++i)
+      wide = t.concat(t.bv(i & 1, 1), wide);
+    assert(t.extract(wide, 7, 0) == narrow);
+
+    // Arm-merging in ite shares the false arm of the nested ite.
+    Term inner = t.ite(g(63), t.bv(1, 32), t.bv(0, 32));
+    Term merged = t.ite(g(62), t.bv(0, 32), inner);
+    assert(merged == t.ite(t.land(t.lnot(g(62)), g(63)), t.bv(1, 32), t.bv(0, 32)));
+
+    // Deep lor over shared-prefix conjunctions caps cleanly and stays equivalent.
+    Term a1 = t.symbol("a1", bools), a2 = t.symbol("a2", bools);
+    for (unsigned i = 0; i < 200; ++i) {
+      Term p = t.symbol("p" + std::to_string(i), bools);
+      a1 = t.land(p, a1);
+      a2 = t.land(p, a2);
+    }
+    Term dis = t.lor(a1, a2);
+    auto origOr = (*solver)->mkOr(t.solverTerm(a1), t.solverTerm(a2));
+    assert((*solver)->checkSatAssuming(
+               {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(dis), origOr))}) ==
+           camada::CheckResult::UNSAT);
+
+    // Deep eq against a concat chain caps cleanly and stays equivalent.
+    Term catEq = t.symbol("cat_leaf", (*solver)->mkBVSort(8));
+    for (unsigned i = 0; i < 200; ++i)
+      catEq = t.concat(t.symbol("cb" + std::to_string(i), (*solver)->mkBVSort(1)), catEq);
+    Term zeroCat = t.bv(0, catEq.width());
+    Term eqCat = t.eq(catEq, zeroCat);
+    auto origEq = (*solver)->mkEqual(t.solverTerm(catEq), t.solverTerm(zeroCat));
+    assert((*solver)->checkSatAssuming(
+               {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(eqCat), origEq))}) ==
+           camada::CheckResult::UNSAT);
+  }
+
   return 0;
 }

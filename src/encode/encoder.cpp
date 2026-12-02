@@ -47,31 +47,39 @@ unsigned Encoder::vectorElementWidth(Type *ty) {
   if (!vt)
     return 0;
   Type *e = vt->getElementType();
-  return e->isIntegerTy() || e->isPointerTy() || ieee(e) ? packedWidth(e) : 0;
+  if (e->isIntegerTy())
+    return e->getIntegerBitWidth();
+  if (e->isPointerTy())
+    return mem.pointerSort()->getWidth();
+  if (ieee(e))
+    return e->getPrimitiveSizeInBits();
+  return 0;
 }
 
 // The width of ty's bits as a field of a packed struct: an integer (i1 as
 // one bit), a pointer, an IEEE float, a vector of these, or a struct of all
 // of these, as clang returns small structs on x86-64 ({ptr, i32}); 0 for
 // anything else.
-unsigned Encoder::packedWidth(Type *ty) {
-  if (ty->isIntegerTy())
-    return ty->getIntegerBitWidth();
-  if (ty->isPointerTy())
-    return mem.pointerSort()->getWidth();
-  if (ieee(ty))
-    return ty->getPrimitiveSizeInBits();
-  if (unsigned w = vectorElementWidth(ty))
-    return w * cast<FixedVectorType>(ty)->getNumElements();
-  auto *st = dyn_cast<StructType>(ty);
-  if (!st)
-    return 0;
+unsigned Encoder::packedWidth(Type *root) {
   unsigned width = 0;
-  for (Type *field : st->elements()) {
-    unsigned w = packedWidth(field);
-    if (!w)
+  SmallVector<Type *, 8> work{root};
+  while (!work.empty()) {
+    Type *ty = work.pop_back_val();
+    if (ty->isIntegerTy()) {
+      width += ty->getIntegerBitWidth();
+    } else if (ty->isPointerTy()) {
+      width += mem.pointerSort()->getWidth();
+    } else if (ieee(ty)) {
+      width += ty->getPrimitiveSizeInBits();
+    } else if (unsigned w = vectorElementWidth(ty)) {
+      width += w * cast<FixedVectorType>(ty)->getNumElements();
+    } else if (auto *st = dyn_cast<StructType>(ty)) {
+      if (st->getNumElements() == 0)
+        return 0;
+      work.append(st->element_begin(), st->element_end());
+    } else {
       return 0;
-    width += w;
+    }
   }
   return width;
 }
@@ -269,43 +277,159 @@ std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
 Term Encoder::value(const Value *v) {
   if (auto it = env.find(v); it != env.end())
     return root(facts, it->second);
-  if (auto *ci = dyn_cast<ConstantInt>(v))
-    return ci->getBitWidth() == 1 ? t.boolean(ci->isOne()) : t.bv(ci->getValue());
-  if (isa<UndefValue>(v)) // also poison
-    return fresh(v->getType(), "undef");
-  if (isa<ConstantPointerNull>(v))
-    return mem.null();
-  if (auto *cf = dyn_cast<ConstantFP>(v); cf && ieee(cf->getType()))
-    return floatValue(cf->getValueAPF(), cf->getType());
-  Type *ty = v->getType();
-  if ((vectorElementWidth(ty) || (ty->isStructTy() && packedWidth(ty))) && isa<Constant>(v)) {
+  if (constEval) {
+    if (auto it = constEval->cached.find(v); it != constEval->cached.end())
+      return it->second;
+    if (auto it = constEval->undef.find(v); it != constEval->undef.end() && !it->second.empty())
+      return it->second.pop_back_val();
+  }
+  auto isLeaf = [&](const Value *val) -> bool {
+    if (isa<ConstantInt, UndefValue, ConstantPointerNull, GlobalVariable, Function>(val))
+      return true;
+    if (auto *cf = dyn_cast<ConstantFP>(val))
+      return ieee(cf->getType()) != nullptr;
+    return false;
+  };
+  auto encodeLeaf = [&](const Value *val) -> Term {
+    if (auto *ci = dyn_cast<ConstantInt>(val))
+      return ci->getBitWidth() == 1 ? t.boolean(ci->isOne()) : t.bv(ci->getValue());
+    if (isa<UndefValue>(val)) // also poison
+      return fresh(val->getType(), "undef");
+    if (isa<ConstantPointerNull>(val))
+      return mem.null();
+    if (auto *cf = dyn_cast<ConstantFP>(val))
+      return floatValue(cf->getValueAPF(), cf->getType());
+    if (auto *g = dyn_cast<GlobalVariable>(val))
+      return mem.global(g);
+    return mem.global(cast<Function>(val));
+  };
+  if (isLeaf(v))
+    return encodeLeaf(v);
+
+  auto isPackedAggregate = [&](const Value *val) {
+    Type *ty = val->getType();
+    return (vectorElementWidth(ty) || (ty->isStructTy() && packedWidth(ty))) &&
+           isa<Constant>(val);
+  };
+  auto encodeCompound = [&](const Value *val) -> Term {
+    Type *ty = val->getType();
+    if (isPackedAggregate(val)) {
+      auto *c = cast<Constant>(val);
+      unsigned n = ty->isStructTy() ? ty->getStructNumElements()
+                                    : cast<FixedVectorType>(ty)->getNumElements();
+      auto element = [&](unsigned i) {
+        Constant *e = c->getAggregateElement(i); // null for some constant expressions
+        if (!e)
+          throw Unsupported("value " + describe(val));
+        return toField(value(e), e->getType());
+      };
+      Term r = element(n - 1);
+      for (unsigned i = n - 1; i-- > 0;)
+        r = t.concat(r, element(i));
+      return r;
+    }
+    if (auto *ce = dyn_cast<ConstantExpr>(val)) {
+      if (auto *g = dyn_cast<GEPOperator>(ce))
+        return gep(*g);
+      if (ce->isCast())
+        return castTo(ce->getOpcode(), ce->getOperand(0), ce->getType());
+      if (Instruction::isBinaryOp(ce->getOpcode()))
+        return binary(ce->getOpcode(), ce->getOperand(0), ce->getOperand(1));
+    }
+    throw Unsupported("value " + describe(val));
+  };
+
+  if (constEval)
+    return encodeCompound(v);
+
+  // Fast path: when every direct operand is a leaf or already in env (the
+  // common case for constant GEPs and flat aggregates), evaluate directly
+  // without allocating worklist maps.
+  auto isSimple = [&](const Value *op) { return !op || env.contains(op) || isLeaf(op); };
+  bool allSimple = true;
+  if (isPackedAggregate(v)) {
     auto *c = cast<Constant>(v);
+    Type *ty = v->getType();
     unsigned n = ty->isStructTy() ? ty->getStructNumElements()
                                   : cast<FixedVectorType>(ty)->getNumElements();
-    auto element = [&](unsigned i) {
-      Constant *e = c->getAggregateElement(i); // null for some constant expressions
-      if (!e)
-        throw Unsupported("value " + describe(v));
-      return toField(value(e), e->getType());
+    for (unsigned i = 0; i < n; ++i)
+      if (!isSimple(c->getAggregateElement(i))) {
+        allSimple = false;
+        break;
+      }
+  } else if (auto *ce = dyn_cast<ConstantExpr>(v)) {
+    for (const Use &u : ce->operands())
+      if (!isSimple(u.get())) {
+        allSimple = false;
+        break;
+      }
+  }
+  if (allSimple)
+    return encodeCompound(v);
+
+  // Evaluate nested constant expressions and packed aggregate constants
+  // bottom-up so value/gep/castTo/binary never recurse with expression depth.
+  // Nodes whose subtree holds an undef/poison are not cached in eval.cached,
+  // so every occurrence produces fresh undef symbols.
+  ConstEval eval;
+  DenseSet<const Value *> hasUndef;
+  struct EvalScope {
+    ConstEval *&slot;
+    ConstEval *prev;
+    ~EvalScope() { slot = prev; }
+  } scope{constEval, constEval};
+  constEval = &eval;
+
+  SmallVector<std::pair<const Value *, bool>, 16> work{{v, false}};
+  while (!work.empty()) {
+    auto [cur, ready] = work.pop_back_val();
+    if (env.contains(cur) || eval.cached.contains(cur) || isLeaf(cur))
+      continue;
+    if (!ready) {
+      work.push_back({cur, true});
+      if (isPackedAggregate(cur)) {
+        auto *c = cast<Constant>(cur);
+        Type *ty = cur->getType();
+        unsigned n = ty->isStructTy() ? ty->getStructNumElements()
+                                      : cast<FixedVectorType>(ty)->getNumElements();
+        for (unsigned i = 0; i < n; ++i)
+          if (Constant *e = c->getAggregateElement(i))
+            if (!env.contains(e) && !eval.cached.contains(e) && !isLeaf(e))
+              work.push_back({e, false});
+      } else if (auto *ce = dyn_cast<ConstantExpr>(cur)) {
+        for (const Use &u : reverse(ce->operands()))
+          if (!env.contains(u.get()) && !eval.cached.contains(u.get()) && !isLeaf(u.get()))
+            work.push_back({u.get(), false});
+      }
+      continue;
+    }
+    bool undefSubtree = false;
+    auto checkUndef = [&](const Value *op) {
+      if (op && (isa<UndefValue>(op) || hasUndef.contains(op)))
+        undefSubtree = true;
     };
-    Term r = element(n - 1);
-    for (unsigned i = n - 1; i-- > 0;)
-      r = t.concat(r, element(i));
-    return r;
+    if (isPackedAggregate(cur)) {
+      auto *c = cast<Constant>(cur);
+      Type *ty = cur->getType();
+      unsigned n = ty->isStructTy() ? ty->getStructNumElements()
+                                    : cast<FixedVectorType>(ty)->getNumElements();
+      for (unsigned i = 0; i < n; ++i)
+        checkUndef(c->getAggregateElement(i));
+    } else if (auto *ce = dyn_cast<ConstantExpr>(cur)) {
+      for (const Use &u : ce->operands())
+        checkUndef(u.get());
+    }
+    Term r = encodeCompound(cur);
+    if (undefSubtree) {
+      hasUndef.insert(cur);
+      eval.undef[cur].push_back(std::move(r));
+    } else {
+      eval.cached[cur] = std::move(r);
+    }
   }
-  if (auto *g = dyn_cast<GlobalVariable>(v))
-    return mem.global(g);
-  if (auto *ce = dyn_cast<ConstantExpr>(v)) {
-    if (auto *g = dyn_cast<GEPOperator>(ce))
-      return gep(*g);
-    if (ce->isCast())
-      return castTo(ce->getOpcode(), ce->getOperand(0), ce->getType());
-    if (Instruction::isBinaryOp(ce->getOpcode()))
-      return binary(ce->getOpcode(), ce->getOperand(0), ce->getOperand(1));
-  }
-  if (auto *f = dyn_cast<Function>(v))
-    return mem.global(f);
-  throw Unsupported("value " + describe(v));
+  if (auto it = eval.cached.find(v); it != eval.cached.end())
+    return it->second;
+  return eval.undef[v].pop_back_val();
 }
 
 Term Encoder::resize(Term v, unsigned width, bool isSigned) {
@@ -424,33 +548,53 @@ Term Encoder::fromBVFloat(const camada::SMTExprRef &f, Type *ty) {
   return fromBits(ty->isX86_FP80Ty() ? ieee79ToFP80(b) : b, ty);
 }
 
-Term Encoder::toBits(Term v, Type *ty) {
+Term Encoder::toBits(Term root, Type *ty) {
   if (!useNative(ty) || !ieee(ty))
-    return v;
+    return root;
   const fltSemantics *sem = ieee(ty);
-  // A constant's bits, except a NaN's, which are any NaN's as for every NaN term.
-  if (auto it = floatBits.find(v.id());
-      it != floatBits.end() && !APFloat(*sem, it->second).isNaN())
-    return t.bv(it->second);
-  Term b;
-  if (auto it = signOps.find(v.id()); it != signOps.end() && !ty->isX86_FP80Ty()) {
-    SignOp op = it->second; // toBits below may add to signOps
-    Term x = toBits(op.x, ty),
-         sign = t.bv(APInt::getSignMask(APFloat::semanticsSizeInBits(*sem)));
-    Term derived = op.kind == SignOp::Abs   ? t.bvand(x, t.bvnot(sign))
-                   : op.kind == SignOp::Neg ? t.bvxor(x, sign)
-                                            : t.bvor(t.bvand(x, t.bvnot(sign)),
-                                                     t.bvand(toBits(op.sign, ty), sign));
-    // Only a NaN's bits are free; any other value's are its own.
-    b = t.ite(t.fromSolver(s.mkFPIsNaN(t.solverTerm(v))), derived,
-              t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v))));
-  } else {
-    b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
+  Term sign = t.bv(APInt::getSignMask(APFloat::semanticsSizeInBits(*sem)));
+  DenseMap<const void *, Term> memo;
+  SmallVector<std::pair<Term, bool>, 8> work{{root, false}};
+  while (!work.empty()) {
+    auto [v, ready] = work.pop_back_val();
+    if (memo.contains(v.id()))
+      continue;
+    // A constant's bits, except a NaN's, which are any NaN's as for every NaN term.
+    if (auto it = floatBits.find(v.id());
+        it != floatBits.end() && !APFloat(*sem, it->second).isNaN()) {
+      memo[v.id()] = t.bv(it->second);
+      continue;
+    }
+    auto sit = ty->isX86_FP80Ty() ? signOps.end() : signOps.find(v.id());
+    if (sit != signOps.end()) {
+      SignOp op = sit->second;
+      if (!ready) {
+        work.push_back({v, true});
+        if (op.kind == SignOp::Copy && !memo.contains(op.sign.id()))
+          work.push_back({op.sign, false});
+        if (!memo.contains(op.x.id()))
+          work.push_back({op.x, false});
+        continue;
+      }
+      Term x = memo.lookup(op.x.id());
+      Term derived = op.kind == SignOp::Abs   ? t.bvand(x, t.bvnot(sign))
+                     : op.kind == SignOp::Neg ? t.bvxor(x, sign)
+                                              : t.bvor(t.bvand(x, t.bvnot(sign)),
+                                                       t.bvand(memo.lookup(op.sign.id()), sign));
+      // Only a NaN's bits are free; any other value's are its own.
+      Term b = t.ite(t.fromSolver(s.mkFPIsNaN(t.solverTerm(v))), derived,
+                     t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v))));
+      bitsFloat.try_emplace({b.id(), sem}, v);
+      memo[v.id()] = b;
+      continue;
+    }
+    Term b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
     if (ty->isX86_FP80Ty())
       b = ieee79ToFP80(b);
+    bitsFloat.try_emplace({b.id(), sem}, v);
+    memo[v.id()] = b;
   }
-  bitsFloat.try_emplace({b.id(), sem}, v);
-  return b;
+  return memo.lookup(root.id());
 }
 
 Term Encoder::fromBits(Term b, Type *ty) {
