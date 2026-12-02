@@ -1782,6 +1782,7 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     break;
   case Op::LShr:
     if (const APInt *c = constant(n.b)) {
+      // Shift amount is below width because lshr folds larger ones (#712).
       uint64_t by = c->getLimitedValue(width);
       if ((a = get(n.a)))
         r = right(*a, by);
@@ -1917,6 +1918,7 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
       const APInt *c = constant(n->b);
       auto a = cache.lookup(n->a.id());
       if (n->op == Op::Shl && a) {
+        // Shift amount is below w because shl folds larger ones (#712).
         unsigned shift = static_cast<unsigned>(c->getZExtValue());
         using S = __int128;
         S slo = S(a->first) * (S(1) << shift);
@@ -2519,6 +2521,7 @@ unsigned Terms::zeros(const Ref &e) {
     }
     const Node *n = node(x);
     if (n->op == Op::Shl) {
+      // Shift amount is below x.width() because shl folds larger ones (#712).
       const APInt *sh = constant(n->b);
       std::optional<unsigned> a = get(n->a);
       if (!a) {
