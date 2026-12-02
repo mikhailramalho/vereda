@@ -29,14 +29,16 @@ alias, unresolved array tails and budget exhaustion keep the exact select
 fallback. There is no unrestricted select distribution, solver query,
 new memo table or change to the symbolic-index rules from #669/#668.
 
-The current candidate narrows this rule: differing values may be rebuilt
-inside a nested read, but the outermost choice must still resolve to the
-same value on both sides. This recovers a common word through unrelated
-outer writes without retaining every newly exposed top-level value
-choice. The narrow candidate passes the structural unit tests and the
-reported #723 task, with SUCCESSFUL and millisecond solving. Its full
-suite and performance revalidation are pending; the completed suites and
-measurements below describe the initial broader candidate.
+Two later versions narrowed this rule. The first let nested reads differ
+but required the outermost choice to resolve to the same value on both
+sides; it rebuilt every nested choice before comparing them, so a read
+whose sides then differed left those terms in the term table. The final
+version decides first: under the first join it walks each side past its
+stores at other indices, and only when both reach the same array (the
+#723 case: both sides of the join that wrote var_1_13 reach the join that
+wrote var_1_5) does it rebuild that array's inner joins, after a dry run
+finds that every one of them resolves. Sides that reach different arrays
+read as before #723, building nothing.
 
 ## Reproduction and tests
 
@@ -78,8 +80,8 @@ changes two formulas: #163 above and #167, whose remaining division and
 four selects disappear (27 to 25 definitions). The other 24 are identical.
 This is a formula comparison, not a timing claim about the full family.
 
-The eight-case regression benchmark reports no regressions by its
-thresholds. A single side-by-side 32_floppy measurement is slower
+The broad candidate first: the eight-case regression benchmark reports
+no regressions by its thresholds. A single side-by-side 32_floppy measurement is slower
 (73.06 to 82.59 wall seconds); a three-run sequential comparison confirms median CPU of 69.23 seconds
 on baseline versus 79.34 seconds on the broad candidate (+14.6%). The
 current narrowed candidate is being measured separately. A passing
@@ -105,10 +107,32 @@ and 99,756,825 bytes (SHA-256
 f991b8ef6f38d9ba6016d4ceee5074e31f0d1d5c17e763d19ce90c91f6cf85fa),
 respectively. This retains #669's counterexample-generation benefit.
 
-Follow-up issues: #723.
+## Final version
 
-## Review status
+On the 10.10.0.2 box's performance cores (tests/bench.py side by side,
+box/perf), main 4edf157b against the final version 3089c49b, and the
+narrowed version d6ff283e against it:
 
-The PR is a draft while the narrowed candidate is validated and the
-32_floppy slowdown is investigated. The broad candidate is not the final
-proposal; its favorable #723 result alone does not settle the trade-off.
+| Test | main | narrowed | final |
+| --- | ---: | ---: | ---: |
+| hardness_kloop_25_1loop_file-163 (CPU) | 50.23 s | 0.03 s | 0.03 s |
+| esbmc/32_floppy (wall) | 28.19 s | 27.30 s | 27.92 s |
+| esbmc-unix2/27_exStbFb (wall) | 52.21 s | 171.50 s | 80.60 s |
+| esbmc/11_cars (wall) | 31.37 s | | 30.86 s |
+
+The hardness task's bound-1 formula is the narrowed version's (17
+definitions, no division or select). 32_floppy is flat on this machine;
+the broad candidate's slowdown does not recur. github_10063_heap,
+lib_expf_false, lib_sinf_false, mem_store_chain_reads and github_302 are
+unchanged. 27_exStbFb's bound-8 formula keeps its 9,777 definitions and
+518 stores, its memory arrays arranged with fewer ites (443 against 479):
+reads that see through nested joins let memory joins keep more bytes,
+and Bitwuzla takes longer on the result, as it did on #703's equivalent
+formula. Its violation is found at bound 5 in 3.9 s; the skipped bounds
+that make it solve bound 8 are #715.
+
+The full suites pass on the final version: 1,368 Vereda tests and all
+imported tests but esbmc/deep_binary_chain_pass, which fails on that
+machine on main too.
+
+Follow-up issues: #723, #715.
