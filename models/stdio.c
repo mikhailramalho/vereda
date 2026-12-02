@@ -90,6 +90,23 @@ ssize_t getline(char **lineptr, size_t *n, FILE *stream) {
   return getdelim(lineptr, n, '\n', stream);
 }
 
+// fgets (C17 7.21.7.2): at most n - 1 characters and a NUL in s, or a null
+// pointer at the end of the stream or on an error, with s unchanged (after
+// an error its contents are indeterminate, unchanged among them). The
+// characters are not modelled: s's object gets nondet contents, and the NUL
+// is written at a nondet length below n, which checks that s holds n bytes.
+// glibc returns a null pointer for n <= 0. errno may change (POSIX 2.3).
+char *fgets(char *s, int n, FILE *stream) {
+  errno = __VERIFIER_nondet_int();
+  if (n <= 0 || __VERIFIER_nondet_int())
+    return NULL;
+  int len = __VERIFIER_nondet_int();
+  __VERIFIER_assume(len >= 0 && len < n);
+  __vereda_havoc(s);
+  s[len] = 0;
+  return s;
+}
+
 // readv (POSIX): reads into the buffers of iov in turn. The bytes are not
 // modelled: each buffer's object gets nondet contents, and its last byte
 // is written when the input may fill it, so that a buffer smaller than its
