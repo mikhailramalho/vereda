@@ -573,6 +573,14 @@ Term Memory::freed(const State &st, Term p) {
   return t.land(anyHeap, t.select(st.dead, obj));
 }
 
+Term Memory::leaked(const State &st) {
+  Term any = t.boolean(false);
+  for (uint64_t o = 1; o < objects.size(); ++o)
+    if (objects[o].kind == Kind::Heap)
+      any = t.lor(any, t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits)))));
+  return any;
+}
+
 Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
   Term obj = object(p), any = t.boolean(false);
   for (uint64_t o : candidates(p)) {
