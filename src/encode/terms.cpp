@@ -511,6 +511,23 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
         }
       }
     }
+    // Fold constant minus a local constant chain c2 - (y +/- c1) (#726).
+    if (ca) {
+      if (const Node *n = node(rhs); n && (n->op == Op::Add || n->op == Op::Sub)) {
+        if (const APInt *c1 = constant(n->b)) {
+          lhs = bv(n->op == Op::Add ? *ca - *c1 : *ca + *c1);
+          rhs = n->a;
+          continue;
+        }
+        if (const APInt *c1 = constant(n->a)) {
+          if (n->op == Op::Sub)
+            return add(n->b, bv(*ca - *c1));
+          lhs = bv(*ca - *c1);
+          rhs = n->b;
+          continue;
+        }
+      }
+    }
     if (!ca && !cb) {
       const Node *x = node(lhs), *y = node(rhs);
       if (x && x->op == Op::Sub && x->a == rhs) {
