@@ -63,7 +63,6 @@ drives `tests/run.py`:
 // MODE: KNOWNBUG                  CORE (default), THOROUGH, KNOWNBUG, FUTURE
 // FILES: helper.c                 extra sources next to the test
 // CWD: %S                         directory to run in (%S: the test's), default a fresh one
-// TIMEOUT: 20                     a lower limit for a test known to run until stopped
 ```
 
 KNOWNBUG and FUTURE tests show as skipped while some expectation fails; when one starts

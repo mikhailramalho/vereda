@@ -22,8 +22,5 @@ int main()
 // Imported from ESBMC regression/esbmc/time_h_gmtime_r_ranges
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// Its model divides a fully nondet 64-bit time several times, which the
-// solver does not settle within the suite's limit: stopped early instead.
-// TIMEOUT: 20
 // MODE: FUTURE
 // Vereda: verdict FAILED

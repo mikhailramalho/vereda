@@ -11,8 +11,6 @@ describes it:
     // FILES: a.c b.c                        extra sources, relative to the test
     // CWD: %S                               the directory to run in, default a
                                              fresh temporary one
-    // TIMEOUT: <seconds>                    a lower limit than --timeout, for a
-                                             test known to run until stopped
 
 IR files use ';' instead of '//'. KNOWNBUG and FUTURE tests are expected to
 fail; the run then passes, with exit code 77 so that ctest calls it skipped,
@@ -50,7 +48,7 @@ import sys
 import tempfile
 import time
 
-HEADER = re.compile(r"^\s*(?://|;)\s*(RUN|EXPECT|EXPECT-NOT|MODE|FILES|CWD|TIMEOUT):\s*(.*?)\s*$")
+HEADER = re.compile(r"^\s*(?://|;)\s*(RUN|EXPECT|EXPECT-NOT|MODE|FILES|CWD):\s*(.*?)\s*$")
 # The verdict a marked test gave when --mark last ran it.
 RECORDED = re.compile(r"^\s*(?://|;)\s*Vereda: verdict (\S+)\s*$")
 # The Needs line import_esbmc.py writes for a test that calls such a builtin.
@@ -284,15 +282,12 @@ def main():
     files = [test] + [os.path.join(os.path.dirname(test), f) for f in desc["FILES"].split()]
     cmd = [sys.executable, args.vereda, "--bin", args.bin, "--clang", args.clang]
     cmd += desc["RUN"][index - 1].replace("%S", os.path.dirname(test)).split() + files
-    timeout = args.timeout
-    if desc.get("TIMEOUT"):
-        timeout = min(filter(None, (timeout, float(desc["TIMEOUT"]))))
     start = time.monotonic()
-    out = execute(cmd, timeout, args.memory_limit,
+    out = execute(cmd, args.timeout, args.memory_limit,
                   desc["CWD"].replace("%S", os.path.dirname(test)) or None)
     wall = time.monotonic() - start
     if out is None or out.endswith(STOPPED_NOTE):
-        why = (f"TIMEOUT after {timeout:g} s" if out is None
+        why = (f"TIMEOUT after {args.timeout:g} s" if out is None
                else f"OUTPUT past {OUTPUT_LIMIT >> 20} MB, as a timeout")
         print(f"{why}; skipped")
         record(test, None, "", "TIMEOUT", index)
