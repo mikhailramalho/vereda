@@ -17,11 +17,23 @@ int main() {
 
   Term x = t.symbol("x", bv32), y = t.symbol("y", bv32);
 
-  // Coefficient merging across add/sub/mul.
+  // Coefficient merging across add/sub/mul/shl.
   Term threeX = t.mul(x, t.bv(3, 32));
   assert(t.add(x, t.mul(x, t.bv(2, 32))) == threeX);
   assert(t.add(t.add(x, x), x) == threeX);
   assert(t.sub(t.mul(x, t.bv(2, 32)), x) == x);
+  assert(t.shl(x, t.bv(1, 32)) == t.mul(x, t.bv(2, 32)));
+  assert(t.add(x, x) == t.mul(x, t.bv(2, 32)));
+  assert(t.add(t.shl(x, t.bv(1, 32)), x) == threeX);
+  assert(t.sub(t.shl(x, t.bv(2, 32)), t.mul(x, t.bv(4, 32))) == t.bv(0, 32));
+  assert(t.shl(x, t.bv(32, 32)) == t.bv(0, 32));
+
+  // Power-of-two and -1 products lower to shifts/negations, not nonlinear arithmetic.
+  assert(!t.arithmetic(t.mul(x, t.bv(2, 32))));
+  assert(!t.arithmetic(t.mul(t.bv(8, 32), x)));
+  assert(!t.arithmetic(t.mul(x, t.bv(llvm::APInt::getAllOnes(32)))));
+  assert(!t.arithmetic(t.shl(x, t.bv(3, 32))));
+  assert(t.arithmetic(threeX));
 
   // Opposite symbolic terms cancel through nested sums.
   assert(t.add(t.sub(y, x), x) == y);
@@ -66,6 +78,18 @@ int main() {
     assert((*solver)->checkSatAssuming(
                {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(lhs), raw))}) ==
            camada::CheckResult::UNSAT);
+    Term negA = t.mul(a, t.bv(llvm::APInt::getAllOnes(w)));
+    auto rawNeg = (*solver)->mkBVMul(t.solverTerm(a), t.solverTerm(t.bv(llvm::APInt::getAllOnes(w))));
+    assert((*solver)->checkSatAssuming(
+               {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(negA), rawNeg))}) ==
+           camada::CheckResult::UNSAT);
+    if (w > 1) {
+      Term shl1 = t.shl(a, t.bv(1, w));
+      auto rawShl = (*solver)->mkBVShl(t.solverTerm(a), t.solverTerm(t.bv(1, w)));
+      assert((*solver)->checkSatAssuming(
+                 {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(shl1), rawShl))}) ==
+             camada::CheckResult::UNSAT);
+    }
   }
   return 0;
 }

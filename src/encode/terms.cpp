@@ -407,7 +407,18 @@ camada::SMTExprRef Terms::build(const Node &n) {
   switch (n.op) {
   case Op::Add: return s.mkBVAdd(a, b);
   case Op::Sub: return s.mkBVSub(a, b);
-  case Op::Mul: return s.mkBVMul(a, b);
+  case Op::Mul: {
+    const APInt *ka = constant(n.a), *kb = constant(n.b);
+    const APInt *k = kb ? kb : ka;
+    const auto &x = kb ? a : b;
+    if (k) {
+      if (k->isAllOnes())
+        return s.mkBVNeg(x);
+      if (k->isPowerOf2())
+        return s.mkBVShl(x, solverTerm(bv(k->logBase2(), k->getBitWidth())));
+    }
+    return s.mkBVMul(a, b);
+  }
   case Op::UDiv: return s.mkBVUDiv(a, b);
   case Op::SDiv: return s.mkBVSDiv(a, b);
   case Op::URem: return s.mkBVURem(a, b);
@@ -595,8 +606,6 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
       t = mul(t, p.factors[i]);
     if (c.isOne())
       return t;
-    if (c == 2)
-      return make({Op::Add, t, t});
     return mul(t, bv(c));
   };
   llvm::SmallVector<Ref, MaxLinearOperands> plus, minus;
@@ -867,20 +876,14 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
 // APInt caps the shift amount at the width, which matches SMT-LIB.
 // A shift by the width or more is 0 (SMT-LIB), and (x << c1) << c2 is
 // x << (c1 + c2) for amounts below the width (#708), looped.
-Ref Terms::shl(const Ref &a0, const Ref &b0) {
-  Ref a = a0, b = b0;
-  for (;;) {
-    FOLD2(bv(ca->shl(*cb)))
-    if (cb && cb->isZero()) return a;
-    if (!cb) return make({Op::Shl, a, b});
+Ref Terms::shl(const Ref &a, const Ref &b) {
+  FOLD2(bv(ca->shl(*cb)))
+  if (cb && cb->isZero()) return a;
+  if (cb) {
     unsigned w = a.width();
-    if (cb->uge(w)) return bv(0, w);
-    const Node *n = node(a);
-    const APInt *c1 = n && n->op == Op::Shl ? constant(n->b) : nullptr;
-    if (!c1 || c1->uge(w)) return make({Op::Shl, a, b});
-    b = bv(*c1 + *cb);
-    a = n->a;
+    return cb->uge(w) ? bv(0, w) : mul(a, bv(APInt::getOneBitSet(w, cb->getZExtValue())));
   }
+  return make({Op::Shl, a, b});
 }
 // As shl, to the right (#708).
 Ref Terms::lshr(const Ref &a0, const Ref &b0) {
@@ -1751,8 +1754,13 @@ bool Terms::arithmetic(const Ref &e) {
     const Node &n = entries[it->second].n;
     return n.op == Op::Select ? nullptr : &n;
   };
-  auto own = [](Op op) {
-    return op == Op::Mul || op == Op::UDiv || op == Op::SDiv || op == Op::URem || op == Op::SRem;
+  auto own = [this](const Node &n) {
+    if (n.op == Op::Mul) {
+      const APInt *ka = constant(n.a), *kb = constant(n.b);
+      const APInt *k = kb ? kb : ka;
+      return !(k && (k->isAllOnes() || k->isPowerOf2()));
+    }
+    return n.op == Op::UDiv || n.op == Op::SDiv || n.op == Op::URem || n.op == Op::SRem;
   };
   auto known = [&](const void *p) { return !inner(p) || arith.count(p); };
   auto value = [&](const void *p) { return inner(p) && arith.lookup(p); };
@@ -1766,7 +1774,7 @@ bool Terms::arithmetic(const Ref &e) {
     const Node &n = *inner(p);
     const void *kids[] = {n.a.id(), n.b.id(), n.c.id()};
     bool ready = true;
-    if (!own(n.op))
+    if (!own(n))
       for (const void *k : kids)
         if (k && !known(k)) {
           stack.push_back(k);
@@ -1775,7 +1783,7 @@ bool Terms::arithmetic(const Ref &e) {
     if (!ready)
       continue;
     stack.pop_back();
-    bool r = own(n.op);
+    bool r = own(n);
     for (const void *k : kids)
       r = r || (k && value(k));
     arith.try_emplace(p, r);

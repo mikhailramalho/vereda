@@ -44,24 +44,39 @@ Ported only `Terms::linear` for `Terms::add` and `Terms::sub`:
   (`merged.size() < symbolic`). Rebuilding when only constants cancel to zero
   reassociated 64-bit pointer/offset sums in `esbmc/32_floppy` and spiked peak
   memory from 1,372 MB to 2,269 MB.
-- Emits `make({Op::Add, t, t})` for coefficient `2` and leaves `Terms::shl`,
-  `Terms::build(Op::Mul)`, and `Terms::arithmetic` untouched, preserving
-  `signed_ranges`, `trailing_zeros`, and `struct_fields_vla_*`.
+- Rewrites constant left shifts `shl(x, c)` to `mul(x, 2^c)` (and `0` for
+  `c >= width`) so `x << c`, `x * 2^c`, and `x + x` all unify as `Op::Mul`
+  inside `Terms::linear`, `zeros`, `srange`, and `shape`.
+- Lowers `Op::Mul` by `2^k` to `mkBVShl` and by `-1` to `mkBVNeg` inside
+  `Terms::build`, and excludes those products from `Terms::arithmetic`.
+  (In camada 0.26 each `mk*` call allocates a fresh `SMTExpr` handle, so
+  `build()` lowering does not alias `Terms::nodes`.)
 
-## Watch-list measurements (`tests/bench.py`, `cd080df7` vs head)
+## Watch-list measurements (`tests/bench.py`, with `models`)
 
-| Test | Walk s | Solve s | Wall s | Peak MB | Verdict |
+On `origin/main` (`56ef03da`, including #712):
+
+| Test | `origin/main` | `#703` (`linear` only) | `#703` + `shl->mul` + `build` lowering | Peak MB | Verdict |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `esbmc/11_cars` | 0.04 -> 0.04 | 88.25 -> 30.54 | 88.40 -> 30.69 | 73 -> 68 | SUCCESSFUL (x0.35) |
-| `esbmc/32_floppy` | 23.11 -> 23.12 | 74.98 -> 74.60 | 100.82 -> 100.40 | 1361 -> 1353 | FAILED (neutral) |
+| `esbmc/11_cars` | 89.96 s | 30.76 s | **19.04 s** (x0.21) | 72 -> 72 | SUCCESSFUL |
+| `esbmc/32_floppy` | 72.25 s | 74.74 s | **74.98 s** (neutral) | 1488 -> 1480 | FAILED |
 
-`esbmc/32_floppy` is neutral here once constant-operand sums skip `linear()`
-(the separate constant-chain folding that affects `32_floppy` is tracked in
-#704 / #707). Earlier measurement on `ca0e24d0` also checked
+Adding `shl -> mul` *without* lowering power-of-two products back to `mkBVShl`
+in `Terms::build` regressed both `11_cars` (`30.49 -> 57.91 s`) and
+`32_floppy` (`74.69 -> 92.67 s`, `1490 -> 1619 MB`); pairing it with
+`Terms::build(Op::Mul)` shift/negation lowering and `Terms::arithmetic`
+exclusion recovers #536's full `11_cars` speedup (`19.04 s`) with `32_floppy`
+flat.
+
+Earlier measurement on `ca0e24d0` also checked
 `esbmc-nonz3/33_s3_srvr_blast_04` (171.88 -> 173.37 s) and
-`vereda/summary_count_accumulator_signed` (0.13 -> 0.13 s).
+`vereda/summary_count_accumulator_signed` (0.13 -> 0.13 s). On CI,
+`esbmc-unix2/27_exStbFb` was sensitive to `linear()` simplifying two
+occurrences of `x + (y - x)` to `y` (9,799 -> 9,795 SMT definitions, 1,995 ->
+1,993 `bvadd`s, no other formula change).
 
-All 1,354 tests in `ctest -L vereda` pass (including the new
-`vereda/linear_sums` unit test).
+All tests in `ctest -L vereda` pass (including `vereda/linear_sums`,
+`vereda/trailing_zeros`, `vereda/signed_ranges`, `vereda/constant_chains_*`,
+and all `vereda/struct_fields_vla_*` tests).
 
 Follow-up issues: #696 (closes #536).
