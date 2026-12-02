@@ -1664,13 +1664,17 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
       continue;
     }
     const Node *n = node(x);
-    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul || n->op == Op::Concat ||
-               n->op == Op::BVAnd;
-    bool one = two || n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv ||
-               n->op == Op::URem || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
+    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul || n->op == Op::Concat;
+    bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
+    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv ||
+                    n->op == Op::URem) &&
+                   constant(n->b);
+    bool bvand = n->op == Op::BVAnd;
     bool ite = n->op == Op::Ite;
+    Ref k0 = ite ? n->b : (one || byConst || (bvand && constant(n->b))) ? n->a : Ref();
+    Ref k1 = ite ? n->c : (two || (bvand && constant(n->a))) ? n->b : Ref();
     size_t before = stack.size();
-    for (const Ref &k : {ite ? n->b : one ? n->a : Ref(), ite ? n->c : two ? n->b : Ref()})
+    for (const Ref &k : {k0, k1})
       if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
           !cache.count(k.id()))
         stack.push_back(k);
@@ -1734,8 +1738,15 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::LShr:
-    if (const APInt *c = constant(n.b); c && (a = get(n.a)))
-      r = right(*a, c->getLimitedValue(64));
+    if (const APInt *c = constant(n.b)) {
+      uint64_t by = c->getLimitedValue(width);
+      if (by >= width)
+        r = make(0, 0, 0);
+      else if ((a = get(n.a)))
+        r = right(*a, by);
+      else if (by > 0)
+        r = make(0, max >> by, 1);
+    }
     break;
   case Op::UDiv:
     if (const APInt *c = constant(n.b); c && !c->isZero()) {
