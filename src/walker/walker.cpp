@@ -2441,8 +2441,9 @@ private:
   // f (C17 7.21.6.2): each conversion writes the bytes its type takes, a
   // string up to its width or the end of the object, an unknown conversion
   // the whole object, and the result r says how many were assigned: the
-  // first r, or none for EOF. A %n is written only when the conversions
-  // before it were, if any.
+  // first r, or none for EOF. Each write is checked as a store of its size,
+  // of a byte for a string of no width or an unknown conversion. A %n is
+  // written only when the conversions before it were, if any.
   Term scan(CallBase &c, StringRef f, StringRef name, const std::string &tag,
                   Term guard, memory::State &st) {
     unsigned arg = c.getFunctionType()->getNumParams();
@@ -2477,11 +2478,14 @@ private:
         n = (cv.width ? cv.width : 1) * wide;
       else if ((cv.conv == 's' || cv.conv == '[') && cv.width) // the characters and a null
         n = (cv.width + 1) * wide;
-      else if (cv.conv == 's' || cv.conv == '[')
-        n = single(t.sub(mem.size(mem.object(enc.value(a))), mem.offset(enc.value(a))), guard);
-      writes(c, t.land(guard, done), enc.value(a));
+      Term p = enc.value(a);
+      // A string of no width, or an unknown conversion, writes at least a
+      // byte, the string's null.
+      storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
+      if (!n && (cv.conv == 's' || cv.conv == '['))
+        n = single(t.sub(mem.size(mem.object(p)), mem.offset(p)), guard);
       memory::State written = st;
-      mem.havoc(written, enc.value(a), n);
+      mem.havoc(written, p, n);
       st = mem.ite(done, written, st);
     }
     Term range = t.land(t.sge(r, t.bv(-1, bits)), t.sle(r, t.bv(assigned, bits)));
