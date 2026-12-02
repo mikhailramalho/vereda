@@ -2317,25 +2317,24 @@ private:
     // constant and what its attributes, which LLVM infers for the C library,
     // say it only reads. With a constant format without positional
     // arguments, scanf writes its variadic arguments as scan says, and
-    // printf none unless the format has a %n. Unless its attributes say it
-    // writes only its arguments' memory, it may also write errno, every
-    // global the program declares without defining (optind, environ, a
-    // variable of a file not given) and the memory outside the program, as
-    // they belong to code Vereda does not see, and the objects reached
-    // through pointers stored in an object it gets (#114), which LLVM
-    // counts as such other memory too. The mutex and condition-variable
-    // calls write only the lock or condition they get, which the program
-    // does not read, so they write nothing here and keep the rest of an
-    // object holding one.
+    // printf only those of its %n conversions, as printed says. Unless its
+    // attributes say it writes only its arguments' memory, it may also
+    // write errno, every global the program declares without defining
+    // (optind, environ, a variable of a file not given) and the memory
+    // outside the program, as they belong to code Vereda does not see, and
+    // the objects reached through pointers stored in an object it gets
+    // (#114), which LLVM counts as such other memory too. The mutex and
+    // condition-variable calls write only the lock or condition they get,
+    // which the program does not read, so they write nothing here and keep
+    // the rest of an object holding one.
     if (warned.insert(callee).second)
       util::warning("no body for function " + llvm::demangle(name.str()));
     unsigned params = c.getFunctionType()->getNumParams(), end = c.arg_size();
     StringRef f;
     bool format = c.getFunctionType()->isVarArg() && params &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
-    bool scanf = format && name.ends_with("scanf");
-    if (scanf || (format && name.ends_with("printf") &&
-                  none_of(conversions(f), [](const Conversion &cv) { return cv.conv == 'n'; })))
+    bool scanf = format && name.ends_with("scanf"), print = format && name.ends_with("printf");
+    if (scanf || print)
       end = params;
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {
       MemoryEffects effects = c.getMemoryEffects();
@@ -2360,9 +2359,78 @@ private:
     }
     if (scanf)
       return scan(c, f, name, tag(), guard, st);
+    if (print)
+      printed(c, f, tag(), guard, st);
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag()));
     return guard;
+  }
+
+  // The %n conversions of a printf-family call with the constant format f
+  // (C17 7.21.6.1): each stores the number of characters written so far in
+  // the integer its argument points to, of the size its length modifier
+  // gives, checked as a store. The number is known while each conversion
+  // before it has a known output length (%c and %%), else nondet. A *
+  // width or precision takes an argument of its own, and glibc's %m none.
+  void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
+               memory::State &st) {
+    unsigned arg = c.getFunctionType()->getNumParams();
+    uint64_t ptr = c.getDataLayout().getPointerSize();
+    std::optional<uint64_t> count = 0;
+    for (size_t i = 0; i < f.size() && arg < c.arg_size(); ++i) {
+      if (f[i] != '%' || i + 1 == f.size() || f[++i] == '%') {
+        if (count)
+          ++*count;
+        continue;
+      }
+      for (; i < f.size() && StringRef("-+ #0'").contains(f[i]); ++i)
+        ;
+      bool star = i < f.size() && f[i] == '*';
+      arg += star;
+      i += star;
+      uint64_t width = 0;
+      for (; i < f.size() && isDigit(f[i]); ++i)
+        width = width * 10 + (f[i] - '0');
+      if (i < f.size() && f[i] == '.') {
+        ++i;
+        if (i < f.size() && f[i] == '*') {
+          ++arg;
+          ++i;
+        }
+        for (; i < f.size() && isDigit(f[i]); ++i)
+          ;
+      }
+      size_t from = i;
+      for (; i < f.size() && StringRef("hljztLq").contains(f[i]); ++i)
+        ;
+      if (i == f.size() || arg == c.arg_size())
+        break;
+      StringRef l = f.slice(from, i);
+      if (f[i] == 'm') {
+        count.reset();
+        continue;
+      }
+      Value *a = c.getArgOperand(arg++);
+      if (f[i] != 'n') {
+        if (f[i] == 'c' && l.empty() && !star && count)
+          *count += std::max<uint64_t>(width, 1);
+        else
+          count.reset();
+        continue;
+      }
+      if (!a->getType()->isPointerTy()) // undefined behaviour, not checked
+        continue;
+      uint64_t n = l == "hh" ? 1 : l == "h" ? 2 : l == "ll" || l == "L" || l == "q" || l == "j" ? 8
+                 : l.empty() ? 4 : ptr; // l, z and t: the pointer width on Linux
+      Type *ty = Type::getIntNTy(c.getContext(), 8 * n);
+      Term p = enc.value(a);
+      storeChecks(c, guard, p, n, st);
+      // A count too large for the integer wraps, as glibc stores it.
+      mem.store(st, p,
+                count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
+                      : enc.fresh(ty, tag),
+                ty);
+    }
   }
 
   // The variadic arguments of scanf, fscanf and sscanf for a constant format
@@ -2783,6 +2851,27 @@ private:
       assertion(inst, violated,
                 "dereference failure: write access to const object `" + name.str() + "'", "", g);
     }
+  }
+
+  // The checks of a store of n bytes through p where guard holds, for one
+  // a bodyless call makes (printf's %n, scanf's conversions): those ir's
+  // checkDereferences puts before a store, that p is not null nor into a
+  // freed object, as __vereda_check_deref makes them, then accessChecks'
+  // and writes'. Like accessChecks, it prunes nothing.
+  void storeChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
+                   const memory::State &st) {
+    writes(inst, guard, p);
+    if (!accessChecked())
+      return;
+    Term null = t.land(guard, mem.equal(p, mem.null()));
+    if (!t.isFalse(null))
+      assertion(inst, null, "dereference failure: NULL pointer", "", &nullCheck[0],
+                checks::Property::NullDereference);
+    Term freed = t.land(guard, mem.freed(st, p));
+    if (!t.isFalse(freed))
+      assertion(inst, freed, "dereference failure: invalidated dynamic object", "",
+                &freedCheck[0], checks::Property::UseAfterFree);
+    accessChecks(inst, guard, p, Type::getIntNTy(inst.getContext(), 8 * n), st);
   }
 
   using ClaimKey = std::pair<const void *, const void *>;
