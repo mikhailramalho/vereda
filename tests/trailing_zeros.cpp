@@ -27,5 +27,18 @@ int main() {
   for (int i = 0; i < 40; ++i)
     e = t.add(e, e);
   assert(t.extract(e, 2, 0) == t.bv(0, 3));
+
+  // Constant left shifts contribute trailing zero bits (#705).
+  Term z = t.symbol("z", word), k = t.symbol("k", word);
+  Term s3 = t.shl(z, t.bv(3, 64));
+  assert(t.extract(s3, 2, 0) == t.bv(0, 3));
+  assert(t.extract(s3, 3, 0) != t.bv(0, 4));
+  Term s5 = t.shl(t.mul(z, t.bv(4, 64)), t.bv(3, 64));
+  assert(t.extract(s5, 4, 0) == t.bv(0, 5));
+  assert(t.extract(s5, 5, 0) != t.bv(0, 6));
+  Term sOver = t.shl(z, t.bv(64, 64));
+  assert(t.extract(sOver, 62, 0) == t.bv(0, 63));
+  assert(t.extract(sOver, 63, 63) == t.bv(0, 1));
+  assert(t.extract(t.shl(z, k), 0, 0) != t.bv(0, 1));
   return 0;
 }

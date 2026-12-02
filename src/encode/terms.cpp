@@ -1642,10 +1642,11 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
     const Node *n = node(x);
     bool arith = n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
     bool ext = n && n->op == Op::SExt;
+    bool shl = n && n->op == Op::Shl && constant(n->b);
     bool ite = n && n->op == Op::Ite;
     size_t before = stack.size();
     for (const Ref &k :
-         {ite ? n->b : arith || ext ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
+         {ite ? n->b : arith || ext || shl ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
     // Past the budget, an ite whose arms this query has not seen takes them
@@ -1679,6 +1680,19 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
         if (auto b = cache.lookup(n->b.id()))
           if (auto r = signedOp(n->op == Op::Add ? '+' : n->op == Op::Sub ? '-' : '*', *a, *b, w))
             meet(r->first, r->second);
+    if (shl) {
+      const APInt *c = constant(n->b);
+      if (c->uge(w)) {
+        meet(0, 0);
+      } else if (auto a = cache.lookup(n->a.id())) {
+        unsigned shift = static_cast<unsigned>(c->getZExtValue());
+        using S = __int128;
+        S slo = S(a->first) * (S(1) << shift);
+        S shi = S(a->second) * (S(1) << shift);
+        if (slo >= smin(w) && shi <= smax(w))
+          meet(int64_t(slo), int64_t(shi));
+      }
+    }
     if (ite) {
       auto a = cache.lookup(n->b.id()), b = cache.lookup(n->c.id());
       if (a && b)
@@ -2202,12 +2216,14 @@ Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {
 
 unsigned Terms::zeros(const Ref &e) {
   // The answer for x when it needs no walk: a constant's, 0 for anything
-  // but a sum or product, or the one kept.
+  // but a sum, product, or constant left-shift, or the one kept.
   auto get = [&](const Ref &x) -> std::optional<unsigned> {
     if (const APInt *c = constant(x))
       return c->countr_zero();
     const Node *n = node(x);
-    if (!n || (n->op != Op::Add && n->op != Op::Sub && n->op != Op::Mul))
+    if (!n || (n->op != Op::Add && n->op != Op::Sub && n->op != Op::Mul && n->op != Op::Shl))
+      return 0;
+    if (n->op == Op::Shl && !constant(n->b))
       return 0;
     if (auto it = zeroBits.find(x.id()); it != zeroBits.end())
       return it->second;
@@ -2223,6 +2239,23 @@ unsigned Terms::zeros(const Ref &e) {
       continue;
     }
     const Node *n = node(x);
+    if (n->op == Op::Shl) {
+      const APInt *sh = constant(n->b);
+      if (sh->uge(x.width())) {
+        stack.pop_back();
+        zeroBits[x.id()] = x.width();
+        continue;
+      }
+      std::optional<unsigned> a = get(n->a);
+      if (!a) {
+        stack.push_back(n->a);
+        continue;
+      }
+      stack.pop_back();
+      zeroBits[x.id()] = static_cast<unsigned>(
+          std::min<uint64_t>(static_cast<uint64_t>(*a) + sh->getZExtValue(), x.width()));
+      continue;
+    }
     std::optional<unsigned> a = get(n->a), b = get(n->b);
     if (!a)
       stack.push_back(n->a);

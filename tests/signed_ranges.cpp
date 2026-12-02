@@ -229,5 +229,50 @@ int main() {
   // Known is asked more than once per choice it looks into (77 times here),
   // far fewer than a fresh budget for each of the 12 chains would ask.
   assert(asked < 4 * 32);
+
+  // Signed ranges through constant left shifts (#705).
+  {
+    Term sb = t.sext(t.symbol("shl_b", byte), 24);
+    Term shifted = t.shl(sb, t.bv(4, 32)); // [-2048, 2032]
+    assert(t.isTrue(t.slt(shifted, t.bv(2033, 32))));
+    assert(t.isTrue(t.sle(t.bv(-2048, 32), shifted)));
+    assert(!t.isTrue(t.slt(shifted, t.bv(2032, 32))));
+
+    Term v8 = t.symbol("shl_v8", byte);
+    auto fit8 = [&](const Term &x) -> std::optional<Terms::Bounds> {
+      if (x == v8)
+        return Terms::Bounds{0, 255, -15, 15};
+      return std::nullopt;
+    };
+    auto wrap8 = [&](const Term &x) -> std::optional<Terms::Bounds> {
+      if (x == v8)
+        return Terms::Bounds{0, 255, -17, 15};
+      return std::nullopt;
+    };
+    Term s8 = t.shl(v8, t.bv(3, 8));
+    assert(t.decide(t.sle(s8, t.bv(120, 8)), fit8) == 1);
+    assert(t.decide(t.sle(t.bv(-120, 8), s8), fit8) == 1);
+    assert(t.decide(t.sle(s8, t.bv(120, 8)), wrap8) == -1);
+
+    auto word64 = (*solver)->mkBVSort(64);
+    Term v64 = t.symbol("shl_v64", word64);
+    auto negUnit = [&](const Term &x) -> std::optional<Terms::Bounds> {
+      if (x == v64)
+        return Terms::Bounds{0, ~uint64_t(0), -1, 0};
+      return std::nullopt;
+    };
+    auto posUnit = [&](const Term &x) -> std::optional<Terms::Bounds> {
+      if (x == v64)
+        return Terms::Bounds{0, 1, 0, 1};
+      return std::nullopt;
+    };
+    Term s63 = t.shl(v64, t.bv(63, 64));
+    assert(t.decide(t.sle(s63, t.bv(0, 64)), negUnit) == 1);
+    assert(t.decide(t.sle(t.bv(0, 64), s63), posUnit) == -1);
+
+    Term sOver = t.shl(sb, t.bv(32, 32));
+    assert(t.isTrue(t.sle(sOver, t.bv(0, 32))));
+    assert(t.isTrue(t.sle(t.bv(0, 32), sOver)));
+  }
   return 0;
 }
