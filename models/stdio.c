@@ -3,12 +3,6 @@
 // own: a pointer from a bodyless fopen could point anywhere, and such a
 // call refuses it. fmemopen and open_memstream keep the memory their
 // streams write to in the stream (see below).
-// glibc's headers declare some pointer arguments nonnull. A definition here
-// would take that over, and the dereference checks make no null claim on a
-// pointer known nonnull; an empty __nonnull, which glibc lets a file define,
-// keeps the claim (#698).
-#define __nonnull(params)
-
 #include <errno.h>
 #include <stdio.h>
 #include <sys/uio.h>

@@ -130,6 +130,11 @@ if(TARGET libvereda)
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/libm_fold.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/libm_fold PROPERTIES LABELS vereda TIMEOUT 300)
+  add_test(NAME vereda/model_attributes
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/model_attributes.py"
+            "${LLVM_TOOLS_BINARY_DIR}/llvm-dis" "${CMAKE_BINARY_DIR}/models-32.bc"
+            "${CMAKE_BINARY_DIR}/models-64.bc")
+  set_tests_properties(vereda/model_attributes PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/frontend_options
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/frontend_options.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
