@@ -379,6 +379,9 @@ private:
   void drive(Frame &frame, Loop *stopLoop, size_t baseDepth) {
     Loop *curStop = stopLoop;
     for (;;) {
+      // Return directly on an immediate checkpoint without running leave() for
+      // suspended callers, keeping live bindings and shadows at the prefix as
+      // advance() expects.
       if (stopped && stopped->immediate)
         return;
       if (pendingCall) {
