@@ -401,6 +401,12 @@ Ref Terms::make(Node n) {
   return r;
 }
 
+Ref Terms::makeComm(Op op, const Ref &a, const Ref &b) {
+  if (Ref existing = memoFind({op, b.id(), a.id(), nullptr, 0, 0}))
+    return existing;
+  return make({op, a, b});
+}
+
 camada::SMTExprRef Terms::build(const Node &n) {
   camada::SMTExprRef a = solverTerm(n.a), b = solverTerm(n.b), c = solverTerm(n.c);
   switch (n.op) {
@@ -479,7 +485,7 @@ Ref Terms::add(const Ref &a0, const Ref &b0) {
         }
       }
     }
-    return make({Op::Add, a, b});
+    return ca ? makeComm(Op::Add, b, a) : makeComm(Op::Add, a, b);
   }
 }
 
@@ -621,7 +627,7 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
     if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
-      return make({Op::Mul, a, b});
+      return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
   }
 }
 
@@ -817,7 +823,7 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
       unsigned k = mask->countr_one();
       return zext(extract(ca ? b : a, k - 1, 0), a.width() - k);
     }
-    return make({Op::BVAnd, a, b});
+    return makeComm(Op::BVAnd, a, b);
   }
 }
 Ref Terms::bvor(const Ref &a0, const Ref &b0) {
@@ -830,7 +836,7 @@ Ref Terms::bvor(const Ref &a0, const Ref &b0) {
     if (ca && ca->isZero()) return b;
     if (a == b) return a;
     if (!regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
-      return make({Op::BVOr, a, b});
+      return makeComm(Op::BVOr, a, b);
   }
 }
 Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
@@ -841,7 +847,7 @@ Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
     if (ca && ca->isZero()) return b;
     if (a == b) return bv(0, a.width());
     if (!regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
-      return make({Op::BVXor, a, b});
+      return makeComm(Op::BVXor, a, b);
   }
 }
 Ref Terms::bvnot(const Ref &a) {
@@ -1130,7 +1136,7 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
   if (!a.isBool())
     if (Ref r = pushed(Op::Eq, a, b))
       return r;
-  return make({Op::Eq, a, b});
+  return makeComm(Op::Eq, a, b);
 }
 
 Ref Terms::ult(const Ref &a, const Ref &b) {
@@ -1287,7 +1293,7 @@ Ref Terms::lxor(const Ref &a, const Ref &b) {
   if (ca) return ca->isOne() ? lnot(b) : b;
   if (cb) return cb->isOne() ? lnot(a) : a;
   if (a == b) return boolean(false);
-  return make({Op::Xor, a, b});
+  return makeComm(Op::Xor, a, b);
 }
 
 Ref Terms::ite(const Ref &c0, const Ref &a0, const Ref &b0) {
@@ -1327,6 +1333,13 @@ Ref Terms::ite(const Ref &c0, const Ref &a0, const Ref &b0) {
         return r;
       }
     }
+    if (const Node *nc = node(c); nc && nc->op == Op::Not) {
+      if (Ref existing = memoFind({Op::Ite, nc->a.id(), b.id(), a.id(), 0, 0}))
+        return existing;
+    } else if (Ref notC = memoFind({Op::Not, c.id(), nullptr, nullptr, 0, 0})) {
+      if (Ref existing = memoFind({Op::Ite, notC.id(), b.id(), a.id(), 0, 0}))
+        return existing;
+    }
     return make({Op::Ite, c, a, b});
   }
 }
@@ -1334,12 +1347,12 @@ Ref Terms::ite(const Ref &c0, const Ref &a0, const Ref &b0) {
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
-  return make({Op::UAddO, a, b});
+  return makeComm(Op::UAddO, a, b);
 }
 Ref Terms::saddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->sadd_ov(*cb, o), boolean(o)))
-  return make({Op::SAddO, a, b});
+  return makeComm(Op::SAddO, a, b);
 }
 Ref Terms::usubo(const Ref &a, const Ref &b) {
   bool o;
@@ -1354,12 +1367,12 @@ Ref Terms::ssubo(const Ref &a, const Ref &b) {
 Ref Terms::umulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->umul_ov(*cb, o), boolean(o)))
-  return make({Op::UMulO, a, b});
+  return makeComm(Op::UMulO, a, b);
 }
 Ref Terms::smulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->smul_ov(*cb, o), boolean(o)))
-  return make({Op::SMulO, a, b});
+  return makeComm(Op::SMulO, a, b);
 }
 #undef FOLD2
 

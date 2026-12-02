@@ -78,6 +78,7 @@ PROPERTIES = {
     # valid-memsafety's three checks: the binary answers FALSE_FREE or
     # FALSE_DEREF, and TRUE for no violation (memtrack is not checked).
     frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
+    "G valid-memcleanup": ("valid-memcleanup", []),
 }
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
 
@@ -121,7 +122,7 @@ def read_property(path):
     formula = next(iter(formulas)) if len(formulas) == 1 else formulas
     if formula not in PROPERTIES:
         fail(f"vereda.py: unsupported property in {path}; "
-             "supported: unreach-call, no-overflow, termination, valid-memsafety")
+             "supported: unreach-call, no-overflow, termination, valid-memsafety, valid-memcleanup")
     return (checks[0].group(1),) + PROPERTIES[formula]
 
 
