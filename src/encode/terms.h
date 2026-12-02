@@ -133,7 +133,10 @@ public:
   }
   Ref boolean(bool b);
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
-    return Ref(s.mkSymbol(name, sort));
+    Ref r(s.mkSymbol(name, sort));
+    if (!walkDone)
+      symbols.try_emplace(r.id(), static_cast<uint32_t>(symbols.size()));
+    return r;
   }
 
   Ref add(const Ref &a, const Ref &b);
@@ -422,6 +425,12 @@ private:
   // combine; false, changing nothing, for any other shape (#708).
   bool regroup(Op op, Ref &a, Ref &b,
                llvm::function_ref<llvm::APInt(const llvm::APInt &, const llvm::APInt &)> combine);
+  // Merge equal or opposite symbolic summands in linear sums (#696).
+  static constexpr unsigned MaxLinearOperands = 16;
+  Ref linear(llvm::SmallVector<std::pair<Ref, llvm::APInt>, 2> work,
+             llvm::function_ref<Ref()> original);
+  std::pair<unsigned, uint32_t> rank(const Ref &e) const;
+  void factors(const Ref &e, llvm::APInt &k, llvm::SmallVectorImpl<Ref> &out);
   // Whether an assuming walk is running (given).
   bool inAssuming = false;
   // cmp(a, b) for a comparison op, pushed into an ite on either side whose
@@ -438,6 +447,9 @@ private:
   std::vector<MemoBucket> memoBuckets;
   uint32_t memoCount = 0;
   llvm::DenseMap<const void *, uint32_t> nodes;
+  // The symbols made during the walk, in order: with nodes, the order linear
+  // sorts rebuilt summands in, the same on every run (ids are addresses).
+  llvm::DenseMap<const void *, uint32_t> symbols;
   // The constants' entries, which stay where they are, and each by value.
   std::deque<Term::Constant> constants;
   llvm::DenseMap<llvm::APInt, const Term::Constant *> bvs;
