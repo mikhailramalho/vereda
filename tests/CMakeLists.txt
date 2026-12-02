@@ -114,6 +114,22 @@ if(TARGET libvereda)
   target_link_libraries(vereda-trailing-zeros PRIVATE libvereda)
   add_test(NAME vereda/trailing_zeros COMMAND vereda-trailing-zeros)
   set_tests_properties(vereda/trailing_zeros PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-bitwise constant_chains_bitwise.cpp)
+  target_link_libraries(vereda-constant-chains-bitwise PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_bitwise COMMAND vereda-constant-chains-bitwise)
+  set_tests_properties(vereda/constant_chains_bitwise PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-shifts constant_chains_shifts.cpp)
+  target_link_libraries(vereda-constant-chains-shifts PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_shifts COMMAND vereda-constant-chains-shifts)
+  set_tests_properties(vereda/constant_chains_shifts PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-division constant_chains_division.cpp)
+  target_link_libraries(vereda-constant-chains-division PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_division COMMAND vereda-constant-chains-division)
+  set_tests_properties(vereda/constant_chains_division PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-powers constant_chains_powers.cpp)
+  target_link_libraries(vereda-constant-chains-powers PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_powers COMMAND vereda-constant-chains-powers)
+  set_tests_properties(vereda/constant_chains_powers PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/banner
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/banner.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
@@ -130,6 +146,11 @@ if(TARGET libvereda)
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/libm_fold.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/libm_fold PROPERTIES LABELS vereda TIMEOUT 300)
+  add_test(NAME vereda/model_attributes
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/model_attributes.py"
+            "${LLVM_TOOLS_BINARY_DIR}/llvm-dis" "${CMAKE_BINARY_DIR}/models-32.bc"
+            "${CMAKE_BINARY_DIR}/models-64.bc")
+  set_tests_properties(vereda/model_attributes PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/frontend_options
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/frontend_options.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
