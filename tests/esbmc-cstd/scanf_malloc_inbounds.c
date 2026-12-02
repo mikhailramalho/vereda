@@ -15,3 +15,7 @@ int main(int argc, char *argv[])
 // Imported from ESBMC regression/cstd/scanf_malloc_inbounds
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: ESBMC does not check where scanf writes; malloc may fail, and scanf then stores through a null pointer (#718)
+// MODE: KNOWNBUG
+// Vereda: verdict FAILED
