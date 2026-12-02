@@ -63,8 +63,8 @@ All 1,398 Vereda tests pass without failures, with one existing KNOWNBUG
 skip. All 6,537 imported tests finish without failures, with 3,477 skipped.
 Both suites use 40 workers. New source tests exercise four-, five- and
 six-arrival choices, float and double on both pointer widths, signed
-zeros, infinities, a NaN result and a failing counterpart. The final
-production binary is byte-identical to the one used by these suites.
+zeros, infinities, a NaN result and a failing counterpart. For this baseline comparison, the frozen candidate binary is
+byte-identical to the one used by these suites.
 
 Three sequential baseline/candidate repetitions of lib_erff_false give
 median CPU 11.253 to 4.368 seconds and wall 11.295 to 4.388 seconds, about
@@ -102,7 +102,43 @@ with 40 workers on CPUs 20-39 and 60-79. Workers share hardware threads.
 Both memory banks are allowed for each run so the aggregate reservation
 fits; the per-task limit and CPU assignment are unchanged.
 
-The full comparison is running. Results will be added before the PR is
-marked ready.
+| Metric | Baseline | Candidate |
+| --- | ---: | ---: |
+| Correct answers | 142 | 142 |
+| Wrong answers | 0 | 0 |
+| Timeouts | 1,121 | 1,121 |
+| Total CPU seconds | 71,197.8 | 71,185.2 |
+| CPU seconds on 142 common correct tasks | 3,101.8 | 3,086.9 |
+
+There are no gained or lost tasks. Common-task CPU changes by -0.48%,
+which is neutral. Twenty common tasks move more than five percent, ten in
+each direction, in this single comparison. The largest slowdown among
+those twenty is 0.29 CPU seconds. These variations are not treated as
+stable per-task changes.
+
+## Main integration
+
+After merging main 8c062ba8, a fresh baseline and candidate build use the
+same frontend and model bitcode. A new screening preserves the erff gain:
+11.17 to 4.35 wall seconds, peak 492 to 435 MB. Sin is 4.01 to 4.01
+seconds and logf 2.08 to 1.99; both are neutral.
+
+All 1,406 Vereda tests finish without failures after the merge, with the
+same existing skip. All 6,537 imported tests pass again, with the same
+3,477 skips. Both runs use 40 workers.
+
+With the new baseline and candidate sharing identical model bitcode,
+the --unwind 1 SMT dumps for 32_floppy, 33_s3_srvr_blast_04, 27_exStbFb
+and 11_cars are byte-for-byte identical. The comparison uses each
+fixture's existing RUN flags plus --dump-smt-only. This confirms that
+these particular solver formulas retain their shape after integration.
+
+An additional bounded IR inventory on this merged baseline completes
+1,243 of the 1,263 ECA tasks and finds no floating-point PHIs in those
+modules. Twenty inventory runs are inconclusive under its 20-second CPU,
+60-second wall and 4-GiB address-space caps. This auxiliary scan is not
+the full verification comparison: the completed ECA comparison above
+includes all 1,263 tasks, on the explicitly recorded ff96d76d baseline.
+
 
 Related work: #743.
