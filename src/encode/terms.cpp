@@ -413,18 +413,7 @@ camada::SMTExprRef Terms::build(const Node &n) {
   switch (n.op) {
   case Op::Add: return s.mkBVAdd(a, b);
   case Op::Sub: return s.mkBVSub(a, b);
-  case Op::Mul: {
-    const APInt *ka = constant(n.a), *kb = constant(n.b);
-    const APInt *k = kb ? kb : ka;
-    const auto &x = kb ? a : b;
-    if (k) {
-      if (k->isAllOnes())
-        return s.mkBVNeg(x);
-      if (k->isPowerOf2())
-        return s.mkBVShl(x, solverTerm(bv(k->logBase2(), k->getBitWidth())));
-    }
-    return s.mkBVMul(a, b);
-  }
+  case Op::Mul: return s.mkBVMul(a, b);
   case Op::UDiv: return s.mkBVUDiv(a, b);
   case Op::SDiv: return s.mkBVSDiv(a, b);
   case Op::URem: return s.mkBVURem(a, b);
@@ -507,7 +496,8 @@ Ref Terms::add(const Ref &a0, const Ref &b0) {
       return existing;
     auto isLinear = [&](const Ref &e) {
       const Node *n = node(e);
-      return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
+      return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
+                   (n->op == Op::Shl && constant(n->b)));
     };
     if (a != b && !isLinear(a) && !isLinear(b))
       return makeComm(Op::Add, a, b);
@@ -548,6 +538,16 @@ void Terms::factors(const Ref &e, APInt &k, llvm::SmallVectorImpl<Ref> &out) {
       work.push_back(n->a);
       continue;
     }
+    if (n && n->op == Op::Shl && ++expanded < MaxLinearOperands) {
+      if (const APInt *c = constant(n->b)) {
+        if (c->uge(k.getBitWidth()))
+          k = APInt(k.getBitWidth(), 0);
+        else
+          k <<= c->getZExtValue();
+        work.push_back(n->a);
+        continue;
+      }
+    }
     out.push_back(x);
   }
 }
@@ -585,7 +585,7 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
     }
     APInt m(w, 1);
     llvm::SmallVector<Ref, 4> fs;
-    if (n && n->op == Op::Mul)
+    if (n && (n->op == Op::Mul || (n->op == Op::Shl && constant(n->b))))
       factors(e, m, fs);
     else
       fs.push_back(e);
@@ -637,6 +637,8 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
       t = mul(t, p.factors[i]);
     if (c.isOne())
       return t;
+    if (c.isPowerOf2())
+      return shl(t, bv(c.logBase2(), c.getBitWidth()));
     return mul(t, bv(c));
   };
   llvm::SmallVector<Ref, MaxLinearOperands> plus, minus;
@@ -748,7 +750,8 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
       return existing;
     auto isLinear = [&](const Ref &e) {
       const Node *n = node(e);
-      return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
+      return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
+                   (n->op == Op::Shl && constant(n->b)));
     };
     if (!isLinear(lhs) && !isLinear(rhs))
       return make({Op::Sub, lhs, rhs});
@@ -930,17 +933,22 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
 }
 
 // APInt caps the shift amount at the width, which matches SMT-LIB.
-// A constant shift by the width or more is 0 (SMT-LIB), and one below the
-// width becomes x * 2^c so mul folds chains and linear sums share the product;
-// build hands the solver a shift again.
-Ref Terms::shl(const Ref &a, const Ref &b) {
-  FOLD2(bv(ca->shl(*cb)))
-  if (cb && cb->isZero()) return a;
-  if (cb) {
+// A shift by the width or more is 0 (SMT-LIB), and (x << c1) << c2 is
+// x << (c1 + c2) for amounts below the width (#708), looped.
+Ref Terms::shl(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(ca->shl(*cb)))
+    if (cb && cb->isZero()) return a;
+    if (!cb) return make({Op::Shl, a, b});
     unsigned w = a.width();
-    return cb->uge(w) ? bv(0, w) : mul(a, bv(APInt::getOneBitSet(w, cb->getZExtValue())));
+    if (cb->uge(w)) return bv(0, w);
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::Shl ? constant(n->b) : nullptr;
+    if (!c1 || c1->uge(w)) return make({Op::Shl, a, b});
+    b = bv(*c1 + *cb);
+    a = n->a;
   }
-  return make({Op::Shl, a, b});
 }
 // A logical right shift by the width or more is 0 (SMT-LIB), and
 // (x >> c1) >> c2 is x >> (c1 + c2) for amounts below the width (#708), looped.
@@ -1819,13 +1827,9 @@ bool Terms::arithmetic(const Ref &e) {
     const Node &n = entries[it->second].n;
     return n.op == Op::Select ? nullptr : &n;
   };
-  auto own = [this](const Node &n) {
-    if (n.op == Op::Mul) {
-      const APInt *ka = constant(n.a), *kb = constant(n.b);
-      const APInt *k = kb ? kb : ka;
-      return !(k && (k->isAllOnes() || k->isPowerOf2()));
-    }
-    return n.op == Op::UDiv || n.op == Op::SDiv || n.op == Op::URem || n.op == Op::SRem;
+  auto own = [](const Node &n) {
+    return n.op == Op::Mul || n.op == Op::UDiv || n.op == Op::SDiv || n.op == Op::URem ||
+           n.op == Op::SRem;
   };
   auto known = [&](const void *p) { return !inner(p) || arith.count(p); };
   auto value = [&](const void *p) { return inner(p) && arith.lookup(p); };

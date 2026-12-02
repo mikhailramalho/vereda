@@ -44,13 +44,19 @@ Ported only `Terms::linear` for `Terms::add` and `Terms::sub`:
   (`merged.size() < symbolic`). Rebuilding when only constants cancel to zero
   reassociated 64-bit pointer/offset sums in `esbmc/32_floppy` and spiked peak
   memory from 1,372 MB to 2,269 MB.
-- Rewrites constant left shifts `shl(x, c)` to `mul(x, 2^c)` (and `0` for
-  `c >= width`) so `x << c`, `x * 2^c`, and `x + x` all unify as `Op::Mul`
-  inside `Terms::linear`, `zeros`, `srange`, and `shape`.
-- Lowers `Op::Mul` by `2^k` to `mkBVShl` and by `-1` to `mkBVNeg` inside
-  `Terms::build`, and excludes those products from `Terms::arithmetic`.
-  (In camada 0.26 each `mk*` call allocates a fresh `SMTExpr` handle, so
-  `build()` lowering does not alias `Terms::nodes`.)
+- Handles constant left shifts `Op::Shl` directly inside `Terms::factors`
+  (`k <<= c`) and emits `shl(t, log2(c))` for power-of-two merged coefficients
+  in `Terms::linear`, while keeping `Terms::shl` as `Op::Shl` and leaving
+  `Terms::arithmetic` and `Terms::build(Op::Mul)` unchanged. Rewriting all
+  constant shifts to `Op::Mul` and excluding power-of-two `Op::Mul` from
+  `Terms::arithmetic` flipped pre-existing `mul(sext(i), 8)` pointer-stride
+  products in `esbmc-unix2/27_exStbFb` from `arithmetic == true` to `false`,
+  which stopped `Memory::ite` from flushing those objects to arrays (+236 defs,
+  -196 `select`, -85 `store`, +652 `ite`) and regressed `27_exStbFb` 2.5x on CI
+  (95.92 -> 240.38 s, 1,252 -> 2,272 MB). Handling `Op::Shl` directly in
+  `Terms::factors` preserves `Memory::ite`'s flush heuristic while keeping the
+  full `esbmc/11_cars` speedup (63.35 -> 19.03 s locally) and improving
+  `27_exStbFb` (164.07 -> 105.88 s, 1,191 -> 981 MB locally).
 
 ## Watch-list measurements (`tests/bench.py`, with `models`)
 

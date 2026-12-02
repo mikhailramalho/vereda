@@ -22,17 +22,16 @@ int main() {
   assert(t.add(x, t.mul(x, t.bv(2, 32))) == threeX);
   assert(t.add(t.add(x, x), x) == threeX);
   assert(t.sub(t.mul(x, t.bv(2, 32)), x) == x);
-  assert(t.shl(x, t.bv(1, 32)) == t.mul(x, t.bv(2, 32)));
-  assert(t.add(x, x) == t.mul(x, t.bv(2, 32)));
+  assert(t.add(x, x) == t.shl(x, t.bv(1, 32)));
   assert(t.add(t.shl(x, t.bv(1, 32)), x) == threeX);
   assert(t.sub(t.shl(x, t.bv(2, 32)), t.mul(x, t.bv(4, 32))) == t.bv(0, 32));
   assert(t.shl(x, t.bv(32, 32)) == t.bv(0, 32));
 
-  // Power-of-two and -1 products lower to shifts/negations, not nonlinear arithmetic.
-  assert(!t.arithmetic(t.mul(x, t.bv(2, 32))));
-  assert(!t.arithmetic(t.mul(t.bv(8, 32), x)));
-  assert(!t.arithmetic(t.mul(x, t.bv(llvm::APInt::getAllOnes(32)))));
+  // Constant left shifts stay Op::Shl (non-arithmetic), while Op::Mul stays arithmetic
+  // so Memory::ite's flush heuristic on pointer-stride multiplications is preserved.
   assert(!t.arithmetic(t.shl(x, t.bv(3, 32))));
+  assert(!t.arithmetic(t.add(x, x)));
+  assert(t.arithmetic(t.mul(x, t.bv(8, 32))));
   assert(t.arithmetic(threeX));
 
   // Opposite symbolic terms cancel through nested sums.
