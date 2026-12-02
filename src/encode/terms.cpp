@@ -1248,6 +1248,23 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb) return boolean(*ca == *cb);
   if (a.isBV() && b.isBV()) {
+    if (!ca && !cb) {
+      auto shlMulEqual = [&](const Ref &s, const Ref &m) {
+        const Node *ns = node(s), *nm = node(m);
+        if (!ns || ns->op != Op::Shl || !nm || nm->op != Op::Mul)
+          return false;
+        const APInt *c = constant(ns->b);
+        if (!c || c->uge(s.width()))
+          return false;
+        const APInt *k = constant(nm->b);
+        const Ref &y = k ? nm->a : nm->b;
+        if (!k)
+          k = constant(nm->a);
+        return k && ns->a == y && k->isPowerOf2() && c->getZExtValue() == k->logBase2();
+      };
+      if (shlMulEqual(a, b) || shlMulEqual(b, a))
+        return boolean(true);
+    }
     const Ref *c = ca ? &a : cb ? &b : nullptr;
     const Ref &x = ca ? b : a;
     if (c) {

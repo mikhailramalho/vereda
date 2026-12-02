@@ -25,6 +25,11 @@ int main() {
   assert(t.add(x, x) == t.shl(x, t.bv(1, 32)));
   assert(t.add(t.shl(x, t.bv(1, 32)), x) == threeX);
   assert(t.sub(t.shl(x, t.bv(2, 32)), t.mul(x, t.bv(4, 32))) == t.bv(0, 32));
+  assert(t.isTrue(t.eq(t.shl(x, t.bv(1, 32)), t.mul(x, t.bv(2, 32)))));
+  assert(t.isTrue(t.eq(t.mul(t.bv(8, 32), x), t.shl(x, t.bv(3, 32)))));
+  assert(t.isTrue(t.eq(t.add(x, x), t.mul(x, t.bv(2, 32)))));
+  assert(!t.isTrue(t.eq(t.shl(x, t.bv(1, 32)), t.mul(x, t.bv(4, 32)))));
+  assert(!t.isTrue(t.eq(t.shl(x, t.bv(1, 32)), t.mul(y, t.bv(2, 32)))));
   assert(t.shl(x, t.bv(32, 32)) == t.bv(0, 32));
 
   // Constant left shifts stay Op::Shl (non-arithmetic), while Op::Mul stays arithmetic
