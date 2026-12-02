@@ -1,5 +1,11 @@
 // Models of <stdlib.h> functions, written from the C standard (C17 7.22),
 // and of POSIX and glibc functions that allocate their result.
+// glibc's headers declare some pointer arguments nonnull. A definition here
+// would take that over, and the dereference checks make no null claim on a
+// pointer known nonnull; an empty __nonnull, which glibc lets a file define,
+// keeps the claim (#698).
+#define __nonnull(params)
+
 #include <dirent.h>
 #include <errno.h>
 #include <glob.h>

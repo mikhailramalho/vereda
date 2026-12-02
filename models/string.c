@@ -5,6 +5,12 @@
 // run only for a length the walker cannot bound. Each loop runs only
 // as far as the result needs, as glibc's do: the walker unrolls every
 // iteration, and --unwind bounds each loop.
+// glibc's headers declare some pointer arguments nonnull. A definition here
+// would take that over, and the dereference checks make no null claim on a
+// pointer known nonnull; an empty __nonnull, which glibc lets a file define,
+// keeps the claim (#698).
+#define __nonnull(params)
+
 #include <stddef.h>
 
 void *memset(void *, int, size_t);

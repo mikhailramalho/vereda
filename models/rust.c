@@ -5,6 +5,12 @@
 // unless --force-malloc-success, and Rust then calls handle_alloc_error,
 // which aborts as std::process::abort does. Objects are 16-byte aligned,
 // as malloc's; a layout asking for more is not honoured.
+// glibc's headers declare some pointer arguments nonnull. A definition here
+// would take that over, and the dereference checks make no null claim on a
+// pointer known nonnull; an empty __nonnull, which glibc lets a file define,
+// keeps the claim (#698).
+#define __nonnull(params)
+
 #include <stddef.h>
 
 void *malloc(size_t);
