@@ -20,5 +20,4 @@ int main()
 //  assert(strlen(s.p)==6);
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_String_Abstraction10
-// RUN: --unwind 7
 // EXPECT: ^VERIFICATION SUCCESSFUL$

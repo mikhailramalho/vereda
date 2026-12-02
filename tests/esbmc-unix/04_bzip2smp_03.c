@@ -6363,7 +6363,7 @@ int main(int argc, char *argv[])
 }
 // Imported from ESBMC regression/esbmc-unix/04_bzip2smp_03
 // Needs: --depth 200
-// RUN: --unwind 1 --function BZ2_bzclose --depth 200
+// RUN: --function BZ2_bzclose --depth 200
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

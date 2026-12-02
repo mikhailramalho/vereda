@@ -8,6 +8,3 @@ int main()
 // Imported from ESBMC regression/esbmc/strnlen_model_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: array bounds violated$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

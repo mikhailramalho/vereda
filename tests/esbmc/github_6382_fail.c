@@ -38,7 +38,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_6382_fail
 // Needs: --context-bound 2 --no-standard-checks --no-library-assertions
-// RUN: --multi-property --unwind 11 --context-bound 2 --no-standard-checks --no-library-assertions
+// RUN: --multi-property --context-bound 2 --no-standard-checks --no-library-assertions
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \A(?![\s\S]*Sem is not initialized)[\s\S]*\Z

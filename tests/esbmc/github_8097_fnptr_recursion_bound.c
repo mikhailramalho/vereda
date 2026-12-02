@@ -18,5 +18,4 @@ int main()
   return f2(b);
 }
 // Imported from ESBMC regression/esbmc/github_8097_fnptr_recursion_bound
-// RUN: --unwind 1 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

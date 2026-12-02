@@ -24,6 +24,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/union_value_sets
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

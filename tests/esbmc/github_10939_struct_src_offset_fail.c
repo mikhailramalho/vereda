@@ -14,6 +14,5 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_10939_struct_src_offset_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: FAILED +\[main\.assertion\.[0-9]+\] +line +[0-9]+ +dereference failure: .*got illegal offset
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

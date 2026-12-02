@@ -16,5 +16,4 @@ int main()
   }
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_label1
-// RUN: --unwind 1
 // EXPECT: ^VERIFICATION FAILED$

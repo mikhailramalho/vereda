@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,19 @@ LINEMARKER = re.compile(rb"^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+\b.*$", re.MULTILI
 IR_EXTS = (".ll", ".bc")
 
 CLANG_FLAGS = [
-    "-g", "-O0", "-emit-llvm", "-c",
+    "-g", "-emit-llvm", "-c",
+    # -O1's front end with no LLVM passes: unlike -O0, clang then emits the
+    # body of an inline-only definition (C11 6.7.4p7: `inline` without
+    # `extern`, or glibc's gnu_inline) as available_externally, instead of
+    # leaving a call to a function with no body. The other flags undo the
+    # rest of what -O1 changes in the front end, so that the IR is -O0's
+    # but for llvm.expect, which the binary lowers, and the lifetime markers,
+    # which end a local's life where its block or function ends.
+    "-O1", "-Xclang", "-disable-llvm-passes",
+    "-fno-strict-aliasing", "-U__OPTIMIZE__", "-D__NO_INLINE__",
+    # Optimizing, clang shares one trap per sanitizer check kind in a function,
+    # which loses each check's line.
+    "-fno-sanitize-merge",
     # C11 lets the compiler assume loops without side effects terminate;
     # clang would mark them mustprogress and the binary rejects that.
     "-fno-finite-loops",
@@ -53,15 +66,39 @@ OVERFLOW = ("--ub-signed-overflow-check", "--unsigned-overflow-check")
 # implemented, so neither is one.
 UB_CHECKS = ("--ub-signed-overflow-check", "--ub-shift-check", "--ub-float-cast-overflow-check",
              "--ub-count-zero-check", "--ub-alignment-check", "--ub-uninit-check")
-# SV-COMP property formula -> (the binary's --property, sanitizers). Only
-# signed overflow: SV-COMP's no-overflow is a signed result out of range,
-# and clang's shift checks also flag negative operands, which are not.
+# SV-COMP property formula -> (the binary's --property, sanitizers). Signed
+# overflow and shifts: SV-COMP's no-overflow counts a left shift of an int
+# into or past its sign bit (byte_add, soft_float, display-bit), and on the
+# non-Juliet NoOverflows tasks clang's whole shift check, negative operands
+# and amounts included, adds no wrong FALSE (#664).
 PROPERTIES = {
     "G ! call(reach_error())": ("unreach-call", []),
-    "G ! overflow": ("no-overflow", ["signed-integer-overflow"]),
+    "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
     "F end": ("termination", []),
+    # valid-memsafety's three checks: the binary answers FALSE_FREE or
+    # FALSE_DEREF, and TRUE for no violation (memtrack is not checked).
+    frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
+    "G valid-memcleanup": ("valid-memcleanup", []),
 }
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
+
+# glibc's <assert.h> declares __assert_fail noreturn, so clang puts unreachable
+# after the call; when the condition folds to false the code after it is dead.
+# Under --multi-property the path must go on past the assertion failure, so
+# vereda.py writes this header ahead of the system one. It includes glibc's
+# header (keeping static_assert, __ASSERT_FUNCTION, NDEBUG handling), then
+# redefines assert to call __assert_fail through a declaration that has no
+# noreturn attribute.
+ASSERT_HEADER = r"""#include_next <assert.h>
+#ifndef NDEBUG
+#undef assert
+extern void __vereda_assert_fail(const char *__restrict, const char *__restrict,
+    unsigned int, const char *__restrict)
+    __asm__("__assert_fail");
+#define assert(expr) ((void)sizeof((expr) ? 1 : 0), __extension__({ \
+    if (expr) ; else __vereda_assert_fail(#expr, __FILE__, __LINE__, __ASSERT_FUNCTION); }))
+#endif
+"""
 
 
 # Exit code of an error rather than a verdict, as the binary and ESBMC use;
@@ -79,10 +116,13 @@ def read_property(path):
     property file. Exits on a property the binary cannot check."""
     with open(path, encoding="utf-8") as f:
         checks = [CHECK.fullmatch(line.strip()) for line in f if line.strip()]
-    formula = " ".join(checks[0].group(2).split()) if len(checks) == 1 and checks[0] else None
+    if not checks or not all(checks) or len({c.group(1) for c in checks}) != 1:
+        fail(f"vereda.py: unsupported property file {path}")
+    formulas = frozenset(" ".join(c.group(2).split()) for c in checks)
+    formula = next(iter(formulas)) if len(formulas) == 1 else formulas
     if formula not in PROPERTIES:
         fail(f"vereda.py: unsupported property in {path}; "
-             "supported: unreach-call, no-overflow, termination")
+             "supported: unreach-call, no-overflow, termination, valid-memsafety, valid-memcleanup")
     return (checks[0].group(1),) + PROPERTIES[formula]
 
 
@@ -157,6 +197,12 @@ def physical_lines(source, tmp):
     with open(copy, "wb") as f:
         f.write(stripped)
     return copy, ["-fdebug-prefix-map=" + copy + "=" + source]
+
+
+def mentions(path, word):
+    """Whether the text of the file at path holds word."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return word in f.read()
 
 
 def compile_and_link(args, flags, inputs, tmp, run):
@@ -261,12 +307,17 @@ def main():
         entry, prop, required = read_property(args.property_file)
         sanitize.update(required)
         rest += ["--entry", entry, "--property", prop]
-        # As ESBMC's SV-COMP runs (esbmc-wrapper.py): no largest bound, so the
-        # time limit ends the run, and a step of 2. A step of 8 answered more
-        # of the tasks that stopped at bound 50 but skipped the small bounds
-        # where others fail (docs/survey/2026-11-24-k-step-2.md).
-        if "--incremental-bmc" in rest and not {"--max-k-step", "--unlimited-k-steps"} & set(rest):
-            rest += ["--unlimited-k-steps"] + ([] if "--k-step" in rest else ["--k-step", "2"])
+        # Incremental BMC is the binary's default unless a flag in off is
+        # given. Under it, as ESBMC's SV-COMP runs (esbmc-wrapper.py): no
+        # largest bound, so the time limit ends the run, and a step of 2. A
+        # step of 8 answered more of the tasks that stopped at bound 50 but
+        # skipped the small bounds where others fail
+        # (docs/survey/2026-11-24-k-step-2.md).
+        names = {a.partition("=")[0] for a in rest}
+        off = {"--no-incremental-bmc", "--unwind", "--unwindsetname"}
+        incremental = "--incremental-bmc" in names or not off & names
+        if incremental and not {"--max-k-step", "--unlimited-k-steps"} & names:
+            rest += ["--unlimited-k-steps"] + ([] if "--k-step" in names else ["--k-step", "2"])
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
         # Since clang 22, a trap's location is line 0 of an artificial
@@ -289,6 +340,13 @@ def main():
         return subprocess.call([binary, "--version"])
     if not inputs:
         fail("vereda.py: no input file (.c .i .rs .ll .bc)")
+    # A C source that sets the rounding mode is compiled with -frounding-math,
+    # so that clang keeps its floating-point operations as constrained
+    # intrinsics, which round as fesetround last set (models/fenv.c), instead
+    # of folding them to nearest. A plain text scan suffices: a source that
+    # only names fesetround loses some folding, nothing else.
+    if any(i.endswith((".c", ".i")) and mentions(i, "fesetround") for i in inputs):
+        flags.append("-frounding-math")
     if any(i.endswith(".rs") for i in inputs):
         if args.std is not None:
             fail("vereda.py: --std selects a C language standard and does not apply to Rust")
@@ -306,6 +364,10 @@ def main():
     if any(f.startswith("-fsanitize=") for f in flags) and any(i.endswith(IR_EXTS) for i in inputs):
         fail("vereda.py: clang compiles the overflow checks in, so they need C inputs, "
              "not .ll or .bc")
+    # The traps are already compiled into IR: the binary leaves out the
+    # kinds turned off.
+    if any(i.endswith(IR_EXTS) for i in inputs):
+        forwarded += [f"{flag}={'true' if on else 'false'}" for flag, on in checks.items()]
 
     # Clang can fold a literal zero division before emitting IR. The binary
     # validates property names; inspect its selection here only for instrumentation.
@@ -317,6 +379,7 @@ def main():
     count_zero = False
     float_cast_overflow = False
     alignment = False
+    multi_property = False
     for flag in forwarded:
         name = flag.partition("=")[0]
         if name == "--ub-div-by-zero-check":
@@ -327,6 +390,8 @@ def main():
             float_cast_overflow = boolean(flag)
         if name == "--ub-alignment-check":
             alignment = boolean(flag)
+        if name == "--multi-property":
+            multi_property = boolean(flag)
     if any(i.endswith((".c", ".i")) for i in inputs) and selected.property == "all":
         if count_zero:
             flags += ["-fsanitize=builtin", "-fno-sanitize-recover=builtin",
@@ -361,6 +426,13 @@ def main():
     if any(i.endswith((".c", ".i")) for i in inputs):
         check_clang(args.clang, version.stdout)
     with tempfile.TemporaryDirectory() as tmp:
+        if multi_property and any(i.endswith((".c", ".i")) for i in inputs):
+            assert_dir = os.path.join(tmp, "_vereda_assert")
+            os.makedirs(assert_dir)
+            with open(os.path.join(assert_dir, "assert.h"), "w",
+                      encoding="utf-8") as f:
+                f.write(ASSERT_HEADER)
+            flags += ["-isystem", assert_dir]
         ir = compile_and_link(args, flags, inputs, tmp, run)
         if ir is None:
             return ERROR_EXIT
@@ -371,7 +443,13 @@ def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        code = main()
+        # A binary a signal stopped (a crash) stops this the same way, so that
+        # BenchExec and the shell report the signal, not an exit code.
+        if code is not None and code < 0:
+            signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        sys.exit(code)
     except OSError as e:
         # A clang, llvm-link or binary that cannot be run, or an input that
         # cannot be read: an error, not the traceback's exit code 1 (FAILED).

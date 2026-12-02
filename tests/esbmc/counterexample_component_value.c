@@ -20,5 +20,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/counterexample_component_value
-// RUN: --unwind 5 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

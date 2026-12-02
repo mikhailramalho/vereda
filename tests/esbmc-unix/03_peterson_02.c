@@ -42,7 +42,7 @@ int main(void) {
 }
 // Imported from ESBMC regression/esbmc-unix/03_peterson_02
 // Needs: --context-bound 3
-// RUN: --unwind 1 --no-unwinding-assertions --context-bound 3
+// RUN: --context-bound 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

@@ -13,7 +13,7 @@ int main(void) {
 }
 // Imported from ESBMC regression/esbmc/github_9500_param_fail
 // Needs: --interval-analysis
-// RUN: --interval-analysis --unwind 4
+// RUN: --interval-analysis
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

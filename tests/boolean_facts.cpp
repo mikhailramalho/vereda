@@ -1,0 +1,226 @@
+// Boolean path facts fold leaves and compound expressions without leaking
+// into sibling paths, joins or the term builder's global caches.
+#undef NDEBUG
+#include "encode/encoder.h"
+#include "solver/solver.h"
+#include <llvm/IR/DataLayout.h>
+#include <cassert>
+#include <cstdio>
+
+using vereda::encode::Encoder;
+using vereda::encode::Term;
+using vereda::encode::Terms;
+
+int main() {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  llvm::DataLayout dl("e-p:64:64");
+  vereda::memory::Memory mem(t, dl);
+  Encoder enc(t, mem);
+  auto boolean = (*solver)->mkBoolSort();
+  Term p = t.symbol("p", boolean), q = t.symbol("q", boolean), r = t.symbol("r", boolean);
+  unsigned test = 0;
+  auto check = [&](Term condition, Term expression, Term expected) {
+    ++test;
+    enc.facts = {};
+    enc.learn(condition, enc.facts);
+    Term simplified = enc.assuming(expression);
+    if (simplified != expected)
+      std::fprintf(stderr, "Boolean path-fact case %u did not fold\n", test);
+    assert(simplified == expected);
+    assert((*solver)->checkSatAssuming(
+               {t.solverTerm(condition), t.solverTerm(t.lnot(t.eq(expression, simplified)))}) ==
+           camada::CheckResult::UNSAT);
+    enc.facts = {};
+    assert(enc.assuming(expression) == expression);
+  };
+
+  check(p, p, t.boolean(true));
+  check(t.lnot(p), p, t.boolean(false));
+  check(p, t.land(p, q), q);
+  check(t.lnot(p), t.lor(p, q), q);
+  check(p, t.lor(t.land(p, q), t.lnot(p)), q);
+  check(t.land(p, t.land(q, t.lnot(r))), r, t.boolean(false));
+  check(t.land(p, q), t.land(p, q), t.boolean(true));
+  check(t.lnot(t.lor(p, q)), p, t.boolean(false));
+  check(t.lnot(t.lor(p, q)), q, t.boolean(false));
+  check(t.lor(p, q), t.lor(p, q), t.boolean(true));
+  check(t.lor(p, q), p, p); // neither disjunct is implied
+  check(t.lnot(t.land(p, q)), t.land(p, q), t.boolean(false));
+  check(t.lnot(t.land(p, q)), p, p); // neither conjunct is refuted
+  check(t.ite(p, q, t.boolean(false)), q, t.boolean(true));
+  check(t.lnot(t.ite(p, t.boolean(true), q)), q, t.boolean(false));
+  // Data keeps its terms: a Boolean fact folds conditions, not a value chosen
+  // by one, so that two paths still store the same term (Encoder::assuming).
+  Term choice = t.ite(p, t.bv(7, 32), t.bv(9, 32));
+  check(p, choice, choice);
+  check(t.lnot(p), choice, choice);
+  check(p, t.eq(choice, t.bv(7, 32)), t.boolean(true));
+
+  // A range on a nested choice can rule out a constant arm, determining
+  // the guard even though no comparison against that guard was assumed.
+  Term inner = t.ite(q, t.bv(8466, 32), t.bv(8640, 32));
+  Term state = t.ite(p, inner, t.bv(8640, 32));
+  check(t.slt(state, t.bv(8513, 32)), p, t.boolean(true));
+  check(t.ult(state, t.bv(8513, 32)), p, t.boolean(true));
+  Term flipped = t.ite(p, t.bv(8640, 32), inner);
+  check(t.slt(flipped, t.bv(8513, 32)), p, t.boolean(false));
+  check(t.ult(flipped, t.bv(8513, 32)), p, t.boolean(false));
+  check(t.slt(state, t.bv(9000, 32)), p, p); // both arms fit
+  check(t.sgt(state, t.bv(8500, 32)), p, p); // either guard is possible
+  Term negative = t.ite(p, t.ite(q, t.bv(-3, 32), t.bv(-2, 32)), t.bv(5, 32));
+  check(t.slt(negative, t.bv(0, 32)), p, t.boolean(true));
+  Term largeGuard = t.land(t.land(p, q), r);
+  Term largeArm = t.symbol("largeArm", (*solver)->mkBVSort(32));
+  Term guardedState = t.ite(largeGuard, largeArm, t.bv(8640, 32));
+  check(t.slt(guardedState, t.bv(8513, 32)), p, p); // guard inference is bounded
+  Term unknown = t.symbol("unknown", (*solver)->mkBVSort(32));
+  Term mixed = t.ite(p, unknown, t.bv(8640, 32));
+  check(t.slt(mixed, t.bv(8513, 32)), p, t.boolean(true));
+
+  // Alternatives for the same value imply their enclosing interval.
+  Term member = t.symbol("member", (*solver)->mkBVSort(32));
+  Term members = t.eq(member, t.bv(1, 32));
+  for (unsigned n = 2; n <= 6; ++n)
+    members = t.lor(members, t.eq(member, t.bv(n, 32)));
+  check(members, t.ult(member, t.bv(1, 32)), t.boolean(false));
+  check(members, t.ult(t.bv(6, 32), member), t.boolean(false));
+  Term remaining = members;
+  for (unsigned n : {1, 3, 4, 5, 6})
+    remaining = t.land(remaining, t.lnot(t.eq(member, t.bv(n, 32))));
+  check(remaining, t.eq(member, t.bv(2, 32)), t.boolean(true));
+  Term notMembers = t.lnot(t.eq(member, t.bv(1, 32)));
+  for (unsigned n = 2; n <= 6; ++n)
+    notMembers = t.land(notMembers, t.lnot(t.eq(member, t.bv(n, 32))));
+  check(t.lnot(notMembers), t.ult(t.bv(6, 32), member), t.boolean(false));
+  Term negativeMembers = t.lor(t.eq(member, t.bv(-3, 32)), t.eq(member, t.bv(-1, 32)));
+  check(negativeMembers, t.slt(t.bv(0, 32), member), t.boolean(false));
+  Term wideMember = t.symbol("wideMember", (*solver)->mkBVSort(64));
+  Term wideMembers = t.lor(t.eq(wideMember, t.bv(-3, 64)), t.eq(wideMember, t.bv(1, 64)));
+  check(wideMembers, t.slt(wideMember, t.bv(-3, 64)), t.boolean(false));
+  // The enclosing interval does not encode holes or correlations.
+  Term sparse = t.lor(t.eq(member, t.bv(1, 32)), t.eq(member, t.bv(6, 32)));
+  check(sparse, t.eq(member, t.bv(3, 32)), t.eq(member, t.bv(3, 32)));
+  Term otherMember = t.symbol("otherMember", (*solver)->mkBVSort(32));
+  Term unrelated = t.lor(t.eq(member, t.bv(1, 32)), t.eq(otherMember, t.bv(2, 32)));
+  check(unrelated, t.ult(member, t.bv(3, 32)), t.ult(member, t.bv(3, 32)));
+  // A large alternative DAG gives up within the shared search budget.
+  Term large = members;
+  for (unsigned n = 7; n <= 80; ++n)
+    large = t.lor(large, t.eq(member, t.bv(n, 32)));
+  check(large, t.eq(member, t.bv(99, 32)), t.eq(member, t.bv(99, 32)));
+
+  // A joined numeric hull can be coarser than the Boolean facts retained
+  // beside it. Recover the singleton without scanning the whole guard.
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(member, t.bv(3, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(member, t.bv(4, 32))), enc.facts);
+  enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, 4, 2, 4}});
+  assert(t.isTrue(enc.assuming(t.eq(member, t.bv(2, 32)))));
+  assert((*solver)->checkSatAssuming({
+             t.solverTerm(t.ule(t.bv(2, 32), member)),
+             t.solverTerm(t.ule(member, t.bv(4, 32))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(3, 32)))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(4, 32)))),
+             t.solverTerm(t.lnot(t.eq(member, t.bv(2, 32))))}) == camada::CheckResult::UNSAT);
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(member, t.bv(3, 32))), enc.facts);
+  enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, 4, 2, 4}});
+  assert(enc.assuming(t.eq(member, t.bv(2, 32))) == t.eq(member, t.bv(2, 32)));
+  enc.facts = {};
+
+  for (unsigned high : {9, 10}) {
+    enc.facts = {};
+    for (unsigned n = 3; n <= high; ++n)
+      enc.facts.set(Encoder::key(t.eq(member, t.bv(n, 32))),
+                    {t.boolean(false), std::nullopt});
+    enc.facts.set(Encoder::key(member), {Term(), Terms::Bounds{2, high, 2, high}});
+    Term eq = t.eq(member, t.bv(2, 32));
+    assert(enc.assuming(eq) == (high == 9 ? t.boolean(true) : eq));
+  }
+  enc.facts = {};
+
+  // Enumeration near UINT64_MAX uses offsets, without wrapping its loop.
+  enc.facts.set(Encoder::key(t.eq(wideMember, t.bv(-2, 64))),
+                {t.boolean(false), std::nullopt});
+  enc.facts.set(Encoder::key(t.eq(wideMember, t.bv(-1, 64))),
+                {t.boolean(false), std::nullopt});
+  enc.facts.set(Encoder::key(wideMember),
+                {Term(), Terms::Bounds{UINT64_MAX - 2, UINT64_MAX, -3, -1}});
+  assert(t.isTrue(enc.assuming(t.eq(wideMember, t.bv(-3, 64)))));
+  enc.facts = {};
+
+  // Equal terms share exclusions learned before the equality, on either
+  // root and across a later equality in the chain.
+  Term a = t.symbol("a", (*solver)->mkBVSort(32));
+  Term b = t.symbol("b", (*solver)->mkBVSort(32));
+  Term c = t.symbol("c", (*solver)->mkBVSort(32));
+  enc.facts = {};
+  enc.learn(t.lnot(t.eq(a, t.bv(5, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(b, t.bv(6, 32))), enc.facts);
+  enc.learn(t.eq(a, b), enc.facts);
+  enc.learn(t.eq(b, c), enc.facts);
+  Term assumptions = t.land(t.land(t.lnot(t.eq(a, t.bv(5, 32))),
+                                   t.lnot(t.eq(b, t.bv(6, 32)))),
+                            t.land(t.eq(a, b), t.eq(b, c)));
+  for (Term x : {a, b, c})
+    for (unsigned n : {5, 6}) {
+      Term eq = t.eq(x, t.bv(n, 32));
+      assert(t.isFalse(enc.assuming(eq)));
+      assert((*solver)->checkSatAssuming({t.solverTerm(assumptions), t.solverTerm(eq)}) ==
+             camada::CheckResult::UNSAT);
+    }
+  enc.facts = {};
+  Term sumA = t.add(a, t.bv(7, 32)), sumB = t.add(b, t.bv(3, 32));
+  enc.learn(t.lnot(t.eq(sumA, t.bv(5, 32))), enc.facts);
+  enc.learn(t.lnot(t.eq(sumB, t.bv(6, 32))), enc.facts);
+  enc.learn(t.eq(sumA, sumB), enc.facts);
+  for (Term x : {sumA, sumB})
+    for (unsigned n : {5, 6})
+      assert(t.isFalse(enc.assuming(t.eq(x, t.bv(n, 32)))));
+  enc.facts = {};
+
+  enc.learn(p, enc.facts);
+  auto parent = enc.facts;
+  enc.learn(q, enc.facts);
+  auto left = enc.facts;
+  assert(t.isTrue(enc.assuming(t.land(p, q))));
+  enc.facts = parent;
+  enc.learn(t.lnot(q), enc.facts);
+  auto right = enc.facts;
+  assert(t.isFalse(enc.assuming(t.land(p, q))));
+  enc.facts = parent;
+  assert(enc.assuming(t.land(p, q)) == q);
+  assert(Encoder::join(*left.find(Encoder::key(p)), *right.find(Encoder::key(p)))->equal ==
+         t.boolean(true));
+  assert(!Encoder::join(*left.find(Encoder::key(q)), *right.find(Encoder::key(q))));
+  enc.facts = {};
+  assert(enc.assuming(t.land(p, q)) == t.land(p, q));
+  assert(!t.isTrue(t.land(p, q)));
+
+  // Left-associated disjunction chains from if / else-if / else collapse from
+  // the right back to the enclosing guard, while non-complementary arms keep
+  // their existing left node shared.
+  Term g = t.symbol("g", boolean), s = t.symbol("s", boolean);
+  Term g0 = t.land(g, p);
+  Term e0 = t.land(g, t.lnot(p));
+  Term g1 = t.land(e0, q);
+  Term e1 = t.land(e0, t.lnot(q));
+  Term g2 = t.land(e1, r);
+  Term e2 = t.land(e1, t.lnot(r));
+  Term joined = t.lor(t.lor(t.lor(g0, g1), g2), e2);
+  assert(joined == g);
+  Term pq = t.lor(p, q);
+  assert(t.lor(pq, q) == pq);
+  assert(t.isTrue(t.lor(pq, t.lnot(q))));
+  assert(t.lor(pq, t.land(q, r)) == pq);
+  assert(t.lor(t.lor(p, t.land(q, r)), q) == pq);
+  // Complementary right child with a non-matching left child collapses only
+  // the complementary pair.
+  assert(t.lor(t.lor(s, t.land(g, p)), t.land(g, t.lnot(p))) == t.lor(s, g));
+  // Non-complementary arms do not distribute and rebuild the shared left node.
+  Term shared = t.lor(s, t.land(g, p));
+  Term nonComp = t.lor(shared, t.land(g, q));
+  assert(t.substitute(nonComp, shared, r) == t.lor(r, t.land(g, q)));
+}

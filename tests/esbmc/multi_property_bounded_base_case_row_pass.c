@@ -13,5 +13,5 @@ int main()
   assert(x < 5);
 }
 // Imported from ESBMC regression/esbmc/multi_property_bounded_base_case_row_pass
-// RUN: --unwind 10 --multi-property
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION SUCCESSFUL$

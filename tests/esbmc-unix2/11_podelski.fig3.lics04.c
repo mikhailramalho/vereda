@@ -23,7 +23,7 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc-unix2/11_podelski.fig3.lics04
 // Needs: --ub-data-race-check
-// RUN: --unwind 1 --no-unwinding-assertions --ub-data-race-check
+// RUN: --ub-data-race-check
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
 // Vereda: verdict none

@@ -8,5 +8,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/descending_pointer_walk_fail
-// RUN: --unwind 8
 // EXPECT: ^VERIFICATION FAILED$

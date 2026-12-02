@@ -15,6 +15,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/symbolic_malloc_bounds_preserved
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

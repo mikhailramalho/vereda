@@ -12,6 +12,10 @@ VERDICTS = {
     "TRUE": result.RESULT_TRUE_PROP,
     "FALSE_REACH": result.RESULT_FALSE_REACH,
     "FALSE_OVERFLOW": result.RESULT_FALSE_OVERFLOW,
+    "FALSE_DEREF": result.RESULT_FALSE_DEREF,
+    "FALSE_FREE": result.RESULT_FALSE_FREE,
+    "FALSE_MEMTRACK": result.RESULT_FALSE_MEMTRACK,
+    "FALSE_MEMCLEANUP": result.RESULT_FALSE_MEMCLEANUP,
     "UNKNOWN": result.RESULT_UNKNOWN,
 }
 
@@ -45,4 +49,19 @@ class Tool(benchexec.tools.template.BaseTool2):
         for line in reversed(run.output):
             if line.strip() in VERDICTS:
                 return VERDICTS[line.strip()]
+        if any(line.startswith("vereda.py: unsupported property") for line in run.output):
+            return result.RESULT_ERROR + " (unsupported property)"
         return result.RESULT_ERROR
+
+    def get_value_from_output(self, output, identifier):
+        """The reason column (identifier "reason"): why there is no verdict,
+        the text after VERIFICATION UNKNOWN, or the last error line."""
+        if identifier != "reason":
+            return None
+        for line in reversed(output):
+            if line.startswith("VERIFICATION UNKNOWN:"):
+                return line.split(":", 1)[1].strip()
+        for line in reversed(output):
+            if line.startswith(("vereda.py: ", "vereda: ")):
+                return line.strip()
+        return None

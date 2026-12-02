@@ -46,5 +46,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/path_guard_operand_split
-// RUN: --unwind 136 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

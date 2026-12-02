@@ -82,7 +82,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/01_malloc_20
 // Needs: --context-bound 2 --memory-leak-check
-// RUN: --no-unwinding-assertions --unwind 3 --context-bound 2 --force-malloc-success --memory-leak-check
+// RUN: --context-bound 2 --force-malloc-success --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^Schedule reduction: peak_threads 3, schedules_explored 1341, pruned_by_mpor 380, pruned_by_hash 0

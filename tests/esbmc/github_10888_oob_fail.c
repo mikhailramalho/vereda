@@ -18,6 +18,3 @@ int main(void)
 // RUN: --multi-property
 // EXPECT: ^  FAILED .* dereference failure: Access to object out of bounds$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  FAILED .* dereference failure: Access to object out of bounds$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

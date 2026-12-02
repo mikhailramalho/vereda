@@ -7,6 +7,7 @@
 #include "walker/trace.h"
 #include <llvm/IR/Function.h>
 #include <llvm/Support/Error.h>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -19,6 +20,12 @@ enum class Property {
   UnreachCall, // a call to reach_error, whose body is not walked
   NoOverflow,  // a clang sanitizer check
   ValidFree,   // a free of a pointer no allocator returned, or already freed
+  // valid-memsafety, as far as Vereda checks it: an invalid free, a null
+  // dereference, a dereference of a freed object.
+  ValidMemSafety,
+  // valid-memcleanup: a heap object not freed where the program ends, at
+  // the entry function's return or at exit or _Exit.
+  ValidMemCleanup,
   // No failure: a path ends only by ending the run, and the unwinding and
   // recursion checks say whether the bound left some run unfinished.
   Termination,
@@ -55,6 +62,12 @@ struct Options {
   // loop unrolls to completion in one walk (and skips per-iteration solver
   // feasibility queries), 0 when explicit --unwind N is active.
   unsigned maxBoundedUnroll = 0;
+  // --unwindsetname: the bound of some loops, by function and loop number,
+  // in place of unwind.
+  std::map<std::pair<std::string, unsigned>, unsigned> loopBounds;
+  // A #pragma unroll bounds its loop. Off under --incremental-bmc, whose
+  // bound grows from walk to walk and a fixed one would never let it end.
+  bool pragmaBounds = true;
 };
 
 // Walks entry and everything it calls, binding values in the encoder and
@@ -94,8 +107,8 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the
 // suffix walked after it between bounds. A walk starts afresh at the next bound
-// when that suffix allocates objects or adds global solver constraints, or when
-// the first cut could not be saved (inside an array loop summary, say).
+// when that suffix adds global solver constraints, or when the first cut could
+// not be saved (inside an array loop summary, say).
 class Incremental {
 public:
   Incremental(llvm::Function &entry, const Options &opts, encode::Encoder &enc,

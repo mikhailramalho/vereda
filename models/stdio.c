@@ -1,11 +1,16 @@
-// Models of <stdio.h> streams (C17 7.21). A bodyless call gives the objects
-// it gets pointers to nondet contents, so a stream must be an object of its
-// own: a pointer from a bodyless fopen could point anywhere, and such a
-// call refuses it. fmemopen and open_memstream keep the memory their
-// streams write to in the stream (see below).
+// Models of <stdio.h> streams (C17 7.21) and of the POSIX calls on file
+// descriptors. A bodyless call gives the objects it gets pointers to nondet
+// contents, so a stream must be an object of its own: a pointer from a
+// bodyless fopen could point anywhere, and such a call refuses it. fmemopen
+// and open_memstream keep the memory their streams write to in the stream
+// (see below).
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
+#include <unistd.h>
+#include <wchar.h>
 
 int __VERIFIER_nondet_int(void);
 long __VERIFIER_nondet_long(void);
@@ -57,10 +62,9 @@ FILE *freopen64(const char *path, const char *mode, FILE *s) {
 // grows when it holds no more than len bytes. The characters are not
 // modelled: the object gets nondet contents before it grows, as glibc fills
 // it first. It grows as models/stdlib.c's realloc does, into a new object
-// with the old one freed, but without the copy: the contents are nondet
-// either way, and a copy of symbolic size would be unsupported. A read that
-// finds the end of the stream or an error first returns -1. errno may change
-// at any call (POSIX 2.3).
+// with the old one freed, but without the copy, since the contents are
+// nondet either way. A read that finds the end of the stream or an error
+// first returns -1. errno may change at any call (POSIX 2.3).
 ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream) {
   errno = __VERIFIER_nondet_int();
   if (!*lineptr || !*n) {
@@ -90,6 +94,23 @@ ssize_t getline(char **lineptr, size_t *n, FILE *stream) {
   return getdelim(lineptr, n, '\n', stream);
 }
 
+// fgets (C17 7.21.7.2): at most n - 1 characters and a NUL in s, or a null
+// pointer at the end of the stream or on an error, with s unchanged (after
+// an error its contents are indeterminate, unchanged among them). The
+// characters are not modelled: s's object gets nondet contents, and the NUL
+// is written at a nondet length below n, which checks that s holds n bytes.
+// glibc returns a null pointer for n <= 0. errno may change (POSIX 2.3).
+char *fgets(char *s, int n, FILE *stream) {
+  errno = __VERIFIER_nondet_int();
+  if (n <= 0 || __VERIFIER_nondet_int())
+    return NULL;
+  int len = __VERIFIER_nondet_int();
+  __VERIFIER_assume(len >= 0 && len < n);
+  __vereda_havoc(s);
+  s[len] = 0;
+  return s;
+}
+
 // readv (POSIX): reads into the buffers of iov in turn. The bytes are not
 // modelled: each buffer's object gets nondet contents, and its last byte
 // is written when the input may fill it, so that a buffer smaller than its
@@ -107,6 +128,45 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
   ssize_t r = __VERIFIER_nondet_long();
   __VERIFIER_assume(r >= -1);
   return r;
+}
+
+// open (POSIX): a descriptor, or -1 with errno set. Under
+// _FILE_OFFSET_BITS=64 glibc's <fcntl.h> renames open to open64.
+static int opened(void) {
+  errno = __VERIFIER_nondet_int();
+  int r = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= -1);
+  return r;
+}
+int open(const char *path, int flags, ...) { return opened(); }
+int open64(const char *path, int flags, ...) { return opened(); }
+
+// close (POSIX): 0, or -1 with errno set.
+int close(int fd) {
+  errno = __VERIFIER_nondet_int();
+  return __VERIFIER_nondet_int() ? -1 : 0;
+}
+
+// write (POSIX) reads the n bytes of buf, checked by reading the first and
+// the last: the first is not null nor freed, and the last is in the same
+// object, so all n are, without a loop to unroll. It returns the count
+// written, at most n, or -1 with errno set.
+ssize_t write(int fd, const void *buf, size_t n) {
+  if (n) {
+    (void)*(const volatile char *)buf;
+    (void)((const volatile char *)buf)[n - 1];
+  }
+  errno = __VERIFIER_nondet_int();
+  ssize_t r = __VERIFIER_nondet_long();
+  __VERIFIER_assume(r >= -1 && r <= (ssize_t)n);
+  return r;
+}
+
+// munmap (POSIX): 0, or -1 with errno set. What unmapping does to the
+// memory is not modelled.
+int munmap(void *addr, size_t len) {
+  errno = __VERIFIER_nondet_int();
+  return __VERIFIER_nondet_int() ? -1 : 0;
 }
 
 // fmemopen (POSIX) makes a stream that writes to the program's buf, which
@@ -144,6 +204,28 @@ FILE *open_memstream(char **ptr, size_t *size) {
   return s;
 }
 
+// open_wmemstream (POSIX): the same with a buffer of wide characters, which
+// *size counts.
+FILE *open_wmemstream(wchar_t **ptr, size_t *size) {
+  return open_memstream((char **)ptr, size);
+}
+
+// tempnam (POSIX): a new object holding a file name of len characters and a
+// NUL, as glibc allocates it, or null where no name can be made. The
+// characters are not modelled, and errno may change at any call (POSIX 2.3).
+char *tempnam(const char *dir, const char *pfx) {
+  errno = __VERIFIER_nondet_int();
+  size_t len = __VERIFIER_nondet_ulong();
+  if (!len || len >= FILENAME_MAX)
+    return NULL;
+  char *s = malloc(len + 1);
+  if (!s)
+    return NULL;
+  __vereda_havoc(s);
+  s[len] = 0;
+  return s;
+}
+
 // C17 7.21.5.1: fclose flushes the stream and closes it whether or not that
 // succeeds, so the object of an opened stream is freed and a second fclose
 // is a double free. The standard streams are no allocation and stay.
@@ -163,4 +245,33 @@ int pclose(FILE *s) {
     __vereda_pclose_not_popen();
   free(s);
   return __VERIFIER_nondet_int();
+}
+
+// C17 7.21.7.9: puts writes a string and a newline to stdout, returning a
+// nonnegative value or EOF.  A volatile read of the first byte is enough to
+// check that s is not null and not freed; reading further costs an unwinding
+// bound in every program that calls puts.
+int puts(const char *s) {
+  (void)*(const volatile char *)s;
+  int r = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= 0 || r == EOF);
+  return r;
+}
+
+// C17 7.21.7.4: fputs writes a string to a stream, returning a nonnegative
+// value or EOF.  It reads the first byte of s the same way puts does, and
+// does nothing with stream.
+int fputs(const char *s, FILE *stream) {
+  (void)*(const volatile char *)s;
+  (void)stream;
+  int r = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= 0 || r == EOF);
+  return r;
+}
+
+// C17 7.21.10.4: perror writes s, when not null, and errno's message to
+// stderr. It reads the first byte of s the way puts does.
+void perror(const char *s) {
+  if (s)
+    (void)*(const volatile char *)s;
 }

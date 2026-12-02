@@ -21,5 +21,4 @@ int main ()
   return 0;
 }
 // Imported from ESBMC regression/cstd/strtok
-// RUN: --unwind 7
 // EXPECT: ^VERIFICATION SUCCESSFUL$

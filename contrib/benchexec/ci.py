@@ -2,14 +2,19 @@
 """Helpers for .github/workflows/benchexec.yml.
 
   ci.py dirs SVB CATEGORY...
-      the sparse-checkout patterns of the sv-benchmarks directories the
-      categories' set files name
+      the sparse-checkout patterns of the task files (.yml) the categories'
+      set files name; CATEGORY may be "all"
   ci.py plan SVB TIMEOUT FILTER TOOLS CATEGORY...
-      splits each category's unreach-call tasks whose path (under c/) the
+      splits each category's tasks of its property whose path (under c/) the
       regular expression FILTER matches into shards, each of which runs
       every tool of the space-separated TOOLS in turn, writes each shard's
-      tasks to SVB/c/<tool>.<shard>.set for each tool and prints the shard
-      names as JSON
+      tasks to SVB/c/<tool>.<shard>.set for each tool and the
+      sparse-checkout patterns of the files they need (the task files,
+      their input files and the headers beside those) to
+      SVB/c/<shard>.sparse, and prints the shard names as JSON
+  ci.py property SHARD
+      the property (the run definition of vereda.xml and esbmc.xml) of a
+      shard's tasks
   ci.py summary NEW [OLD]
       Markdown summary of the BenchExec results under NEW, per tool, the
       tools compared on the tasks they all answer correctly, and Vereda's
@@ -29,14 +34,98 @@ import xml.etree.ElementTree as ET
 
 import yaml
 
-# SV-COMP's ReachSafety categories made of several set files, as ESBMC's
-# scripts/competitions/svcomp/esbmc.xml defines them; any other category is
-# the set file of its name.
-CATEGORIES = {
-    "Heap": ["Heap", "LinkedLists"],
-    "Loops": ["Loops", "VerifyThis-Loops"],
-    "Recursive": ["Recursive", "VerifyThis-Recursive"],
+# The property each group of categories checks: a category is its group,
+# a dash and SV-COMP's name for it, so its shards' property is known from
+# their names.
+GROUPS = {
+    "ReachSafety": "unreach-call",
+    "MemSafety": "valid-memsafety",
+    "MemCleanup": "valid-memcleanup",
+    "NoOverflows": "no-overflow",
+    "Termination": "termination",
+    "NoDataRace": "no-data-race",
 }
+
+# SV-COMP's C categories and the set files of each, as ESBMC's
+# scripts/competitions/svcomp/esbmc.xml (SV-COMP27) defines them, without its
+# demonstration categories; EXCLUDED lists the set files whose tasks a
+# category leaves out.
+CATEGORIES = {
+    "ReachSafety-Arrays": ["Arrays"],
+    "ReachSafety-BitVectors": ["BitVectors"],
+    "ReachSafety-ControlFlow": ["ControlFlow"],
+    "ReachSafety-ECA": ["ECA"],
+    "ReachSafety-Floats": ["Floats"],
+    "ReachSafety-Heap": ["Heap", "LinkedLists"],
+    "ReachSafety-Loops": ["Loops", "VerifyThis-Loops"],
+    "ReachSafety-ProductLines": ["ProductLines"],
+    "ReachSafety-Recursive": ["Recursive", "VerifyThis-Recursive"],
+    "ReachSafety-Sequentialized": ["Sequentialized"],
+    "ReachSafety-XCSP": ["XCSP"],
+    "ReachSafety-Cir2c": ["cir2c-ESBMC"],
+    "ReachSafety-Combinations": ["Combinations"],
+    "ReachSafety-Hardware": ["Hardware"],
+    "ReachSafety-Hardness": ["Hardness"],
+    "ReachSafety-Concurrency": ["Concurrency"],
+    "ReachSafety-SoftwareSystems-AWS-C-Common": ["SoftwareSystems-AWS-C-Common"],
+    "ReachSafety-SoftwareSystems-DeviceDriversLinux64": ["SoftwareSystems-DeviceDriversLinux64"],
+    "ReachSafety-SoftwareSystems-DeviceDriversLinux64Large":
+        ["SoftwareSystems-DeviceDriversLinux64Large"],
+    "ReachSafety-SoftwareSystems-Other": ["ArgV", "SoftwareSystems-coreutils",
+                                          "SoftwareSystems-BusyBox", "SoftwareSystems-OpenBSD"],
+    "ReachSafety-SoftwareSystems-uthash": ["SoftwareSystems-uthash"],
+    "ReachSafety-SoftwareSystems-Intel-TDX-Module": ["SoftwareSystems-Intel-TDX-Module"],
+    "NoDataRace-Concurrency": ["Concurrency"],
+    "MemCleanup-Main": ["Heap", "Juliet", "LinkedLists", "VerifyThis-Loops", "VerifyThis-Recursive"],
+    "MemCleanup-SoftwareSystems-uthash": ["SoftwareSystems-uthash"],
+    "MemSafety-Arrays": ["Arrays", "Heap-Termination", "VerifyThis-Loops", "VerifyThis-Recursive"],
+    "MemSafety-Heap": ["Heap"],
+    "MemSafety-LinkedLists": ["LinkedLists"],
+    "MemSafety-Other": ["Loops", "ControlFlow", "ControlFlow-Termination", "Recursive"],
+    "MemSafety-Juliet": ["Juliet"],
+    "MemSafety-SoftwareSystems-coreutils": ["SoftwareSystems-coreutils"],
+    "MemSafety-SoftwareSystems-DeviceDriversLinux64": ["SoftwareSystems-DeviceDriversLinux64"],
+    "MemSafety-SoftwareSystems-Other": ["ArgV", "SoftwareSystems-BusyBox", "SoftwareSystems-OpenBSD"],
+    "MemSafety-SoftwareSystems-uthash": ["SoftwareSystems-uthash"],
+    "MemSafety-SoftwareSystems-Hacl-Star": ["SoftwareSystems-Hacl-Star"],
+    "MemSafety-Concurrency": ["Concurrency"],
+    "NoOverflows-Recursive": ["Recursive", "VerifyThis-Recursive"],
+    "NoOverflows-Memory": ["Heap", "Heap-Termination", "LinkedLists", "Arrays"],
+    "NoOverflows-BitVectors": ["BitVectors", "BitVectors-Termination"],
+    "NoOverflows-ControlFlow": ["ArgV", "ControlFlow", "ControlFlow-Termination", "ECA", "Floats",
+                                "Loops", "Sequentialized", "VerifyThis-Loops", "XCSP"],
+    "NoOverflows-Juliet": ["Juliet"],
+    "NoOverflows-SoftwareSystems-BusyBox": ["SoftwareSystems-BusyBox"],
+    "NoOverflows-SoftwareSystems-coreutils": ["SoftwareSystems-coreutils"],
+    "NoOverflows-SoftwareSystems-uthash": ["SoftwareSystems-uthash"],
+    "NoOverflows-SoftwareSystems-Other": ["SoftwareSystems-AWS-C-Common",
+                                          "SoftwareSystems-DeviceDriversLinux64"],
+    "NoOverflows-Concurrency": ["Concurrency"],
+    "NoOverflows-SoftwareSystems-Hacl-Star": ["SoftwareSystems-Hacl-Star"],
+    "Termination-BitVectors": ["BitVectors-Termination"],
+    "Termination-MainControlFlow": ["ControlFlow-Termination"],
+    "Termination-MainHeap": ["Heap-Termination"],
+    "Termination-Other": ["ArgV", "Arrays", "BitVectors", "ControlFlow", "ECA", "Floats", "Heap",
+                          "Loops", "ProductLines", "Recursive", "Sequentialized",
+                          "SoftwareSystems-BusyBox"],
+    "Termination-SoftwareSystems-DeviceDriversLinux64": ["SoftwareSystems-DeviceDriversLinux64"],
+    "Termination-SoftwareSystems-uthash": ["SoftwareSystems-uthash"],
+}
+EXCLUDED = {
+    "ReachSafety-SoftwareSystems-DeviceDriversLinux64": ["SoftwareSystems-DeviceDriversLinux64Large"],
+}
+
+
+def prop(category):
+    """The property a category, or a shard of it, checks."""
+    return GROUPS[category.split("-")[0]]
+
+
+def expand(categories):
+    """The categories named, every one for "all"."""
+    return list(CATEGORIES) if categories == ["all"] else categories
+
+
 # Two tasks at a time on a runner's 4 cores (benchexec.yml's -N 2 and
 # vereda.xml's cpuCores), and at most 4.5 hours a shard even if every tool
 # runs every task to its time limit, within a job's 6.
@@ -44,8 +133,8 @@ PARALLEL = 2
 BUDGET = 4.5 * 3600
 
 
-def patterns(svb, category):
-    for name in CATEGORIES.get(category, [category]):
+def patterns(svb, sets):
+    for name in sets:
         with open(os.path.join(svb, "c", name + ".set"), encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -54,48 +143,71 @@ def patterns(svb, category):
 
 
 def dirs(svb, categories):
-    names = {p.split("/")[0] for c in categories for p in patterns(svb, c)}
-    print(" ".join(f"/c/{name}/" for name in sorted(names)))
+    print("\n".join(sorted({f"/c/{p}" for c in categories for p in patterns(svb, CATEGORIES[c])})))
 
 
-def reach_tasks(svb, category, task_filter):
+def tasks_of(svb, category, task_filter):
     c = os.path.join(svb, "c")
-    for pattern in patterns(svb, category):
-        for path in glob.glob(os.path.join(c, pattern)):
-            task = os.path.relpath(path, c)
-            if re.search(task_filter, task):
-                with open(path, encoding="utf-8") as f:
-                    properties = yaml.safe_load(f).get("properties", [])
-                if any(p["property_file"].endswith("/unreach-call.prp") for p in properties):
-                    yield task
+
+    def matched(sets):
+        return {os.path.relpath(path, c)
+                for pattern in patterns(svb, sets) for path in glob.glob(os.path.join(c, pattern))}
+
+    prp = f"/{prop(category)}.prp"
+    for task in sorted(matched(CATEGORIES[category]) - matched(EXCLUDED.get(category, []))):
+        if re.search(task_filter, task):
+            with open(os.path.join(c, task), encoding="utf-8") as f:
+                properties = yaml.safe_load(f).get("properties", [])
+            if any(p["property_file"].endswith(prp) for p in properties):
+                yield task
+
+
+def needs(svb, task):
+    """The sparse-checkout patterns of the files a task needs: its task file,
+    its input files and the headers beside them."""
+    c = os.path.join(svb, "c")
+    with open(os.path.join(c, task), encoding="utf-8") as f:
+        inputs = yaml.safe_load(f).get("input_files", [])
+    inputs = [inputs] if isinstance(inputs, str) else inputs
+    files = [os.path.normpath(os.path.join(os.path.dirname(task), i)) for i in inputs]
+
+    def literal(path):  # the patterns are globs
+        return re.sub(r"([][*?\\])", r"\\\1", f"/c/{path}")
+    return ({literal(task)} | {literal(f) for f in files}
+            | {literal(os.path.dirname(f)) + "/*.h" for f in files})
 
 
 def plan(svb, timeout, task_filter, tools, categories):
     c = os.path.join(svb, "c")
     shards = []
     for category in categories:
-        tasks = sorted(set(reach_tasks(svb, category, task_filter)))
+        tasks = list(tasks_of(svb, category, task_filter))
         n = math.ceil(len(tasks) * timeout * len(tools) / PARALLEL / BUDGET)
         print(f"{category}: {len(tasks)} tasks, {n} shards", file=sys.stderr)
         for i in range(n):
             name = category if n == 1 else f"{category}.{i + 1}"
+            mine = tasks[i::n]
             # A run definition's set file is named after its benchmark.
             for tool in tools:
                 with open(os.path.join(c, f"{tool}.{name}.set"), "w", encoding="utf-8") as f:
-                    f.write("\n".join(tasks[i::n]) + "\n")
+                    f.write("\n".join(mine) + "\n")
+            with open(os.path.join(c, f"{name}.sparse"), "w", encoding="utf-8") as f:
+                f.write("\n".join(sorted(set().union(*(needs(svb, t) for t in mine)))) + "\n")
             shards.append(name)
     if not shards:
         sys.exit("no tasks to run")
     print(json.dumps(shards))
 
 
-Run = collections.namedtuple("Run", "set category status expected cputime memory")
+Run = collections.namedtuple("Run", "set category status expected cputime memory reason")
 
 
 def load(directory):
     """{tool: {task: Run}} for the result files under directory, the tool as
     BenchExec names it (Vereda, ESBMC). A task is its path under
-    sv-benchmarks' c/, its set the category of the shard it ran in."""
+    sv-benchmarks' c/, followed by its property in brackets unless that is
+    unreach-call (a task may run for several), its set the category of the
+    shard it ran in."""
     runs = collections.defaultdict(dict)
     for path in glob.glob(os.path.join(directory, "**", "*.results.*.xml.bz2"), recursive=True):
         name = os.path.basename(path).split(".")[1]
@@ -104,16 +216,21 @@ def load(directory):
         for run in root.iter("run"):
             columns = {c.get("title"): c.get("value") for c in run.iter("column")}
             task = re.sub(r"^.*?/c/", "", run.get("name"))
+            if run.get("properties", "unreach-call") != "unreach-call":
+                task += f" [{run.get('properties')}]"
             runs[root.get("tool")][task] = Run(
                 name, columns.get("category"), columns.get("status"), run.get("expectedVerdict"),
                 float(columns.get("cputime", "0s").rstrip("s")),
-                int(columns.get("memory", "0B").rstrip("B")))
+                int(columns.get("memory", "0B").rstrip("B")), columns.get("reason"))
     return runs
 
 
 # SV-COMP's score for each kind of answer.
 SCORE = {"Correct TRUE": 2, "Correct FALSE": 1, "Wrong TRUE": -32, "Wrong FALSE": -16}
-KINDS = list(SCORE) + ["Unknown", "Timeout", "Out of memory", "Other"]
+KINDS = list(SCORE) + ["Unknown", "Timeout", "Out of memory", "Unsupported property", "Crash",
+                       "Error"]
+# BenchExec's statuses of a run a signal stopped.
+SIGNALS = ("SEGMENTATION FAULT", "ABORTED", "KILLED", "SIGNAL")
 
 
 def kind(run):
@@ -125,7 +242,11 @@ def kind(run):
     # TIMEOUT, or TIMEOUT (true) when the tool printed a verdict too late.
     if status.startswith("TIMEOUT"):
         return "Timeout"
-    return "Out of memory" if status.startswith("OUT OF MEMORY") else "Other"
+    if status.startswith("OUT OF MEMORY"):
+        return "Out of memory"
+    if status == "ERROR (unsupported property)":
+        return "Unsupported property"
+    return "Crash" if status.startswith(SIGNALS) else "Error"
 
 
 def summary(new_dir, old_dir=None):
@@ -142,7 +263,9 @@ def summary(new_dir, old_dir=None):
             cputime = sum(r.cputime for r in runs) / 60
             print(f"| {category} | {tool} | {len(runs)} | "
                   + " | ".join(str(counts[k]) for k in KINDS) + f" | {score} | {cputime:.1f} min |")
-    print("\nOther is an error.")
+    print("\nUnsupported property: Vereda does not check the category's property. Crash: a "
+          "signal stopped it. Error: any other run without a verdict or a limit reached.")
+    reasons(new)
     if len(tools) == 2:
         both_correct(new, *tools, sets)
 
@@ -157,6 +280,23 @@ def summary(new_dir, old_dir=None):
         compare(new["Vereda"], load(old_dir)["Vereda"])
     # ESBMC's wrong verdicts are listed, but only Vereda's fail the run.
     return 1 if any(r.category == "wrong" for r in new["Vereda"].values()) else 0
+
+
+def reasons(new, limit=30):
+    """Vereda's runs with no verdict, crash or error, by reason (its numbers
+    replaced, so that one cause is one row), most frequent first."""
+    counts = collections.Counter()
+    for run in new.get("Vereda", {}).values():
+        k = kind(run)
+        if k in ("Unknown", "Crash", "Error"):
+            why = re.sub(r"\d+", "N", run.reason) if run.reason else run.status
+            counts[(k, why)] += 1
+    if not counts:
+        return
+    print("\n### Unknown, crashes and errors by reason\n")
+    print("| Kind | Reason | Tasks |\n|---|---|---|")
+    for (k, why), n in counts.most_common(limit):
+        print(f"| {k} | `{why}` | {n} |")
 
 
 def both_correct(new, a, b, sets):
@@ -201,9 +341,11 @@ def compare(new, old):
 def main():
     command, path, *rest = sys.argv[1:]
     if command == "dirs":
-        dirs(path, rest)
+        dirs(path, expand(rest))
+    elif command == "property":
+        print(prop(path))
     elif command == "plan":
-        plan(path, float(rest[0]), rest[1], rest[2].split(), rest[3:])
+        plan(path, float(rest[0]), rest[1], rest[2].split(), expand(rest[3:]))
     elif command == "summary":
         return summary(path, *rest)
     else:

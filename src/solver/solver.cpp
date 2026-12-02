@@ -24,19 +24,32 @@ namespace {
 // answer: each defines a fresh variable from its inputs. Measured in
 // docs/survey/2026-11-23-what-the-decrement-test-s-solve-depends-on.md.
 struct Bitwuzla : camada::BitwuzlaSolver {
-  Bitwuzla() { reset(); } // configureOptions applies only from here on
+  bool incremental;
+  explicit Bitwuzla(bool incremental) : incremental(incremental) {
+    reset(); // configureOptions applies only from here on
+    throwOnAbort();
+  }
   void configureOptions(BitwuzlaOptions *o) override {
-    bitwuzla_set_option_mode(o, BITWUZLA_OPT_BV_CNF_SCOPE, "permanent");
+    if (incremental)
+      bitwuzla_set_option_mode(o, BITWUZLA_OPT_BV_CNF_SCOPE, "permanent");
   }
 };
 } // namespace
+
+void throwOnAbort() {
+  bitwuzla_set_abort_callback(+[](const char *msg) {
+    throw Unsupported((encode::SolverAborted + StringRef(msg).rtrim()).str());
+  });
+}
+#else
+void throwOnAbort() {}
 #endif
 
 Expected<camada::SMTSolverRef> create(camada::SolverKind kind, bool incremental) {
   switch (kind) {
 #if CAMADA_HAVE_BITWUZLA
   case camada::SolverKind::Bitwuzla:
-    return incremental ? camada::SMTSolverRef(new Bitwuzla()) : camada::createBitwuzlaSolver();
+    return camada::SMTSolverRef(new Bitwuzla(incremental));
 #endif
 #if CAMADA_HAVE_Z3
   case camada::SolverKind::Z3:
@@ -61,7 +74,7 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
-               function_ref<void(const checks::Check &)> violated) {
+               function_ref<void(const checks::Check &, Model &)> violated) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
   // a bug within the bound is reported even where a loop is not unwound.
@@ -83,7 +96,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
       for (size_t j = idx + 1; j < checks.size(); ++j)
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
-      violated(checks[idx]);
+      Model model(s, t);
+      violated(checks[idx], model);
     };
 
     std::vector<Group> groups;
@@ -108,7 +122,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
           v.kind = Verdict::Violated;
           v.check = &checks[i];
         }
-        violated(checks[i]);
+        Model model(s, t);
+        violated(checks[i], model);
         continue;
       }
       auto [it, fresh] = byId.try_emplace(check.violated.id(), groups.size());
@@ -120,21 +135,23 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
 
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
-        switch (s.checkSatAssuming({g.expr})) {
-        case camada::CheckResult::SAT:
+        switch (encode::checked(s, s.checkSatAssuming({g.expr}))) {
+        case camada::CheckResult::SAT: {
           if (!all) {
             reportFirst(g.indices[0]);
             return true;
           }
+          Model model(s, t);
           for (size_t idx : g.indices) {
             v.status[idx] = Status::Fails;
             if (!v.check) {
               v.kind = Verdict::Violated;
               v.check = &checks[idx];
             }
-            violated(checks[idx]);
+            violated(checks[idx], model);
           }
           break;
+        }
         case camada::CheckResult::UNSAT:
           for (size_t idx : g.indices)
             v.status[idx] = Status::Holds;
@@ -174,7 +191,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
       exprs.reserve(groups.size());
       for (const Group &g : groups)
         exprs.push_back(g.expr);
-      switch (s.checkSatAssuming({disjunction(s, exprs)})) {
+      switch (encode::checked(s, s.checkSatAssuming({disjunction(s, exprs)}))) {
       case camada::CheckResult::UNSAT:
         for (const Group &g : groups)
           for (size_t idx : g.indices)
@@ -198,13 +215,14 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
           break;
         }
         std::sort(failed.begin(), failed.end());
+        Model model(s, t);
         for (size_t idx : failed) {
           v.status[idx] = Status::Fails;
           if (!v.check) {
             v.kind = Verdict::Violated;
             v.check = &checks[idx];
           }
-          violated(checks[idx]);
+          violated(checks[idx], model);
         }
         groups = std::move(next);
         break;
@@ -223,7 +241,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
 Verdict decideNonIncremental(
     encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
     function_ref<std::pair<encode::Terms *, const checks::Checks *>()> freshWalk,
-    function_ref<void(encode::Terms &, const checks::Checks &, size_t)> violated,
+    function_ref<void(encode::Terms &, const checks::Checks &, size_t, Model &)> violated,
     bool &solverUsed) {
   Verdict v;
   v.status.assign(checks.size(), Status::NotChecked);
@@ -258,8 +276,10 @@ Verdict decideNonIncremental(
       for (size_t j = idx + 1; j < checks.size(); ++j)
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
-      if (callViolated)
-        violated(*curT, *curChecks, idx);
+      if (callViolated) {
+        Model model(curT->solver(), *curT);
+        violated(*curT, *curChecks, idx, model);
+      }
     };
 
     std::vector<size_t> pending;
@@ -330,7 +350,7 @@ Verdict decideNonIncremental(
       if (curT == &t)
         solverUsed = true;
 
-      switch (s.check()) {
+      switch (encode::checked(s, s.check())) {
       case camada::CheckResult::UNSAT:
         for (size_t idx : pending)
           v.status[idx] = Status::Holds;
@@ -343,33 +363,53 @@ Verdict decideNonIncremental(
           if (first == phase.end())
             return unknown(pending[0], "the solver's model violates no check");
           // Report the lowest failing check, as decide() does. Groups are
-          // in index order, so while one before first may fail too, ask for
-          // one of those: their disjunction implies the one asserted, so it
-          // only narrows the query. Where none can (or the solver cannot
-          // tell), drop that scope and ask again for a model violating first.
-          while (first != phase.begin()) {
-            ArrayRef<Group> lower = phase.take_front(first - phase.begin());
+          // in index order, so binary search over [lo, hi) for an earlier
+          // failing group: each slice's disjunction implies the one asserted,
+          // and popping after each step keeps the solver at push depth 1.
+          size_t lo = 0, hi = first - phase.begin();
+          bool needModel = false;
+          while (lo < hi) {
+            size_t mid = lo + (hi - lo + 1) / 2;
+            ArrayRef<Group> slice = phase.slice(lo, mid - lo);
             s.push();
-            s.addConstraint(disjunction(s, exprs(lower)));
-            camada::CheckResult earlierResult = s.check();
-            if (earlierResult != camada::CheckResult::SAT) {
-              // Unsatisfiable: the disjunction already asserted covers lower,
+            s.addConstraint(disjunction(s, exprs(slice)));
+            camada::CheckResult earlierResult = encode::checked(s, s.check());
+            if (earlierResult == camada::CheckResult::SAT) {
+              const Group *earlier = firstViolated(slice);
+              if (earlier == slice.end()) {
+                s.pop();
+                return unknown(pending[0], "the solver's model violates no check");
+              }
+              first = earlier;
+              hi = first - phase.begin();
+              if (lo == hi) {
+                needModel = false;
+                break;
+              }
+              s.pop();
+              needModel = true;
+            } else {
+              // Unsatisfiable: the disjunction already asserted covers slice,
               // so none of those groups can fail anywhere; unknown says nothing.
-              if (earlierResult == camada::CheckResult::UNSAT)
-                for (const Group &g : lower)
+              if (earlierResult == camada::CheckResult::UNSAT) {
+                for (const Group &g : slice)
                   for (size_t idx : g.indices)
                     v.status[idx] = Status::Holds;
-              s.pop();
-              s.addConstraint(first->expr);
-              if (s.check() != camada::CheckResult::SAT)
-                return unknown(first->indices[0],
-                               "solver answered unknown: " + s.reasonUnknownDetail());
-              break;
+                s.pop();
+                lo = mid;
+                needModel = true;
+              } else {
+                s.pop();
+                needModel = true;
+                break;
+              }
             }
-            const Group *earlier = firstViolated(lower);
-            if (earlier == lower.end())
-              return unknown(pending[0], "the solver's model violates no check");
-            first = earlier;
+          }
+          if (needModel) {
+            s.addConstraint(first->expr);
+            if (encode::checked(s, s.check()) != camada::CheckResult::SAT)
+              return unknown(first->indices[0],
+                             "solver answered unknown: " + s.reasonUnknownDetail());
           }
           reportFirst(first->indices[0], /*callViolated=*/true);
           return v;
@@ -382,13 +422,14 @@ Verdict decideNonIncremental(
         if (failed.empty())
           return unknown(pending[0], "the solver's model violates no check");
         std::sort(failed.begin(), failed.end());
+        Model model(s, *curT);
         for (size_t idx : failed) {
           v.status[idx] = Status::Fails;
           if (!v.check) {
             v.kind = Verdict::Violated;
             v.check = &checks[idx];
           }
-          violated(*curT, *curChecks, idx);
+          violated(*curT, *curChecks, idx, model);
         }
         pending = std::move(next);
         break;

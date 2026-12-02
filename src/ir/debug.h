@@ -11,6 +11,7 @@
 #include <llvm/IR/Instruction.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/Support/Path.h>
+#include <deque>
 #include <optional>
 #include <string>
 
@@ -54,19 +55,19 @@ inline std::string joinedPath(llvm::StringRef dir, llvm::StringRef name) {
 // and a relative rest (#85), so the names are compared joined. Built once per
 // file and unit, as the walk asks again at every step: the metadata is
 // uniqued and lives as long as the driver's one LLVMContext.
-inline std::string fileName(const llvm::DIFile *file, const llvm::DILocalScope *scope) {
+inline const std::string &fileName(const llvm::DIFile *file, const llvm::DILocalScope *scope) {
   const llvm::DISubprogram *sp = scope->getSubprogram();
   const llvm::DICompileUnit *cu = sp ? sp->getUnit() : nullptr;
-  static llvm::DenseMap<std::pair<const llvm::DIFile *, const llvm::DICompileUnit *>, std::string>
-      cache;
-  auto [it, inserted] = cache.try_emplace({file, cu});
+  static std::deque<std::string> storage;
+  static llvm::DenseMap<std::pair<const llvm::DIFile *, const llvm::DICompileUnit *>, size_t> cache;
+  auto [it, inserted] = cache.try_emplace({file, cu}, storage.size());
   if (inserted) {
     std::string path = file ? joinedPath(file->getDirectory(), file->getFilename()) : "";
-    it->second = cu && path == joinedPath(cu->getDirectory(), cu->getFilename())
-                     ? cu->getFilename().str()
-                     : std::move(path);
+    storage.push_back(cu && path == joinedPath(cu->getDirectory(), cu->getFilename())
+                          ? cu->getFilename().str()
+                          : std::move(path));
   }
-  return it->second;
+  return storage[it->second];
 }
 
 inline SourceLoc location(const llvm::DebugLoc &loc, llvm::StringRef function) {
@@ -79,18 +80,31 @@ inline SourceLoc location(const llvm::Instruction &inst) {
   return location(inst.getDebugLoc(), inst.getFunction()->getName());
 }
 
-// A #dbg_value record that assigns one whole value to a source variable.
+inline std::optional<std::string>
+memberPath(const llvm::DIType *ty, uint64_t off, uint64_t size, bool &isUnsigned,
+           llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length = {},
+           const llvm::DIType **scalar = nullptr);
+
+// A #dbg_value record that assigns one whole value to a source variable, or
+// to the member of one that a fragment covers (name is then its path).
 struct DbgAssign {
   std::string name;
   const llvm::Value *value;
   bool isUnsigned;
   SourceLoc loc;
+  const llvm::DIType *type; // of the variable, or of the member a fragment covers
+  bool artificial; // a variable the compiler made, such as a VLA's length
 };
 
 inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
   auto *dvr = llvm::dyn_cast<llvm::DbgVariableRecord>(&rec);
-  if (!dvr || !dvr->isDbgValue() || dvr->hasArgList() || dvr->getNumVariableLocationOps() != 1 ||
-      dvr->getExpression()->getNumElements() != 0)
+  if (!dvr || !dvr->isDbgValue() || dvr->hasArgList() || dvr->getNumVariableLocationOps() != 1)
+    return std::nullopt;
+  // Nothing but a fragment, as SROA leaves for each member of an aggregate
+  // it splits (#311).
+  std::optional<llvm::DIExpression::FragmentInfo> fragment =
+      dvr->getExpression()->getFragmentInfo();
+  if (dvr->getExpression()->getNumElements() != (fragment ? 3 : 0))
     return std::nullopt;
   const llvm::Value *v = dvr->getVariableLocationOp(0);
   if (!v)
@@ -105,10 +119,23 @@ inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
       arg->getParent() == dvr->getFunction())
     return std::nullopt;
   bool isUnsigned = false;
-  if (auto *basic = llvm::dyn_cast_or_null<llvm::DIBasicType>(dvr->getVariable()->getType()))
+  std::string name = dvr->getVariable()->getName().str();
+  const llvm::DIType *type = dvr->getVariable()->getType();
+  if (fragment) { // the member the fragment covers, as a store to it shows
+    if (fragment->OffsetInBits % 8 || fragment->SizeInBits % 8)
+      return std::nullopt;
+    std::optional<std::string> path = memberPath(dvr->getVariable()->getType(),
+                                                 fragment->OffsetInBits / 8,
+                                                 fragment->SizeInBits / 8, isUnsigned, {}, &type);
+    if (!path)
+      return std::nullopt;
+    name += *path;
+  } else if (auto *basic =
+                 llvm::dyn_cast_or_null<llvm::DIBasicType>(dvr->getVariable()->getType())) {
     isUnsigned = basic->getEncoding() == llvm::dwarf::DW_ATE_unsigned ||
                  basic->getEncoding() == llvm::dwarf::DW_ATE_unsigned_char ||
                  basic->getEncoding() == llvm::dwarf::DW_ATE_boolean;
+  }
   // mem2reg leaves many records at line 0; the declaration is the next best place.
   const llvm::DILocalVariable *var = dvr->getVariable();
   llvm::StringRef function = dvr->getFunction()->getName();
@@ -116,7 +143,7 @@ inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
                       ? location(dvr->getDebugLoc(), function)
                       : SourceLoc{fileName(var->getFile(), var->getScope()), var->getLine(), 0,
                                   function.str()};
-  return DbgAssign{var->getName().str(), v, isUnsigned, std::move(loc)};
+  return DbgAssign{std::move(name), v, isUnsigned, std::move(loc), type, var->isArtificial()};
 }
 
 // A conditional branch clang made for the condition of an if, while or for
@@ -137,7 +164,8 @@ struct BranchSite {
 inline std::optional<BranchSite> branchSite(const llvm::CondBrInst &br) {
   static const std::pair<llvm::StringRef, bool> blocks[] = {
       {"if.then", true},    {"if.else", false}, {"if.end", false}, {"while.body", true},
-      {"while.end", false}, {"for.body", true}, {"for.end", false}};
+      {"while.end", false}, {"for.body", true}, {"for.end", false},
+      {"for.cond.cleanup", false}}; // the lifetime markers of a for's own variables
   BranchSite site;
   bool isIf = false;
   for (unsigned i = 0; i < 2; ++i)
@@ -177,11 +205,15 @@ inline const llvm::DIType *stripTypedefs(const llvm::DIType *ty) {
 // bytes at byte offset off writes, as C spells it ("[2][0].x"), and whether
 // that scalar is unsigned. None when no single scalar of that size is there:
 // a bitfield (its store writes the whole unit), a partial or spanning write,
-// an array whose length is not constant. A union member is the first whose
+// an array whose length is not constant but in its outermost dimension (a
+// VLA's, which no index needs) or in one length gives the run's length of.
+// A union member is the first whose
 // size the store matches: members of one size cannot be told apart, as clang
 // addresses them all through the first.
-inline std::optional<std::string> memberPath(const llvm::DIType *ty, uint64_t off, uint64_t size,
-                                             bool &isUnsigned) {
+inline std::optional<std::string>
+memberPath(const llvm::DIType *ty, uint64_t off, uint64_t size, bool &isUnsigned,
+           llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length,
+           const llvm::DIType **scalar) {
   std::string path;
   isUnsigned = false;
   for (ty = stripTypedefs(ty); ty; ty = stripTypedefs(ty)) {
@@ -193,9 +225,14 @@ inline std::optional<std::string> memberPath(const llvm::DIType *ty, uint64_t of
       for (llvm::DINode *n : c->getElements())
         if (auto *r = llvm::dyn_cast<llvm::DISubrange>(n)) {
           auto *count = llvm::dyn_cast_if_present<llvm::ConstantInt *>(r->getCount());
-          if (!count) // a variable-length or open dimension
+          auto *var = llvm::dyn_cast_if_present<llvm::DIVariable *>(r->getCount());
+          std::optional<uint64_t> n = count ? count->getZExtValue()
+                                      : counts.empty() ? 0 // no index needs it
+                                      : var && length ? length(var)
+                                                      : std::nullopt;
+          if (!n || (!*n && !counts.empty())) // an inner length not known
             return std::nullopt;
-          counts.push_back(count->getZExtValue());
+          counts.push_back(*n);
         }
       if (!stride || counts.empty())
         return std::nullopt;
@@ -238,14 +275,122 @@ inline std::optional<std::string> memberPath(const llvm::DIType *ty, uint64_t of
       ty = member->getBaseType();
       continue;
     }
-    // A scalar: the store must write all of it.
-    if (off != 0 || ty->getSizeInBits() != size * 8)
+    // A scalar: the store must write all of it, except that an x86 long
+    // double's 10 bytes fill the 12 or 16 of its type.
+    auto *b = llvm::dyn_cast<llvm::DIBasicType>(ty);
+    bool x87 = b && b->getEncoding() == llvm::dwarf::DW_ATE_float && size == 10;
+    if (off != 0 || (ty->getSizeInBits() != size * 8 && !x87))
       return std::nullopt;
-    if (auto *b = llvm::dyn_cast<llvm::DIBasicType>(ty))
+    if (b)
       isUnsigned = b->getEncoding() == llvm::dwarf::DW_ATE_unsigned ||
                    b->getEncoding() == llvm::dwarf::DW_ATE_unsigned_char ||
                    b->getEncoding() == llvm::dwarf::DW_ATE_boolean;
+    if (scalar)
+      *scalar = ty;
     return path;
+  }
+  return std::nullopt;
+}
+
+// The metadata on an alloca naming the variable its declare named before the
+// passes (load.cpp, tagDeclaredAllocas).
+inline constexpr const char *DeclaredVariable = "vereda.declared";
+inline const llvm::DILocalVariable *declaredVariable(const llvm::AllocaInst &a) {
+  const llvm::MDNode *md = a.getMetadata(DeclaredVariable);
+  return md ? llvm::dyn_cast<llvm::DILocalVariable>(md->getOperand(0)) : nullptr;
+}
+
+// The metadata on an alloca that may be accessed where its life has ended
+// (load.cpp, keepExpiredLocals), whose life the walker therefore follows.
+inline constexpr const char *AccessedAfterEnd = "vereda.accessed-after-end";
+
+// What a pointer of debug type ty points to: its base type, null for void *
+// (or for ty not a pointer).
+inline const llvm::DIType *pointee(const llvm::DIType *ty) {
+  auto *d = llvm::dyn_cast_or_null<llvm::DIDerivedType>(stripTypedefs(ty));
+  return d && d->getTag() == llvm::dwarf::DW_TAG_pointer_type ? d->getBaseType() : nullptr;
+}
+
+// Whether a and b, without typedefs and qualifiers, are one C type. Each
+// compile unit has its own nodes, so types are compared by what C compares.
+inline bool sameType(const llvm::DIType *a, const llvm::DIType *b) {
+  for (;;) {
+    a = stripTypedefs(a);
+    b = stripTypedefs(b);
+    if (a == b)
+      return true;
+    if (!a || !b || a->getTag() != b->getTag() || a->getSizeInBits() != b->getSizeInBits())
+      return false;
+    if (auto *x = llvm::dyn_cast<llvm::DIBasicType>(a))
+      return x->getName() == b->getName();
+    if (auto *x = llvm::dyn_cast<llvm::DIDerivedType>(a)) {
+      a = x->getBaseType();
+      b = llvm::cast<llvm::DIDerivedType>(b)->getBaseType();
+      continue;
+    }
+    return !a->getName().empty() && a->getName() == b->getName();
+  }
+}
+
+// The path from a variable of debug type ty to the subobject of type target
+// at byte offset off, as C spells its address after the "&" and the name
+// ("[2].x", "" for the variable itself); with no target (void *), the
+// outermost subobject that starts there. None where no such subobject starts
+// there, or an array's length is not constant.
+inline std::optional<std::string> addressPath(const llvm::DIType *ty, uint64_t off,
+                                              const llvm::DIType *target) {
+  std::string path;
+  for (ty = stripTypedefs(ty); ty; ty = stripTypedefs(ty)) {
+    if (off == 0 && (!target || sameType(ty, target)))
+      return path;
+    auto *c = llvm::dyn_cast<llvm::DICompositeType>(ty);
+    if (c && c->getTag() == llvm::dwarf::DW_TAG_array_type) {
+      const llvm::DIType *elem = stripTypedefs(c->getBaseType());
+      uint64_t stride = elem ? elem->getSizeInBits() / 8 : 0;
+      llvm::SmallVector<uint64_t, 4> counts;
+      for (llvm::DINode *n : c->getElements())
+        if (auto *r = llvm::dyn_cast<llvm::DISubrange>(n)) {
+          auto *count = llvm::dyn_cast_if_present<llvm::ConstantInt *>(r->getCount());
+          if (!count)
+            return std::nullopt;
+          counts.push_back(count->getZExtValue());
+        }
+      if (!stride || counts.empty())
+        return std::nullopt;
+      for (size_t d = 0; d < counts.size(); ++d) {
+        uint64_t inner = stride;
+        for (size_t e = d + 1; e < counts.size(); ++e)
+          inner *= counts[e];
+        path += "[" + std::to_string(off / inner) + "]";
+        off %= inner;
+      }
+      ty = elem;
+      continue;
+    }
+    if (c && (c->getTag() == llvm::dwarf::DW_TAG_structure_type ||
+              c->getTag() == llvm::dwarf::DW_TAG_class_type ||
+              c->getTag() == llvm::dwarf::DW_TAG_union_type)) {
+      // A union's member of the target type, else the first that holds off.
+      const llvm::DIDerivedType *member = nullptr;
+      for (llvm::DINode *n : c->getElements()) {
+        auto *m = llvm::dyn_cast<llvm::DIDerivedType>(n);
+        if (!m || m->getTag() != llvm::dwarf::DW_TAG_member || m->isStaticMember() ||
+            m->isBitField())
+          continue;
+        uint64_t start = m->getOffsetInBits() / 8, bytes = (m->getSizeInBits() + 7) / 8;
+        if (start > off || off >= start + bytes)
+          continue;
+        if (!member || (start == off && sameType(m->getBaseType(), target)))
+          member = m;
+      }
+      if (!member)
+        return std::nullopt;
+      path += "." + member->getName().str();
+      off -= member->getOffsetInBits() / 8;
+      ty = member->getBaseType();
+      continue;
+    }
+    return std::nullopt;
   }
   return std::nullopt;
 }

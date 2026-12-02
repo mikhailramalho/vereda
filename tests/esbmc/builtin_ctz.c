@@ -32,5 +32,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/builtin_ctz
-// RUN: --unwind 33 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

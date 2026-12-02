@@ -59,5 +59,4 @@ int main(void)
   return c.buf[0];
 }
 // Imported from ESBMC regression/esbmc/github_7311
-// RUN: --unwind 800
 // EXPECT: ^VERIFICATION SUCCESSFUL$

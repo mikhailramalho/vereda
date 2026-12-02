@@ -72,7 +72,7 @@ __VERIFIER_assume(p != ((void *)0));
 }
 // Imported from ESBMC regression/cbmc/01_cbmc_Pointer32
 // Needs: --memory-leak-check
-// RUN: --unwind 160 --no-unwinding-assertions --memory-leak-check
+// RUN: --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

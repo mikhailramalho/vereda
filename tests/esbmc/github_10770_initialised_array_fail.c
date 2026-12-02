@@ -14,7 +14,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_10770_initialised_array_fail
 // Needs: --witness-output-yaml
-// RUN: --unwind 4 --witness-output-yaml - --no-summarize-array-loops
+// RUN: --witness-output-yaml - --no-summarize-array-loops
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)\A(?:(?!function_return).)*(?:type: "function_return"(?:(?!function_return).)*){3}\Z

@@ -19,5 +19,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_bodies_pragma_unroll_01
-// RUN: --no-unwinding-assertions
+// Needs: #pragma unroll as a loop bound under incremental BMC (ESBMC treats it as one; in C it is a hint)
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED

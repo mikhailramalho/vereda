@@ -10,9 +10,5 @@ int main()
   return q[1];
 }
 // Imported from ESBMC regression/esbmc/if_condition_temporary_break_fail
-// RUN: --unwind 4
 // EXPECT: accessed expired variable pointer
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: accessed expired variable pointer
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

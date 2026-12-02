@@ -6,7 +6,7 @@ int main(void)
   return memchr(name, 'z', 64) != NULL;
 }
 // Imported from ESBMC regression/cstd/github_9439_fail
-// RUN: -m64 --unwind 20
+// RUN: -m64
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: dereference failure on memchr: reading memory segment of size 4 with 64 bytes$
 // Vereda: unmet EXPECT: dereference failure on memchr: reading memory segment of size 4 with 64 bytes$

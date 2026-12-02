@@ -21,6 +21,3 @@ int main() {
 // Imported from ESBMC regression/esbmc/github_2512_6
 // RUN: --force-malloc-success
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

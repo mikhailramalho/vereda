@@ -10,7 +10,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/array_of_vector_trace_fail
-// RUN: --unwind 5
 // EXPECT: ^  x = \{ 20, 21, 22, 23 \}$
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^  x = \{ 20, 21, 22, 23 \}$

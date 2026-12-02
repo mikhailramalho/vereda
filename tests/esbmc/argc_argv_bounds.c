@@ -9,6 +9,5 @@ int main(int argc, char **argv)
 // RUN: --multi-property
 // EXPECT: ^\s*PASSED\s+\[main\.array-bounds-violated\.1\]
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^\s*PASSED\s+\[main\.array-bounds-violated\.1\]
 // MODE: FUTURE
 // Vereda: verdict SUCCESSFUL

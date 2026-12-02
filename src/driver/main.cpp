@@ -14,6 +14,7 @@
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/Support/CommandLine.h>
+#include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/WithColor.h>
@@ -23,6 +24,7 @@
 #include <cstdlib>
 #include <new>
 #include <cerrno>
+#include <map>
 #include <numeric>
 #include <set>
 
@@ -54,8 +56,18 @@ static cl::opt<unsigned> unwind("unwind",
                                 cl::desc("Loop iterations and recursion depth (default: "
                                          "unroll until the next iteration is unreachable)"),
                                 cl::init(0));
+static cl::opt<std::string> unwindSetName(
+    "unwindsetname", cl::value_desc("name:idx:nr,..."),
+    cl::desc("Unwind loop idx (from 0 in each function, as the unwinding assertions number "
+             "them) of function name nr times instead of --unwind; name may be clang's USR "
+             "(c:@F@name#)"));
+// --unwindsetname's bounds by function and loop number.
+static std::map<std::pair<std::string, unsigned>, unsigned> loopBounds;
 static cl::opt<bool> noUnwindingAssertions(
-    "no-unwinding-assertions", cl::desc("Assume the unwinding bound instead of checking it"));
+    "no-unwinding-assertions",
+    cl::desc("Assume loops and recursion end within the bound instead of checking it "
+             "(unsound: a violation past the bound is missed). Incremental BMC still uses "
+             "the unwinding assertions to pick the bound, as ESBMC does"));
 static cl::opt<bool> noSummarizeArrayLoops(
     "no-summarize-array-loops",
     cl::desc("Unroll the counting loops that only write a[i], check or count, instead of "
@@ -64,8 +76,8 @@ static cl::opt<bool> forceMallocSuccess("force-malloc-success",
                                         cl::desc("malloc never returns null"));
 static cl::opt<bool> ubPointerCheck(
     "ub-pointer-check",
-    cl::desc("Check writes into string literals and const objects, and frees (default on; "
-             "=false disables)"),
+    cl::desc("Check null dereferences, accesses to freed memory, writes into string literals "
+             "and const objects, and frees (default on; =false disables)"),
     cl::init(true));
 static cl::opt<bool> noAssertions("no-assertions", cl::desc("Do not check user assertions"));
 static cl::opt<std::string> errorLabel("error-label", cl::value_desc("label"),
@@ -83,6 +95,25 @@ static cl::opt<bool> ubAlignmentCheck(
     "ub-alignment-check", cl::desc("Check alignment of typed memory accesses"));
 static cl::opt<bool> ubUninitCheck(
     "ub-uninit-check", cl::desc("Check reads of uninitialised local values and memory"));
+static cl::opt<bool> ubSignedOverflowCheck(
+    "ub-signed-overflow-check",
+    cl::desc("Check the signed overflow traps compiled into the IR (default on; =false leaves "
+             "them out; vereda.py compiles them in for C)"),
+    cl::init(true));
+static cl::opt<bool> unsignedOverflowCheck(
+    "unsigned-overflow-check",
+    cl::desc("Check the unsigned overflow traps compiled into the IR (default on; =false leaves "
+             "them out; vereda.py compiles them in for C)"),
+    cl::init(true));
+static cl::opt<bool> ubShiftCheck(
+    "ub-shift-check",
+    cl::desc("Check the shift traps compiled into the IR (default on; =false leaves them out; "
+             "vereda.py compiles them in for C)"),
+    cl::init(true));
+static cl::opt<bool> overflowCheck(
+    "overflow-check",
+    cl::desc("Both overflow flags; of it and either one's own flag, the later decides"),
+    cl::init(true));
 static cl::opt<bool> memoryLeakCheck(
     "memory-leak-check", cl::desc("Check for memory leaks (not implemented)"));
 static cl::opt<bool> ubDataRaceCheck(
@@ -95,21 +126,31 @@ static cl::opt<bool> vlaSizeCheck(
     cl::init(true));
 static cl::opt<bool> incrementalBMC(
     "incremental-bmc",
-    cl::desc("Check bounds 1, 2, ... until the verdict does not depend on the bound"));
-static cl::opt<unsigned> maxKStep("max-k-step", cl::desc("Largest bound for --incremental-bmc"),
-                                  cl::init(50));
+    cl::desc("Check bounds 1, 2, ... until the verdict does not depend on the bound (the "
+             "default without --unwind)"));
+static cl::opt<bool> noIncrementalBMC(
+    "no-incremental-bmc",
+    cl::desc("Check one bound: unroll until the next iteration is unreachable, or to --unwind"));
+static cl::opt<unsigned> maxKStep("max-k-step",
+                                  cl::desc("Largest bound for incremental BMC (default 384)"),
+                                  cl::init(384));
 static cl::opt<bool> unlimitedKSteps("unlimited-k-steps",
-                                     cl::desc("No largest bound for --incremental-bmc: raise it "
-                                              "until a verdict or the time limit"));
-static cl::opt<unsigned> kStep("k-step", cl::desc("Raise the bound of --incremental-bmc by this"),
+                                     cl::desc("No largest bound for incremental BMC: raise it "
+                                              "until a verdict or the time limit; "
+                                              "--dump-smt-only still stops at --max-k-step"));
+static cl::opt<unsigned> kStep("k-step", cl::desc("Raise the bound of incremental BMC by this"),
                                cl::init(1));
 static cl::opt<bool> multiProperty("multi-property",
                                    cl::desc("Check every property instead of stopping at the "
                                             "first violation"));
 static cl::opt<bool> incrementalSolver(
     "incremental-solver",
-    cl::desc("Keep one incremental solver across checks (with bv-cnf-scope=permanent on Bitwuzla) "
-             "instead of fresh non-incremental solves"));
+    cl::desc("Keep one incremental solver across checks and bounds (with "
+             "bv-cnf-scope=permanent on Bitwuzla) instead of a fresh one per solving phase"));
+static cl::opt<bool> freshSolver(
+    "fresh-solver",
+    cl::desc("Force a fresh Bitwuzla instance before solving, including resumed "
+             "incremental-BMC bounds"));
 static cl::opt<bool> showLibraryStates(
     "show-library-states", cl::desc("Show Rust standard-library states in counterexamples"));
 static cl::opt<bool> fp2bv("fp2bv",
@@ -134,6 +175,12 @@ static cl::opt<Property> property(
                clEnumValN(Property::NoOverflow, "no-overflow", "a clang sanitizer check"),
                clEnumValN(Property::ValidFree, "valid-free",
                           "a free of a pointer no allocator returned, or already freed"),
+               clEnumValN(Property::ValidMemSafety, "valid-memsafety",
+                          "an invalid free, a null dereference or a dereference of a freed "
+                          "object; TRUE when none is found, though memtrack is not checked"),
+               clEnumValN(Property::ValidMemCleanup, "valid-memcleanup",
+                          "a heap object not freed where the program ends: at main's "
+                          "return, exit or _Exit"),
                clEnumValN(Property::Termination, "termination",
                           "every run ends: TRUE when SCEV bounds every loop and nothing "
                           "recurses, or when the bound unwinds every loop; never FALSE")),
@@ -221,6 +268,15 @@ static int finish(int code) {
 // a larger bound.
 static const int BoundTooSmall = -1;
 
+// Whether the sanitizer traps of a kind are checked: own, or both when
+// that came later; true unless the deciding flag is =false.
+static bool trapsChecked(const cl::opt<bool> &own, const cl::opt<bool> *both = nullptr) {
+  if (both && both->getNumOccurrences() &&
+      (!own.getNumOccurrences() || both->getPosition() > own.getPosition()))
+    return *both;
+  return own;
+}
+
 // The checks this run counts, each named after the flag that controls it,
 // for an [INFO] line that gives the verdict its scope. A property counts
 // only its own checks and the unwinding assertions (walker::counts). The
@@ -244,6 +300,10 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("pointer");
   if (property == Property::ValidFree)
     on.push_back("valid-free");
+  if (property == Property::ValidMemSafety)
+    on.push_back("valid-memsafety");
+  if (property == Property::ValidMemCleanup)
+    on.push_back("valid-memcleanup");
   if (all && ubDivByZeroCheck)
     on.push_back("div-by-zero");
   if (all && vlaSizeCheck)
@@ -295,8 +355,9 @@ struct BMCState {
 // exit code. Under --incremental-bmc, a failed unwinding or recursion
 // assertion is not a verdict but BoundTooSmall, with unwindsAt set to its
 // (checks.h); an unknown from the solver still ends the run, as in ESBMC.
-// When releaseModule is non-null (single-walk mode), the IR module is freed
-// right after the walk, before solving, to keep peak memory down.
+// When releaseModule is non-null, the IR module is freed right after the walk,
+// before solving, whenever no further walk or bound can run, to keep peak
+// memory down.
 // retained keeps a resumable prefix and its solver alive between bounds.
 static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModuleInfo *witnessInfo,
                std::unique_ptr<Module> *releaseModule = nullptr, unsigned *unwindsAt = nullptr,
@@ -318,6 +379,11 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     }
   }
   camada::SMTSolver &solver = *state->solver;
+  // Later solving phases need fresh instances to discard earlier properties.
+  // The first phase keeps marked walk-query state unless --fresh-solver asks
+  // to discard it (#452). Across incremental-BMC bounds, renewing is opt-in.
+  bool canRenew = solver.supports(camada::SolverFeature::Renew);
+  bool renewBeforeSolve = !incrementalSolver && (!incrementalBMC || freshSolver) && canRenew;
   progress((state->resumable() ? "Resuming " : "Walking ") + entry);
   vereda::util::Stopwatch walkTime;
   auto &terms = state->terms;
@@ -336,7 +402,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     auto &enc = *state->encoder;
     auto &memory = *state->memory;
     vereda::walker::Options walkOpts{bound,
-                                     !noUnwindingAssertions,
+                                     !noUnwindingAssertions || incrementalBMC,
                                      forceMallocSuccess,
                                      property,
                                      !incrementalBMC,
@@ -347,7 +413,9 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                      !noAssertions,
                                      multiProperty,
                                      checkUninit,
-                                     boundedLimit};
+                                     boundedLimit,
+                                     loopBounds};
+    walkOpts.pragmaBounds = !incrementalBMC;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
@@ -380,10 +448,28 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     solver.dump(formula);
     solver.pop();
     std::string name = incrementalBMC ? "formula-k" + std::to_string(bound) + ".smt2" : "formula.smt2";
-    if (!dump(name, [&](raw_ostream &os) { os << formula; }))
+    if (!dump(name, [&](raw_ostream &os) {
+          if (incrementalBMC)
+            os << "; bound " << bound << "\n";
+          os << formula;
+        }))
       return finish(ErrorExit);
-    if (dumpSMTOnly)
-      return finish(0);
+    if (dumpSMTOnly) {
+      // Without solving, incremental BMC goes on to the next bound until the
+      // walk finishes every loop, which leaves no unwinding check open. It
+      // skips only the bounds every open loop's known trip count rules out.
+      unsigned least = 0;
+      bool open = false;
+      for (const vereda::checks::Check &c : checks)
+        if (c.isUnwinding() && !terms.isFalse(c.violated)) {
+          least = open ? std::min(least, c.unwindsAt) : c.unwindsAt;
+          open = true;
+        }
+      if (!incrementalBMC || !open)
+        return finish(0);
+      *unwindsAt = least;
+      return BoundTooSmall;
+    }
   }
 
   if (!state->resumable())
@@ -392,19 +478,53 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   auto isAssertion = [](const vereda::checks::Check &c) {
     return !c.isUnwinding();
   };
-  bool hasNonConstAssert = false, hasNonConstUnwind = false;
+  bool hasNonConstAssert = false, hasNonConstUnwind = false, hasOpenUnwind = false;
   for (const vereda::checks::Check &c : checks) {
     if (terms.isFalse(c.violated))
       continue;
-    if (isAssertion(c))
+    if (isAssertion(c)) {
       hasNonConstAssert = true;
-    else if (!(incrementalBMC && terms.isTrue(c.violated)))
-      hasNonConstUnwind = true;
+    } else {
+      hasOpenUnwind = true;
+      if (!(incrementalBMC && terms.isTrue(c.violated)))
+        hasNonConstUnwind = true;
+    }
   }
-  bool useIncremental = incrementalSolver || state->resumable();
-  bool mayRewalk = !useIncremental && (multiProperty || (hasNonConstAssert && hasNonConstUnwind));
-  if (releaseModule && !mayRewalk)
-    releaseModule->reset();
+  // With no pending program checks, a known finite loop bound lets us
+  // extend the walk instead of solving just to decide whether to extend it.
+  // Only defer within the next doubled bound, and keep the last configured
+  // bound: its query may prove the cut unreachable.
+  if (incrementalBMC && !hasNonConstAssert && hasNonConstUnwind && !multiProperty) {
+    unsigned least = UINT_MAX;
+    bool bounded = true;
+    for (const vereda::checks::Check &c : checks) {
+      if (!c.isUnwinding() || terms.isFalse(c.violated))
+        continue;
+      if (c.unwindsAt <= bound) {
+        bounded = false;
+        break;
+      }
+      least = std::min(least, c.unwindsAt);
+    }
+    uint64_t next = uint64_t(bound) +
+                    ((uint64_t(least) - bound + kStep - 1) / kStep) * kStep;
+    if (bounded && least <= 2 * uint64_t(bound) &&
+        (unlimitedKSteps || next <= maxKStep)) {
+      info() << "Deferring unwinding-only solve until bound " << least << "\n";
+      *unwindsAt = least;
+      return BoundTooSmall;
+    }
+  }
+  bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
+  bool mayRewalk =
+      !useIncremental && !canRenew && (multiProperty || (hasNonConstAssert && hasNonConstUnwind));
+  // A resumable walk still points into the IR, and an open unwinding check may
+  // ask for a larger bound, which walks the IR again.
+  if (!state->resumable() && !mayRewalk) {
+    trace.releaseInternTables();
+    if (releaseModule && (!incrementalBMC || !hasOpenUnwind))
+      releaseModule->reset();
+  }
 
   progress("Solving with " + solver.getSolverNameAndVersion());
   vereda::util::Stopwatch solveTime;
@@ -418,8 +538,9 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                             << vereda::util::peakMemory() << ")";
     info() << msg << "\n";
   };
-  auto onViolated = [&](vereda::encode::Terms &curTerms, const vereda::checks::Checks &curChecks,
-                        const vereda::walker::Trace &curTrace, size_t idx) {
+  auto onViolated = [&](const vereda::checks::Checks &curChecks,
+                        const vereda::walker::Trace &curTrace, size_t idx,
+                        vereda::solver::Model &model) {
     const vereda::checks::Check &c = curChecks[idx];
     // Under --incremental-bmc an unwound loop asks for a larger bound;
     // it is not a bug to show.
@@ -428,9 +549,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     solvingTime();
     traced = true;
     progress("Building error trace");
-    // One reader for both, so the witness asks the solver for no value
-    // the counterexample has read.
-    vereda::solver::Model model(curTerms.solver(), curTerms);
+    // One reader per solver answer, shared by every check it violates and by
+    // the witness, so no value is asked of the solver twice.
     model.assumeTrue(c.violated);
     vereda::witness::printCounterexample(model, curTrace, curChecks, idx, outs(),
                                            showLibraryStates);
@@ -453,15 +573,22 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   };
   std::unique_ptr<BMCState> freshState;
   bool initialSolverUsed = false;
+  if (renewBeforeSolve)
+    terms.renew(/*force=*/freshSolver);
   vereda::solver::Verdict verdict =
       useIncremental
           ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC,
-                                   [&](const vereda::checks::Check &c) {
-                                     onViolated(terms, checks, trace, &c - checks.data());
+                                   [&](const vereda::checks::Check &c,
+                                       vereda::solver::Model &model) {
+                                     onViolated(checks, trace, &c - checks.data(), model);
                                    })
           : vereda::solver::decideNonIncremental(
                 terms, checks, multiProperty, incrementalBMC,
                 [&]() -> std::pair<vereda::encode::Terms *, const vereda::checks::Checks *> {
+                  if (canRenew) {
+                    terms.renew(/*force=*/true);
+                    return {&terms, &checks};
+                  }
                   freshState.reset();
                   Expected<camada::SMTSolverRef> created =
                       vereda::solver::create(solverKind, /*incremental=*/false);
@@ -475,7 +602,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                     return {nullptr, nullptr};
                   }
                   vereda::walker::Options rewalkOpts{bound,
-                                                     !noUnwindingAssertions,
+                                                     !noUnwindingAssertions || incrementalBMC,
                                                      forceMallocSuccess,
                                                      property,
                                                      /*showIterations=*/false,
@@ -486,7 +613,9 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                                      !noAssertions,
                                                      multiProperty,
                                                      checkUninit,
-                                                     boundedLimit};
+                                                     boundedLimit,
+                                                     loopBounds};
+                  rewalkOpts.pragmaBounds = !incrementalBMC;
                   if (Error e = vereda::walker::walk(fn, rewalkOpts, *freshState->encoder,
                                                      *freshState->memory, freshState->checks,
                                                      freshState->trace)) {
@@ -496,13 +625,14 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                   freshState->encoder.reset();
                   freshState->memory.reset();
                   freshState->terms.releaseWalkTables();
+                  freshState->trace.releaseInternTables();
                   return {&freshState->terms, &freshState->checks};
                 },
                 [&](vereda::encode::Terms &curTerms, const vereda::checks::Checks &curChecks,
-                    size_t idx) {
+                    size_t idx, vereda::solver::Model &model) {
                   const vereda::walker::Trace &curTrace =
                       (&curTerms == &terms) ? trace : freshState->trace;
-                  onViolated(curTerms, curChecks, curTrace, idx);
+                  onViolated(curChecks, curTrace, idx, model);
                 },
                 initialSolverUsed);
   if (!traced)
@@ -517,8 +647,13 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   if (incrementalBMC && verdict.check && !bug) {
     info() << "Bound " << bound << " too small: " << verdict.check->comment << "\n";
     *unwindsAt = verdict.check->unwindsAt;
-    if (!incrementalSolver && initialSolverUsed)
-      state.reset();
+    // The solver holds the last phase's query; a resumed walk needs it without.
+    if (initialSolverUsed) {
+      if (state->resumable())
+        terms.renew();
+      else
+        state.reset();
+    }
     return BoundTooSmall;
   }
 
@@ -557,14 +692,32 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     outs() << "\n";
     // A failed unwinding assertion is no violation of the property, nor any
     // failure of termination, which shows no non-termination.
+    auto deref = [&] {
+      vereda::checks::Property p = verdict.check->property;
+      return p == vereda::checks::Property::NullDereference ||
+             p == vereda::checks::Property::UseAfterFree ||
+             p == vereda::checks::Property::MemcpyBounds ||
+             p == vereda::checks::Property::MemsetBounds ||
+             p == vereda::checks::Property::MemcmpBounds ||
+             p == vereda::checks::Property::ArrayBounds ||
+             p == vereda::checks::Property::HeapArrayBounds ||
+             p == vereda::checks::Property::ObjectBounds ||
+             p == vereda::checks::Property::HeapObjectBounds ||
+             p == vereda::checks::Property::ExpiredPointer;
+    };
     svcomp(!bug || property == Property::Termination ? "UNKNOWN"
            : property == Property::UnreachCall ? "FALSE_REACH"
-           : property == Property::ValidFree   ? "FALSE_FREE"
-                                               : "FALSE_OVERFLOW");
+           : property == Property::ValidMemCleanup ? "FALSE_MEMCLEANUP"
+           : property == Property::ValidFree ||
+                   (property == Property::ValidMemSafety && !deref()) ? "FALSE_FREE"
+           : property == Property::ValidMemSafety ? "FALSE_DEREF"
+                                                  : "FALSE_OVERFLOW");
     return finish(1);
   }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
   outs() << "\n";
+  // valid-memsafety answers TRUE too, though memory tracking is not checked,
+  // so that a benchmark run shows the tasks whose violation Vereda misses.
   svcomp("TRUE");
   return finish(0);
 }
@@ -582,6 +735,10 @@ static int run(int argc, char **argv) {
       return ErrorExit;
     }
   }
+  if (freshSolver && incrementalSolver) {
+    errs() << "vereda: --fresh-solver conflicts with --incremental-solver\n";
+    return ErrorExit;
+  }
   if (noUnwindingAssertions && property == Property::Termination) {
     errs() << "vereda: --no-unwinding-assertions conflicts with --property termination\n";
     return ErrorExit;
@@ -590,9 +747,25 @@ static int run(int argc, char **argv) {
     errs() << "vereda: --no-assertions conflicts with --property unreach-call\n";
     return ErrorExit;
   }
-  if (!ubPointerCheck && property == Property::ValidFree) {
-    errs() << "vereda: --ub-pointer-check=false conflicts with --property valid-free\n";
+  if (!ubPointerCheck &&
+      (property == Property::ValidFree || property == Property::ValidMemSafety)) {
+    errs() << "vereda: --ub-pointer-check=false conflicts with --property "
+           << (property == Property::ValidFree ? "valid-free" : "valid-memsafety") << "\n";
     return ErrorExit;
+  }
+  SmallVector<StringRef, 4> sets;
+  StringRef(unwindSetName).split(sets, ',', -1, false);
+  for (StringRef set : sets) {
+    auto [rest, nr] = set.rsplit(':');
+    auto [name, idx] = rest.rsplit(':');
+    unsigned number, bound;
+    if (name.empty() || idx.getAsInteger(10, number) || nr.getAsInteger(10, bound)) {
+      errs() << "vereda: --unwindsetname: bad entry " << set << "\n";
+      return ErrorExit;
+    }
+    name = name.substr(name.rfind('@') + 1); // c:@F@name# or file.c@name
+    name.consume_back("#");
+    loopBounds[{name.str(), number}] = bound;
   }
   if (dumpDir.getNumOccurrences() && !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo) {
     errs() << argv[0] << ": --dump-dir needs a --dump-* flag\n";
@@ -606,13 +779,26 @@ static int run(int argc, char **argv) {
   LLVMContext ctx;
   // The library models sit next to the binary.
   std::string self = sys::fs::getMainExecutable(argv[0], reinterpret_cast<void *>(&printVersion));
+  // The sanitizer traps on IR input that a flag turned off.
+  std::set<std::string> unchecked;
+  if (!trapsChecked(ubSignedOverflowCheck, &overflowCheck))
+    unchecked.insert("signed-integer-overflow");
+  if (!trapsChecked(unsignedOverflowCheck, &overflowCheck))
+    unchecked.insert("unsigned-integer-overflow");
+  if (!trapsChecked(ubShiftCheck))
+    unchecked.insert("shift");
+  if (!ubDivByZeroCheck)
+    unchecked.insert("integer-divide-by-zero");
   Expected<std::unique_ptr<Module>> module =
       vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
                        ubCountZeroCheck && property == Property::All,
                        ubFloatCastOverflowCheck && property == Property::All,
                        ubAlignmentCheck && property == Property::All,
-                       ubUninitCheck && property == Property::All, errorLabel);
+                       ubUninitCheck && property == Property::All,
+                       ubPointerCheck && (property == Property::All ||
+                                          property == Property::ValidMemSafety),
+                       errorLabel, unchecked);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
@@ -621,6 +807,13 @@ static int run(int argc, char **argv) {
          << ((*module)->getDataLayout().isLittleEndian() ? "little" : "big") << "-endian "
          << (*module)->getTargetTriple().str() << "\n";
   info() << "IR preparation time: " << loadTime.elapsed() << "\n";
+  if (dumpIROnly) {
+    cl::Option *boundFlags[] = {&unwind, &maxKStep, &unlimitedKSteps, &kStep};
+    for (cl::Option *o : boundFlags)
+      if (o->getNumOccurrences())
+        vereda::util::warning("--" + o->ArgStr +
+                              " has no effect with --dump-ir-only, which exits before the walk");
+  }
   if (dumpIROnly || dumpIRToo) {
     if (!dump("ir.ll", [&](raw_ostream &os) { (*module)->print(os, nullptr); }))
       return ErrorExit;
@@ -656,11 +849,19 @@ static int run(int argc, char **argv) {
   const vereda::witness::WitnessModuleInfo *witnessInfoPtr =
       witnessInfo ? &*witnessInfo : nullptr;
 
+  if (incrementalBMC && noIncrementalBMC) {
+    errs() << argv[0] << ": --incremental-bmc conflicts with --no-incremental-bmc\n";
+    return ErrorExit;
+  }
+  // Explicit global or per-loop bounds select plain BMC by default.
+  if (!incrementalBMC.getNumOccurrences())
+    incrementalBMC = !noIncrementalBMC && !unwind.getNumOccurrences() && loopBounds.empty();
   if (!incrementalBMC) {
     cl::Option *boundFlags[] = {&maxKStep, &unlimitedKSteps, &kStep};
     for (cl::Option *o : boundFlags)
       if (o->getNumOccurrences()) {
-        errs() << argv[0] << ": --" << o->ArgStr << " needs --incremental-bmc\n";
+        errs() << argv[0] << ": --" << o->ArgStr
+               << " needs incremental BMC, which --no-incremental-bmc and --unwind turn off\n";
         return ErrorExit;
       }
     return bmc(*fn, unwind, witnessInfoPtr, &*module);
@@ -669,14 +870,15 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": --k-step must be at least 1\n";
     return ErrorExit;
   }
-  if (dumpSMTOnly) {
-    errs() << argv[0] << ": --dump-smt-only stops before the solver picks the bound; use --unwind\n";
-    return ErrorExit;
-  }
-  if (unwind || noUnwindingAssertions) {
+  if (unwind || !loopBounds.empty()) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
   }
+  // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
+  // loop that never finishes: it dumps a formula per bound until stopped.
+  if (dumpSMTOnly && unlimitedKSteps)
+    vereda::util::warning("--dump-smt-only with --unlimited-k-steps dumps a formula for every "
+                          "bound and does not stop on its own");
   // When bound k cuts a loop whose maximum trip count SCEV knows, the bounds
   // below the one that unwinds it only add iterations of that loop, and a bug
   // one of them finds, every larger bound finds too. Those bounds are skipped,
@@ -692,8 +894,13 @@ static int run(int argc, char **argv) {
     // Extend the prefix stopped at the cut loop or recursive call when the walk
     // kept one (see walker::Incremental); otherwise start afresh.
     progress("Checking bound k = " + std::to_string(k));
-    if (int r = bmc(*fn, k, witnessInfoPtr, nullptr, &unwindsAt, &retained); r != BoundTooSmall)
+    if (int r = bmc(*fn, k, witnessInfoPtr, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
+  }
+  if (dumpSMTOnly) {
+    info() << "Stopped at bound " << walked << " (--max-k-step " << maxKStep
+           << ") with loops still open\n";
+    return finish(0);
   }
   return finish(unknown("no verdict up to bound " + std::to_string(maxKStep)));
 }
@@ -704,10 +911,13 @@ int main(int argc, char **argv) {
   // and the next query runs on a solver left half updated and crashes.
   // operator new calls the new-handler, but Bitwuzla allocates its nodes with
   // calloc and throws std::bad_alloc itself (#384); mimalloc's error hook sees
-  // that failure first. The catch covers a std::bad_alloc that escapes the
-  // solver in a build with glibc's malloc; one thrown inside a solver check
-  // there still becomes an unknown answer.
+  // that failure first. In a build with glibc's malloc, the catch takes a
+  // std::bad_alloc that escapes the solver, and encode::checked throws again
+  // one that camada turned into an unknown answer (#399).
   std::set_new_handler(outOfMemory);
+  // LLVM's own allocation checks (report_bad_alloc_error) print "LLVM ERROR:
+  // out of memory" and abort unless a handler is installed (#480).
+  install_bad_alloc_error_handler([](void *, const char *, bool) { outOfMemory(); });
 #ifdef VEREDA_MIMALLOC
   mi_register_error([](int err, void *) {
     if (err == ENOMEM)
@@ -718,5 +928,7 @@ int main(int argc, char **argv) {
     return run(argc, argv);
   } catch (const std::bad_alloc &) {
     outOfMemory();
+  } catch (const vereda::Unsupported &e) { // a solver abort (solver::throwOnAbort)
+    return unknown(e.what());
   }
 }

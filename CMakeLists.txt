@@ -112,10 +112,15 @@ endif()
 # The C library models (models/*.c) as one bitcode file per pointer width,
 # next to the binary, already through the pass list ir runs; ir links in
 # the functions a program still calls after its own passes. -fno-builtin
-# keeps InstCombine from rewriting calls inside the models. No -g: without
+# keeps InstCombine from rewriting calls inside the models; -fno-math-errno
+# makes __builtin_sqrt, __builtin_fmod and the like the intrinsic or frem
+# the encoder computes, not a call to a library left without a body. No -g: without
 # debug records a model's assignments stay out of counterexamples, as
 # ESBMC's __ESBMC_HIDE label keeps its library's out (tests/vereda/
-# lib_hidden.c).
+# lib_hidden.c). -ffp-contract=off, as in vereda.py, keeps each a * b + c
+# two rounded operations, as fdlibm's error analysis assumes, not one fused
+# llvm.fmuladd. models/prelude.h, included first, keeps the models from
+# taking over the attributes glibc's prototypes give the real functions.
 file(GLOB model_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/models/*.c")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/models")
 foreach(bits 32 64)
@@ -124,11 +129,12 @@ foreach(bits 32 64)
     get_filename_component(name "${src}" NAME_WE)
     set(bc "${CMAKE_BINARY_DIR}/models/${name}-${bits}.bc")
     add_custom_command(OUTPUT "${bc}"
-      COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin
-              -fno-finite-loops -m${bits} "${src}" -o "${bc}.raw"
+      COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin -fno-math-errno
+              -fno-finite-loops -ffp-contract=off -m${bits}
+              -include "${CMAKE_SOURCE_DIR}/models/prelude.h" "${src}" -o "${bc}.raw"
       COMMAND "${LLVM_TOOLS_BINARY_DIR}/opt" "${bc}.raw" -o "${bc}"
               "-passes=function(mem2reg,sroa,instcombine<no-verify-fixpoint>,scalarizer<load-store;variable-insert-extract>,loop-simplify,lcssa)"
-      DEPENDS "${src}" VERBATIM)
+      DEPENDS "${src}" "${CMAKE_SOURCE_DIR}/models/prelude.h" VERBATIM)
     list(APPEND model_bcs "${bc}")
   endforeach()
   add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/models-${bits}.bc"

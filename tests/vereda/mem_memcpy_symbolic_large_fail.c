@@ -1,6 +1,7 @@
 // The known byte at 4000 is overwritten once the size passes it. A size
-// past the object is #29's bounds check, not tested here.
-// EXPECT: ^  FAILED       \[main\.assertion\.1\]  line 15  __VERIFIER_assert$
+// past the object is memop_bounds_*'s check (#463), off here.
+// RUN: --ub-pointer-check=false
+// EXPECT: ^  FAILED       \[main\.assertion\.1\]  line 16  __VERIFIER_assert$
 // EXPECT: ^VERIFICATION FAILED$
 #include <string.h>
 extern unsigned __VERIFIER_nondet_uint(void);

@@ -14,7 +14,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_9354_fputs_uaf_fail
-// RUN: -m64 --unwind 8
+// RUN: -m64
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: FAILED +\[strlen\.invalidated-dynamic-object\.[0-9]+\].*dereference failure: invalidated dynamic object
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$

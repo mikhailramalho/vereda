@@ -100,6 +100,15 @@ public:
 
   unsigned pointerBits() const { return ptrBits; }
   size_t objectCount() const { return objects.size(); }
+  // Snapshot of the object table for rolling back suffix-only allocations in
+  // incremental BMC when no layout, bases, or sizes constraints were emitted.
+  struct ObjectMark {
+    size_t objects = 0;
+    uint64_t reserved = 1;
+    bool endBounded = true;
+  };
+  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded}; }
+  void rollbackObjects(const ObjectMark &mark);
   const llvm::DataLayout &layout() const { return dl; }
   camada::SMTSortRef pointerSort();
   encode::Term null();
@@ -129,6 +138,8 @@ public:
   void allocateGlobals(const llvm::Module &m,
                        const std::function<bool(const llvm::GlobalValue *)> &exposed);
   encode::Term global(const llvm::GlobalValue *g) const;
+  // g's object, or no term for a function whose address is not taken.
+  encode::Term globalIfAny(const llvm::GlobalValue *g) const;
   // Writes every global's initialiser into st; valueOf encodes constants
   // that are pointers into other globals.
   void initialise(State &st, const llvm::Module &m,
@@ -238,7 +249,10 @@ public:
   // points into an object that reaches it; a pointer made from an integer
   // (an address, or bytes nothing wrote) is not followed. Each object
   // written may then hold a pointer to any exposed object it got a pointer
-  // into and to any object reached.
+  // into and to any object reached. An object reached is written only
+  // where some object reached holds a pointer to it, and a written object
+  // may point to it only there, as far as a stored pointer's provenance has
+  // at most MaxReachCondition nodes; past that, on every path (#505).
   void havocCall(State &st, llvm::ArrayRef<encode::Term> written,
                  llvm::ArrayRef<encode::Term> read, bool reach);
   // Where free(p) is undefined in st (C17 7.22.3.3p2), by ESBMC's reasons:
@@ -249,12 +263,34 @@ public:
     encode::Term integer, nonHeap, offset, dead;
   };
   InvalidFree invalidFree(const State &st, encode::Term p);
+  // Where p points into a heap object the path freed (st.dead); false where
+  // p is null, made from an integer, or into an object not from the heap.
+  encode::Term freed(const State &st, encode::Term p);
+  // Where some heap object that exists is not freed in st.
+  encode::Term leaked(const State &st);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
+  // Where p points into a local whose life ended (setLive); locals gets
+  // the locals it may point into.
+  encode::Term expired(const State &st, encode::Term p, std::vector<uint64_t> &locals);
+  // Starts or ends the life of the local p points into (llvm.lifetime).
+  void setLive(State &st, encode::Term p, bool live);
+  // Where an access of n bytes at p does not fit in the object p points
+  // into: never object 0 (null, or memory outside the program), an object
+  // fromAddress made, an unchecked one, or the exposed objects a pointer read
+  // from memory with no known provenance might be in. heap and scalar
+  // say whether every object checked is from the heap, and is no array (on
+  // the heap, an object of exactly n bytes when its size is constant).
+  encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
+  // Marks the object p starts as a scalar, for outOfBounds.
+  void setScalar(encode::Term p);
   // A pointer into the memory outside the program, for havoc.
   encode::Term outside() { return advance(null(), t.bv(1, ptrBits)); }
   static constexpr uint64_t MaxBytes = 1 << 20;
   static constexpr uint64_t MinSeparate = 1024;
+  // Nodes of a stored pointer's provenance up to which havocCall follows
+  // it only where it points to an object (#505).
+  static constexpr unsigned MaxReachCondition = 16;
 
 private:
   encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
@@ -293,12 +329,14 @@ private:
   encode::Term into(encode::Term obj, uint64_t o);
   void havocObject(State &st, uint64_t o, encode::Term prov);
   // For each object of st that may hold a pointer, the objects other than
-  // null it may point to: from its known bytes' provenance and the stores in
-  // the arrays that hold its bytes.
-  llvm::DenseMap<uint64_t, llvm::DenseSet<uint64_t>> pointers(const State &st);
-  // Moves the known bytes of object, or all known bytes, into the arrays.
-  void flush(State &st, std::optional<uint64_t> object = std::nullopt);
+  // null it may point to, each with where it does: from its known bytes'
+  // provenance and the stores in the arrays that hold its bytes.
+  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>> pointers(const State &st);
+  // Moves the known bytes of object into the arrays.
+  void flush(State &st, uint64_t object);
   void flushObject(State &st, uint64_t object);
+  // Evict objects in allocation order only until the known-byte cache fits.
+  void trimKnown(State &st);
   // Data-only reads may leave prov null; state updates and copies need both.
   State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true);
   // The byte at at from object's own arrays own, and those arrays with c
@@ -362,6 +400,10 @@ private:
     // The constant global or the function the object is, if either, which
     // the program may not write.
     const llvm::GlobalValue *constant = nullptr;
+    // Not an array (a scalar or a struct), which names its bounds failure as
+    // ESBMC does; and never bounds-checked: a global declared without a
+    // size, or one of the library models' own (their tables).
+    bool scalar = false, unchecked = false;
   };
 
   encode::Terms &t;
@@ -416,6 +458,7 @@ private:
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
   unsigned fresh = 0;
+  unsigned nextBase = 1;
   bool trackInit = false;
   encode::Term context;
   bool initialising = false;

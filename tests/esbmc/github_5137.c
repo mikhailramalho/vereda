@@ -35,7 +35,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_5137
 // Needs: --ub-data-race-check --context-bound 2
-// RUN: --ub-data-race-check --context-bound 2 --unwind 2
+// RUN: --ub-data-race-check --context-bound 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
 // Vereda: verdict none

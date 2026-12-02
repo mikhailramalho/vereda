@@ -18,8 +18,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/intrinsic_unroll_nested_true
-// RUN: --unwind 4
 // MODE: FUTURE
 // EXPECT: Applying #pragma unroll 11 to loop
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict FAILED
+// Vereda: verdict SUCCESSFUL

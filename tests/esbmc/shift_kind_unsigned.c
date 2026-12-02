@@ -13,5 +13,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/shift_kind_unsigned
-// RUN: --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

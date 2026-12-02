@@ -23,6 +23,3 @@ int main()
 // Imported from ESBMC regression/esbmc/github_133_flex_array_fail
 // EXPECT: ^  dereference failure: array bounds violated: heap object$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  dereference failure: array bounds violated: heap object$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

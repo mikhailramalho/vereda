@@ -13,6 +13,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_10891_byte_offset_oob_fail
 // EXPECT: ^  dereference failure: array bounds violated$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  dereference failure: array bounds violated$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

@@ -9,6 +9,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_2307_negative_offset_fail
 // EXPECT: ^  dereference failure: array bounds violated$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  dereference failure: array bounds violated$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

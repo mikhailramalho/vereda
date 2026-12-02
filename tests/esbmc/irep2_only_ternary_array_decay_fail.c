@@ -11,6 +11,3 @@ int main(int argc, char **argv)
 // Imported from ESBMC regression/esbmc/irep2_only_ternary_array_decay_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*array bounds violated.*$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

@@ -10,6 +10,3 @@ int main(int argc, char *argv[])
 // Imported from ESBMC regression/esbmc/github_2312_5
 // RUN: --solver z3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

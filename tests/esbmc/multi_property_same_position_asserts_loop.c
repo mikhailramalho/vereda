@@ -15,9 +15,9 @@ int main()
   return s;
 }
 // Imported from ESBMC regression/esbmc/multi_property_same_position_asserts_loop
-// RUN: --unwind 4 --multi-property
+// Needs: #pragma unroll as a loop bound under incremental BMC (ESBMC treats it as one; in C it is a hint)
+// RUN: --multi-property
 // EXPECT: ^\s+PASSED\s+\[main\.array-bounds-violated\.\d+\]\s+line\s+13\s+array bounds violated: array `a' upper bound \[\([^)]*\)i < 4\]$
 // EXPECT: ^\s+FAILED\s+\[main\.array-bounds-violated\.\d+\]\s+line\s+13\s+array bounds violated: array `a' upper bound \[\([^)]*\)j < 4\]$
-// Vereda: unmet EXPECT: ^\s+PASSED\s+\[main\.array-bounds-violated\.\d+\]\s+line\s+13\s+array bounds violated: array `a' upper bound \[\([^)]*\)i < 4\]$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

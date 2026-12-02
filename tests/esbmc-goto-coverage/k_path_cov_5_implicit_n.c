@@ -19,7 +19,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/k_path_cov_5_implicit_n
 // Needs: --k-path-coverage
-// RUN: --k-path-coverage --unwind 2 --no-unwinding-assertions
+// RUN: --k-path-coverage
 // MODE: FUTURE
 // EXPECT: ^k-Path Witnesses : 6$
 // EXPECT: ^Spanning Set : 4$

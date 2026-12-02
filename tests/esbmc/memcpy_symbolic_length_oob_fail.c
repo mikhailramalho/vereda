@@ -14,9 +14,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memcpy_symbolic_length_oob_fail
-// RUN: --unwind 20
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^ *FAILED .*memcpy length exceeds object bounds$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
