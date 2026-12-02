@@ -59,14 +59,16 @@ On `origin/main` (`56ef03da`, including #712):
 | Test | `origin/main` | `#703` (`linear` only) | `#703` + `shl->mul` + `build` lowering | Peak MB | Verdict |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `esbmc/11_cars` | 89.96 s | 30.76 s | **19.04 s** (x0.21) | 72 -> 72 | SUCCESSFUL |
-| `esbmc/32_floppy` | 72.25 s | 74.74 s | **74.98 s** (neutral) | 1488 -> 1480 | FAILED |
+| `esbmc/32_floppy` | 72.25 s | 74.74 s | **74.98 s** (+3.8% vs main) | 1488 -> 1480 | FAILED |
 
 Adding `shl -> mul` *without* lowering power-of-two products back to `mkBVShl`
 in `Terms::build` regressed both `11_cars` (`30.49 -> 57.91 s`) and
 `32_floppy` (`74.69 -> 92.67 s`, `1490 -> 1619 MB`); pairing it with
 `Terms::build(Op::Mul)` shift/negation lowering and `Terms::arithmetic`
-exclusion recovers #536's full `11_cars` speedup (`19.04 s`) with `32_floppy`
-flat.
+exclusion recovers #536's full `11_cars` speedup (`19.04 s`) while leaving
+`32_floppy` virtually unchanged from the `linear`-only commit (`74.74 ->
+74.98 s`, with nearly all of the +3.8% vs `main` coming from the earlier
+`linear` commit).
 
 Earlier measurement on `ca0e24d0` also checked
 `esbmc-nonz3/33_s3_srvr_blast_04` (171.88 -> 173.37 s) and

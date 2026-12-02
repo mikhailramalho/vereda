@@ -874,8 +874,9 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
 }
 
 // APInt caps the shift amount at the width, which matches SMT-LIB.
-// A shift by the width or more is 0 (SMT-LIB), and (x << c1) << c2 is
-// x << (c1 + c2) for amounts below the width (#708), looped.
+// A constant shift by the width or more is 0 (SMT-LIB), and one below the
+// width becomes x * 2^c so mul folds chains and linear sums share the product;
+// build hands the solver a shift again.
 Ref Terms::shl(const Ref &a, const Ref &b) {
   FOLD2(bv(ca->shl(*cb)))
   if (cb && cb->isZero()) return a;
@@ -885,7 +886,8 @@ Ref Terms::shl(const Ref &a, const Ref &b) {
   }
   return make({Op::Shl, a, b});
 }
-// As shl, to the right (#708).
+// A logical right shift by the width or more is 0 (SMT-LIB), and
+// (x >> c1) >> c2 is x >> (c1 + c2) for amounts below the width (#708), looped.
 Ref Terms::lshr(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
