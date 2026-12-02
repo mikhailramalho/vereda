@@ -634,20 +634,60 @@ Ref Terms::srem(const Ref &a, const Ref &b) {
 }
 
 // APInt caps the shift amount at the width, which matches SMT-LIB.
-Ref Terms::shl(const Ref &a, const Ref &b) {
-  FOLD2(bv(ca->shl(*cb)))
-  if (cb && cb->isZero()) return a;
-  return make({Op::Shl, a, b});
+// A shift by the width or more is 0 (SMT-LIB), and (x << c1) << c2 is
+// x << (c1 + c2) for amounts below the width (#708), looped.
+Ref Terms::shl(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(ca->shl(*cb)))
+    if (cb && cb->isZero()) return a;
+    if (!cb) return make({Op::Shl, a, b});
+    unsigned w = a.width();
+    if (cb->uge(w)) return bv(0, w);
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::Shl ? constant(n->b) : nullptr;
+    if (!c1 || c1->uge(w)) return make({Op::Shl, a, b});
+    b = bv(*c1 + *cb);
+    a = n->a;
+  }
 }
-Ref Terms::lshr(const Ref &a, const Ref &b) {
-  FOLD2(bv(ca->lshr(*cb)))
-  if (cb && cb->isZero()) return a;
-  return make({Op::LShr, a, b});
+// As shl, to the right (#708).
+Ref Terms::lshr(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(ca->lshr(*cb)))
+    if (cb && cb->isZero()) return a;
+    if (!cb) return make({Op::LShr, a, b});
+    unsigned w = a.width();
+    if (cb->uge(w)) return bv(0, w);
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::LShr ? constant(n->b) : nullptr;
+    if (!c1 || c1->uge(w)) return make({Op::LShr, a, b});
+    b = bv(*c1 + *cb);
+    a = n->a;
+  }
 }
-Ref Terms::ashr(const Ref &a, const Ref &b) {
-  FOLD2(bv(ca->ashr(*cb)))
-  if (cb && cb->isZero()) return a;
-  return make({Op::AShr, a, b});
+// A shift by width - 1 or more copies the sign bit into every bit, so it is
+// a shift by width - 1; (x >>s c1) >>s c2 is x >>s min(c1 + c2, width - 1)
+// (#708), looped.
+Ref Terms::ashr(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(ca->ashr(*cb)))
+    if (cb && cb->isZero()) return a;
+    if (!cb) return make({Op::AShr, a, b});
+    unsigned w = a.width();
+    if (cb->uge(w)) {
+      b = bv(w - 1, w);
+      continue;
+    }
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::AShr ? constant(n->b) : nullptr;
+    if (!c1 || c1->uge(w)) return make({Op::AShr, a, b});
+    APInt sum = *c1 + *cb;
+    b = sum.uge(w) ? bv(w - 1, w) : bv(sum);
+    a = n->a;
+  }
 }
 
 Ref Terms::bvand(const Ref &a0, const Ref &b0) {

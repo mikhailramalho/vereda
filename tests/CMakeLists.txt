@@ -118,6 +118,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-constant-chains-bitwise PRIVATE libvereda)
   add_test(NAME vereda/constant_chains_bitwise COMMAND vereda-constant-chains-bitwise)
   set_tests_properties(vereda/constant_chains_bitwise PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-shifts constant_chains_shifts.cpp)
+  target_link_libraries(vereda-constant-chains-shifts PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_shifts COMMAND vereda-constant-chains-shifts)
+  set_tests_properties(vereda/constant_chains_shifts PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/banner
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/banner.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
