@@ -12,6 +12,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/complex_08
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED
