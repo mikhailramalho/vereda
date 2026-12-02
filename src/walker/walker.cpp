@@ -1670,11 +1670,22 @@ private:
     return unsat;
   }
 
-  Term anyGuard(const SmallVectorImpl<Arrival> &arrivals) {
+  Term anyGuard(ArrayRef<Arrival> arrivals) {
     Term g = arrivals[0].guard;
     for (unsigned i = 1; i < arrivals.size(); ++i)
       g = t.lor(g, arrivals[i].guard);
     return g;
+  }
+
+  // Keep the last matching arrival, as the linear choice does, with a
+  // shallower floating-point value. Split guards retain arrival order.
+  Term balancedPhi(ArrayRef<Arrival> arrivals, const Term &guard, unsigned p) {
+    if (arrivals.size() == 1)
+      return arrivals[0].phiValues[p];
+    size_t mid = arrivals.size() / 2;
+    Term low = balancedPhi(arrivals.take_front(mid), guard, p);
+    Term high = balancedPhi(arrivals.drop_front(mid), guard, p);
+    return t.ite(t.past(anyGuard(arrivals.drop_front(mid)), guard), high, low);
   }
 
   memory::State merged(const SmallVectorImpl<Arrival> &arrivals, const Term &guard) {
@@ -1696,6 +1707,13 @@ private:
 
     unsigned p = 0;
     for (PHINode &phi : bb.phis()) {
+      // Small choices and bitvector joins retain their solver-friendly
+      // shape; balancing five or more FP arrivals helps larger choices.
+      if (phi.getType()->isFloatingPointTy() && arrivals.size() > 4) {
+        enc.bind(&phi, balancedPhi(arrivals, guard, p));
+        ++p;
+        continue;
+      }
       Term r = arrivals[0].phiValues[p];
       // Each arrival's guard past the block's, which holds wherever the
       // phi is read: the whole path guard would repeat in the value, and
