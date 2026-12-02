@@ -28,4 +28,22 @@
       <propertyfile>../../sv-benchmarks/c/properties/valid-memcleanup.prp</propertyfile>
     </tasks>
   </rundefinition>
+  <rundefinition name="no-overflow">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/no-overflow.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="termination">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/termination.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="no-data-race">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/no-data-race.prp</propertyfile>
+    </tasks>
+  </rundefinition>
 </benchmark>

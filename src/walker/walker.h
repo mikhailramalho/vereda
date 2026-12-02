@@ -23,6 +23,9 @@ enum class Property {
   // valid-memsafety, as far as Vereda checks it: an invalid free, a null
   // dereference, a dereference of a freed object.
   ValidMemSafety,
+  // valid-memcleanup: a heap object not freed where the program ends, at
+  // the entry function's return or at exit or _Exit.
+  ValidMemCleanup,
   // No failure: a path ends only by ending the run, and the unwinding and
   // recursion checks say whether the bound left some run unfinished.
   Termination,

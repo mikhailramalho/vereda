@@ -158,11 +158,11 @@ jobs:
           # History to walk back past docs-only commits to numbers on main.
           fetch-depth: 50
 
-      # LLVM 23 from apt.llvm.org (the image has 16 to 18). Configure finds it
-      # in /usr/lib/llvm-23 and downloads only camada; its libraries are
-      # plain objects, so links need no ThinLTO step.
-      # The step has hung for hours (twice on 2026-11-24); fail it instead.
-      - name: Install packages
+      # Only clang, for vereda.py, and gcc-multilib for -m32: the binaries
+      # are the packed ones of the regression job and of main's Tests run.
+      # Building base, when main has none, installs the rest. The step has
+      # hung for hours (twice on 2026-11-24); fail it instead.
+      - name: Install clang
         timeout-minutes: 20
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
@@ -171,7 +171,7 @@ jobs:
           # nothing here comes from it.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y ninja-build zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib clang-23 lld-23 llvm-23-dev libpolly-23-dev
+          sudo apt-get install -y --no-install-recommends clang-23 gcc-multilib
 
       - uses: actions/download-artifact@v4
         with:
@@ -182,18 +182,16 @@ jobs:
         with:
           name: vereda
 
-      # Head's binary is regression's. Configuring still finds LLVM, camada
-      # and mimalloc, for a base build and the benchmark, and writes the
-      # clang and rustc paths vereda.py finds next to a binary.
+      # Head's binary is regression's, beside the clang and rustc paths
+      # vereda.py reads, which configure would write.
       - name: Head
         run: |
-          cmake -S head -B head/build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
           tar -xf vereda.tar
+          mkdir -p head/build
           cp tool/* head/build/
-          llvm_dir=$(sed -n 's/^LLVM_DIR:PATH=//p' head/build/CMakeCache.txt)
-          echo "LLVM=${llvm_dir%/lib/cmake/llvm}" >> "$GITHUB_ENV"
-          sed -n 's/^camada_DIR:PATH=/CAMADA_DIR=/p' head/build/CMakeCache.txt >> "$GITHUB_ENV"
-          sed -n 's/^MIMALLOC_SOURCE_DIR:PATH=/MIMALLOC=/p' head/build/CMakeCache.txt >> "$GITHUB_ENV"
+          echo /usr/lib/llvm-23/bin/clang > head/build/clang-path.txt
+          command -v rustc > head/build/rustc-path.txt
+          echo "LLVM=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       # From the Tests run of the base commit's push to main, waiting up to 40
       # minutes for it if it is still running. A commit without a run is
@@ -235,15 +233,16 @@ jobs:
             break
           done
 
-      # Without main's binary: the same LLVM, camada, mimalloc, clang and lld
-      # as head, given explicitly, so a base from before configure found an
-      # installed LLVM builds the same; a base from before mimalloc ignores
-      # it. Stripped, as the packed binaries are.
+      # Without main's binary: base built as tests.yml builds it, with
+      # apt.llvm.org's LLVM 23, clang and lld, and its own camada and
+      # mimalloc. Stripped, as the packed binaries are.
       - name: Build base
         if: steps.base-stats.outputs.tool != 'true'
+        timeout-minutes: 60
         run: |
-          cmake -S base -B base/build -G Ninja \
-            -DLLVM_DIR=$LLVM/lib/cmake/llvm -Dcamada_DIR=$CAMADA_DIR -DMIMALLOC_SOURCE_DIR=$MIMALLOC \
+          sudo apt-get install -y ninja-build zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev lld-23 llvm-23-dev libpolly-23-dev
+          cmake -S base -B base/build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON \
+            -DLLVM_DIR=$LLVM/lib/cmake/llvm \
             -DCMAKE_C_COMPILER=$LLVM/bin/clang -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ \
             -DCMAKE_LINKER_TYPE=LLD -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=$LLVM/bin/ld.lld
           ninja -C base/build

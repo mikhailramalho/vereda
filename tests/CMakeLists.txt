@@ -134,6 +134,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-constant-chains-powers PRIVATE libvereda)
   add_test(NAME vereda/constant_chains_powers COMMAND vereda-constant-chains-powers)
   set_tests_properties(vereda/constant_chains_powers PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-commutative-sharing commutative_sharing.cpp)
+  target_link_libraries(vereda-commutative-sharing PRIVATE libvereda)
+  add_test(NAME vereda/commutative_sharing COMMAND vereda-commutative-sharing)
+  set_tests_properties(vereda/commutative_sharing PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/banner
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/banner.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")

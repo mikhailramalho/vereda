@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,7 @@ PROPERTIES = {
     # valid-memsafety's three checks: the binary answers FALSE_FREE or
     # FALSE_DEREF, and TRUE for no violation (memtrack is not checked).
     frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
+    "G valid-memcleanup": ("valid-memcleanup", []),
 }
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
 
@@ -120,7 +122,7 @@ def read_property(path):
     formula = next(iter(formulas)) if len(formulas) == 1 else formulas
     if formula not in PROPERTIES:
         fail(f"vereda.py: unsupported property in {path}; "
-             "supported: unreach-call, no-overflow, termination, valid-memsafety")
+             "supported: unreach-call, no-overflow, termination, valid-memsafety, valid-memcleanup")
     return (checks[0].group(1),) + PROPERTIES[formula]
 
 
@@ -441,7 +443,13 @@ def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        code = main()
+        # A binary a signal stopped (a crash) stops this the same way, so that
+        # BenchExec and the shell report the signal, not an exit code.
+        if code is not None and code < 0:
+            signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        sys.exit(code)
     except OSError as e:
         # A clang, llvm-link or binary that cannot be run, or an input that
         # cannot be read: an error, not the traceback's exit code 1 (FAILED).
