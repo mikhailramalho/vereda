@@ -1708,11 +1708,16 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
     }
     const Node *n = node(x);
     bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul || n->op == Op::Concat;
-    bool one = two || n->op == Op::Shl || n->op == Op::LShr || n->op == Op::Extract ||
-               n->op == Op::ZExt || n->op == Op::SExt;
+    bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
+    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv ||
+                    n->op == Op::URem) &&
+                   constant(n->b);
+    bool bvand = n->op == Op::BVAnd;
     bool ite = n->op == Op::Ite;
+    Ref k0 = ite ? n->b : (one || byConst || (bvand && constant(n->b))) ? n->a : Ref();
+    Ref k1 = ite ? n->c : (two || (bvand && constant(n->a))) ? n->b : Ref();
     size_t before = stack.size();
-    for (const Ref &k : {ite ? n->b : one ? n->a : Ref(), ite ? n->c : two ? n->b : Ref()})
+    for (const Ref &k : {k0, k1})
       if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
           !cache.count(k.id()))
         stack.push_back(k);
@@ -1776,9 +1781,38 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::LShr:
-    if (const APInt *c = constant(n.b); c && (a = get(n.a)))
-      r = right(*a, c->getLimitedValue(64));
+    if (const APInt *c = constant(n.b)) {
+      // Shift amount is below width because lshr folds larger ones (#712).
+      uint64_t by = c->getLimitedValue(width);
+      if ((a = get(n.a)))
+        r = right(*a, by);
+      else if (by > 0)
+        r = make(0, max >> by, 1);
+    }
     break;
+  case Op::UDiv:
+    if (const APInt *c = constant(n.b); c && !c->isZero()) {
+      uint64_t d = c->getZExtValue();
+      a = get(n.a);
+      r = a ? make(a->lo / d, a->hi / d, 1) : make(0, max / d, 1);
+    }
+    break;
+  case Op::URem:
+    if (const APInt *c = constant(n.b); c && !c->isZero()) {
+      uint64_t lim = c->getZExtValue() - 1;
+      a = get(n.a);
+      r = make(0, a ? std::min(a->hi, lim) : lim, 1);
+    }
+    break;
+  case Op::BVAnd: {
+    const APInt *ca = constant(n.a), *cb = constant(n.b);
+    if (ca || cb) {
+      uint64_t mask = (ca ? *ca : *cb).getZExtValue();
+      a = get(ca ? n.b : n.a);
+      r = make(0, a ? std::min(a->hi, mask) : mask, 1);
+    }
+    break;
+  }
   case Op::Extract:
     if ((a = get(n.a)))
       r = right(*a, n.y);
@@ -1839,10 +1873,14 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
     const Node *n = node(x);
     bool arith = n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
     bool ext = n && n->op == Op::SExt;
+    bool byConst = n &&
+                   (n->op == Op::Shl || n->op == Op::AShr || n->op == Op::SDiv ||
+                    n->op == Op::SRem) &&
+                   constant(n->b);
     bool ite = n && n->op == Op::Ite;
     size_t before = stack.size();
     for (const Ref &k :
-         {ite ? n->b : arith || ext ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
+         {ite ? n->b : arith || ext || byConst ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
     // Past the budget, an ite whose arms this query has not seen takes them
@@ -1876,6 +1914,50 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
         if (auto b = cache.lookup(n->b.id()))
           if (auto r = signedOp(n->op == Op::Add ? '+' : n->op == Op::Sub ? '-' : '*', *a, *b, w))
             meet(r->first, r->second);
+    if (byConst) {
+      const APInt *c = constant(n->b);
+      auto a = cache.lookup(n->a.id());
+      if (n->op == Op::Shl && a) {
+        // Shift amount is below w because shl folds larger ones (#712).
+        unsigned shift = static_cast<unsigned>(c->getZExtValue());
+        using S = __int128;
+        S slo = S(a->first) * (S(1) << shift);
+        S shi = S(a->second) * (S(1) << shift);
+        if (slo >= smin(w) && shi <= smax(w))
+          meet(int64_t(slo), int64_t(shi));
+      } else if (n->op == Op::AShr) {
+        if (a) {
+          unsigned shift = static_cast<unsigned>(c->getLimitedValue(w - 1));
+          meet(a->first >> shift, a->second >> shift);
+        }
+      } else if (n->op == Op::SDiv && !c->isZero()) {
+        if (a) {
+          int64_t d = c->getSExtValue();
+          if (!(d == -1 && a->first == smin(w))) {
+            int64_t dlo = a->first / d, dhi = a->second / d;
+            if (d < 0)
+              std::swap(dlo, dhi);
+            meet(dlo, dhi);
+          }
+        }
+      } else if (n->op == Op::SRem && !c->isZero()) {
+        using S = __int128;
+        S mag = S(c->getSExtValue());
+        if (mag < 0)
+          mag = -mag;
+        S lim = mag - 1;
+        S rlo = -lim, rhi = lim;
+        if (a) {
+          if (a->first >= 0)
+            rlo = 0, rhi = std::min<S>(a->second, lim);
+          else if (a->second <= 0)
+            rlo = std::max<S>(a->first, -lim), rhi = 0;
+          else
+            rlo = std::max<S>(a->first, -lim), rhi = std::min<S>(a->second, lim);
+        }
+        meet(int64_t(std::max<S>(rlo, smin(w))), int64_t(std::min<S>(rhi, smax(w))));
+      }
+    }
     if (ite) {
       auto a = cache.lookup(n->b.id()), b = cache.lookup(n->c.id());
       if (a && b)
@@ -2399,13 +2481,31 @@ Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {
 
 unsigned Terms::zeros(const Ref &e) {
   // The answer for x when it needs no walk: a constant's, 0 for anything
-  // but a sum or product, or the one kept.
+  // without a trailing-zero rule, or the one kept.
   auto get = [&](const Ref &x) -> std::optional<unsigned> {
     if (const APInt *c = constant(x))
       return c->countr_zero();
     const Node *n = node(x);
-    if (!n || (n->op != Op::Add && n->op != Op::Sub && n->op != Op::Mul))
+    if (!n)
       return 0;
+    switch (n->op) {
+    case Op::Add:
+    case Op::Sub:
+    case Op::Mul:
+    case Op::BVAnd:
+    case Op::BVOr:
+    case Op::BVXor:
+    case Op::ZExt:
+    case Op::SExt:
+    case Op::Ite:
+      break;
+    case Op::Shl:
+      if (!constant(n->b))
+        return 0;
+      break;
+    default:
+      return 0;
+    }
     if (auto it = zeroBits.find(x.id()); it != zeroBits.end())
       return it->second;
     return std::nullopt;
@@ -2420,15 +2520,47 @@ unsigned Terms::zeros(const Ref &e) {
       continue;
     }
     const Node *n = node(x);
-    std::optional<unsigned> a = get(n->a), b = get(n->b);
+    if (n->op == Op::Shl) {
+      // Shift amount is below x.width() because shl folds larger ones (#712).
+      const APInt *sh = constant(n->b);
+      std::optional<unsigned> a = get(n->a);
+      if (!a) {
+        stack.push_back(n->a);
+        continue;
+      }
+      stack.pop_back();
+      zeroBits[x.id()] = static_cast<unsigned>(
+          std::min<uint64_t>(static_cast<uint64_t>(*a) + sh->getZExtValue(), x.width()));
+      continue;
+    }
+    if (n->op == Op::ZExt || n->op == Op::SExt) {
+      std::optional<unsigned> a = get(n->a);
+      if (!a) {
+        stack.push_back(n->a);
+        continue;
+      }
+      stack.pop_back();
+      zeroBits[x.id()] = *a == n->a.width() ? x.width() : *a;
+      continue;
+    }
+    const Ref &lhs = n->op == Op::Ite ? n->b : n->a;
+    const Ref &rhs = n->op == Op::Ite ? n->c : n->b;
+    std::optional<unsigned> a = get(lhs), b = get(rhs);
     if (!a)
-      stack.push_back(n->a);
+      stack.push_back(lhs);
     if (!b)
-      stack.push_back(n->b);
+      stack.push_back(rhs);
     if (!a || !b)
       continue;
     stack.pop_back();
-    zeroBits[x.id()] = n->op == Op::Mul ? std::min(*a + *b, x.width()) : std::min(*a, *b);
+    unsigned res = 0;
+    if (n->op == Op::Mul)
+      res = std::min(*a + *b, x.width());
+    else if (n->op == Op::BVAnd)
+      res = std::max(*a, *b);
+    else
+      res = std::min(*a, *b);
+    zeroBits[x.id()] = res;
   }
   return *get(e);
 }
