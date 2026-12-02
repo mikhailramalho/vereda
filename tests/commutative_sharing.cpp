@@ -32,6 +32,19 @@ int main() {
   assert(t.bvor(x, y) == t.bvor(y, x));
   assert(t.bvxor(x, y) == t.bvxor(y, x));
 
+  // Putting a lone constant on the right preserves udiv/urem's (x * c) / c folds
+  // even when c * x is built first.
+  Term bx = t.symbol("bx", bv32);
+  t.bound(bx, 100);
+  Term m4 = t.mul(t.bv(4, 32), bx);
+  assert(t.mul(bx, t.bv(4, 32)) == m4);
+  assert(t.udiv(t.mul(bx, t.bv(4, 32)), t.bv(4, 32)) == bx);
+  assert(t.urem(t.mul(bx, t.bv(4, 32)), t.bv(4, 32)) == t.bv(0, 32));
+  Term m3 = t.mul(t.bv(3, 32), bx);
+  assert(t.mul(bx, t.bv(3, 32)) == m3);
+  assert(t.udiv(t.mul(bx, t.bv(3, 32)), t.bv(3, 32)) == bx);
+  assert(t.urem(t.mul(bx, t.bv(3, 32)), t.bv(3, 32)) == t.bv(0, 32));
+
   // Commutative comparisons, Boolean xor, and overflow predicates.
   Term eqXY = t.eq(x, y);
   assert(t.eq(y, x) == eqXY);

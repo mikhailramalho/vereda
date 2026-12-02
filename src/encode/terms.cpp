@@ -462,7 +462,7 @@ Ref Terms::add(const Ref &a, const Ref &b) {
     return r;
   if (cb && cb->isZero()) return a;
   if (ca && ca->isZero()) return b;
-  return makeComm(Op::Add, a, b);
+  return ca ? makeComm(Op::Add, b, a) : makeComm(Op::Add, a, b);
 }
 
 Ref Terms::sub(const Ref &a, const Ref &b) {
@@ -584,7 +584,7 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
     if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
-      return makeComm(Op::Mul, a, b);
+      return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
   }
 }
 
