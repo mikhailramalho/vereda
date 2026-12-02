@@ -14,6 +14,4 @@ int main(int argc, char *argv[])
 }
 // Imported from ESBMC regression/cstd/scanf_float_bug
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
-// MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict SUCCESSFUL
