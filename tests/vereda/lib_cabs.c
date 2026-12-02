@@ -4,6 +4,13 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <complex.h>
 #include <math.h>
+// Older glibc (2.39 on CI's Ubuntu 24.04) defines CMPLX for GCC 4.7 or later
+// only, and clang says it is GCC 4.2: these are glibc's definitions.
+#ifndef CMPLX
+#define CMPLX(x, y) __builtin_complex((double)(x), (double)(y))
+#define CMPLXF(x, y) __builtin_complex((float)(x), (float)(y))
+#define CMPLXL(x, y) __builtin_complex((long double)(x), (long double)(y))
+#endif
 extern void __VERIFIER_assert(int);
 
 int main(void) {
