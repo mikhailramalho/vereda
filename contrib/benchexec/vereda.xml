@@ -10,6 +10,10 @@
 <benchmark tool="vereda" timelimit="60 s" memlimit="6 GB" cpuCores="2">
   <option name="--clang">/usr/lib/llvm-23/bin/clang</option>
   <option name="--incremental-bmc"/>
+  <!-- Why a run has no verdict (the tool-info module's reason). -->
+  <columns>
+    <column title="reason">reason</column>
+  </columns>
   <rundefinition name="unreach-call">
     <tasks>
       <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
@@ -26,6 +30,24 @@
     <tasks>
       <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
       <propertyfile>../../sv-benchmarks/c/properties/valid-memcleanup.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="no-overflow">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/no-overflow.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="termination">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/termination.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="no-data-race">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/no-data-race.prp</propertyfile>
     </tasks>
   </rundefinition>
 </benchmark>

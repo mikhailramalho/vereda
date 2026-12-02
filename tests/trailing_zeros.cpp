@@ -28,6 +28,82 @@ int main() {
     e = t.add(e, e);
   assert(t.extract(e, 2, 0) == t.bv(0, 3));
 
+  // Constant left shifts contribute trailing zero bits (#705).
+  Term z = t.symbol("z", word), k = t.symbol("k", word);
+  Term s3 = t.shl(z, t.bv(3, 64));
+  assert(t.extract(s3, 2, 0) == t.bv(0, 3));
+  assert(t.extract(s3, 3, 0) != t.bv(0, 4));
+  Term s5 = t.shl(t.mul(z, t.bv(4, 64)), t.bv(3, 64));
+  assert(t.extract(s5, 4, 0) == t.bv(0, 5));
+  assert(t.extract(s5, 5, 0) != t.bv(0, 6));
+  Term sOver = t.shl(z, t.bv(64, 64));
+  assert(t.extract(sOver, 62, 0) == t.bv(0, 63));
+  assert(t.extract(sOver, 63, 63) == t.bv(0, 1));
+  assert(t.extract(t.shl(z, k), 0, 0) != t.bv(0, 1));
+
+  // Bitwise ops, extensions, and choices propagate trailing zeros.
+  Term masked = t.bvand(z, t.bv(~int64_t(7), 64));
+  assert(t.extract(masked, 2, 0) == t.bv(0, 3));
+  assert(t.extract(masked, 3, 0) != t.bv(0, 4));
+  Term ored = t.bvor(s3, t.bv(16, 64));
+  assert(t.extract(ored, 2, 0) == t.bv(0, 3));
+  assert(t.extract(ored, 3, 0) != t.bv(0, 4));
+  Term xored = t.bvxor(s3, t.bv(16, 64));
+  assert(t.extract(xored, 2, 0) == t.bv(0, 3));
+  assert(t.extract(xored, 3, 0) != t.bv(0, 4));
+  Term narrow = t.shl(t.symbol("n32", (*solver)->mkBVSort(32)), t.bv(2, 32));
+  assert(t.extract(t.zext(narrow, 32), 1, 0) == t.bv(0, 2));
+  assert(t.extract(t.sext(narrow, 32), 1, 0) == t.bv(0, 2));
+  Term cond = t.symbol("aligned_c", (*solver)->mkBoolSort());
+  Term chosen = t.ite(cond, s3, masked);
+  assert(t.extract(chosen, 2, 0) == t.bv(0, 3));
+  assert(t.extract(chosen, 3, 0) != t.bv(0, 4));
+
+  // Solver soundness check: for every trailing-zero rule and spread of
+  // constants (including 0, 1, -1/all-ones, INT64_MIN, width-1, width),
+  // Bitwuzla must not find any input with fewer trailing zero bits than
+  // Terms::zeros inferred.
+  auto checkZerosSound = [&](Term expr) {
+    unsigned w = expr.width();
+    unsigned inferred = 0;
+    for (unsigned k = 1; k < w; ++k)
+      if (t.extract(expr, k - 1, 0) == t.bv(0, k))
+        inferred = k;
+    if (inferred == w - 1 && t.extract(expr, w - 1, w - 1) == t.bv(0, 1))
+      inferred = w;
+    if (inferred == 0)
+      return;
+    auto low = (*solver)->mkBVExtract(inferred - 1, 0, t.solverTerm(expr));
+    auto zero = (*solver)->mkBVFromDec(0, (*solver)->mkBVSort(inferred));
+    assert((*solver)->checkSatAssuming({(*solver)->mkNot((*solver)->mkEqual(low, zero))}) ==
+           camada::CheckResult::UNSAT);
+  };
+
+  for (unsigned w : {8u, 32u, 64u}) {
+    auto sort = (*solver)->mkBVSort(w);
+    Term a = t.symbol("za_" + std::to_string(w), sort);
+    Term b = t.symbol("zb_" + std::to_string(w), sort);
+    llvm::APInt minS = llvm::APInt::getSignedMinValue(w);
+    llvm::APInt allOnes = llvm::APInt::getAllOnes(w);
+    llvm::APInt mask8 = ~llvm::APInt(w, 7);
+    std::vector<llvm::APInt> consts{
+        llvm::APInt(w, 0), llvm::APInt(w, 1), llvm::APInt(w, 2), llvm::APInt(w, 3),
+        llvm::APInt(w, w - 1), llvm::APInt(w, w), llvm::APInt(w, w + 5),
+        minS, allOnes, mask8};
+    for (const llvm::APInt &c : consts) {
+      Term kc = t.bv(c);
+      checkZerosSound(t.shl(a, kc));
+      checkZerosSound(t.bvand(a, kc));
+      checkZerosSound(t.bvand(kc, a));
+      checkZerosSound(t.bvor(t.shl(a, t.bv(3, w)), kc));
+      checkZerosSound(t.bvxor(t.shl(a, t.bv(3, w)), kc));
+      checkZerosSound(t.ite(cond, t.shl(a, kc), t.bvand(b, kc)));
+      if (w < 64) {
+        checkZerosSound(t.zext(t.shl(a, kc), 64 - w));
+        checkZerosSound(t.sext(t.shl(a, kc), 64 - w));
+      }
+    }
+  }
   // Local constant folding on (x +/- c1) +/- c2 preserves x verbatim and
   // exposes combined trailing zero bits (#704).
   Term x = t.symbol("p", word), y = t.symbol("q", word);
