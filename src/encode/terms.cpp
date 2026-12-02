@@ -618,8 +618,12 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
         return n->a;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::UDiv ? constant(n->b) : nullptr;
-    if (!cb || cb->isZero() || !c1 || c1->isZero())
+    if (!cb || cb->isZero() || !c1 || c1->isZero()) {
+      // x / 2^k is x >> k (#708).
+      if (cb && cb->isPowerOf2())
+        return lshr(a, bv(cb->logBase2(), a.width()));
       return make({Op::UDiv, a, b});
+    }
     bool wraps = false;
     APInt product = c1->umul_ov(*cb, wraps);
     if (wraps)
@@ -663,8 +667,14 @@ Ref Terms::urem(const Ref &a0, const Ref &b0) {
         return bv(0, a.width());
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::URem ? constant(n->b) : nullptr;
-    if (!cb || cb->isZero() || !c1 || c1->isZero() || !c1->urem(*cb).isZero())
+    if (!cb || cb->isZero() || !c1 || c1->isZero() || !c1->urem(*cb).isZero()) {
+      // x % 2^k is the low k bits of x, zero-extended (#708).
+      if (cb && cb->isPowerOf2()) {
+        unsigned k = cb->logBase2();
+        return zext(extract(a, k - 1, 0), a.width() - k);
+      }
       return make({Op::URem, a, b});
+    }
     a = n->a;
   }
 }
@@ -752,8 +762,14 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
     if (cb && cb->isAllOnes()) return a;
     if (ca && ca->isAllOnes()) return b;
     if (a == b) return a;
-    if (!regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
-      return make({Op::BVAnd, a, b});
+    if (regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
+      continue;
+    // x & (2^k - 1) is the low k bits of x, zero-extended (#708).
+    if (const APInt *mask = ca ? ca : cb; mask && mask->isMask()) {
+      unsigned k = mask->countr_one();
+      return zext(extract(ca ? b : a, k - 1, 0), a.width() - k);
+    }
+    return make({Op::BVAnd, a, b});
   }
 }
 Ref Terms::bvor(const Ref &a0, const Ref &b0) {
