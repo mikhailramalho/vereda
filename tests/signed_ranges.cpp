@@ -309,6 +309,129 @@ int main() {
     Term udiv2 = t.udiv(sym32, t.bv(2, 32));
     assert(t.isTrue(t.ule(udiv2, t.bv(0x7fffffffu, 32))));
     assert(!t.isTrue(t.ule(udiv2, t.bv(0x7ffffffeu, 32))));
+
+    // Solver soundness check for every new signed and unsigned range rule
+    // across widths 8, 32, 64 and tricky constants (0, 1, 2, 3, 7, -1,
+    // INT_MIN/INT64_MIN, all-ones, w-1, w, w+5).
+    auto sminW = [](unsigned w) -> int64_t {
+      return w == 64 ? INT64_MIN : -(int64_t(1) << (w - 1));
+    };
+    auto smaxW = [](unsigned w) -> int64_t {
+      return w == 64 ? INT64_MAX : (int64_t(1) << (w - 1)) - 1;
+    };
+    auto umaxW = [](unsigned w) -> uint64_t {
+      return w == 64 ? ~uint64_t(0) : (uint64_t(1) << w) - 1;
+    };
+    auto checkSignedSound = [&](Term expr, Term sym, Terms::Known kn,
+                                int64_t symLo, int64_t symHi, unsigned w) {
+      // Binary-search the exact tightest [lo, hi] that srange/decide proves.
+      auto provesHi = [&](int64_t bound) {
+        Term c = t.sle(expr, t.bv(bound, w));
+        return t.isTrue(c) || t.decide(c, kn) == 1;
+      };
+      auto provesLo = [&](int64_t bound) {
+        Term c = t.sle(t.bv(bound, w), expr);
+        return t.isTrue(c) || t.decide(c, kn) == 1;
+      };
+      __int128 loL = sminW(w), loR = smaxW(w);
+      while (loL < loR) {
+        __int128 mid = loL + (loR - loL + 1) / 2;
+        if (provesLo(int64_t(mid)))
+          loL = mid;
+        else
+          loR = mid - 1;
+      }
+      __int128 hiL = sminW(w), hiR = smaxW(w);
+      while (hiL < hiR) {
+        __int128 mid = hiL + (hiR - hiL) / 2;
+        if (provesHi(int64_t(mid)))
+          hiR = mid;
+        else
+          hiL = mid + 1;
+      }
+      int64_t infLo = int64_t(loL), infHi = int64_t(hiR);
+      assert(infLo <= infHi);
+      auto sort = (*solver)->mkBVSort(w);
+      auto sSym = t.solverTerm(sym), sExpr = t.solverTerm(expr);
+      auto inDom = (*solver)->mkAnd(
+          (*solver)->mkBVSle((*solver)->mkBVFromDec(symLo, sort), sSym),
+          (*solver)->mkBVSle(sSym, (*solver)->mkBVFromDec(symHi, sort)));
+      auto outside = (*solver)->mkOr(
+          (*solver)->mkBVSlt(sExpr, (*solver)->mkBVFromDec(infLo, sort)),
+          (*solver)->mkBVSlt((*solver)->mkBVFromDec(infHi, sort), sExpr));
+      assert((*solver)->checkSatAssuming({inDom, outside}) == camada::CheckResult::UNSAT);
+    };
+    auto checkUnsignedSound = [&](Term expr, Term sym, Terms::Known kn,
+                                  uint64_t symLo, uint64_t symHi, unsigned w) {
+      auto r = t.range(expr, kn);
+      if (!r)
+        return;
+      assert(r->lo <= r->hi);
+      auto sort = (*solver)->mkBVSort(w);
+      auto sSym = t.solverTerm(sym), sExpr = t.solverTerm(expr);
+      auto inDom = (*solver)->mkAnd(
+          (*solver)->mkBVUle((*solver)->mkBVFromDec(symLo, sort), sSym),
+          (*solver)->mkBVUle(sSym, (*solver)->mkBVFromDec(symHi, sort)));
+      auto outside = (*solver)->mkOr(
+          (*solver)->mkBVUlt(sExpr, (*solver)->mkBVFromDec(r->lo, sort)),
+          (*solver)->mkBVUlt((*solver)->mkBVFromDec(r->hi, sort), sExpr));
+      assert((*solver)->checkSatAssuming({inDom, outside}) == camada::CheckResult::UNSAT);
+    };
+
+    for (unsigned w : {8u, 32u, 64u}) {
+      auto sort = (*solver)->mkBVSort(w);
+      Term sym = t.symbol("sound_" + std::to_string(w), sort);
+      std::vector<std::pair<int64_t, int64_t>> sIntervals{
+          {sminW(w), smaxW(w)},
+          {sminW(w), sminW(w) + 5},
+          {-16, 15},
+          {-1, 0},
+          {0, 1},
+          {0, 50},
+          {-50, 0},
+      };
+      std::vector<llvm::APInt> consts{
+          llvm::APInt(w, 0), llvm::APInt(w, 1), llvm::APInt(w, 2), llvm::APInt(w, 3),
+          llvm::APInt(w, 7), llvm::APInt(w, w - 1), llvm::APInt(w, w), llvm::APInt(w, w + 5),
+          llvm::APInt::getSignedMinValue(w), llvm::APInt::getAllOnes(w)};
+      for (auto [ilo, ihi] : sIntervals) {
+        auto kn = [&](const Term &x) -> std::optional<Terms::Bounds> {
+          if (x == sym)
+            return Terms::Bounds{0, umaxW(w), ilo, ihi};
+          return std::nullopt;
+        };
+        for (const llvm::APInt &c : consts) {
+          Term kc = t.bv(c);
+          checkSignedSound(t.shl(sym, kc), sym, kn, ilo, ihi, w);
+          checkSignedSound(t.ashr(sym, kc), sym, kn, ilo, ihi, w);
+          if (!c.isZero()) {
+            checkSignedSound(t.sdiv(sym, kc), sym, kn, ilo, ihi, w);
+            checkSignedSound(t.srem(sym, kc), sym, kn, ilo, ihi, w);
+          }
+        }
+      }
+      std::vector<std::pair<uint64_t, uint64_t>> uIntervals{
+          {0, umaxW(w)},
+          {0, 50},
+          {10, 100},
+      };
+      for (auto [ulo, uhi] : uIntervals) {
+        auto kn = [&](const Term &x) -> std::optional<Terms::Bounds> {
+          if (x == sym)
+            return Terms::Bounds{ulo, uhi, sminW(w), smaxW(w)};
+          return std::nullopt;
+        };
+        for (const llvm::APInt &c : consts) {
+          Term kc = t.bv(c);
+          checkUnsignedSound(t.bvand(sym, kc), sym, kn, ulo, uhi, w);
+          checkUnsignedSound(t.bvand(kc, sym), sym, kn, ulo, uhi, w);
+          if (!c.isZero()) {
+            checkUnsignedSound(t.udiv(sym, kc), sym, kn, ulo, uhi, w);
+            checkUnsignedSound(t.urem(sym, kc), sym, kn, ulo, uhi, w);
+          }
+        }
+      }
+    }
   }
   return 0;
 }

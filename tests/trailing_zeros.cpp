@@ -58,5 +58,51 @@ int main() {
   Term chosen = t.ite(cond, s3, masked);
   assert(t.extract(chosen, 2, 0) == t.bv(0, 3));
   assert(t.extract(chosen, 3, 0) != t.bv(0, 4));
+
+  // Solver soundness check: for every trailing-zero rule and spread of
+  // constants (including 0, 1, -1/all-ones, INT64_MIN, width-1, width),
+  // Bitwuzla must not find any input with fewer trailing zero bits than
+  // Terms::zeros inferred.
+  auto checkZerosSound = [&](Term expr) {
+    unsigned w = expr.width();
+    unsigned inferred = 0;
+    for (unsigned k = 1; k < w; ++k)
+      if (t.extract(expr, k - 1, 0) == t.bv(0, k))
+        inferred = k;
+    if (inferred == w - 1 && t.extract(expr, w - 1, w - 1) == t.bv(0, 1))
+      inferred = w;
+    if (inferred == 0)
+      return;
+    auto low = (*solver)->mkBVExtract(inferred - 1, 0, t.solverTerm(expr));
+    auto zero = (*solver)->mkBVFromDec(0, (*solver)->mkBVSort(inferred));
+    assert((*solver)->checkSatAssuming({(*solver)->mkNot((*solver)->mkEqual(low, zero))}) ==
+           camada::CheckResult::UNSAT);
+  };
+
+  for (unsigned w : {8u, 32u, 64u}) {
+    auto sort = (*solver)->mkBVSort(w);
+    Term a = t.symbol("za_" + std::to_string(w), sort);
+    Term b = t.symbol("zb_" + std::to_string(w), sort);
+    llvm::APInt minS = llvm::APInt::getSignedMinValue(w);
+    llvm::APInt allOnes = llvm::APInt::getAllOnes(w);
+    llvm::APInt mask8 = ~llvm::APInt(w, 7);
+    std::vector<llvm::APInt> consts{
+        llvm::APInt(w, 0), llvm::APInt(w, 1), llvm::APInt(w, 2), llvm::APInt(w, 3),
+        llvm::APInt(w, w - 1), llvm::APInt(w, w), llvm::APInt(w, w + 5),
+        minS, allOnes, mask8};
+    for (const llvm::APInt &c : consts) {
+      Term kc = t.bv(c);
+      checkZerosSound(t.shl(a, kc));
+      checkZerosSound(t.bvand(a, kc));
+      checkZerosSound(t.bvand(kc, a));
+      checkZerosSound(t.bvor(t.shl(a, t.bv(3, w)), kc));
+      checkZerosSound(t.bvxor(t.shl(a, t.bv(3, w)), kc));
+      checkZerosSound(t.ite(cond, t.shl(a, kc), t.bvand(b, kc)));
+      if (w < 64) {
+        checkZerosSound(t.zext(t.shl(a, kc), 64 - w));
+        checkZerosSound(t.sext(t.shl(a, kc), 64 - w));
+      }
+    }
+  }
   return 0;
 }
