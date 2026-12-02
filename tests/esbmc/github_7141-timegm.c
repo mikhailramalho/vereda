@@ -25,6 +25,3 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_7141-timegm
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -417,6 +417,11 @@ private:
   camada::SMTExprRef build(const Node &n);
   // n's operation applied to other operands.
   Ref rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c);
+  // For a op c2 (or c2 op a) with a = x op c1 (or c1 op x), for an
+  // associative and commutative op: a becomes x and b becomes c1 op c2, by
+  // combine; false, changing nothing, for any other shape (#708).
+  bool regroup(Op op, Ref &a, Ref &b,
+               llvm::function_ref<llvm::APInt(const llvm::APInt &, const llvm::APInt &)> combine);
   // Merge equal or opposite symbolic summands in linear sums (#696).
   static constexpr unsigned MaxLinearOperands = 16;
   Ref linear(llvm::SmallVector<std::pair<Ref, llvm::APInt>, 2> work,
