@@ -119,7 +119,8 @@ endif()
 # ESBMC's __ESBMC_HIDE label keeps its library's out (tests/vereda/
 # lib_hidden.c). -ffp-contract=off, as in vereda.py, keeps each a * b + c
 # two rounded operations, as fdlibm's error analysis assumes, not one fused
-# llvm.fmuladd.
+# llvm.fmuladd. models/prelude.h, included first, keeps the models from
+# taking over the attributes glibc's prototypes give the real functions.
 file(GLOB model_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/models/*.c")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/models")
 foreach(bits 32 64)
@@ -129,10 +130,11 @@ foreach(bits 32 64)
     set(bc "${CMAKE_BINARY_DIR}/models/${name}-${bits}.bc")
     add_custom_command(OUTPUT "${bc}"
       COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin -fno-math-errno
-              -fno-finite-loops -ffp-contract=off -m${bits} "${src}" -o "${bc}.raw"
+              -fno-finite-loops -ffp-contract=off -m${bits}
+              -include "${CMAKE_SOURCE_DIR}/models/prelude.h" "${src}" -o "${bc}.raw"
       COMMAND "${LLVM_TOOLS_BINARY_DIR}/opt" "${bc}.raw" -o "${bc}"
               "-passes=function(mem2reg,sroa,instcombine<no-verify-fixpoint>,scalarizer<load-store;variable-insert-extract>,loop-simplify,lcssa)"
-      DEPENDS "${src}" VERBATIM)
+      DEPENDS "${src}" "${CMAKE_SOURCE_DIR}/models/prelude.h" VERBATIM)
     list(APPEND model_bcs "${bc}")
   endforeach()
   add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/models-${bits}.bc"
