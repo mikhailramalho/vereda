@@ -13,7 +13,7 @@ negated-conjunction expansion, new terms on misses or path facts are added.
 The existing 64-step spine bound applies.
 
 This is the smallest part of the broader conjunction searches rejected
-in #681, tested on its own as requested by #653. New Boolean-fact unit cases
+in #681, tested on its own for #653. New Boolean-fact unit cases
 fail on the parent and pass with the candidate. They cover contradictions,
 redundancy, both orders, unrelated literals and a conjunct beyond the scan
 bound; independent raw solver conjunctions check the folded cases.
@@ -32,10 +32,13 @@ These samples alone do not demonstrate a benefit.
 
 ## Full ECA comparison
 
+The baseline binary is main 696766e0; the candidate adds only the reverse
+conjunction-spine lookup to that baseline.
+
 All 1,263 ECA tasks, sv-benchmarks f3feef51, LLVM 23.1.6, camada 0.26,
 RelWithDebInfo, BenchExec 3.37, incremental BMC, 60 s CPU and 4 GB per task.
 The baseline ran first, then the candidate, with immutable binaries.
-Both used 40 workers pinned to logical CPUs 20–39 and 60–79, as requested.
+Both used 40 workers pinned to logical CPUs 20–39 and 60–79.
 This shares physical cores between workers; absolute numbers are not
 comparisons with CI or earlier runs with other worker counts.
 
@@ -55,10 +58,12 @@ unchanged. Both binaries use the same setting.
 | CPU seconds on 139 common correct tasks | 2,926.7 | 2,965.7 |
 
 There are no gained tasks and three lost tasks: Problem12_label20,
-Problem12_label30 and Problem12_label38. Their baseline CPU times are
-54.29, 50.91 and 46.92 s; each candidate run reaches the 60 s limit.
-Common-task CPU increases 1.34%. Some individual tasks improve, but the
-aggregate does not establish a win. No code PR is opened for this candidate.
+Problem12_label30 and Problem12_label38. Their baseline CPU times are 54.29,
+50.91 and 46.92 s; each candidate run reaches the 60 s limit. Common-task
+CPU increases 1.34%. There is no gain: three near-limit tasks are lost and
+common-task CPU rises slightly, within this machine's noise. Some individual
+tasks improve, but the aggregate does not establish a win. No code PR is
+opened for this candidate.
 
 ## Measurement limits and decision
 
@@ -80,4 +85,4 @@ not the production change. Next try the small-Boolean-condition evaluation
 under a neighbouring constant equality, separately from this lookup.
 The remaining SAT-level correlations are not addressed by this experiment.
 
-Follow-up issues: #653, #368.
+Investigation: #653; no additional follow-up work is planned.

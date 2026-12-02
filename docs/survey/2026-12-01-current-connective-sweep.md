@@ -52,5 +52,7 @@ the candidate on the full ECA set before deciding whether to retain it.
 The completed comparison rejected the production change; see
 [Reverse conjunction-spine lookup](2026-12-02-reverse-conjunction-spine.md).
 
-The full SAT-level and cross-term relationships remain outside this
-experiment. Follow-up issues: #653, #368.
+The residual hardware negated disjunctions involving arithmetic and
+choices, joined-guard negated conjunctions with integer equalities, and
+hardness SAT-level combinations are deliberately left to the solver.
+No further work on these groups is planned under #653.

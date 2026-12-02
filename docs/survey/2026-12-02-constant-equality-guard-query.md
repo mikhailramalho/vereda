@@ -79,4 +79,4 @@ Decision: do not merge this constructor query or its fixture promotions.
 The remaining step is the MemSafety connective census, to determine whether
 object-candidate disjunctions expose a different, measurable opportunity.
 
-Follow-up issues: #653, #368.
+Investigation: #653; no additional follow-up work is planned.

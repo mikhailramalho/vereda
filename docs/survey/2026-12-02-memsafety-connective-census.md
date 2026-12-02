@@ -59,7 +59,7 @@ true; it does not by itself prove the enclosing claim false.
 ## Decision
 
 Do not add equality-set coverage to the production constructors on this
-evidence. The requested broadly recurring complete-set pattern is absent
+evidence. A complete-set pattern recurring across many tasks is absent
 within the bounded classifier; the observed opportunities are confined
 to five tasks, with repeated checks accounting for most occurrences.
 Unknown cases are not evidence that no coverage exists, but supporting
@@ -67,11 +67,12 @@ loads, arbitrary expressions or contextual correlations would exceed
 this experiment. Array bounds and lifetime conditions still dominate
 the safe claims.
 
-Together with the measured reverse-spine regression and the neutral
-constant-equality guard experiment, this completes the remaining ideas
-in the #653 brief without a production winner. The issue remains open:
-the diagnostic still finds missed connective decisions, including
-SAT-level combinations deliberately left to the solver. No code PR is
-warranted by these results.
+Together with the reverse-spine experiment showing no measured gain and
+the neutral constant-equality guard experiment, this completes the
+investigation of the remaining connective patterns in #653 without a
+production winner. Close #653 as a completed investigation with no
+further work planned. The diagnostic still finds missed connective
+decisions, including SAT-level combinations deliberately left to the
+solver. No code PR is warranted by these results.
 
-Follow-up issues: #653, #368.
+Investigation: #653; no additional follow-up work is planned.
