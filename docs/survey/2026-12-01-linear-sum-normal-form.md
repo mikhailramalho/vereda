@@ -53,9 +53,13 @@ Ported only `Terms::linear` for `Terms::add` and `Terms::sub`:
 | Test | Walk s | Solve s | Wall s | Peak MB | Verdict |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `esbmc/11_cars` | 0.04 -> 0.04 | 88.25 -> 30.54 | 88.40 -> 30.69 | 73 -> 68 | SUCCESSFUL (x0.35) |
-| `esbmc/32_floppy` | 23.11 -> 23.12 | 74.98 -> 74.60 | 100.82 -> 100.40 | 1361 -> 1353 | FAILED |
-| `esbmc-nonz3/33_s3_srvr_blast_04` | 4.65 -> 4.10 | 166.83 -> 168.88 | 171.88 -> 173.37 | 863 -> 867 | FAILED |
-| `vereda/summary_count_accumulator_signed` | 0.00 -> 0.00 | 0.01 -> 0.01 | 0.13 -> 0.13 | 40 -> 40 | SUCCESSFUL |
+| `esbmc/32_floppy` | 23.11 -> 23.12 | 74.98 -> 74.60 | 100.82 -> 100.40 | 1361 -> 1353 | FAILED (neutral) |
+
+`esbmc/32_floppy` is neutral here once constant-operand sums skip `linear()`
+(the separate constant-chain folding that affects `32_floppy` is tracked in
+#704 / #707). Earlier measurement on `ca0e24d0` also checked
+`esbmc-nonz3/33_s3_srvr_blast_04` (171.88 -> 173.37 s) and
+`vereda/summary_count_accumulator_signed` (0.13 -> 0.13 s).
 
 All 1,354 tests in `ctest -L vereda` pass (including the new
 `vereda/linear_sums` unit test).

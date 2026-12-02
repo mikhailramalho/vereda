@@ -460,6 +460,8 @@ Ref Terms::add(const Ref &a, const Ref &b) {
   // Adding a constant cannot merge symbolic summands in an already-normalised sum.
   if (ca || cb)
     return make({Op::Add, a, b});
+  // An already-interned Add was normalised when built (or built directly via
+  // make(), in which case returning it skips a fold but remains sound).
   if (Ref existing = memoFind({Op::Add, a.id(), b.id(), nullptr, 0, 0}))
     return existing;
   auto isLinear = [&](const Ref &e) {
