@@ -174,22 +174,31 @@ static long long days_from_civil(long long y, unsigned m, unsigned d) {
 }
 
 // gmtime_r on a long long, which timegm also needs for sums a 32-bit time_t
-// does not hold: Hinnant's civil-from-days formula.
+// does not hold. Days split into 400-year eras as in Hinnant's
+// civil-from-days, then Neri and Schneider's century, year and month steps
+// (Euclidean affine functions) in 32 bits from the day of the era: each
+// field's bounds follow from its operands' bounds, which a solver settles at
+// once, where the cancelling terms of Hinnant's year of the era it does not.
 static struct tm *breakdown(long long t, struct tm *tm) {
   long long days = t / 86400;
-  long long rem = t % 86400;
-  if (rem < 0) {
-    rem += 86400;
+  long long secs = t % 86400;
+  if (secs < 0) {
+    secs += 86400;
     --days;
   }
+  unsigned rem = (unsigned)secs;
   long long z = days + 719468;
   long long era = (z >= 0 ? z : z - 146096) / 146097;
-  unsigned long long doe = (unsigned long long)(z - era * 146097);
-  unsigned long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  unsigned long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  unsigned long long mp = (5 * doy + 2) / 153;
-  int mon = (int)(mp < 10 ? mp + 2 : mp - 10);
-  long long year = (long long)yoe + era * 400 + (mon <= 1);
+  unsigned doe = (unsigned)(z - era * 146097);
+  unsigned n1 = 4 * doe + 3;
+  unsigned cen = n1 / 146097;
+  unsigned nc = n1 % 146097 / 4;
+  unsigned long long p2 = 2939745ull * (4 * nc + 3);
+  unsigned yoc = (unsigned)(p2 >> 32);
+  unsigned doy = (unsigned)p2 / 2939745 / 4;
+  unsigned n3 = 2141 * doy + 197913;
+  unsigned jan = doy >= 306;
+  long long year = era * 400 + 100 * cen + yoc + jan;
   if (year - 1900 < INT_MIN || year - 1900 > INT_MAX) {
     errno = EOVERFLOW;
     return NULL;
@@ -197,11 +206,16 @@ static struct tm *breakdown(long long t, struct tm *tm) {
   tm->tm_sec = (int)(rem % 60);
   tm->tm_min = (int)(rem / 60 % 60);
   tm->tm_hour = (int)(rem / 3600);
-  tm->tm_mday = (int)(doy - (153 * mp + 2) / 5 + 1);
-  tm->tm_mon = mon;
+  tm->tm_mday = (int)((n3 & 0xffff) / 2141 + 1);
+  tm->tm_mon = (int)((n3 >> 16) - (jan ? 13 : 1));
   tm->tm_year = (int)(year - 1900);
-  tm->tm_wday = (int)(((days + 4) % 7 + 7) % 7);
-  tm->tm_yday = (int)(days - days_from_civil(year, 1, 1));
+  // An era is 146097 days, a multiple of 7, and starts on a Wednesday.
+  tm->tm_wday = (int)((doe + 3) % 7);
+  // The year counted here starts on 1 March: January and February are its
+  // days from 306 on, and March to December follow the calendar year's 59 or
+  // 60 days of January and February.
+  unsigned leap = yoc % 4 == 0 && (yoc != 0 || cen == 0);
+  tm->tm_yday = (int)(jan ? doy - 306 : doy + 59 + leap);
   tm->tm_isdst = 0;
   tm->tm_gmtoff = 0;
   tm->tm_zone = "GMT";
