@@ -684,6 +684,12 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
         }
       }
     }
+    // Cancel c - (c - y) to y verbatim; avoid reshaping c2 - (y +/- c1) into
+    // (c2 -/+ c1) - y, which breaks sharing of y +/- c1 across byte-offset
+    // subtractions (#726, survey 2026-12-02-bitwuzla-term-sharing-sensitivity).
+    if (ca)
+      if (const Node *n = node(rhs); n && n->op == Op::Sub && n->a == lhs)
+        return n->b;
     if (!ca && !cb) {
       const Node *x = node(lhs), *y = node(rhs);
       if (x && x->op == Op::Sub && x->a == rhs) {

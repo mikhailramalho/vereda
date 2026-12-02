@@ -54,6 +54,8 @@ int main(){
 }
 // Imported from ESBMC regression/esbmc/github_1067
 // RUN: --max-k-step 32
-// EXPECT-NOT: ^VERIFICATION FAILED$
-// Its imported failure was only ESBMC's bound, and neither tool settles it without one: a no-false-alarm and performance test.
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: array bounds violated: heap object
+// ESBMC's failure was only its bound; the scanf at line 41 stores before the
+// array when the new size is below 5 (#718).
 // Capped at bound 32 so it does not spend the test timeout climbing incremental BMC's bounds.
