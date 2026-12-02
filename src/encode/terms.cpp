@@ -1588,16 +1588,39 @@ Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {
   llvm_unreachable("operation");
 }
 
-Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, bool nested) {
+Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
   const Node *n = steps ? node(arr) : nullptr;
   for (; steps > 0; --steps) {
-    if (n && n->op == Op::Ite) { // resolve both sides within the shared budget
+    if (n && n->op == Op::Ite) {
       --steps;
       Ref guard = n->a, a = n->b, b = n->c;
-      Ref x = read(a, i, steps, true), y = x ? read(b, i, steps, true) : Ref();
-      // Recover a common value through an outer join without expanding
-      // differing top-level reads, which changes larger solver formulas.
-      return y && (nested || x == y) ? ite(guard, x, y) : Ref();
+      if (join == Join::Check || join == Join::Rebuild) {
+        Ref x = read(a, i, steps, join), y = x ? read(b, i, steps, join) : Ref();
+        return !y ? Ref() : join == Join::Check ? x : ite(guard, x, y);
+      }
+      if (join == Join::Top) {
+        // Sides that reach one array past their stores at other indices
+        // read the same value from it, though the choices inside it differ
+        // there (#723): its value, as an ite of their sides' values, which a
+        // dry run first finds, so that a read that fails builds nothing.
+        auto past = [&](Ref &x) {
+          for (const Node *m = node(x); steps && m && m->op == Op::Store; m = node(x), --steps) {
+            const APInt *cs = constant(m->b);
+            if (!cs || *cs == i)
+              return;
+            x = m->a;
+          }
+        };
+        past(a);
+        past(b);
+        if (a == b) {
+          unsigned dry = steps;
+          Ref c = a;
+          return read(c, i, dry, Join::Check) ? read(a, i, steps, Join::Rebuild) : Ref();
+        }
+      }
+      Ref x = read(a, i, steps, Join::Same), y = x ? read(b, i, steps, Join::Same) : Ref();
+      return y && x == y ? x : Ref();
     }
     if (!n || n->op != Op::Store)
       break;
