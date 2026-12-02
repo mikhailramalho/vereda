@@ -325,9 +325,14 @@ private:
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that
-  // stored elsewhere). Null when it is not found within steps nodes, a cap
-  // so that a read past many stores stays a select.
-  Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps);
+  // stored elsewhere). Under the first join, sides that reach one array past
+  // their stores at other indices give that array's value, the joins inside
+  // it rebuilt as ites of their sides' values (Rebuild), once a dry run
+  // (Check) finds every one of them; Same is a join below the first, whose
+  // sides must hold one value. Null when it is not found within steps
+  // nodes, a cap so that a read past many stores stays a select.
+  enum class Join { Top, Same, Check, Rebuild };
+  Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps, Join join = Join::Top);
   // select without the cache below.
   Ref uncached(const Ref &array, const Ref &index);
   // decide without clearing scratch, for queries under one known.
