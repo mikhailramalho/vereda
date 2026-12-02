@@ -33,6 +33,28 @@ int main() {
                     t.sub(x, t.bv(50, 32)));
   assert(expr == t.bv(100, 32));
 
+  // Products of symbols merge in either factor order, with deterministic rank order.
+  Term xy = t.mul(x, y), yx = t.mul(y, x);
+  assert(t.sub(xy, yx) == t.bv(0, 32));
+  assert(t.add(xy, t.add(yx, xy)) == t.mul(xy, t.bv(3, 32)));
+  assert(t.add(yx, t.add(xy, yx)) == t.mul(xy, t.bv(3, 32)));
+
+  // Subtraction where lhs is not a sum and rhs is a sum.
+  Term subRhsSum = t.sub(x, t.sub(y, x));
+  assert(subRhsSum == t.sub(t.add(x, x), y));
+  Term subRhsAdd = t.sub(x, t.add(y, t.mul(x, t.bv(2, 32))));
+  assert(subRhsAdd == t.sub(t.sub(t.bv(0, 32), x), y));
+
+  // Past the 16-operand expansion bound, add falls back to the unmerged node
+  // without overflowing or mis-folding.
+  Term s0 = t.symbol("s0", bv32);
+  Term longSum = s0;
+  for (unsigned i = 1; i <= 18; ++i)
+    longSum = t.add(longSum, t.symbol("s" + std::to_string(i), bv32));
+  Term pastBound = t.add(longSum, s0);
+  Term a, b;
+  assert(t.isAdd(pastBound, a, b) && a == longSum && b == s0);
+
   // Verify semantics with Bitwuzla across widths, including min signed coeff.
   for (unsigned w : {1u, 8u, 32u, 64u}) {
     auto sort = (*solver)->mkBVSort(w);

@@ -457,6 +457,11 @@ Ref Terms::add(const Ref &a, const Ref &b) {
     return r;
   if (cb && cb->isZero()) return a;
   if (ca && ca->isZero()) return b;
+  // Adding a constant cannot merge symbolic summands in an already-normalised sum.
+  if (ca || cb)
+    return make({Op::Add, a, b});
+  if (Ref existing = memoFind({Op::Add, a.id(), b.id(), nullptr, 0, 0}))
+    return existing;
   auto isLinear = [&](const Ref &e) {
     const Node *n = node(e);
     return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
@@ -516,13 +521,16 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
     llvm::SmallVector<Ref, 4> factors; // sorted by key; their product is the term
     APInt coef;
   };
+  auto rankLess = [&](const Ref &x, const Ref &y) {
+    auto rx = rank(x), ry = rank(y);
+    return rx != ry ? rx < ry : keyOf(x) < keyOf(y);
+  };
   llvm::SmallVector<Part, MaxLinearOperands> parts;
-  unsigned raw = 0, symbolic = 0, expanded = 0;
+  unsigned symbolic = 0, expanded = 0;
   while (!work.empty()) {
     auto [e, coef] = work.pop_back_val();
     if (const APInt *c = constant(e)) {
       k += coef * *c;
-      ++raw;
       continue;
     }
     const Node *n = node(e);
@@ -542,22 +550,33 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
         work.push_back({fs[0], coef * m});
         continue;
       }
-    ++raw;
     if (fs.empty()) {
       k += coef * m;
       continue;
     }
-    std::sort(fs.begin(), fs.end(), [](const Ref &x, const Ref &y) { return keyOf(x) < keyOf(y); });
+    std::sort(fs.begin(), fs.end(), rankLess);
     ++symbolic;
     parts.push_back({std::move(fs), coef * m});
   }
-  auto less = [](const Part &x, const Part &y) {
+  if (parts.empty())
+    return bv(k);
+  if (parts.size() <= 1)
+    return original();
+  auto less = [&](const Part &x, const Part &y) {
     return std::lexicographical_compare(x.factors.begin(), x.factors.end(), y.factors.begin(),
-                                        y.factors.end(), [](const Ref &p, const Ref &q) {
-                                          return keyOf(p) < keyOf(q);
-                                        });
+                                        y.factors.end(), rankLess);
   };
   std::sort(parts.begin(), parts.end(), less);
+  bool anyMerge = false;
+  for (size_t i = 1; i < parts.size(); ++i)
+    if (parts[i - 1].factors == parts[i].factors) {
+      anyMerge = true;
+      break;
+    }
+  // Rebuild only when symbolic summands merge or cancel; reassociating
+  // sums when no symbolic summand merges can hurt SAT on pointer/offset chains.
+  if (!anyMerge)
+    return original();
   llvm::SmallVector<Part, MaxLinearOperands> merged;
   for (Part &p : parts) {
     if (!merged.empty() && merged.back().factors == p.factors)
@@ -568,10 +587,6 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
   llvm::erase_if(merged, [](const Part &p) { return p.coef.isZero(); });
   if (merged.empty())
     return bv(k);
-  // Rebuild only when symbolic summands merge or cancel; reassociating
-  // sums when only constants cancel to zero can hurt SAT on pointer/offset chains.
-  if (merged.size() == symbolic)
-    return original();
   auto term = [&](const Part &p, const APInt &c) {
     Ref t = p.factors[0];
     for (size_t i = 1; i < p.factors.size(); ++i)
@@ -582,9 +597,6 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
       return make({Op::Add, t, t});
     return mul(t, bv(c));
   };
-  std::stable_sort(merged.begin(), merged.end(), [&](const Part &x, const Part &y) {
-    return rank(x.factors[0]) < rank(y.factors[0]);
-  });
   llvm::SmallVector<Ref, MaxLinearOperands> plus, minus;
   for (const Part &p : merged) {
     if (p.coef.isNegative() && !p.coef.isMinSignedValue())
@@ -662,6 +674,11 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
     }
     unsigned budget = 32;
     if (Ref r = cancel(lhs, rhs, budget)) return r;
+    // Subtracting a constant cannot merge symbolic summands in an already-normalised sum.
+    if (ca || cb)
+      return make({Op::Sub, lhs, rhs});
+    if (Ref existing = memoFind({Op::Sub, lhs.id(), rhs.id(), nullptr, 0, 0}))
+      return existing;
     auto isLinear = [&](const Ref &e) {
       const Node *n = node(e);
       return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);

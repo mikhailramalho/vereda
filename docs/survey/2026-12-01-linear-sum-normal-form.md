@@ -48,14 +48,14 @@ Ported only `Terms::linear` for `Terms::add` and `Terms::sub`:
   `Terms::build(Op::Mul)`, and `Terms::arithmetic` untouched, preserving
   `signed_ranges`, `trailing_zeros`, and `struct_fields_vla_*`.
 
-## Watch-list measurements (`tests/bench.py`, `ca0e24d0` vs head)
+## Watch-list measurements (`tests/bench.py`, `cd080df7` vs head)
 
 | Test | Walk s | Solve s | Wall s | Peak MB | Verdict |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `vereda/summary_count_accumulator_signed` | 0.00 -> 0.00 | 0.01 -> 0.01 | 0.13 -> 0.13 | 40 -> 40 | SUCCESSFUL |
-| `esbmc/11_cars` | 0.03 -> 0.04 | 90.17 -> 30.70 | 90.33 -> 30.86 | 73 -> 67 | SUCCESSFUL (x0.34) |
-| `esbmc/32_floppy` | 22.96 -> 33.70 | 73.37 -> 36.80 | 99.02 -> 73.18 | 1383 -> 1486 | FAILED |
+| `esbmc/11_cars` | 0.04 -> 0.04 | 88.25 -> 30.54 | 88.40 -> 30.69 | 73 -> 68 | SUCCESSFUL (x0.35) |
+| `esbmc/32_floppy` | 23.11 -> 23.12 | 74.98 -> 74.60 | 100.82 -> 100.40 | 1361 -> 1353 | FAILED |
 | `esbmc-nonz3/33_s3_srvr_blast_04` | 4.65 -> 4.10 | 166.83 -> 168.88 | 171.88 -> 173.37 | 863 -> 867 | FAILED |
+| `vereda/summary_count_accumulator_signed` | 0.00 -> 0.00 | 0.01 -> 0.01 | 0.13 -> 0.13 | 40 -> 40 | SUCCESSFUL |
 
 All 1,354 tests in `ctest -L vereda` pass (including the new
 `vereda/linear_sums` unit test).
