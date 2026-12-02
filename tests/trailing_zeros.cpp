@@ -40,5 +40,23 @@ int main() {
   assert(t.extract(sOver, 62, 0) == t.bv(0, 63));
   assert(t.extract(sOver, 63, 63) == t.bv(0, 1));
   assert(t.extract(t.shl(z, k), 0, 0) != t.bv(0, 1));
+
+  // Bitwise ops, extensions, and choices propagate trailing zeros.
+  Term masked = t.bvand(z, t.bv(~int64_t(7), 64));
+  assert(t.extract(masked, 2, 0) == t.bv(0, 3));
+  assert(t.extract(masked, 3, 0) != t.bv(0, 4));
+  Term ored = t.bvor(s3, t.bv(16, 64));
+  assert(t.extract(ored, 2, 0) == t.bv(0, 3));
+  assert(t.extract(ored, 3, 0) != t.bv(0, 4));
+  Term xored = t.bvxor(s3, t.bv(16, 64));
+  assert(t.extract(xored, 2, 0) == t.bv(0, 3));
+  assert(t.extract(xored, 3, 0) != t.bv(0, 4));
+  Term narrow = t.shl(t.symbol("n32", (*solver)->mkBVSort(32)), t.bv(2, 32));
+  assert(t.extract(t.zext(narrow, 32), 1, 0) == t.bv(0, 2));
+  assert(t.extract(t.sext(narrow, 32), 1, 0) == t.bv(0, 2));
+  Term cond = t.symbol("aligned_c", (*solver)->mkBoolSort());
+  Term chosen = t.ite(cond, s3, masked);
+  assert(t.extract(chosen, 2, 0) == t.bv(0, 3));
+  assert(t.extract(chosen, 3, 0) != t.bv(0, 4));
   return 0;
 }

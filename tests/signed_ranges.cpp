@@ -273,6 +273,42 @@ int main() {
     Term sOver = t.shl(sb, t.bv(32, 32));
     assert(t.isTrue(t.sle(sOver, t.bv(0, 32))));
     assert(t.isTrue(t.sle(t.bv(0, 32), sOver)));
+
+    // Signed ranges through constant ashr, sdiv, srem.
+    Term ashr3 = t.ashr(sb, t.bv(3, 32)); // [-16, 15]
+    assert(t.isTrue(t.sle(ashr3, t.bv(15, 32))));
+    assert(t.isTrue(t.sle(t.bv(-16, 32), ashr3)));
+    assert(!t.isTrue(t.sle(ashr3, t.bv(14, 32))));
+
+    Term sdivPos = t.sdiv(sb, t.bv(4, 32)); // [-32, 31]
+    assert(t.isTrue(t.sle(sdivPos, t.bv(31, 32))));
+    assert(t.isTrue(t.sle(t.bv(-32, 32), sdivPos)));
+    Term sdivNeg = t.sdiv(sb, t.bv(-4, 32)); // [-31, 32]
+    assert(t.isTrue(t.sle(sdivNeg, t.bv(32, 32))));
+    assert(t.isTrue(t.sle(t.bv(-31, 32), sdivNeg)));
+    // INT_MIN / -1 wraps, so sdiv by -1 on full 8-bit must not fold.
+    Term sdivWrap = t.sdiv(v8, t.bv(-1, 8));
+    assert(!t.isTrue(t.sle(sdivWrap, t.bv(126, 8))));
+
+    Term sym32 = t.symbol("rem_u32", word);
+    Term srem5 = t.srem(sym32, t.bv(5, 32)); // [-4, 4]
+    assert(t.isTrue(t.sle(srem5, t.bv(4, 32))));
+    assert(t.isTrue(t.sle(t.bv(-4, 32), srem5)));
+    assert(!t.isTrue(t.sle(srem5, t.bv(3, 32))));
+    Term sremNonNeg = t.srem(t.zext(t.symbol("rem_b8", byte), 24), t.bv(-5, 32)); // [0, 4]
+    assert(t.isTrue(t.sle(t.bv(0, 32), sremNonNeg)));
+    assert(t.isTrue(t.sle(sremNonNeg, t.bv(4, 32))));
+
+    // Unsigned ranges through constant bvand, udiv, urem (even on unbounded symbols).
+    Term masked7 = t.bvand(sym32, t.bv(7, 32));
+    assert(t.isTrue(t.ule(masked7, t.bv(7, 32))));
+    assert(!t.isTrue(t.ule(masked7, t.bv(6, 32))));
+    Term urem8 = t.urem(sym32, t.bv(8, 32));
+    assert(t.isTrue(t.ule(urem8, t.bv(7, 32))));
+    assert(!t.isTrue(t.ule(urem8, t.bv(6, 32))));
+    Term udiv2 = t.udiv(sym32, t.bv(2, 32));
+    assert(t.isTrue(t.ule(udiv2, t.bv(0x7fffffffu, 32))));
+    assert(!t.isTrue(t.ule(udiv2, t.bv(0x7ffffffeu, 32))));
   }
   return 0;
 }
