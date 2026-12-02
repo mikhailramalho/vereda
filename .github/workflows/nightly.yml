@@ -1,4 +1,4 @@
-# Starts a full BenchExec run on main, ReachSafety and MemSafety, every
+# Starts a full BenchExec run on main, every SV-COMP C category, every
 # night at 00:00 UTC-3 (03:00 UTC) when main's head has no BenchExec run
 # yet, so each morning has a baseline to compare pull requests against
 # (benchexec.yml's compare input).
@@ -22,11 +22,7 @@ jobs:
       - name: Start BenchExec on main
         env:
           GH_TOKEN: ${{ github.token }}
-          SETS: >-
-            Arrays BitVectors Combinations ControlFlow ECA Floats Hardness Hardware Heap Loops
-            ProductLines Recursive Sequentialized XCSP
-            MemSafety-Arrays MemSafety-Heap MemSafety-LinkedLists MemSafety-Other MemSafety-Juliet
-            MemCleanup
+          SETS: all
         run: |
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
           runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow benchexec.yml --branch main \
