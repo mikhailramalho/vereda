@@ -14,6 +14,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/time_h_timespec_get_ranges
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED
