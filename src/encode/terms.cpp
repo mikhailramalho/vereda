@@ -1783,9 +1783,7 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
   case Op::LShr:
     if (const APInt *c = constant(n.b)) {
       uint64_t by = c->getLimitedValue(width);
-      if (by >= width)
-        r = make(0, 0, 0);
-      else if ((a = get(n.a)))
+      if ((a = get(n.a)))
         r = right(*a, by);
       else if (by > 0)
         r = make(0, max >> by, 1);
@@ -1918,17 +1916,13 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
     if (byConst) {
       const APInt *c = constant(n->b);
       auto a = cache.lookup(n->a.id());
-      if (n->op == Op::Shl) {
-        if (c->uge(w)) {
-          meet(0, 0);
-        } else if (a) {
-          unsigned shift = static_cast<unsigned>(c->getZExtValue());
-          using S = __int128;
-          S slo = S(a->first) * (S(1) << shift);
-          S shi = S(a->second) * (S(1) << shift);
-          if (slo >= smin(w) && shi <= smax(w))
-            meet(int64_t(slo), int64_t(shi));
-        }
+      if (n->op == Op::Shl && a) {
+        unsigned shift = static_cast<unsigned>(c->getZExtValue());
+        using S = __int128;
+        S slo = S(a->first) * (S(1) << shift);
+        S shi = S(a->second) * (S(1) << shift);
+        if (slo >= smin(w) && shi <= smax(w))
+          meet(int64_t(slo), int64_t(shi));
       } else if (n->op == Op::AShr) {
         if (a) {
           unsigned shift = static_cast<unsigned>(c->getLimitedValue(w - 1));
@@ -2526,11 +2520,6 @@ unsigned Terms::zeros(const Ref &e) {
     const Node *n = node(x);
     if (n->op == Op::Shl) {
       const APInt *sh = constant(n->b);
-      if (sh->uge(x.width())) {
-        stack.pop_back();
-        zeroBits[x.id()] = x.width();
-        continue;
-      }
       std::optional<unsigned> a = get(n->a);
       if (!a) {
         stack.push_back(n->a);
