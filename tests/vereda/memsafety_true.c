@@ -1,9 +1,9 @@
 // RUN: --property-file %S/properties/valid-memsafety.prp
 // RUN: -m32 --property-file %S/properties/valid-memsafety.prp
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
-// valid-memsafety with no violation found is UNKNOWN, not TRUE: memory
-// tracking and bounds are not checked. A failing assertion does not count.
+// EXPECT: ^TRUE$
+// EXPECT-NOT: ^UNKNOWN$
+// valid-memsafety with no violation found is TRUE, though memory tracking is
+// not checked. A failing assertion does not count.
 #include <stdlib.h>
 extern void __VERIFIER_assert(int);
 int main(void) {
