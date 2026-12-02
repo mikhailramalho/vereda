@@ -165,11 +165,17 @@ struct CallState {
 struct Caller {
   Frame frame;
   CallState state;
+  Loop *stopLoop = nullptr;
 };
 
-struct ActiveCall {
-  Frame *frame;
-  const CallState *state;
+// A defined-callee call suspended from walkInstructions/advance so drive()
+// can push the caller frame and walk the callee iteratively without C++
+// recursion (#730).
+struct PendingCall {
+  Function *callee = nullptr;
+  Term guard;
+  memory::State st;
+  CallState context;
 };
 
 // A pointer the counterexample names (witness/counterexample.cpp).
@@ -283,29 +289,22 @@ public:
     varArgs = std::move(saved.varArgs);
     reachError = saved.reachError;
     site = saved.site;
-    for (Caller &caller : saved.callers)
-      calls.push_back({&caller.frame, &caller.state});
+    callStack = std::move(saved.callers);
     Frame frame = std::move(saved.frame);
     FunctionInfo &fi = info(*stack.back());
     if (saved.loop) {
       loop(frame, fi, saved.loop, saved.iteration);
-      finishRegion(frame, fi, saved.loop->getParentLoop(), saved.loop->getHeader());
+      if (!pendingCall && (!stopped || !stopped->immediate))
+        finishRegion(frame, fi, saved.loop->getParentLoop(), saved.loop->getHeader());
     } else {
       enc.facts = saved.facts;
       mem.setContext(saved.guard);
       Term guard = enter(frame, *saved.call, *saved.call->getCalledFunction(),
                          saved.guard, saved.mem);
-      finishBlock(frame, *saved.call, guard, saved.mem);
+      if (!pendingCall)
+        finishBlock(frame, *saved.call, guard, saved.mem);
     }
-    while (!saved.callers.empty()) {
-      stack.pop_back();
-      calls.pop_back();
-      Caller caller = std::move(saved.callers.back());
-      saved.callers.pop_back();
-      Term guard = leave(frame, caller.state, caller.state.mem);
-      frame = std::move(caller.frame);
-      finishBlock(frame, *caller.state.call, guard, caller.state.mem);
-    }
+    drive(frame, nullptr, 0);
     stack.pop_back();
     finalizeStopped();
   }
@@ -340,32 +339,70 @@ private:
     cp.varArgs = varArgs;
     cp.reachError = reachError;
     cp.site = site;
-    for (const ActiveCall &caller : calls)
-      cp.callers.push_back({*caller.frame, *caller.state});
+    cp.callers = callStack;
     cp.epoch = t.constraintsEpoch();
     cp.memMark = mem.markObjects();
     stopped = std::move(cp);
   }
 
-  // Finish a suspended block/loop region, then each enclosing iteration.
-  void finishRegion(Frame &frame, FunctionInfo &fi, Loop *l, BasicBlock *after) {
-    while (!stopped || !stopped->immediate) {
+  // Finish a suspended block/loop region, then each enclosing iteration up to
+  // stopLoop (null to finish the whole function).
+  void finishRegion(Frame &frame, FunctionInfo &fi, Loop *l, BasicBlock *after,
+                    Loop *stopLoop = nullptr) {
+    while (!pendingCall && (!stopped || !stopped->immediate)) {
       region(frame, fi, l, after);
-      if (!l || (stopped && stopped->immediate))
+      if (pendingCall || l == stopLoop || (stopped && stopped->immediate))
         break;
       unsigned next = frame.iteration.lookup(l) + 1;
       frame.iteration.erase(l);
       loop(frame, fi, l, next);
+      if (pendingCall || (stopped && stopped->immediate))
+        break;
       after = l->getHeader();
       l = l->getParentLoop();
     }
   }
 
-  void finishBlock(Frame &frame, CallBase &call, Term guard, memory::State &st) {
+  void finishBlock(Frame &frame, CallBase &call, Term guard, memory::State &st,
+                   Loop *stopLoop = nullptr) {
     if (!t.isFalse(guard))
       walkInstructions(frame, std::next(call.getIterator()), guard, st);
+    if (pendingCall || (stopped && stopped->immediate))
+      return;
     FunctionInfo &fi = info(*call.getFunction());
-    finishRegion(frame, fi, fi.li.getLoopFor(call.getParent()), call.getParent());
+    finishRegion(frame, fi, fi.li.getLoopFor(call.getParent()), call.getParent(), stopLoop);
+  }
+
+  // Drives suspended defined-callee calls and their returns iteratively on
+  // callStack until returning to baseDepth, avoiding C++ recursion per call
+  // of the program (#730).
+  void drive(Frame &frame, Loop *stopLoop, size_t baseDepth) {
+    Loop *curStop = stopLoop;
+    for (;;) {
+      if (stopped && stopped->immediate)
+        return;
+      if (pendingCall) {
+        PendingCall pc = std::move(*pendingCall);
+        pendingCall.reset();
+        callStack.push_back({std::move(frame), std::move(pc.context), curStop});
+        curStop = nullptr;
+        frame = Frame();
+        frame.arrivals[&pc.callee->getEntryBlock()].push_back(
+            {pc.guard, {}, std::move(pc.st), enc.facts});
+        stack.push_back(pc.callee);
+        region(frame, info(*pc.callee), nullptr);
+        continue;
+      }
+      if (callStack.size() == baseDepth)
+        return;
+      stack.pop_back();
+      Caller caller = std::move(callStack.back());
+      callStack.pop_back();
+      curStop = caller.stopLoop;
+      Term guard = leave(frame, caller.state, caller.state.mem);
+      frame = std::move(caller.frame);
+      finishBlock(frame, *caller.state.call, guard, caller.state.mem, curStop);
+    }
   }
 
   // LLVM's default capture-tracking cap (100 uses) is too small for an array
@@ -995,8 +1032,10 @@ private:
       return Frame();
     Frame frame;
     frame.arrivals[&f.getEntryBlock()].push_back({guard, {}, st, enc.facts});
+    size_t baseDepth = callStack.size();
     stack.push_back(&f);
     region(frame, info(f), nullptr);
+    drive(frame, nullptr, baseDepth);
     stack.pop_back();
     return frame;
   }
@@ -1019,7 +1058,7 @@ private:
         block(frame, *bb);
       else
         loop(frame, fi, inner);
-      if (stopped && stopped->immediate)
+      if (pendingCall || (stopped && stopped->immediate))
         return;
     }
   }
@@ -1254,6 +1293,8 @@ private:
       }
       frame.iteration[l] = i;
       region(frame, fi, l);
+      if (pendingCall || (stopped && stopped->immediate))
+        return;
       frame.iteration.erase(l);
     }
   }
@@ -1394,7 +1435,9 @@ private:
     if (!t.isFalse(body)) {
       frame.arrivals[header].push_back({body, first, st, inside});
       summary = Summarising{l, k, sum.store, {}, 0};
+      size_t baseDepth = callStack.size();
       region(frame, fi, l);
+      drive(frame, l, baseDepth);
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
       frame.arrivals.erase(sum.exit);
@@ -1473,7 +1516,9 @@ private:
     frame.arrivals[header].push_back(
         {guard, SmallVector<Term, 2>(tr.pre.begin(), tr.pre.end()), tr.preMem, common(arrivals)});
     iterating = &tr;
+    size_t baseDepth = callStack.size();
     region(frame, fi, l);
+    drive(frame, l, baseDepth);
     iterating = nullptr;
     SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
     frame.arrivals.erase(header);
@@ -1723,7 +1768,7 @@ private:
         terminator(frame, inst, guard, st);
       else if (auto *c = dyn_cast<CallBase>(&inst)) {
         guard = call(frame, *c, guard, st);
-        if (t.isFalse(guard))
+        if (pendingCall || t.isFalse(guard))
           break;
         mem.setContext(guard); // the callee's blocks set their own
       }
@@ -2499,14 +2544,11 @@ private:
     if (callee.isVarArg())
       varArgs.push_back(passVarArgs(c, callee, guard, st));
     context.facts = enc.facts; // the callee's blocks set their own
-    if (incremental) {
-      context.mem = st;
-      calls.push_back({&caller, &context});
-    }
-    Frame frame = function(callee, guard, st);
-    if (incremental)
-      calls.pop_back();
-    return leave(frame, context, st);
+    context.mem = st;
+    if (t.isFalse(guard))
+      return leave(Frame(), context, st);
+    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context)};
+    return {};
   }
 
   Term leave(const Frame &frame, const CallState &context, memory::State &st) {
@@ -3432,7 +3474,8 @@ private:
     bool immediate = false;
   };
   std::optional<Stopped> stopped;
-  SmallVector<ActiveCall, 4> calls;
+  SmallVector<Caller, 4> callStack;
+  std::optional<PendingCall> pendingCall;
   bool truncatedInner = false;
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
