@@ -568,14 +568,40 @@ bool Terms::sumChoice(const Ref &e, Ref &c, Ref &x, Ref &y, unsigned depth) {
   return false;
 }
 
-Ref Terms::mul(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca * *cb))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return mul(x, y); }))
-    return r;
-  if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
-  if (cb && cb->isOne()) return a;
-  if (ca && ca->isOne()) return b;
-  return make({Op::Mul, a, b});
+Ref Terms::mul(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(*ca * *cb))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return mul(x, y); }))
+      return r;
+    if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
+    if (cb && cb->isOne()) return a;
+    if (ca && ca->isOne()) return b;
+    if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
+      return make({Op::Mul, a, b});
+  }
+}
+
+bool Terms::regroup(Op op, Ref &a, Ref &b,
+                    llvm::function_ref<APInt(const APInt &, const APInt &)> combine) {
+  const APInt *ca = constant(a), *cb = constant(b);
+  if (!ca == !cb)
+    return false;
+  const APInt &c2 = ca ? *ca : *cb;
+  const Node *n = node(ca ? b : a);
+  if (!n || n->op != op)
+    return false;
+  const APInt *c1 = constant(n->b);
+  Ref x = n->a;
+  if (!c1) {
+    c1 = constant(n->a);
+    x = n->b;
+  }
+  if (!c1)
+    return false;
+  b = bv(combine(*c1, c2));
+  a = x;
+  return true;
 }
 
 // Division by zero is left to the solver, whose semantics differ from APInt's.
@@ -624,31 +650,43 @@ Ref Terms::ashr(const Ref &a, const Ref &b) {
   return make({Op::AShr, a, b});
 }
 
-Ref Terms::bvand(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca & *cb))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvand(x, y); }))
-    return r;
-  if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
-  if (cb && cb->isAllOnes()) return a;
-  if (ca && ca->isAllOnes()) return b;
-  if (a == b) return a;
-  return make({Op::BVAnd, a, b});
+Ref Terms::bvand(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(*ca & *cb))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvand(x, y); }))
+      return r;
+    if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
+    if (cb && cb->isAllOnes()) return a;
+    if (ca && ca->isAllOnes()) return b;
+    if (a == b) return a;
+    if (!regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
+      return make({Op::BVAnd, a, b});
+  }
 }
-Ref Terms::bvor(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca | *cb))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvor(x, y); }))
-    return r;
-  if (cb && cb->isZero()) return a;
-  if (ca && ca->isZero()) return b;
-  if (a == b) return a;
-  return make({Op::BVOr, a, b});
+Ref Terms::bvor(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(*ca | *cb))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvor(x, y); }))
+      return r;
+    if (cb && cb->isZero()) return a;
+    if (ca && ca->isZero()) return b;
+    if (a == b) return a;
+    if (!regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
+      return make({Op::BVOr, a, b});
+  }
 }
-Ref Terms::bvxor(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca ^ *cb))
-  if (cb && cb->isZero()) return a;
-  if (ca && ca->isZero()) return b;
-  if (a == b) return bv(0, a.width());
-  return make({Op::BVXor, a, b});
+Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(*ca ^ *cb))
+    if (cb && cb->isZero()) return a;
+    if (ca && ca->isZero()) return b;
+    if (a == b) return bv(0, a.width());
+    if (!regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
+      return make({Op::BVXor, a, b});
+  }
 }
 Ref Terms::bvnot(const Ref &a) {
   if (const APInt *ca = constant(a)) return bv(~*ca);
