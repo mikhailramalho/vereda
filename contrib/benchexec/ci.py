@@ -199,7 +199,7 @@ def plan(svb, timeout, task_filter, tools, categories):
     print(json.dumps(shards))
 
 
-Run = collections.namedtuple("Run", "set category status expected cputime memory")
+Run = collections.namedtuple("Run", "set category status expected cputime memory reason")
 
 
 def load(directory):
@@ -221,13 +221,16 @@ def load(directory):
             runs[root.get("tool")][task] = Run(
                 name, columns.get("category"), columns.get("status"), run.get("expectedVerdict"),
                 float(columns.get("cputime", "0s").rstrip("s")),
-                int(columns.get("memory", "0B").rstrip("B")))
+                int(columns.get("memory", "0B").rstrip("B")), columns.get("reason"))
     return runs
 
 
 # SV-COMP's score for each kind of answer.
 SCORE = {"Correct TRUE": 2, "Correct FALSE": 1, "Wrong TRUE": -32, "Wrong FALSE": -16}
-KINDS = list(SCORE) + ["Unknown", "Timeout", "Out of memory", "Other"]
+KINDS = list(SCORE) + ["Unknown", "Timeout", "Out of memory", "Unsupported property", "Crash",
+                       "Error"]
+# BenchExec's statuses of a run a signal stopped.
+SIGNALS = ("SEGMENTATION FAULT", "ABORTED", "KILLED", "SIGNAL")
 
 
 def kind(run):
@@ -239,7 +242,11 @@ def kind(run):
     # TIMEOUT, or TIMEOUT (true) when the tool printed a verdict too late.
     if status.startswith("TIMEOUT"):
         return "Timeout"
-    return "Out of memory" if status.startswith("OUT OF MEMORY") else "Other"
+    if status.startswith("OUT OF MEMORY"):
+        return "Out of memory"
+    if status == "ERROR (unsupported property)":
+        return "Unsupported property"
+    return "Crash" if status.startswith(SIGNALS) else "Error"
 
 
 def summary(new_dir, old_dir=None):
@@ -256,7 +263,9 @@ def summary(new_dir, old_dir=None):
             cputime = sum(r.cputime for r in runs) / 60
             print(f"| {category} | {tool} | {len(runs)} | "
                   + " | ".join(str(counts[k]) for k in KINDS) + f" | {score} | {cputime:.1f} min |")
-    print("\nOther is an error.")
+    print("\nUnsupported property: Vereda does not check the category's property. Crash: a "
+          "signal stopped it. Error: any other run without a verdict or a limit reached.")
+    reasons(new)
     if len(tools) == 2:
         both_correct(new, *tools, sets)
 
@@ -271,6 +280,23 @@ def summary(new_dir, old_dir=None):
         compare(new["Vereda"], load(old_dir)["Vereda"])
     # ESBMC's wrong verdicts are listed, but only Vereda's fail the run.
     return 1 if any(r.category == "wrong" for r in new["Vereda"].values()) else 0
+
+
+def reasons(new, limit=30):
+    """Vereda's runs with no verdict, crash or error, by reason (its numbers
+    replaced, so that one cause is one row), most frequent first."""
+    counts = collections.Counter()
+    for run in new.get("Vereda", {}).values():
+        k = kind(run)
+        if k in ("Unknown", "Crash", "Error"):
+            why = re.sub(r"\d+", "N", run.reason) if run.reason else run.status
+            counts[(k, why)] += 1
+    if not counts:
+        return
+    print("\n### Unknown, crashes and errors by reason\n")
+    print("| Kind | Reason | Tasks |\n|---|---|---|")
+    for (k, why), n in counts.most_common(limit):
+        print(f"| {k} | `{why}` | {n} |")
 
 
 def both_correct(new, a, b, sets):

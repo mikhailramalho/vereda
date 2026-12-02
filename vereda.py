@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -441,7 +442,13 @@ def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        code = main()
+        # A binary a signal stopped (a crash) stops this the same way, so that
+        # BenchExec and the shell report the signal, not an exit code.
+        if code is not None and code < 0:
+            signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        sys.exit(code)
     except OSError as e:
         # A clang, llvm-link or binary that cannot be run, or an input that
         # cannot be read: an error, not the traceback's exit code 1 (FAILED).
