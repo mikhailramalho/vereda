@@ -21,5 +21,6 @@ int main(void)
 // RUN: -m32
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
+// Vereda: ESBMC expects tm_isdst cleared, but glibc's 32-bit timegm leaves the struct whole when only time_t overflows (glibc 2.43, -m32)
+// MODE: KNOWNBUG
 // Vereda: verdict FAILED
