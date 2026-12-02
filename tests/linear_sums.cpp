@@ -32,6 +32,22 @@ int main() {
   assert(!t.isTrue(t.eq(t.shl(x, t.bv(1, 32)), t.mul(y, t.bv(2, 32)))));
   assert(t.shl(x, t.bv(32, 32)) == t.bv(0, 32));
 
+  // Negation, bitwise all-ones, and constant-offset equalities.
+  Term allOnes = t.bv(llvm::APInt::getAllOnes(32));
+  assert(t.isTrue(t.eq(t.sub(t.bv(0, 32), x), t.mul(x, allOnes))));
+  assert(t.isTrue(t.eq(t.mul(allOnes, x), t.sub(t.bv(0, 32), x))));
+  assert(!t.isTrue(t.eq(t.sub(t.bv(0, 32), x), t.mul(y, allOnes))));
+  assert(t.bvor(x, allOnes) == allOnes);
+  assert(t.bvor(allOnes, x) == allOnes);
+  assert(t.bvxor(x, allOnes) == t.bvnot(x));
+  assert(t.bvxor(allOnes, x) == t.bvnot(x));
+  assert(t.isTrue(t.eq(t.bvxor(x, allOnes), t.bvnot(x))));
+  assert(t.isTrue(t.eq(t.add(x, t.bv(-5, 32)), t.sub(x, t.bv(5, 32)))));
+  assert(t.isFalse(t.eq(t.add(x, t.bv(3, 32)), t.add(x, t.bv(5, 32)))));
+  assert(t.isFalse(t.eq(t.add(x, t.bv(3, 32)), x)));
+  assert(t.isFalse(t.eq(t.sub(x, t.bv(3, 32)), x)));
+  assert(t.isFalse(t.eq(t.sub(t.bv(3, 32), x), t.sub(t.bv(5, 32), x))));
+
   // Constant left shifts stay Op::Shl (non-arithmetic), while Op::Mul stays arithmetic
   // so Memory::ite's flush heuristic on pointer-stride multiplications is preserved.
   assert(!t.arithmetic(t.shl(x, t.bv(3, 32))));

@@ -1021,6 +1021,8 @@ Ref Terms::bvor(const Ref &a0, const Ref &b0) {
     FOLD2(bv(*ca | *cb))
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvor(x, y); }))
       return r;
+    if ((ca && ca->isAllOnes()) || (cb && cb->isAllOnes()))
+      return bv(APInt::getAllOnes(a.width()));
     if (cb && cb->isZero()) return a;
     if (ca && ca->isZero()) return b;
     if (a == b) return a;
@@ -1034,9 +1036,24 @@ Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
     FOLD2(bv(*ca ^ *cb))
     if (cb && cb->isZero()) return a;
     if (ca && ca->isZero()) return b;
+    if (cb)
+      if (const Node *n = node(a); n && n->op == Op::BVNot) {
+        a = n->a;
+        b = bv(~*cb);
+        continue;
+      }
+    if (ca)
+      if (const Node *n = node(b); n && n->op == Op::BVNot) {
+        b = n->a;
+        a = bv(~*ca);
+        continue;
+      }
     if (a == b) return bv(0, a.width());
-    if (!regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
-      return makeComm(Op::BVXor, a, b);
+    if (regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
+      continue;
+    if (cb && cb->isAllOnes()) return bvnot(a);
+    if (ca && ca->isAllOnes()) return bvnot(b);
+    return makeComm(Op::BVXor, a, b);
   }
 }
 Ref Terms::bvnot(const Ref &a) {
@@ -1264,6 +1281,43 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
       };
       if (shlMulEqual(a, b) || shlMulEqual(b, a))
         return boolean(true);
+      auto negMulEqual = [&](const Ref &subNode, const Ref &mulNode) {
+        const Node *ns = node(subNode), *nm = node(mulNode);
+        if (!ns || ns->op != Op::Sub || !nm || nm->op != Op::Mul)
+          return false;
+        const APInt *z = constant(ns->a);
+        if (!z || !z->isZero())
+          return false;
+        const APInt *k = constant(nm->b);
+        const Ref &y = k ? nm->a : nm->b;
+        if (!k)
+          k = constant(nm->a);
+        return k && k->isAllOnes() && ns->b == y;
+      };
+      if (negMulEqual(a, b) || negMulEqual(b, a))
+        return boolean(true);
+      auto splitOffset = [&](const Ref &e) -> std::pair<Ref, APInt> {
+        if (const Node *n = node(e)) {
+          if (n->op == Op::Add) {
+            if (const APInt *k = constant(n->b))
+              return {n->a, *k};
+            if (const APInt *k = constant(n->a))
+              return {n->b, *k};
+          } else if (n->op == Op::Sub) {
+            if (const APInt *k = constant(n->b))
+              return {n->a, -(*k)};
+          }
+        }
+        return {e, APInt(e.width(), 0)};
+      };
+      auto [ba, oa] = splitOffset(a);
+      auto [bb, ob] = splitOffset(b);
+      if (ba == bb)
+        return boolean(oa == ob);
+      const Node *na = node(a), *nb = node(b);
+      if (na && nb && na->op == Op::Sub && nb->op == Op::Sub && na->b == nb->b)
+        if (const APInt *c1 = constant(na->a), *c2 = constant(nb->a); c1 && c2)
+          return boolean(*c1 == *c2);
     }
     const Ref *c = ca ? &a : cb ? &b : nullptr;
     const Ref &x = ca ? b : a;
