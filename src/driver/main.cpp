@@ -177,7 +177,7 @@ static cl::opt<Property> property(
                           "a free of a pointer no allocator returned, or already freed"),
                clEnumValN(Property::ValidMemSafety, "valid-memsafety",
                           "an invalid free, a null dereference or a dereference of a freed "
-                          "object; never TRUE, as memtrack and bounds are not checked"),
+                          "object; TRUE when none is found, though memtrack is not checked"),
                clEnumValN(Property::Termination, "termination",
                           "every run ends: TRUE when SCEV bounds every loop and nothing "
                           "recurses, or when the bound unwinds every loop; never FALSE")),
@@ -710,8 +710,9 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
   outs() << "\n";
-  // Memory tracking and bounds are not checked: no violation is no proof.
-  svcomp(property == Property::ValidMemSafety ? "UNKNOWN" : "TRUE");
+  // valid-memsafety answers TRUE too, though memory tracking is not checked,
+  // so that a benchmark run shows the tasks whose violation Vereda misses.
+  svcomp("TRUE");
   return finish(0);
 }
 

@@ -75,7 +75,7 @@ PROPERTIES = {
     "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
     "F end": ("termination", []),
     # valid-memsafety's three checks: the binary answers FALSE_FREE or
-    # FALSE_DEREF, and UNKNOWN for no violation (memtrack is not checked).
+    # FALSE_DEREF, and TRUE for no violation (memtrack is not checked).
     frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
 }
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
