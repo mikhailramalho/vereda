@@ -114,6 +114,11 @@ int main() {
   assert(t.sub(t.sub(sum, t.bv(4, 64)), t.bv(6, 64)) == t.sub(sum, t.bv(10, 64)));
   assert(t.add(t.sub(t.bv(4, 64), x), t.bv(6, 64)) == t.sub(t.bv(10, 64), x));
   assert(t.sub(t.sub(t.bv(10, 64), x), t.bv(4, 64)) == t.sub(t.bv(6, 64), x));
+  // Cancelling c - (c - y) returns y verbatim without breaking sharing on
+  // c2 - (y +/- c1) (#726).
+  assert(t.sub(t.bv(4, 64), t.sub(t.bv(4, 64), sum)) == sum);
+  Term sharedOff = t.add(x, t.bv(2, 64));
+  assert(t.sub(t.bv(10, 64), sharedOff) != t.sub(t.bv(8, 64), x));
   Term aligned = t.sub(t.add(t.mul(x, t.bv(8, 64)), t.bv(20, 64)), t.bv(4, 64));
   assert(t.extract(aligned, 2, 0) == t.bv(0, 3));
 
@@ -135,5 +140,6 @@ int main() {
   checkWrap(t.sub(t.sub(x, c1), c2), (*solver)->mkBVSub((*solver)->mkBVSub(sx, sc1), sc2));
   checkWrap(t.sub(t.add(c1, x), c2), (*solver)->mkBVSub((*solver)->mkBVAdd(sc1, sx), sc2));
   checkWrap(t.sub(t.sub(c1, x), c2), (*solver)->mkBVSub((*solver)->mkBVSub(sc1, sx), sc2));
+  checkWrap(t.sub(c1, t.sub(c1, x)), (*solver)->mkBVSub(sc1, (*solver)->mkBVSub(sc1, sx)));
   return 0;
 }
