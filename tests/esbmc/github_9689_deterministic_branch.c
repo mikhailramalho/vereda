@@ -13,8 +13,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9689_deterministic_branch
-// Needs: --witness-output-yaml -
-// RUN: --witness-output-yaml - --no-unwinding-assertions --unwind 10
+// Needs: --witness-output-yaml
+// RUN: --witness-output-yaml -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "target"

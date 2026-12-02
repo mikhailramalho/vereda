@@ -10,8 +10,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/irep2_only_complex_compound_assign_scalar_fail
-// Needs: --clang-c-irep2-adjust-only
-// RUN: --clang-c-irep2-adjust-only --incremental-bmc
-// MODE: FUTURE
+// RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

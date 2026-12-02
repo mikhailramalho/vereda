@@ -6,5 +6,9 @@ int main(int argc, char *argv[])
     printf("%d",*ptr);   // output --539222987
 }
 // Imported from ESBMC regression/cstd/scanf-bug-2
-// RUN: --overflow-check -m64
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check -m64
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: KNOWNBUG
+// Vereda: verdict FAILED
+// KNOWNBUG in ESBMC too, which also fails it: malloc may return null, and scanf writes through ptr.

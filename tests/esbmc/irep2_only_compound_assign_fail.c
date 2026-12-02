@@ -11,8 +11,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/irep2_only_compound_assign_fail
-// Needs: --clang-c-irep2-adjust-only
-// RUN: --overflow-check --clang-c-irep2-adjust-only
-// MODE: FUTURE
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

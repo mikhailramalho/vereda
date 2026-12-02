@@ -19,6 +19,7 @@ void *malloc(size_t);
 char __VERIFIER_nondet_char(void);
 unsigned __VERIFIER_nondet_uint(void);
 void __VERIFIER_assume(int);
+size_t __vereda_object_size(const void *p);
 
 // Byte len of the text goes to s[len] if len < cap. These are macros so
 // that len stays a value, not memory.
@@ -40,8 +41,13 @@ void __VERIFIER_assume(int);
 static size_t string(char *s, size_t cap, size_t len, const void *p, int wide, int prec,
                      int width, int left) {
 #define AT(i) (wide ? (char)((const wchar_t *)p)[i] : ((const char *)p)[i])
+  // A string with no NUL in its object reads one character past the
+  // object's end, which the bounds check reports (C17 7.21.6.1p8: without
+  // a precision covering it, the array must hold a NUL), and stops there, so
+  // that its length never passes what is left of the object.
+  size_t room = __vereda_object_size(p) / (wide ? sizeof(wchar_t) : 1);
   int n = 0;
-  while ((prec < 0 || n < prec) && AT(n))
+  while ((prec < 0 || n < prec) && AT(n) && (size_t)n < room)
     ++n;
   if (!left)
     PAD(' ', width - n);
@@ -239,13 +245,24 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap) {
                       : (prec < 0 ? 16 : digits) + 12;
       if (most < (unsigned)width)
         most = width;
+      unsigned lo = (unsigned)width > 1 ? (unsigned)width : 1;
       unsigned k = __VERIFIER_nondet_uint();
-      __VERIFIER_assume(k >= 1 && k >= (unsigned)width && k <= most);
-      for (unsigned i = 0; i < k; ++i) {
-        char c = __VERIFIER_nondet_char();
-        __VERIFIER_assume(c != 0);
-        PUT(c);
+      if (k < lo)
+        k = lo;
+      if (k > most)
+        k = lo;
+      if (len < cap) {
+        size_t avail = cap - len;
+        for (unsigned i = 0; i < most; ++i) {
+          if ((i < k) & (i < avail)) {
+            char c = __VERIFIER_nondet_char();
+            if (!c)
+              c = 1;
+            s[len + i] = c;
+          }
+        }
       }
+      len += k;
     }
   }
   return len;

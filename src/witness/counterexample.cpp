@@ -1,61 +1,146 @@
 #include "witness/counterexample.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringMap.h>
+#include <llvm/Demangle/Demangle.h>
+#include <llvm/Support/MathExtras.h>
 #include <llvm/Support/WithColor.h>
+
+// glibc before 2.41 declares its *f128 functions for GCC only (clang counts
+// as GCC 4.2); the function is there all the same.
+#if !__HAVE_FLOAT128
+extern "C" int strfromf128(char *, size_t, const char *, __float128);
+#endif
 
 using namespace llvm;
 
 namespace vereda::witness {
 
-// The assignment of value to text as a C statement and the value's grouped
-// bits, e.g. {"x = 99;", "00000000 ... 01100011"}; bits are empty for
-// Booleans. A value C has no constant for (none in the model, or wider than
-// 64 bits) makes the statement a comment.
-static std::pair<std::string, std::string> assignment(solver::Model &model,
-                                                      const encode::Term &value,
-                                                      const std::string &text, bool isUnsigned) {
-  std::string lhs = text + " = ";
-  const APInt *v = model.value(value);
-  if (!v)
-    return {"// " + lhs + "?", ""};
-  if (value.isBool())
-    return {lhs + (v->isOne() ? "true;" : "false;"), ""};
-  std::string bits; // by hand: APInt::toString in base 2 cost more than the rest
-  for (unsigned i = v->getBitWidth(); i-- > 0;)
-    bits += (*v)[i] ? '1' : '0';
-  if (v->getBitWidth() > 64)
-    return {"// " + lhs + "0b" + bits, ""};
-  std::string decimal;
-  if (isUnsigned) {
-    uint64_t u = v->getZExtValue();
-    // An unsuffixed decimal constant past LLONG_MAX has no type.
-    decimal = std::to_string(u) + (u > INT64_MAX ? "u" : "");
-  } else {
-    int64_t i = v->getSExtValue();
-    // -9223372036854775808 negates a constant that has no type.
-    decimal = i == INT64_MIN ? "-9223372036854775807 - 1" : std::to_string(i);
+namespace {
+// Last printed value of a variable, keyed by what makes the printed statement
+// identical: checking this before formatting avoids string allocations on
+// unchanged values at merge points and loop headers.
+struct LastValue {
+  enum Kind : uint8_t { Unset, Unknown, Bool, Int64, UInt64, Wide, Float, Pointer } kind = Unset;
+  const void *termId = nullptr;
+  bool isUnsigned = false;
+  uint64_t val = 0;
+  std::string wide; // the bits when kind is Wide (binary) or Float (hex), else
+                    // the C expression when Pointer
+};
+} // namespace
+
+static void writeGroupedBits(raw_ostream &os, const APInt &v) {
+  unsigned w = v.getBitWidth();
+  char buf[144]; // at most 128 bits + 15 spaces
+  size_t len = 0;
+  for (unsigned i = w; i-- > 0;) {
+    if (len && (i + 1) % 8 == 0)
+      buf[len++] = ' ';
+    buf[len++] = v[i] ? '1' : '0';
   }
-  std::string grouped;
-  for (size_t i = 0; i < bits.size(); ++i) {
-    if (i && (bits.size() - i) % 8 == 0)
-      grouped += ' ';
-    grouped += bits[i];
+  WithColor(os, raw_ostream::BRIGHT_BLACK) << " // " << StringRef(buf, len);
+}
+
+// A half, float, double, x86 long double or fp128 as ESBMC prints a float,
+// as a C constant: %.6e with the exponent unpadded, a suffix (f for a float,
+// L for a long double, Q for an fp128 as GCC and clang read __float128, none
+// for a half), +INFINITY, -NAN and so on. Every format converts exactly to
+// binary128, which glibc's strfromf128 rounds exactly (APFloat's toString
+// truncates before it rounds to the digits asked for and gets the last digit
+// wrong now and then).
+static void writeFloat(raw_ostream &os, const APInt &v) {
+  unsigned w = v.getBitWidth();
+  APFloat f(w == 16   ? APFloat::IEEEhalf()
+            : w == 32 ? APFloat::IEEEsingle()
+            : w == 64 ? APFloat::IEEEdouble()
+            : w == 80 ? APFloat::x87DoubleExtended()
+                      : APFloat::IEEEquad(),
+            v);
+  const char *sign = f.isNegative() ? "-" : "+";
+  if (f.isInfinity() || f.isNaN()) {
+    os << sign << (f.isNaN() ? "NAN" : "INFINITY");
+    return;
   }
-  return {lhs + decimal + ";", grouped};
+  bool lost;
+  f.convert(APFloat::IEEEquad(), APFloat::rmNearestTiesToEven, &lost);
+  APInt bits = f.bitcastToAPInt();
+  __float128 q;
+  std::memcpy(&q, bits.getRawData(), sizeof q);
+  char buf[48];
+  strfromf128(buf, sizeof buf, "%.6e", q);
+  auto [digits, exponent] = StringRef(buf).split('e');
+  int e = std::atoi(exponent.data());
+  os << digits << 'e' << (e < 0 ? '-' : '+') << std::abs(e)
+     << (w == 32 ? "f" : w == 80 ? "L" : w == 128 ? "Q" : "");
+}
+
+// A pointer's value as C writes it where fn runs: null, an address outside
+// the program, or the address of a function or of a named object in scope
+// there (or a subobject of it whose type is target, what the pointer points
+// to; null for void * or unknown). None for an object without a name in
+// scope there, such as a heap object, or no subobject of type target.
+static std::optional<std::string> pointerExpr(const walker::Trace &trace, const APInt &v,
+                                              const DIType *target, StringRef fn) {
+  unsigned bits = trace.pointerBits;
+  uint64_t object = v.extractBitsAsZExtValue(v.getBitWidth() - bits, bits);
+  uint64_t offset = v.extractBitsAsZExtValue(bits, 0);
+  if (!object)
+    return offset ? "(void *)0x" + utohexstr(offset, /*LowerCase=*/true) : "NULL";
+  const walker::ObjectName *name = trace.objectName(object);
+  if (!name || (!name->function.empty() && name->function != fn))
+    return std::nullopt;
+  if (name->isFunction)
+    return offset ? std::nullopt : std::optional<std::string>(name->name);
+  std::optional<std::string> path = ir::addressPath(name->type, offset, target);
+  if (path)
+    return "&" + name->name + *path;
+  // A void * into padding or a bitfield's unit.
+  if (!target)
+    return "(char *)&" + name->name + " + " + std::to_string(offset);
+  return std::nullopt;
 }
 
 void printCounterexample(solver::Model &model, const walker::Trace &trace,
                          const checks::Checks &checks, unsigned violated, raw_ostream &os,
                          bool showLibraryStates) {
   os << "\n";
-  WithColor(os, raw_ostream::RED, /*Bold=*/true) << "[Counterexample]";
-  os << "\n\n";
+  WithColor(os, raw_ostream::RED, /*Bold=*/true) << "[COUNTEREXAMPLE]";
+  os << "\n";
   unsigned n = 0;
+  StringMap<std::string> demangled;
+  auto demangleFn = [&](StringRef fn) -> StringRef {
+    auto [it, fresh] = demangled.try_emplace(fn);
+    if (fresh)
+      it->second = llvm::demangle(fn);
+    return it->second;
+  };
+  auto writeLoc = [&](const ir::SourceLoc &loc) {
+    StringRef fn = demangleFn(loc.function);
+    if (loc.file.empty() || loc.file == "<unknown>") {
+      os << "function " << fn;
+      return;
+    }
+    os << "file " << loc.file << " line " << loc.line;
+    if (loc.col)
+      os << " column " << loc.col;
+    os << " function " << fn;
+  };
+
   // Merge points (loop heads, joins) repeat a variable's value under their
   // own debug record; print a variable only when its value changes.
   // This also hides a source assignment of the same value.
-  StringMap<std::string> last;
+  StringMap<LastValue> last;
+  // The last value of each variable, by function, for the length of a VLA
+  // dimension the debug info names by its variable (__vla_expr1).
+  StringMap<uint64_t> lengths;
+  SmallString<128> keyBuf;
+  std::string textBuf;
   for (const walker::Step &step : trace) {
     if (step.kind == walker::Step::Call || step.kind == walker::Step::Branch ||
         (step.kind == walker::Step::Check && step.check != violated))
@@ -64,44 +149,184 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       continue;
     if (step.kind == walker::Step::Check)
       break;
+    const ir::SourceLoc &loc = trace.loc(step);
     if (step.kind == walker::Step::Assumption) {
-      os << "\n/*\nAssumption:\n  " << step.loc.display() << "\n  " << step.text << "\n*/\n";
+      os << "\nAssumption:\n  ";
+      writeLoc(loc);
+      os << "\n  " << trace.text(step) << "\n";
       continue;
     }
-    StringRef file = step.loc.file;
+    StringRef file = loc.file;
     if (!showLibraryStates && file.consume_front("/rustc/")) {
       auto [hash, rest] = file.split('/');
       if (!hash.empty() && rest.starts_with("library/"))
         continue;
     }
-    std::string text = step.text;
+    StringRef text = trace.text(step);
     bool isUnsigned = step.isUnsigned;
+    const DIType *valueType = step.valueType;
     if (step.type) { // a store into memory: name the element or member written
       const APInt *off = model.value(step.offset);
       std::optional<std::string> path;
+      auto known = [&](const DIVariable *var) -> std::optional<uint64_t> {
+        auto it = lengths.find((loc.function + "::" + var->getName()).str());
+        return it == lengths.end() ? std::nullopt : std::optional<uint64_t>(it->second);
+      };
+      // A length the trace has no value for, as when the passes fold a
+      // pinned length into the allocation (#573), follows from the object's
+      // size when it is the only one missing: the size over the element's
+      // and the other lengths' product, if that divides it.
+      auto length = [&](const DIVariable *var) -> std::optional<uint64_t> {
+        if (std::optional<uint64_t> n = known(var))
+          return n;
+        auto *c = dyn_cast<DICompositeType>(ir::stripTypedefs(step.type));
+        if (!step.size || !c || !c->getBaseType())
+          return std::nullopt;
+        uint64_t rest = ir::stripTypedefs(c->getBaseType())->getSizeInBits() / 8;
+        bool found = false;
+        for (DINode *d : c->getElements())
+          if (auto *r = dyn_cast<DISubrange>(d)) {
+            auto *count = dyn_cast_if_present<ConstantInt *>(r->getCount());
+            auto *other = dyn_cast_if_present<DIVariable *>(r->getCount());
+            if (other == var) {
+              found = true;
+              continue;
+            }
+            std::optional<uint64_t> n = count   ? count->getZExtValue()
+                                        : other ? known(other)
+                                                : std::nullopt;
+            if (!n)
+              return std::nullopt;
+            rest = SaturatingMultiply(rest, *n);
+          }
+        if (!found || !rest || step.size % rest)
+          return std::nullopt;
+        return step.size / rest;
+      };
+      unsigned bytes = (step.isPointer ? trace.pointerBits : step.value.width()) / 8;
       if (off)
-        path = ir::memberPath(step.type, off->getZExtValue(), step.value.width() / 8,
-                              isUnsigned);
+        path = ir::memberPath(step.type, off->getZExtValue(), bytes, isUnsigned, length,
+                              &valueType);
       if (!path) // no single scalar to name (a bitfield's unit, a partial write)
         continue;
-      text += *path;
+      textBuf.assign(text.data(), text.size());
+      textBuf += *path;
+      text = textBuf;
     }
-    auto [stmt, bits] = assignment(model, step.value, text, isUnsigned);
-    std::string &prev = last[step.loc.function + "::" + text];
-    if (prev == stmt)
+    keyBuf.clear();
+    keyBuf.append(loc.function);
+    keyBuf.append("::");
+    keyBuf.append(text);
+    LastValue &prev = last[keyBuf];
+    if (prev.kind != LastValue::Unset && prev.termId == step.value.id() &&
+        prev.isUnsigned == isUnsigned)
       continue;
-    prev = stmt;
-    os << "\n// State " << ++n << " " << step.loc.display() << " thread 0\n  " << stmt;
-    if (!bits.empty())
-      WithColor(os, raw_ostream::BRIGHT_BLACK) << " // " << bits;
+
+    const APInt *v = model.value(step.value);
+    // A variable's value, which may be a VLA's length. A step skipped above
+    // has the term of the last one under this key, whose value lengths holds.
+    if (!step.type && !step.isPointer && v && v->getActiveBits() <= 64)
+      lengths[keyBuf] = v->getZExtValue();
+    if (step.isArtificial) // ESBMC shows no state for it
+      continue;
+    LastValue::Kind kind;
+    uint64_t val = 0;
+    std::string wideBits;
+    if (!v) {
+      kind = LastValue::Unknown;
+    } else if (step.isPointer) {
+      std::optional<std::string> expr =
+          pointerExpr(trace, *v, ir::pointee(valueType), loc.function);
+      if (!expr) // no C expression names it here
+        continue;
+      kind = LastValue::Pointer;
+      wideBits = std::move(*expr);
+    } else if (step.value.isBool()) {
+      kind = LastValue::Bool;
+      val = v->isOne();
+    } else if (step.isFloat && (v->getBitWidth() == 16 || v->getBitWidth() == 32 ||
+                                v->getBitWidth() == 64 || v->getBitWidth() == 80 ||
+                                v->getBitWidth() == 128)) {
+      kind = LastValue::Float;
+      wideBits = toString(*v, 16, false);
+    } else if (v->getBitWidth() > 64) {
+      kind = LastValue::Wide;
+      wideBits.reserve(v->getBitWidth());
+      for (unsigned i = v->getBitWidth(); i-- > 0;)
+        wideBits += (*v)[i] ? '1' : '0';
+    } else if (isUnsigned) {
+      uint64_t u = v->getZExtValue();
+      kind = u > INT64_MAX ? LastValue::UInt64 : LastValue::Int64;
+      val = u;
+    } else {
+      kind = LastValue::Int64;
+      val = static_cast<uint64_t>(v->getSExtValue());
+    }
+
+    bool wide = kind == LastValue::Wide || kind == LastValue::Float || kind == LastValue::Pointer;
+    bool same = prev.kind == kind && (wide ? prev.wide == wideBits : prev.val == val);
+    if (same) {
+      prev.termId = step.value.id();
+      prev.isUnsigned = isUnsigned;
+      continue;
+    }
+    prev.kind = kind;
+    prev.termId = step.value.id();
+    prev.isUnsigned = isUnsigned;
+    prev.val = val;
+    if (wide)
+      prev.wide = std::move(wideBits);
+    else
+      prev.wide.clear();
+
+    os << "\nState " << ++n << " ";
+    writeLoc(loc);
+    os << " thread 0\n  ";
+    switch (kind) {
+    case LastValue::Unknown:
+      os << text << " = ?";
+      break;
+    case LastValue::Bool:
+      os << text << " = " << (val ? "true;" : "false;");
+      break;
+    case LastValue::Float:
+      os << text << " = ";
+      writeFloat(os, *v);
+      os << ";";
+      writeGroupedBits(os, *v);
+      break;
+    case LastValue::Wide:
+      os << text << " = 0b" << prev.wide;
+      break;
+    case LastValue::Pointer:
+      os << text << " = " << prev.wide << ";";
+      break;
+    case LastValue::UInt64:
+      // An unsuffixed decimal constant past LLONG_MAX has no type.
+      os << text << " = " << val << "u;";
+      writeGroupedBits(os, *v);
+      break;
+    case LastValue::Int64: {
+      int64_t i = static_cast<int64_t>(val);
+      // -9223372036854775808 negates a constant that has no type.
+      if (i == INT64_MIN)
+        os << text << " = -9223372036854775807 - 1;";
+      else
+        os << text << " = " << i << ";";
+      writeGroupedBits(os, *v);
+      break;
+    }
+    case LastValue::Unset:
+      break;
+    }
     os << "\n";
   }
   const checks::Check &c = checks[violated];
-  os << "\n// State " << ++n << " " << c.loc.display() << " thread 0\n"
-     << "/*\nViolated property:\n  " << c.loc.display() << "\n  " << c.comment << "\n";
+  os << "\nViolated property:\n  ";
+  writeLoc(c.loc);
+  os << "\n  " << c.comment << "\n";
   if (!c.expr.empty())
     os << "  " << c.expr << "\n";
-  os << "*/\n\n";
 }
 
 } // namespace vereda::witness

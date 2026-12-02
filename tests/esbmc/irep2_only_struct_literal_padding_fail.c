@@ -25,8 +25,8 @@ void c1(void) { char *x = malloc(1); if (!x) return; g = x; state = 1; }
 void c2(void) { free(g); }
 int main(void) { parse("c1"); parse("c1"); parse("c2"); return 0; }
 // Imported from ESBMC regression/esbmc/irep2_only_struct_literal_padding_fail
-// Needs: --clang-c-irep2-adjust-only --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
-// RUN: --clang-c-irep2-adjust-only --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --force-malloc-success
+// Needs: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
+// RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --force-malloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*forgotten memory.*$

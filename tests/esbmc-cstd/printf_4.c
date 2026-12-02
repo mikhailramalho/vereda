@@ -12,8 +12,8 @@ int main()
 #endif
 }
 // Imported from ESBMC regression/cstd/printf_4
-// Needs: --k-induction REQUIRES arch32
-// RUN: --32 --k-induction
-// MODE: FUTURE
+// Needs: --k-induction
+// RUN: -m32 --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

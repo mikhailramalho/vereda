@@ -36,8 +36,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_bodies_c_01
-// Needs: --irep2-bodies
-// RUN: --irep2-bodies --unwind 5 --incremental-bmc
-// MODE: FUTURE
+// RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

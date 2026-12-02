@@ -12,8 +12,8 @@ int main()
   *p=1;
 }
 // Imported from ESBMC regression/incremental-smt/incremental-20
-// Needs: --smt-during-symex --smt-symex-assert --k-induction --add-symex-value-sets
-// RUN: --smt-during-symex --smt-symex-assert --k-induction --add-symex-value-sets -Wno-error=implicit-function-declaration
-// MODE: FUTURE
+// Needs: --k-induction
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

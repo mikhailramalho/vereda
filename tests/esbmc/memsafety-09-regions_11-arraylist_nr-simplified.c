@@ -79,8 +79,8 @@ int main () {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memsafety-09-regions_11-arraylist_nr-simplified
-// Needs: --state-hashing --add-symex-value-sets --memory-leak-check --no-reachable-memory-leak --no-assertions --no-abnormal-memory-leak --malloc-zero-is-null REQUIRES arch32
-// RUN: --no-div-by-zero-check --force-malloc-success --state-hashing --add-symex-value-sets --no-align-check  --floatbv  -D'__builtin_unreachable()' --no-vla-size-check --32 --memory-leak-check --no-reachable-memory-leak --no-assertions --no-abnormal-memory-leak --malloc-zero-is-null
-// MODE: FUTURE
+// Needs: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --malloc-zero-is-null
+// RUN: --ub-div-by-zero-check=false --force-malloc-success '-D__builtin_unreachable()' --vla-size-check=false -m32 --memory-leak-check --no-reachable-memory-leak --no-assertions --no-abnormal-memory-leak --malloc-zero-is-null
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

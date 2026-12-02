@@ -9,5 +9,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_unroll
-// RUN: --no-unwinding-assertions
+// Needs: #pragma unroll as a loop bound under incremental BMC (ESBMC treats it as one; in C it is a hint)
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED

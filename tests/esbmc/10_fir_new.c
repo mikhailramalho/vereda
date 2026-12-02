@@ -313,6 +313,5 @@ void main()
 #endif
 }
 // Imported from ESBMC regression/esbmc/10_fir_new
-// RUN: --unwind 34
 // MODE: THOROUGH
 // EXPECT: ^VERIFICATION SUCCESSFUL$

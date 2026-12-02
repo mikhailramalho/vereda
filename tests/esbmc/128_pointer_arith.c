@@ -12,8 +12,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/128_pointer_arith
-// Needs: --clang-c-irep2-adjust-only
-// RUN: --clang-c-irep2-adjust-only
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

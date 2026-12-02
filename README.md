@@ -1,24 +1,32 @@
 # Vereda
 
-A bounded model checker for C that works on LLVM IR, with k-induction planned.
+A bounded model checker for C and Rust that works on LLVM IR, with k-induction planned.
 Vereda is Portuguese for a narrow trail: the walker follows every one through
 the program.
 
 ## What it does
 
-`vereda.py` compiles C to LLVM bitcode with clang, then the `vereda` binary
+`vereda.py` compiles C with clang or Rust with rustc to LLVM bitcode, then the `vereda` binary
 walks the IR from the entry function. As it walks, it unrolls loops and
 recursion and encodes each instruction as SMT terms through
 [camada](https://github.com/mikhailramalho/camada). The solver then either
-finds a counterexample or proves that none exists within the bound.
+finds a counterexample or proves that none exists within the bound. Without
+`--unwind`, Vereda checks bounds 1, 2, ... in turn (incremental BMC), resuming
+the walk where the last bound stopped, until the verdict no longer depends on
+the bound or bound 384 passes; `--no-incremental-bmc` instead unrolls each loop
+until its next iteration is unreachable.
 
 Supported today:
 
 - Properties: reachability of `reach_error`/`__VERIFIER_error`/`__assert_fail`,
   `__VERIFIER_assert`, plus unwinding and recursion assertions that check the
   bound was enough. With `--property-file`, one SV-COMP property: unreach-call,
-  or no-overflow through clang's signed-overflow sanitizer.
+  no-overflow through clang's signed-overflow sanitizer, or termination, shown
+  when SCEV bounds every loop and nothing recurses, or when the bound unwinds
+  every loop and recursion (never FALSE).
 - SV-COMP's `__VERIFIER_nondet_*` and `__VERIFIER_assume`, and `abort`/`exit`.
+- Stack allocations and VLAs above the target's `PTRDIFF_MAX` are reported as
+  `alloca: size exceeds PTRDIFF_MAX`; exactly the limit remains valid.
 - Integers, pointers, structs and arrays in byte-addressed memory; `malloc`,
   `calloc`, `free`, `memcpy`, `memmove`, `memset`.
 - Several C files, linked with llvm-link.
@@ -26,7 +34,7 @@ Supported today:
 
 Anything else, such as floats, function pointers, threads or unmodelled
 library calls, ends the run with `VERIFICATION UNKNOWN` and names what was
-missing. Memory safety, overflow, k-induction, witnesses and concurrency are
+missing. General memory safety, k-induction and concurrency checks are
 planned (`docs/plan.md`, section 9).
 
 ## Build
@@ -56,6 +64,14 @@ instead of a download; an empty `MIMALLOC_SOURCE_DIR` keeps glibc's malloc.
 With it off, set `LLVM_DIR` (LLVM 23) and `camada_DIR` to installed
 copies, and `MIMALLOC_SOURCE_DIR` to use mimalloc.
 
+Rust uses rustc 1.100.0, whose bitcode matches LLVM 23. CMake uses `rustc`
+from PATH when it has that version, or `-DRUSTC_EXECUTABLE=/path/to/rustc`.
+With `DOWNLOAD_DEPENDENCIES=ON`, a missing or different system version makes
+it download the pinned compiler and standard library from static.rust-lang.org,
+verify their SHA-256 hashes, and install them under the dependency directory.
+This does not change rustup or install Cargo. Without downloads, supply rustc
+1.100.0. The selected path is saved beside the binary for the front end.
+
 CMake keeps a build directory's first compiler. If you switch
 `DOWNLOAD_DEPENDENCIES` on in an existing build directory, reconfigure with
 `cmake --fresh` or the link fails with "file format not recognized". The same
@@ -65,46 +81,126 @@ configure.
 ## Run
 
 ```sh
-./vereda.py --clang build/deps/llvm/LLVM-23.1.6-Linux-X64/bin/clang file.c --unwind 5
+./vereda.py file.c --unwind 5
+./vereda.py file.rs --unwind 5
 ```
 
-`vereda.py` takes C (`.c`, `.i`) or IR (`.ll`, `.bc`) inputs and its own
-flags (`--clang`, `--bin`, `-m32`/`-m64`, `-I`, `-D`, `--keep-ir`,
-`--property-file`, `-v`, and ESBMC's `--overflow-check`,
-`--unsigned-overflow-check` and `--ub-shift-check`, which compile in clang's
-sanitizer checks), and forwards everything else to the binary.
-`vereda.py -h` lists both sets. The main verifier flags:
+The C compiler defaults to `CLANG`, then the LLVM compiler recorded by CMake,
+then `clang` on PATH. Use `--clang <path>` to override it. Its major version must
+match the verifier's LLVM version; multi-file inputs use its sibling `llvm-link`.
+
+The version banner comes before compilation and includes the executable's
+build commit immediately after the camada version. Rebuilding refreshes the
+short commit hash; builds without Git metadata report `commit unknown`.
+
+`vereda.py` takes C (`.c`, `.i`), Rust (`.rs`) or IR (`.ll`, `.bc`) inputs and its own
+flags (`--clang`, `--rustc`, `--bin`, `-m32`/`-m64`, `-I`, `-D`, `--keep-ir`,
+`--property-file`, `-v`, and the checks it compiles in with clang's
+sanitizers: `--ub-signed-overflow-check`, `--unsigned-overflow-check`,
+`--ub-shift-check`, `--overflow-check` for both overflow checks, and
+`--ub-checks`), and forwards everything else to the binary. Each check flag
+checks one thing and takes `=true` or `=false`; the last one naming a check
+wins. `--ub-checks` turns on every opt-in undefined-behaviour check: signed
+overflow, shifts, floating-point to integer conversions, count-zero builtins,
+alignment and uninitialised reads (not unsigned overflow, which is defined, nor
+data races, which are not implemented). It stands for those six flags in its
+place, so `--ub-checks --ub-shift-check=false` leaves shifts out, an earlier
+`--ub-shift-check=false` is overridden, and `--ub-checks=false` turns all six
+off. Like the sanitizer flags, it needs C input to turn a check on; on IR input
+vereda.py forwards the four sanitizer flags to the binary, which leaves out the
+traps of a kind turned off. Unsigned
+arithmetic wraps by definition (C11 6.2.5p9), so its check has no `ub-`
+prefix. Unlike ESBMC's `--overflow-check`, which checks signed overflow,
+shifts and floating-point to integer conversions, Vereda's checks signed and
+unsigned overflow only; `tests/import_esbmc.py` translates ESBMC's flags.
+`vereda.py -h` lists both sets.
+
+Rust source is compiled with edition 2024, debug info, no optimisation,
+checked integer arithmetic and `panic=abort`. Ordinary `fn main()` and
+`#![no_main]` programs with a C entry point are accepted; verification enters
+the source main directly, bypassing Rust runtime startup. `--keep-ir` also
+works for Rust. `--rustc` (or `$RUSTC`) overrides CMake's compiler, and must
+still be version 1.100.0. Rust source currently targets the 64-bit host;
+`-m32`, C sanitizer flags, C property files, `-I` and `-D` are rejected.
+Cargo projects and external Rust crates are not built by this driver.
+
+The main verifier flags:
 
 | Flag | Meaning |
 |------|---------|
-| `--unwind N` | Loop iterations and recursion depth (default: unroll until the next iteration is unreachable) |
-| `--no-unwinding-assertions` | Assume the bound instead of checking it |
+| `--unwind N` | Check one bound: loop iterations and recursion depth N (without explicit global or per-loop bounds, Vereda checks bounds incrementally) |
+| `--unwindsetname F:I:N,...` | Unwind loop `I` of function `F` `N` times instead of `--unwind`, as ESBMC's flag; loops number from 0 in each function in the order of their back edges, an inner loop before the loop around it, as ESBMC counts them and as their unwinding assertions say, and `F` may be clang's USR (`c:@F@F#`) |
+| `--no-unwinding-assertions` | Assume loops and recursion end within the bound instead of checking it (unsound: a violation past the bound is missed, so SUCCESSFUL no longer means the program is safe); incremental BMC still uses the unwinding assertions to pick the bound, as ESBMC does |
 | `--no-summarize-array-loops` | Unroll the counting loops that only write `a[i]`, check or count, which are otherwise replaced by their effect (ESBMC replaces those that only check or count only under `--summarize-array-loops`) |
-| `--incremental-bmc`, `--max-k-step N` | Try bounds 1, 2, ... until the verdict does not depend on the bound |
+| `--incremental-bmc`, `--max-k-step N`, `--k-step N`, `--unlimited-k-steps` | Try bounds 1, 2, ... (by the step, up to 384 or N) until the verdict does not depend on the bound; the default without `--unwind` |
+| `--no-incremental-bmc` | Check one bound: unroll until the next iteration is unreachable, or to `--unwind` |
 | `--show-library-states` | Show Rust standard-library states in counterexamples |
 | `--multi-property` | Check every property instead of stopping at the first violation |
 | `--witness FILE` | Write the first counterexample that reaches `reach_error` as an SV-COMP violation witness (YAML 2.0); `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
-| `--property unreach-call\|no-overflow` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets it |
+| `--property unreach-call\|no-overflow\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_FREE` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets unreach-call, no-overflow and termination |
 | `--force-malloc-success` | `malloc` never returns null |
+| `--no-assertions` | Disable user assertion checks; unwinding and recursion checks remain enabled |
+| `--error-label L` | Report reaching the C label `L` as a failed assertion, `error label`, as ESBMC's `--error-label` (off with `--no-assertions`) |
+| `--ub-pointer-check` | Check writes into string literals and const objects, and invalid frees (default on; `=false` disables) |
+| `--ub-div-by-zero-check` | Check integer division/remainder by zero (default on for C and IR inputs unless `--property` is given; `=false` disables) |
+| `--ub-count-zero-check` | Check undefined zero arguments to `clz`/`ctz` builtins and LLVM count intrinsics; defined-zero variants remain valid (opt-in) |
+| `--ub-float-cast-overflow-check` | Check out-of-range floating-point to integer conversions (opt-in) |
+| `--ub-alignment-check` | Check alignment of typed memory accesses (opt-in) |
+| `--ub-uninit-check` | Check reads of uninitialised local values and memory (opt-in) |
+| `--ub-signed-overflow-check`, `--unsigned-overflow-check`, `--ub-shift-check`, `--overflow-check` | On IR input, `=false` leaves out the sanitizer traps of that kind compiled into the IR, and a branch that also checks a kind still on keeps its trap; `--overflow-check` stands for both overflow flags, and the later flag decides. With none of them every trap is checked |
+| `--memory-leak-check` | Request leak checking; currently errors because it is not implemented |
+| `--ub-data-race-check` | Request data-race checking; currently errors because it is not implemented |
+| `--deadlock-check` | Request deadlock checking; currently errors because it is not implemented |
+| `--vla-size-check` | Report stack allocations above `PTRDIFF_MAX`, an implementation limit rather than undefined behaviour (default on; `=false` disables; their paths still end at the allocation) |
 | `--solver bitwuzla\|z3\|cvc5` | SMT solver |
+| `--incremental-solver` | Keep one incremental solver across checks and bounds (with `bv-cnf-scope=permanent` on Bitwuzla) instead of a fresh one per solving phase |
+| `--fresh-solver` | Force a fresh Bitwuzla instance for the first solve and each solving phase of resumed incremental-BMC bounds |
 | `--dump-ir-only`, `--dump-ir-too` | Print the IR after the pass list, then stop or verify |
-| `--dump-smt-only`, `--dump-smt-too` | Print the formula as SMT-LIB, then stop or solve |
+| `--dump-smt-only`, `--dump-smt-too` | Print the formula as SMT-LIB, then stop or solve; under incremental BMC, each bound's formula after a `; bound k` line (`--dump-smt-only` goes on until the walk finishes every loop or to the largest bound, `--max-k-step`; under `--unlimited-k-steps` it warns and goes on until stopped) |
 | `--dump-dir D` | Write the dumps to files in `D` instead of printing them |
+
+Assertions, the current pointer checks, integer division/remainder-by-zero checks,
+and unwinding checks are enabled by default. The pointer checks include ESBMC's
+checks on `free` and `realloc`: a pointer made from an integer, one into a
+non-heap object or into the middle of a heap object, and a second free. General
+pointer bounds and lifetime checks are not implemented yet. Signed overflow, unsigned overflow
+and shift checks are opt-in through the frontend flags above; existing Rust
+overflow and bounds panics remain program failures. Leak, race and deadlock flags
+are disabled by default and the binary rejects an enabled request with error
+exit code 6, before loading the input. `--no-assertions` conflicts with an
+unreach-call property request, `--ub-pointer-check=false` with valid-free, `--no-unwinding-assertions` with termination. A selected property reports only its own failures.
+An `[INFO] Checks:` line before the walk names the checks the run counts,
+each after the flag that controls it: `assertions`, `unwinding-assertions`,
+`pointer`, `div-by-zero` and `vla-size` by default, then the opt-in ones given
+(`signed-overflow`, `unsigned-overflow`, `shift`, `float-cast-overflow`,
+`count-zero`, `alignment`, `uninit`); under `--property`, `reach-error` or
+`valid-free` and the property's own checks. Run on IR directly, the binary
+also lists the sanitizer checks whose traps the IR holds.
 
 The run ends with a counterexample for each violation, a results list and
 one of `VERIFICATION SUCCESSFUL` (exit 0), `VERIFICATION FAILED` (exit 1) or
 `VERIFICATION UNKNOWN` (exit 2):
 
 ```
-** Results:
+[RESULTS]
 loop_unwind_false.c, function main
-  FAILED       [main.unwind.0]  line 10  unwinding assertion loop 0
+  FAILED       [main.assertion.1]  line 10  unwinding assertion loop 0
 
-** 1 of 1 properties failed
+Properties: 1 checked, 0 passed, 1 failed, 0 not checked
 
 VERIFICATION FAILED
 ```
+
+Stage activity and loop unwinding use `[PROGRESS]`; target, timings and memory
+use `[INFO]`; warnings use `[WARNING]`. A `[COUNTEREXAMPLE]` contains plain
+assumption and state blocks, with binary values as inline comments,
+followed by the violated property. `[RESULTS]` always appears for a verdict,
+including successful runs with no remaining checks. Its counts describe
+properties decided by the solver; checks resolved during the walk do not
+appear in that table. An UNKNOWN verdict gives its reason instead of counts.
+Property IDs, exit codes and the final `VERIFICATION ...` and SV-COMP verdict
+lines are unchanged.
 
 A run that ends in an error instead of a verdict (a bad option, an input that
 cannot be loaded, a failed compile) exits with 6, as in ESBMC.

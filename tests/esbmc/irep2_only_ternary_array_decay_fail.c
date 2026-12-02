@@ -9,9 +9,5 @@ int main(int argc, char **argv)
   return c[4];
 }
 // Imported from ESBMC regression/esbmc/irep2_only_ternary_array_decay_fail
-// Needs: --clang-c-irep2-adjust-only
-// RUN: --clang-c-irep2-adjust-only
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*array bounds violated.*$
-// Vereda: verdict none

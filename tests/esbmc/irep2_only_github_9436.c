@@ -27,8 +27,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/irep2_only_github_9436
-// Needs: --clang-c-irep2-adjust-only
-// RUN: --clang-c-irep2-adjust-only --ub-shift-check --overflow-check
-// MODE: FUTURE
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED

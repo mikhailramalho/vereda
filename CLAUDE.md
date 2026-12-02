@@ -18,7 +18,7 @@ ctest --test-dir build -j$(nproc)                         # everything, incl. ~6
 ctest --test-dir build -R 'vereda/loop_nested$' --output-on-failure   # one test
 ```
 
-Vereda builds with LLVM 23 only. With `DOWNLOAD_DEPENDENCIES`, a given `LLVM_DIR`, else an
+Vereda builds with LLVM 23 and rustc 1.100.0 only. With `DOWNLOAD_DEPENDENCIES`, a given `LLVM_DIR`, else an
 LLVM 23 in `/usr/lib/llvm-23`, else the pinned release (downloaded) is used, its own
 clang/lld becoming the compiler and linker (the release is an LTO build). camada is
 downloaded unless `camada_DIR` is given, and mimalloc's sources (built in place of glibc's
@@ -26,6 +26,14 @@ malloc) unless `MIMALLOC_SOURCE_DIR` is. Set
 `VEREDA_DEPS_DIR` to share downloads between build directories and worktrees. Without
 `DOWNLOAD_DEPENDENCIES`, set `LLVM_DIR` (LLVM 23) and `camada_DIR`. A build directory
 configured with an older LLVM fails to configure; reconfigure it with `cmake --fresh`.
+
+Rust uses `RUSTC_EXECUTABLE` when given, else rustc 1.100.0 on PATH, else (with
+`DOWNLOAD_DEPENDENCIES`) the pinned compiler and standard library installed under
+the dependency directory. CMake saves the selected path beside the binary;
+`vereda.py file.rs` uses it, or `--rustc`/`RUSTC` to override it. Rust compiles at
+opt-level 0 with debug info, overflow checks and panic=abort. Ordinary Rust main
+is called directly, bypassing runtime startup. Source verification currently
+supports the 64-bit host only; C sanitizer/property-file flags are rejected.
 
 Run the verifier through the front end, which compiles C with clang (and llvm-link for
 several files) and forwards every flag it does not know to the binary:
@@ -38,11 +46,13 @@ several files) and forwards every flag it does not know to the binary:
 The binary (`build/vereda`) takes only `.bc`/`.ll`; its flags are `cl::opt`s in
 `src/driver/main.cpp`. Useful for debugging: `--dump-ir-only`, `--dump-smt-only`,
 `--dump-dir <dir>`, `--keep-ir` (front end). Exit codes: 0 SUCCESSFUL, 1 FAILED, 2 UNKNOWN,
-6 error (as ESBMC).
+6 error (as ESBMC). Without `--unwind` the binary checks bounds 1, 2, ... (incremental
+BMC, up to `--max-k-step`, 384); `--no-incremental-bmc` unrolls each loop until its next
+iteration is unreachable instead.
 
 ## Regression tests
 
-A test is a `.c`, `.i` or `.ll` file directly under `tests/<suite>/`, or
+A test is a `.c`, `.i`, `.rs` or `.ll` file directly under `tests/<suite>/`, or
 `tests/<suite>/<name>/main.c` for multi-file tests. Its comment header (`;` in IR)
 drives `tests/run.py`:
 
@@ -69,8 +79,8 @@ and so do tests still calling an `__ESBMC_*` or `__CPROVER_*` function after the
 `--mark` flips the mode of tests Vereda currently disagrees with. Every test has a 300 s
 timeout (`REGRESS_TIMEOUT`); a run that times out is skipped in any mode, and `--mark`
 never changes a mode because of one. A run may write at most 256 MB to any file, its
-output included (a loop unrolled without `--unwind` prints a line per iteration); one
-stopped there counts as timed out.
+output included (a loop unrolled under `--no-incremental-bmc` without `--unwind` prints
+a line per iteration); one stopped there counts as timed out.
 Every test also runs under a memory limit (`REGRESS_MEMORY_LIMIT`, 4096 MB of address
 space); going past it fails the test, except a KNOWNBUG one, and `--mark` leaves its mode
 alone. CI runs 3 tests at a time so that three such tests fit its 16 GB.
@@ -81,9 +91,10 @@ solve time, peak memory and verdict there; `tests.yml` uploads them. `tests/benc
 --clang <clang> --stats <base-dir> <head-dir> <base-bin> <head-bin>` picks the tests
 whose numbers changed between two such runs and measures them again with both binaries
 side by side (`--list <file>` measures a fixed list instead); it fails on a time, memory
-or verdict regression. `.github/workflows/perf.yml` takes the base's numbers from the
-Tests run on main (running the base's suite itself when main has none), the head's from
-the pull request's Tests run, and comments only the tests that got better or worse.
+or verdict regression. `tests.yml`'s `bench` job, which starts once `regression` has
+passed on a pull request, takes the base's numbers from the Tests run on main (running
+the base's suite itself when main has none), the head's from `regression`, and comments
+only the tests that got better or worse.
 
 ## Architecture
 
@@ -128,3 +139,6 @@ are created when that stage starts.
 - Record measurements and design decisions (including ones not adopted) as a new file
   `docs/survey/YYYY-MM-DD-short-title.md`, never by editing a shared file, so pull
   requests do not conflict.
+- Always record follow-up ideas, deferred work, and remaining gaps as GitHub issues
+  (`gh issue create`), and link those issue numbers in the survey entry or doc that
+  identifies them (`Follow-up issues: #...`) so nothing stays tracked only in prose.

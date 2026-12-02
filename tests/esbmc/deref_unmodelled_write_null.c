@@ -18,6 +18,6 @@ int main(void)
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*FAILED.*dereference failure: NULL pointer$
 // EXPECT: ^.*FAILED.*dereference failure: invalid pointer$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^.*FAILED.*dereference failure: invalid pointer$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

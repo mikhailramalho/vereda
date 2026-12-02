@@ -50,5 +50,6 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1087
-// RUN: --unwind 1
+// RUN: --max-k-step 16
 // EXPECT: ^VERIFICATION FAILED$
+// Capped at bound 16 so it does not spend the test timeout climbing incremental BMC's bounds.

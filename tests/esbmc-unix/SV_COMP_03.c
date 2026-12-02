@@ -63,8 +63,8 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/SV_COMP_03
-// Needs: --context-bound 3 --no-assertions --data-races-check
-// RUN: --context-bound 3 --no-assertions --data-races-check -Wno-error=implicit-function-declaration
-// MODE: FUTURE
+// Needs: --context-bound 3 --ub-data-race-check
+// RUN: --context-bound 3 --no-assertions --ub-data-race-check
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

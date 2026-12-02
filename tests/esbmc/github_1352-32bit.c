@@ -63,9 +63,9 @@ int main()
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1352-32bit
-// Needs: --no-unwinding-assertion --boolector REQUIRES arch32
-// RUN: --unwind 1 --no-unwinding-assertion --force-malloc-success --32 --boolector
-// MODE: FUTURE
+// RUN: --force-malloc-success -m32
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \bdereference failure: array bounds violated\b
-// Vereda: verdict none
+// MODE: FUTURE
+// Vereda: verdict FAILED
+// Vereda has no array bounds check, and fails for another reason: no model of pow.

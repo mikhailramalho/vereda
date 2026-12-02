@@ -10,6 +10,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/cbrtl_double_range
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

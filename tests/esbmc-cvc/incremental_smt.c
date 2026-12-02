@@ -20,8 +20,5 @@ int main(){
     }
 }
 // Imported from ESBMC regression/cvc/incremental_smt
-// Needs: --smt-during-symex --smt-symex-guard
-// RUN: --smt-during-symex --smt-symex-guard --cvc5
-// MODE: FUTURE
+// RUN: --solver cvc5
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

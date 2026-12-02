@@ -31,8 +31,8 @@ int main() {
 
 
 // Imported from ESBMC regression/witnesses_validate/reachsafety-correctnesswitness/svcomp_trex02_2_1
-// Needs: --force-realloc-success --state-hashing --add-symex-value-sets --interval-analysis --error-label ERROR --k-induction --max-inductive-step 3 --validate-correctness-witness --witness witness.yml REQUIRES arch32
-// RUN: --32 --no-div-by-zero-check --force-malloc-success --force-realloc-success --state-hashing --add-symex-value-sets --no-align-check --k-step 2 --floatbv --unlimited-k-steps --no-vla-size-check --no-pointer-check --interval-analysis --no-bounds-check --error-label ERROR --k-induction --max-inductive-step 3 --validate-correctness-witness --witness witness.yml
-// MODE: FUTURE
+// Needs: --force-realloc-success --interval-analysis --k-induction --max-inductive-step 3 --validate-correctness-witness --witness witness.yml
+// RUN: -m32 --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false --ub-pointer-check=false --interval-analysis --error-label ERROR --k-induction --max-inductive-step 3 --validate-correctness-witness --witness witness.yml
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

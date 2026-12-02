@@ -19,8 +19,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/goto-coverage/github_4715_irep2_bodies_cond_cov_01
-// Needs: --irep2-bodies
-// RUN: --irep2-bodies
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

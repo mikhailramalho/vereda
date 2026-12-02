@@ -7,8 +7,5 @@ int main()
   assert(resp==a+b);
 }
 // Imported from ESBMC regression/esbmc/github_485
-// Needs: --symbol-table-too
-// RUN: --overflow-check --symbol-table-too -Wno-error=implicit-function-declaration
-// MODE: FUTURE
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

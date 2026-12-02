@@ -119,7 +119,6 @@ main()
 }
 
 // Imported from ESBMC regression/esbmc/07_bs_new
-// RUN: --unwind 16
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

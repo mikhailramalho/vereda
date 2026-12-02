@@ -18,8 +18,8 @@ main()
 }
 
 // Imported from ESBMC regression/k-induction/z_sum_array
-// Needs: --k-induction REQUIRES arch32
-// RUN: --k-induction --32
-// MODE: KNOWNBUG
+// Needs: --k-induction
+// RUN: --k-induction -m32
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: KNOWNBUG
 // Vereda: verdict none

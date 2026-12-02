@@ -13,4 +13,7 @@ int main()
   assert(data->dummy == 42);
 }
 // Imported from ESBMC regression/esbmc/github_1173_2
+// Needs: __VERIFIER_nondet_uint typed unsigned without a declaration (ESBMC types its built-ins; C makes it int)
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED

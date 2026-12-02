@@ -9,8 +9,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-correctnesswitness/injected_location_no_assertions_fail
-// Needs: --no-assertions --validate-correctness-witness --witness witness.yml
-// RUN: --no-assertions --overflow-check --no-pointer-check --no-bounds-check --validate-correctness-witness --witness witness.yml
+// Needs: --validate-correctness-witness --witness witness.yml
+// RUN: --no-assertions --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --ub-pointer-check=false --validate-correctness-witness --witness witness.yml
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  witness invariant$

@@ -6,8 +6,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/termination8
-// Needs: --state-hashing --add-symex-value-sets --no-assertions --termination --max-inductive-step 3
-// RUN: --no-div-by-zero-check --force-malloc-success --state-hashing --add-symex-value-sets --no-align-check --k-step 2 --floatbv --no-vla-size-check --64 --no-pointer-check --no-bounds-check --no-assertions --termination --max-inductive-step 3
-// MODE: FUTURE
+// Needs: --termination --max-inductive-step 3
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m64 --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

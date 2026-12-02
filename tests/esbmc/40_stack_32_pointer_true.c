@@ -10,8 +10,8 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/40_stack_32_pointer_true
-// Needs: --stack-limit 96 REQUIRES arch32
-// RUN: --32 --stack-limit 96
-// MODE: FUTURE
+// Needs: --stack-limit 96
+// RUN: -m32 --stack-limit 96
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

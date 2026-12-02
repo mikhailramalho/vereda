@@ -14,5 +14,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/path_guard_copy_chain_bound
-// RUN: --unwind 41 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$

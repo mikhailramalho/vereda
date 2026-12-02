@@ -32,8 +32,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_bodies_01_fail
-// Needs: --irep2-bodies --bv
-// RUN: --irep2-bodies --bv
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

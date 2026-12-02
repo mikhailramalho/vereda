@@ -2966,8 +2966,8 @@ FYI: the random generator makes assumptions about the integer size. See platform
 ********************* end of statistics **********************/
 
 // Imported from ESBMC regression/csmith/csmith02
-// Needs: --partial-loops --full-inlining --state-hashing --no-library --no-return-value-opt --no-assertions --tuple-sym-flattener
-// RUN: --no-unwinding-assertions --unwind 15 --partial-loops --full-inlining --state-hashing --no-library --no-return-value-opt --no-assertions --tuple-sym-flattener
+// Needs: --no-library
+// RUN: --no-library --no-assertions
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

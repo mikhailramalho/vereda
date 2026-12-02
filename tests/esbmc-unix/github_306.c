@@ -30,8 +30,8 @@ int main() {
   }
 }
 // Imported from ESBMC regression/esbmc-unix/github_306
-// Needs: --state-hashing --k-induction --max-inductive-step 3 --interval-analysis REQUIRES arch32
-// RUN: --no-div-by-zero-check --force-malloc-success --state-hashing --no-align-check --k-step 20 --floatbv --unlimited-k-steps --32 --k-induction --max-inductive-step 3 --no-pointer-check --no-bounds-check --interval-analysis
-// MODE: FUTURE
+// Needs: --k-induction --max-inductive-step 3 --interval-analysis
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 20 --unlimited-k-steps -m32 --k-induction --max-inductive-step 3 --ub-pointer-check=false --interval-analysis
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

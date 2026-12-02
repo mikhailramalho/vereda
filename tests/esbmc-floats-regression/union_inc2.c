@@ -11,8 +11,8 @@ int main(void)
 }
 
 // Imported from ESBMC regression/floats-regression/union_inc2
-// Needs: --big-endian --interval-analysis REQUIRES arch32
-// RUN: --floatbv --32 --big-endian --interval-analysis -Wno-error=implicit-function-declaration
-// MODE: FUTURE
+// Needs: --big-endian --interval-analysis
+// RUN: -m32 --big-endian --interval-analysis
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

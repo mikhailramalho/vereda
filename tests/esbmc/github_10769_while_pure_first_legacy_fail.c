@@ -18,8 +18,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10769_while_pure_first_legacy_fail
-// Needs: --no-irep2-native-body --witness-output-yaml -
-// RUN: --unwind 6 --no-irep2-native-body --witness-output-yaml -
+// Needs: --witness-output-yaml
+// RUN: --witness-output-yaml -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)type: "branching"(?:(?!type:).)*?^\s+line: 16$

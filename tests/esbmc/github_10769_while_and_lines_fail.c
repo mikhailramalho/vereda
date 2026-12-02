@@ -18,8 +18,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10769_while_and_lines_fail
-// Needs: --witness-output-yaml -
-// RUN: --unwind 6 --witness-output-yaml -
+// Needs: --witness-output-yaml
+// RUN: --witness-output-yaml -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)type: "branching"(?:(?!type:).)*?^\s+line: 16$

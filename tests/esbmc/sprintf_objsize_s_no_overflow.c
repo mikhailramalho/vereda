@@ -16,8 +16,8 @@ int main(void)
   return sum;
 }
 // Imported from ESBMC regression/esbmc/sprintf_objsize_s_no_overflow
-// RUN: --overflow-check --incremental-bmc
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --incremental-bmc
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// %s of src reads past it when none of its 16 nondet bytes is 0, which is undefined in C; ESBMC's model stops at the array's end instead (#449).
 // MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict FAILED

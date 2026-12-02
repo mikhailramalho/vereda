@@ -13,8 +13,9 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc/github_199
-// Needs: --error-label ERROR --smt-during-symex --smt-symex-guard
-// RUN: --error-label ERROR --smt-during-symex --smt-symex-guard --z3 --unwind 1 --no-unwinding-assertions
-// MODE: FUTURE
+// RUN: --error-label ERROR --solver z3 --max-k-step 144
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN
+// Capped at bound 144 so it does not spend the test timeout climbing incremental BMC's bounds.

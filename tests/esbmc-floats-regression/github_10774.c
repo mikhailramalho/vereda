@@ -13,8 +13,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/floats-regression/github_10774
-// Needs: --interval-analysis --fixedbv
-// RUN: --interval-analysis --fixedbv --no-div-by-zero-check
+// Needs: --interval-analysis
+// RUN: --interval-analysis --ub-div-by-zero-check=false
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

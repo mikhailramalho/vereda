@@ -39,6 +39,6 @@ int main(void)
 // RUN: -m64 --incremental-bmc --multi-property
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  FAILED +\[follow\.null-pointer-dereference\.\d+\] +line +28 +dereference failure: NULL pointer$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^  FAILED +\[follow\.null-pointer-dereference\.\d+\] +line +28 +dereference failure: NULL pointer$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

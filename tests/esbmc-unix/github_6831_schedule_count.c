@@ -82,7 +82,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/github_6831_schedule_count
 // Needs: --context-bound 2 --memory-leak-check
-// RUN: --no-unwinding-assertions --unwind 1 --context-bound 2 --force-malloc-success --memory-leak-check
+// RUN: --context-bound 2 --force-malloc-success --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^Schedule reduction: peak_threads 3, schedules_explored 391, pruned_by_mpor 125, pruned_by_hash 0

@@ -63,8 +63,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_2229
-// Needs: --memory-leak-check --no-unwinding-assertion --gcse
-// RUN: --overflow --memory-leak-check --unwind 1 --no-unwinding-assertion --gcse
+// Needs: --memory-leak-check
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

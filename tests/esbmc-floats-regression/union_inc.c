@@ -18,8 +18,8 @@ int main(void)
 }
 
 // Imported from ESBMC regression/floats-regression/union_inc
-// Needs: --interval-analysis REQUIRES arch32
-// RUN: --floatbv --32 --interval-analysis
-// MODE: FUTURE
+// Needs: --interval-analysis
+// RUN: -m32 --interval-analysis
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

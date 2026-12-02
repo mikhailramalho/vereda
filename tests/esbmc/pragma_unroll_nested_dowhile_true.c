@@ -73,11 +73,10 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/pragma_unroll_nested_dowhile_true
-// Needs: --verbosity 9
-// RUN: --verbosity 9 --no-unwinding-assertions
-// MODE: FUTURE
+// Needs: #pragma unroll as a loop bound under incremental BMC (ESBMC treats it as one; in C it is a hint)
 // EXPECT: Applying #pragma unroll 3 to loop
 // EXPECT: Applying #pragma unroll 4 to loop
 // EXPECT: Applying #pragma unroll 5 to loop
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// MODE: FUTURE
+// Vereda: verdict FAILED

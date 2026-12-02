@@ -160,6 +160,6 @@ int main()
 // Imported from ESBMC regression/bitwuzla/github_6154_mux_rules
 // Needs: __ESBMC_exists
 // Needs: --no-standard-checks
-// RUN: --unwind 10 --no-standard-checks --bitwuzla
+// RUN: --no-standard-checks --bitwuzla
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -96,9 +96,9 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1091
-// RUN: --unwind 5 --force-malloc-success --multi-property
+// RUN: --force-malloc-success --multi-property
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*array bounds violated.*$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^.*array bounds violated.*$
 // MODE: FUTURE
 // Vereda: verdict UNKNOWN

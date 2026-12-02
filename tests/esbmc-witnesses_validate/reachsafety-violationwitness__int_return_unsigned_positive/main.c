@@ -9,8 +9,8 @@ int main(void)
   __VERIFIER_assert(x != 1); // target
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/int_return_unsigned_positive
-// Needs: --std c11 --validate-violation-witness --witness witness.yml
-// RUN: --64 --std c11 --validate-violation-witness --witness witness.yml
-// MODE: FUTURE
+// Needs: --validate-violation-witness --witness witness.yml
+// RUN: -m64 --std c11 --validate-violation-witness --witness witness.yml
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

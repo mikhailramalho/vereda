@@ -1,4 +1,4 @@
-# Every *.c or *.ll directly under a suite directory is a test, and so is
+# Every *.c, *.i, *.rs or *.ll directly under a suite directory is a test, and so is
 # every <suite>/<name>/main.c for tests with several files. The test's comment
 # header describes it; see run.py. The suite name is the ctest label, so
 # `ctest -L vereda` runs one suite.
@@ -7,6 +7,171 @@ set(REGRESS_TIMEOUT 300 CACHE STRING "Per-test timeout in seconds")
 # A test past this fails, unless KNOWNBUG: a CI runner that runs out of memory
 # stops answering instead of failing the job.
 set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address space)")
+
+# The registration-only fixture has no verifier library or C++ toolchain.
+if(TARGET libvereda)
+  add_test(NAME vereda/count_zeros
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/count_zeros.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/count_zeros PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/float_cast_overflow
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/float_cast_overflow.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/float_cast_overflow PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/alignment_check
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/alignment_check.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/alignment_check PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/uninit_check
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/uninit_check.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/uninit_check PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/libc_assertions
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/libc_assertions.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/libc_assertions PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/output_readers COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/output_readers.py")
+  set_tests_properties(vereda/output_readers PROPERTIES LABELS vereda)
+  add_test(NAME vereda/test_configurations COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_configurations.py")
+  set_tests_properties(vereda/test_configurations PROPERTIES LABELS vereda TIMEOUT 30)
+  add_executable(vereda-table-patterns table_patterns.cpp)
+  target_link_libraries(vereda-table-patterns PRIVATE libvereda)
+  add_test(NAME vereda/table_patterns COMMAND vereda-table-patterns)
+  set_tests_properties(vereda/table_patterns PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-store-reads store_reads.cpp)
+  target_link_libraries(vereda-store-reads PRIVATE libvereda)
+  add_test(NAME vereda/store_reads COMMAND vereda-store-reads)
+  set_tests_properties(vereda/store_reads PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-memory-flush memory_flush.cpp)
+  target_link_libraries(vereda-memory-flush PRIVATE libvereda)
+  add_test(NAME vereda/memory_flush COMMAND vereda-memory-flush)
+  set_tests_properties(vereda/memory_flush PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-memory-addresses memory_addresses.cpp)
+  target_link_libraries(vereda-memory-addresses PRIVATE libvereda)
+  add_test(NAME vereda/memory_addresses COMMAND vereda-memory-addresses)
+  set_tests_properties(vereda/memory_addresses PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-loop-transition loop_transition.cpp)
+  target_link_libraries(vereda-loop-transition PRIVATE libvereda)
+  add_test(NAME vereda/loop_transition COMMAND vereda-loop-transition)
+  set_tests_properties(vereda/loop_transition PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-solver-verdicts solver_verdicts.cpp)
+  target_link_libraries(vereda-solver-verdicts PRIVATE libvereda)
+  add_test(NAME vereda/solver_verdicts COMMAND vereda-solver-verdicts)
+  set_tests_properties(vereda/solver_verdicts PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-solver-aborts solver_aborts.cpp)
+  target_link_libraries(vereda-solver-aborts PRIVATE libvereda)
+  add_test(NAME vereda/solver_aborts COMMAND vereda-solver-aborts)
+  set_tests_properties(vereda/solver_aborts PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-lambda-dependencies lambda_dependencies.cpp)
+  target_link_libraries(vereda-lambda-dependencies PRIVATE libvereda)
+  add_test(NAME vereda/lambda_dependencies COMMAND vereda-lambda-dependencies)
+  set_tests_properties(vereda/lambda_dependencies PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-signed-ranges signed_ranges.cpp)
+  target_link_libraries(vereda-signed-ranges PRIVATE libvereda)
+  add_test(NAME vereda/signed_ranges COMMAND vereda-signed-ranges)
+  set_tests_properties(vereda/signed_ranges PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-ite-chain-eq ite_chain_eq.cpp)
+  target_link_libraries(vereda-ite-chain-eq PRIVATE libvereda)
+  add_test(NAME vereda/ite_chain_eq_terms COMMAND vereda-ite-chain-eq)
+  set_tests_properties(vereda/ite_chain_eq_terms PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-cellmap cellmap.cpp)
+  target_link_libraries(vereda-cellmap PRIVATE libvereda)
+  add_test(NAME vereda/cellmap COMMAND vereda-cellmap)
+  set_tests_properties(vereda/cellmap PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-condition-literals condition_literals.cpp)
+  target_link_libraries(vereda-condition-literals PRIVATE libvereda)
+  add_test(NAME vereda/condition_literals COMMAND vereda-condition-literals)
+  set_tests_properties(vereda/condition_literals PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-context-simplify context_simplify.cpp)
+  target_link_libraries(vereda-context-simplify PRIVATE libvereda)
+  add_test(NAME vereda/context_simplify COMMAND vereda-context-simplify)
+  set_tests_properties(vereda/context_simplify PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-float-choice-cmp float_choice_cmp.cpp)
+  target_link_libraries(vereda-float-choice-cmp PRIVATE libvereda)
+  add_test(NAME vereda/float_choice_cmp COMMAND vereda-float-choice-cmp)
+  set_tests_properties(vereda/float_choice_cmp PROPERTIES LABELS vereda TIMEOUT 120)
+  add_executable(vereda-float-self-cmp float_self_cmp.cpp)
+  target_link_libraries(vereda-float-self-cmp PRIVATE libvereda)
+  add_test(NAME vereda/float_self_cmp COMMAND vereda-float-self-cmp)
+  set_tests_properties(vereda/float_self_cmp PROPERTIES LABELS vereda TIMEOUT 120)
+  add_executable(vereda-float-bounds float_bounds.cpp)
+  target_link_libraries(vereda-float-bounds PRIVATE libvereda)
+  add_test(NAME vereda/float_bounds COMMAND vereda-float-bounds)
+  set_tests_properties(vereda/float_bounds PROPERTIES LABELS vereda TIMEOUT 120)
+  add_executable(vereda-boolean-facts boolean_facts.cpp)
+  target_link_libraries(vereda-boolean-facts PRIVATE libvereda)
+  add_test(NAME vereda/boolean_facts COMMAND vereda-boolean-facts)
+  set_tests_properties(vereda/boolean_facts PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-analysis-ir-deep analysis_ir_deep.cpp)
+  target_link_libraries(vereda-analysis-ir-deep PRIVATE libvereda)
+  add_test(NAME vereda/analysis_ir_deep COMMAND vereda-analysis-ir-deep)
+  set_tests_properties(vereda/analysis_ir_deep PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-encoder-constants encoder_constants.cpp)
+  target_link_libraries(vereda-encoder-constants PRIVATE libvereda)
+  add_test(NAME vereda/encoder_constants COMMAND vereda-encoder-constants)
+  set_tests_properties(vereda/encoder_constants PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-trailing-zeros trailing_zeros.cpp)
+  target_link_libraries(vereda-trailing-zeros PRIVATE libvereda)
+  add_test(NAME vereda/trailing_zeros COMMAND vereda-trailing-zeros)
+  set_tests_properties(vereda/trailing_zeros PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-bitwise constant_chains_bitwise.cpp)
+  target_link_libraries(vereda-constant-chains-bitwise PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_bitwise COMMAND vereda-constant-chains-bitwise)
+  set_tests_properties(vereda/constant_chains_bitwise PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-shifts constant_chains_shifts.cpp)
+  target_link_libraries(vereda-constant-chains-shifts PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_shifts COMMAND vereda-constant-chains-shifts)
+  set_tests_properties(vereda/constant_chains_shifts PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-division constant_chains_division.cpp)
+  target_link_libraries(vereda-constant-chains-division PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_division COMMAND vereda-constant-chains-division)
+  set_tests_properties(vereda/constant_chains_division PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-constant-chains-powers constant_chains_powers.cpp)
+  target_link_libraries(vereda-constant-chains-powers PRIVATE libvereda)
+  add_test(NAME vereda/constant_chains_powers COMMAND vereda-constant-chains-powers)
+  set_tests_properties(vereda/constant_chains_powers PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-commutative-sharing commutative_sharing.cpp)
+  target_link_libraries(vereda-commutative-sharing PRIVATE libvereda)
+  add_test(NAME vereda/commutative_sharing COMMAND vereda-commutative-sharing)
+  set_tests_properties(vereda/commutative_sharing PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/banner
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/banner.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/banner PROPERTIES LABELS vereda)
+  add_test(NAME vereda/out_of_memory
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/out_of_memory.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/out_of_memory PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/check_flags
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/check_flags.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/check_flags PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/libm_fold
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/libm_fold.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/libm_fold PROPERTIES LABELS vereda TIMEOUT 300)
+  add_test(NAME vereda/model_attributes
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/model_attributes.py"
+            "${LLVM_TOOLS_BINARY_DIR}/llvm-dis" "${CMAKE_BINARY_DIR}/models-32.bc"
+            "${CMAKE_BINARY_DIR}/models-64.bc")
+  set_tests_properties(vereda/model_attributes PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/frontend_options
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/frontend_options.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/frontend_options PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/ir_verify
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/ir_verify.py"
+            $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/opt"
+            "${CMAKE_CURRENT_SOURCE_DIR}/vereda/loop_thread_phi_existing_edge.ll")
+  set_tests_properties(vereda/ir_verify PROPERTIES LABELS vereda TIMEOUT 60)
+  # The models compile without FP contraction, as vereda.py compiles programs:
+  # no a * b + c may become llvm.fmuladd, which the encoder rounds once.
+  add_test(NAME vereda/models_unfused
+    COMMAND sh -c "! for bc; do \"$0\" -o - \"$bc\"; done | grep llvm.fmuladd"
+            "${LLVM_TOOLS_BINARY_DIR}/llvm-dis"
+            "${CMAKE_BINARY_DIR}/models-32.bc" "${CMAKE_BINARY_DIR}/models-64.bc")
+  set_tests_properties(vereda/models_unfused PROPERTIES LABELS vereda TIMEOUT 60)
+endif()
 
 file(GLOB suites LIST_DIRECTORIES true RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
      "${CMAKE_CURRENT_SOURCE_DIR}/*")
@@ -18,6 +183,7 @@ foreach(suite IN LISTS suites)
        "${CMAKE_CURRENT_SOURCE_DIR}/${suite}/*.c"
        "${CMAKE_CURRENT_SOURCE_DIR}/${suite}/*.i"
        "${CMAKE_CURRENT_SOURCE_DIR}/${suite}/*.ll"
+       "${CMAKE_CURRENT_SOURCE_DIR}/${suite}/*.rs"
        "${CMAKE_CURRENT_SOURCE_DIR}/${suite}/*/main.c")
   foreach(test IN LISTS tests)
     # The last extension only: some test names hold dots.
@@ -26,16 +192,30 @@ foreach(suite IN LISTS suites)
       get_filename_component(name "${test}" DIRECTORY)
       get_filename_component(name "${name}" NAME)
     endif()
-    add_test(NAME "${suite}/${name}"
-             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run.py"
-                     --vereda "${CMAKE_SOURCE_DIR}/vereda.py" --bin $<TARGET_FILE:vereda>
-                     --clang "${LLVM_TOOLS_BINARY_DIR}/clang" --timeout "${REGRESS_TIMEOUT}"
-                     --memory-limit "${REGRESS_MEMORY_LIMIT}" "${test}")
+    # Reconfigure when RUN lines change, not only when files are added.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${test}")
+    file(STRINGS "${test}" runs REGEX "^[ \t]*(//|;)[ \t]*RUN:")
+    list(LENGTH runs run_count)
+    if(run_count EQUAL 0)
+      set(run_count 1)
+    endif()
     # run.py stops the run itself and reports it as skipped; ctest's limit is
     # only a backstop.
     math(EXPR backstop "${REGRESS_TIMEOUT} + 60")
     # run.py exits 77 for a KNOWNBUG or FUTURE test that fails as expected.
-    set_tests_properties("${suite}/${name}" PROPERTIES LABELS "${suite}" TIMEOUT "${backstop}"
-                         SKIP_RETURN_CODE 77)
+    foreach(run_index RANGE 1 ${run_count})
+      set(run_name "${suite}/${name}")
+      if(run_index GREATER 1)
+        string(APPEND run_name "@run${run_index}")
+      endif()
+      add_test(NAME "${run_name}"
+               COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run.py"
+                       --vereda "${CMAKE_SOURCE_DIR}/vereda.py" --bin $<TARGET_FILE:vereda>
+                       --clang "${LLVM_TOOLS_BINARY_DIR}/clang" --timeout "${REGRESS_TIMEOUT}"
+                       --memory-limit "${REGRESS_MEMORY_LIMIT}" --run-index "${run_index}"
+                       "${test}")
+      set_tests_properties("${run_name}" PROPERTIES LABELS "${suite}" TIMEOUT "${backstop}"
+                           SKIP_RETURN_CODE 77)
+    endforeach()
   endforeach()
 endforeach()

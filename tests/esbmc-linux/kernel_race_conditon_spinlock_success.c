@@ -34,7 +34,7 @@ int main()
 }
 // Imported from ESBMC regression/linux/kernel_race_conditon_spinlock_success
 // Needs: --context-bound 2
-// RUN: --unwind 400 --context-bound 2
+// RUN: --context-bound 2
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

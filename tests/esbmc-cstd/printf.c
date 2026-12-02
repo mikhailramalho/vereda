@@ -12,8 +12,7 @@ int main()
   
 }
 // Imported from ESBMC regression/cstd/printf
-// Needs: REQUIRES arch32
-// RUN: --overflow-check --32
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check -m32
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: verdict FAILED

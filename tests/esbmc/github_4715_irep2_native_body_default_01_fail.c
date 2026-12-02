@@ -31,5 +31,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_native_body_default_01_fail
-// RUN: --unwind 4
 // EXPECT: ^VERIFICATION FAILED$

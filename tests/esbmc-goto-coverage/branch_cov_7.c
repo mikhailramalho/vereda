@@ -29,7 +29,7 @@ int main()
 }  
 // Imported from ESBMC regression/goto-coverage/branch_cov_7
 // Needs: --branch-coverage-claims --interval-analysis
-// RUN: --branch-coverage-claims --unwind 3 --no-unwinding-assertions --interval-analysis
+// RUN: --branch-coverage-claims --interval-analysis
 // MODE: FUTURE
 // EXPECT: ^Branches : 8
 // EXPECT: ^Reached : 7

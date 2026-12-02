@@ -96,8 +96,8 @@ int main(int argc, char **argv)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/13_privatized_68
-// Needs: --state-hashing --add-symex-value-sets --no-por REQUIRES arch32
-// RUN: --no-div-by-zero-check --force-malloc-success --state-hashing --add-symex-value-sets --no-align-check --k-step 2 --floatbv --unlimited-k-steps  --32  --no-por --no-pointer-check --no-bounds-check --no-unwinding-assertions --unwind 1
-// MODE: FUTURE
+// Needs: --no-por
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps -m32 --no-por --ub-pointer-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

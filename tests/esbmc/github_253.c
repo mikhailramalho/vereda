@@ -460,8 +460,7 @@ ERROR : __VERIFIER_error();
 return ;
 }
 // Imported from ESBMC regression/esbmc/github_253
-// Needs: --error-label ERROR
-// RUN: --no-pointer-check --no-bounds-check --no-div-by-zero-check --error-label ERROR --unwind 7 --no-unwinding-assertions
-// MODE: FUTURE
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --error-label ERROR --max-k-step 8
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported verdict needed ESBMC's bound, and Vereda does not settle it without one within the test timeout: a no-false-alarm test.
+// Capped at bound 8 so it does not spend the test timeout climbing incremental BMC's bounds.

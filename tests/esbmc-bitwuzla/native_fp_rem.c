@@ -11,6 +11,3 @@ int main(void)
 // Imported from ESBMC regression/bitwuzla/native_fp_rem
 // RUN: --solver bitwuzla
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

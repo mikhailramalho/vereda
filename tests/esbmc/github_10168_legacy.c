@@ -10,9 +10,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10168_legacy
-// Needs: --no-irep2-native-body
-// RUN: --no-irep2-native-body
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: NULL pointer$
-// Vereda: verdict none

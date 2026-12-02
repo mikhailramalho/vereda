@@ -69,9 +69,6 @@ int main(){
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1172-3
-// RUN: --unwind 1 --no-unwinding-assertions --fp2bv
+// RUN: --fp2bv
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \bdivision by zero\b
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

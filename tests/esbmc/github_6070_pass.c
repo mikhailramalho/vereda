@@ -13,7 +13,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_6070_pass
 // Needs: --k-induction --cex-output out.cex
-// RUN: --k-induction --multi-property --cex-output out.cex --unwind 5
+// RUN: --k-induction --multi-property --cex-output out.cex
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

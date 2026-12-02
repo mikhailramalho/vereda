@@ -29,8 +29,8 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_2384
-// Needs: --state-hashing --add-symex-value-sets --no-por --context-bound 5 --data-races-check --no-assertions REQUIRES arch32
-// RUN: --no-div-by-zero-check --force-malloc-success --state-hashing --add-symex-value-sets --no-align-check --k-step 2 --floatbv --unlimited-k-steps --no-vla-size-check --32 --no-por --context-bound 5 --no-pointer-check --no-bounds-check --data-races-check --no-assertions --incremental-bmc
-// MODE: FUTURE
+// Needs: --no-por --context-bound 5 --ub-data-race-check
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false -m32 --no-por --context-bound 5 --ub-pointer-check=false --ub-data-race-check --no-assertions --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

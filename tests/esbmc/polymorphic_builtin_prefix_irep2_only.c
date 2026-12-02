@@ -14,8 +14,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/polymorphic_builtin_prefix_irep2_only
-// Needs: --clang-c-irep2-adjust-only
-// RUN: --clang-c-irep2-adjust-only
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

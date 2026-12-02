@@ -11,9 +11,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/irep2_only_comma_array_type_fail
-// Needs: --clang-c-irep2-adjust-only
-// RUN: --clang-c-irep2-adjust-only
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: array bounds violated: array `g' upper bound
-// Vereda: verdict none
+// MODE: FUTURE
+// Vereda: verdict FAILED

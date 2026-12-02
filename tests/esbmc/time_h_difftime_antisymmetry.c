@@ -12,6 +12,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/time_h_difftime_antisymmetry
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -30,8 +30,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/github_8220_reused_thread_id_fail
-// Needs: --context-bound 3 --data-races-check-only --no-assertions
-// RUN: --context-bound 3 --data-races-check-only --no-assertions --no-pointer-check --no-bounds-check
+// Needs: --context-bound 3 --data-races-check-only
+// RUN: --context-bound 3 --data-races-check-only --no-assertions --ub-pointer-check=false
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

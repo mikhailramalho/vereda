@@ -27,9 +27,9 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_7858
-// Needs: --witness-output-graphml -
-// RUN: --64 --overflow-check --witness-output-graphml -
-// MODE: FUTURE
+// Needs: --witness-output-graphml
+// RUN: -m64 --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --witness-output-graphml -
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: key="assumption">d-&gt;devnum == -?\d+;
+// MODE: FUTURE
 // Vereda: verdict none

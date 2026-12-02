@@ -20,8 +20,5 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_2630_1
-// Needs: --parallel-solving
-// RUN: --multi-property --parallel-solving
-// MODE: FUTURE
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

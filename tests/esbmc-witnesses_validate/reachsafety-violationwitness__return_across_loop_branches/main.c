@@ -23,8 +23,8 @@ int main(void)
   reach_error();
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/return_across_loop_branches
-// Needs: --sv-comp --std c11 --validate-violation-witness --witness witness.yml
-// RUN: --32 --sv-comp --std c11 --validate-violation-witness --witness witness.yml --unwind 4
-// MODE: FUTURE
+// Needs: --sv-comp --validate-violation-witness --witness witness.yml
+// RUN: -m32 --sv-comp --std c11 --validate-violation-witness --witness witness.yml
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

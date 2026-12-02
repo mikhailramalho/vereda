@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 option(DOWNLOAD_DEPENDENCIES
-       "Use an installed LLVM 23 in /usr/lib/llvm-23, else download the pinned LLVM; download camada"
+       "Use installed LLVM 23 and rustc 1.100.0, else download them; download camada and mimalloc"
        OFF)
 # Before project(): it chooses the compiler and linker (LLVM's own clang and
 # lld).
@@ -25,19 +25,24 @@ if(NOT LLVM_VERSION_MAJOR EQUAL 23)
                       "Set LLVM_DIR to an LLVM 23, or configure a new build directory.")
 endif()
 message(STATUS "Using LLVM ${LLVM_PACKAGE_VERSION} from ${LLVM_DIR}")
+file(WRITE "${CMAKE_BINARY_DIR}/clang-path.txt" "${LLVM_TOOLS_BINARY_DIR}/clang\n")
 find_package(camada CONFIG REQUIRED)
 message(STATUS "Using camada from ${camada_DIR}")
+include(cmake/Rust.cmake)
 
 llvm_map_components_to_libnames(llvm_libs core irreader support passes linker)
 
 # One static library for every stage; the driver and the unit tests link it.
 add_library(libvereda STATIC
   src/analysis/loops.cpp
+  src/analysis/termination.cpp
+  src/analysis/writes.cpp
   src/ir/load.cpp
   src/ir/source.cpp
   src/encode/encoder.cpp
   src/encode/terms.cpp
   src/memory/memory.cpp
+  src/memory/table.cpp
   src/walker/walker.cpp
   src/solver/solver.cpp
   src/witness/counterexample.cpp
@@ -55,6 +60,15 @@ target_link_libraries(libvereda PUBLIC ${llvm_libs} camada::camada)
 
 add_executable(vereda src/driver/main.cpp)
 target_link_libraries(vereda PRIVATE libvereda)
+# Recheck HEAD on each build, rewriting the header only when it changes.
+add_custom_target(vereda-version
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+          "-DOUTPUT=${CMAKE_BINARY_DIR}/generated/vereda-version.h"
+          -P "${CMAKE_SOURCE_DIR}/cmake/Version.cmake"
+  BYPRODUCTS "${CMAKE_BINARY_DIR}/generated/vereda-version.h"
+  VERBATIM)
+add_dependencies(vereda vereda-version)
+target_include_directories(vereda PRIVATE "${CMAKE_BINARY_DIR}/generated")
 # ld.bfd's default script gathers the static constructors (.text.startup)
 # in one place; lld leaves each with its object, so the 1,789 of Z3, cvc5
 # and LLVM run from 921 separate 64 KiB windows of .text, and the kernel
@@ -78,8 +92,10 @@ endif()
 # their own mapping, unmapped when freed, as glibc does, instead of an arena
 # of their own that outlives them: on esbmc-cstd/scanf-false-3, CaDiCaL
 # growing a vector to 512 MiB ran out of address space at 2.4 GB resident.
-# Without a MIMALLOC_SOURCE_DIR (DOWNLOAD_DEPENDENCIES sets one), glibc's
-# malloc stays.
+# The driver registers mimalloc's error hook, so that an allocation that
+# fails outside operator new (Bitwuzla's calloc) ends the run as out of
+# memory too. Without a MIMALLOC_SOURCE_DIR (DOWNLOAD_DEPENDENCIES sets one),
+# glibc's malloc stays.
 if(MIMALLOC_SOURCE_DIR)
   set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
   set(MI_BUILD_STATIC OFF CACHE BOOL "" FORCE)
@@ -89,15 +105,22 @@ if(MIMALLOC_SOURCE_DIR)
   target_compile_definitions(mimalloc-obj PRIVATE # KiB
     MI_DEFAULT_ARENA_RESERVE=65536 MI_DEFAULT_ARENA_MAX_OBJECT_SIZE=32768)
   target_sources(vereda PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
+  target_include_directories(vereda PRIVATE "${MIMALLOC_SOURCE_DIR}/include")
+  target_compile_definitions(vereda PRIVATE VEREDA_MIMALLOC)
 endif()
 
 # The C library models (models/*.c) as one bitcode file per pointer width,
 # next to the binary, already through the pass list ir runs; ir links in
 # the functions a program still calls after its own passes. -fno-builtin
-# keeps InstCombine from rewriting calls inside the models. No -g: without
+# keeps InstCombine from rewriting calls inside the models; -fno-math-errno
+# makes __builtin_sqrt, __builtin_fmod and the like the intrinsic or frem
+# the encoder computes, not a call to a library left without a body. No -g: without
 # debug records a model's assignments stay out of counterexamples, as
 # ESBMC's __ESBMC_HIDE label keeps its library's out (tests/vereda/
-# lib_hidden.c).
+# lib_hidden.c). -ffp-contract=off, as in vereda.py, keeps each a * b + c
+# two rounded operations, as fdlibm's error analysis assumes, not one fused
+# llvm.fmuladd. models/prelude.h, included first, keeps the models from
+# taking over the attributes glibc's prototypes give the real functions.
 file(GLOB model_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/models/*.c")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/models")
 foreach(bits 32 64)
@@ -106,11 +129,12 @@ foreach(bits 32 64)
     get_filename_component(name "${src}" NAME_WE)
     set(bc "${CMAKE_BINARY_DIR}/models/${name}-${bits}.bc")
     add_custom_command(OUTPUT "${bc}"
-      COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin
-              -fno-finite-loops -m${bits} "${src}" -o "${bc}.raw"
+      COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin -fno-math-errno
+              -fno-finite-loops -ffp-contract=off -m${bits}
+              -include "${CMAKE_SOURCE_DIR}/models/prelude.h" "${src}" -o "${bc}.raw"
       COMMAND "${LLVM_TOOLS_BINARY_DIR}/opt" "${bc}.raw" -o "${bc}"
               "-passes=function(mem2reg,sroa,instcombine<no-verify-fixpoint>,scalarizer<load-store;variable-insert-extract>,loop-simplify,lcssa)"
-      DEPENDS "${src}" VERBATIM)
+      DEPENDS "${src}" "${CMAKE_SOURCE_DIR}/models/prelude.h" VERBATIM)
     list(APPEND model_bcs "${bc}")
   endforeach()
   add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/models-${bits}.bc"

@@ -32,3 +32,6 @@ int main(int argc, char *argv[])
 // Imported from ESBMC regression/esbmc/github_197
 // RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// argv = test makes argv[1] read an 8-byte pointer from the 2-byte char test[2][1]: out of bounds in C, which ESBMC does not report.
+// MODE: FUTURE
+// Vereda: verdict FAILED

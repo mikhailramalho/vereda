@@ -17,6 +17,5 @@ int main()
 // RUN: --k-induction --multi-property --max-k-step 5
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^\*\* 1 of 2 properties failed, 1 unknown$
 // EXPECT: \A(?![\s\S]*VERIFICATION SUCCESSFUL)[\s\S]*\Z
 // Vereda: verdict none

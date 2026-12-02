@@ -28,8 +28,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_2386_atomic_write_race
-// Needs: --data-races-check --context-bound 2
-// RUN: --data-races-check --context-bound 2
-// MODE: FUTURE
+// Needs: --ub-data-race-check --context-bound 2
+// RUN: --ub-data-race-check --context-bound 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

@@ -95,7 +95,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/05_blit
 // Needs: --no-library
-// RUN: --unwind 1 --no-library
+// RUN: --no-library
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

@@ -40,7 +40,7 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/01_cond_10
 // Needs: --context-bound 2
-// RUN: --unwind 2 --no-unwinding-assertions --context-bound 2
+// RUN: --context-bound 2
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

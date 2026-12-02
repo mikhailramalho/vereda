@@ -52,6 +52,10 @@
 // A summarised loop (issue #36) leaves the object it wrote with arrays that
 // are lambdas over the ones before (terms.h): a read of an element the loop
 // wrote reduces to the value its iteration stored there.
+// Non-escaping struct arrays can partition disjoint fields into storage-only
+// objects. Loads and stores project source offsets into those arrays; source
+// pointers, sizes and read-only checks still refer to the original object.
+// Its backing arrays retain padding and fields not accessed by the program.
 #pragma once
 #include "encode/terms.h"
 #include "memory/cellmap.h"
@@ -79,13 +83,32 @@ struct State {
   // given them by own(), by the offset. For an object of elements, its
   // element array and the constant provenance of an integer.
   CellMap separate;
+  // Byte-level initialisation state, populated only when Memory::trackInit is true.
+  encode::Term init;
+  Trie<encode::Term> knownInit;
+  Trie<encode::Term> objInit;
+  Trie<bool> initFlushed;
+  // Object id -> whether the path freed the object, a constant array of
+  // false at first (issue #30). An object is live where it exists and is
+  // not dead.
+  encode::Term dead;
 };
 
 class Memory {
 public:
-  Memory(encode::Terms &t, const llvm::DataLayout &dl);
+  Memory(encode::Terms &t, const llvm::DataLayout &dl, bool trackInit = false);
 
   unsigned pointerBits() const { return ptrBits; }
+  size_t objectCount() const { return objects.size(); }
+  // Snapshot of the object table for rolling back suffix-only allocations in
+  // incremental BMC when no layout, bases, or sizes constraints were emitted.
+  struct ObjectMark {
+    size_t objects = 0;
+    uint64_t reserved = 1;
+    bool endBounded = true;
+  };
+  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded}; }
+  void rollbackObjects(const ObjectMark &mark);
   const llvm::DataLayout &layout() const { return dl; }
   camada::SMTSortRef pointerSort();
   encode::Term null();
@@ -94,22 +117,29 @@ public:
   encode::Term ptr(encode::Term obj, encode::Term off);
   // p moved by delta bytes, a pointer-width bitvector.
   encode::Term advance(encode::Term p, encode::Term delta);
+  // p with its address masked by m (llvm.ptrmask), keeping p's object.
+  encode::Term mask(encode::Term p, encode::Term m);
 
   // Whether an allocator accepts an object of size bytes: at most
   // PTRDIFF_MAX, as glibc's malloc. It depends on the size alone, so the
   // solver cannot make a small allocation fail by placing earlier objects.
   encode::Term fits(encode::Term size);
+  // Where an object lives, which says whether free may end its life.
+  enum class Kind : uint8_t { Static, Stack, Heap };
   // A new object of size bytes (pointer-width term) that exists when exists
   // holds; its layout constraints bind only then. Returns its start. An
   // address converted to a pointer may land in it only if exposed.
   encode::Term allocate(encode::Term size, uint64_t align,
-                              encode::Term exists, bool exposed = true);
+                              encode::Term exists, bool exposed = true,
+                              Kind kind = Kind::Stack);
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
   void allocateGlobals(const llvm::Module &m,
                        const std::function<bool(const llvm::GlobalValue *)> &exposed);
   encode::Term global(const llvm::GlobalValue *g) const;
+  // g's object, or no term for a function whose address is not taken.
+  encode::Term globalIfAny(const llvm::GlobalValue *g) const;
   // Writes every global's initialiser into st; valueOf encodes constants
   // that are pointers into other globals.
   void initialise(State &st, const llvm::Module &m,
@@ -118,13 +148,23 @@ public:
   // The size in bytes of the object with id obj, a pointer-width term.
   encode::Term size(encode::Term obj);
   encode::Term address(encode::Term p);   // ptrtoint
+  // Whether p is a multiple of align (a power of two). Each object a choice
+  // of pointers may point to is decided on its own: by the offset alone when
+  // the object's alignment already is one, so no base address is needed; a
+  // symbolic object's base would come from the bases array, which knows only
+  // exposed objects.
+  encode::Term aligned(encode::Term p, uint64_t align);
   // p == q: object and offset equal, or, when one is outside the program,
   // the addresses: it may hold the address of an object allocated since it
   // was converted.
   encode::Term equal(encode::Term p, encode::Term q);
   // inttoptr: the exposed object that holds a, else object 0 at offset a
-  // (null, or the memory outside the program).
+  // (null, or the memory outside the program). An a that can be in one
+  // object only, its base plus an offset proved within it, gives an ordinary
+  // pointer into it, not one made from an integer.
   encode::Term fromAddress(encode::Term a);
+  // Bounds of the current path, supplied by the encoder; never cached here.
+  std::function<std::optional<encode::Terms::Bounds>(const encode::Term &)> known;
 
   // The guard of the code being walked: an access at ite(c, p, q) whose c
   // or not c it implies goes to one side only.
@@ -135,18 +175,51 @@ public:
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
+  // Path-sensitive byte-level initialisation tracking (active when trackInit is true).
+  void markUninitialised(State &st, encode::Term p);
+  void markInitialised(State &st, encode::Term p);
+  encode::Term isInitialised(State &st, encode::Term p, uint64_t n);
+  // Whether each of the n bytes at p is initialised, and setting that: a
+  // value only copied takes them from where it is loaded to where it is stored.
+  std::vector<encode::Term> initBytes(State &st, encode::Term p, uint64_t n);
+  void setInitBytes(State &st, encode::Term p, llvm::ArrayRef<encode::Term> init);
   // Writes byte to the n bytes at p. A fill of a whole object of at least
-  // MinSeparate bytes is one constant array; anything else goes byte by
-  // byte, which past MaxBytes is unsupported.
+  // MinSeparate bytes is one constant array; a partial fill of at least
+  // MinSeparate bytes in a known object is a lambda over the arrays below;
+  // anything else goes byte by byte, which past MaxBytes is unsupported.
   void set(State &st, encode::Term p, encode::Term byte, uint64_t n);
   // Writes byte to every byte of the object p starts, whatever its size,
   // as one constant array: calloc with a size that is not constant.
   void fill(State &st, encode::Term p, encode::Term byte);
   void copy(State &st, encode::Term dst, encode::Term src, uint64_t n);
+  // set and copy of len bytes, a pointer-width term with several values
+  // (issue #292): the bytes below len change, the others keep theirs.
+  // bound, if any, is a constant len does not exceed on the path. Below
+  // MinSeparate, each byte up to it is an ite on len. Otherwise each array
+  // that holds bytes of an object dst may point into becomes a lambda, as
+  // for a partial fill or copy: an index is in the range where it is in
+  // dst's object at a distance from dst below len. A copy reads its source
+  // from the arrays as they were before, so the ranges may overlap. Where
+  // one of those objects has elements or fields, the bytes go one at a time
+  // again up to a bound of at most MaxBytes, and without one it is
+  // unsupported.
+  void set(State &st, encode::Term p, encode::Term byte, encode::Term len,
+           std::optional<uint64_t> bound);
+  void copy(State &st, encode::Term dst, encode::Term src, encode::Term len,
+            std::optional<uint64_t> bound);
   // Gives the object of p, a pointer to a new object, arrays of its own
   // indexed by offset, before anything is written to it; with bits 16, 32
   // or 64, arrays of elements of that many bits.
   void own(State &st, encode::Term p, unsigned bits = 8);
+  struct Field {
+    uint64_t offset;
+    unsigned bytes;
+    bool pointer; // the field may carry pointer provenance, including through copies
+  };
+  // Disjoint fields of a non-exposed object, with power-of-two stride/widths;
+  // the walker proves that accesses can be projected before calling this.
+  void ownFields(State &st, encode::Term p, uint64_t stride,
+                 const std::vector<Field> &fields);
   // Iteration n, a pointer-width term: whether it stored, and the value.
   using Iteration = std::function<std::pair<encode::Term, encode::Term>(
       const encode::Term &n)>;
@@ -176,17 +249,63 @@ public:
   // points into an object that reaches it; a pointer made from an integer
   // (an address, or bytes nothing wrote) is not followed. Each object
   // written may then hold a pointer to any exposed object it got a pointer
-  // into and to any object reached.
+  // into and to any object reached. An object reached is written only
+  // where some object reached holds a pointer to it, and a written object
+  // may point to it only there, as far as a stored pointer's provenance has
+  // at most MaxReachCondition nodes; past that, on every path (#505).
   void havocCall(State &st, llvm::ArrayRef<encode::Term> written,
                  llvm::ArrayRef<encode::Term> read, bool reach);
+  // Where free(p) is undefined in st (C17 7.22.3.3p2), by ESBMC's reasons:
+  // p made from an integer, into an object not from the heap, not at the
+  // start of its heap object, or into one the path already freed. All are
+  // false where p is null or starts a live heap object.
+  struct InvalidFree {
+    encode::Term integer, nonHeap, offset, dead;
+  };
+  InvalidFree invalidFree(const State &st, encode::Term p);
+  // Where p points into a heap object the path freed (st.dead); false where
+  // p is null, made from an integer, or into an object not from the heap.
+  encode::Term freed(const State &st, encode::Term p);
+  // Where some heap object that exists is not freed in st.
+  encode::Term leaked(const State &st);
+  // Ends the life of the object p points into, as free(p) does.
+  void free(State &st, encode::Term p);
+  // Where p points into a local whose life ended (setLive); locals gets
+  // the locals it may point into.
+  encode::Term expired(const State &st, encode::Term p, std::vector<uint64_t> &locals);
+  // Starts or ends the life of the local p points into (llvm.lifetime).
+  void setLive(State &st, encode::Term p, bool live);
+  // Where an access of n bytes at p does not fit in the object p points
+  // into: never object 0 (null, or memory outside the program), an object
+  // fromAddress made, an unchecked one, or the exposed objects a pointer read
+  // from memory with no known provenance might be in. heap and scalar
+  // say whether every object checked is from the heap, and is no array (on
+  // the heap, an object of exactly n bytes when its size is constant).
+  encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
+  // Marks the object p starts as a scalar, for outOfBounds.
+  void setScalar(encode::Term p);
   // A pointer into the memory outside the program, for havoc.
   encode::Term outside() { return advance(null(), t.bv(1, ptrBits)); }
   static constexpr uint64_t MaxBytes = 1 << 20;
   static constexpr uint64_t MinSeparate = 1024;
+  // Nodes of a stored pointer's provenance up to which havocCall follows
+  // it only where it points to an object (#505).
+  static constexpr unsigned MaxReachCondition = 16;
 
 private:
+  encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
+  encode::Term fromAddress(encode::Term a, unsigned &budget,
+                           llvm::DenseMap<const void *, encode::Term> &memo);
+  std::optional<uint64_t> directBase(encode::Term a, unsigned depth = 0) const;
+  bool hasFoldableAddress(encode::Term a, unsigned &budget,
+                          llvm::DenseSet<const void *> &seen) const;
   encode::Term bytePtr(encode::Term p, uint64_t i);
+  void ensureLayout(uint64_t id);
   encode::Term base(encode::Term obj);
+  encode::Term isNull(encode::Term p);
+  encode::Term isNullMemo(encode::Term p, llvm::DenseMap<const void *, encode::Term> &memo);
+  encode::Term alignedMemo(encode::Term p, uint64_t align,
+                           llvm::DenseMap<const void *, encode::Term> &memo);
   bool hasPadding(llvm::Type *ty) const;
   using Key = std::pair<uint64_t, uint64_t>;
   std::optional<Key> key(encode::Term p) const;
@@ -210,22 +329,27 @@ private:
   encode::Term into(encode::Term obj, uint64_t o);
   void havocObject(State &st, uint64_t o, encode::Term prov);
   // For each object of st that may hold a pointer, the objects other than
-  // null it may point to: from its known bytes' provenance and the stores in
-  // the arrays that hold its bytes.
-  llvm::DenseMap<uint64_t, llvm::DenseSet<uint64_t>> pointers(const State &st);
-  // Moves the known bytes of object, or all known bytes, into the arrays.
-  void flush(State &st, std::optional<uint64_t> object = std::nullopt);
-  State::Cell readByte(const State &st, encode::Term at);
+  // null it may point to, each with where it does: from its known bytes'
+  // provenance and the stores in the arrays that hold its bytes.
+  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>> pointers(const State &st);
+  // Moves the known bytes of object into the arrays.
+  void flush(State &st, uint64_t object);
+  void flushObject(State &st, uint64_t object);
+  // Evict objects in allocation order only until the known-byte cache fits.
+  void trimKnown(State &st);
+  // Data-only reads may leave prov null; state updates and copies need both.
+  State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true);
   // The byte at at from object's own arrays own, and those arrays with c
   // stored at at.
-  State::Cell readOwn(uint64_t object, const State::Cell &own, encode::Term at);
+  State::Cell readOwn(uint64_t object, const State::Cell &own, encode::Term at,
+                      bool withProvenance);
   State::Cell storeOwn(uint64_t object, const State::Cell &own, encode::Term at,
                        const State::Cell &c);
   // The object of p when its elements are of type ty and p is at a symbolic
   // offset, where an access is one select or store once prepare(st, p) ran.
   std::optional<uint64_t> element(encode::Term p, llvm::Type *ty);
   // The arrays' bytes at a pointer that is not a known byte.
-  State::Cell readArrays(const State &st, encode::Term at);
+  State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true);
   // Stores c at at in the arrays that hold object's bytes in st: its own or
   // the shared ones.
   void storeArrays(State &st, uint64_t object, encode::Term at, const State::Cell &c);
@@ -236,14 +360,32 @@ private:
   encode::Term index(uint64_t object, encode::Term at);
   // A fill of the whole object at p, if p is one: true when done.
   bool fillObject(State &st, encode::Term p, encode::Term byte, uint64_t n);
+  // An array-level copy of n bytes from src to dst, if handled without
+  // byte-by-byte stores: true when done.
+  bool copyArray(State &st, encode::Term dst, encode::Term src, uint64_t n,
+                 bool backing = false);
+  // A partial-range lambda over the arrays below for n >= MinSeparate bytes
+  // at p in constant object o: returns true when handled.
+  bool applyRange(State &st, uint64_t o, encode::Term p, uint64_t n, const char *name,
+                  const std::function<encode::Term(const encode::Term &j,
+                                                   const encode::Term &d)> &valueAt);
+  bool fillRange(State &st, encode::Term p, encode::Term byte, uint64_t n);
+  bool fillElementRange(State &st, encode::Term p, encode::Term elem, uint64_t stride,
+                        uint64_t count);
+  bool havocRange(State &st, uint64_t o, encode::Term p, uint64_t n);
   void fill(State &st, uint64_t object, encode::Term byte);
   void setBytes(State &st, encode::Term p, encode::Term byte, uint64_t n);
   // set for initialisers: no limit, as they were written byte by byte before.
   void fillOrSet(State &st, encode::Term p, encode::Term byte, uint64_t n) {
-    if (!fillObject(st, p, byte, n))
+    if (!fillObject(st, p, byte, n) && !fillRange(st, p, byte, n))
       setBytes(st, p, byte, n);
   }
   void writeByte(State &st, encode::Term at, const State::Cell &c);
+  // The n bytes from p, and writing bytes there: with len, only those below
+  // it, the others keeping their value.
+  std::vector<State::Cell> readBytes(State &st, encode::Term p, uint64_t n);
+  void writeBytes(State &st, encode::Term p, std::vector<State::Cell> bytes,
+                  encode::Term len = {});
   void storeBytes(State &st, encode::Term p, encode::Term bits,
                   encode::Term prov);
   void storeConstant(State &st, encode::Term p, const llvm::Constant *c,
@@ -251,10 +393,17 @@ private:
 
   struct Object {
     encode::Term base, size, exists;
+    uint64_t align;
     bool exposed;
+    bool laidOut;
+    Kind kind = Kind::Static;
     // The constant global or the function the object is, if either, which
     // the program may not write.
     const llvm::GlobalValue *constant = nullptr;
+    // Not an array (a scalar or a struct), which names its bounds failure as
+    // ESBMC does; and never bounds-checked: a global declared without a
+    // size, or one of the library models' own (their tables).
+    bool scalar = false, unchecked = false;
   };
 
   encode::Terms &t;
@@ -262,21 +411,71 @@ private:
   const llvm::DataLayout &dl;
   unsigned ptrBits;
   std::vector<Object> objects; // index = object id; 0 is null
-  encode::Term bases;    // object id -> base address, as an uninterpreted array
+  llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
+  encode::Term bases;    // object id -> base address, created lazily on symbolic base()
+  encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end;      // first address after the last object
+  uint64_t reserved = 1; // upper bound on end while endBounded holds
+  bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
   llvm::DenseMap<uint64_t, State::Cell> owned; // object id -> its initial arrays
   // Object id -> log2 of its element's bytes, for an object of elements.
   llvm::DenseMap<uint64_t, unsigned> shifts;
-  // A summarised loop's provenance array (kept alive) -> the one it reads
-  // below, which holds every pointer it does.
-  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> provBelow;
+  struct FieldStorage {
+    Field field;
+    uint64_t object;
+  };
+  struct StructStorage {
+    unsigned shift;
+    std::vector<FieldStorage> fields;
+  };
+  llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
+  llvm::DenseMap<uint64_t, uint64_t> fieldOwners;
+  // Provenance array source for a lambda provenance array: when fromObject is
+  // set, only bytes belonging to *fromObject are read from array (indexed by
+  // offset if byOffset, else by whole pointer); otherwise array is the same
+  // object's own array below. With toObject, the pointers read are held by
+  // that object, not by the objects of the indices they were stored at.
+  struct ProvEdge {
+    encode::Term array;
+    std::optional<uint64_t> fromObject;
+    bool byOffset;
+    std::optional<uint64_t> toObject = std::nullopt;
+  };
+  // A lambda's provenance array (kept alive) -> the arrays it reads from,
+  // which together hold every pointer it may hold.
+  llvm::DenseMap<const void *, std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>> provBelow;
+  // The lambdas of set and copy with a symbolic len, byte d of the range
+  // getting value(d, provenance too), whose pointers come from the arrays
+  // from. Null when done, else why it cannot be, having changed nothing: dst
+  // points into no known object, or into one of elements or fields.
+  const char *writeRange(State &st, encode::Term dst, encode::Term len, const char *name,
+                         const std::function<State::Cell(const encode::Term &, bool)> &value,
+                         llvm::ArrayRef<ProvEdge> from);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
+  // Pointers whose null comparison simplifies without expanding fromAddress()
+  // or reading bases: pointer (kept alive) -> equivalent (p == null()).
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
   unsigned fresh = 0;
+  unsigned nextBase = 1;
+  bool trackInit = false;
   encode::Term context;
+  bool initialising = false;
   // Which side of a split pointer the context picks: 1, 0, or -1 for both.
   int side(const encode::Term &c);
+  void flushInitObject(State &st, uint64_t o);
+  void flushInitFor(State &st, encode::Term p);
+  encode::Term readInitByte(State &st, encode::Term p);
+  void writeInitBytes(State &st, encode::Term p, uint64_t n, encode::Term val);
+  void writeInitRange(State &st, encode::Term p, uint64_t n, encode::Term val);
+  void copyInitBytes(State &st, encode::Term dst, encode::Term src, uint64_t n);
+  // The lambdas writeInitRange and copyInitBytes build past MaxBytes, for
+  // len bytes, a pointer-width term.
+  void initRange(State &st, encode::Term p, encode::Term len, encode::Term val);
+  void copyInitRange(State &st, encode::Term dst, encode::Term src, encode::Term len);
+  void markInitialisedObject(State &st, uint64_t o);
+  void mergeInit(encode::Term c, const State &a0, const State &b0, State &out);
 };
 
 } // namespace vereda::memory

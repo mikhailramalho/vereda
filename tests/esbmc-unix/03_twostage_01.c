@@ -127,8 +127,8 @@ void unlock(pthread_mutex_t *lock) {
 }
    
 // Imported from ESBMC regression/esbmc-unix/03_twostage_01
-// Needs: --context-bound 3 REQUIRES arch32
-// RUN: --no-slice --context-bound 3 --32 --incremental-bmc --force-malloc-success
-// MODE: FUTURE
+// Needs: --context-bound 3
+// RUN: --context-bound 3 -m32 --incremental-bmc --force-malloc-success
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

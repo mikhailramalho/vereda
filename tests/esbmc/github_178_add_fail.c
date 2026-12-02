@@ -13,6 +13,3 @@ int main(int argc, char **argv)
 }
 // Imported from ESBMC regression/esbmc/github_178_add_fail
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

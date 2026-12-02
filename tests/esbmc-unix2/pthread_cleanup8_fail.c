@@ -29,8 +29,7 @@ int main()
 }
 
 // Imported from ESBMC regression/esbmc-unix2/pthread_cleanup8_fail
-// Needs: --smt-during-symex --smt-symex-assume
-// RUN: --incremental-bmc --smt-during-symex --smt-symex-assume --z3
+// RUN: --incremental-bmc --solver z3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

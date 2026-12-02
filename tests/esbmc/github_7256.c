@@ -8,10 +8,9 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_7256
-// Needs: --result-only --show-cex
-// RUN: --result-only --show-cex
-// MODE: FUTURE
-// EXPECT: ^\*\* 1 of 2 properties failed, 1 not checked$
+// EXPECT: ^Properties: 1 checked, \d+ passed, 1 failed, 1 not checked$
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \A(?![\s\S]*produced no model)[\s\S]*\Z
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^Properties: 1 checked, \d+ passed, 1 failed, 1 not checked$
+// MODE: FUTURE
+// Vereda: verdict FAILED

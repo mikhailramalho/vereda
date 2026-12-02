@@ -12,5 +12,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/swprintf_model_fail
-// RUN: --unwind 10 --no-unwinding-assertions
 // EXPECT: ^VERIFICATION FAILED$

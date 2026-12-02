@@ -40,5 +40,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_native_body_expr_assign_01
-// RUN: --unwind 12
 // EXPECT: ^VERIFICATION SUCCESSFUL$

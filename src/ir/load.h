@@ -3,6 +3,8 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Error.h>
 #include <memory>
+#include <set>
+#include <string>
 
 namespace vereda::ir {
 
@@ -14,7 +16,32 @@ namespace vereda::ir {
 // setjmp and longjmp become control flow. Then links in the library models
 // (models-<pointer bits>.bc in models, a directory; none when empty or
 // missing) for the functions the module still calls without defining.
+// With divByZeroCheck, preserves integer divisor checks before optimisation.
+// With countZeroCheck, checks poison-on-zero count intrinsics before optimisation.
+// With floatCastOverflowCheck, checks out-of-range fptosi/fptoui before optimisation.
+// With alignmentCheck, preserves typed memory alignment checks before InstCombine.
+// With uninitCheck, keeps uninitialised locals in memory for read checking.
+// With derefCheck, preserves a not-null check of each access's pointer
+// before optimisation.
+// With errorLabel, reaching a C label of that name fails a check.
+// The clang sanitizer traps of the kinds in uncheckedSanitizers (as
+// -fsanitize= names them) are left out.
 llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::LLVMContext &ctx,
-                                                   llvm::StringRef models = "");
+                                                   llvm::StringRef models = "",
+                                                   llvm::StringRef entry = "",
+                                                   bool divByZeroCheck = true,
+                                                   bool countZeroCheck = false,
+                                                   bool floatCastOverflowCheck = false,
+                                                   bool alignmentCheck = false,
+                                                   bool uninitCheck = false,
+                                                   bool derefCheck = false,
+                                                   llvm::StringRef errorLabel = "",
+                                                   const std::set<std::string>
+                                                       &uncheckedSanitizers = {});
+
+// Whether the loader runs code g names, outside the entry's calls: a
+// constructor or destructor list, a global placed in one of their sections,
+// or an ifunc, whose resolver runs.
+bool runsAtLoad(const llvm::GlobalValue &g);
 
 } // namespace vereda::ir

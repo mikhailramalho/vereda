@@ -19,8 +19,8 @@ int main()
   return r ? 0 : 1;
 }
 // Imported from ESBMC regression/goto-coverage/github_4715_irep2_bodies_cond_cov_01_fail
-// Needs: --condition-coverage --irep2-bodies
-// RUN: --condition-coverage --irep2-bodies
+// Needs: --condition-coverage
+// RUN: --condition-coverage
 // MODE: FUTURE
 // EXPECT: ^Reached Conditions:  6
 // EXPECT: ^Short Circuited Conditions:  0

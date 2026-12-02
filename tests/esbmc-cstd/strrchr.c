@@ -9,5 +9,4 @@ int main ()
   return 0;
 }
 // Imported from ESBMC regression/cstd/strrchr
-// RUN: --unwind 7
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -16,8 +16,4 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/pragma_unroll_unlimited_true
-// Needs: --verbosity 9
-// RUN: --verbosity 9 --unwind 3 --no-unwinding-assertions
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

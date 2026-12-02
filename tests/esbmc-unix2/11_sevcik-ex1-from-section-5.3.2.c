@@ -31,7 +31,6 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/11_sevcik-ex1-from-section-5.3.2
-// RUN: --unwind 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

@@ -30,9 +30,9 @@ int main(void)
   return x != 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_6596_uninit_ptr_race_fail
-// Needs: --data-races-check-only --no-assertions
-// RUN: --32 --no-pointer-check --no-bounds-check --data-races-check-only --no-assertions
-// MODE: FUTURE
+// Needs: --data-races-check-only
+// RUN: -m32 --ub-pointer-check=false --data-races-check-only --no-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: R/W data race on
+// MODE: FUTURE
 // Vereda: verdict none

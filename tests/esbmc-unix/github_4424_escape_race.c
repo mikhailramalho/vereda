@@ -33,8 +33,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_4424_escape_race
-// Needs: --data-races-check
-// RUN: --data-races-check
-// MODE: FUTURE
+// Needs: --ub-data-race-check
+// RUN: --ub-data-race-check
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

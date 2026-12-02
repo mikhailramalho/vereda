@@ -22,7 +22,9 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memset_inf_array_fail
-// RUN: --unwind 8
+// Needs: __ESBMC_inf_size (a global of unbounded size)
 // EXPECT: ^Violated property:
 // EXPECT: memset_inf_array_fail\.c line 21
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict FAILED

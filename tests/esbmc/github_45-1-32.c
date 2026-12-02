@@ -31,9 +31,8 @@ int main()
 #endif
 }
 // Imported from ESBMC regression/esbmc/github_45-1-32
-// Needs: REQUIRES arch32
-// RUN: --max-k-step 5 --32 -Wno-error=implicit-function-declaration --no-unwinding-assertions --unwind 1
+// RUN: --max-k-step 5 -m32
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \barray size in bytes overflows address space size$
-// Vereda: verdict none
+// Vereda: verdict FAILED

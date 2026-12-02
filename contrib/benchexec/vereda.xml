@@ -1,18 +1,53 @@
 <?xml version="1.0"?>
 <!DOCTYPE benchmark PUBLIC "+//IDN sosy-lab.org//DTD BenchExec benchmark 2.3//EN" "https://www.sosy-lab.org/benchexec/benchmark-2.3.dtd">
-<!-- ReachSafety with incremental BMC, as ESBMC's SV-COMP runs, for
+<!-- SV-COMP categories with incremental BMC, as ESBMC's SV-COMP runs, for
      .github/workflows/benchexec.yml. The tool-info module (vereda.py here)
      adds -m32 or -m64 from the task's data model and the property file.
      The tasks are those of the set file contrib/benchexec/ci.py wrote for
      the shard, whose name is the benchmark's after "vereda.", into an
-     sv-benchmarks checkout at the top of this repository's. -->
+     sv-benchmarks checkout at the top of this repository's; the workflow
+     selects the run definition of the shard's property (ci.py property). -->
 <benchmark tool="vereda" timelimit="60 s" memlimit="6 GB" cpuCores="2">
   <option name="--clang">/usr/lib/llvm-23/bin/clang</option>
   <option name="--incremental-bmc"/>
+  <!-- Why a run has no verdict (the tool-info module's reason). -->
+  <columns>
+    <column title="reason">reason</column>
+  </columns>
   <rundefinition name="unreach-call">
     <tasks>
       <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
       <propertyfile>../../sv-benchmarks/c/properties/unreach-call.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="valid-memsafety">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/valid-memsafety.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="valid-memcleanup">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/valid-memcleanup.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="no-overflow">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/no-overflow.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="termination">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/termination.prp</propertyfile>
+    </tasks>
+  </rundefinition>
+  <rundefinition name="no-data-race">
+    <tasks>
+      <includesfile>../../sv-benchmarks/c/${benchmark_name}.set</includesfile>
+      <propertyfile>../../sv-benchmarks/c/properties/no-data-race.prp</propertyfile>
     </tasks>
   </rundefinition>
 </benchmark>

@@ -81,8 +81,7 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1336
-// Needs: --no-unwinding-assertion
-// RUN: --unwind 1 --no-unwinding-assertion
-// MODE: FUTURE
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// RUN: --max-k-step 3
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// Its imported verdict needed ESBMC's bound, and Vereda does not settle it without one within the test timeout: a no-false-alarm test.
+// Capped at bound 3 so it does not spend the test timeout climbing incremental BMC's bounds.

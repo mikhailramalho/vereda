@@ -182,8 +182,5 @@ ERROR : __VERIFIER_error();
 return ;
 }
 // Imported from ESBMC regression/esbmc/00_aiob_4_true-unreach-call
-// Needs: --error-label ERROR
-// RUN: --floatbv --z3 --no-pointer-check --no-bounds-check --error-label ERROR --unwind 48
-// MODE: FUTURE
+// RUN: --solver z3 --ub-pointer-check=false --error-label ERROR
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

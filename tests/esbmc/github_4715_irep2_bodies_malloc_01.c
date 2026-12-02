@@ -29,8 +29,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_bodies_malloc_01
-// Needs: --irep2-bodies
-// RUN: --force-malloc-success --irep2-bodies
-// MODE: FUTURE
+// RUN: --force-malloc-success
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

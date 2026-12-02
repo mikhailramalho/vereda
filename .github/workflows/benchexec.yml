@@ -1,12 +1,16 @@
-# Runs Vereda on SV-COMP ReachSafety tasks with BenchExec, to catch verdict
-# changes: wrong answers and lost ones, and, with tools 'vereda esbmc', ESBMC
-# on the same tasks and runners, to compare the two. Started by hand:
-#   gh workflow run benchexec.yml --ref <branch> -f sets=Loops -f filter='^loops/'
-# build makes the binary once while plan fetches the sv-benchmarks
-# directories the categories need (a partial clone from GitLab, about 50 MB
-# for the four default ones, so no cache) and splits each category into
-# shards of at most 4.5 hours, even if every tool ran every task to its time
-# limit (contrib/benchexec/ci.py). Each shard runs in its own job, Vereda
+# Runs Vereda on SV-COMP's C categories with BenchExec (each with its
+# property, contrib/benchexec/ci.py, which names them <property group>-<name>,
+# as ReachSafety-Loops and MemSafety-Heap), to catch verdict changes: wrong
+# answers and lost ones, and, with tools 'vereda esbmc', ESBMC on the same
+# tasks and runners, to compare the two. Started by hand:
+#   gh workflow run benchexec.yml --ref <branch> -f sets=ReachSafety-Loops -f filter='^loops/'
+# or with -f sets=all for every category. build makes the binary once while
+# plan fetches the task files (.yml) the categories' set files name (a
+# shallow, sparse clone from GitLab of about 50 MB, so no cache) and splits
+# each category into shards of at most 4.5 hours, even if every tool ran
+# every task to its time limit (contrib/benchexec/ci.py); for each shard it
+# lists the files its tasks need, which the shard's job fetches the same
+# way, at the commit plan used. Each shard runs in its own job, Vereda
 # and then ESBMC, two tasks at a time with 2 cores and 6 GB each, in
 # BenchExec's containers, so both tools' numbers for a task come from the
 # same runner. ESBMC is a release's prebuilt Linux binary, run through the
@@ -35,8 +39,8 @@ on:
   workflow_dispatch:
     inputs:
       sets:
-        description: ReachSafety categories (sv-benchmarks set names; Heap, Loops and Recursive add LinkedLists and VerifyThis)
-        default: Arrays ControlFlow Heap Loops
+        description: Categories (contrib/benchexec/ci.py's CATEGORIES, e.g. ReachSafety-Loops MemSafety-Heap NoOverflows-Juliet Termination-Other), or all
+        default: ReachSafety-Arrays ReachSafety-ControlFlow ReachSafety-Heap ReachSafety-Loops
       timeout:
         description: CPU time limit per task, in seconds
         default: '60'
@@ -79,6 +83,9 @@ jobs:
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          # The runner image's Microsoft repository has failed with 403 Forbidden;
+          # nothing here comes from it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y ninja-build zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib clang-23 lld-23 llvm-23-dev libpolly-23-dev
 
@@ -119,8 +126,7 @@ jobs:
           git fetch -q --depth 1 --filter=blob:none origin "$REV"
           git sparse-checkout set --no-cone '/c/*.set' /c/properties/
           git -c advice.detachedHead=false checkout -q FETCH_HEAD
-          dirs=$(../contrib/benchexec/ci.py dirs . $SETS)
-          git sparse-checkout add $dirs
+          ../contrib/benchexec/ci.py dirs . $SETS | git sparse-checkout add --stdin
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           du -sh c
 
@@ -134,12 +140,16 @@ jobs:
         run: |
           shards=$(contrib/benchexec/ci.py plan sv-benchmarks "$TIMEOUT" "$FILTER" "$TOOLS" $SETS)
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          tar --exclude=.git -cf sv-benchmarks.tar sv-benchmarks
+          cd sv-benchmarks/c
+          for tool in $TOOLS; do ls $tool.*.set; done > ../../plan.list
+          ls *.sparse >> ../../plan.list
+          tar -cf ../../plan.tar -T ../../plan.list
 
+      # Each shard's set files and the files its tasks need.
       - uses: actions/upload-artifact@v4
         with:
-          name: sv-benchmarks
-          path: sv-benchmarks.tar
+          name: plan
+          path: plan.tar
           retention-days: 7
 
   run:
@@ -159,16 +169,36 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: sv-benchmarks
+          name: plan
+
+      # The shard's tasks at plan's commit, as plan fetched the task files,
+      # three tries each: a hundred jobs fetch from GitLab at once.
+      - name: Fetch the shard's tasks
+        env:
+          SHARD: ${{ matrix.shard }}
+          REVISION: ${{ needs.plan.outputs.revision }}
+        run: |
+          mkdir plan && tar -xf plan.tar -C plan
+          git init -q sv-benchmarks
+          cd sv-benchmarks
+          git remote add origin https://gitlab.com/sosy-lab/benchmarking/sv-benchmarks.git
+          retry() { for try in 1 2 3; do "$@" && return; sleep 60; done; return 1; }
+          retry git fetch -q --depth 1 --filter=blob:none origin "$REVISION"
+          { echo /c/properties/; cat "../plan/$SHARD.sparse"; } | git sparse-checkout set --no-cone --stdin
+          retry git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          cp ../plan/*.set c/
+          du -sh c
 
       # clang 23 for vereda.py, gcc-multilib for -m32 headers.
       - name: Install clang and BenchExec
         timeout-minutes: 20
         run: |
           tar -xf vereda.tar
-          tar -xf sv-benchmarks.tar
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          # The runner image's Microsoft repository has failed with 403 Forbidden;
+          # nothing here comes from it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-23 gcc-multilib
           python3 -m pip install --user --break-system-packages "$BENCHEXEC"
@@ -209,6 +239,7 @@ jobs:
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/benchexec-vereda/cgroup.procs > /dev/null
           exec benchexec contrib/benchexec/vereda.xml --name "$SHARD" --tool-directory tool \
+            -r "$(contrib/benchexec/ci.py property "$SHARD")" \
             -o results/ -N 2 -T "${TIMEOUT}s" --read-only-dir / --overlay-dir /home
 
       # As Vereda, from the tool's directory: BenchExec asks the wrapper for
@@ -222,6 +253,7 @@ jobs:
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/benchexec-esbmc/cgroup.procs > /dev/null
           exec benchexec ../contrib/benchexec/esbmc.xml --name "$SHARD" --tool-directory . \
+            -r "$(../contrib/benchexec/ci.py property "$SHARD")" \
             -o ../results/ -N 2 -T "${TIMEOUT}s" --read-only-dir / --overlay-dir /home
 
       # BenchExec exits 0 even when it ran nothing.
@@ -288,7 +320,7 @@ jobs:
           ESBMC: ${{ contains(inputs.tools, 'esbmc') && format(', ESBMC {0}', inputs.esbmc) || '' }}
         run: |
           {
-            echo "## ReachSafety $SETS"
+            echo "## SV-COMP $SETS"
             echo
             echo "Vereda $GITHUB_SHA$ESBMC, sv-benchmarks $REVISION, ${TIMEOUT} s per task${FILTER:+, tasks matching \`$FILTER\`}."
             echo "The tables are in the results artifact."

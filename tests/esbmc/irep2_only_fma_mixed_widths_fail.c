@@ -8,8 +8,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/irep2_only_fma_mixed_widths_fail
-// Needs: --clang-c-irep2-adjust-only REQUIRES wide_long_double
-// RUN: --clang-c-irep2-adjust-only
-// MODE: FUTURE
+// Needs: REQUIRES wide_long_double
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

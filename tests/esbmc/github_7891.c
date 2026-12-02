@@ -7,5 +7,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/github_7891
 // Needs: REQUIRES arch_x86
-// RUN: 
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -7,9 +7,9 @@ int main(void) { pthread_t id; int i = 0; int **pp = &g; *pp = &i;
   i++;                                          /* RACE */
   pthread_join(id, 0); return 0; }
 // Imported from ESBMC regression/esbmc-unix/github_4424_escape_thru_deref
-// Needs: --sv-comp --state-hashing --add-symex-value-sets --smt-symex-guard --cswitch-skip-readonly-globals --data-races-check-only --no-assertions REQUIRES arch32
-// RUN: --32 --sv-comp --no-div-by-zero-check --force-malloc-success --state-hashing --add-symex-value-sets --smt-symex-guard --cswitch-skip-readonly-globals --no-pointer-check --no-bounds-check --data-races-check-only --no-assertions --incremental-bmc
-// MODE: FUTURE
+// Needs: --sv-comp --data-races-check-only
+// RUN: -m32 --sv-comp --ub-div-by-zero-check=false --force-malloc-success --ub-pointer-check=false --data-races-check-only --no-assertions --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*data race.*$
+// MODE: FUTURE
 // Vereda: verdict none

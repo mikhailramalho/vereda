@@ -1,25 +1,38 @@
 #!/usr/bin/env python3
-"""Front-end vereda.py: compiles C to LLVM bitcode with clang and runs the
+"""Front-end vereda.py: compiles C or Rust to LLVM bitcode and runs the
 verifier binary on it. Only front-end flags are defined here; every other
 argument is forwarded to the binary unchanged, so each flag lives in one
-place. Inputs are recognised by extension (.c .i .ll .bc)."""
+place. Inputs are recognised by extension (.c .i .rs .ll .bc)."""
 import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SOURCE_EXTS = (".c", ".i")
+SOURCE_EXTS = (".c", ".i", ".rs")
 # A linemarker, '# 12 "foo.c" 1' or '#line 12 "foo.c"', as gcc -E and clang -E
 # write them.
 LINEMARKER = re.compile(rb"^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+\b.*$", re.MULTILINE)
 IR_EXTS = (".ll", ".bc")
 
 CLANG_FLAGS = [
-    "-g", "-O0", "-emit-llvm", "-c",
+    "-g", "-emit-llvm", "-c",
+    # -O1's front end with no LLVM passes: unlike -O0, clang then emits the
+    # body of an inline-only definition (C11 6.7.4p7: `inline` without
+    # `extern`, or glibc's gnu_inline) as available_externally, instead of
+    # leaving a call to a function with no body. The other flags undo the
+    # rest of what -O1 changes in the front end, so that the IR is -O0's
+    # but for llvm.expect, which the binary lowers, and the lifetime markers,
+    # which end a local's life where its block or function ends.
+    "-O1", "-Xclang", "-disable-llvm-passes",
+    "-fno-strict-aliasing", "-U__OPTIMIZE__", "-D__NO_INLINE__",
+    # Optimizing, clang shares one trap per sanitizer check kind in a function,
+    # which loses each check's line.
+    "-fno-sanitize-merge",
     # C11 lets the compiler assume loops without side effects terminate;
     # clang would mark them mustprogress and the binary rejects that.
     "-fno-finite-loops",
@@ -37,21 +50,55 @@ CLANG_FLAGS = [
     "-fbracket-depth=1024",
 ]
 
-# ESBMC's flags for the checks clang's sanitizers insert. They trap into
-# llvm.ubsantrap, which the binary takes as a failed check.
+# The checks clang's sanitizers insert, each under its own flag. They trap
+# into llvm.ubsantrap, which the binary takes as a failed check. Unsigned
+# arithmetic wraps by definition (C11 6.2.5p9), so its flag has no ub- prefix.
 SANITIZERS = {
-    "--overflow-check": "signed-integer-overflow",
+    "--ub-signed-overflow-check": "signed-integer-overflow",
     "--unsigned-overflow-check": "unsigned-integer-overflow",
     "--ub-shift-check": "shift",
 }
-# SV-COMP property formula -> (the binary's --property, sanitizers). Only
-# signed overflow: SV-COMP's no-overflow is a signed result out of range,
-# and clang's shift checks also flag negative operands, which are not.
+# --overflow-check: both. ESBMC's checks signed overflow, shifts and
+# float-to-integer conversions instead (tests/import_esbmc.py maps it).
+OVERFLOW = ("--ub-signed-overflow-check", "--unsigned-overflow-check")
+# --ub-checks: every opt-in undefined-behaviour check, two of the above and
+# four of the binary's. Unsigned overflow is defined and data races are not
+# implemented, so neither is one.
+UB_CHECKS = ("--ub-signed-overflow-check", "--ub-shift-check", "--ub-float-cast-overflow-check",
+             "--ub-count-zero-check", "--ub-alignment-check", "--ub-uninit-check")
+# SV-COMP property formula -> (the binary's --property, sanitizers). Signed
+# overflow and shifts: SV-COMP's no-overflow counts a left shift of an int
+# into or past its sign bit (byte_add, soft_float, display-bit), and on the
+# non-Juliet NoOverflows tasks clang's whole shift check, negative operands
+# and amounts included, adds no wrong FALSE (#664).
 PROPERTIES = {
     "G ! call(reach_error())": ("unreach-call", []),
-    "G ! overflow": ("no-overflow", ["signed-integer-overflow"]),
+    "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
+    "F end": ("termination", []),
+    # valid-memsafety's three checks: the binary answers FALSE_FREE or
+    # FALSE_DEREF, and TRUE for no violation (memtrack is not checked).
+    frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
+    "G valid-memcleanup": ("valid-memcleanup", []),
 }
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
+
+# glibc's <assert.h> declares __assert_fail noreturn, so clang puts unreachable
+# after the call; when the condition folds to false the code after it is dead.
+# Under --multi-property the path must go on past the assertion failure, so
+# vereda.py writes this header ahead of the system one. It includes glibc's
+# header (keeping static_assert, __ASSERT_FUNCTION, NDEBUG handling), then
+# redefines assert to call __assert_fail through a declaration that has no
+# noreturn attribute.
+ASSERT_HEADER = r"""#include_next <assert.h>
+#ifndef NDEBUG
+#undef assert
+extern void __vereda_assert_fail(const char *__restrict, const char *__restrict,
+    unsigned int, const char *__restrict)
+    __asm__("__assert_fail");
+#define assert(expr) ((void)sizeof((expr) ? 1 : 0), __extension__({ \
+    if (expr) ; else __vereda_assert_fail(#expr, __FILE__, __LINE__, __ASSERT_FUNCTION); }))
+#endif
+"""
 
 
 # Exit code of an error rather than a verdict, as the binary and ESBMC use;
@@ -69,11 +116,25 @@ def read_property(path):
     property file. Exits on a property the binary cannot check."""
     with open(path, encoding="utf-8") as f:
         checks = [CHECK.fullmatch(line.strip()) for line in f if line.strip()]
-    formula = " ".join(checks[0].group(2).split()) if len(checks) == 1 and checks[0] else None
+    if not checks or not all(checks) or len({c.group(1) for c in checks}) != 1:
+        fail(f"vereda.py: unsupported property file {path}")
+    formulas = frozenset(" ".join(c.group(2).split()) for c in checks)
+    formula = next(iter(formulas)) if len(formulas) == 1 else formulas
     if formula not in PROPERTIES:
         fail(f"vereda.py: unsupported property in {path}; "
-             "supported: unreach-call, no-overflow")
+             "supported: unreach-call, no-overflow, termination, valid-memsafety, valid-memcleanup")
     return (checks[0].group(1),) + PROPERTIES[formula]
+
+
+def boolean(arg):
+    """The value of a --flag or --flag=<bool> argument, as LLVM's
+    cl::opt<bool> parses it."""
+    name, _, value = arg.partition("=")
+    if value in ("", "true", "TRUE", "True", "1"):
+        return True
+    if value in ("false", "FALSE", "False", "0"):
+        return False
+    return fail(f"vereda.py: {name} takes true or false, not '{value}'")
 
 
 def find_binary():
@@ -83,6 +144,39 @@ def find_binary():
         if candidate and os.access(candidate, os.X_OK):
             return candidate
     fail("vereda.py: verifier binary not found; pass --bin")
+
+
+def find_rustc(binary):
+    """Compiler selected by CMake, or rustc on PATH for an unpacked tool."""
+    path = os.path.join(os.path.dirname(os.path.abspath(binary)), "rustc-path.txt")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    return "rustc"
+
+
+def find_clang(binary):
+    """Prefer the compiler belonging to the LLVM selected at configure time."""
+    binary = shutil.which(binary) or binary
+    path = os.path.join(os.path.dirname(os.path.abspath(binary)), "clang-path.txt")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    return "clang"
+
+
+def check_clang(clang, banner):
+    expected = re.search(r"\bLLVM (\d+)\.", banner)
+    try:
+        version = subprocess.run([clang, "--version"], capture_output=True, text=True, check=False)
+    except OSError as error:
+        fail(f"vereda.py: cannot run clang {clang}: {error}; pass --clang <path> or set CLANG")
+    actual = re.search(r"\bclang version (\d+)\.", version.stdout)
+    if version.returncode or not actual or not expected or actual[1] != expected[1]:
+        required = expected[1] if expected else "the verifier's LLVM version"
+        found = actual[1] if actual else "unknown"
+        fail(f"vereda.py: incompatible clang {clang} (version {found}); needs clang {required} "
+             "matching the verifier; pass --clang <path> or set CLANG")
 
 
 def physical_lines(source, tmp):
@@ -96,16 +190,23 @@ def physical_lines(source, tmp):
         return source, []
     with open(source, "rb") as f:
         text = f.read()
-    if not LINEMARKER.search(text):
+    stripped, count = LINEMARKER.subn(b"", text)
+    if not count:
         return source, []
     copy = os.path.join(tmp, os.path.basename(source))
     with open(copy, "wb") as f:
-        f.write(LINEMARKER.sub(b"", text))
+        f.write(stripped)
     return copy, ["-fdebug-prefix-map=" + copy + "=" + source]
 
 
+def mentions(path, word):
+    """Whether the text of the file at path holds word."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return word in f.read()
+
+
 def compile_and_link(args, flags, inputs, tmp, run):
-    """Compiles each C input with clang and links several modules with
+    """Compiles C with clang and Rust with rustc, and links several modules with
     llvm-link. Returns the IR file to verify, or None on failure."""
     tag = "\033[36m[PROGRESS]\033[0m" if sys.stdout.isatty() else "[PROGRESS]"
     ext = ".ll" if args.keep_ir else ".bc"
@@ -117,9 +218,14 @@ def compile_and_link(args, flags, inputs, tmp, run):
             continue
         print(tag, "Compiling", source)
         ir = os.path.join(tmp, os.path.basename(source) + ext)
-        compiled, mapping = physical_lines(source, tmp)
-        cmd = ([args.clang] + CLANG_FLAGS + flags + mapping + ["-I" + d for d in args.I]
-               + ["-D" + d for d in args.D] + textual + [compiled, "-o", ir])
+        if source.endswith(".rs"):
+            cmd = [args.rustc, "--edition=2024", "--crate-type=bin", "-C", "panic=abort",
+                   "-C", "opt-level=0", "-C", "overflow-checks=on", "-g",
+                   "--emit=" + ("llvm-ir" if args.keep_ir else "llvm-bc"), source, "-o", ir]
+        else:
+            compiled, mapping = physical_lines(source, tmp)
+            cmd = ([args.clang] + CLANG_FLAGS + flags + mapping + ["-I" + d for d in args.I]
+                   + ["-D" + d for d in args.D] + textual + [compiled, "-o", ir])
         if run(cmd) != 0:
             return None
         irs.append(ir)
@@ -127,7 +233,8 @@ def compile_and_link(args, flags, inputs, tmp, run):
         return irs[0]
     print(tag, "Linking", len(irs), "modules")
     ir = os.path.join(tmp, "linked" + ext)
-    llvm_link = os.path.join(os.path.dirname(args.clang), "llvm-link")
+    resolved_clang = shutil.which(args.clang) or args.clang
+    llvm_link = os.path.join(os.path.dirname(os.path.realpath(resolved_clang)), "llvm-link")
     if run([llvm_link] + textual + irs + ["-o", ir]) != 0:
         return None
     return ir
@@ -138,19 +245,30 @@ def main():
     parser = argparse.ArgumentParser(add_help=False, description=__doc__, allow_abbrev=False)
     parser.add_argument("-h", "--help", action="store_true")
     parser.add_argument("--bin", help="verifier binary (default: next to this script or build/)")
-    parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"),
-                        help="clang matching the binary's LLVM (default: $CLANG or clang)")
+    parser.add_argument("--clang", default=os.environ.get("CLANG"),
+                        help="clang matching the binary's LLVM (default: $CLANG, CMake's compiler, or clang)")
+    parser.add_argument("--rustc", default=os.environ.get("RUSTC"),
+                        help="rustc 1.100.0 (default: $RUSTC, CMake's compiler, or rustc)")
     parser.add_argument("-m32", action="store_true", help="32-bit target, forwarded to clang")
     parser.add_argument("-m64", action="store_true", help="64-bit target, forwarded to clang")
+    parser.add_argument("--std", "-std", help="C language standard, forwarded to clang")
     parser.add_argument("-I", action="append", default=[], help="include directory for clang")
     parser.add_argument("-D", action="append", default=[], help="macro definition for clang")
     parser.add_argument("--keep-ir", action="store_true",
                         help="write the IR handed to the binary next to the input as <input>.ll")
     parser.add_argument("--property-file",
-                        help="SV-COMP property file: unreach-call or no-overflow")
+                        help="SV-COMP property file: unreach-call, no-overflow or termination")
+    # Parsed below, since argparse takes no --flag=false; listed for -h.
     for flag, check in SANITIZERS.items():
-        parser.add_argument(flag, dest="sanitize", action="append_const", const=check,
-                            default=[], help=f"check with clang's -fsanitize={check}")
+        parser.add_argument(flag, action="store_true",
+                            help=f"check with clang's -fsanitize={check}; =false turns it off")
+    parser.add_argument("--overflow-check", action="store_true",
+                        help="both --ub-signed-overflow-check and --unsigned-overflow-check; "
+                        "unlike ESBMC's, no shifts or float-to-integer conversions")
+    parser.add_argument("--ub-checks", action="store_true",
+                        help="every opt-in undefined-behaviour check: " + ", ".join(UB_CHECKS) +
+                        "; it stands for them in its place, so a later one of them "
+                        "overrides it, and =false turns them all off")
     parser.add_argument("-v", "--verbose", action="store_true", help="echo every command run")
 
     # argparse exits with 2, the UNKNOWN code, on a bad option.
@@ -158,36 +276,61 @@ def main():
         parser.print_usage(sys.stderr)
         fail(f"{parser.prog}: error: {message}")
     parser.error = error
-    args, rest = parser.parse_known_args()
-    flags = ["-m32"] * args.m32 + ["-m64"] * args.m64
+    # The last flag naming a check decides it; --ub-checks stands for each
+    # of UB_CHECKS in its place.
+    expanded = []
+    for arg in sys.argv[1:]:
+        if arg.partition("=")[0] == "--ub-checks":
+            value = "true" if boolean(arg) else "false"
+            expanded += [f"{flag}={value}" for flag in UB_CHECKS]
+        else:
+            expanded.append(arg)
+    checks, argv = {}, []
+    for arg in expanded:
+        name = arg.partition("=")[0]
+        if name in SANITIZERS or name == "--overflow-check":
+            for flag in OVERFLOW if name == "--overflow-check" else (name,):
+                checks[flag] = boolean(arg)
+        else:
+            argv.append(arg)
+    args, rest = parser.parse_known_args(argv)
+    sanitize = {SANITIZERS[flag] for flag, on in checks.items() if on}
+    # Clang's default -ffp-contract=on turns a * b + c into llvm.fmuladd even
+    # at -O0, leaving the rounding to the back end: x86-64 without FMA rounds
+    # the product and the sum apart, as ESBMC and SV-COMP's verdicts assume,
+    # while Vereda and InstCombine's folding fused it. Contraction off gives
+    # the fmul and fadd that build runs. An explicit fma() still fuses.
+    flags = ["-m32"] * args.m32 + ["-m64"] * args.m64 + ["-ffp-contract=off"]
+    if args.std is not None:
+        flags.append("-std=" + args.std)
     if args.property_file:
-        entry, prop, sanitize = read_property(args.property_file)
-        args.sanitize += sanitize
+        entry, prop, required = read_property(args.property_file)
+        sanitize.update(required)
         rest += ["--entry", entry, "--property", prop]
-        # SV-COMP's expected verdicts, its validators and ESBMC round a * b and
-        # the + c apart, as x86-64 without FMA runs it; clang's default
-        # -ffp-contract=on lets a * b + c fuse into one rounding. An explicit
-        # fma() still fuses.
-        flags.append("-ffp-contract=off")
-        # As ESBMC's SV-COMP runs (esbmc-wrapper.py): no largest bound, so the
-        # time limit ends the run, and a step of 2. A step of 8 answered more
-        # of the tasks that stopped at bound 50 but skipped the small bounds
-        # where others fail (docs/survey/2026-11-24-k-step-2.md). Bound 2 is
-        # checked too, for at most 20 s of solving: some bugs need it and
-        # bound 3 takes minutes, while elsewhere bound 2 takes minutes and
-        # bound 3 finds a bug at once
-        # (docs/survey/2026-11-24-bound-2-with-a-time-limit.md). They go
-        # first: the binary takes the last of a repeated flag, the user's.
-        if "--incremental-bmc" in rest and not {"--max-k-step", "--unlimited-k-steps"} & set(rest):
-            rest = ["--unlimited-k-steps", "--k-step", "2", "--k-step-from", "3",
-                    "--k-step-from-time-limit", "20"] + rest
-    if args.sanitize:
-        flags += [f + ",".join(sorted(set(args.sanitize)))
-                  for f in ("-fsanitize=", "-fsanitize-trap=")]
+        # Incremental BMC is the binary's default unless a flag in off is
+        # given. Under it, as ESBMC's SV-COMP runs (esbmc-wrapper.py): no
+        # largest bound, so the time limit ends the run, and a step of 2. A
+        # step of 8 answered more of the tasks that stopped at bound 50 but
+        # skipped the small bounds where others fail
+        # (docs/survey/2026-11-24-k-step-2.md). Bound 2 is checked too, for at
+        # most 20 s of solving: some bugs need it and bound 3 takes minutes,
+        # while elsewhere bound 2 takes minutes and bound 3 finds a bug at once
+        # (docs/survey/2026-11-24-bound-2-with-a-time-limit.md). They go first:
+        # the binary takes the last of a repeated flag, the user's.
+        names = {a.partition("=")[0] for a in rest}
+        off = {"--no-incremental-bmc", "--unwind", "--unwindsetname"}
+        incremental = "--incremental-bmc" in names or not off & names
+        if incremental and not {"--max-k-step", "--unlimited-k-steps"} & names:
+            rest = (["--unlimited-k-steps", "--k-step", "2", "--k-step-from", "3",
+                     "--k-step-from-time-limit", "20"] + rest)
+    if sanitize:
+        flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
         # Since clang 22, a trap's location is line 0 of an artificial
         # function inlined at the check, which names the reason; without it,
         # the trap is at the check itself.
         flags.append("-fsanitize-debug-trap-reasons=none")
+        # For the binary's list of the run's checks.
+        rest.append("--sanitized=" + ",".join(sorted(sanitize)))
 
     binary = args.bin or find_binary()
     if args.help:
@@ -201,10 +344,76 @@ def main():
     if not inputs and "--version" in forwarded:
         return subprocess.call([binary, "--version"])
     if not inputs:
-        fail("vereda.py: no input file (.c .i .ll .bc)")
+        fail("vereda.py: no input file (.c .i .rs .ll .bc)")
+    # A C source that sets the rounding mode is compiled with -frounding-math,
+    # so that clang keeps its floating-point operations as constrained
+    # intrinsics, which round as fesetround last set (models/fenv.c), instead
+    # of folding them to nearest. A plain text scan suffices: a source that
+    # only names fesetround loses some folding, nothing else.
+    if any(i.endswith((".c", ".i")) and mentions(i, "fesetround") for i in inputs):
+        flags.append("-frounding-math")
+    if any(i.endswith(".rs") for i in inputs):
+        if args.std is not None:
+            fail("vereda.py: --std selects a C language standard and does not apply to Rust")
+        if args.m32:
+            fail("vereda.py: Rust source currently supports the host 64-bit target only")
+        if checks or args.property_file or args.I or args.D:
+            fail("vereda.py: Rust source does not support C sanitizer, property-file, -I or -D flags")
+        args.rustc = args.rustc or find_rustc(binary)
+        version = subprocess.run([args.rustc, "--version"], capture_output=True, text=True,
+                                 check=False)
+        if version.returncode or not version.stdout.startswith("rustc 1.100.0 "):
+            fail("vereda.py: Rust input needs rustc 1.100.0; pass --rustc or reconfigure CMake")
+    if args.std is not None and not any(i.endswith((".c", ".i")) for i in inputs):
+        fail("vereda.py: --std needs C inputs, not .ll or .bc")
     if any(f.startswith("-fsanitize=") for f in flags) and any(i.endswith(IR_EXTS) for i in inputs):
         fail("vereda.py: clang compiles the overflow checks in, so they need C inputs, "
              "not .ll or .bc")
+    # The traps are already compiled into IR: the binary leaves out the
+    # kinds turned off.
+    if any(i.endswith(IR_EXTS) for i in inputs):
+        forwarded += [f"{flag}={'true' if on else 'false'}" for flag, on in checks.items()]
+
+    # Clang can fold a literal zero division before emitting IR. The binary
+    # validates property names; inspect its selection here only for instrumentation.
+    selection = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selection.add_argument("--property", default="all")
+    selection.error = error
+    selected, _ = selection.parse_known_args(forwarded)
+    div_by_zero = True
+    count_zero = False
+    float_cast_overflow = False
+    alignment = False
+    multi_property = False
+    for flag in forwarded:
+        name = flag.partition("=")[0]
+        if name == "--ub-div-by-zero-check":
+            div_by_zero = boolean(flag)
+        if name == "--ub-count-zero-check":
+            count_zero = boolean(flag)
+        if name == "--ub-float-cast-overflow-check":
+            float_cast_overflow = boolean(flag)
+        if name == "--ub-alignment-check":
+            alignment = boolean(flag)
+        if name == "--multi-property":
+            multi_property = boolean(flag)
+    if any(i.endswith((".c", ".i")) for i in inputs) and selected.property == "all":
+        if count_zero:
+            flags += ["-fsanitize=builtin", "-fno-sanitize-recover=builtin",
+                      "-fsanitize-debug-trap-reasons=none"]
+        if float_cast_overflow:
+            flags += ["-fsanitize=float-cast-overflow", "-fno-sanitize-recover=float-cast-overflow",
+                      "-fsanitize-debug-trap-reasons=none"]
+        if alignment:
+            # A memcpy the user calls stays a library call, so the binary
+            # checks only the intrinsic ones, clang's struct copies.
+            flags += ["-fno-builtin-memcpy", "-fno-builtin-memmove"]
+        if div_by_zero:
+            # The nonreturning handler retains the operands, unlike ubsantrap's
+            # shared code for zero division and signed division overflow.
+            flags += ["-fsanitize=integer-divide-by-zero",
+                      "-fno-sanitize-recover=integer-divide-by-zero",
+                      "-fsanitize-debug-trap-reasons=none"]
 
     def run(cmd):
         if args.verbose:
@@ -212,19 +421,40 @@ def main():
         sys.stdout.flush()
         return subprocess.call(cmd)
 
-    run([binary, "--version"])
+    version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=False)
+    print(version.stdout, end="", flush=True)
+    if version.stderr:
+        print(version.stderr, end="", file=sys.stderr)
+    if version.returncode != 0:
+        return ERROR_EXIT
+    args.clang = args.clang or find_clang(binary)
+    if any(i.endswith((".c", ".i")) for i in inputs):
+        check_clang(args.clang, version.stdout)
     with tempfile.TemporaryDirectory() as tmp:
+        if multi_property and any(i.endswith((".c", ".i")) for i in inputs):
+            assert_dir = os.path.join(tmp, "_vereda_assert")
+            os.makedirs(assert_dir)
+            with open(os.path.join(assert_dir, "assert.h"), "w",
+                      encoding="utf-8") as f:
+                f.write(ASSERT_HEADER)
+            flags += ["-isystem", assert_dir]
         ir = compile_and_link(args, flags, inputs, tmp, run)
         if ir is None:
             return ERROR_EXIT
         if args.keep_ir:
             shutil.copy(ir, inputs[0] + ".ll")
-        return run([binary] + forwarded + [ir])
+        return run([binary, "--no-banner"] + forwarded + [ir])
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        code = main()
+        # A binary a signal stopped (a crash) stops this the same way, so that
+        # BenchExec and the shell report the signal, not an exit code.
+        if code is not None and code < 0:
+            signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        sys.exit(code)
     except OSError as e:
         # A clang, llvm-link or binary that cannot be run, or an input that
         # cannot be read: an error, not the traceback's exit code 1 (FAILED).

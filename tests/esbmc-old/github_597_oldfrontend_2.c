@@ -13,8 +13,5 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-old/github_597_oldfrontend_2
-// Needs: --old-frontend
-// RUN: --function func_overflow --old-frontend
-// MODE: FUTURE
+// RUN: --entry func_overflow
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

@@ -21,8 +21,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/github_508_fail2
-// RUN: --unwind 6
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

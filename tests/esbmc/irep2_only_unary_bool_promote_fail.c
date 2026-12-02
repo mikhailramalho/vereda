@@ -8,8 +8,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/irep2_only_unary_bool_promote_fail
-// Needs: --clang-c-irep2-adjust-only
-// RUN: --clang-c-irep2-adjust-only --unwind 2
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

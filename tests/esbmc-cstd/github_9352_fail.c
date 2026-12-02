@@ -15,9 +15,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/cstd/github_9352_fail
-// Needs: --std c11
 // RUN: --std c11
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^\*\* 1 of \d+ properties failed
-// Vereda: verdict none
+// EXPECT: ^Properties: \d+ checked, \d+ passed, 1 failed, \d+ not checked

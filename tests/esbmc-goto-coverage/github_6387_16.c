@@ -14,7 +14,7 @@ int main()
 }
 // Imported from ESBMC regression/goto-coverage/github_6387_16
 // Needs: --branch-coverage
-// RUN: --multi-property --branch-coverage --unwind 2
+// RUN: --multi-property --branch-coverage
 // MODE: FUTURE
 // EXPECT: ^COVERAGE ANALYSIS INCOMPLETE
 // EXPECT: reason: the unwinding bound cut off

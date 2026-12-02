@@ -52,8 +52,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/irep2_only_struct_literal_padding
-// Needs: --clang-c-irep2-adjust-only --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
-// RUN: --clang-c-irep2-adjust-only --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --force-malloc-success
+// Needs: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
+// RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --force-malloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

@@ -8,5 +8,4 @@ int main ()
   return 0;
 }
 // Imported from ESBMC regression/cstd/strlen_bug
-// RUN: --unwind 13
 // EXPECT: ^VERIFICATION FAILED$

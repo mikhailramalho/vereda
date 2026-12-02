@@ -6,8 +6,8 @@ int main()
   }
 }
 // Imported from ESBMC regression/esbmc/40_stack_32_scoped_variables_true
-// Needs: --stack-limit 128 REQUIRES arch32
-// RUN: --32 --stack-limit 128
-// MODE: FUTURE
+// Needs: --stack-limit 128
+// RUN: -m32 --stack-limit 128
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

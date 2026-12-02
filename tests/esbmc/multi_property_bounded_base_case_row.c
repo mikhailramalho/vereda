@@ -17,5 +17,4 @@ int main()
 // RUN: --falsification --multi-property --max-k-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^\*\* 1 of 2 properties failed, 1 unknown$
 // Vereda: verdict none

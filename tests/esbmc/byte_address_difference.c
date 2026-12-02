@@ -9,5 +9,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/byte_address_difference
-// RUN: --unwind 20
 // EXPECT: ^VERIFICATION SUCCESSFUL$

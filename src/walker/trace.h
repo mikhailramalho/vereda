@@ -3,7 +3,13 @@
 #pragma once
 #include "encode/terms.h"
 #include "ir/debug.h"
+#include <cstdint>
+#include <deque>
+#include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/StringMap.h>
+#include <llvm/ADT/StringRef.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vereda::walker {
@@ -12,26 +18,123 @@ struct Step {
   // Call: the value a bodyless __VERIFIER_nondet_ function returned, for
   // the witness. Branch: a branch that decides a source condition (see
   // ir::branchSite) taken one way, for the witness.
-  enum Kind { Assignment, Assumption, Check, Call, Branch } kind;
+  enum Kind : uint8_t { Assignment, Assumption, Check, Call, Branch } kind;
+  bool isUnsigned = false; // from the debug type; bitvectors carry no sign
+  bool isFloat = false; // a half, float, double, x86 long double or fp128,
+                        // printed from its bits
+  bool isPointer = false; // an object id above an offset (Trace::pointerBits)
+  bool isArtificial = false; // a variable the compiler made (a VLA's length):
+                             // its value sizes a VLA's indices, but it is no state
+  // Interned indices into Trace's location and string tables: a long unrolled
+  // loop repeats the same few source locations and variable names hundreds of
+  // thousands of times.
+  uint32_t loc = 0;
+  uint32_t text = 0;
+  uint32_t check = 0; // for Check, the index of the claim in the checks
   // Path condition at the step; for Check, the violation; for Branch, the
   // path condition with the branch taken.
   encode::Term guard;
-  // For Check, where the witness puts the violation: the call to
-  // reach_error when the check is inside it. For Branch, ir::BranchSite's.
-  ir::SourceLoc loc;
-  // The variable, the assumed expression or the callee; for Check,
-  // "reach_error" when the violation is a call to it; for Branch, the
-  // condition's value, "true" or "false".
-  std::string text;
   encode::Term value; // assignments and calls only
-  bool isUnsigned = false;  // from the debug type; bitvectors carry no sign
-  unsigned check = 0;       // for Check, the index of the claim in the checks
   // A store into a named variable kept in memory: the variable's debug type
   // and the byte offset written, from which the witness spells "a[2].x".
   const llvm::DIType *type = nullptr;
   encode::Term offset;
+  // An assignment's own debug type, which says what a pointer points to.
+  const llvm::DIType *valueType = nullptr;
+  // A store into a local of constant size: that size in bytes, from which
+  // the witness works out a VLA length the trace has no value for (#573).
+  uint64_t size = 0;
 };
 
-using Trace = std::vector<Step>;
+// The source variable, global or function an object is, for naming a
+// pointer into it: its name and debug type, and the function a local
+// belongs to (empty for a global or a function).
+struct ObjectName {
+  std::string name;
+  const llvm::DIType *type = nullptr;
+  std::string function;
+  bool isFunction = false;
+};
+
+class Trace {
+public:
+  uint32_t internLoc(const ir::SourceLoc &l) {
+    auto [it, fresh] = locIds.try_emplace(l, static_cast<uint32_t>(locs.size()));
+    if (fresh)
+      locs.push_back(l);
+    return it->second;
+  }
+
+  uint32_t internText(llvm::StringRef s) {
+    auto [it, fresh] = textIds.try_emplace(s, static_cast<uint32_t>(texts.size()));
+    if (fresh)
+      texts.emplace_back(s);
+    return it->second;
+  }
+
+  void add(Step::Kind kind, encode::Term guard, uint32_t locId, uint32_t textId,
+           encode::Term value = {}, bool isUnsigned = false, unsigned check = 0,
+           const llvm::DIType *type = nullptr, encode::Term offset = {}, bool isFloat = false,
+           bool isPointer = false, bool isArtificial = false,
+           const llvm::DIType *valueType = nullptr, uint64_t size = 0) {
+    steps.push_back({kind, isUnsigned, isFloat, isPointer, isArtificial, locId, textId, check, guard,
+                     value, type, offset, valueType, size});
+  }
+
+  void add(Step::Kind kind, encode::Term guard, const ir::SourceLoc &loc, llvm::StringRef text,
+           encode::Term value = {}, bool isUnsigned = false, unsigned check = 0,
+           const llvm::DIType *type = nullptr, encode::Term offset = {}, bool isFloat = false,
+           bool isPointer = false, bool isArtificial = false,
+           const llvm::DIType *valueType = nullptr, uint64_t size = 0) {
+    add(kind, guard, internLoc(loc), internText(text), value, isUnsigned, check, type, offset,
+        isFloat, isPointer, isArtificial, valueType, size);
+  }
+
+  void nameObject(uint64_t object, ObjectName name) { names[object] = std::move(name); }
+  const ObjectName *objectName(uint64_t object) const {
+    auto it = names.find(object);
+    return it == names.end() ? nullptr : &it->second;
+  }
+  // The width of a pointer's offset; its object id is the bits above.
+  unsigned pointerBits = 64;
+
+  const ir::SourceLoc &loc(const Step &s) const { return locs[s.loc]; }
+  const std::string &text(const Step &s) const { return texts[s.text]; }
+
+  auto begin() const { return steps.begin(); }
+  auto end() const { return steps.end(); }
+  size_t size() const { return steps.size(); }
+  void truncate(size_t n) { steps.resize(n); }
+  void truncateObjects(size_t from, size_t to) {
+    for (size_t id = from; id < to; ++id)
+      names.erase(id);
+  }
+  bool empty() const { return steps.empty(); }
+  // Drop the deduplication tables used only while adding steps.
+  void releaseInternTables() {
+    decltype(locIds)().swap(locIds);
+    textIds = {};
+  }
+
+private:
+  struct LocEq {
+    bool operator()(const ir::SourceLoc &a, const ir::SourceLoc &b) const {
+      return a.line == b.line && a.col == b.col && a.file == b.file && a.function == b.function;
+    }
+  };
+  struct LocHash {
+    size_t operator()(const ir::SourceLoc &l) const {
+      return llvm::hash_combine(l.line, l.col, llvm::StringRef(l.file),
+                                llvm::StringRef(l.function));
+    }
+  };
+
+  std::deque<Step> steps;
+  std::vector<ir::SourceLoc> locs;
+  std::unordered_map<ir::SourceLoc, uint32_t, LocHash, LocEq> locIds;
+  std::vector<std::string> texts;
+  llvm::StringMap<uint32_t> textIds;
+  std::unordered_map<uint64_t, ObjectName> names;
+};
 
 } // namespace vereda::walker

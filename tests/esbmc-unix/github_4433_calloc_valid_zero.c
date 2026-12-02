@@ -28,8 +28,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_4433_calloc_valid_zero
-// Needs: REQUIRES arch32
-// RUN: --no-div-by-zero-check --force-malloc-success --no-align-check --no-vla-size-check --32 --no-pointer-check --no-bounds-check
-// MODE: FUTURE
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --vla-size-check=false -m32 --ub-pointer-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

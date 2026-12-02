@@ -12,10 +12,10 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_7256-kind
-// Needs: --result-only --k-induction --show-cex
-// RUN: --result-only --k-induction --show-cex
+// Needs: --k-induction
+// RUN: --k-induction
 // MODE: FUTURE
-// EXPECT: ^\*\* 1 of 2 properties failed, 1 not checked$
+// EXPECT: ^Properties: 1 checked, \d+ passed, 1 failed, 1 not checked$
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \A(?![\s\S]*produced no model)[\s\S]*\Z
 // Vereda: verdict none

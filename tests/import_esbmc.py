@@ -61,32 +61,106 @@ sys.dont_write_bytecode = True  # no __pycache__ next to the tests
 import run  # pylint: disable=wrong-import-position
 
 # ESBMC flag -> Vereda flags; a value, if the flag takes one, follows.
-SAME = {"--no-unwinding-assertions", "--incremental-bmc", "--multi-property",
-        "--force-malloc-success", "--fp2bv", "--overflow-check", "--unsigned-overflow-check",
-        "--ub-shift-check", "--unlimited-k-steps", "--no-summarize-array-loops",
-        "--no-pointer-check"}
-SAME_WITH_VALUE = {"--unwind", "--max-k-step", "--k-step"}
+SAME = {"--incremental-bmc", "--multi-property",
+        "--force-malloc-success", "--fp2bv", "--unlimited-k-steps",
+        "--no-summarize-array-loops", "--no-assertions"}
+SAME_WITH_VALUE = {"--max-k-step", "--k-step", "--std", "--error-label"}
+# ESBMC's loop bounds, which only Vereda's own tests check: an imported test
+# runs under incremental BMC, so that its verdict is about the program, not
+# where a bound cut it (an expected unwinding failure goes with them).
+BOUND_FLAGS = {"--no-unwinding-assertions", "--no-unwinding-assertion", "--unwinding-assertions",
+               "--partial-loops"}
+BOUND_FLAGS_WITH_VALUE = {"--unwind", "--unwindset", "--unwindsetname"}
+# ESBMC's overflow flags -> Vereda's checks, as ESBMC's goto_checkt turns them
+# on: overflow_check checks signed operations under any of the three and
+# unsigned ones only under --unsigned-overflow-check, shift_check runs under
+# any of them, and fp_to_int_range_check under --overflow-check unless
+# --no-fp-conversion-check is given. --overflow abbreviates --overflow-check.
+SIGNED, SHIFT, FLOAT_CAST = ("--ub-signed-overflow-check", "--ub-shift-check",
+                             "--ub-float-cast-overflow-check")
+OVERFLOW = {
+    "--overflow-check": [SIGNED, SHIFT, FLOAT_CAST], "--overflow": [SIGNED, SHIFT, FLOAT_CAST],
+    "--unsigned-overflow-check": [SIGNED, "--unsigned-overflow-check", SHIFT],
+    "--ub-shift-check": [SIGNED, SHIFT],
+}
+# ESBMC's --no-standard-checks also turns off its bounds, alignment,
+# pointer-relation and scanf checks, which Vereda does not have.
+NO_STANDARD = ["--ub-pointer-check=false", "--ub-div-by-zero-check=false",
+               "--vla-size-check=false"]
 RENAMED = {
-    "--32": ["-m32"], "--64": ["-m64"], "--overflow": ["--overflow-check"],
-    "--smt-formula-only": ["--dump-smt-only"], "--smt-formula-too": ["--dump-smt-too"],
+    "--unlimited-k-step": ["--unlimited-k-steps"],
+    "--32": ["-m32"], "--64": ["-m64"],
+    "--clz-zero-check": ["--ub-count-zero-check"],
+    "--uninitialised-vars-check": ["--ub-uninit-check"],
+    "--no-div-by-zero-check": ["--ub-div-by-zero-check=false"],
+    # 32-bit x86 with macOS's ABI; -m32 is the closest target Vereda has.
+    "--i386-macos": ["-m32"],
+    "--no-pointer-check": ["--ub-pointer-check=false"],
+    "--no-vla-size-check": ["--vla-size-check=false"],
+    "--no-standard-checks": NO_STANDARD, "--no-standard-check": NO_STANDARD,
     "--bitwuzla": ["--solver", "bitwuzla"], "--z3": ["--solver", "z3"],
     "--cvc": ["--solver", "cvc5"], "--cvc5": ["--solver", "cvc5"],
 }
-RENAMED_WITH_VALUE = {"--function": "--entry"}
+UNSUPPORTED_ALIASES = {"--data-races-check": "--ub-data-race-check"}
+RENAMED_WITH_VALUE = {"--function": "--entry", "--func": "--entry"}
 # Checks and tuning Vereda does not have, so turning them off changes nothing,
-# and --summarize-array-loops, which Vereda does by default.
+# --summarize-array-loops, which Vereda does by default. Ignore ESBMC's internal
+# pipeline switches and numeric selectors in both normal and fallback commands,
+# and its frontend switches (--old-frontend, the irep2 migration's), which change
+# how ESBMC converts C, not what the program means.
+PROGRAM_OUTPUT_FLAGS = {"--" + name + "-" + suffix
+                        for name in ("goto-program", "goto-functions", "program")
+                        for suffix in ("only", "too")}
+IGNORED_FLAGS = {"--floatbv", "--fixedbv", "--tuple-sym-flattener", "--state-hashing",
+                 "--smt-during-symex", "--add-symex-value-sets"} | PROGRAM_OUTPUT_FLAGS
+IGNORED_FLAGS |= {
+    "--gcse", "--field-sensitive-ssa", "--smt-symex-assume", "--parallel-solving",
+    "--scalarize-structs", "--no-propagation", "--no-return-value-opt", "--full-inlining",
+    "--no-remove-unreachable", "--no-slice-id", "--no-slice-name", "--little-endian",
+    "--yices", "--result-only", "--show-cex", "--color", "--show-claims",
+    "--show-call-sites", "--ssa-trace", "--symex-trace", "--parse-tree-too",
+    "--symbol-table-too", "--ssa-guards", "--ssa-no-location", "--ssa-smt-trace",
+    "--ssa-symbol-table", "--symex-ssa-trace", "--claim-fingerprint-dump",
+    "--clang-c-irep2-adjust-only", "--goto-unwind", "--goto2lean",
+    "--smt-symex-guard", "--unlimited-goto-unwind", "--compact-trace", "--ts-bmc",
+    "--smt-symex-assert", "--cswitch-skip-readonly-globals", "--bitwuzllob",
+    "--ts-pdr", "--boolector", "--irep2-bodies", "--symbol-table-only", "--bv",
+    "--neurosym", "--smt-formula-only", "--smt-formula-too", "--dump-smt-only",
+    "--array-flattener", "--mathsat", "--no-irep2-native-body", "--show-vcc",
+    "--tuple-node-flattener", "--no-goto-merge", "--show-goto-value-sets",
+    "--ts-push-pop", "--show-symex-value-sets", "--all-runs",
+    "--ts-check", "--ts-no-fallback", "--old-frontend", "--clang-c-irep2-adjust",
+    "--clang-c-irep2-adjust-writeback-all",
+    # Output only (the SMT model of a counterexample, memory statistics), an
+    # interactive choice of thread interleavings, and another encoding of
+    # them (schedule recording): none changes the verdict.
+    "--smt-model", "--memstats", "--interactive-ileaves", "--schedule",
+}
+IGNORED_WITH_VALUE = {
+    "--verbosity",
+    # ESBMC's own time limit; run.py sets each test's.
+    "--timeout",
+    "--bitwuzllob-prog", "--bitwuzllob-model-prog", "--neurosym-prog",
+    "--neurosym-model-prog",
+}
 DROPPED = {"--summarize-array-loops", "--no-bounds-check",
-           "--no-div-by-zero-check", "--no-align-check", "--no-vla-size-check", "--no-pointer-relation-check",
-           "--no-simplify", "--no-slice", "--floatbv"}
+           "--no-align-check", "--no-pointer-relation-check", "--no-fp-overflow-check",
+           "--no-simplify", "--no-slice"} | IGNORED_FLAGS
 
 
 def translate(args, test_dir):
     """Returns (Vereda flags, extra source files, ESBMC flags Vereda lacks)."""
     flags, files, missing = [], [], []
     tokens = iter(shlex.split(args))
+    no_fp_conversion = False
     for tok in tokens:
         name, eq, value = tok.partition("=")
-        if not tok.startswith("-"):
+        if tok == "-":  # stdin or stdout, the value of the flag before it
+            continue
+        if name in IGNORED_WITH_VALUE or name in BOUND_FLAGS_WITH_VALUE:
+            if not eq:
+                next(tokens, "")
+        elif not tok.startswith("-"):
             if tok.endswith(".c") and os.path.exists(os.path.join(test_dir, tok)):
                 files.append(tok)
             else:
@@ -96,14 +170,22 @@ def translate(args, test_dir):
             flags += [RENAMED_WITH_VALUE.get(name, name), value]
         elif tok in SAME:
             flags.append(tok)
+        elif name in UNSUPPORTED_ALIASES:
+            missing.append(UNSUPPORTED_ALIASES[name] + ("=" + value if eq else ""))
         elif tok in RENAMED:
             flags += RENAMED[tok]
-        elif tok in DROPPED or tok.startswith("-Wno-"):  # clang already relaxes these
+        elif tok in OVERFLOW:
+            flags += [f for f in OVERFLOW[tok] if f not in flags]
+        elif tok == "--no-fp-conversion-check":
+            no_fp_conversion = True
+        elif tok in DROPPED or tok in BOUND_FLAGS or name in IGNORED_FLAGS or tok.startswith("-Wno-"):
             continue
         elif tok.startswith("-D"):
             flags.append(tok if len(tok) > 2 else tok + next(tokens, ""))
         else:
             missing.append(tok)
+    if no_fp_conversion and FLOAT_CAST in flags:
+        flags.remove(FLOAT_CAST)
     return flags, files, missing
 
 
@@ -114,6 +196,20 @@ def suite_name(suite):
 
 # test.desc lines that are not output regexes.
 DIRECTIVES = ("REQUIRES", "CHECK_JSON", "CHECK_FILE", "SEED_FILE")
+OUTPUT_MODES = PROGRAM_OUTPUT_FLAGS | {"--smt-formula-only", "--smt-formula-too",
+                                      "--claim-fingerprint-dump", "--show-claims",
+                                      "--show-call-sites", "--ssa-trace", "--symex-trace",
+                                      "--parse-tree-too", "--symbol-table-too",
+                                      "--ssa-guards", "--ssa-no-location", "--ssa-smt-trace",
+                                      "--ssa-symbol-table", "--symex-ssa-trace",
+                                      "--dump-smt-only", "--symbol-table-only",
+                                      "--show-vcc", "--show-goto-value-sets",
+                                      "--show-symex-value-sets", "--goto2lean"}
+
+
+def output_mode(args):
+    """Whether the test asks for an ESBMC formula or program dump."""
+    return any(token.partition("=")[0] in OUTPUT_MODES for token in shlex.split(args))
 
 
 def header(origin, mode, args, expected, test_dir, builtins):
@@ -121,16 +217,65 @@ def header(origin, mode, args, expected, test_dir, builtins):
     sources call the __ESBMC_ and __CPROVER_ functions in builtins."""
     flags, files, missing = translate(args, test_dir)
     regexes = [r for r in expected if r.split()[0] not in DIRECTIVES]
-    missing += [r for r in expected if r.split()[0] in DIRECTIVES]
+    # These pointer-relation tests rely on ESBMC assuming the symbolic size bound.
+    if origin in {"esbmc/ptr_rel_huge_object_alloca", "esbmc/ptr_rel_huge_object_vla"}:
+        if "--vla-size-check=false" not in flags:
+            flags.append("--vla-size-check=false")
+    if origin in {"esbmc/vla_above_ptrdiff_max", "esbmc/vla_no_size_check_fail"}:
+        regexes = [r.replace("object size exceeds PTRDIFF_MAX", "alloca: size exceeds PTRDIFF_MAX")
+                   for r in regexes]
+    # Explicit target flags satisfy these requirements independently of the host.
+    target = "-m64" if "-m64" in flags else "-m32" if "-m32" in flags else None
+    architectures = {"REQUIRES arch32": "-m32", "REQUIRES arch64": "-m64"}
+    missing += [r for r in expected if r.split()[0] in DIRECTIVES
+                and not (r in architectures and architectures[r] == target)]
     lines = [f"// Imported from ESBMC regression/{origin}"]
     if builtins:
         lines.append("// Needs: " + ", ".join(builtins))
     if missing or builtins:
         mode = "KNOWNBUG" if mode == "KNOWNBUG" else "FUTURE"
     if missing:
-        lines += ["// Needs: " + " ".join(missing), "// RUN: " + args]
+        # Keep unsupported options visible, leaving out the flags translate()
+        # drops.
+        lexer = shlex.shlex(args, posix=True)
+        lexer.whitespace_split, lexer.commenters = True, ""
+        raw_args, start, skip_value, kept = [], 0, False, False
+        no_fp_conversion = "--no-fp-conversion-check" in shlex.split(args)
+        for token in lexer:
+            end = lexer.instream.tell()
+            name, eq, value = token.partition("=")
+            if token == "-":  # the value of the flag before it, kept with it
+                if kept:
+                    raw_args.append(args[start:end])
+                start = end
+                continue
+            kept = False
+            if skip_value:
+                skip_value = False
+            elif name in IGNORED_WITH_VALUE:
+                skip_value = not eq
+            elif name in UNSUPPORTED_ALIASES:
+                raw_args.append(UNSUPPORTED_ALIASES[name] + ("=" + value if eq else "") + " ")
+            elif name in RENAMED or name in OVERFLOW:
+                renamed = [f for f in RENAMED.get(name) or OVERFLOW[name]
+                           if not (no_fp_conversion and f == FLOAT_CAST)]
+                raw_args.append(shlex.join(renamed) + " ")
+            elif name in RENAMED_WITH_VALUE:
+                raw_args.append(RENAMED_WITH_VALUE[name] + ("=" + value if eq else " "))
+            elif name not in DROPPED and name != "--no-fp-conversion-check" \
+                    and not name.startswith("-Wno-"):
+                raw_args.append(args[start:end])
+                kept = True
+            start = end
+        lines += ["// Needs: " + " ".join(missing), ("// RUN: " + "".join(raw_args).strip()).rstrip()]
     elif flags:
         lines.append("// RUN: " + " ".join(flags))
+    # Keep both the summarized and unrolled decrement performance regressions.
+    if origin in {"esbmc/array_loop_summary_decrement", "esbmc/array_loop_summary_decrement_fail"} \
+            and not (missing or builtins) and "--no-summarize-array-loops" not in flags:
+        if not flags:
+            lines.append("// RUN:")
+        lines.append("// RUN: " + " ".join(flags + ["--no-summarize-array-loops"]))
     if files:
         lines.append("// FILES: " + " ".join(files))
     if mode != "CORE":
@@ -139,10 +284,11 @@ def header(origin, mode, args, expected, test_dir, builtins):
 
 
 # Output only ESBMC prints, which no Vereda run can match: its formula
-# statistics, its summary with a passed count, and its wording for a failed
+# statistics, its summary with a passed or unknown count (Vereda has no
+# unknown verdict for a property), and its wording for a failed
 # assert(), 'assertion <condition>' (Vereda names the check function, as in
 # __assert_fail; 'unwinding assertion loop N' is common to both).
-ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|properties failed, .*passed"
+ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|properties failed.*, .*(?:passed|unknown)"
                           r"|(?<!unwinding)(?<!unwinding )(?<!unwinding\\s)(?<!unwinding\\s\+)"
                           r"\bassertion(?: |\\s)(?!loop)")
 
@@ -172,32 +318,81 @@ def assert_messages(src):
     return messages
 
 
-def as_c(regex):
-    """An expectation on ESBMC's counterexample made one on Vereda's, which
-    prints it as C: the separator line goes, a State header becomes a
-    comment, an assignment 'x = 7 (bits)' becomes 'x = 7; // bits' and
-    bits alone '(bits)' become '// bits'
-    ('x = &y' becomes 'x = &y;'; an aggregate value stays as it is). The
-    Assumption and Violated property blocks, now inside a block comment,
-    keep their lines."""
+def as_vereda(regex):
+    """Translate ESBMC trace separators, values and summary to Vereda's layout."""
+    if re.match(r"\^?(?: |\\s[+*]?)*PASSED\b", regex) and \
+            (r"\[" in regex or re.search(r"line(?: |\\s)", regex)):
+        regex = regex.replace("PASSED", "SUCCESS", 1)
+    regex = re.sub(r"\bline +(?=[0-9])", "line +", regex)
+    overflow = re.fullmatch(r'\^  !overflow\\\("([^" ]+)", (\w+), (\w+)\\\)\$', regex)
+    operations = {r"\+": "add", "-": "sub", r"\-": "sub", r"\*": "mul"}
+    if overflow and overflow[1] in operations:
+        regex = "^  arithmetic overflow on " + operations[overflow[1]] + "$"
     regex = regex.replace(r"\n-+\n", r"\n")
-    regex = re.sub(r"\\n(Assumption:|Violated property:)", r"\\n/\\*\\n\1", regex)
-    regex = re.sub(r"(^\^?|\\n)State ", r"\1// State ", regex)
+    regex = regex.replace(r"\[Counterexample\]", r"\[COUNTEREXAMPLE\]")
+    regex = regex.replace(r"\*\* Results:", r"\[RESULTS\]")
+    regex = regex.replace(r"\*\* ", "")
+    count = r"(?:[0-9]+|\\d\+|\[0-9\]\+)"
+    def summary(m):
+        failed, total, unchecked = m[1], m[2], m[3]
+        if unchecked:  # ESBMC's total counts them, Vereda's checked count does not
+            total = str(int(total) - int(unchecked)) \
+                if total.isdigit() and unchecked.isdigit() else r"\d+"
+        return ("Properties: " + total + r" checked, \d+ passed, " + failed
+                + r" failed, " + (unchecked or r"\d+") + " not checked")
+    regex = re.sub("(" + count + ") of (" + count + ") properties failed"
+                   "(?:, (" + count + ") not checked)?", summary, regex)
+    if regex.startswith("^Unwinding loop"):
+        regex = regex.replace("^Unwinding loop", r"^\[PROGRESS\] Unwinding loop", 1)
     value = r"( = (?:\\.|[^\s\\])+)"
     regex = re.sub(value + r" \\\(([^\\]*)(?:\\\))?",
-                   lambda m: f"{m[1]}; //" + (f" {m[2]}" if m[2] else ""), regex)
-    # The bits alone, '(01100011)': the comment after the statement.
+                   lambda m: m[1] + "; //" + (f" {m[2]}" if m[2] else ""), regex)
     regex = re.sub(r"\\\(((?:[01]{8} )*[01]{8})\\\)", r"// \1", regex)
     if "\\{" not in regex:
         regex = re.sub(r"^(\^(?:  |\\s\+)\S+)" + value + r"\$$", r"\1\2;$", regex)
     return regex
 
 
-def expectations(lines, src):
+# An unwinding or recursion bound failing, which imported tests no longer check.
+UNWINDING = re.compile(r"unwinding assertion|uncontrolled recursion|CWE-674|unwinding bound")
+
+
+def expectations(lines, src, args=""):
     """The output regexes of a test.desc, without the ones only ESBMC's
-    output matches, made to match Vereda's counterexample (as_c)."""
+    output matches, made to match Vereda's counterexample."""
     messages = assert_messages(src)
-    return [as_c(r.strip()) for r in lines if r.strip() and not esbmc_output(r.strip(), messages)]
+    dump = output_mode(args)
+    result = []
+    for line in lines:
+        regex = line.strip()
+        if not regex:
+            continue
+        # Keep the claim, status and location while dropping ESBMC's label.
+        if dump and "assertion" in regex and r"\[" in regex and re.search(r"\b(?:FAILED|PASSED)\b", regex):
+            for message in messages:
+                for separator in (" +", r"\s+", " "):
+                    suffix = separator + re.escape(message) + "$"
+                    if regex.endswith(suffix):
+                        regex = regex[:-len(suffix)] + r"(?:\s|$)"
+        if (not esbmc_output(regex, messages) and not (dump and dump_output(regex))
+                and not UNWINDING.search(regex)):
+            result.append(as_vereda(regex))
+    return result
+
+
+def dump_output(regex):
+    """ESBMC's GOTO/SSA/SMT representation, not a verdict or counterexample."""
+    if regex.split()[0] in ("CHECK_FILE", "CHECK_JSON"):
+        return True
+    plain = re.sub(r"\\(.)", r"\1", regex)
+    return bool(re.search(
+        r"\b(?:ASSIGN|ASSERT|DECL|DEAD|GOTO|FUNCTION_CALL|END_FUNCTION|START_THREAD|"
+        r"ATOMIC_BEGIN|ATOMIC_END)\b|\bc:@[FS]@|anon_pad#|"
+        r"return_value\$|\?\d+!|"
+        r"\((?:set-|check-|declare-|define-|assert\b|bv\w+)|"
+        r"SMT formula|Solving claim|Encoding to solver time|Field-sensitive SSA|"
+        r"Checking (?:forward condition|inductive step)", plain)) or bool(
+            re.fullmatch(r"bv\w+", plain.strip("^$")))
 
 
 def outside(test_dir, path):
@@ -392,7 +587,9 @@ def rewrite_unroll(text):
     when the next code is a loop, as the pragma must be; a call anywhere
     else is left alone. ESBMC reads clang's #pragma unroll M as the loop's
     unwinding bound and implements __ESBMC_unroll(N) as that bound with
-    M = N + 1 (loop_unroll.cpp), so the two mean the same to it."""
+    M = N + 1 (loop_unroll.cpp), so the two mean the same to it: the body
+    runs at most N times, then the unwinding assertion. The walker bounds
+    the loop by the pragma as ESBMC does (#74)."""
     # Comments and literals blanked out, newlines kept, so offsets match.
     code = "".join(c if is_code else re.sub(r"[^\n]", " ", c) for is_code, c in segments(text))
     out, i = [], 0
@@ -525,6 +722,12 @@ def rename_builtins(path):
 # any of them, or with both a flag and a builtin when both is set, is not
 # imported.
 ESBMC_ONLY = [
+    ("Lean exporter", re.compile(r"--goto2lean\b"), None, False),
+    ("transition-system engine", re.compile(r"--ts-(?:bmc|pdr|check|no-fallback|push-pop|dump|fresh-solver)\b"), None, False),
+    ("experimental solver wrappers",
+     re.compile(r"--(?:(?:bitwuzllob|neurosym)(?:-\w+)*|smtlib-oneshot(?:-model)?-prog)\b"),
+     None, False),
+    ("CHERI pointer semantics", re.compile(r"--cheri\b"), None, False),
     ("function contracts",
      re.compile(r"--(enforce-contract|replace-call-with-contract"
                 r"|enforce-all-contracts|replace-all-contracts)\b"),
@@ -543,8 +746,70 @@ ESBMC_ONLY = [
 
 # Single tests left out, by ESBMC path, with the reason.
 SKIPPED_TESTS = {
+    "esbmc/github_243": "64-bit CIL Linux driver benchmark run under -m32; OOMs over 4 GiB in CI",
+    "esbmc/vasprintf_unbounded_s_no_overflow": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
+    "esbmc/vasprintf_unbounded_s_overflow_fail": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
     "z3/github_10316": "rounds ties away from zero, which C cannot set",
     "z3/github_10316_fail": "rounds ties away from zero, which C cannot set",
+}
+
+# Imported tests kept with local edits (such as smaller bounds) so a rerun
+# skips them without overwriting or deleting the checked-in copy.
+LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, past "
+                           "incremental BMC's largest bound, so it runs with --no-incremental-bmc")
+PRESERVED_TESTS = {
+    "esbmc-unix/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
+    "parallel-solving/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
+    "bitwuzla/github_1352-success": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 5 to stay well inside the test timeout",
+    "esbmc-unix2/24_pids_01": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 128 to stay well inside the test timeout",
+    "esbmc/github_1087": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 16 to stay well inside the test timeout",
+    "esbmc/github_268": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 4 to stay well inside the test timeout",
+    "csmith/csmith07": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm",
+    "esbmc-unix2/01_pthread11": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc-unix2/27_exStbFb": "without ESBMC's bound it fails (ESBMC and Vereda agree), past the imported bound",
+    "esbmc/cwe_recursion_fibonacci_unmapped": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "esbmc/cwe_recursion_mutual_incomplete": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/cwe_recursion_noreturn_base": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/cwe_recursion_unwinding_unmapped": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/cwe_uncontrolled_recursion": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/github_1067": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm; capped at --max-k-step 32 to stay well inside the test timeout",
+    "esbmc/github_1068": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm; capped at --max-k-step 8 to stay well inside the test timeout",
+    "esbmc/github_1288": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "esbmc/github_1600": "its imported failure was only ESBMC's bound; Vereda proves it safe, ESBMC does not finish: expects no false alarm",
+    "esbmc/github_2377": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/github_2377_2": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/github_interval_guard_phi_fail": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "esbmc/guard_merge_locks_perf": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/struct_ptr_field_recursion_constprop_fail": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "esbmc/unwind_truncation_warning": "without ESBMC's bound it fails (ESBMC and Vereda agree), past the imported bound",
+    "esbmc/unwindsetname_08_lowers_global": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "incremental-smt/github_31": "without ESBMC's bound it is safe (ESBMC and Vereda agree); its imported failure was only the bound",
+    "nonz3/01_cbmc_String_Abstraction6": "its imported failure was only ESBMC's bound and neither tool settles it: expects no false alarm",
+    "esbmc/github_7597-chain-bound": LOOP_PAST_LARGEST_BOUND,
+    "esbmc/github_7597-chain-bound_fail": LOOP_PAST_LARGEST_BOUND,
+    "esbmc/github_7597-chain-dropped": LOOP_PAST_LARGEST_BOUND,
+    "esbmc/github_7597-chain-dropped_fail": LOOP_PAST_LARGEST_BOUND,
+    "esbmc/intrinsic_unroll_for_multivar_fail": "tests a pragma bound in plain BMC mode",
+    "esbmc/intrinsic_unroll_unwind_assertion_fail": "tests a pragma bound in plain BMC mode",
+    "cstd/scanf-false-3": "uses --max-k-step 3 locally so it does not spend ~45 s reaching bound 50",
+    "esbmc/array_loop_summary_decrement": LOOP_PAST_LARGEST_BOUND,
+    "esbmc/array_loop_summary_decrement_fail": LOOP_PAST_LARGEST_BOUND,
+    "z3/github_9222_formula": "checks Vereda's own SMT dump of the overflow checks, "
+                              "which the dump-only rule would drop",
+    "esbmc-unix2/26_exStbKey": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 8 to stay well inside the test timeout",
+    "esbmc/github_253": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 8 to stay well inside the test timeout",
+    "esbmc/github_1336": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 3 to stay well inside the test timeout",
+    "esbmc/github_2312_9": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 2 to stay well inside the test timeout",
+    "esbmc/vla_size_slice_type_only": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 6 to stay well inside the test timeout",
+    "cstd/strcmp": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 15 to stay well inside the test timeout",
+    "esbmc/11_seesaw": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 32 to stay well inside the test timeout",
+    "esbmc/overflow_22_wordplay": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 2 to stay well inside the test timeout",
+    "esbmc-unix2/25_git-remote-gitkrb5": "its imported verdict needed ESBMC's bound and Vereda does not settle it within the test timeout: expects no false alarm; capped at --max-k-step 11 to stay well inside the test timeout",
+    "esbmc/github_1198": "FUTURE: ESBMC without a bound finds the non-positive VLA dimension at bound 1, Vereda does not; capped at --max-k-step 2 to stay well inside the test timeout",
+    "esbmc-unix2/23_picosat-846_01": "FUTURE: ESBMC without a bound finds an invalid pointer dereference at bound 3 (#29); capped at --max-k-step 2 to stay well inside the test timeout",
+    "esbmc/github_2312_8": "FUTURE as imported; capped at --max-k-step 30 to stay well inside the test timeout",
+    "esbmc/github_199": "FUTURE as imported; capped at --max-k-step 144 to stay well inside the test timeout",
+    "esbmc/github_1069": "FUTURE as imported; capped at --max-k-step 48 to stay well inside the test timeout",
 }
 
 
@@ -557,13 +822,10 @@ KNOWN_BUGS = {
     "esbmc/array_loop_summary_store_fail": "out of memory, over 16 GB",
     "esbmc/array_loop_summary_stride": "over 300 s",
     "esbmc/array_loop_summary_stride_fail": "over 300 s",
-    "esbmc/github_9785_int_base_stores": "out of memory, needs 9.5 GB",
-    "esbmc-unix2/23_picosat-846_01": "over 300 s",
     "esbmc/github_123": "over 300 s in CI",
     "esbmc/github_2602_1": "over 300 s in CI",
     "esbmc/github_9356": "over 300 s in CI",
     "esbmc/github_9356_success": "over 300 s in CI",
-    "esbmc/struct_array_ite_new_index": "over 300 s in CI",
     "z3/github_6100_assume_noninline": "over 300 s in CI",
     "z3/github_6100_noninline": "over 300 s in CI",
 }
@@ -602,13 +864,17 @@ def import_test(src, dest, origin, tracked):
         return "unreadable flags"
     if any(outside(src, p) for p in paths):
         return "files outside the test"
+    if origin in PRESERVED_TESTS:
+        return PRESERVED_TESTS[origin]
+    regexes = expectations(lines[3:], src, args)
     reason = SKIPPED_TESTS.get(origin) or esbmc_only(src, args)
+    if output_mode(args) and not any(run.EXPECTED.fullmatch(r) for r in regexes):
+        reason = reason or "ESBMC-specific dump output only"
     if reason:
         shutil.rmtree(dest, ignore_errors=True)  # an earlier copy
         if os.path.exists(dest + ".c"):
             os.remove(dest + ".c")
         return reason
-    regexes = expectations(lines[3:], src)
 
     entry = copy_files(src, dest, source, tracked)
     if not entry:

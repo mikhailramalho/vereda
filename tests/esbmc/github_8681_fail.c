@@ -13,6 +13,3 @@ int main(void)
 // EXPECT: ^\s+FAILED\s+\[main\.array-bounds-violated\.1\]\s+line\s+8\s
 // EXPECT: ^\s+FAILED\s+\[main\.division-by-zero\.1\]\s+line\s+8\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^\s+FAILED\s+\[main\.array-bounds-violated\.1\]\s+line\s+8\s
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

@@ -12,8 +12,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9689_branching_cap_fail
-// Needs: --witness-output-yaml -
-// RUN: --witness-output-yaml - --unwind 1600 --no-unwinding-assertions
+// Needs: --witness-output-yaml
+// RUN: --witness-output-yaml -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)\A(?:(?!type: "branching").)*(?:type: "branching"(?:(?!type: "branching").)*){1,1000}\Z

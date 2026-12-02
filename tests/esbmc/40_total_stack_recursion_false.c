@@ -13,7 +13,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/40_total_stack_recursion_false
 // Needs: --stack-limit 512 --total-stack-limit 1279
-// RUN: --unwind 6 --stack-limit 512 --total-stack-limit 1279
+// RUN: --stack-limit 512 --total-stack-limit 1279
 // MODE: FUTURE
 // EXPECT: Total stack limit property was violated when declaring buf
 // EXPECT: ^VERIFICATION FAILED$

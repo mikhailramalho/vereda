@@ -46,5 +46,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multidim_padded_stride
-// RUN: --unwind 6
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -28,6 +28,6 @@ int main()
 // Imported from ESBMC regression/loop-invariants/func_call_inductive_fail
 // Needs: __ESBMC_loop_invariant
 // Needs: --loop-invariant-check
-// RUN: --loop-invariant-check --multi-property --unwind 4
+// RUN: --loop-invariant-check --multi-property
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

@@ -1,27 +1,60 @@
 #include "analysis/loops.h"
+#include "util/assert.h"
 
 #include <llvm/Analysis/CFG.h>
 #include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 
 using namespace llvm;
 
 namespace vereda::analysis {
 
-Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, Counted counted)
-    : tlii(f.getParent()->getTargetTriple()), tli(tlii, &f), ac(f), se(f, tli, ac, dt, li),
-      counted(counted) {
-  // A summary writes the whole array at once, which another thread could
-  // see half written.
-  const Function *create = f.getParent()->getFunction("pthread_create");
-  threads = create && !create->use_empty();
-}
+Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryInfoImpl &tlii,
+             Counted counted, bool threads)
+    : tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
 
 const Summary *Loops::summary(const Loop *l) {
+  if (auto it = cache.find(l); it != cache.end())
+    return it->second ? &*it->second : nullptr;
+  // Populate inner loops first in post-order so match(), countsOnly() and
+  // atScope() read cached subloop summaries instead of recursing.
+  SmallVector<std::pair<const Loop *, bool>, 8> work{{l, false}};
+  while (!work.empty()) {
+    auto [cur, ready] = work.pop_back_val();
+    if (cache.contains(cur))
+      continue;
+    if (!ready) {
+      work.push_back({cur, true});
+      for (const Loop *sub : cur->getSubLoops())
+        if (!cache.contains(sub))
+          work.push_back({sub, false});
+      continue;
+    }
+    cache.try_emplace(cur, match(cur));
+  }
   auto it = cache.find(l);
-  if (it == cache.end())
-    it = cache.try_emplace(l, match(l)).first;
   return it->second ? &*it->second : nullptr;
+}
+
+const SCEV *Loops::evolution(Value *v, const Loop *l) {
+  const SCEV *e = se.getSCEV(v);
+  if (!summary(l) || cache.find(l)->second->recurrences.empty())
+    return e;
+  return SCEVParameterRewriter::rewrite(e, se, cache.find(l)->second->recurrences);
+}
+
+// Fold completed inner loops, including recurrences recovered for their
+// accumulators, before deriving the enclosing loop's update.
+const SCEV *Loops::atScope(Value *v, const Loop *l) {
+  const SCEV *e = se.getSCEV(v);
+  for (const Loop *sub : l->getSubLoops()) {
+    auto it = cache.find(sub);
+    if (it != cache.end() && it->second && !it->second->recurrences.empty())
+      e = SCEVParameterRewriter::rewrite(e, se, it->second->recurrences);
+  }
+  return se.getSCEVAtScope(e, l);
 }
 
 // The walker encodes floats with the solver's own terms, which a summary
@@ -41,31 +74,67 @@ static const Function *callee(const Instruction *inst) {
 static bool isErrorCall(const Instruction *inst) {
   const Function *f = callee(inst);
   StringRef name = f ? f->getName() : "";
-  return name == "reach_error" || name == "__assert_fail" || name == "__VERIFIER_error";
+  const auto *call = dyn_cast_or_null<CallBase>(inst);
+  return name == "reach_error" || name == "__VERIFIER_error" || name == "__vereda_error_label" ||
+         (call && isAssertFail(name, call->arg_size()));
 }
 
 // Whether a call in a loop body is a check, a nondet value (depth 0, the
 // body itself), or a call to a function that is itself free of effects:
 // reads says whether it may read memory.
-bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) const {
+bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
   const Function *f = callee(&c);
   if (!f)
     return false;
   StringRef name = f->getName();
+  if (name == "__vereda_check_divisor" || name == "__vereda_check_count_zero" ||
+      name == "__vereda_check_float_cast_overflow") {
+    auto *ok = dyn_cast<ConstantInt>(c.getArgOperand(0));
+    return (ok && ok->isOne()) || counted.preconditions;
+  }
+  if (name == "__vereda_check_alignment" || name == "__vereda_check_deref" ||
+      name == "__vereda_check_access")
+    return counted.preconditions;
+  if (name == "__ubsan_handle_divrem_overflow_abort")
+    return counted.preconditions && counted.traps;
+  if (name == "__ubsan_handle_invalid_builtin_abort") {
+    auto *data = dyn_cast<GlobalVariable>(c.getArgOperand(0)->stripPointerCasts());
+    auto *init = data && data->hasInitializer() ? dyn_cast<ConstantStruct>(data->getInitializer())
+                                               : nullptr;
+    auto *kind = init ? dyn_cast<ConstantInt>(init->getOperand(1)) : nullptr;
+    return kind && kind->getZExtValue() < 2 && counted.preconditions;
+  }
+  if (name == "__ubsan_handle_float_cast_overflow_abort")
+    return counted.preconditions;
   if (f->isIntrinsic())
-    return name.starts_with("llvm.ubsantrap") ? counted.traps : f->doesNotAccessMemory();
-  if (name == "reach_error" && counted.reachError)
+    return name.starts_with("llvm.ubsantrap")
+               ? counted.traps
+               : f->getIntrinsicID() == Intrinsic::prefetch ||
+                     f->getIntrinsicID() == Intrinsic::lifetime_start ||
+                     f->getIntrinsicID() == Intrinsic::lifetime_end || f->doesNotAccessMemory();
+  if ((name == "reach_error" || name == "__vereda_error_label") && counted.reachError)
     return true;
   // A loop in the callee may not end, which would stop the loop being
   // summarised part way.
   if (!f->isDeclaration()) {
+    if (depth >= 4 || f->isVarArg())
+      return false;
+    for (unsigned i = 0; i < c.arg_size(); ++i)
+      if (c.isByValArgument(i) ||
+          (i < f->arg_size() && f->hasParamAttribute(i, Attribute::ByVal)))
+        return false;
+    llvm::PointerIntPair<const Function *, 1, bool> key(f, reads);
+    auto [it, inserted] = calleeOk.try_emplace(key, false);
+    if (!inserted)
+      return it->second;
     SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 1> backEdges;
     FindFunctionBackedges(*f, backEdges);
-    if (depth >= 4 || f->isVarArg() || !backEdges.empty())
+    if (!backEdges.empty())
       return false;
     for (const Instruction &inst : instructions(*f))
       if (!sideEffectFree(inst, depth + 1, reads))
         return false;
+    calleeOk[key] = true;
     return true;
   }
   if (name.starts_with("__VERIFIER_nondet_"))
@@ -84,7 +153,7 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) const {
   return false;
 }
 
-bool Loops::sideEffectFree(const Instruction &inst, unsigned depth, bool reads) const {
+bool Loops::sideEffectFree(const Instruction &inst, unsigned depth, bool reads) {
   // Undef is a fresh value per use, which one iteration would fix for all.
   if (floating(inst) || any_of(inst.operands(), [](const Use &u) { return isa<UndefValue>(u); }))
     return false;
@@ -111,10 +180,30 @@ const Value *Loops::base(const Value *p, const Loop *l) {
   return a && !l->contains(a) ? a : nullptr;
 }
 
+// Whether l, which has loops inside, has nothing to walk: no store, no
+// load (whose checks a summary would drop, and which may set an inner
+// loop's count), no call but intrinsics and no exit but its header's, and
+// each loop inside has a summary, so a count (its other exits end a path,
+// so they would leave l too). The walker then summarises l without
+// walking the loops inside, with the values SCEV gives its header after
+// them (#504).
+bool Loops::countsOnly(const Loop *l) {
+  if (l->getExitingBlock() != l->getHeader())
+    return false;
+  for (BasicBlock *bb : l->blocks())
+    for (Instruction &inst : *bb)
+      if (isa<StoreInst, LoadInst>(inst) || (isa<CallBase>(inst) && !isa<IntrinsicInst>(inst)))
+        return false;
+  return all_of(l->getSubLoops(), [&](const Loop *sub) {
+    auto it = cache.find(sub);
+    return it != cache.end() && it->second.has_value();
+  });
+}
+
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
-  if (threads || !l->isInnermost() || !l->getLoopPreheader() || !l->getLoopLatch() || !br ||
+  if (threads || !l->getLoopPreheader() || !l->getLoopLatch() || !br ||
       l->contains(br->getSuccessor(0)) == l->contains(br->getSuccessor(1)))
     return std::nullopt;
   Summary sum;
@@ -134,6 +223,14 @@ std::optional<Summary> Loops::match(const Loop *l) {
           return std::nullopt;
         sum.store = st;
       }
+  if (!l->isInnermost() && !countsOnly(l)) {
+    // Capture one dynamic store, not repeated writes inside an inner loop.
+    if (!sum.store || any_of(l->getSubLoops(), [&](const Loop *sub) {
+          return sub->contains(sum.store->getParent());
+        }))
+      return std::nullopt;
+    sum.boundedInner = true;
+  }
   const Value *object = nullptr;
   uint64_t size = 0;
   if (sum.store) {
@@ -193,6 +290,22 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
     return std::nullopt;
+  if (!l->isInnermost())
+    for (PHINode &phi : header->phis()) {
+      if (!phi.getType()->isIntegerTy())
+        continue;
+      auto *unknown = dyn_cast<SCEVUnknown>(se.getSCEV(&phi));
+      if (!unknown || unknown->getValue() != &phi)
+        continue;
+      const SCEV *next = atScope(phi.getIncomingValueForBlock(l->getLoopLatch()), l);
+      const SCEV *step = se.getMinusSCEV(next, unknown);
+      // Cancellation must remove every dependency on this iteration's state.
+      // The recurrence is bitvector addition, without a no-wrap assumption.
+      if (se.isLoopInvariant(step, l))
+        sum.recurrences[&phi] = se.getAddRecExpr(
+            se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())), step, l,
+            SCEV::FlagAnyWrap);
+    }
   return sum;
 }
 

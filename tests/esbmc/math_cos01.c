@@ -26,5 +26,5 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc/math_cos01
-// RUN: --no-pointer-check
+// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -33,8 +33,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/socket_recv_overflow_false
-// RUN: --unwind 17
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

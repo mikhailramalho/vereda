@@ -25,8 +25,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/function_contract/conc_two_threads_modular_fail
-// Needs: --data-races-check
-// RUN: --data-races-check --no-bounds-check --no-pointer-check
-// MODE: FUTURE
+// Needs: --ub-data-race-check
+// RUN: --ub-data-race-check --ub-pointer-check=false
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

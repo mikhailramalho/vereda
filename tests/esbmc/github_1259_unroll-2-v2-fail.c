@@ -109,9 +109,9 @@ int *create_fresh_int_array(int size) {
   return arr;
 }
 // Imported from ESBMC regression/esbmc/github_1259_unroll-2-v2-fail
-// Needs: --state-hashing --add-symex-value-sets --memory-leak-check --no-assertions REQUIRES arch32
-// RUN: --no-div-by-zero-check --force-malloc-success --state-hashing --add-symex-value-sets --no-align-check --floatbv -D'__builtin_unreachable()' --no-vla-size-check --32 --memory-leak-check --no-assertions --no-unwinding-assertions --unwind 1
-// MODE: FUTURE
+// Needs: --memory-leak-check
+// RUN: --ub-div-by-zero-check=false --force-malloc-success '-D__builtin_unreachable()' --vla-size-check=false -m32 --memory-leak-check --no-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \bforgotten memory\b
+// MODE: FUTURE
 // Vereda: verdict none

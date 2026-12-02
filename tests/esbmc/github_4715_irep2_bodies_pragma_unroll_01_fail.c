@@ -17,8 +17,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_bodies_pragma_unroll_01_fail
-// Needs: --irep2-bodies
-// RUN: --no-unwinding-assertions --irep2-bodies
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

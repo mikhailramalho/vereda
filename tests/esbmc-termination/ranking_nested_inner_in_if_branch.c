@@ -56,9 +56,9 @@ int main(void)
   return test_fun(__VERIFIER_nondet_int(), __VERIFIER_nondet_int());
 }
 // Imported from ESBMC regression/termination/ranking_nested_inner_in_if_branch
-// Needs: --force-realloc-success --state-hashing --add-symex-value-sets --no-assertions --termination --max-inductive-step 3 REQUIRES arch32
-// RUN: --no-div-by-zero-check --force-malloc-success --force-realloc-success --state-hashing --add-symex-value-sets --no-align-check --k-step 2 --floatbv --no-vla-size-check --32 --no-pointer-check --no-bounds-check --no-assertions --termination --max-inductive-step 3
-// MODE: FUTURE
+// Needs: --force-realloc-success --termination --max-inductive-step 3
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
 // EXPECT: ^Ranking function shows all executions terminate$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

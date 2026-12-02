@@ -5,6 +5,14 @@
 // -128 to 255 (EOF included). Only the C locale is modelled: bytes outside
 // ASCII belong to no class and map to themselves. glibc keeps each class
 // bit byte-swapped on little-endian targets (_ISbit in <ctype.h>).
+
+// glibc's <time.h> declares timespec_get's argument nonnull. The
+// definition would take that over, and the dereference checks make no null
+// claim on a pointer known nonnull; an empty __nonnull, which glibc lets a
+// file define, keeps the claim.
+#define __nonnull(params)
+#include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -77,6 +85,8 @@ int __vereda_errno;
 int *__errno_location(void) { return &__vereda_errno; }
 
 long __VERIFIER_nondet_long(void);
+int __VERIFIER_nondet_int(void);
+void __VERIFIER_assume(int);
 
 // Any time: the clock is outside the program.
 time_t time(time_t *t) {
@@ -85,3 +95,171 @@ time_t time(time_t *t) {
     *t = now;
   return now;
 }
+
+// C17 7.27.2.2: time1 - time0 in seconds, computed in long double and then
+// rounded to double, as glibc's on x86, where a long double holds any time_t.
+double difftime(time_t time1, time_t time0) { return (long double)time1 - (long double)time0; }
+
+// C17 7.27.2.5: any time, with the nanoseconds below a second. glibc's
+// reads clock base - 1, so TIME_UTC, the realtime clock, always succeeds;
+// another base may fail, which returns 0 and leaves ts alone.
+int timespec_get(struct timespec *ts, int base) {
+  if (base != TIME_UTC && __VERIFIER_nondet_int())
+    return 0;
+  ts->tv_sec = __VERIFIER_nondet_long();
+  long ns = __VERIFIER_nondet_long();
+  __VERIFIER_assume(ns >= 0 && ns < 1000000000);
+  ts->tv_nsec = ns;
+  return base;
+}
+
+static const char wday_name[7][3] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+static const char mon_name[12][3] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+static char asctime_buf[26];
+static struct tm gmtime_buf;
+
+// C17 7.27.3.1 and POSIX asctime_r: formats tm into the 26-byte buffer as
+// "Www Mmm dd hh:mm:ss yyyy\n\0". Out-of-range fields are wrapped so the
+// model writes 25 non-NUL bytes and a NUL without an internal bounds failure.
+char *asctime_r(const struct tm *tm, char *buf) {
+  unsigned wday = (unsigned)tm->tm_wday < 7 ? (unsigned)tm->tm_wday : 0;
+  unsigned mon = (unsigned)tm->tm_mon < 12 ? (unsigned)tm->tm_mon : 0;
+  unsigned mday = (unsigned)tm->tm_mday % 100;
+  unsigned hour = (unsigned)tm->tm_hour % 100;
+  unsigned min = (unsigned)tm->tm_min % 100;
+  unsigned sec = (unsigned)tm->tm_sec % 100;
+  unsigned year = (unsigned)(1900 + tm->tm_year) % 10000;
+
+  buf[0] = wday_name[wday][0];
+  buf[1] = wday_name[wday][1];
+  buf[2] = wday_name[wday][2];
+  buf[3] = ' ';
+  buf[4] = mon_name[mon][0];
+  buf[5] = mon_name[mon][1];
+  buf[6] = mon_name[mon][2];
+  buf[7] = ' ';
+  buf[8] = mday >= 10 ? (char)('0' + mday / 10) : ' ';
+  buf[9] = (char)('0' + mday % 10);
+  buf[10] = ' ';
+  buf[11] = (char)('0' + hour / 10);
+  buf[12] = (char)('0' + hour % 10);
+  buf[13] = ':';
+  buf[14] = (char)('0' + min / 10);
+  buf[15] = (char)('0' + min % 10);
+  buf[16] = ':';
+  buf[17] = (char)('0' + sec / 10);
+  buf[18] = (char)('0' + sec % 10);
+  buf[19] = ' ';
+  buf[20] = (char)('0' + year / 1000);
+  buf[21] = (char)('0' + (year / 100) % 10);
+  buf[22] = (char)('0' + (year / 10) % 10);
+  buf[23] = (char)('0' + year % 10);
+  buf[24] = '\n';
+  buf[25] = '\0';
+  return buf;
+}
+
+char *asctime(const struct tm *tm) { return asctime_r(tm, asctime_buf); }
+
+// Days from 1970-01-01 to y-m-d in the proleptic Gregorian calendar
+// (Hinnant's days-from-civil formula), with no loop to unroll.
+static long long days_from_civil(long long y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  long long era = (y >= 0 ? y : y - 399) / 400;
+  unsigned long long yoe = (unsigned long long)(y - era * 400);
+  unsigned long long doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+  unsigned long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (long long)doe - 719468;
+}
+
+// gmtime_r on a long long, which timegm also needs for sums a 32-bit time_t
+// does not hold. Days split into 400-year eras as in Hinnant's
+// civil-from-days, then Neri and Schneider's century, year and month steps
+// (Euclidean affine functions) in 32 bits from the day of the era: each
+// field's bounds follow from its operands' bounds, which a solver settles at
+// once, where the cancelling terms of Hinnant's year of the era it does not.
+static struct tm *breakdown(long long t, struct tm *tm) {
+  long long days = t / 86400;
+  long long secs = t % 86400;
+  if (secs < 0) {
+    secs += 86400;
+    --days;
+  }
+  unsigned rem = (unsigned)secs;
+  long long z = days + 719468;
+  long long era = (z >= 0 ? z : z - 146096) / 146097;
+  unsigned doe = (unsigned)(z - era * 146097);
+  unsigned n1 = 4 * doe + 3;
+  unsigned cen = n1 / 146097;
+  unsigned nc = n1 % 146097 / 4;
+  unsigned long long p2 = 2939745ull * (4 * nc + 3);
+  unsigned yoc = (unsigned)(p2 >> 32);
+  unsigned doy = (unsigned)p2 / 2939745 / 4;
+  unsigned n3 = 2141 * doy + 197913;
+  unsigned jan = doy >= 306;
+  long long year = era * 400 + 100 * cen + yoc + jan;
+  if (year - 1900 < INT_MIN || year - 1900 > INT_MAX) {
+    errno = EOVERFLOW;
+    return NULL;
+  }
+  tm->tm_sec = (int)(rem % 60);
+  tm->tm_min = (int)(rem / 60 % 60);
+  tm->tm_hour = (int)(rem / 3600);
+  tm->tm_mday = (int)((n3 & 0xffff) / 2141 + 1);
+  tm->tm_mon = (int)((n3 >> 16) - (jan ? 13 : 1));
+  tm->tm_year = (int)(year - 1900);
+  // An era is 146097 days, a multiple of 7, and starts on a Wednesday.
+  tm->tm_wday = (int)((doe + 3) % 7);
+  // The year counted here starts on 1 March: January and February are its
+  // days from 306 on, and March to December follow the calendar year's 59 or
+  // 60 days of January and February.
+  unsigned leap = yoc % 4 == 0 && (yoc != 0 || cen == 0);
+  tm->tm_yday = (int)(jan ? doy - 306 : doy + 59 + leap);
+  tm->tm_isdst = 0;
+  tm->tm_gmtoff = 0;
+  tm->tm_zone = "GMT";
+  return tm;
+}
+
+// POSIX gmtime_r: *timer as UTC fields of *tm, as glibc's (tm_zone "GMT").
+// A year past tm_year's int range gives null and EOVERFLOW, *tm untouched.
+struct tm *gmtime_r(const time_t *timer, struct tm *tm) { return breakdown(*timer, tm); }
+
+// C17 7.27.3.3: gmtime_r into one static object.
+struct tm *gmtime(const time_t *timer) { return gmtime_r(timer, &gmtime_buf); }
+
+// POSIX timegm: the time of *tm's fields read as UTC, each may be out of
+// range, and *tm set to that time's fields, as gmtime_r gives them. As
+// glibc's, on failure (-1 and EOVERFLOW) a year past tm_year's int range
+// still clears tm_isdst, and a time past a 32-bit time_t changes nothing.
+time_t timegm(struct tm *tm) {
+  long long year = tm->tm_year + 1900LL + tm->tm_mon / 12;
+  int mon = tm->tm_mon % 12;
+  if (mon < 0) {
+    mon += 12;
+    --year;
+  }
+  long long t = (days_from_civil(year, mon + 1, 1) + tm->tm_mday - 1) * 86400 +
+                tm->tm_hour * 3600LL + tm->tm_min * 60LL + tm->tm_sec;
+  struct tm r;
+  if (!breakdown(t, &r)) {
+    tm->tm_isdst = 0;
+    return -1;
+  }
+  if ((time_t)t != t) {
+    errno = EOVERFLOW;
+    return -1;
+  }
+  *tm = r;
+  return t;
+}
+
+// C17 7.27.3.2 and POSIX ctime_r: formats *timer in UTC (the C locale's
+// timezone) as asctime_r does; null when gmtime_r fails, as glibc's.
+char *ctime_r(const time_t *timer, char *buf) {
+  struct tm tm;
+  return gmtime_r(timer, &tm) ? asctime_r(&tm, buf) : NULL;
+}
+
+char *ctime(const time_t *timer) { return ctime_r(timer, asctime_buf); }

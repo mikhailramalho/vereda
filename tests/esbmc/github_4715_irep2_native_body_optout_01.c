@@ -33,8 +33,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_irep2_native_body_optout_01
-// Needs: --no-irep2-native-body
-// RUN: --unwind 4 --no-irep2-native-body
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
