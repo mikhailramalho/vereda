@@ -568,87 +568,238 @@ bool Terms::sumChoice(const Ref &e, Ref &c, Ref &x, Ref &y, unsigned depth) {
   return false;
 }
 
-Ref Terms::mul(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca * *cb))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return mul(x, y); }))
-    return r;
-  if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
-  if (cb && cb->isOne()) return a;
-  if (ca && ca->isOne()) return b;
-  return make({Op::Mul, a, b});
+Ref Terms::mul(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(*ca * *cb))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return mul(x, y); }))
+      return r;
+    if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
+    if (cb && cb->isOne()) return a;
+    if (ca && ca->isOne()) return b;
+    if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
+      return make({Op::Mul, a, b});
+  }
 }
 
-// Division by zero is left to the solver, whose semantics differ from APInt's.
-Ref Terms::udiv(const Ref &a, const Ref &b) {
+bool Terms::regroup(Op op, Ref &a, Ref &b,
+                    llvm::function_ref<APInt(const APInt &, const APInt &)> combine) {
   const APInt *ca = constant(a), *cb = constant(b);
-  if (ca && cb && !cb->isZero()) return bv(ca->udiv(*cb));
-  // x * c / c is x when x * c does not wrap.
-  if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
-    if (const APInt *c = constant(n->b); c && *c == *cb)
-      return n->a;
-  return make({Op::UDiv, a, b});
+  if (!ca == !cb)
+    return false;
+  const APInt &c2 = ca ? *ca : *cb;
+  const Node *n = node(ca ? b : a);
+  if (!n || n->op != op)
+    return false;
+  const APInt *c1 = constant(n->b);
+  Ref x = n->a;
+  if (!c1) {
+    c1 = constant(n->a);
+    x = n->b;
+  }
+  if (!c1)
+    return false;
+  b = bv(combine(*c1, c2));
+  a = x;
+  return true;
 }
-Ref Terms::sdiv(const Ref &a, const Ref &b) {
-  const APInt *ca = constant(a), *cb = constant(b);
-  if (ca && cb && !cb->isZero()) return bv(ca->sdiv(*cb));
-  return make({Op::SDiv, a, b});
-}
-Ref Terms::urem(const Ref &a, const Ref &b) {
-  const APInt *ca = constant(a), *cb = constant(b);
-  if (ca && cb && !cb->isZero()) return bv(ca->urem(*cb));
-  if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
-    if (const APInt *c = constant(n->b); c && *c == *cb)
+
+// x / 1 is x, and (x / c1) / c2 is x / (c1 * c2), or 0 where c1 * c2 wraps
+// since x is then below it (#708), looped.
+Ref Terms::udiv(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    const APInt *ca = constant(a), *cb = constant(b);
+    if (ca && cb && !cb->isZero()) return bv(ca->udiv(*cb));
+    if (cb && cb->isOne()) return a;
+    // x * c / c is x when x * c does not wrap.
+    if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
+      if (const APInt *c = constant(n->b); c && *c == *cb)
+        return n->a;
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::UDiv ? constant(n->b) : nullptr;
+    if (!cb || cb->isZero() || !c1 || c1->isZero()) {
+      // x / 2^k is x >> k (#708).
+      if (cb && cb->isPowerOf2())
+        return lshr(a, bv(cb->logBase2(), a.width()));
+      return make({Op::UDiv, a, b});
+    }
+    bool wraps = false;
+    APInt product = c1->umul_ov(*cb, wraps);
+    if (wraps)
       return bv(0, a.width());
-  return make({Op::URem, a, b});
+    b = bv(product);
+    a = n->a;
+  }
 }
-Ref Terms::srem(const Ref &a, const Ref &b) {
-  const APInt *ca = constant(a), *cb = constant(b);
-  if (ca && cb && !cb->isZero()) return bv(ca->srem(*cb));
-  return make({Op::SRem, a, b});
+
+// x / 1 is x, and (x / c1) / c2 is x / (c1 * c2) for positive c1 and c2
+// whose product does not overflow: C17 6.5.5p6 truncates toward zero, which
+// composes (#708), looped.
+Ref Terms::sdiv(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    const APInt *ca = constant(a), *cb = constant(b);
+    if (ca && cb && !cb->isZero()) return bv(ca->sdiv(*cb));
+    if (cb && cb->isOne()) return a;
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::SDiv ? constant(n->b) : nullptr;
+    if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive())
+      return make({Op::SDiv, a, b});
+    bool overflows = false;
+    APInt product = c1->smul_ov(*cb, overflows);
+    if (overflows)
+      return make({Op::SDiv, a, b});
+    b = bv(product);
+    a = n->a;
+  }
+}
+// x % 1 is 0, and (x % c1) % c2 is x % c2 where c2 divides c1 (#708),
+// looped.
+Ref Terms::urem(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    const APInt *ca = constant(a), *cb = constant(b);
+    if (ca && cb && !cb->isZero()) return bv(ca->urem(*cb));
+    if (cb && cb->isOne()) return bv(0, a.width());
+    if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
+      if (const APInt *c = constant(n->b); c && *c == *cb)
+        return bv(0, a.width());
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::URem ? constant(n->b) : nullptr;
+    if (!cb || cb->isZero() || !c1 || c1->isZero() || !c1->urem(*cb).isZero()) {
+      // x % 2^k is the low k bits of x, zero-extended (#708).
+      if (cb && cb->isPowerOf2()) {
+        unsigned k = cb->logBase2();
+        return zext(extract(a, k - 1, 0), a.width() - k);
+      }
+      return make({Op::URem, a, b});
+    }
+    a = n->a;
+  }
+}
+// x % 1 is 0, and (x % c1) % c2 is x % c2 for positive c1 and c2 where c2
+// divides c1: both remainders take x's sign (#708), looped.
+Ref Terms::srem(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    const APInt *ca = constant(a), *cb = constant(b);
+    if (ca && cb && !cb->isZero()) return bv(ca->srem(*cb));
+    if (cb && cb->isOne()) return bv(0, a.width());
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::SRem ? constant(n->b) : nullptr;
+    if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive() ||
+        !c1->urem(*cb).isZero())
+      return make({Op::SRem, a, b});
+    a = n->a;
+  }
 }
 
 // APInt caps the shift amount at the width, which matches SMT-LIB.
-Ref Terms::shl(const Ref &a, const Ref &b) {
-  FOLD2(bv(ca->shl(*cb)))
-  if (cb && cb->isZero()) return a;
-  return make({Op::Shl, a, b});
+// A shift by the width or more is 0 (SMT-LIB), and (x << c1) << c2 is
+// x << (c1 + c2) for amounts below the width (#708), looped.
+Ref Terms::shl(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(ca->shl(*cb)))
+    if (cb && cb->isZero()) return a;
+    if (!cb) return make({Op::Shl, a, b});
+    unsigned w = a.width();
+    if (cb->uge(w)) return bv(0, w);
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::Shl ? constant(n->b) : nullptr;
+    if (!c1 || c1->uge(w)) return make({Op::Shl, a, b});
+    b = bv(*c1 + *cb);
+    a = n->a;
+  }
 }
-Ref Terms::lshr(const Ref &a, const Ref &b) {
-  FOLD2(bv(ca->lshr(*cb)))
-  if (cb && cb->isZero()) return a;
-  return make({Op::LShr, a, b});
+// As shl, to the right (#708).
+Ref Terms::lshr(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(ca->lshr(*cb)))
+    if (cb && cb->isZero()) return a;
+    if (!cb) return make({Op::LShr, a, b});
+    unsigned w = a.width();
+    if (cb->uge(w)) return bv(0, w);
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::LShr ? constant(n->b) : nullptr;
+    if (!c1 || c1->uge(w)) return make({Op::LShr, a, b});
+    b = bv(*c1 + *cb);
+    a = n->a;
+  }
 }
-Ref Terms::ashr(const Ref &a, const Ref &b) {
-  FOLD2(bv(ca->ashr(*cb)))
-  if (cb && cb->isZero()) return a;
-  return make({Op::AShr, a, b});
+// A shift by width - 1 or more copies the sign bit into every bit, so it is
+// a shift by width - 1; (x >>s c1) >>s c2 is x >>s min(c1 + c2, width - 1)
+// (#708), looped.
+Ref Terms::ashr(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(ca->ashr(*cb)))
+    if (cb && cb->isZero()) return a;
+    if (!cb) return make({Op::AShr, a, b});
+    unsigned w = a.width();
+    if (cb->uge(w)) {
+      b = bv(w - 1, w);
+      continue;
+    }
+    const Node *n = node(a);
+    const APInt *c1 = n && n->op == Op::AShr ? constant(n->b) : nullptr;
+    if (!c1 || c1->uge(w)) return make({Op::AShr, a, b});
+    APInt sum = *c1 + *cb;
+    b = sum.uge(w) ? bv(w - 1, w) : bv(sum);
+    a = n->a;
+  }
 }
 
-Ref Terms::bvand(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca & *cb))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvand(x, y); }))
-    return r;
-  if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
-  if (cb && cb->isAllOnes()) return a;
-  if (ca && ca->isAllOnes()) return b;
-  if (a == b) return a;
-  return make({Op::BVAnd, a, b});
+Ref Terms::bvand(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(*ca & *cb))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvand(x, y); }))
+      return r;
+    if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
+    if (cb && cb->isAllOnes()) return a;
+    if (ca && ca->isAllOnes()) return b;
+    if (a == b) return a;
+    if (regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
+      continue;
+    // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
+    // zext(e) are zero: a mask after a mask still folds (#708).
+    if (const APInt *c = ca ? ca : cb)
+      if (const Node *z = node(ca ? b : a); z && z->op == Op::ZExt)
+        return zext(bvand(z->a, bv(c->trunc(z->a.width()))), z->x);
+    // x & (2^k - 1) is the low k bits of x, zero-extended (#708).
+    if (const APInt *mask = ca ? ca : cb; mask && mask->isMask()) {
+      unsigned k = mask->countr_one();
+      return zext(extract(ca ? b : a, k - 1, 0), a.width() - k);
+    }
+    return make({Op::BVAnd, a, b});
+  }
 }
-Ref Terms::bvor(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca | *cb))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvor(x, y); }))
-    return r;
-  if (cb && cb->isZero()) return a;
-  if (ca && ca->isZero()) return b;
-  if (a == b) return a;
-  return make({Op::BVOr, a, b});
+Ref Terms::bvor(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(*ca | *cb))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvor(x, y); }))
+      return r;
+    if (cb && cb->isZero()) return a;
+    if (ca && ca->isZero()) return b;
+    if (a == b) return a;
+    if (!regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
+      return make({Op::BVOr, a, b});
+  }
 }
-Ref Terms::bvxor(const Ref &a, const Ref &b) {
-  FOLD2(bv(*ca ^ *cb))
-  if (cb && cb->isZero()) return a;
-  if (ca && ca->isZero()) return b;
-  if (a == b) return bv(0, a.width());
-  return make({Op::BVXor, a, b});
+Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
+  Ref a = a0, b = b0;
+  for (;;) {
+    FOLD2(bv(*ca ^ *cb))
+    if (cb && cb->isZero()) return a;
+    if (ca && ca->isZero()) return b;
+    if (a == b) return bv(0, a.width());
+    if (!regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
+      return make({Op::BVXor, a, b});
+  }
 }
 Ref Terms::bvnot(const Ref &a) {
   if (const APInt *ca = constant(a)) return bv(~*ca);
@@ -841,6 +992,9 @@ Ref Terms::zext(const Ref &a, unsigned n) {
   if (const APInt *ca = constant(a)) return bv(ca->zext(ca->getBitWidth() + n));
   if (Ref r = lift(a, [&](const Ref &x) { return zext(x, n); }))
     return r;
+  // zext(zext(x, m), n) is zext(x, m + n) (#708).
+  if (const Node *z = node(a); z && z->op == Op::ZExt)
+    return zext(z->a, z->x + n);
   return make({Op::ZExt, a, {}, {}, n});
 }
 Ref Terms::sext(const Ref &a, unsigned n) {
