@@ -324,7 +324,7 @@ private:
   // the same value there (as a stream pointer does after a branch that
   // stored elsewhere). Null when it is not found within steps nodes, a cap
   // so that a read past many stores stays a select.
-  Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps);
+  Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps, bool nested = false);
   // select without the cache below.
   Ref uncached(const Ref &array, const Ref &index);
   // decide without clearing scratch, for queries under one known.

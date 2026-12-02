@@ -1545,13 +1545,16 @@ Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {
   llvm_unreachable("operation");
 }
 
-Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps) {
+Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, bool nested) {
   const Node *n = steps ? node(arr) : nullptr;
   for (; steps > 0; --steps) {
-    if (n && n->op == Op::Ite) { // a join: both sides must hold the same value
+    if (n && n->op == Op::Ite) { // resolve both sides within the shared budget
       --steps;
-      Ref a = n->b, b = n->c, x = read(a, i, steps), y = x ? read(b, i, steps) : Ref();
-      return y && x == y ? x : Ref();
+      Ref guard = n->a, a = n->b, b = n->c;
+      Ref x = read(a, i, steps, true), y = x ? read(b, i, steps, true) : Ref();
+      // Recover a common value through an outer join without expanding
+      // differing top-level reads, which changes larger solver formulas.
+      return y && (nested || x == y) ? ite(guard, x, y) : Ref();
     }
     if (!n || n->op != Op::Store)
       break;
