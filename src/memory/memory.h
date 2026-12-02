@@ -266,6 +266,8 @@ public:
   // Where p points into a heap object the path freed (st.dead); false where
   // p is null, made from an integer, or into an object not from the heap.
   encode::Term freed(const State &st, encode::Term p);
+  // Where some heap object that exists is not freed in st.
+  encode::Term leaked(const State &st);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets

@@ -517,7 +517,7 @@ private:
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, boundsCheck = 0, expiredCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -1889,6 +1889,8 @@ private:
       Value *v = ret->getReturnValue();
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                st, enc.facts});
+      if (stack.size() == 1) // the entry function's return ends the program
+        leaks(term, guard, st);
     } else if (isa<UnreachableInst>(term)) {
       // Clang ends a block with unreachable after a call that never returns:
       // the path ends there. Anywhere else it is __builtin_unreachable,
@@ -2352,6 +2354,8 @@ private:
       mem.havoc(st, enc.value(c.getArgOperand(0)));
       return guard;
     }
+    if (name == "exit" || name == "_Exit")
+      leaks(c, guard, st);
     if (name == "abort" || name == "exit" || name == "_Exit")
       return t.boolean(false);
     // A struct result stays unsupported: the bodyless functions returning
@@ -2828,6 +2832,20 @@ private:
       assertion(inst, violated,
                 "dereference failure: write access to const object `" + name.str() + "'", "", g);
     }
+  }
+
+  // valid-memcleanup, as ESBMC's forgotten-memory check: where the program
+  // ends at inst, every heap object the path allocated is freed, reachable
+  // or not.
+  void leaks(const Instruction &inst, Term guard, const memory::State &st) {
+    if (opts.property != Property::ValidMemCleanup)
+      return;
+    Term violated = t.land(guard, mem.leaked(st));
+    if (t.isFalse(violated))
+      return;
+    const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
+    assertion(at, violated, "dereference failure: forgotten memory", "", &leakCheck,
+              checks::Property::MemoryLeak);
   }
 
   using ClaimKey = std::pair<const void *, const void *>;

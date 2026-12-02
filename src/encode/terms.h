@@ -375,6 +375,9 @@ private:
   Ref extractConst(const Ref &e, unsigned hi, unsigned lo);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
+  // Commutative make: reuses an already-interned (op, b, a) node before
+  // building (op, a, b), preserving the first-built operand order (#535).
+  Ref makeComm(Op op, const Ref &a, const Ref &b);
   // Whether c (1) or its negation (-1) is a conjunct of g, found going up
   // g's left spine of ands for a bounded number of steps; 0 when neither is.
   int conjunct(const Ref &g, const Ref &c) const;

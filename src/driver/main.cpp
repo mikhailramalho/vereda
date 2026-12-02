@@ -178,6 +178,9 @@ static cl::opt<Property> property(
                clEnumValN(Property::ValidMemSafety, "valid-memsafety",
                           "an invalid free, a null dereference or a dereference of a freed "
                           "object; TRUE when none is found, though memtrack is not checked"),
+               clEnumValN(Property::ValidMemCleanup, "valid-memcleanup",
+                          "a heap object not freed where the program ends: at main's "
+                          "return, exit or _Exit"),
                clEnumValN(Property::Termination, "termination",
                           "every run ends: TRUE when SCEV bounds every loop and nothing "
                           "recurses, or when the bound unwinds every loop; never FALSE")),
@@ -299,6 +302,8 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("valid-free");
   if (property == Property::ValidMemSafety)
     on.push_back("valid-memsafety");
+  if (property == Property::ValidMemCleanup)
+    on.push_back("valid-memcleanup");
   if (all && ubDivByZeroCheck)
     on.push_back("div-by-zero");
   if (all && vlaSizeCheck)
@@ -702,6 +707,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     };
     svcomp(!bug || property == Property::Termination ? "UNKNOWN"
            : property == Property::UnreachCall ? "FALSE_REACH"
+           : property == Property::ValidMemCleanup ? "FALSE_MEMCLEANUP"
            : property == Property::ValidFree ||
                    (property == Property::ValidMemSafety && !deref()) ? "FALSE_FREE"
            : property == Property::ValidMemSafety ? "FALSE_DEREF"

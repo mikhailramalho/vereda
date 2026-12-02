@@ -1,11 +1,15 @@
-// Models of <stdio.h> streams (C17 7.21). A bodyless call gives the objects
-// it gets pointers to nondet contents, so a stream must be an object of its
-// own: a pointer from a bodyless fopen could point anywhere, and such a
-// call refuses it. fmemopen and open_memstream keep the memory their
-// streams write to in the stream (see below).
+// Models of <stdio.h> streams (C17 7.21) and of the POSIX calls on file
+// descriptors. A bodyless call gives the objects it gets pointers to nondet
+// contents, so a stream must be an object of its own: a pointer from a
+// bodyless fopen could point anywhere, and such a call refuses it. fmemopen
+// and open_memstream keep the memory their streams write to in the stream
+// (see below).
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
+#include <unistd.h>
 #include <wchar.h>
 
 int __VERIFIER_nondet_int(void);
@@ -90,6 +94,23 @@ ssize_t getline(char **lineptr, size_t *n, FILE *stream) {
   return getdelim(lineptr, n, '\n', stream);
 }
 
+// fgets (C17 7.21.7.2): at most n - 1 characters and a NUL in s, or a null
+// pointer at the end of the stream or on an error, with s unchanged (after
+// an error its contents are indeterminate, unchanged among them). The
+// characters are not modelled: s's object gets nondet contents, and the NUL
+// is written at a nondet length below n, which checks that s holds n bytes.
+// glibc returns a null pointer for n <= 0. errno may change (POSIX 2.3).
+char *fgets(char *s, int n, FILE *stream) {
+  errno = __VERIFIER_nondet_int();
+  if (n <= 0 || __VERIFIER_nondet_int())
+    return NULL;
+  int len = __VERIFIER_nondet_int();
+  __VERIFIER_assume(len >= 0 && len < n);
+  __vereda_havoc(s);
+  s[len] = 0;
+  return s;
+}
+
 // readv (POSIX): reads into the buffers of iov in turn. The bytes are not
 // modelled: each buffer's object gets nondet contents, and its last byte
 // is written when the input may fill it, so that a buffer smaller than its
@@ -107,6 +128,45 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
   ssize_t r = __VERIFIER_nondet_long();
   __VERIFIER_assume(r >= -1);
   return r;
+}
+
+// open (POSIX): a descriptor, or -1 with errno set. Under
+// _FILE_OFFSET_BITS=64 glibc's <fcntl.h> renames open to open64.
+static int opened(void) {
+  errno = __VERIFIER_nondet_int();
+  int r = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= -1);
+  return r;
+}
+int open(const char *path, int flags, ...) { return opened(); }
+int open64(const char *path, int flags, ...) { return opened(); }
+
+// close (POSIX): 0, or -1 with errno set.
+int close(int fd) {
+  errno = __VERIFIER_nondet_int();
+  return __VERIFIER_nondet_int() ? -1 : 0;
+}
+
+// write (POSIX) reads the n bytes of buf, checked by reading the first and
+// the last: the first is not null nor freed, and the last is in the same
+// object, so all n are, without a loop to unroll. It returns the count
+// written, at most n, or -1 with errno set.
+ssize_t write(int fd, const void *buf, size_t n) {
+  if (n) {
+    (void)*(const volatile char *)buf;
+    (void)((const volatile char *)buf)[n - 1];
+  }
+  errno = __VERIFIER_nondet_int();
+  ssize_t r = __VERIFIER_nondet_long();
+  __VERIFIER_assume(r >= -1 && r <= (ssize_t)n);
+  return r;
+}
+
+// munmap (POSIX): 0, or -1 with errno set. What unmapping does to the
+// memory is not modelled.
+int munmap(void *addr, size_t len) {
+  errno = __VERIFIER_nondet_int();
+  return __VERIFIER_nondet_int() ? -1 : 0;
 }
 
 // fmemopen (POSIX) makes a stream that writes to the program's buf, which
@@ -207,4 +267,11 @@ int fputs(const char *s, FILE *stream) {
   int r = __VERIFIER_nondet_int();
   __VERIFIER_assume(r >= 0 || r == EOF);
   return r;
+}
+
+// C17 7.21.10.4: perror writes s, when not null, and errno's message to
+// stderr. It reads the first byte of s the way puts does.
+void perror(const char *s) {
+  if (s)
+    (void)*(const volatile char *)s;
 }
