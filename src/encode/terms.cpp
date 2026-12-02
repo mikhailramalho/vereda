@@ -764,6 +764,11 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
     if (a == b) return a;
     if (regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
       continue;
+    // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
+    // zext(e) are zero: a mask after a mask still folds (#708).
+    if (const APInt *c = ca ? ca : cb)
+      if (const Node *z = node(ca ? b : a); z && z->op == Op::ZExt)
+        return zext(bvand(z->a, bv(c->trunc(z->a.width()))), z->x);
     // x & (2^k - 1) is the low k bits of x, zero-extended (#708).
     if (const APInt *mask = ca ? ca : cb; mask && mask->isMask()) {
       unsigned k = mask->countr_one();
@@ -987,6 +992,9 @@ Ref Terms::zext(const Ref &a, unsigned n) {
   if (const APInt *ca = constant(a)) return bv(ca->zext(ca->getBitWidth() + n));
   if (Ref r = lift(a, [&](const Ref &x) { return zext(x, n); }))
     return r;
+  // zext(zext(x, m), n) is zext(x, m + n) (#708).
+  if (const Node *z = node(a); z && z->op == Op::ZExt)
+    return zext(z->a, z->x + n);
   return make({Op::ZExt, a, {}, {}, n});
 }
 Ref Terms::sext(const Ref &a, unsigned n) {
