@@ -1,0 +1,49 @@
+// Linear-sum normalisation in Terms::add and Terms::sub merges equal or
+// opposite symbolic summands, cancels them cleanly, and preserves bitvector
+// semantics across widths.
+#undef NDEBUG
+#include "encode/terms.h"
+#include "solver/solver.h"
+#include <cassert>
+
+using vereda::encode::Term;
+using vereda::encode::Terms;
+
+int main() {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  auto bv32 = (*solver)->mkBVSort(32);
+
+  Term x = t.symbol("x", bv32), y = t.symbol("y", bv32);
+
+  // Coefficient merging across add/sub/mul.
+  Term threeX = t.mul(x, t.bv(3, 32));
+  assert(t.add(x, t.mul(x, t.bv(2, 32))) == threeX);
+  assert(t.add(t.add(x, x), x) == threeX);
+  assert(t.sub(t.mul(x, t.bv(2, 32)), x) == x);
+
+  // Opposite symbolic terms cancel through nested sums.
+  assert(t.add(t.sub(y, x), x) == y);
+  assert(t.sub(t.add(t.add(x, y), t.bv(5, 32)), t.add(x, t.bv(5, 32))) == y);
+
+  // 2 * (x + 75) - (x + 100) - (x - 50) == 100.
+  Term expr = t.sub(t.sub(t.mul(t.add(x, t.bv(75, 32)), t.bv(2, 32)),
+                          t.add(x, t.bv(100, 32))),
+                    t.sub(x, t.bv(50, 32)));
+  assert(expr == t.bv(100, 32));
+
+  // Verify semantics with Bitwuzla across widths, including min signed coeff.
+  for (unsigned w : {1u, 8u, 32u, 64u}) {
+    auto sort = (*solver)->mkBVSort(w);
+    Term a = t.symbol("a" + std::to_string(w), sort);
+    Term b = t.symbol("b" + std::to_string(w), sort);
+    llvm::APInt minS = llvm::APInt::getSignedMinValue(w);
+    Term lhs = t.add(t.add(t.mul(a, t.bv(minS)), b), t.sub(t.bv(0, w), b));
+    auto raw = (*solver)->mkBVMul(t.solverTerm(a), t.solverTerm(t.bv(minS)));
+    assert((*solver)->checkSatAssuming(
+               {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(lhs), raw))}) ==
+           camada::CheckResult::UNSAT);
+  }
+  return 0;
+}

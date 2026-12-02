@@ -113,6 +113,7 @@ void Terms::releaseWalkTables() {
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
   decltype(nodes)().swap(nodes);
+  decltype(symbols)().swap(symbols);
   decltype(bvs)().swap(bvs);
   decltype(made)().swap(made);
   decltype(implied)().swap(implied);
@@ -456,7 +457,149 @@ Ref Terms::add(const Ref &a, const Ref &b) {
     return r;
   if (cb && cb->isZero()) return a;
   if (ca && ca->isZero()) return b;
-  return make({Op::Add, a, b});
+  auto isLinear = [&](const Ref &e) {
+    const Node *n = node(e);
+    return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
+  };
+  if (a != b && !isLinear(a) && !isLinear(b))
+    return make({Op::Add, a, b});
+  return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}},
+                [&] { return make({Op::Add, a, b}); });
+}
+
+// Where e comes in the order rebuilt linear sums sort summands in: symbols,
+// then nodes, each as made during the walk, so the same on every run (ids are
+// addresses); a term made outside the walk sorts last.
+std::pair<unsigned, uint32_t> Terms::rank(const Ref &e) const {
+  if (constant(e))
+    return {3, 0};
+  if (auto it = symbols.find(e.id()); it != symbols.end())
+    return {0, it->second};
+  if (auto it = nodes.find(e.id()); it != nodes.end())
+    return {1, it->second};
+  return {2, 0};
+}
+
+static uint64_t keyOf(const Ref &e) { return reinterpret_cast<uintptr_t>(e.id()); }
+
+// The factors of a product or constant left-shift: constants multiply into k,
+// and the remaining factors are appended to out (up to MaxLinearOperands deep).
+void Terms::factors(const Ref &e, APInt &k, llvm::SmallVectorImpl<Ref> &out) {
+  llvm::SmallVector<Ref, 8> work{e};
+  unsigned expanded = 0;
+  while (!work.empty()) {
+    Ref x = work.pop_back_val();
+    if (const APInt *c = constant(x)) {
+      k *= *c;
+      continue;
+    }
+    const Node *n = node(x);
+    if (n && n->op == Op::Mul && ++expanded < MaxLinearOperands) {
+      work.push_back(n->b);
+      work.push_back(n->a);
+      continue;
+    }
+    out.push_back(x);
+  }
+}
+
+// The sum of each term times its coefficient (see shaped), keyed as a linear
+// form: Add and Sub chains (up to MaxLinearOperands deep), products, and
+// constant left-shifts read back as terms and coefficients, equal terms merged
+// (x + 2x is 3x, x - x is 0). After cancellation or coefficient merging, a
+// smaller sum is written as (p1 + p2) - n1 - n2 + c, with terms in rank order.
+Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
+                  llvm::function_ref<Ref()> original) {
+  unsigned w = work[0].first.width();
+  APInt k(w, 0);
+  struct Part {
+    llvm::SmallVector<Ref, 4> factors; // sorted by key; their product is the term
+    APInt coef;
+  };
+  llvm::SmallVector<Part, MaxLinearOperands> parts;
+  unsigned raw = 0, symbolic = 0, expanded = 0;
+  while (!work.empty()) {
+    auto [e, coef] = work.pop_back_val();
+    if (const APInt *c = constant(e)) {
+      k += coef * *c;
+      ++raw;
+      continue;
+    }
+    const Node *n = node(e);
+    if (n && (n->op == Op::Add || n->op == Op::Sub) && ++expanded < MaxLinearOperands) {
+      work.push_back({n->b, n->op == Op::Sub ? -coef : coef});
+      work.push_back({n->a, coef});
+      continue;
+    }
+    APInt m(w, 1);
+    llvm::SmallVector<Ref, 4> fs;
+    if (n && n->op == Op::Mul)
+      factors(e, m, fs);
+    else
+      fs.push_back(e);
+    if (fs.size() == 1 && !m.isOne() && ++expanded < MaxLinearOperands)
+      if (const Node *s = node(fs[0]); s && (s->op == Op::Add || s->op == Op::Sub)) {
+        work.push_back({fs[0], coef * m});
+        continue;
+      }
+    ++raw;
+    if (fs.empty()) {
+      k += coef * m;
+      continue;
+    }
+    std::sort(fs.begin(), fs.end(), [](const Ref &x, const Ref &y) { return keyOf(x) < keyOf(y); });
+    ++symbolic;
+    parts.push_back({std::move(fs), coef * m});
+  }
+  auto less = [](const Part &x, const Part &y) {
+    return std::lexicographical_compare(x.factors.begin(), x.factors.end(), y.factors.begin(),
+                                        y.factors.end(), [](const Ref &p, const Ref &q) {
+                                          return keyOf(p) < keyOf(q);
+                                        });
+  };
+  std::sort(parts.begin(), parts.end(), less);
+  llvm::SmallVector<Part, MaxLinearOperands> merged;
+  for (Part &p : parts) {
+    if (!merged.empty() && merged.back().factors == p.factors)
+      merged.back().coef += p.coef;
+    else
+      merged.push_back(std::move(p));
+  }
+  llvm::erase_if(merged, [](const Part &p) { return p.coef.isZero(); });
+  if (merged.empty())
+    return bv(k);
+  // Rebuild only when symbolic summands merge or cancel; reassociating
+  // sums when only constants cancel to zero can hurt SAT on pointer/offset chains.
+  if (merged.size() == symbolic)
+    return original();
+  auto term = [&](const Part &p, const APInt &c) {
+    Ref t = p.factors[0];
+    for (size_t i = 1; i < p.factors.size(); ++i)
+      t = mul(t, p.factors[i]);
+    if (c.isOne())
+      return t;
+    if (c == 2)
+      return make({Op::Add, t, t});
+    return mul(t, bv(c));
+  };
+  std::stable_sort(merged.begin(), merged.end(), [&](const Part &x, const Part &y) {
+    return rank(x.factors[0]) < rank(y.factors[0]);
+  });
+  llvm::SmallVector<Ref, MaxLinearOperands> plus, minus;
+  for (const Part &p : merged) {
+    if (p.coef.isNegative() && !p.coef.isMinSignedValue())
+      minus.push_back(term(p, -p.coef));
+    else
+      plus.push_back(term(p, p.coef));
+  }
+  Ref r = plus.empty() ? bv(k) : plus[0];
+  for (size_t i = 1; i < plus.size(); ++i)
+    r = make({Op::Add, r, plus[i]});
+  for (const Ref &m : minus)
+    r = make({Op::Sub, r, m});
+  if (!plus.empty() && !k.isZero())
+    r = make({Op::Add, r, bv(k)});
+  return r;
 }
 
 Ref Terms::sub(const Ref &a, const Ref &b) {
@@ -519,7 +662,14 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
     }
     unsigned budget = 32;
     if (Ref r = cancel(lhs, rhs, budget)) return r;
-    return make({Op::Sub, lhs, rhs});
+    auto isLinear = [&](const Ref &e) {
+      const Node *n = node(e);
+      return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
+    };
+    if (!isLinear(lhs) && !isLinear(rhs))
+      return make({Op::Sub, lhs, rhs});
+    return linear({{lhs, APInt(lhs.width(), 1)}, {rhs, APInt::getAllOnes(lhs.width())}},
+                  [&] { return make({Op::Sub, lhs, rhs}); });
   }
 }
 
