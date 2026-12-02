@@ -52,7 +52,7 @@ int main(void) {
   else if (mode == 4) ok = y == __builtin_inf();
   else ok = __builtin_isnan(y);
 #ifdef INVERT
-  __VERIFIER_assert(!ok);
+  __VERIFIER_assert(mode != FAIL_MODE || !ok);
 #else
   __VERIFIER_assert(ok);
 #endif

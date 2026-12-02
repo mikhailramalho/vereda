@@ -43,7 +43,10 @@ If none holds, both choose the first value. Split guards use the existing
 past(block guard) operation, so this equivalence is required where the
 block executes. The value-selection depth becomes logarithmic. Floating
 arithmetic, comparisons and leaf values are unchanged, including NaNs,
-infinities and signed zeros.
+infinities and signed zeros. Split guards are recomputed in linear order
+at each split, costing O(n log n) t.lor lookups per floating-point PHI;
+Terms memoization shares the constructed nodes. Guard order is retained
+because the guard-balancing screening regressed sin and logf.
 
 Two broader non-floating policies were screened separately on 32_floppy,
 with guards and memory still unchanged. The baseline took 68.23 wall
@@ -63,7 +66,11 @@ All 1,398 Vereda tests pass without failures, with one existing KNOWNBUG
 skip. All 6,537 imported tests finish without failures, with 3,477 skipped.
 Both suites use 40 workers. New source tests exercise four-, five- and
 six-arrival choices, float and double on both pointer widths, signed
-zeros, infinities, a NaN result and a failing counterpart. For this baseline comparison, the frozen candidate binary is
+zeros, infinities and a NaN result. Failing counterparts target mode 4 or mode 5
+only after the full value join, checking that violations through both
+upper-half arms remain reachable. All 14 focused join configurations
+pass after this test-only review refinement; the prepared IR still has
+six incoming values in choose before the assertion restricts the failing mode. For this baseline comparison, the frozen candidate binary is
 byte-identical to the one used by these suites.
 
 Three sequential baseline/candidate repetitions of lib_erff_false give
