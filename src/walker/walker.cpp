@@ -1755,6 +1755,83 @@ private:
            (f->getName() == "exit" || f->getName() == "_Exit" || f->getName() == "abort");
   }
 
+  // Whether an allocation failing at c only exits: c's block tests its result
+  // against null and the null side calls exit at once (exitsWithoutMemory).
+  // Before the test the block may store the result and load it back from
+  // where it went (the same constant fields of the same address), load from
+  // allocas only ever loaded and stored, and compute addresses. Nothing else
+  // uses the result or the test, nothing is called but ir's checks (of other
+  // pointers, which the success checks the same way), and once the result is
+  // stored nothing else is loaded, since that could read the result too. A
+  // failure there violates no property, so the call is taken to succeed.
+  bool failureExits(const CallBase &c) const {
+    if (c.isTerminator()) // an invoke
+      return false;
+    SmallVector<const Value *, 2> holders; // where the result was stored
+    auto isPrivate = [&](const Value *v) {
+      auto *a = dyn_cast<AllocaInst>(v);
+      return a && !llvm::is_contained(holders, v) && llvm::all_of(a->users(), [&](const User *u) {
+        if (auto *st = dyn_cast<StoreInst>(u))
+          return st->getValueOperand() != a;
+        auto *ii = dyn_cast<IntrinsicInst>(u);
+        return isa<LoadInst>(u) || (ii && ii->isLifetimeStartOrEnd());
+      });
+    };
+    auto same = [&](auto &self, const Value *a, const Value *b) -> bool {
+      if (a == b)
+        return true;
+      if (auto *la = dyn_cast<LoadInst>(a), *lb = dyn_cast<LoadInst>(b); la && lb)
+        return la->getPointerOperand() == lb->getPointerOperand() &&
+               la->getType() == lb->getType() && isPrivate(la->getPointerOperand());
+      auto *ga = dyn_cast<GetElementPtrInst>(a), *gb = dyn_cast<GetElementPtrInst>(b);
+      return ga && gb && ga->getSourceElementType() == gb->getSourceElementType() &&
+             ga->hasAllConstantIndices() && gb->hasAllConstantIndices() &&
+             llvm::equal(ga->indices(), gb->indices(),
+                         [](const Use &x, const Use &y) { return x.get() == y.get(); }) &&
+             self(self, ga->getPointerOperand(), gb->getPointerOperand());
+    };
+    SmallPtrSet<const Value *, 4> result{&c};
+    const Value *test = nullptr;
+    for (auto it = std::next(c.getIterator()); !it->isTerminator(); ++it) {
+      const Instruction &i = *it;
+      if (auto *st = dyn_cast<StoreInst>(&i)) {
+        if (!st->isSimple() || !result.contains(st->getValueOperand()) ||
+            result.contains(st->getPointerOperand()))
+          return false;
+        holders.push_back(st->getPointerOperand());
+        continue;
+      }
+      auto uses = [&](const Use &u) { return result.contains(u.get()) || u.get() == test; };
+      if (llvm::any_of(i.operands(), uses)) {
+        auto *cmp = dyn_cast<ICmpInst>(&i);
+        if (test || !cmp || !cmp->isEquality() || !isa<ConstantPointerNull>(cmp->getOperand(1)))
+          return false;
+        test = cmp;
+      } else if (auto *ld = dyn_cast<LoadInst>(&i)) {
+        const Value *at = ld->getPointerOperand();
+        if (!ld->isSimple())
+          return false;
+        if (llvm::any_of(holders, [&](const Value *h) { return same(same, h, at); }))
+          result.insert(ld);
+        else if (!holders.empty() && !isPrivate(at))
+          return false;
+      } else if (auto *call = dyn_cast<CallBase>(&i)) {
+        auto *ii = dyn_cast<IntrinsicInst>(call);
+        const Function *f = call->getCalledFunction();
+        if (!(ii && ii->isLifetimeStartOrEnd()) &&
+            !(f && f->isDeclaration() && f->getName().starts_with("__vereda_check_")))
+          return false;
+      } else if (i.mayHaveSideEffects()) {
+        return false;
+      }
+    }
+    auto *br = dyn_cast<CondBrInst>(c.getParent()->getTerminator());
+    if (!test || !br || br->getCondition() != test)
+      return false;
+    bool eq = cast<ICmpInst>(test)->getPredicate() == ICmpInst::ICMP_EQ;
+    return exitsWithoutMemory(*br->getSuccessor(eq ? 0 : 1));
+  }
+
   void block(Frame &frame, BasicBlock &bb) {
     auto it = frame.arrivals.find(&bb);
     if (it == frame.arrivals.end() || it->second.empty()) // no edge into bb was taken in this pass
@@ -3682,7 +3759,7 @@ private:
       size = t.mul(count, size);
     }
     ok = t.land(ok, mem.fits(size));
-    if (!opts.forceMallocSuccess)
+    if (!opts.forceMallocSuccess && !failureExits(c))
       ok = t.land(ok, enc.fresh(Type::getInt1Ty(c.getContext()), "malloc_succeeds"));
     Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap);
     if (isCalloc) {
