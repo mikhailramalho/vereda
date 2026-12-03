@@ -1743,6 +1743,18 @@ private:
     return st;
   }
 
+  // Allocation-failure exits collect one state per loop iteration. These
+  // states are unused unless the selected property inspects memory at exit.
+  bool exitsWithoutMemory(const BasicBlock &bb) const {
+    if (opts.property == Property::ValidMemCleanup || opts.property == Property::ValidMemSafety ||
+        bb.size() != 2 || !isa<UnreachableInst>(bb.back()))
+      return false;
+    const auto *c = dyn_cast<CallInst>(&bb.front());
+    const Function *f = c ? c->getCalledFunction() : nullptr;
+    return f && f->isDeclaration() &&
+           (f->getName() == "exit" || f->getName() == "_Exit" || f->getName() == "abort");
+  }
+
   void block(Frame &frame, BasicBlock &bb) {
     auto it = frame.arrivals.find(&bb);
     if (it == frame.arrivals.end() || it->second.empty()) // no edge into bb was taken in this pass
@@ -1751,7 +1763,7 @@ private:
     frame.arrivals.erase(it);
     Term guard = anyGuard(arrivals);
     enc.facts = common(arrivals);
-    memory::State st = merged(arrivals, guard);
+    memory::State st = exitsWithoutMemory(bb) ? arrivals[0].mem : merged(arrivals, guard);
 
     unsigned p = 0;
     for (PHINode &phi : bb.phis()) {
