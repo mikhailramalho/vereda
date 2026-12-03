@@ -2186,6 +2186,30 @@ static SmallVector<GlobalVariable *, 4> unconstantWritten(Module &m) {
   return written.takeVector();
 }
 
+// A program that includes glibc's headers declares atoi, strlen and others
+// pure or const, which clang turns into willreturn and memory(read) or
+// memory(none) on the declaration and each call: InstCombine then deletes a
+// call whose result is unused, before linkModels links the model whose
+// checks it should run (#702). Those attributes go from the declarations of
+// the functions the models define, and from their calls.
+static void keepModelledCalls(Module &m, const StringSet<> &models) {
+  AttributeMask fn, ret;
+  fn.addAttribute(Attribute::WillReturn);
+  fn.addAttribute(Attribute::Memory);
+  ret.addAttribute(Attribute::NoAlias);
+  for (Function &f : m) {
+    if (!f.isDeclaration() || !models.contains(f.getName()))
+      continue;
+    f.removeFnAttrs(fn);
+    f.removeRetAttrs(ret);
+    for (User *u : f.users())
+      if (auto *c = dyn_cast<CallBase>(u); c && c->getCalledFunction() == &f) {
+        c->removeFnAttrs(fn);
+        c->removeRetAttrs(ret);
+      }
+  }
+}
+
 // InstCombine's library call simplification marks the strings strcmp,
 // strcpy, strdup or puts take nonnull, and then drops a null choice passed
 // to one as undefined behaviour, before the model, linked later, can check
@@ -2727,6 +2751,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // otherwise aborts when InstCombine needs more than one iteration.
   SmallVector<GlobalVariable *, 4> written = unconstantWritten(*module);
   StringSet<> modelledNames = modelled(models, module->getDataLayout());
+  keepModelledCalls(*module, modelledNames);
   keepNullChoices(*module, modelledNames);
   if (Error e = runPipeline(*module,
                             "function(instcombine<no-verify-fixpoint>,"
