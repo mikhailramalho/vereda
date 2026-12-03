@@ -25,3 +25,21 @@ The formula is byte for byte the same as main's (`--dump-smt-only`, bounds
 Peak memory is unchanged (568 MB and 2.09 GB). With
 `--force-malloc-success` the walk at bound 200 takes 0.07 s, so allocations
 that may fail still cost most of the walk.
+
+## After #798
+
+#798 keeps one arrival's memory at a block that only calls exit, _Exit or
+abort, which removes the merges whose ites made most of these requests: with
+it, the walk at bound 400 takes 0.67 to 0.69 s without the cache and 0.70 to
+0.71 s with it. Under `--property=valid-memsafety` the merges stay, and so
+does the gain (total time to the SMT dump, identical with and without the
+cache, two runs each):
+
+| bound | main (with #798) | cache |
+|---|---|---|
+| 100 | 1.47 s, 1.45 s | 1.01 s, 1.00 s |
+| 200 | 6.34 s, 6.21 s | 4.12 s, 4.17 s |
+
+`Terms::bound` gives a summarised loop's index a bound after the index is
+built, which can give bounds where `narrow` found none before; a new bound
+now empties the set.

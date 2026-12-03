@@ -300,8 +300,11 @@ public:
   Ref given(const Ref &e, const Ref &cond, bool holds);
   // Symbol x is below limit, at least 1, wherever a term holding it is
   // read: the index of a summarised loop's iteration, whose terms count only
-  // under its guard.
-  void bound(const Ref &x, uint64_t limit) { bounds.try_emplace(x.id(), x, limit); }
+  // under its guard. A new bound may give bounds where narrow found none.
+  void bound(const Ref &x, uint64_t limit) {
+    if (bounds.try_emplace(x.id(), x, limit).second)
+      noBounds.clear();
+  }
   // Two sufficient clauses whose disjunction is cond == holds. Only small
   // Boolean connectives are split; forced single-arm choices stay opaque.
   bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
