@@ -206,8 +206,7 @@ public:
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str()));
     Module &m = *f.getParent();
-    for (Function &fn : m)
-      mem.reuseFreed |= any_of(instructions(fn), [](Instruction &i) { return isa<PtrToIntInst>(i); });
+    mem.reuseFreed = m.getModuleFlag("vereda.address-compares");
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {

@@ -423,6 +423,9 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     bool ready;
     bool picked;
   };
+  // An object whose start a later one may share, after it was freed, does
+  // not end the search: the later one, alive where both started, wins it.
+  auto alone = [&](uint64_t id) { return !takers.count(id) && !roots.count(id); };
   SmallVector<Frame, 16> work;
   work.push_back({root, {}, {}, {}, false, false});
   while (!work.empty()) {
@@ -454,7 +457,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
           within = t.boolean(d);
       }
       Term inside = t.land(o.exists, within);
-      if (t.isTrue(inside) || (context && t.entails(context, inside))) {
+      if (alone(*id) && (t.isTrue(inside) || (context && t.entails(context, inside)))) {
         memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
         continue;
       }
@@ -493,7 +496,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         continue;
       ensureLayout(id);
       const Object &o = objects[id];
-      // One past the end still belongs to the object: the gap keeps it unique.
+      // One past the end still belongs to the object: the gap keeps it unique,
+      // but for objects sharing a start, where the latest one wins.
       // Only an object the path allocated holds an address: elsewhere its base
       // is free, and address 0 could land in it as a non-null pointer. Where
       // it exists its end does not wrap, so a is in it iff a - base <= size,
@@ -516,7 +520,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
                         t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
       }
       Term inside = t.land(o.exists, within);
-      if (t.isTrue(inside) || (context && t.entails(context, inside))) {
+      if (alone(id) && (t.isTrue(inside) || (context && t.entails(context, inside)))) {
         memo[a.id()] = ptr(t.bv(id, ObjBits), x);
         matched = true;
         break;

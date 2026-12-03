@@ -2260,11 +2260,13 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 }
 
 // InstCombine turns a comparison of two pointers converted to integers into
-// one of the pointers, which the walker compares by object: two objects never
-// share an address then, even where one was freed and the other may take its
-// place (#753). Until InstCombine has run, such an integer reaches the
-// comparison through __vereda_keep_address, which keepAddressCompares(m, false)
-// then removes.
+// one of the pointers, through selects, phis and differences, which the
+// walker compares by object: two objects never share an address then, even
+// where one was freed and the other may take its place (#753). Until
+// InstCombine has run, each pointer converted to an integer that, with
+// another, reaches a comparison goes through __vereda_keep_address, which
+// keepAddressCompares(m, false) then removes. The module flag
+// vereda.address-compares tells the walker there is such a comparison.
 static void keepAddressCompares(Module &m, bool keep) {
   if (!keep) {
     for (Function &f : make_early_inc_range(m))
@@ -2278,18 +2280,40 @@ static void keepAddressCompares(Module &m, bool keep) {
       }
     return;
   }
+  SetVector<PtrToIntInst *> kept;
   for (Function &f : m)
     for (Instruction &i : instructions(f)) {
       auto *cmp = dyn_cast<ICmpInst>(&i);
-      if (!cmp || !isa<PtrToIntInst>(cmp->getOperand(0)) ||
-          !isa<PtrToIntInst>(cmp->getOperand(1)))
+      if (!cmp)
         continue;
-      Type *ty = cmp->getOperand(0)->getType();
-      FunctionCallee k = m.getOrInsertFunction(
-          ("__vereda_keep_address." + Twine(ty->getIntegerBitWidth())).str(), ty, ty);
-      for (Use &op : cmp->operands())
-        op.set(IRBuilder<>(cmp).CreateCall(k, {op.get()}));
+      SmallVector<Value *, 8> work(cmp->operands());
+      SmallPtrSet<Value *, 16> seen;
+      SetVector<PtrToIntInst *> from;
+      while (!work.empty()) {
+        Value *v = work.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
+          if (pi->getType()->isIntegerTy())
+            from.insert(pi);
+        } else if (auto *sel = dyn_cast<SelectInst>(v)) {
+          work.append({sel->getTrueValue(), sel->getFalseValue()});
+        } else if (isa<BinaryOperator, PHINode, CastInst>(v)) {
+          append_range(work, cast<Instruction>(v)->operands());
+        }
+      }
+      if (from.size() > 1)
+        kept.insert(from.begin(), from.end());
     }
+  for (PtrToIntInst *pi : kept) {
+    Type *ty = pi->getType();
+    FunctionCallee k = m.getOrInsertFunction(
+        ("__vereda_keep_address." + Twine(ty->getIntegerBitWidth())).str(), ty, ty);
+    auto *c = CallInst::Create(k, {pi}, "", pi->getNextNode());
+    pi->replaceUsesWithIf(c, [c](Use &u) { return u.getUser() != c; });
+  }
+  if (!kept.empty())
+    m.addModuleFlag(Module::Max, "vereda.address-compares", 1);
 }
 
 static Error runPipeline(Module &m, StringRef pipeline) {

@@ -135,8 +135,8 @@ public:
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
                               Kind kind = Kind::Stack, const State *freed = nullptr);
-  // Set where the program converts pointers to integers, the only way it
-  // can see two objects share an address.
+  // Set where the program compares pointers converted to integers, the
+  // only way it can see two objects share an address.
   bool reuseFreed = false;
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
