@@ -327,6 +327,11 @@ private:
   static constexpr unsigned MaxLiteralLists = 4096;
   mutable llvm::DenseMap<std::pair<const void *, unsigned>,
                          llvm::SmallVector<std::pair<Ref, bool>, 4>> literalCache;
+  // The conditions, by polarity, narrow finds no bounds in, which given then
+  // need not ask again: ite asks for the same allocation guards again and
+  // again (uthash at bound 200: 3.76 million requests, 1,206 conditions, none
+  // with bounds).
+  llvm::DenseSet<std::pair<const void *, unsigned>> noBounds;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that
