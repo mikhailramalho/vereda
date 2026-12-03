@@ -233,6 +233,9 @@ public:
   // may write any of it; for p into one of several objects, each where p
   // points into it.
   void havoc(State &st, encode::Term p, std::optional<uint64_t> n = std::nullopt);
+  // The same for the len bytes at p, len a pointer-width term, as set
+  // writes them (#760).
+  void havoc(State &st, encode::Term p, encode::Term len, std::optional<uint64_t> bound);
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is

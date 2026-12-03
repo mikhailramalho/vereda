@@ -2670,6 +2670,26 @@ void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t>
   writeBytes(st, p, std::vector<State::Cell>(*bound, c), len);
 }
 
+void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound) {
+  if (trackInit)
+    initRange(st, p, len, t.boolean(true));
+  Term bytes =
+      t.symbol("havoc#" + std::to_string(fresh++), s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(8)));
+  auto value = [this, bytes](const Term &d, bool) {
+    return State::Cell{t.select(bytes, d), t.bv(IntProvenance, ObjBits)};
+  };
+  const char *why = nullptr;
+  if ((!bound || *bound >= MinSeparate) && !(why = writeRange(st, p, len, "havoc", value, {})))
+    return;
+  if (!bound || *bound > MaxBytes)
+    throw Unsupported(std::string("nondet contents of a symbolic size ") + why);
+  prepare(st, p);
+  std::vector<State::Cell> cells;
+  for (uint64_t i = 0; i < *bound; ++i)
+    cells.push_back(value(t.bv(i, ptrBits), false));
+  writeBytes(st, p, std::move(cells), len);
+}
+
 void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_t> bound) {
   if (dst == src)
     return;
