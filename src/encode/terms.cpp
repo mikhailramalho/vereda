@@ -1456,6 +1456,11 @@ Ref Terms::land(const Ref &a, const Ref &b) {
   if ((na && na->op == Op::Not && na->a == b) ||
       (nb && nb->op == Op::Not && nb->a == a))
     return boolean(false);
+  // Absorption keeps a reloaded nullable pointer test equal to its guard.
+  if (na && na->op == Op::Or && (na->a == b || na->b == b))
+    return b;
+  if (nb && nb->op == Op::Or && (nb->a == a || nb->b == a))
+    return a;
   // A condition the guard already has: g and c is g, and g and not c is
   // false, which prunes the edge while it is walked.
   if (int k = conjunct(a, b))
