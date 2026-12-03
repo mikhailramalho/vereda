@@ -2235,6 +2235,39 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
   }
 }
 
+// InstCombine turns a comparison of two pointers converted to integers into
+// one of the pointers, which the walker compares by object: two objects never
+// share an address then, even where one was freed and the other may take its
+// place (#753). Until InstCombine has run, such an integer reaches the
+// comparison through __vereda_keep_address, which keepAddressCompares(m, false)
+// then removes.
+static void keepAddressCompares(Module &m, bool keep) {
+  if (!keep) {
+    for (Function &f : make_early_inc_range(m))
+      if (f.getName().starts_with("__vereda_keep_address")) {
+        for (User *u : make_early_inc_range(f.users())) {
+          auto *c = cast<CallInst>(u);
+          c->replaceAllUsesWith(c->getArgOperand(0));
+          c->eraseFromParent();
+        }
+        f.eraseFromParent();
+      }
+    return;
+  }
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      auto *cmp = dyn_cast<ICmpInst>(&i);
+      if (!cmp || !isa<PtrToIntInst>(cmp->getOperand(0)) ||
+          !isa<PtrToIntInst>(cmp->getOperand(1)))
+        continue;
+      Type *ty = cmp->getOperand(0)->getType();
+      FunctionCallee k = m.getOrInsertFunction(
+          ("__vereda_keep_address." + Twine(ty->getIntegerBitWidth())).str(), ty, ty);
+      for (Use &op : cmp->operands())
+        op.set(IRBuilder<>(cmp).CreateCall(k, {op.get()}));
+    }
+}
+
 static Error runPipeline(Module &m, StringRef pipeline) {
   LoopAnalysisManager lam;
   FunctionAnalysisManager fam;
@@ -2728,11 +2761,13 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   SmallVector<GlobalVariable *, 4> written = unconstantWritten(*module);
   StringSet<> modelledNames = modelled(models, module->getDataLayout());
   keepNullChoices(*module, modelledNames);
+  keepAddressCompares(*module, true);
   if (Error e = runPipeline(*module,
                             "function(instcombine<no-verify-fixpoint>,"
                             "scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
   keepNullChoices(*module, {});
+  keepAddressCompares(*module, false);
   intrinsicsToLibm(*module, modelledNames);
   dropSafeChecks(*module, "__vereda_check_divisor");
   dropSafeChecks(*module, "__vereda_check_count_zero");
