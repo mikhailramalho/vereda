@@ -4,7 +4,7 @@
 // picks the object, so a size read through it is constant; without one,
 // writes and reads go to the object alone (through null they are undefined),
 // so they still agree.
-// EXPECT: ^Violated property:\n  file \S*mem_malloc_split\.c line 34 column 3 function main\n  __VERIFIER_assert\n  b\[3\] == 0$
+// EXPECT: ^Violated property:\n  file \S*mem_malloc_split\.c line 35 column 3 function main\n  __VERIFIER_assert\n  b\[3\] == 0$
 // EXPECT: ^VERIFICATION FAILED$
 extern void __VERIFIER_assert(int);
 void *malloc(unsigned long);
