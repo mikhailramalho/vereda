@@ -2310,6 +2310,18 @@ static void runAtexitHandlers(Module &m, StringRef entry) {
     CallInst::Create(run, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
 }
 
+// Without threads (the walker refuses pthread_create) a thread-local
+// variable's address is the variable's own (#760).
+static void dropThreadLocalAddresses(Module &m) {
+  for (Function &f : m)
+    if (f.getIntrinsicID() == Intrinsic::threadlocal_address)
+      for (User *u : make_early_inc_range(f.users())) {
+        auto *c = cast<CallInst>(u);
+        c->replaceAllUsesWith(c->getArgOperand(0));
+        c->eraseFromParent();
+      }
+}
+
 // Rust's C main passes the source main to std::rt::lang_start. Verify that
 // function directly rather than the unavailable runtime's startup machinery.
 static void lowerRustMain(Module &m) {
@@ -2666,6 +2678,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   nameSanitizerChecks(*module);
   lowerRustMain(*module);
   renameRustShims(*module);
+  dropThreadLocalAddresses(*module);
   if (!errorLabel.empty())
     markErrorLabels(*module, errorLabel);
   if (alignmentCheck)
