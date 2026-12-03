@@ -107,8 +107,7 @@ camada::SMTExprRef Terms::solverTerm(const Ref &e) {
 }
 
 void Terms::releaseWalkTables() {
-  litCond = Ref();
-  decltype(litList)().swap(litList);
+  decltype(literalCache)().swap(literalCache);
   decltype(entries)().swap(entries);
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
@@ -249,15 +248,15 @@ bool Terms::within(const Ref &e, unsigned cap) const {
 
 void Terms::literals(const Ref &cond, bool holds,
                      llvm::function_ref<void(const Ref &, bool)> f) const {
-  // Encoder::learn asks for one condition's literals three times in a row
-  // (equalities, narrow, truths): the last list is kept and replayed.
-  if (!(litCond && litCond == cond && litHolds == holds)) {
-    litList.clear();
-    collectLiterals(cond, holds, litList);
-    litCond = cond;
-    litHolds = holds;
+  auto key = std::make_pair(cond.id(), unsigned(holds));
+  auto it = literalCache.find(key);
+  if (it == literalCache.end()) {
+    if (literalCache.size() >= MaxLiteralLists)
+      literalCache.clear();
+    it = literalCache.try_emplace(key).first;
+    collectLiterals(cond, holds, it->second);
   }
-  auto list = litList; // f may ask for another condition's
+  auto list = it->second; // f may ask for others, which may clear the cache
   for (auto &[x, h] : list)
     f(x, h);
 }

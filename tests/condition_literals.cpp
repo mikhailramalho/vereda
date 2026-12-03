@@ -51,5 +51,32 @@ int main() {
   unsigned visited = 0;
   t.truths(shared(lit(), 40), true, [&](const Term &, bool) { ++visited; });
   assert(visited <= 129); // the root plus at most 128 literal visits
+
+  auto collect = [&](Term condition, bool holds) {
+    llvm::SmallVector<std::pair<Term, bool>, 16> result;
+    t.truths(condition, holds, [&](const Term &x, bool h) { result.emplace_back(x, h); });
+    return result;
+  };
+  Term condition = shared(t.eq(y, t.bv(7, 32)), 10);
+  auto positive = collect(condition, true), negative = collect(condition, false);
+  assert(positive != negative);
+  assert(collect(condition, true) == positive);
+  assert(collect(condition, false) == negative);
+  // Callbacks may collect another condition, including enough new ones to
+  // evict the cached list whose literals the outer call is still visiting.
+  llvm::SmallVector<std::pair<Term, bool>, 16> nested;
+  bool evicted = false;
+  t.truths(condition, true, [&](const Term &x, bool h) {
+    nested.emplace_back(x, h);
+    assert(collect(condition, false) == negative);
+    if (!evicted && x != condition) {
+      evicted = true;
+      for (unsigned i = 0; i < 4100; ++i)
+        collect(lit(), true);
+    }
+  });
+  assert(evicted && nested == positive);
+  assert(collect(condition, true) == positive);
+  assert(collect(condition, false) == negative);
   return 0;
 }
