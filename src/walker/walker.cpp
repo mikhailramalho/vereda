@@ -2986,23 +2986,60 @@ private:
   }
 
   // Memory::untracked where the program ends at inst. At a call (exit), the
-  // pointers the active frames hold in registers are roots: the values bound
-  // to their arguments and instructions, stale ones too, which only keeps
-  // more objects tracked. A frame of a function entered twice (recursion)
-  // has its values elsewhere, and a value with pointers inside an aggregate
-  // is not read: then nothing is checked.
+  // pointers the active frames hold in registers are roots, as ESBMC's
+  // source-level locals are: the values bound to their arguments and
+  // instructions that a source variable names (a debug record) or that the
+  // frame still uses after where it stopped, at inst or at its call to the
+  // next frame. A temporary used no more holds nothing (#764). A frame of a
+  // function entered twice (recursion) has its values elsewhere, and a
+  // value with pointers inside an aggregate is not read: then nothing is
+  // checked.
   Term untracked(const Instruction &inst, const memory::State &st) {
     if (!isa<CallBase>(inst))
       return mem.untracked(st, false, {});
     std::vector<Term> roots;
     SmallPtrSet<const Function *, 8> seen;
-    for (const Function *f : stack) {
+    for (size_t k = 0; k < stack.size(); ++k) {
+      const Function *f = stack[k];
       if (!seen.insert(f).second)
         return t.boolean(false);
+      // Where f stopped, and the blocks reachable from there.
+      SmallVector<const Instruction *, 2> at;
+      if (k + 1 == stack.size())
+        at.push_back(&inst);
+      else
+        for (const User *u : stack[k + 1]->users())
+          if (auto *c = dyn_cast<CallBase>(u); c && c->getFunction() == f)
+            at.push_back(c);
+      SmallPtrSet<const BasicBlock *, 16> reach;
+      SmallVector<const BasicBlock *, 16> work;
+      for (const Instruction *i : at)
+        append_range(work, successors(i->getParent()));
+      while (!work.empty())
+        if (const BasicBlock *b = work.pop_back_val(); reach.insert(b).second)
+          append_range(work, successors(b));
+      auto usedAfter = [&](const Value &v) {
+        if (at.empty())
+          return true;
+        return any_of(v.uses(), [&](const Use &u) {
+          auto *user = cast<Instruction>(u.getUser());
+          const BasicBlock *b = user->getParent();
+          if (auto *phi = dyn_cast<PHINode>(user))
+            b = phi->getIncomingBlock(u);
+          return reach.count(b) || any_of(at, [&](const Instruction *i) {
+                   return i->getParent() == b && (isa<PHINode>(user) || i->comesBefore(user));
+                 });
+        });
+      };
+      SmallPtrSet<const Value *, 16> named;
+      for (const Instruction &i : instructions(*f))
+        for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
+          for (Value *v : d.location_ops())
+            named.insert(v);
       auto add = [&](const Value &v) {
         if (!v.getType()->isPointerTy())
           return !hasPointer(v.getType());
-        if (Term p = enc.bound(&v))
+        if (Term p = enc.bound(&v); p && (named.count(&v) || usedAfter(v)))
           roots.push_back(p);
         return true;
       };

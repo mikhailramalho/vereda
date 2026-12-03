@@ -1153,12 +1153,19 @@ static Value *convert(IRBuilder<> &b, Value *v, Type *to, const DataLayout &dl) 
 // each convertible, or no parameters at all, as a definition without a
 // prototype has. The result must convert too unless unused. A variadic call
 // is taken as typed by its arguments, as CBMC does: through a pointer
-// without a prototype, clang calls with type (...).
+// without a prototype, clang calls with type (...). Through a pointer, a
+// call returning void runs only functions returning void and the other way
+// round, as calling a function through another type is undefined (C17
+// 6.5.2.2p9); CBMC is laxer, but ESBMC calls only what its value sets give,
+// and a lax match let a void (*)(T *) call run an int (*)(U *) probe (#775).
 static bool compatible(const CallInst &c, const Function &f, const DataLayout &dl) {
   FunctionType *call = c.getFunctionType(), *ft = f.getFunctionType();
   if (call == ft)
     return true;
   if (f.isIntrinsic() || ft->isVarArg())
+    return false;
+  if (!isa<Function>(c.getCalledOperand()->stripPointerCasts()) &&
+      call->getReturnType()->isVoidTy() != ft->getReturnType()->isVoidTy())
     return false;
   if (!call->getReturnType()->isVoidTy() && !c.use_empty() &&
       (ft->getReturnType()->isVoidTy() ||
