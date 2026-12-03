@@ -6,6 +6,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <cassert>
 #include <cstdio>
+#include <vector>
 
 using vereda::encode::Encoder;
 using vereda::encode::Term;
@@ -296,6 +297,40 @@ int main() {
   // Complementary right child with a non-matching left child collapses only
   // the complementary pair.
   assert(t.lor(t.lor(s, t.land(g, p)), t.land(g, t.lnot(p))) == t.lor(s, g));
+  // (not u or not v) or (u and v) is true, in either pairing and order and
+  // with negated literals; other disjunctions keep their terms (#794).
+  for (Term u : {p, t.lnot(p)})
+    for (Term v : {q, t.lnot(q)})
+      for (bool swapOr : {false, true})
+        for (bool swapSides : {false, true}) {
+          Term either = swapOr ? t.lor(t.lnot(v), t.lnot(u)) : t.lor(t.lnot(u), t.lnot(v));
+          Term both = t.land(u, v);
+          assert(t.isTrue(swapSides ? t.lor(both, either) : t.lor(either, both)));
+        }
+  assert(!t.isTrue(t.lor(t.lor(t.lnot(p), r), t.land(p, q))));
+  assert(!t.isTrue(t.lor(t.lor(t.lnot(p), t.lnot(q)), t.land(p, r))));
+  // An if (p1 && ... && pn) join at a true guard, whatever the first two
+  // arms have folded to: the arms in order, then the last one first.
+  Term ps[] = {p, q, r, s};
+  for (unsigned n = 2; n <= 4; ++n) {
+    std::vector<Term> arms;
+    Term prefix = t.boolean(true);
+    for (unsigned i = 0; i < n; ++i) {
+      arms.push_back(t.land(prefix, t.lnot(ps[i])));
+      prefix = t.land(prefix, ps[i]);
+    }
+    arms.push_back(prefix);
+    Term inOrder = t.boolean(false);
+    for (Term a : arms)
+      inOrder = t.lor(inOrder, a);
+    assert(t.isTrue(inOrder));
+    Term reduced = t.lor(t.lnot(p), t.lnot(q)); // what lor(not p, p and not q) may become
+    for (unsigned i = 2; i < arms.size(); ++i)
+      reduced = t.lor(reduced, arms[i]);
+    assert(t.isTrue(reduced));
+  }
+  // The same for if (p || q): p, then not p and q, then not p and not q.
+  assert(t.isTrue(t.lor(t.lor(p, q), t.land(t.lnot(p), t.lnot(q)))));
   // Non-complementary arms do not distribute and rebuild the shared left node.
   Term shared = t.lor(s, t.land(g, p));
   Term nonComp = t.lor(shared, t.land(g, q));
