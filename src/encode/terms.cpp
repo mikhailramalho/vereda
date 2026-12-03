@@ -1448,9 +1448,11 @@ Ref Terms::lnot(const Ref &a) {
   return make({Op::Not, a});
 }
 
-bool Terms::complementary(const Ref &x, const Ref &y) const {
-  const Node *nx = node(x), *ny = node(y);
-  return (nx && nx->op == Op::Not && nx->a == y) || (ny && ny->op == Op::Not && ny->a == x);
+bool Terms::negates(const Ref &c, const Ref &x, const Node *nx) const {
+  if (nx && nx->op == Op::Not)
+    return nx->a == c;
+  const Node *nc = node(c);
+  return nc && nc->op == Op::Not && nc->a == x;
 }
 
 Ref Terms::land(const Ref &a, const Ref &b) {
@@ -1459,9 +1461,9 @@ Ref Terms::land(const Ref &a, const Ref &b) {
     if (isFalse(lhs) || isFalse(rhs)) return boolean(false);
     if (isTrue(lhs)) return rhs;
     if (isTrue(rhs) || lhs == rhs) return lhs;
-    if (complementary(lhs, rhs))
-      return boolean(false);
     const Node *na = node(lhs), *nb = node(rhs);
+    if ((na && na->op == Op::Not && na->a == rhs) || (nb && nb->op == Op::Not && nb->a == lhs))
+      return boolean(false);
     // Absorption keeps a reloaded nullable pointer test equal to its guard.
     if (na && na->op == Op::Or && (na->a == rhs || na->b == rhs))
       return rhs;
@@ -1469,12 +1471,12 @@ Ref Terms::land(const Ref &a, const Ref &b) {
       return lhs;
     // Complement reduction: a and (not a or b) is a and b, a keeping its side.
     if (nb && nb->op == Op::Or) {
-      if (complementary(lhs, nb->a)) { rhs = nb->b; continue; }
-      if (complementary(lhs, nb->b)) { rhs = nb->a; continue; }
+      if (negates(nb->a, lhs, na)) { rhs = nb->b; continue; }
+      if (negates(nb->b, lhs, na)) { rhs = nb->a; continue; }
     }
     if (na && na->op == Op::Or) {
-      if (complementary(rhs, na->a)) { lhs = na->b; continue; }
-      if (complementary(rhs, na->b)) { lhs = na->a; continue; }
+      if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
+      if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
     // A condition the guard already has: g and c is g, and g and not c is
     // false, which prunes the edge while it is walked.
@@ -1504,12 +1506,12 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
       return rhs;
     // Complement reduction: a or (not a and b) is a or b, a keeping its side.
     if (andB) {
-      if (complementary(lhs, nb->a)) { rhs = nb->b; continue; }
-      if (complementary(lhs, nb->b)) { rhs = nb->a; continue; }
+      if (negates(nb->a, lhs, na)) { rhs = nb->b; continue; }
+      if (negates(nb->b, lhs, na)) { rhs = nb->a; continue; }
     }
     if (andA) {
-      if (complementary(rhs, na->a)) { lhs = na->b; continue; }
-      if (complementary(rhs, na->b)) { lhs = na->a; continue; }
+      if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
+      if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
     if (andA && andB && na->a == nb->a && lorDepth < MaxFoldDepth) {
       FoldGuard guard(lorDepth);

@@ -90,6 +90,18 @@ sample `ctest -LE vereda -I 1,8000,7` (443 pass, 491 skip), both on CPUs
 instrumented build ran the whole suite on the box with a 120 s timeout;
 only `esbmc/deep_binary_chain_pass`, which needs longer, failed.
 
+## Walk cost of the complement test
+
+Rule 2 is tried on every `land` with an Or operand and every `lor` with an
+And operand, far more often than it fires. The first version tested each
+child with a helper that looked up both terms' nodes, up to eight hash
+lookups per call; on Problem18_label10 (`--unwind 9 --dump-smt-only`, one
+core, 4 runs a side, main `9b830d2c`) the walk went from 5.00-5.14 s to
+5.91-5.99 s. `negates` now reuses the node `land` and `lor` already have for
+the other operand, so a negated operand costs a pointer comparison and a
+plain one a single lookup per child: 5.60-5.70 s. The rest is the lookup of
+each child's node; a `Ref` does not carry its operator.
+
 ## Decision
 
 Both rules are adopted. Rule 1 is rare and costs nothing measurable. Rule 2
