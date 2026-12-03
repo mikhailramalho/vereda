@@ -252,8 +252,18 @@ void Terms::literals(const Ref &cond, bool holds,
   // Encoder::learn asks for one condition's literals three times in a row
   // (equalities, narrow, truths): the last list is kept and replayed.
   if (!(litCond && litCond == cond && litHolds == holds)) {
-    litList.clear();
-    collectLiterals(cond, holds, litList);
+    auto key = std::make_pair(cond.id(), unsigned(holds));
+    if (auto it = literalCache.find(key); it != literalCache.end()) {
+      litList.assign(it->second.begin(), it->second.end());
+    } else {
+      litList.clear();
+      collectLiterals(cond, holds, litList);
+      // Collection is structural, independent of path facts. Bound retained
+      // lists while avoiding repeated walks of the same allocation guards.
+      if (literalCache.size() >= 4096)
+        literalCache.clear();
+      literalCache[key].assign(litList.begin(), litList.end());
+    }
     litCond = cond;
     litHolds = holds;
   }

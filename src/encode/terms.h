@@ -312,16 +312,19 @@ private:
   struct Node;
   // f(lit, holds) for each implied literal, expanding not, true and, false
   // or and Bool ites whose constant arm forces a side. Other connectives
-  // stay opaque literals. At most 64 terms, each sign walked once, nearer
+  // stay opaque literals. At most 128 terms, each sign walked once, nearer
   // the top first.
   void literals(const Ref &cond, bool holds,
                 llvm::function_ref<void(const Ref &, bool)> f) const;
   void collectLiterals(const Ref &cond, bool holds,
                        llvm::SmallVectorImpl<std::pair<Ref, bool>> &out) const;
-  // literals' last condition and its list.
+  // The last condition's list is the fast path; older structural results
+  // are cached by condition and polarity, with a bounded number of lists.
   mutable Ref litCond;
   mutable bool litHolds = false;
   mutable llvm::SmallVector<std::pair<Ref, bool>, 16> litList;
+  mutable llvm::DenseMap<std::pair<const void *, unsigned>,
+                         llvm::SmallVector<std::pair<Ref, bool>, 4>> literalCache;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that
