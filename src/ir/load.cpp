@@ -2697,13 +2697,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (promoteEntryGlobals(*module, entry, memtrack))
     if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))
       return std::move(e);
-  // Intercepted assertion failures and the object-size query retain no
-  // pointer or address. Annotate them before function-attrs so callers do
+  // Intercepted assertion failures, the object-size query and the stream
+  // marker retain no pointer or address. Annotate them before function-attrs so callers do
   // not appear to expose their string objects.
   for (Function &af : *module) {
     if (!af.isDeclaration() ||
         !(isAssertFail(af.getName(), af.arg_size()) ||
-          (af.getName() == "__vereda_object_size" && af.arg_size() == 1)))
+          ((af.getName() == "__vereda_object_size" || af.getName() == "__vereda_library_held") &&
+           af.arg_size() == 1)))
       continue;
     Attribute noCap = Attribute::getWithCaptureInfo(module->getContext(), CaptureInfo::none());
     for (Argument &arg : af.args())
