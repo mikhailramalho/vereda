@@ -1672,6 +1672,29 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   return r;
 }
 
+// Once per term: the choices of a pointer's joins share their sides.
+Term Memory::nonNull(Term p) {
+  llvm::DenseMap<const void *, Term> memo;
+  std::function<Term(Term)> go = [&](Term p) -> Term {
+    Term c, x, y;
+    if (!t.choice(p, c, x, y))
+      return p;
+    if (auto it = memo.find(p.id()); it != memo.end())
+      return it->second;
+    Term r;
+    if (t.isTrue(isNull(y)))
+      r = go(x);
+    else if (t.isTrue(isNull(x)))
+      r = go(y);
+    else if (Term a = go(x), b = go(y); a == x && b == y)
+      r = p;
+    else
+      r = t.ite(c, a, b);
+    return memo[p.id()] = r;
+  };
+  return go(p);
+}
+
 // Bits in memory order: byte i of the store is bits [8i+7, 8i].
 void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
   unsigned n = bits.width() / 8;
@@ -1694,6 +1717,7 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
 }
 
 void Memory::store(State &st, Term p, Term v, Type *ty) {
+  p = nonNull(p);
   // A vector of i1 is its bits, element i in bit i, stored as an integer of
   // its store size, as a bitcast to an integer has it.
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
@@ -1736,6 +1760,7 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
 }
 
 Term Memory::load(State &st, Term p, Type *ty) {
+  p = nonNull(p);
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
     Term v = load(st, p, IntegerType::get(ty->getContext(), storeBits(dl, ty)));
     return t.extract(v, vt->getNumElements() - 1, 0);
@@ -2974,6 +2999,7 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
 }
 
 std::vector<State::Cell> Memory::readBytes(State &st, Term p, uint64_t n) {
+  p = nonNull(p);
   uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
   std::vector<State::Cell> bytes;
   bytes.reserve(n);
@@ -2993,6 +3019,7 @@ std::vector<State::Cell> Memory::readBytes(State &st, Term p, uint64_t n) {
 }
 
 void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term len) {
+  p = nonNull(p);
   if (len) {
     std::vector<State::Cell> old = readBytes(st, p, bytes.size());
     for (uint64_t i = 0; i < bytes.size(); ++i) {
