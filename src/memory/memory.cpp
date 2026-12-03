@@ -1162,32 +1162,11 @@ Term Memory::fieldPointer(Term p, unsigned bytes) {
   if (it == fieldStorage.end())
     return p;
   Term off = offset(p);
-  // Of an offset x + c, as (i * n) * 8 + 20 for z[i][2].b, the field shows
-  // in c, not in (x + c) - 4, which does not fold: try x + (c - 4) too. The
-  // walker gives a field array only offsets whose x is a multiple of the
-  // stride (#575).
-  Term rest = off, x, y;
-  APInt c(ptrBits, 0);
-  while (t.isAdd(rest, x, y)) {
-    if (const APInt *k = t.constant(y)) {
-      c += *k;
-      rest = x;
-    } else if (const APInt *k = t.constant(x)) {
-      c += *k;
-      rest = y;
-    } else {
-      break;
-    }
-  }
   for (const FieldStorage &storage : it->second.fields) {
     const Field &f = storage.field;
     for (unsigned delta = 0; delta + bytes <= f.bytes; ++delta) {
       Term relative = t.sub(off, t.bv(f.offset + delta, ptrBits));
       const APInt *low = t.constant(t.extract(relative, it->second.shift - 1, 0));
-      if (!low && rest != off) {
-        relative = t.add(rest, t.bv(c - (f.offset + delta)));
-        low = t.constant(t.extract(relative, it->second.shift - 1, 0));
-      }
       if (!low || !low->isZero())
         continue;
       Term i = t.lshr(relative, t.bv(it->second.shift, ptrBits));
