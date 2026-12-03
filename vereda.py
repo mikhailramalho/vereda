@@ -75,8 +75,9 @@ PROPERTIES = {
     "G ! call(reach_error())": ("unreach-call", []),
     "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
     "F end": ("termination", []),
-    # valid-memsafety's three checks: the binary answers FALSE_FREE or
-    # FALSE_DEREF, and TRUE for no violation (memtrack is not checked).
+    # valid-memsafety's three checks: the binary answers FALSE_FREE,
+    # FALSE_DEREF or FALSE_MEMTRACK, and TRUE for no violation. memtrack
+    # misses a lost object that only other lost objects point to (#32).
     frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
     "G valid-memcleanup": ("valid-memcleanup", []),
 }
@@ -248,7 +249,7 @@ def main():
     parser.add_argument("--clang", default=os.environ.get("CLANG"),
                         help="clang matching the binary's LLVM (default: $CLANG, CMake's compiler, or clang)")
     parser.add_argument("--rustc", default=os.environ.get("RUSTC"),
-                        help="rustc 1.100.0 (default: $RUSTC, CMake's compiler, or rustc)")
+                        help="rustc built on LLVM 23 (default: $RUSTC, CMake's compiler, or rustc)")
     parser.add_argument("-m32", action="store_true", help="32-bit target, forwarded to clang")
     parser.add_argument("-m64", action="store_true", help="64-bit target, forwarded to clang")
     parser.add_argument("--std", "-std", help="C language standard, forwarded to clang")
@@ -355,10 +356,11 @@ def main():
         if checks or args.property_file or args.I or args.D:
             fail("vereda.py: Rust source does not support C sanitizer, property-file, -I or -D flags")
         args.rustc = args.rustc or find_rustc(binary)
-        version = subprocess.run([args.rustc, "--version"], capture_output=True, text=True,
+        version = subprocess.run([args.rustc, "-vV"], capture_output=True, text=True,
                                  check=False)
-        if version.returncode or not version.stdout.startswith("rustc 1.100.0 "):
-            fail("vereda.py: Rust input needs rustc 1.100.0; pass --rustc or reconfigure CMake")
+        if version.returncode or not re.search(r"^LLVM version: 23\.", version.stdout, re.M):
+            fail("vereda.py: Rust input needs a rustc built on LLVM 23; "
+                 "pass --rustc or reconfigure CMake")
     if args.std is not None and not any(i.endswith((".c", ".i")) for i in inputs):
         fail("vereda.py: --std needs C inputs, not .ll or .bc")
     if any(f.startswith("-fsanitize=") for f in flags) and any(i.endswith(IR_EXTS) for i in inputs):
