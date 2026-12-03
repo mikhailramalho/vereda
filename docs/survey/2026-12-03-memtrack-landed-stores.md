@@ -51,5 +51,5 @@ condition on pointers copied from memory brings it back to 23.8 s, and
 either also brings back the wrong TRUE.
 
 Still open in #764: cycles and chains of lost objects, the temporaries
-active frames keep at exit (`global-atexit-2`), `floppy.i.cil-3`, and a
-store in the arrays at a symbolic index that a later store replaced.
+active frames keep at exit (`global-atexit-2`), and a store in the arrays
+at a symbolic index that a later store replaced.
