@@ -320,6 +320,46 @@ static void keepExpiredLocals(Module &m) {
   }
 }
 
+// SROA splits a local that holds no array into scalars and clamps a
+// memset, memcpy or memmove into or out of it to its size, which drops the
+// bytes a constant length reaches past its end, and with them the walker's
+// length check (#752). Such a local stays in memory, held there by the
+// no-op __vereda_uninitialised as a local holding an array is. After
+// mem2reg, which turns a pointer to the local kept in another local into
+// the alloca itself; before SROA.
+static void keepOverrunLocals(Module &m) {
+  const DataLayout &dl = m.getDataLayout();
+  FunctionCallee keep =
+      m.getOrInsertFunction("__vereda_uninitialised", Type::getVoidTy(m.getContext()),
+                            PointerType::getUnqual(m.getContext()));
+  SmallPtrSet<AllocaInst *, 4> kept;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      auto *mi = dyn_cast<MemIntrinsic>(&i);
+      auto *len = mi ? dyn_cast<ConstantInt>(mi->getLength()) : nullptr;
+      if (!len)
+        continue;
+      SmallVector<Value *, 2> ptrs{mi->getRawDest()};
+      if (auto *mt = dyn_cast<MemTransferInst>(mi))
+        ptrs.push_back(mt->getRawSource());
+      for (Value *p : ptrs) {
+        APInt off(dl.getIndexTypeSizeInBits(p->getType()), 0);
+        auto *a = dyn_cast<AllocaInst>(p->stripAndAccumulateConstantOffsets(dl, off, true));
+        std::optional<TypeSize> size = a ? a->getAllocationSize(dl) : std::nullopt;
+        if (!size || size->isScalable() || kept.contains(a))
+          continue;
+        int64_t begin = off.getSExtValue();
+        uint64_t n = len->getZExtValue(), bytes = size->getFixedValue();
+        if (begin >= 0 && uint64_t(begin) <= bytes && n <= bytes - uint64_t(begin))
+          continue;
+        kept.insert(a);
+        IRBuilder<> b(a->getNextNode());
+        b.SetCurrentDebugLocation(DebugLoc());
+        b.CreateCall(keep, {a});
+      }
+    }
+}
+
 // After mem2reg, a check made on a pointer read from a local
 // (q = &p->a[k]; *q) has the access's own pointer: it checks its base
 // instead, or goes where that is into an alloca or a global, or not null,
@@ -2646,6 +2686,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
     return std::move(e);
   settleDerefChecks(*module);
+  keepOverrunLocals(*module);
   if (derefCheck) {
     checkUnusedLoads(*module);
     keepExpiredLocals(*module);
