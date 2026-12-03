@@ -1,5 +1,5 @@
-# Rust 1.100 emits LLVM 23 bitcode. Keep one compiler version for the source
-# tests; use the system compiler when it matches, otherwise install locally.
+# Vereda reads LLVM 23 bitcode, so any rustc built on LLVM 23 will do; use the
+# system compiler when it is one, otherwise install 1.100.0 (the tested one).
 set(RUST_VERSION "1.100.0")
 if(RUSTC_EXECUTABLE)
   set(rustc_candidate "${RUSTC_EXECUTABLE}")
@@ -7,14 +7,14 @@ else()
   find_program(rustc_candidate NAMES rustc)
 endif()
 if(rustc_candidate)
-  execute_process(COMMAND "${rustc_candidate}" --version
+  execute_process(COMMAND "${rustc_candidate}" -vV
     OUTPUT_VARIABLE rustc_version ERROR_QUIET RESULT_VARIABLE rustc_result
     OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 10)
 endif()
-if(rustc_result STREQUAL "0" AND rustc_version MATCHES "^rustc 1\\.100\\.0 ")
-  set(RUSTC_EXECUTABLE "${rustc_candidate}" CACHE FILEPATH "Rust 1.100.0 compiler" FORCE)
+if(rustc_result STREQUAL "0" AND rustc_version MATCHES "\nLLVM version: 23\\.")
+  set(RUSTC_EXECUTABLE "${rustc_candidate}" CACHE FILEPATH "rustc built on LLVM 23" FORCE)
 elseif(RUSTC_EXECUTABLE OR NOT DOWNLOAD_DEPENDENCIES)
-  message(FATAL_ERROR "Vereda needs rustc ${RUST_VERSION}; set RUSTC_EXECUTABLE or use DOWNLOAD_DEPENDENCIES=ON")
+  message(FATAL_ERROR "Vereda needs a rustc built on LLVM 23 (such as ${RUST_VERSION}); set RUSTC_EXECUTABLE or use DOWNLOAD_DEPENDENCIES=ON")
 else()
   set(rust_target "x86_64-unknown-linux-gnu")
   set(rustc_release "rustc-${RUST_VERSION}-${rust_target}")
@@ -36,9 +36,9 @@ else()
     endforeach()
     file(WRITE "${rust_prefix}/.installed" "${RUST_VERSION}\n")
   endif()
-  set(RUSTC_EXECUTABLE "${rust_prefix}/bin/rustc" CACHE FILEPATH "Rust 1.100.0 compiler" FORCE)
+  set(RUSTC_EXECUTABLE "${rust_prefix}/bin/rustc" CACHE FILEPATH "rustc built on LLVM 23" FORCE)
 endif()
-message(STATUS "Using rustc ${RUST_VERSION} from ${RUSTC_EXECUTABLE}")
+message(STATUS "Using rustc ${RUSTC_EXECUTABLE}")
 # The front end can find the selected compiler beside --bin, even for a build
 # outside the source tree. No downloads happen while running a verification.
 file(WRITE "${CMAKE_BINARY_DIR}/rustc-path.txt" "${RUSTC_EXECUTABLE}\n")

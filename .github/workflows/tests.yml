@@ -183,22 +183,14 @@ jobs:
           name: vereda
 
       # Head's binary is regression's, beside the clang and rustc paths
-      # vereda.py reads, which configure would write. Configure takes the
-      # rustc on PATH only when it is 1.100.0 and downloads that otherwise;
-      # the runner image's has moved on, so rustup installs it here.
+      # vereda.py reads, which configure would write.
       - name: Head
         run: |
           tar -xf vereda.tar
           mkdir -p head/build
           cp tool/* head/build/
           echo /usr/lib/llvm-23/bin/clang > head/build/clang-path.txt
-          rustc=$(command -v rustc || true)
-          if ! { [ -n "$rustc" ] && "$rustc" --version | grep -q '^rustc 1\.100\.0 '; }; then
-            rustup toolchain install 1.100.0 --profile minimal --no-self-update
-            rustc=$(rustup which --toolchain 1.100.0 rustc)
-          fi
-          "$rustc" --version
-          echo "$rustc" > head/build/rustc-path.txt
+          command -v rustc > head/build/rustc-path.txt
           echo "LLVM=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       # From the Tests run of the base commit's push to main, waiting up to 40

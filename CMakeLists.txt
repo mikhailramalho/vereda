@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 option(DOWNLOAD_DEPENDENCIES
-       "Use installed LLVM 23 and rustc 1.100.0, else download them; download camada and mimalloc"
+       "Use installed LLVM 23 and a rustc on LLVM 23, else download them; download camada and mimalloc"
        OFF)
 # Before project(): it chooses the compiler and linker (LLVM's own clang and
 # lld).
