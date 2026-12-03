@@ -151,11 +151,12 @@ through a separate function. On main the passing test creates four
 symbols; with the change it creates three because the impossible expansion
 is pruned before allocating. Both tests run in ILP32 and LP64.
 
-The final full Vereda suite has no failures across 1,445 configurations
-(1,444 pass, one existing skip). The imported sample
+After merging main at `201636a3`, the final full Vereda suite has no
+failures across 1,449 configurations (1,448 pass, one existing skip). The imported sample
 `ctest --test-dir build -LE vereda -I 1,8000,7 -j40` has no failures across
 934 configurations (443 pass, 491 skip). Both suites run on the allowed
-CPU set with 40 workers. The final deep-chain unit test also passes after
+CPU set with 40 workers. The bound-3 reproduction is rechecked after this merge at 0.004 s.
+The final deep-chain unit test also passes after
 making its alternative offsets distinct, preventing its choices from
 collapsing into a single guard.
 
