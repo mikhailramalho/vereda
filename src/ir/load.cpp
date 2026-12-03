@@ -272,13 +272,17 @@ static void keepExpiredLocals(Module &m) {
             return ii && ii->getIntrinsicID() == Intrinsic::lifetime_end;
           }))
         continue;
+      // Through phis and selects too: data = c ? &a : 0; *data loads through
+      // a phi until InstCombine folds a constant c (#770).
       SmallPtrSet<Instruction *, 8> accesses;
+      SmallPtrSet<Value *, 8> seen{a};
       SmallVector<Value *, 8> pointers{a};
       while (!pointers.empty())
         for (User *u : pointers.pop_back_val()->users())
-          if (isa<GetElementPtrInst>(u))
-            pointers.push_back(u);
-          else if (auto *ui = dyn_cast<Instruction>(u);
+          if (isa<GetElementPtrInst, PHINode, SelectInst>(u)) {
+            if (seen.insert(u).second)
+              pointers.push_back(u);
+          } else if (auto *ui = dyn_cast<Instruction>(u);
                    ui && (getLoadStorePointerOperand(ui) ||
                           (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
             accesses.insert(ui); // a call may read or write through it too
