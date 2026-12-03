@@ -597,9 +597,13 @@ Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) 
   auto live = [&](uint64_t o) {
     return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
   };
-  llvm::DenseMap<uint64_t, Term> held; // heap object -> where something points to it
-  auto hold = [&](uint64_t x, const Term &where) {
-    auto [it, inserted] = held.try_emplace(x, where);
+  // Where something off the heap (a static object, a local when stack is
+  // set, a root) points to each heap object, and which heap objects may.
+  llvm::DenseMap<uint64_t, Term> rooted;
+  llvm::DenseMap<uint64_t, llvm::SmallVector<std::pair<uint64_t, Term>, 2>> from;
+  auto heap = [&](uint64_t x) { return x < objects.size() && objects[x].kind == Kind::Heap; };
+  auto root = [&](uint64_t x, const Term &where) {
+    auto [it, inserted] = rooted.try_emplace(x, where);
     if (!inserted)
       it->second = t.lor(it->second, where);
   };
@@ -607,22 +611,64 @@ Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) 
     Kind kind = o < objects.size() ? objects[o].kind : Kind::Static;
     if (kind == Kind::Stack && !stack)
       continue;
-    Term in = kind == Kind::Heap ? live(o) : t.boolean(true);
     for (const auto &[x, cond] : xs)
-      if (x != o && objects[x].kind == Kind::Heap)
-        hold(x, t.land(in, cond));
+      if (x != o && heap(x)) {
+        if (kind != Kind::Heap)
+          root(x, cond);
+        else if (objects[o].libraryHeld)
+          root(x, t.land(live(o), cond));
+        else
+          from[x].push_back({o, cond});
+      }
   }
   for (const Term &r : roots)
     for (uint64_t x : candidates(r))
-      if (x < objects.size() && objects[x].kind == Kind::Heap)
-        hold(x, t.eq(object(r), t.bv(x, ObjBits)));
+      if (heap(x))
+        root(x, t.eq(object(r), t.bv(x, ObjBits)));
+  // Where each heap object is reachable from a root: with heap objects
+  // pointing to others, the least fixpoint, so that a cycle or a chain of
+  // lost objects is lost too (#764). A fresh reach and rank per object
+  // with, for each object x,
+  //   rooted(x) or some reach(y) and live(y) and y points to x => reach(x),
+  //   reach(x) => rooted(x) or some reach(y) and ... and rank(y) < rank(x),
+  // hold exactly for the objects a chain from a root reaches.
+  llvm::DenseMap<uint64_t, Term> reach;
+  auto rootedAt = [&](uint64_t x) {
+    Term r = rooted.lookup(x);
+    return r ? r : t.boolean(false);
+  };
+  if (!from.empty()) {
+    llvm::SmallVector<uint64_t, 16> nodes;
+    for (const auto &[x, ys] : from) {
+      nodes.push_back(x);
+      for (const auto &[y, cond] : ys)
+        nodes.push_back(y);
+    }
+    llvm::sort(nodes);
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+    unsigned bits = std::max(1u, llvm::Log2_64_Ceil(nodes.size() + 1));
+    llvm::DenseMap<uint64_t, Term> rank;
+    for (uint64_t x : nodes) {
+      std::string n = std::to_string(fresh++);
+      reach[x] = t.symbol("reach#" + n, s.mkBoolSort());
+      rank[x] = t.symbol("rank#" + n, s.mkBVSort(bits));
+    }
+    for (uint64_t x : nodes) {
+      Term some = rootedAt(x), lower = some;
+      for (const auto &[y, cond] : from.lookup(x)) {
+        Term step = t.land(reach[y], t.land(live(y), cond));
+        some = t.lor(some, step);
+        lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
+      }
+      t.addConstraint(t.implies(some, reach[x]));
+      t.addConstraint(t.implies(reach[x], lower));
+    }
+  }
   Term any = t.boolean(false);
   for (uint64_t o = 1; o < objects.size(); ++o)
     if (objects[o].kind == Kind::Heap && !objects[o].libraryHeld) {
-      Term lost = live(o);
-      if (Term where = held.lookup(o))
-        lost = t.land(lost, t.lnot(where));
-      any = t.lor(any, lost);
+      Term where = reach.lookup(o);
+      any = t.lor(any, t.land(live(o), t.lnot(where ? where : rootedAt(o))));
     }
   return any;
 }
