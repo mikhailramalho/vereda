@@ -64,13 +64,14 @@ instead of a download; an empty `MIMALLOC_SOURCE_DIR` keeps glibc's malloc.
 With it off, set `LLVM_DIR` (LLVM 23) and `camada_DIR` to installed
 copies, and `MIMALLOC_SOURCE_DIR` to use mimalloc.
 
-Rust uses rustc 1.100.0, whose bitcode matches LLVM 23. CMake uses `rustc`
-from PATH when it has that version, or `-DRUSTC_EXECUTABLE=/path/to/rustc`.
-With `DOWNLOAD_DEPENDENCIES=ON`, a missing or different system version makes
-it download the pinned compiler and standard library from static.rust-lang.org,
-verify their SHA-256 hashes, and install them under the dependency directory.
-This does not change rustup or install Cargo. Without downloads, supply rustc
-1.100.0. The selected path is saved beside the binary for the front end.
+Rust needs a rustc built on LLVM 23 (`rustc -vV` shows it), so that its bitcode
+matches; 1.100.0 is the tested one. CMake uses `rustc` from PATH when it is one,
+or `-DRUSTC_EXECUTABLE=/path/to/rustc`. With `DOWNLOAD_DEPENDENCIES=ON`, a missing
+or other system rustc makes it download the pinned 1.100.0 compiler and standard
+library from static.rust-lang.org, verify their SHA-256 hashes, and install them
+under the dependency directory.
+This does not change rustup or install Cargo. Without downloads, supply a rustc
+built on LLVM 23. The selected path is saved beside the binary for the front end.
 
 CMake keeps a build directory's first compiler. If you switch
 `DOWNLOAD_DEPENDENCIES` on in an existing build directory, reconfigure with
@@ -120,7 +121,7 @@ checked integer arithmetic and `panic=abort`. Ordinary `fn main()` and
 `#![no_main]` programs with a C entry point are accepted; verification enters
 the source main directly, bypassing Rust runtime startup. `--keep-ir` also
 works for Rust. `--rustc` (or `$RUSTC`) overrides CMake's compiler, and must
-still be version 1.100.0. Rust source currently targets the 64-bit host;
+still be built on LLVM 23. Rust source currently targets the 64-bit host;
 `-m32`, C sanitizer flags, C property files, `-I` and `-D` are rejected.
 Cargo projects and external Rust crates are not built by this driver.
 

@@ -180,7 +180,7 @@ static cl::opt<Property> property(
                           "pointer in memory points to at main's return, exit or _Exit"),
                clEnumValN(Property::ValidMemCleanup, "valid-memcleanup",
                           "a heap object not freed where the program ends: at main's "
-                          "return, exit or _Exit"),
+                          "return, exit, _Exit, abort or a failed assert"),
                clEnumValN(Property::Termination, "termination",
                           "every run ends: TRUE when SCEV bounds every loop and nothing "
                           "recurses, or when the bound unwinds every loop; never FALSE")),

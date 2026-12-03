@@ -2341,6 +2341,10 @@ private:
     if (isAssertFail(name, c.arg_size()) || name == "reach_error" || name == "__VERIFIER_error") {
       if (opts.assertions && counts(false))
         assertion(c, guard, name.str(), "");
+      // A failed assert ends the program, which valid-memcleanup checks as
+      // ESBMC does.
+      if (isAssertFail(name, c.arg_size()))
+        leaks(c, guard, st, true);
       // Under --multi-property the path goes on past the failure, as ESBMC's does.
       return opts.multiProperty ? guard : t.boolean(false);
     }
@@ -2376,10 +2380,12 @@ private:
       mem.havoc(st, enc.value(c.getArgOperand(0)));
       return guard;
     }
-    if (name == "exit" || name == "_Exit")
-      leaks(c, guard, st);
-    if (name == "abort" || name == "exit" || name == "_Exit")
+    // abort ends the program too, and valid-memcleanup checks it as SV-COMP
+    // and ESBMC do.
+    if (name == "abort" || name == "exit" || name == "_Exit") {
+      leaks(c, guard, st, name == "abort");
       return t.boolean(false);
+    }
     // A struct result stays unsupported: the bodyless functions returning
     // one are mostly libgcc's complex arithmetic (__muldc3), whose result C
     // defines, so a nondet one would give wrong FAILEDs.
@@ -2954,12 +2960,15 @@ private:
   // reachable or not; under valid-memsafety (valid-memtrack), every live one
   // is still pointed to (Memory::untracked). At the entry function's return
   // every frame is gone, so only globals and the heap hold pointers; at exit
-  // the frames' locals and registers do too.
-  void leaks(const Instruction &inst, Term guard, const memory::State &st) {
+  // the frames' locals and registers do too. An abnormal end (abort, a failed
+  // assert) counts only for valid-memcleanup, as ESBMC's SV-COMP wrapper
+  // passes --no-abnormal-memory-leak for valid-memsafety.
+  void leaks(const Instruction &inst, Term guard, const memory::State &st,
+             bool abnormal = false) {
     Term lost;
     if (opts.property == Property::ValidMemCleanup)
       lost = mem.leaked(st);
-    else if (opts.property == Property::ValidMemSafety)
+    else if (opts.property == Property::ValidMemSafety && !abnormal)
       lost = untracked(inst, st);
     else
       return;
