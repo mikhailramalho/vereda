@@ -25,6 +25,8 @@ int pthread_barrier_init(pthread_barrier_t *barrier,
 }
 
 int pthread_barrier_wait(pthread_barrier_t *barrier) {
+  // No other thread can arrive, so a count above 1 ends the path; under
+  // termination that would hide a program blocked here forever.
   __VERIFIER_assume(barrier->__align == 1);
   return PTHREAD_BARRIER_SERIAL_THREAD;
 }
