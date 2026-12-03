@@ -1625,6 +1625,18 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
 }
 
 // Bits in memory order: byte i of the store is bits [8i+7, 8i].
+Term Memory::nonNull(Term p) {
+  Term c, x, y;
+  if (!t.choice(p, c, x, y))
+    return p;
+  if (t.isTrue(isNull(y)))
+    return nonNull(x);
+  if (t.isTrue(isNull(x)))
+    return nonNull(y);
+  Term a = nonNull(x), b = nonNull(y);
+  return a == x && b == y ? p : t.ite(c, a, b);
+}
+
 void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
   unsigned n = bits.width() / 8;
   if (std::optional<Key> k = key(p)) {
@@ -1646,6 +1658,7 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
 }
 
 void Memory::store(State &st, Term p, Term v, Type *ty) {
+  p = nonNull(p);
   // A vector of i1 is its bits, element i in bit i, stored as an integer of
   // its store size, as a bitcast to an integer has it.
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
@@ -1688,6 +1701,7 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
 }
 
 Term Memory::load(State &st, Term p, Type *ty) {
+  p = nonNull(p);
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
     Term v = load(st, p, IntegerType::get(ty->getContext(), storeBits(dl, ty)));
     return t.extract(v, vt->getNumElements() - 1, 0);
@@ -2926,6 +2940,7 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
 }
 
 std::vector<State::Cell> Memory::readBytes(State &st, Term p, uint64_t n) {
+  p = nonNull(p);
   uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
   std::vector<State::Cell> bytes;
   bytes.reserve(n);
@@ -2945,6 +2960,7 @@ std::vector<State::Cell> Memory::readBytes(State &st, Term p, uint64_t n) {
 }
 
 void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term len) {
+  p = nonNull(p);
   if (len) {
     std::vector<State::Cell> old = readBytes(st, p, bytes.size());
     for (uint64_t i = 0; i < bytes.size(); ++i) {

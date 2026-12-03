@@ -2,7 +2,8 @@
 // The memory model, not the null checks: some writes go through pointers that may be null.
 // A malloc result is ite(ok, object, null). After a null check the path
 // picks the object, so a size read through it is constant; without one,
-// writes reach both sides and read back the same.
+// writes and reads go to the object alone (through null they are undefined),
+// so they still agree.
 // EXPECT: ^Violated property:\n  file \S*mem_malloc_split\.c line 34 column 3 function main\n  __VERIFIER_assert\n  b\[3\] == 0$
 // EXPECT: ^VERIFICATION FAILED$
 extern void __VERIFIER_assert(int);
