@@ -350,6 +350,12 @@ private:
   // query untracked makes (havocCall gives up on large ones, #505).
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>>
   pointers(const State &st, bool integers = false, bool exact = false);
+  // The stores in arrays that newer ones wrote over: each at an index a
+  // store above it wrote on every path from the top, a join keeping the
+  // indices written on all its sides (#764). Up to MaxOverwritten indices
+  // are followed per path, so that joins copy little.
+  llvm::DenseSet<const void *> overwritten(const encode::Term &arrays);
+  static constexpr size_t MaxOverwritten = 1024;
   // Moves the known bytes of object into the arrays.
   void flush(State &st, uint64_t object);
   void flushObject(State &st, uint64_t object);
