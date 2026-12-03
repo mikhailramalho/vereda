@@ -20,8 +20,9 @@ enum class Property {
   UnreachCall, // a call to reach_error, whose body is not walked
   NoOverflow,  // a clang sanitizer check
   ValidFree,   // a free of a pointer no allocator returned, or already freed
-  // valid-memsafety, as far as Vereda checks it: an invalid free, a null
-  // dereference, a dereference of a freed object.
+  // valid-memsafety, as far as Vereda checks it: an invalid free, an invalid
+  // dereference, and, where the program ends as for valid-memcleanup, a live
+  // heap object no pointer points to (valid-memtrack).
   ValidMemSafety,
   // valid-memcleanup: a heap object not freed where the program ends, at
   // the entry function's return or at exit or _Exit.

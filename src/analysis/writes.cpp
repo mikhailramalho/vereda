@@ -26,6 +26,7 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "calloc" ||
          name == "free" || name.starts_with("__vereda_check_") ||
          name == "__vereda_uninitialised" || name == "__vereda_object_size" ||
+         name == "__vereda_library_held" ||
          name == "__ubsan_handle_divrem_overflow_abort" ||
          name == "__ubsan_handle_invalid_builtin_abort" ||
          name == "__ubsan_handle_float_cast_overflow_abort" || name.starts_with("llvm.lifetime") ||
