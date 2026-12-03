@@ -499,7 +499,7 @@ State Memory::initial() {
   SMTSortRef index = pointerSort();
   std::string n = std::to_string(fresh++);
   State st{t.symbol("memory#" + n, s.mkArraySort(index, s.mkBVSort(8))),
-           t.constArray(index, t.bv(GarbageProvenance, ObjBits))};
+           t.constArray(index, t.bv(trackGarbage ? GarbageProvenance : IntProvenance, ObjBits))};
   if (trackInit)
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
@@ -1181,7 +1181,9 @@ void Memory::own(State &st, Term p, unsigned bits) {
   std::string n = std::to_string(o) + "#" + std::to_string(fresh++);
   State::Cell initial{t.symbol("object#" + n, s.mkArraySort(offsets, s.mkBVSort(bits))),
                       shift ? t.bv(IntProvenance, ObjBits)
-                            : t.constArray(offsets, t.bv(GarbageProvenance, ObjBits))};
+                            : t.constArray(offsets, t.bv(trackGarbage ? GarbageProvenance
+                                                                      : IntProvenance,
+                                                         ObjBits))};
   owned[o] = initial;
   st.separate.set({o, 0}, initial);
 }
@@ -1749,7 +1751,8 @@ Term Memory::load(State &st, Term p, Type *ty) {
       }
       // Bytes nothing wrote, of a heap or stack object: a pointer of them
       // that is not null points to no object. Elsewhere they are an integer's.
-      Term garbageId = t.bv(GarbageProvenance, ObjBits), wild = t.eq(obj, garbageId);
+      Term garbageId = t.bv(GarbageProvenance, ObjBits),
+           wild = trackGarbage ? t.eq(obj, garbageId) : t.boolean(false);
       if (!t.isFalse(wild)) {
         Term own = t.boolean(false), at = object(p);
         for (uint64_t o : candidates(p))

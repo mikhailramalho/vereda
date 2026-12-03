@@ -218,6 +218,7 @@ public:
     for (Function &fn : m)
       if (Term p = mem.globalIfAny(&fn))
         nameObject(p, {fn.getName().str(), nullptr, "", true});
+    mem.trackGarbage = counts(false) || opts.property == Property::ValidMemSafety;
     memory::State st = mem.initial();
     for (const GlobalVariable &g : m.globals())
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
