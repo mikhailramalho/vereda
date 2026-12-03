@@ -2195,7 +2195,10 @@ private:
     // one is an ordinary call, except reach_error under unreach-call, above.
     if (name == "__VERIFIER_nondet_memory") {
       Term p = enc.value(c.getArgOperand(0)), len = enc.value(c.getArgOperand(1));
-      if (std::optional<uint64_t> n = single(len, guard)) {
+      std::optional<uint64_t> n = single(len, guard);
+      if (t.isFalse(guard))
+        return guard;
+      if (n) {
         if (*n)
           writes(c, guard, p);
         mem.havoc(st, p, *n);
@@ -2565,6 +2568,8 @@ private:
       storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
       if (!n && (cv.conv == 's' || cv.conv == '['))
         n = single(t.sub(mem.size(mem.object(p)), mem.offset(p)), guard);
+      if (t.isFalse(guard))
+        return guard;
       memory::State written = st;
       mem.havoc(written, p, n);
       st = mem.ite(done, written, st);
@@ -3087,12 +3092,15 @@ private:
   // The one value v takes where guard holds (0 if it holds nowhere), which
   // the solver checks unless folding terms as they are built, the path's
   // bounds or a guard already found infeasible settle it. None when v may
-  // take several.
-  std::optional<uint64_t> single(Term v, Term guard) {
+  // take several. A proven-infeasible path also clears guard so its caller
+  // stops walking instead of treating the result as a reachable zero size.
+  std::optional<uint64_t> single(Term v, Term &guard) {
     if (const APInt *c = t.constant(v))
       return c->getLimitedValue();
-    if (unsatGuards.contains(guard.id()))
+    if (unsatGuards.contains(guard.id())) {
+      guard = t.boolean(false);
       return 0; // the path is infeasible
+    }
     auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
     if (std::optional<encode::Terms::Range> r = t.range(v, known); r && r->lo == r->hi)
       return r->lo;
@@ -3101,6 +3109,7 @@ private:
     camada::CheckResult feasible = encode::checked(s, s.checkSatAssuming({t.solverTerm(guard)}));
     if (feasible == camada::CheckResult::UNSAT) {
       unsatGuards.insert(guard.id());
+      guard = t.boolean(false);
       return 0; // the path is infeasible
     }
     if (feasible != camada::CheckResult::SAT)
@@ -3118,7 +3127,7 @@ private:
   // Size operand of a memory function. A symbolic size is accepted when it
   // has one value on the path; one with several needs a loop or a
   // quantifier. Memory limits how many bytes go one at a time.
-  uint64_t constantSize(const Value *v, Term guard, StringRef what) {
+  uint64_t constantSize(const Value *v, Term &guard, StringRef what) {
     if (auto *ci = dyn_cast<ConstantInt>(v))
       return ci->getLimitedValue();
     std::optional<uint64_t> n = single(enc.value(v), guard);
@@ -3496,7 +3505,7 @@ private:
 
   // memcpy, memmove and memset, as intrinsics or library calls.
   // Returns false for any other function.
-  bool memoryFunction(CallBase &c, StringRef name, Term guard, memory::State &st) {
+  bool memoryFunction(CallBase &c, StringRef name, Term &guard, memory::State &st) {
     bool copy = name.starts_with("llvm.memcpy") || name.starts_with("llvm.memmove") ||
                 name == "memcpy" || name == "memmove";
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
@@ -3510,7 +3519,10 @@ private:
         lengthCheck(c, guard, len, {dst},
                     "dereference failure: memset length exceeds object bounds",
                     checks::Property::MemsetBounds);
-      if (std::optional<uint64_t> n = single(len, guard)) {
+      std::optional<uint64_t> n = single(len, guard);
+      if (t.isFalse(guard))
+        return true;
+      if (n) {
         if (*n)
           writes(c, guard, dst);
         if (copy)
