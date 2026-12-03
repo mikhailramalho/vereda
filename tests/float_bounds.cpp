@@ -63,7 +63,8 @@ int main() {
     check(t.lor(positive, arbitrary), cmp(CmpInst::FCMP_UNO, 0), -1);
     check(t.ite(arbitrary, positive, negative), cmp(CmpInst::FCMP_UNO, 0), 0);
     check(t.ite(arbitrary, positive, t.boolean(true)), cmp(CmpInst::FCMP_UNO, 0), -1);
-    Term deep = positive;
+    // Every arm keeps its guard, so absorption cannot shorten the chain.
+    Term deep = t.land(t.symbol("guard", (*solver)->mkBoolSort()), positive);
     for (unsigned i = 0; i < 40; ++i)
       deep = t.lor(t.land(t.symbol("guard" + std::to_string(i), (*solver)->mkBoolSort()), positive), deep);
     check(deep, cmp(CmpInst::FCMP_UNO, 0), -1); // bounded fallback
