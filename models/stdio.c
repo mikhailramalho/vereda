@@ -237,6 +237,16 @@ char *tempnam(const char *dir, const char *pfx) {
   return s;
 }
 
+// C17 7.21.5.2: fflush returns 0 or EOF. It writes nothing the program sees
+// but the buffer of an fmemopen or open_memstream stream, which the bodyless
+// fflush_unlocked writes as the other bodyless calls on such a stream do.
+// fflush(NULL) flushes those streams too, but writes nothing here.
+int fflush(FILE *s) {
+  if (s)
+    fflush_unlocked(s);
+  return __VERIFIER_nondet_int() ? EOF : 0;
+}
+
 // C17 7.21.5.1: fclose flushes the stream and closes it whether or not that
 // succeeds, so the object of an opened stream is freed and a second fclose
 // is a double free. The standard streams are no allocation and stay.

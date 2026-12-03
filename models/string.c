@@ -207,6 +207,63 @@ wchar_t *wcsdup(const wchar_t *s) {
   return memcpy(d, s, n);
 }
 
+// C17 7.29.4: the wide-character counterparts of the functions above. wchar_t
+// is signed on Linux, and the comparisons compare it as wchar_t.
+wchar_t *wmemchr(const wchar_t *s, wchar_t c, size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    if (s[i] == c)
+      return (wchar_t *)&s[i];
+  return NULL;
+}
+
+wchar_t *wmemset(wchar_t *s, wchar_t c, size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    s[i] = c;
+  return s;
+}
+
+int wmemcmp(const wchar_t *a, const wchar_t *b, size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    if (a[i] != b[i])
+      return a[i] < b[i] ? -1 : 1;
+  return 0;
+}
+
+wchar_t *wmemcpy(wchar_t *d, const wchar_t *s, size_t n) {
+  return (wchar_t *)memcpy(d, s, n * sizeof(wchar_t));
+}
+
+wchar_t *wmemmove(wchar_t *d, const wchar_t *s, size_t n) {
+  return (wchar_t *)memmove(d, s, n * sizeof(wchar_t));
+}
+
+wchar_t *wcschr(const wchar_t *s, wchar_t c) {
+  for (;; ++s) {
+    if (*s == c)
+      return (wchar_t *)s;
+    if (!*s)
+      return NULL;
+  }
+}
+
+// As strrchr, from one match to the next.
+wchar_t *wcsrchr(const wchar_t *s, wchar_t c) {
+  if (!c)
+    return wcschr(s, 0);
+  const wchar_t *last = NULL;
+  for (const wchar_t *p; (p = wcschr(s, c)); s = p + 1)
+    last = p;
+  return (wchar_t *)last;
+}
+
+int wcscmp(const wchar_t *a, const wchar_t *b) {
+  while (*a && *a == *b) {
+    ++a;
+    ++b;
+  }
+  return *a < *b ? -1 : *a > *b;
+}
+
 char *index(const char *s, int c) { return strchr(s, c); }
 
 char *rindex(const char *s, int c) { return strrchr(s, c); }

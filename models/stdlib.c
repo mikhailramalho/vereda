@@ -91,6 +91,17 @@ char *getcwd(char *buf, size_t size) {
 char *canonicalize_file_name(const char *path) { return realpath(path, NULL); }
 char *get_current_dir_name(void) { return getcwd(NULL, 0); }
 
+// C17 7.22.4.6: null or a string the library owns, in a static buffer: an
+// object on the heap would be left unfreed for valid-memcleanup.
+char *getenv(const char *name) {
+  static char value[128];
+  if (__VERIFIER_nondet_int())
+    return NULL;
+  __vereda_havoc(value);
+  value[__VERIFIER_nondet_ulong() % sizeof value] = 0;
+  return value;
+}
+
 // scandir (POSIX): reads n entries of dir, each into a new object, keeps
 // those filter accepts (all with a null filter) in a new array stored in
 // *namelist, sorted with compar where given, and frees the others; -1
