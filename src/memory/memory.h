@@ -266,6 +266,9 @@ public:
     encode::Term integer, nonHeap, offset, dead;
   };
   InvalidFree invalidFree(const State &st, encode::Term p);
+  // Where p was read from bytes of a heap or stack object that nothing
+  // wrote and is not null: dereferencing it is undefined.
+  encode::Term garbage(encode::Term p);
   // Where p points into a heap object the path freed (st.dead); false where
   // p is null, made from an integer, or into an object not from the heap.
   encode::Term freed(const State &st, encode::Term p);

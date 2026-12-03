@@ -517,7 +517,7 @@ private:
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -2397,8 +2397,9 @@ private:
     // A load or store through c's pointer argument follows (ir's
     // checkDereferences), or a memory operation of the length the third
     // says: where it is not 0, it must not be into the null object, which
-    // ir says it may be by the second argument, nor into a heap object the
-    // path already freed. The fourth picks the null check's wording.
+    // ir says it may be by the second argument, read from bytes nothing
+    // wrote (Memory::garbage), nor into a heap object the path already
+    // freed. The fourth picks the null check's wording.
     if (name == "__vereda_check_deref") {
       if (!counts(false) && opts.property != Property::ValidMemSafety)
         return guard;
@@ -2413,6 +2414,7 @@ private:
                       ? t.land(touched, mem.equal(p, mem.null()))
                       : t.boolean(false);
       Term freed = t.land(touched, mem.freed(st, p));
+      Term invalid = t.land(touched, mem.garbage(p));
       // In a model, at the program's call to it.
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       Term holds = t.boolean(true);
@@ -2425,6 +2427,11 @@ private:
         assertion(at, t.land(guard, freed), "dereference failure: invalidated dynamic object",
                   "", &freedCheck[kind], checks::Property::UseAfterFree);
         holds = t.land(holds, t.lnot(freed));
+      }
+      if (!t.isFalse(invalid)) {
+        assertion(at, t.land(guard, invalid), "dereference failure: invalid pointer", "",
+                  &invalidCheck[kind], checks::Property::InvalidPointer);
+        holds = t.land(holds, t.lnot(invalid));
       }
       if (opts.multiProperty || t.isTrue(holds)) // goes on past a failure, as an assertion does
         return guard;
@@ -3035,9 +3042,9 @@ private:
 
   // The checks of a store of n bytes through p where guard holds, for one
   // a bodyless call makes (printf's %n, scanf's conversions): those ir's
-  // checkDereferences puts before a store, that p is not null nor into a
-  // freed object, as __vereda_check_deref makes them, then accessChecks'
-  // and writes'. Like accessChecks, it prunes nothing.
+  // checkDereferences puts before a store, that p is not null, garbage
+  // (Memory::garbage) nor into a freed object, as __vereda_check_deref
+  // makes them, then accessChecks' and writes'. Like accessChecks, it prunes nothing.
   void storeChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
                    const memory::State &st) {
     writes(inst, guard, p);
@@ -3051,6 +3058,10 @@ private:
     if (!t.isFalse(freed))
       assertion(inst, freed, "dereference failure: invalidated dynamic object", "",
                 &freedCheck[0], checks::Property::UseAfterFree);
+    Term invalid = t.land(guard, mem.garbage(p));
+    if (!t.isFalse(invalid))
+      assertion(inst, invalid, "dereference failure: invalid pointer", "", &invalidCheck[0],
+                checks::Property::InvalidPointer);
     accessChecks(inst, guard, p, Type::getIntNTy(inst.getContext(), 8 * n), st);
   }
 

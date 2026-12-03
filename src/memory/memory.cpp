@@ -20,6 +20,10 @@ namespace vereda::memory {
 
 static const unsigned ObjBits = 32;
 static const int64_t IntProvenance = -1; // a byte that holds no pointer
+// A byte nothing wrote. Read from a heap or stack object, a pointer made of
+// it points into this pseudo-object unless it is null: dereferencing it is
+// undefined (Memory::garbage). Elsewhere it reads as an integer's.
+static const int64_t GarbageProvenance = -2;
 
 static unsigned storeBits(const DataLayout &dl, Type *ty) {
   return 8 * dl.getTypeStoreSize(ty).getFixedValue();
@@ -495,7 +499,7 @@ State Memory::initial() {
   SMTSortRef index = pointerSort();
   std::string n = std::to_string(fresh++);
   State st{t.symbol("memory#" + n, s.mkArraySort(index, s.mkBVSort(8))),
-           t.constArray(index, t.bv(IntProvenance, ObjBits))};
+           t.constArray(index, t.bv(GarbageProvenance, ObjBits))};
   if (trackInit)
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
@@ -520,6 +524,10 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
   // nonHeap too.
   r.offset = t.land(t.lnot(t.eq(obj, t.bv(0, ObjBits))), t.lnot(atStart));
   return r;
+}
+
+Term Memory::garbage(Term p) {
+  return t.eq(object(p), t.bv(GarbageProvenance, ObjBits));
 }
 
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
@@ -1171,9 +1179,9 @@ void Memory::own(State &st, Term p, unsigned bits) {
     shifts[o] = shift;
   SMTSortRef offsets = s.mkBVSort(ptrBits - shift);
   std::string n = std::to_string(o) + "#" + std::to_string(fresh++);
-  Term prov = t.bv(IntProvenance, ObjBits);
   State::Cell initial{t.symbol("object#" + n, s.mkArraySort(offsets, s.mkBVSort(bits))),
-                      shift ? prov : t.constArray(offsets, prov)};
+                      shift ? t.bv(IntProvenance, ObjBits)
+                            : t.constArray(offsets, t.bv(GarbageProvenance, ObjBits))};
   owned[o] = initial;
   st.separate.set({o, 0}, initial);
 }
@@ -1739,22 +1747,31 @@ Term Memory::load(State &st, Term p, Type *ty) {
           });
         }
       }
+      // Bytes nothing wrote, of a heap or stack object: a pointer of them
+      // that is not null points to no object. Elsewhere they are an integer's.
+      Term garbageId = t.bv(GarbageProvenance, ObjBits), wild = t.eq(obj, garbageId);
+      if (!t.isFalse(wild)) {
+        Term own = t.boolean(false), at = object(p);
+        for (uint64_t o : candidates(p))
+          if (o && o < objects.size() && objects[o].kind != Kind::Static)
+            own = t.lor(own, t.eq(at, t.bv(o, ObjBits)));
+        obj = t.ite(wild, t.bv(IntProvenance, ObjBits), obj);
+        wild = t.land(wild, t.land(own, t.lnot(t.eq(bits, t.bv(0, ptrBits)))));
+      }
       // Bytes of an integer, among them a pointer made from one (see store),
       // which an object allocated since may now cover: the address is
       // converted now, as a fresh conversion would be (#75).
       Term isInt = t.eq(obj, t.bv(IntProvenance, ObjBits));
-      if (t.isTrue(isInt))
-        return fromAddress(bits);
-      Term r = t.isFalse(isInt)
-                   ? ptr(obj, t.sub(bits, base(obj)))
-                   : t.ite(isInt, fromAddress(bits), ptr(obj, t.sub(bits, base(obj))));
+      Term r = t.isTrue(isInt)  ? fromAddress(bits)
+               : t.isFalse(isInt) ? ptr(obj, t.sub(bits, base(obj)))
+                                  : t.ite(isInt, fromAddress(bits), ptr(obj, t.sub(bits, base(obj))));
       // r == null() iff bits == 0 and (isInt || obj == 0): avoids both
       // fromAddress(bits) and select(bases, obj), while still distinguishing
       // a wild out-of-bounds pointer (obj != 0, bits == 0) from null.
-      if (!t.constant(r) && !nullEq.count(r.id()))
+      if (!t.isTrue(isInt) && !t.constant(r) && !nullEq.count(r.id()))
         nullEq[r.id()] = {r, t.land(t.eq(bits, t.bv(0, ptrBits)),
                                     t.lor(isInt, t.eq(obj, t.bv(0, ObjBits))))};
-      return r;
+      return t.isFalse(wild) ? r : t.ite(wild, ptr(garbageId, bits), r);
     }
     if (ty->isIntegerTy(1))
       return t.eq(t.extract(bits, 0, 0), t.bv(1, 1));
@@ -2444,7 +2461,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (!seen.insert(e.id()).second || (dest && source == dest && shared.count(e.id())))
             continue;
           if (Term f = t.filledWith(e)) {
-            if (f == intProv)
+            if (f == intProv || f == t.bv(GarbageProvenance, ObjBits)) // no pointer
               continue;
             if (!dest)
               throw Unsupported("memory whose provenance is not known");
