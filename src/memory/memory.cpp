@@ -1682,23 +1682,37 @@ Term Memory::load(State &st, Term p, Type *ty) {
       Term obj = first.prov;
       Term c, x, y;
       if (context && !t.isTrue(context) && t.projectedChoice(obj, c, x, y)) {
-        // A nullable pointer can choose integer provenance, then its allocation.
+        // Recover nullable pointers, preserving joins between different objects.
+        Term owner, chosen = obj;
+        auto leaf = [&](Term v) {
+          const APInt *id = t.constant(v);
+          if (!id)
+            return false;
+          if (id->isZero() || id->isAllOnes())
+            return true;
+          if (owner && owner != v)
+            return false;
+          owner = v;
+          return true;
+        };
         llvm::SmallDenseMap<const void *, int, 4> choices;
         for (unsigned n = 0; n < 2; ++n) {
-          if (!t.projectedChoice(obj, c, x, y))
+          if (!t.projectedChoice(chosen, c, x, y))
             break;
           int pick = side(c);
-          if (pick < 0)
+          if (pick < 0 || !leaf(pick ? y : x))
             break;
           choices[c.id()] = pick;
           choices[t.lnot(c).id()] = !pick;
-          obj = pick ? x : y;
+          chosen = pick ? x : y;
         }
-        if (obj != first.prov)
+        if (chosen != obj && leaf(chosen)) {
+          obj = chosen;
           bits = t.assuming(bits, {}, 32, [&](const Term &g) {
             auto it = choices.find(g.id());
             return it == choices.end() ? -1 : it->second;
           });
+        }
       }
       // Bytes of an integer, among them a pointer made from one (see store),
       // which an object allocated since may now cover: the address is
