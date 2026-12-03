@@ -2194,11 +2194,16 @@ private:
     // Bodyless verifier functions, as ESBMC treats them by default: a defined
     // one is an ordinary call, except reach_error under unreach-call, above.
     if (name == "__VERIFIER_nondet_memory") {
-      Term p = enc.value(c.getArgOperand(0));
-      uint64_t n = constantSize(c.getArgOperand(1), guard, name);
-      if (n)
-        writes(c, guard, p);
-      mem.havoc(st, p, n);
+      Term p = enc.value(c.getArgOperand(0)), len = enc.value(c.getArgOperand(1));
+      if (std::optional<uint64_t> n = single(len, guard)) {
+        if (*n)
+          writes(c, guard, p);
+        mem.havoc(st, p, *n);
+      } else { // as memset of a symbolic length
+        len = enc.resize(len, mem.pointerBits(), false);
+        writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), p);
+        mem.havoc(st, p, len, rangeBound(len, guard, {p}));
+      }
       return guard;
     }
     if (name.starts_with("__VERIFIER_nondet_")) {
