@@ -1915,6 +1915,10 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
     if (n && n->op == Op::Ite) {
       --steps;
       Ref guard = n->a, a = n->b, b = n->c;
+      // Memory joins leave expensive arithmetic in arrays. Rebuilding a byte
+      // choice under such a guard exposes that arithmetic at every read.
+      if (join == Join::Check && arithmetic(guard))
+        return {};
       if (join == Join::Check || join == Join::Rebuild) {
         Ref x = read(a, i, steps, join), y = x ? read(b, i, steps, join) : Ref();
         return !y ? Ref() : join == Join::Check ? x : ite(guard, x, y);
