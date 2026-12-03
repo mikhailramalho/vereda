@@ -1624,19 +1624,30 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   return r;
 }
 
-// Bits in memory order: byte i of the store is bits [8i+7, 8i].
+// Once per term: the choices of a pointer's joins share their sides.
 Term Memory::nonNull(Term p) {
-  Term c, x, y;
-  if (!t.choice(p, c, x, y))
-    return p;
-  if (t.isTrue(isNull(y)))
-    return nonNull(x);
-  if (t.isTrue(isNull(x)))
-    return nonNull(y);
-  Term a = nonNull(x), b = nonNull(y);
-  return a == x && b == y ? p : t.ite(c, a, b);
+  llvm::DenseMap<const void *, Term> memo;
+  std::function<Term(Term)> go = [&](Term p) -> Term {
+    Term c, x, y;
+    if (!t.choice(p, c, x, y))
+      return p;
+    if (auto it = memo.find(p.id()); it != memo.end())
+      return it->second;
+    Term r;
+    if (t.isTrue(isNull(y)))
+      r = go(x);
+    else if (t.isTrue(isNull(x)))
+      r = go(y);
+    else if (Term a = go(x), b = go(y); a == x && b == y)
+      r = p;
+    else
+      r = t.ite(c, a, b);
+    return memo[p.id()] = r;
+  };
+  return go(p);
 }
 
+// Bits in memory order: byte i of the store is bits [8i+7, 8i].
 void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
   unsigned n = bits.width() / 8;
   if (std::optional<Key> k = key(p)) {
