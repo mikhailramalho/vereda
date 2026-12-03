@@ -325,6 +325,13 @@ private:
   void ensureLayout(uint64_t id);
   encode::Term base(encode::Term obj);
   encode::Term isNull(encode::Term p);
+  // p as a load or store through it sees it: an access through null is
+  // undefined (the dereference check reports it), so a choice with null
+  // gives its other side, and what a store wrote a load reads back. A store
+  // writing the null side's bytes of object 0 instead would make the memory
+  // outside the program hold the pointers stored, and so point to every
+  // object they may point to (#774).
+  encode::Term nonNull(encode::Term p);
   encode::Term isNullMemo(encode::Term p, llvm::DenseMap<const void *, encode::Term> &memo);
   encode::Term alignedMemo(encode::Term p, uint64_t align,
                            llvm::DenseMap<const void *, encode::Term> &memo);

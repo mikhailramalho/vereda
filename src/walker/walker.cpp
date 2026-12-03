@@ -1745,15 +1745,21 @@ private:
   }
 
   // Allocation-failure exits collect one state per loop iteration. These
-  // states are unused unless the selected property inspects memory at exit.
+  // states are unused unless the selected property inspects memory at exit:
+  // valid-memcleanup at each, valid-memsafety at exit and _Exit but not at
+  // abort (leaks).
   bool exitsWithoutMemory(const BasicBlock &bb) const {
-    if (opts.property == Property::ValidMemCleanup || opts.property == Property::ValidMemSafety ||
-        bb.size() != 2 || !isa<UnreachableInst>(bb.back()))
+    if (opts.property == Property::ValidMemCleanup || bb.size() != 2 ||
+        !isa<UnreachableInst>(bb.back()))
       return false;
     const auto *c = dyn_cast<CallInst>(&bb.front());
     const Function *f = c ? c->getCalledFunction() : nullptr;
-    return f && f->isDeclaration() &&
-           (f->getName() == "exit" || f->getName() == "_Exit" || f->getName() == "abort");
+    if (!f || !f->isDeclaration())
+      return false;
+    if (f->getName() == "abort")
+      return true;
+    return opts.property != Property::ValidMemSafety &&
+           (f->getName() == "exit" || f->getName() == "_Exit");
   }
 
   // Whether an allocation failing at c only exits: c's block tests its result
