@@ -1680,12 +1680,25 @@ Term Memory::load(State &st, Term p, Type *ty) {
     if (ty->isPointerTy()) {
       // The provenance of the first byte stands for the pointer.
       Term obj = first.prov;
-      if (context && !t.isTrue(context)) {
-        // Only pointer loads: settled choices otherwise obscure object identity.
-        auto truth = [this](const Term &c) { return side(c); };
-        obj = t.assuming(obj, {}, 32, truth);
+      Term c, x, y;
+      if (context && !t.isTrue(context) && t.projectedChoice(obj, c, x, y)) {
+        // A nullable pointer can choose integer provenance, then its allocation.
+        llvm::SmallDenseMap<const void *, int, 4> choices;
+        for (unsigned n = 0; n < 2; ++n) {
+          if (!t.projectedChoice(obj, c, x, y))
+            break;
+          int pick = side(c);
+          if (pick < 0)
+            break;
+          choices[c.id()] = pick;
+          choices[t.lnot(c).id()] = !pick;
+          obj = pick ? x : y;
+        }
         if (obj != first.prov)
-          bits = t.assuming(bits, {}, 32, truth);
+          bits = t.assuming(bits, {}, 32, [&](const Term &g) {
+            auto it = choices.find(g.id());
+            return it == choices.end() ? -1 : it->second;
+          });
       }
       // Bytes of an integer, among them a pointer made from one (see store),
       // which an object allocated since may now cover: the address is

@@ -59,6 +59,9 @@ int main() {
     check(nested, t.land(g, h));
     check(nested, t.land(g, t.lnot(h)));
     check(nested, t.lnot(g));
+    // Recovering g's object must not also reshape offsets chosen by h.
+    Term off = t.ite(h, t.bv(4, bits), t.bv(12, bits));
+    check(mem.advance(t.ite(g, a, b), off), t.land(g, h), mem.advance(a, off));
     // An exhausted traversal budget loses folding, never a possible value.
     Term deep = p, guard = t.boolean(true);
     for (unsigned i = 0; i < 40; ++i) {
