@@ -6,8 +6,8 @@ The block after `if (u && v)` is reached as `not u`, `u and not v` and
 `u and v`. `Terms::lor` joins them back to the parent guard through its
 if/else-if cascade, which peels `(x or (p and c)) or (p and not c)` down to
 `x or p`; for `if (p1 && ... && pn)` it peels the chain down to
-`not p1 or (p1 and p2)`... and then to `true`, as long as the first two arms are
-still `not u or (u and not v)`.
+`(not p1 or (p1 and not p2)) or (p1 and p2)` and then to `true`, as long as
+the first two arms are still `not u or (u and not v)`.
 
 #788's complement reduction rewrites `not u or (u and not v)` to
 `not u or not v` as soon as the second arm arrives, so the last step is
