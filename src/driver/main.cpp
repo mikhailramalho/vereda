@@ -20,6 +20,7 @@
 #include <llvm/Support/WithColor.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
@@ -140,6 +141,15 @@ static cl::opt<bool> unlimitedKSteps("unlimited-k-steps",
                                               "--dump-smt-only still stops at --max-k-step"));
 static cl::opt<unsigned> kStep("k-step", cl::desc("Raise the bound of incremental BMC by this"),
                                cl::init(1));
+static cl::opt<unsigned> kStepFrom("k-step-from",
+                                   cl::desc("Raise the bound of --incremental-bmc by 1 up to "
+                                            "this bound and by --k-step from it"),
+                                   cl::init(1));
+static cl::opt<unsigned> kStepFromTimeLimit(
+    "k-step-from-time-limit",
+    cl::desc("Solve each bound below --k-step-from that --k-step alone would skip for at most "
+             "this many seconds, and go on to the next bound past that (0: no limit)"),
+    cl::init(0));
 static cl::opt<bool> multiProperty("multi-property",
                                    cl::desc("Check every property instead of stopping at the "
                                             "first violation"));
@@ -265,7 +275,7 @@ static int finish(int code) {
 }
 
 // What bmc() returns under --incremental-bmc when a loop or recursion needs
-// a larger bound.
+// a larger bound, or the solve ran past its limit.
 static const int BoundTooSmall = -1;
 
 // Whether the sanitizer traps of a kind are checked: own, or both when
@@ -354,14 +364,15 @@ struct BMCState {
 // Walks fn with the given bound, solves and prints the verdict; returns the
 // exit code. Under --incremental-bmc, a failed unwinding or recursion
 // assertion is not a verdict but BoundTooSmall, with unwindsAt set to its
-// (checks.h); an unknown from the solver still ends the run, as in ESBMC.
+// (checks.h), and so is a solve that runs past a nonzero limit; any other
+// unknown from the solver still ends the run, as in ESBMC.
 // When releaseModule is non-null, the IR module is freed right after the walk,
 // before solving, whenever no further walk or bound can run, to keep peak
 // memory down.
 // retained keeps a resumable prefix and its solver alive between bounds.
 static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModuleInfo *witnessInfo,
                std::unique_ptr<Module> *releaseModule = nullptr, unsigned *unwindsAt = nullptr,
-               std::unique_ptr<BMCState> *retained = nullptr) {
+               std::unique_ptr<BMCState> *retained = nullptr, std::chrono::seconds limit = {}) {
   std::unique_ptr<BMCState> local;
   auto &state = retained ? *retained : local;
   bool checkUninit = ubUninitCheck && property == Property::All;
@@ -581,7 +592,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                    [&](const vereda::checks::Check &c,
                                        vereda::solver::Model &model) {
                                      onViolated(checks, trace, &c - checks.data(), model);
-                                   })
+                                   },
+                                   limit)
           : vereda::solver::decideNonIncremental(
                 terms, checks, multiProperty, incrementalBMC,
                 [&]() -> std::pair<vereda::encode::Terms *, const vereda::checks::Checks *> {
@@ -634,10 +646,20 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                       (&curTerms == &terms) ? trace : freshState->trace;
                   onViolated(curChecks, curTrace, idx, model);
                 },
-                initialSolverUsed);
+                initialSolverUsed, limit);
   if (!traced)
     solvingTime();
 
+  if (verdict.timedOut) {
+    outs() << "Bound " << bound << " passed over: no answer in " << limit.count() << " s\n";
+    if (initialSolverUsed) {
+      if (state->resumable())
+        terms.renew();
+      else
+        state.reset();
+    }
+    return BoundTooSmall;
+  }
   if (verdict.kind == vereda::solver::Verdict::Unknown)
     return finish(unknown(verdict.detail));
 
@@ -856,7 +878,8 @@ static int run(int argc, char **argv) {
   if (!incrementalBMC.getNumOccurrences())
     incrementalBMC = !noIncrementalBMC && !unwind.getNumOccurrences() && loopBounds.empty();
   if (!incrementalBMC) {
-    cl::Option *boundFlags[] = {&maxKStep, &unlimitedKSteps, &kStep};
+    cl::Option *boundFlags[] = {&maxKStep, &unlimitedKSteps, &kStep, &kStepFrom,
+                                &kStepFromTimeLimit};
     for (cl::Option *o : boundFlags)
       if (o->getNumOccurrences()) {
         errs() << argv[0] << ": --" << o->ArgStr
@@ -884,16 +907,31 @@ static int run(int argc, char **argv) {
   // but the bound at most doubles, so that a bug in an early iteration of a
   // long loop does not wait for a walk of all of it. The largest bound is
   // never skipped.
+  //
+  // Below --k-step-from the bound rises by 1. A bound this adds to those of
+  // --k-step finds a bug that needs it without the next bound's solve, which
+  // can be far slower, but its own solve can be the slow one: proving that
+  // bound 2 has no bug can take minutes where bound 3 finds one at once. So
+  // such a bound gets --k-step-from-time-limit, past which the run goes on
+  // to the next bound: a bug a bound finds, every larger bound finds too
+  // (docs/survey/2026-11-24-bound-2-with-a-time-limit.md). It does not count
+  // as the bound last walked, so the other bounds are those of --k-step.
   unsigned unwindsAt = 0, walked = 0;
   std::unique_ptr<BMCState> retained;
-  for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
-    if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
+  auto next = [](unsigned k) { return k + (k < kStepFrom ? 1 : kStep); };
+  for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k = next(k)) {
+    bool largest = !unlimitedKSteps && next(k) > maxKStep;
+    if (!largest && k < std::min(unwindsAt, 2 * walked))
       continue;
-    walked = k;
+    bool added = !largest && k < kStepFrom && (k - 1) % kStep != 0;
+    if (!added)
+      walked = k;
     // Extend the prefix stopped at the cut loop or recursive call when the walk
     // kept one (see walker::Incremental); otherwise start afresh.
     progress("Checking bound k = " + std::to_string(k));
-    if (int r = bmc(*fn, k, witnessInfoPtr, &*module, &unwindsAt, &retained); r != BoundTooSmall)
+    if (int r = bmc(*fn, k, witnessInfoPtr, &*module, &unwindsAt, &retained,
+                    std::chrono::seconds(added ? kStepFromTimeLimit : 0));
+        r != BoundTooSmall)
       return r;
   }
   if (dumpSMTOnly) {

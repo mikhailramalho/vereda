@@ -74,8 +74,11 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
-               function_ref<void(const checks::Check &, Model &)> violated) {
+               function_ref<void(const checks::Check &, Model &)> violated,
+               std::chrono::milliseconds limit) {
   camada::SMTSolver &s = t.solver();
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline = Clock::now() + limit;
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
   // a bug within the bound is reported even where a loop is not unwound.
   Verdict v;
@@ -133,8 +136,17 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
         groups[it->second].indices.push_back(i);
     }
 
+    auto applyLimit = [&]() {
+      if (limit.count()) {
+        // 0 lifts the limit: once a check fails, the others run to the end.
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+        s.setTimeout(v.check ? 0 : std::max<int64_t>(left.count(), 1));
+      }
+    };
+
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
+        applyLimit();
         switch (encode::checked(s, s.checkSatAssuming({g.expr}))) {
         case camada::CheckResult::SAT: {
           if (!all) {
@@ -161,6 +173,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
             v.kind = Verdict::Unknown;
             v.check = &checks[g.indices[0]];
             v.detail = "solver answered unknown: " + s.reasonUnknownDetail();
+            v.timedOut = limit.count() && s.reasonUnknown() == camada::UnknownReason::Timeout;
           }
           return true;
         }
@@ -191,6 +204,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
       exprs.reserve(groups.size());
       for (const Group &g : groups)
         exprs.push_back(g.expr);
+      applyLimit();
       switch (encode::checked(s, s.checkSatAssuming({disjunction(s, exprs)}))) {
       case camada::CheckResult::UNSAT:
         for (const Group &g : groups)
@@ -228,6 +242,10 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
         break;
       }
       case camada::CheckResult::UNKNOWN:
+        if (!v.check && limit.count() && s.reasonUnknown() == camada::UnknownReason::Timeout)
+          return {Verdict::Unknown, &checks[groups[0].indices[0]],
+                  "solver answered unknown: " + s.reasonUnknownDetail(), std::move(v.status),
+                  true};
         if (checkIndividuallyPhase(groups))
           return v;
         groups.clear();
@@ -242,7 +260,9 @@ Verdict decideNonIncremental(
     encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
     function_ref<std::pair<encode::Terms *, const checks::Checks *>()> freshWalk,
     function_ref<void(encode::Terms &, const checks::Checks &, size_t, Model &)> violated,
-    bool &solverUsed) {
+    bool &solverUsed, std::chrono::milliseconds limit) {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline = Clock::now() + limit;
   Verdict v;
   v.status.assign(checks.size(), Status::NotChecked);
   solverUsed = false;
@@ -307,11 +327,12 @@ Verdict decideNonIncremental(
 
     // A violation already found stands; an unknown answer only leaves the
     // remaining checks unchecked, as in decide().
-    auto unknown = [&](size_t idx, std::string detail) {
+    auto unknown = [&](size_t idx, std::string detail, bool timedOut = false) {
       if (!v.check) {
         v.kind = Verdict::Unknown;
         v.check = &checks[idx];
         v.detail = std::move(detail);
+        v.timedOut = timedOut;
       }
       return v;
     };
@@ -349,6 +370,10 @@ Verdict decideNonIncremental(
       currentDirty = true;
       if (curT == &t)
         solverUsed = true;
+      if (limit.count()) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+        s.setTimeout(v.check ? 0 : std::max<int64_t>(left.count(), 1));
+      }
 
       switch (encode::checked(s, s.check())) {
       case camada::CheckResult::UNSAT:
@@ -357,6 +382,8 @@ Verdict decideNonIncremental(
         pending.clear();
         break;
       case camada::CheckResult::SAT: {
+        if (limit.count())
+          s.setTimeout(0);
         if (!all) {
           ArrayRef<Group> phase(groups);
           const Group *first = firstViolated(phase);
@@ -435,7 +462,8 @@ Verdict decideNonIncremental(
         break;
       }
       case camada::CheckResult::UNKNOWN:
-        return unknown(pending[0], "solver answered unknown: " + s.reasonUnknownDetail());
+        return unknown(pending[0], "solver answered unknown: " + s.reasonUnknownDetail(),
+                       limit.count() && s.reasonUnknown() == camada::UnknownReason::Timeout);
       }
     }
   }
