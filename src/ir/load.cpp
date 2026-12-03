@@ -2541,7 +2541,8 @@ static void markErrorLabels(Module &m, StringRef label) {
 // which names globals without a use; and no call in the entry function
 // returns twice. The initial value is stored at the entry. Runs after
 // linkModels, so that a model using a global of the same name still shares it.
-static bool promoteEntryGlobals(Module &m, StringRef entry) {
+// With memtrack, a pointer stays global (load.h).
+static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
   Function *f = m.getFunction(entry);
   if (!f || f->isDeclaration() || !f->use_empty() || !m.getModuleInlineAsm().empty())
     return false;
@@ -2565,7 +2566,7 @@ static bool promoteEntryGlobals(Module &m, StringRef entry) {
     if (g.hasInitializer() && !g.isConstant() && !g.isThreadLocal() &&
         !g.isExternallyInitialized() && !g.hasSection() &&
         (g.hasLocalLinkage() || g.hasExternalLinkage()) &&
-        (ty->isIntegerTy() || ty->isPointerTy() || ty->isFloatingPointTy()) &&
+        (ty->isIntegerTy() || (ty->isPointerTy() && !memtrack) || ty->isFloatingPointTy()) &&
         llvm::all_of(g.users(), [&](User *u) { return plainUse(u, g); }))
       promoted.push_back(&g);
   }
@@ -2604,7 +2605,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
-                                       const std::set<std::string> &uncheckedSanitizers) {
+                                       const std::set<std::string> &uncheckedSanitizers,
+                                       bool memtrack) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -2692,16 +2694,17 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck))
     return std::move(e);
-  if (promoteEntryGlobals(*module, entry))
+  if (promoteEntryGlobals(*module, entry, memtrack))
     if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))
       return std::move(e);
-  // Intercepted assertion failures and the object-size query retain no
-  // pointer or address. Annotate them before function-attrs so callers do
+  // Intercepted assertion failures, the object-size query and the stream
+  // marker retain no pointer or address. Annotate them before function-attrs so callers do
   // not appear to expose their string objects.
   for (Function &af : *module) {
     if (!af.isDeclaration() ||
         !(isAssertFail(af.getName(), af.arg_size()) ||
-          (af.getName() == "__vereda_object_size" && af.arg_size() == 1)))
+          ((af.getName() == "__vereda_object_size" || af.getName() == "__vereda_library_held") &&
+           af.arg_size() == 1)))
       continue;
     Attribute noCap = Attribute::getWithCaptureInfo(module->getContext(), CaptureInfo::none());
     for (Argument &arg : af.args())

@@ -548,6 +548,12 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   return t.land(real, t.lnot(fits));
 }
 
+void Memory::setLibraryHeld(Term p) {
+  for (uint64_t o : candidates(p))
+    if (o < objects.size() && objects[o].kind == Kind::Heap)
+      objects[o].libraryHeld = true;
+}
+
 void Memory::setScalar(Term p) {
   if (const APInt *id = t.constant(object(p)); id && id->ult(objects.size()))
     objects[id->getZExtValue()].scalar = true;
@@ -578,6 +584,46 @@ Term Memory::leaked(const State &st) {
   for (uint64_t o = 1; o < objects.size(); ++o)
     if (objects[o].kind == Kind::Heap)
       any = t.lor(any, t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits)))));
+  return any;
+}
+
+Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) {
+  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
+  try {
+    to = pointers(st, true);
+  } catch (const Unsupported &) {
+    return t.boolean(false);
+  }
+  auto live = [&](uint64_t o) {
+    return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
+  };
+  llvm::DenseMap<uint64_t, Term> held; // heap object -> where something points to it
+  auto hold = [&](uint64_t x, const Term &where) {
+    auto [it, inserted] = held.try_emplace(x, where);
+    if (!inserted)
+      it->second = t.lor(it->second, where);
+  };
+  for (const auto &[o, xs] : to) {
+    Kind kind = o < objects.size() ? objects[o].kind : Kind::Static;
+    if (kind == Kind::Stack && !stack)
+      continue;
+    Term in = kind == Kind::Heap ? live(o) : t.boolean(true);
+    for (const auto &[x, cond] : xs)
+      if (x != o && objects[x].kind == Kind::Heap)
+        hold(x, t.land(in, cond));
+  }
+  for (const Term &r : roots)
+    for (uint64_t x : candidates(r))
+      if (x < objects.size() && objects[x].kind == Kind::Heap)
+        hold(x, t.eq(object(r), t.bv(x, ObjBits)));
+  Term any = t.boolean(false);
+  for (uint64_t o = 1; o < objects.size(); ++o)
+    if (objects[o].kind == Kind::Heap && !objects[o].libraryHeld) {
+      Term lost = live(o);
+      if (Term where = held.lookup(o))
+        lost = t.land(lost, t.lnot(where));
+      any = t.lor(any, lost);
+    }
   return any;
 }
 
@@ -2032,7 +2078,7 @@ std::vector<std::pair<const GlobalVariable *, Term>> Memory::readOnly(Term p) {
 
 // Each choice once: the choices that joins share make a DAG, which a walk
 // as a tree would visit exponentially often (#509).
-Term Memory::into(Term obj, uint64_t o) {
+Term Memory::into(Term obj, uint64_t o, bool integers) {
   llvm::DenseMap<const void *, Term> memo;
   std::function<Term(Term)> walk = [&](Term e) {
     Term c, x, y;
@@ -2040,7 +2086,7 @@ Term Memory::into(Term obj, uint64_t o) {
     if (e.width() != ObjBits && !t.choice(e, c, x, y))
       e = object(e);
     if (fromInteger.count(e.id()))
-      return t.boolean(false);
+      return integers ? t.eq(e, t.bv(o, ObjBits)) : t.boolean(false);
     if (!t.projectedChoice(e, c, x, y))
       return t.eq(e, t.bv(o, ObjBits));
     if (Term r = memo.lookup(e.id()))
@@ -2211,7 +2257,8 @@ void Memory::havocObject(State &st, uint64_t o, Term prov) {
                            shift ? t.bv(IntProvenance, ObjBits) : t.constArray(index, prov)});
 }
 
-llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st) {
+llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
+                                                                         bool integers) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   Term intProv = t.bv(IntProvenance, ObjBits);
   // A pointer read from memory may point to every exposed object, which
@@ -2234,7 +2281,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     auto [it, inserted] = targets.try_emplace(prov.id());
     auto &[xs, read] = it->second;
     if (inserted)
-      for (uint64_t x : candidates(prov, false, &read))
+      for (uint64_t x : candidates(prov, integers, &read))
         if (x && x < objects.size()) // not null, nor an integer's
           xs.push_back(x);
     // Where a byte of prov points to x, while that stays small: a larger
@@ -2245,7 +2292,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       if (auto owner = fieldOwners.find(o); owner != fieldOwners.end())
         o = owner->second;
       for (uint64_t x : xs)
-        edge(o, x, small ? into(prov, x) : t.boolean(true));
+        edge(o, x, small ? into(prov, x, integers) : t.boolean(true));
       if (read && !exposed.empty() && holdsRead.insert(o).second)
         for (uint64_t x : exposed)
           edge(o, x, t.boolean(true));

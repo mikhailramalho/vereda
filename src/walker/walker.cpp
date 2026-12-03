@@ -2371,6 +2371,10 @@ private:
     }
     if (name == "__vereda_uninitialised") // keeps LLVM from folding reads of the local
       return guard;
+    if (name == "__vereda_library_held") { // for the stdio models: an open stream
+      mem.setLibraryHeld(enc.value(c.getArgOperand(0)));
+      return guard;
+    }
     if (name == "__vereda_havoc") { // for the models: the object p points into is unknown
       writes(c, guard, enc.value(c.getArgOperand(0)));
       mem.havoc(st, enc.value(c.getArgOperand(0)));
@@ -2951,18 +2955,68 @@ private:
     accessChecks(inst, guard, p, Type::getIntNTy(inst.getContext(), 8 * n), st);
   }
 
-  // valid-memcleanup, as ESBMC's forgotten-memory check: where the program
-  // ends at inst, every heap object the path allocated is freed, reachable
-  // or not.
+  // As ESBMC's forgotten-memory check, where the program ends at inst:
+  // under valid-memcleanup, every heap object the path allocated is freed,
+  // reachable or not; under valid-memsafety (valid-memtrack), every live one
+  // is still pointed to (Memory::untracked). At the entry function's return
+  // every frame is gone, so only globals and the heap hold pointers; at exit
+  // the frames' locals and registers do too.
   void leaks(const Instruction &inst, Term guard, const memory::State &st) {
-    if (opts.property != Property::ValidMemCleanup)
+    Term lost;
+    if (opts.property == Property::ValidMemCleanup)
+      lost = mem.leaked(st);
+    else if (opts.property == Property::ValidMemSafety)
+      lost = untracked(inst, st);
+    else
       return;
-    Term violated = t.land(guard, mem.leaked(st));
+    Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     assertion(at, violated, "dereference failure: forgotten memory", "", &leakCheck,
               checks::Property::MemoryLeak);
+  }
+
+  // Memory::untracked where the program ends at inst. At a call (exit), the
+  // pointers the active frames hold in registers are roots: the values bound
+  // to their arguments and instructions, stale ones too, which only keeps
+  // more objects tracked. A frame of a function entered twice (recursion)
+  // has its values elsewhere, and a value with pointers inside an aggregate
+  // is not read: then nothing is checked.
+  Term untracked(const Instruction &inst, const memory::State &st) {
+    if (!isa<CallBase>(inst))
+      return mem.untracked(st, false, {});
+    std::vector<Term> roots;
+    SmallPtrSet<const Function *, 8> seen;
+    for (const Function *f : stack) {
+      if (!seen.insert(f).second)
+        return t.boolean(false);
+      auto add = [&](const Value &v) {
+        if (!v.getType()->isPointerTy())
+          return !hasPointer(v.getType());
+        if (Term p = enc.bound(&v))
+          roots.push_back(p);
+        return true;
+      };
+      for (const Argument &a : f->args())
+        if (!add(a))
+          return t.boolean(false);
+      for (const Instruction &i : instructions(*f))
+        if (!add(i))
+          return t.boolean(false);
+    }
+    return mem.untracked(st, true, roots);
+  }
+
+  static bool hasPointer(Type *ty) {
+    SmallVector<Type *, 4> work{ty};
+    while (!work.empty()) {
+      Type *e = work.pop_back_val();
+      if (e->isPointerTy())
+        return true;
+      work.append(e->subtype_begin(), e->subtype_end());
+    }
+    return false;
   }
 
   using ClaimKey = std::pair<const void *, const void *>;
