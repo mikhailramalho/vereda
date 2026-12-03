@@ -1,4 +1,5 @@
-// Models of glibc internals and small <time.h> and <errno.h> functions.
+// Models of glibc internals and small <time.h>, <errno.h> and
+// <arpa/inet.h> functions.
 //
 // glibc's <ctype.h> macros index the tables that __ctype_b_loc,
 // __ctype_tolower_loc and __ctype_toupper_loc point to with any value from
@@ -11,6 +12,7 @@
 // claim on a pointer known nonnull; an empty __nonnull, which glibc lets a
 // file define, keeps the claim.
 #define __nonnull(params)
+#include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -263,3 +265,16 @@ char *ctime_r(const time_t *timer, char *buf) {
 }
 
 char *ctime(const time_t *timer) { return ctime_r(timer, asctime_buf); }
+
+// POSIX ntohl, ntohs, htonl and htons: byte order is big-endian on the
+// network and little-endian on Vereda's targets, so each swaps the bytes.
+// Without a body each call returned its own nondet value, and two calls on
+// the same value disagreed (#756). glibc may define them as macros.
+#undef ntohl
+#undef ntohs
+#undef htonl
+#undef htons
+uint32_t ntohl(uint32_t x) { return __builtin_bswap32(x); }
+uint16_t ntohs(uint16_t x) { return __builtin_bswap16(x); }
+uint32_t htonl(uint32_t x) { return __builtin_bswap32(x); }
+uint16_t htons(uint16_t x) { return __builtin_bswap16(x); }
