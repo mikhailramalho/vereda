@@ -1,7 +1,7 @@
 // RUN: --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^FALSE_MEMTRACK$
-// valid-memtrack (#32): the head of a list is lost; the node after it is
-// still pointed to by the head, so only the head is reported.
+// valid-memtrack (#32): the head of a list is lost, and with it the node
+// after it, which only the lost head points to (#764).
 #include <stdlib.h>
 struct node {
   struct node *next;
