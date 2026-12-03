@@ -2291,6 +2291,59 @@ void Memory::havocObject(State &st, uint64_t o, Term prov) {
                            shift ? t.bv(IntProvenance, ObjBits) : t.constArray(index, prov)});
 }
 
+llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {
+  // The stores and choices below arrays, with how many of them lead to each.
+  llvm::DenseMap<const void *, unsigned> parents;
+  std::vector<Term> work{arrays};
+  llvm::DenseSet<const void *> seen{arrays.id()};
+  auto children = [&](const Term &e, llvm::SmallVectorImpl<Term> &out) {
+    Term c, a, i, v;
+    if (t.stored(e, a, i, v))
+      out.push_back(a);
+    else if (t.choice(e, c, a, v))
+      out.append({a, v});
+  };
+  while (!work.empty()) {
+    llvm::SmallVector<Term, 2> next;
+    children(work.back(), next);
+    work.pop_back();
+    for (const Term &n : next) {
+      ++parents[n.id()];
+      if (seen.insert(n.id()).second)
+        work.push_back(n);
+    }
+  }
+  llvm::DenseSet<const void *> replaced;
+  llvm::DenseMap<const void *, llvm::DenseSet<const void *>> written{{arrays.id(), {}}};
+  auto meet = [&](const Term &n, llvm::DenseSet<const void *> w) {
+    auto [it, first] = written.try_emplace(n.id(), std::move(w));
+    if (!first)
+      for (const void *i : llvm::make_early_inc_range(it->second))
+        if (!w.count(i))
+          it->second.erase(i);
+    if (--parents[n.id()] == 0)
+      work.push_back(n);
+  };
+  work.push_back(arrays);
+  while (!work.empty()) {
+    Term e = work.back(), c, a, i, v;
+    work.pop_back();
+    llvm::DenseSet<const void *> w = std::move(written[e.id()]);
+    written.erase(e.id());
+    if (t.stored(e, a, i, v)) {
+      if (w.count(i.id()))
+        replaced.insert(e.id());
+      else if (w.size() < MaxOverwritten)
+        w.insert(i.id());
+      meet(a, std::move(w));
+    } else if (t.choice(e, c, a, v)) {
+      meet(a, w);
+      meet(v, std::move(w));
+    }
+  }
+  return replaced;
+}
+
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
                                                                          bool integers,
                                                                          bool exact) {
@@ -2358,6 +2411,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       [&](const Term &arrays, std::optional<uint64_t> source, std::optional<uint64_t> dest,
           bool byOffset) {
         llvm::DenseSet<const void *> local, &seen = dest ? local : shared;
+        llvm::DenseSet<const void *> replaced = overwritten(arrays);
         std::vector<Term> work{arrays};
         while (!work.empty()) {
           Term e = work.back(), a, i, v, c;
@@ -2378,7 +2432,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             std::optional<Key> k = byOffset ? std::nullopt : key(i);
             if (const APInt *off = byOffset ? t.constant(i) : nullptr)
               k = Key{*dest, off->getZExtValue()};
-            if (v != intProv && !(k && st.known.find(*k))) {
+            if (v != intProv && !replaced.count(e.id()) && !(k && st.known.find(*k))) {
               if (byOffset) {
                 add(*dest, v);
               } else if (source && dest) {
