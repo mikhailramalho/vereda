@@ -2665,15 +2665,18 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         r = rebuild(*n, p, q, c);
     }
     break;
-  case Op::Not: r = lnot(go(a)); break;
-  case Op::And: {
-    Ref p = go(a);
-    r = isFalse(p) ? p : land(p, go(b));
+  case Op::Not:
+    if (Ref p = go(a); p != a)
+      r = lnot(p);
     break;
-  }
+  case Op::And:
   case Op::Or: {
     Ref p = go(a);
-    r = isTrue(p) ? p : lor(p, go(b));
+    if (n->op == Op::And ? isFalse(p) : isTrue(p)) {
+      r = p;
+    } else if (Ref q = go(b); p != a || q != b) {
+      r = n->op == Op::And ? land(p, q) : lor(p, q);
+    }
     break;
   }
   case Op::Ite: {
