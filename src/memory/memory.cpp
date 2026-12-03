@@ -590,16 +590,20 @@ Term Memory::leaked(const State &st) {
 Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
-    to = pointers(st, true);
+    to = pointers(st, true, true);
   } catch (const Unsupported &) {
     return t.boolean(false);
   }
   auto live = [&](uint64_t o) {
     return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
   };
-  llvm::DenseMap<uint64_t, Term> held; // heap object -> where something points to it
-  auto hold = [&](uint64_t x, const Term &where) {
-    auto [it, inserted] = held.try_emplace(x, where);
+  // Where something off the heap (a static object, a local when stack is
+  // set, a root) points to each heap object, and which heap objects may.
+  llvm::DenseMap<uint64_t, Term> rooted;
+  llvm::DenseMap<uint64_t, llvm::SmallVector<std::pair<uint64_t, Term>, 2>> from;
+  auto heap = [&](uint64_t x) { return x < objects.size() && objects[x].kind == Kind::Heap; };
+  auto root = [&](uint64_t x, const Term &where) {
+    auto [it, inserted] = rooted.try_emplace(x, where);
     if (!inserted)
       it->second = t.lor(it->second, where);
   };
@@ -607,22 +611,64 @@ Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) 
     Kind kind = o < objects.size() ? objects[o].kind : Kind::Static;
     if (kind == Kind::Stack && !stack)
       continue;
-    Term in = kind == Kind::Heap ? live(o) : t.boolean(true);
     for (const auto &[x, cond] : xs)
-      if (x != o && objects[x].kind == Kind::Heap)
-        hold(x, t.land(in, cond));
+      if (x != o && heap(x)) {
+        if (kind != Kind::Heap)
+          root(x, cond);
+        else if (objects[o].libraryHeld)
+          root(x, t.land(live(o), cond));
+        else
+          from[x].push_back({o, cond});
+      }
   }
   for (const Term &r : roots)
     for (uint64_t x : candidates(r))
-      if (x < objects.size() && objects[x].kind == Kind::Heap)
-        hold(x, t.eq(object(r), t.bv(x, ObjBits)));
+      if (heap(x))
+        root(x, t.eq(object(r), t.bv(x, ObjBits)));
+  // Where each heap object is reachable from a root: with heap objects
+  // pointing to others, the least fixpoint, so that a cycle or a chain of
+  // lost objects is lost too (#764). A fresh reach and rank per object
+  // with, for each object x,
+  //   rooted(x) or some reach(y) and live(y) and y points to x => reach(x),
+  //   reach(x) => rooted(x) or some reach(y) and ... and rank(y) < rank(x),
+  // hold exactly for the objects a chain from a root reaches.
+  llvm::DenseMap<uint64_t, Term> reach;
+  auto rootedAt = [&](uint64_t x) {
+    Term r = rooted.lookup(x);
+    return r ? r : t.boolean(false);
+  };
+  if (!from.empty()) {
+    llvm::SmallVector<uint64_t, 16> nodes;
+    for (const auto &[x, ys] : from) {
+      nodes.push_back(x);
+      for (const auto &[y, cond] : ys)
+        nodes.push_back(y);
+    }
+    llvm::sort(nodes);
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+    unsigned bits = std::max(1u, llvm::Log2_64_Ceil(nodes.size() + 1));
+    llvm::DenseMap<uint64_t, Term> rank;
+    for (uint64_t x : nodes) {
+      std::string n = std::to_string(fresh++);
+      reach[x] = t.symbol("reach#" + n, s.mkBoolSort());
+      rank[x] = t.symbol("rank#" + n, s.mkBVSort(bits));
+    }
+    for (uint64_t x : nodes) {
+      Term some = rootedAt(x), lower = some;
+      for (const auto &[y, cond] : from.lookup(x)) {
+        Term step = t.land(reach[y], t.land(live(y), cond));
+        some = t.lor(some, step);
+        lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
+      }
+      t.addConstraint(t.implies(some, reach[x]));
+      t.addConstraint(t.implies(reach[x], lower));
+    }
+  }
   Term any = t.boolean(false);
   for (uint64_t o = 1; o < objects.size(); ++o)
     if (objects[o].kind == Kind::Heap && !objects[o].libraryHeld) {
-      Term lost = live(o);
-      if (Term where = held.lookup(o))
-        lost = t.land(lost, t.lnot(where));
-      any = t.lor(any, lost);
+      Term where = reach.lookup(o);
+      any = t.lor(any, t.land(live(o), t.lnot(where ? where : rootedAt(o))));
     }
   return any;
 }
@@ -2270,8 +2316,62 @@ void Memory::havocObject(State &st, uint64_t o, Term prov) {
                            shift ? t.bv(IntProvenance, ObjBits) : t.constArray(index, prov)});
 }
 
+llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {
+  // The stores and choices below arrays, with how many of them lead to each.
+  llvm::DenseMap<const void *, unsigned> parents;
+  std::vector<Term> work{arrays};
+  llvm::DenseSet<const void *> seen{arrays.id()};
+  auto children = [&](const Term &e, llvm::SmallVectorImpl<Term> &out) {
+    Term c, a, i, v;
+    if (t.stored(e, a, i, v))
+      out.push_back(a);
+    else if (t.choice(e, c, a, v))
+      out.append({a, v});
+  };
+  while (!work.empty()) {
+    llvm::SmallVector<Term, 2> next;
+    children(work.back(), next);
+    work.pop_back();
+    for (const Term &n : next) {
+      ++parents[n.id()];
+      if (seen.insert(n.id()).second)
+        work.push_back(n);
+    }
+  }
+  llvm::DenseSet<const void *> replaced;
+  llvm::DenseMap<const void *, llvm::DenseSet<const void *>> written{{arrays.id(), {}}};
+  auto meet = [&](const Term &n, llvm::DenseSet<const void *> w) {
+    auto [it, first] = written.try_emplace(n.id(), std::move(w));
+    if (!first)
+      for (const void *i : llvm::make_early_inc_range(it->second))
+        if (!w.count(i))
+          it->second.erase(i);
+    if (--parents[n.id()] == 0)
+      work.push_back(n);
+  };
+  work.push_back(arrays);
+  while (!work.empty()) {
+    Term e = work.back(), c, a, i, v;
+    work.pop_back();
+    llvm::DenseSet<const void *> w = std::move(written[e.id()]);
+    written.erase(e.id());
+    if (t.stored(e, a, i, v)) {
+      if (w.count(i.id()))
+        replaced.insert(e.id());
+      else if (w.size() < MaxOverwritten)
+        w.insert(i.id());
+      meet(a, std::move(w));
+    } else if (t.choice(e, c, a, v)) {
+      meet(a, w);
+      meet(v, std::move(w));
+    }
+  }
+  return replaced;
+}
+
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
-                                                                         bool integers) {
+                                                                         bool integers,
+                                                                         bool exact) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   Term intProv = t.bv(IntProvenance, ObjBits);
   // A pointer read from memory may point to every exposed object, which
@@ -2290,7 +2390,10 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     if (!inserted)
       it->second = t.lor(it->second, cond);
   };
-  auto add = [&](llvm::ArrayRef<uint64_t> in, const Term &prov) {
+  // Exact, a store at index holds the pointer in o only where index points
+  // into o, and a pointer read from memory points to an exposed object only
+  // where its provenance is that object (#764).
+  auto add = [&](llvm::ArrayRef<uint64_t> in, const Term &prov, Term index = Term()) {
     auto [it, inserted] = targets.try_emplace(prov.id());
     auto &[xs, read] = it->second;
     if (inserted)
@@ -2300,13 +2403,18 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     // Where a byte of prov points to x, while that stays small: a larger
     // condition costs more to build and solve than the havoc it spares
     // (#505).
-    bool small = t.within(prov, MaxReachCondition);
+    bool small = exact || t.within(prov, MaxReachCondition);
+    bool guarded = exact && index && in.size() > 1;
     for (uint64_t o : in) {
+      Term lands = guarded ? into(index, o, integers) : t.boolean(true);
       if (auto owner = fieldOwners.find(o); owner != fieldOwners.end())
         o = owner->second;
       for (uint64_t x : xs)
-        edge(o, x, small ? into(prov, x, integers) : t.boolean(true));
-      if (read && !exposed.empty() && holdsRead.insert(o).second)
+        edge(o, x, t.land(lands, small ? into(prov, x, integers) : t.boolean(true)));
+      if (read && exact)
+        for (uint64_t x : exposed)
+          edge(o, x, t.land(lands, into(prov, x, integers)));
+      else if (read && !exposed.empty() && holdsRead.insert(o).second)
         for (uint64_t x : exposed)
           edge(o, x, t.boolean(true));
     }
@@ -2328,6 +2436,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       [&](const Term &arrays, std::optional<uint64_t> source, std::optional<uint64_t> dest,
           bool byOffset) {
         llvm::DenseSet<const void *> local, &seen = dest ? local : shared;
+        llvm::DenseSet<const void *> replaced = overwritten(arrays);
         std::vector<Term> work{arrays};
         while (!work.empty()) {
           Term e = work.back(), a, i, v, c;
@@ -2343,7 +2452,12 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             continue;
           }
           if (t.stored(e, a, i, v)) {
-            if (v != intProv) {
+            // A byte known at a constant key is newer than every store to
+            // it in the arrays: those stores no longer hold a pointer (#764).
+            std::optional<Key> k = byOffset ? std::nullopt : key(i);
+            if (const APInt *off = byOffset ? t.constant(i) : nullptr)
+              k = Key{*dest, off->getZExtValue()};
+            if (v != intProv && !replaced.count(e.id()) && !(k && st.known.find(*k))) {
               if (byOffset) {
                 add(*dest, v);
               } else if (source && dest) {
@@ -2351,7 +2465,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
                 if (llvm::is_contained(cs, *source))
                   add(*dest, v);
               } else {
-                add(candidates(i), v);
+                add(candidates(i), v, i);
               }
             }
             work.push_back(a);
