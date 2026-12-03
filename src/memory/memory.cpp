@@ -1680,6 +1680,13 @@ Term Memory::load(State &st, Term p, Type *ty) {
     if (ty->isPointerTy()) {
       // The provenance of the first byte stands for the pointer.
       Term obj = first.prov;
+      if (context && !t.isTrue(context)) {
+        // Only pointer loads: settled choices otherwise obscure object identity.
+        auto truth = [this](const Term &c) { return side(c); };
+        obj = t.assuming(obj, {}, 32, truth);
+        if (obj != first.prov)
+          bits = t.assuming(bits, {}, 32, truth);
+      }
       // Bytes of an integer, among them a pointer made from one (see store),
       // which an object allocated since may now cover: the address is
       // converted now, as a fresh conversion would be (#75).

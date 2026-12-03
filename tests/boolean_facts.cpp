@@ -20,6 +20,26 @@ int main() {
   Encoder enc(t, mem);
   auto boolean = (*solver)->mkBoolSort();
   Term p = t.symbol("p", boolean), q = t.symbol("q", boolean), r = t.symbol("r", boolean);
+  // Direct absorption is global, in either operand order. Compare with raw
+  // solver connectives so that the equivalence check cannot use the fold.
+  for (Term a : {p, t.lnot(p)}) {
+    for (Term b : {q, t.lnot(q)}) {
+      for (bool reverseOr : {false, true}) {
+        Term either = reverseOr ? t.lor(b, a) : t.lor(a, b);
+        for (bool reverseAnd : {false, true}) {
+          Term folded = reverseAnd ? t.land(a, either) : t.land(either, a);
+          assert(folded == a);
+          auto rawOr = (*solver)->mkOr(t.solverTerm(a), t.solverTerm(b));
+          auto rawAnd = (*solver)->mkAnd(rawOr, t.solverTerm(a));
+          assert((*solver)->checkSatAssuming({(*solver)->mkNot(
+                     (*solver)->mkEqual(rawAnd, t.solverTerm(folded)))}) ==
+                 camada::CheckResult::UNSAT);
+        }
+      }
+    }
+  }
+  assert(!t.isFalse(t.land(t.lor(p, q), t.lnot(p))));
+  assert(!t.isTrue(t.land(t.lor(p, q), r)));
   unsigned test = 0;
   auto check = [&](Term condition, Term expression, Term expected) {
     ++test;
