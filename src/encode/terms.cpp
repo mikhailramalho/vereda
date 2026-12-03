@@ -1484,6 +1484,21 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
       return lhs;
     if (andA && na->a == rhs)
       return rhs;
+    // (not u or not v) or (u and v) is true, in either pairing and order: the
+    // last arm of an if (u && v) join, once the first two have become
+    // not u or not v.
+    if (const Node *o = andB && na && na->op == Op::Or   ? na
+                        : andA && nb && nb->op == Op::Or ? nb
+                                                         : nullptr) {
+      const Node *n = o == na ? nb : na;
+      auto negated = [this](const Ref &c, const Ref &x) {
+        const Node *nc = node(c), *nx = node(x);
+        return (nc && nc->op == Op::Not && nc->a == x) || (nx && nx->op == Op::Not && nx->a == c);
+      };
+      if ((negated(o->a, n->a) && negated(o->b, n->b)) ||
+          (negated(o->a, n->b) && negated(o->b, n->a)))
+        return boolean(true);
+    }
     if (andA && andB && na->a == nb->a && lorDepth < MaxFoldDepth) {
       FoldGuard guard(lorDepth);
       return land(na->a, lor(na->b, nb->b));
