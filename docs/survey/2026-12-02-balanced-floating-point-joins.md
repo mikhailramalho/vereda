@@ -148,4 +148,4 @@ the full verification comparison: the completed ECA comparison above
 includes all 1,263 tasks, on the explicitly recorded ff96d76d baseline.
 
 
-Related work: #743.
+Follow-up issues: #743.
