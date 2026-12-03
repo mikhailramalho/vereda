@@ -590,7 +590,7 @@ Term Memory::leaked(const State &st) {
 Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
-    to = pointers(st, true);
+    to = pointers(st, true, true);
   } catch (const Unsupported &) {
     return t.boolean(false);
   }
@@ -2271,7 +2271,8 @@ void Memory::havocObject(State &st, uint64_t o, Term prov) {
 }
 
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
-                                                                         bool integers) {
+                                                                         bool integers,
+                                                                         bool exact) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   Term intProv = t.bv(IntProvenance, ObjBits);
   // A pointer read from memory may point to every exposed object, which
@@ -2290,7 +2291,10 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     if (!inserted)
       it->second = t.lor(it->second, cond);
   };
-  auto add = [&](llvm::ArrayRef<uint64_t> in, const Term &prov) {
+  // Exact, a store at index holds the pointer in o only where index points
+  // into o, and a pointer read from memory points to an exposed object only
+  // where its provenance is that object (#764).
+  auto add = [&](llvm::ArrayRef<uint64_t> in, const Term &prov, Term index = Term()) {
     auto [it, inserted] = targets.try_emplace(prov.id());
     auto &[xs, read] = it->second;
     if (inserted)
@@ -2300,13 +2304,18 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     // Where a byte of prov points to x, while that stays small: a larger
     // condition costs more to build and solve than the havoc it spares
     // (#505).
-    bool small = t.within(prov, MaxReachCondition);
+    bool small = exact || t.within(prov, MaxReachCondition);
+    bool guarded = exact && index && in.size() > 1;
     for (uint64_t o : in) {
+      Term lands = guarded ? into(index, o, integers) : t.boolean(true);
       if (auto owner = fieldOwners.find(o); owner != fieldOwners.end())
         o = owner->second;
       for (uint64_t x : xs)
-        edge(o, x, small ? into(prov, x, integers) : t.boolean(true));
-      if (read && !exposed.empty() && holdsRead.insert(o).second)
+        edge(o, x, t.land(lands, small ? into(prov, x, integers) : t.boolean(true)));
+      if (read && exact)
+        for (uint64_t x : exposed)
+          edge(o, x, t.land(lands, into(prov, x, integers)));
+      else if (read && !exposed.empty() && holdsRead.insert(o).second)
         for (uint64_t x : exposed)
           edge(o, x, t.boolean(true));
     }
@@ -2343,7 +2352,12 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             continue;
           }
           if (t.stored(e, a, i, v)) {
-            if (v != intProv) {
+            // A byte known at a constant key is newer than every store to
+            // it in the arrays: those stores no longer hold a pointer (#764).
+            std::optional<Key> k = byOffset ? std::nullopt : key(i);
+            if (const APInt *off = byOffset ? t.constant(i) : nullptr)
+              k = Key{*dest, off->getZExtValue()};
+            if (v != intProv && !(k && st.known.find(*k))) {
               if (byOffset) {
                 add(*dest, v);
               } else if (source && dest) {
@@ -2351,7 +2365,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
                 if (llvm::is_contained(cs, *source))
                   add(*dest, v);
               } else {
-                add(candidates(i), v);
+                add(candidates(i), v, i);
               }
             }
             work.push_back(a);

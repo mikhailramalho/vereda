@@ -346,8 +346,10 @@ private:
   // null it may point to, each with where it does: from its known bytes'
   // provenance and the stores in the arrays that hold its bytes. With
   // integers, a pointer made from an address points where its address is.
+  // With exact, each condition is kept whole, however large, for the one
+  // query untracked makes (havocCall gives up on large ones, #505).
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>>
-  pointers(const State &st, bool integers = false);
+  pointers(const State &st, bool integers = false, bool exact = false);
   // Moves the known bytes of object into the arrays.
   void flush(State &st, uint64_t object);
   void flushObject(State &st, uint64_t object);
