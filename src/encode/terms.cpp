@@ -2096,14 +2096,14 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::UDiv:
-    if (const APInt *c = constant(n.b); c && !c->isZero()) {
+    if (const APInt *c = constant(n.b); c && !c->isZero() && !c->isPowerOf2()) {
       uint64_t d = c->getZExtValue();
       a = get(n.a);
       r = a ? make(a->lo / d, a->hi / d, 1) : make(0, max / d, 1);
     }
     break;
   case Op::URem:
-    if (const APInt *c = constant(n.b); c && !c->isZero()) {
+    if (const APInt *c = constant(n.b); c && !c->isZero() && !c->isPowerOf2()) {
       uint64_t lim = c->getZExtValue() - 1;
       a = get(n.a);
       r = make(0, a ? std::min(a->hi, lim) : lim, 1);
@@ -2113,8 +2113,10 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     const APInt *ca = constant(n.a), *cb = constant(n.b);
     if (ca || cb) {
       uint64_t mask = (ca ? *ca : *cb).getZExtValue();
-      a = get(ca ? n.b : n.a);
-      r = make(0, a ? std::min(a->hi, mask) : mask, 1);
+      if (!(ca ? *ca : *cb).isMask()) {
+        a = get(ca ? n.b : n.a);
+        r = make(0, a ? std::min(a->hi, mask) : mask, 1);
+      }
     }
     break;
   }
