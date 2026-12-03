@@ -268,6 +268,14 @@ public:
   encode::Term freed(const State &st, encode::Term p);
   // Where some heap object that exists is not freed in st.
   encode::Term leaked(const State &st);
+  // Where some live heap object is no longer tracked (valid-memtrack): no
+  // pointer to it is held by a static object, another live heap object, a
+  // local when stack is set, or roots (the pointers in registers). The
+  // pointers pointers() finds over-approximate those memory holds, so this
+  // under-approximates the objects lost: one held only by other lost objects
+  // (a cycle, or a list behind a lost head) is not counted. False where
+  // pointers() cannot tell what memory holds.
+  encode::Term untracked(const State &st, bool stack, llvm::ArrayRef<encode::Term> roots);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets
@@ -284,6 +292,9 @@ public:
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
   // Marks the object p starts as a scalar, for outOfBounds.
   void setScalar(encode::Term p);
+  // Marks the heap objects p may point into as held by the C library (an
+  // open stream), which untracked never counts lost.
+  void setLibraryHeld(encode::Term p);
   // A pointer into the memory outside the program, for havoc.
   encode::Term outside() { return advance(null(), t.bv(1, ptrBits)); }
   static constexpr uint64_t MaxBytes = 1 << 20;
@@ -325,13 +336,15 @@ private:
   void havocWith(State &st, encode::Term p, std::optional<uint64_t> n,
                  encode::Term prov, bool constants);
   // Where obj, an object id or a pointer, is object o, but by an address
-  // converted to a pointer.
-  encode::Term into(encode::Term obj, uint64_t o);
+  // converted to a pointer, unless integers.
+  encode::Term into(encode::Term obj, uint64_t o, bool integers = false);
   void havocObject(State &st, uint64_t o, encode::Term prov);
   // For each object of st that may hold a pointer, the objects other than
   // null it may point to, each with where it does: from its known bytes'
-  // provenance and the stores in the arrays that hold its bytes.
-  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>> pointers(const State &st);
+  // provenance and the stores in the arrays that hold its bytes. With
+  // integers, a pointer made from an address points where its address is.
+  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>>
+  pointers(const State &st, bool integers = false);
   // Moves the known bytes of object into the arrays.
   void flush(State &st, uint64_t object);
   void flushObject(State &st, uint64_t object);
@@ -404,6 +417,8 @@ private:
     // ESBMC does; and never bounds-checked: a global declared without a
     // size, or one of the library models' own (their tables).
     bool scalar = false, unchecked = false;
+    // Kept by the C library (setLibraryHeld).
+    bool libraryHeld = false;
   };
 
   encode::Terms &t;

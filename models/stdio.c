@@ -26,6 +26,9 @@ void __vereda_havoc(void *p);
 size_t __vereda_object_size(const void *p);
 // A failed check: pclose of a stream popen did not open.
 void __vereda_pclose_not_popen(void);
+// The C library keeps a pointer to the stream p (glibc's list of open
+// streams), so valid-memtrack counts it tracked until it is closed.
+void __vereda_library_held(const void *p);
 
 // The standard streams are declared, not defined, so their contents are
 // unknown: zeroed ones would put their bytes in memory as stores that a
@@ -34,7 +37,12 @@ extern FILE __vereda_stdin, __vereda_stdout, __vereda_stderr;
 FILE *stdin = &__vereda_stdin, *stdout = &__vereda_stdout, *stderr = &__vereda_stderr;
 
 // Each stream opened is a new object, or null when opening fails.
-static FILE *stream(void) { return __VERIFIER_nondet_int() ? malloc(sizeof(FILE)) : NULL; }
+static FILE *stream(void) {
+  FILE *s = __VERIFIER_nondet_int() ? malloc(sizeof(FILE)) : NULL;
+  if (s)
+    __vereda_library_held(s);
+  return s;
+}
 FILE *fopen(const char *path, const char *mode) { return stream(); }
 FILE *fdopen(int fd, const char *mode) { return stream(); }
 FILE *tmpfile(void) { return stream(); }
@@ -42,7 +50,10 @@ FILE *tmpfile(void) { return stream(); }
 // apart from them: a stream's contents change at every bodyless call that
 // gets it, its size does not.
 FILE *popen(const char *command, const char *mode) {
-  return __VERIFIER_nondet_int() ? malloc(sizeof(FILE) + 1) : NULL;
+  FILE *s = __VERIFIER_nondet_int() ? malloc(sizeof(FILE) + 1) : NULL;
+  if (s)
+    __vereda_library_held(s);
+  return s;
 }
 FILE *freopen(const char *path, const char *mode, FILE *s) {
   return __VERIFIER_nondet_int() ? s : NULL;

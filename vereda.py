@@ -75,8 +75,9 @@ PROPERTIES = {
     "G ! call(reach_error())": ("unreach-call", []),
     "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
     "F end": ("termination", []),
-    # valid-memsafety's three checks: the binary answers FALSE_FREE or
-    # FALSE_DEREF, and TRUE for no violation (memtrack is not checked).
+    # valid-memsafety's three checks: the binary answers FALSE_FREE,
+    # FALSE_DEREF or FALSE_MEMTRACK, and TRUE for no violation. memtrack
+    # misses a lost object that only other lost objects point to (#32).
     frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
     "G valid-memcleanup": ("valid-memcleanup", []),
 }
