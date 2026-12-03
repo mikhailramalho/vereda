@@ -6,6 +6,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <cassert>
 #include <cstdio>
+#include <vector>
 
 using vereda::encode::Encoder;
 using vereda::encode::Term;
@@ -20,6 +21,83 @@ int main() {
   Encoder enc(t, mem);
   auto boolean = (*solver)->mkBoolSort();
   Term p = t.symbol("p", boolean), q = t.symbol("q", boolean), r = t.symbol("r", boolean);
+  // Direct absorption is global, in either operand order. Compare with raw
+  // solver connectives so that the equivalence check cannot use the fold.
+  for (Term a : {p, t.lnot(p)}) {
+    for (Term b : {q, t.lnot(q)}) {
+      for (bool reverseOr : {false, true}) {
+        Term either = reverseOr ? t.lor(b, a) : t.lor(a, b);
+        for (bool reverseAnd : {false, true}) {
+          Term folded = reverseAnd ? t.land(a, either) : t.land(either, a);
+          assert(folded == a);
+          auto rawOr = (*solver)->mkOr(t.solverTerm(a), t.solverTerm(b));
+          auto rawAnd = (*solver)->mkAnd(rawOr, t.solverTerm(a));
+          assert((*solver)->checkSatAssuming({(*solver)->mkNot(
+                     (*solver)->mkEqual(rawAnd, t.solverTerm(folded)))}) ==
+                 camada::CheckResult::UNSAT);
+        }
+      }
+    }
+  }
+  assert(!t.isFalse(t.land(t.lor(p, q), t.lnot(p))));
+  assert(!t.isTrue(t.land(t.lor(p, q), r)));
+  auto equivalent = [&](const camada::SMTExprRef &raw, Term folded) {
+    return (*solver)->checkSatAssuming({(*solver)->mkNot(
+               (*solver)->mkEqual(raw, t.solverTerm(folded)))}) == camada::CheckResult::UNSAT;
+  };
+  // Absorption by either conjunct: a or (b and a) is a, in every order.
+  for (Term a : {p, t.lnot(p)}) {
+    for (Term b : {q, t.lnot(q)}) {
+      for (bool reverseAnd : {false, true}) {
+        Term both = reverseAnd ? t.land(b, a) : t.land(a, b);
+        for (bool reverseOr : {false, true}) {
+          Term folded = reverseOr ? t.lor(both, a) : t.lor(a, both);
+          assert(folded == a);
+          auto rawAnd = (*solver)->mkAnd(t.solverTerm(b), t.solverTerm(a));
+          assert(equivalent((*solver)->mkOr(t.solverTerm(a), rawAnd), folded));
+        }
+      }
+    }
+  }
+  // Complement reduction: a and (not a or b) is a and b, and a or (not a and
+  // b) is a or b, with a keeping its side.
+  for (Term a : {p, t.lnot(p)}) {
+    for (Term b : {q, t.lnot(q)}) {
+      auto rawA = t.solverTerm(a), rawB = t.solverTerm(b);
+      for (bool reverseInner : {false, true}) {
+        Term either = reverseInner ? t.lor(b, t.lnot(a)) : t.lor(t.lnot(a), b);
+        Term both = reverseInner ? t.land(b, t.lnot(a)) : t.land(t.lnot(a), b);
+        for (bool aRight : {false, true}) {
+          Term conj = aRight ? t.land(either, a) : t.land(a, either);
+          assert(conj == (aRight ? t.land(b, a) : t.land(a, b)));
+          auto rawOr = (*solver)->mkOr((*solver)->mkNot(rawA), rawB);
+          assert(equivalent((*solver)->mkAnd(rawA, rawOr), conj));
+          Term disj = aRight ? t.lor(both, a) : t.lor(a, both);
+          assert(disj == (aRight ? t.lor(b, a) : t.lor(a, b)));
+          auto rawAnd = (*solver)->mkAnd((*solver)->mkNot(rawA), rawB);
+          assert(equivalent((*solver)->mkOr(rawA, rawAnd), disj));
+        }
+      }
+    }
+  }
+  Term pAndQ = t.land(p, q), pOrQ = t.lor(p, q);
+  assert(t.land(pAndQ, t.lor(t.lnot(pAndQ), r)) == t.land(pAndQ, r));
+  assert(t.lor(pOrQ, t.land(r, t.lnot(pOrQ))) == t.lor(pOrQ, r));
+  // Nearby patterns keep their operand: neither fold scans deeper than the
+  // operand's own children or matches an unrelated negation.
+  Term hole = t.symbol("hole", boolean);
+  auto kept = [&](bool isAnd, Term a, Term other) {
+    Term e = isAnd ? t.land(a, other) : t.lor(a, other);
+    return t.substitute(e, other, hole) == (isAnd ? t.land(a, hole) : t.lor(a, hole));
+  };
+  assert(kept(false, p, t.land(q, r)));
+  assert(kept(false, p, t.land(q, t.land(r, p))));
+  assert(kept(false, p, t.land(q, t.land(t.lnot(p), r))));
+  assert(kept(false, p, t.land(t.lnot(q), r)));
+  assert(kept(true, p, t.lor(q, r)));
+  assert(kept(true, p, t.lor(q, t.lor(t.lnot(p), r))));
+  assert(kept(true, p, t.lor(t.lnot(q), r)));
+  assert(kept(true, p, t.lor(q, t.land(p, r))));
   unsigned test = 0;
   auto check = [&](Term condition, Term expression, Term expected) {
     ++test;
@@ -219,6 +297,40 @@ int main() {
   // Complementary right child with a non-matching left child collapses only
   // the complementary pair.
   assert(t.lor(t.lor(s, t.land(g, p)), t.land(g, t.lnot(p))) == t.lor(s, g));
+  // (not u or not v) or (u and v) is true, in either pairing and order and
+  // with negated literals; other disjunctions keep their terms (#794).
+  for (Term u : {p, t.lnot(p)})
+    for (Term v : {q, t.lnot(q)})
+      for (bool swapOr : {false, true})
+        for (bool swapSides : {false, true}) {
+          Term either = swapOr ? t.lor(t.lnot(v), t.lnot(u)) : t.lor(t.lnot(u), t.lnot(v));
+          Term both = t.land(u, v);
+          assert(t.isTrue(swapSides ? t.lor(both, either) : t.lor(either, both)));
+        }
+  assert(!t.isTrue(t.lor(t.lor(t.lnot(p), r), t.land(p, q))));
+  assert(!t.isTrue(t.lor(t.lor(t.lnot(p), t.lnot(q)), t.land(p, r))));
+  // An if (p1 && ... && pn) join at a true guard, whatever the first two
+  // arms have folded to: the arms in order, then the last one first.
+  Term ps[] = {p, q, r, s};
+  for (unsigned n = 2; n <= 4; ++n) {
+    std::vector<Term> arms;
+    Term prefix = t.boolean(true);
+    for (unsigned i = 0; i < n; ++i) {
+      arms.push_back(t.land(prefix, t.lnot(ps[i])));
+      prefix = t.land(prefix, ps[i]);
+    }
+    arms.push_back(prefix);
+    Term inOrder = t.boolean(false);
+    for (Term a : arms)
+      inOrder = t.lor(inOrder, a);
+    assert(t.isTrue(inOrder));
+    Term reduced = t.lor(t.lnot(p), t.lnot(q)); // what lor(not p, p and not q) may become
+    for (unsigned i = 2; i < arms.size(); ++i)
+      reduced = t.lor(reduced, arms[i]);
+    assert(t.isTrue(reduced));
+  }
+  // The same for if (p || q): p, then not p and q, then not p and not q.
+  assert(t.isTrue(t.lor(t.lor(p, q), t.land(t.lnot(p), t.lnot(q)))));
   // Non-complementary arms do not distribute and rebuild the shared left node.
   Term shared = t.lor(s, t.land(g, p));
   Term nonComp = t.lor(shared, t.land(g, q));

@@ -133,7 +133,10 @@ public:
   }
   Ref boolean(bool b);
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
-    return Ref(s.mkSymbol(name, sort));
+    Ref r(s.mkSymbol(name, sort));
+    if (!walkDone)
+      symbols.try_emplace(r.id(), static_cast<uint32_t>(symbols.size()));
+    return r;
   }
 
   Ref add(const Ref &a, const Ref &b);
@@ -297,8 +300,11 @@ public:
   Ref given(const Ref &e, const Ref &cond, bool holds);
   // Symbol x is below limit, at least 1, wherever a term holding it is
   // read: the index of a summarised loop's iteration, whose terms count only
-  // under its guard.
-  void bound(const Ref &x, uint64_t limit) { bounds.try_emplace(x.id(), x, limit); }
+  // under its guard. A new bound may give bounds where narrow found none.
+  void bound(const Ref &x, uint64_t limit) {
+    if (bounds.try_emplace(x.id(), x, limit).second)
+      noBounds.clear();
+  }
   // Two sufficient clauses whose disjunction is cond == holds. Only small
   // Boolean connectives are split; forced single-arm choices stay opaque.
   bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
@@ -309,22 +315,37 @@ private:
   struct Node;
   // f(lit, holds) for each implied literal, expanding not, true and, false
   // or and Bool ites whose constant arm forces a side. Other connectives
-  // stay opaque literals. At most 64 terms, each sign walked once, nearer
+  // stay opaque literals. At most 128 terms, each sign walked once, nearer
   // the top first.
   void literals(const Ref &cond, bool holds,
                 llvm::function_ref<void(const Ref &, bool)> f) const;
   void collectLiterals(const Ref &cond, bool holds,
                        llvm::SmallVectorImpl<std::pair<Ref, bool>> &out) const;
-  // literals' last condition and its list.
-  mutable Ref litCond;
-  mutable bool litHolds = false;
-  mutable llvm::SmallVector<std::pair<Ref, bool>, 16> litList;
+  // literals' lists by condition and polarity. They depend on the terms
+  // alone, not on path facts: Encoder::learn asks for one condition's three
+  // times in a row (equalities, narrow, truths), and a walk asks for the same
+  // allocation guards again and again (uthash at bound 200: 1,420 distinct
+  // lists, 2.77 million requests). Past MaxLiteralLists the cache starts
+  // over, which bounds its memory at a few thousand short lists.
+  static constexpr unsigned MaxLiteralLists = 4096;
+  mutable llvm::DenseMap<std::pair<const void *, unsigned>,
+                         llvm::SmallVector<std::pair<Ref, bool>, 4>> literalCache;
+  // The conditions, by polarity, narrow finds no bounds in, which given then
+  // need not ask again: ite asks for the same allocation guards again and
+  // again (uthash at bound 200: 3.76 million requests, 1,206 conditions, none
+  // with bounds).
+  llvm::DenseSet<std::pair<const void *, unsigned>> noBounds;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that
-  // stored elsewhere). Null when it is not found within steps nodes, a cap
-  // so that a read past many stores stays a select.
-  Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps);
+  // stored elsewhere). Under the first join, sides that reach one array past
+  // their stores at other indices give that array's value, the joins inside
+  // it rebuilt as ites of their sides' values (Rebuild), once a dry run
+  // (Check) finds every one of them; Same is a join below the first, whose
+  // sides must hold one value. Null when it is not found within steps
+  // nodes, a cap so that a read past many stores stays a select.
+  enum class Join { Top, Same, Check, Rebuild };
+  Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps, Join join = Join::Top);
   // select without the cache below.
   Ref uncached(const Ref &array, const Ref &index);
   // decide without clearing scratch, for queries under one known.
@@ -381,6 +402,8 @@ private:
   // Whether c (1) or its negation (-1) is a conjunct of g, found going up
   // g's left spine of ands for a bounded number of steps; 0 when neither is.
   int conjunct(const Ref &g, const Ref &c) const;
+  // Whether c is not x or x is not c (nx is x's node).
+bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // f pushed through an ite with constant branches, so that it folds on
   // each; null when no operand is one, or two have different conditions.
   // Pointers from an allocation that may fail, ite(ok, p, null), stay
@@ -422,6 +445,12 @@ private:
   // combine; false, changing nothing, for any other shape (#708).
   bool regroup(Op op, Ref &a, Ref &b,
                llvm::function_ref<llvm::APInt(const llvm::APInt &, const llvm::APInt &)> combine);
+  // Merge equal or opposite symbolic summands in linear sums (#696).
+  static constexpr unsigned MaxLinearOperands = 16;
+  Ref linear(llvm::SmallVector<std::pair<Ref, llvm::APInt>, 2> work,
+             llvm::function_ref<Ref()> original);
+  std::pair<unsigned, uint32_t> rank(const Ref &e) const;
+  void factors(const Ref &e, llvm::APInt &k, llvm::SmallVectorImpl<Ref> &out);
   // Whether an assuming walk is running (given).
   bool inAssuming = false;
   // cmp(a, b) for a comparison op, pushed into an ite on either side whose
@@ -438,6 +467,9 @@ private:
   std::vector<MemoBucket> memoBuckets;
   uint32_t memoCount = 0;
   llvm::DenseMap<const void *, uint32_t> nodes;
+  // The symbols made during the walk, in order: with nodes, the order linear
+  // sorts rebuilt summands in, the same on every run (ids are addresses).
+  llvm::DenseMap<const void *, uint32_t> symbols;
   // The constants' entries, which stay where they are, and each by value.
   std::deque<Term::Constant> constants;
   llvm::DenseMap<llvm::APInt, const Term::Constant *> bvs;

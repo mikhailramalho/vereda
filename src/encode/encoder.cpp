@@ -8,6 +8,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/IntrinsicsX86.h>
 #include <llvm/Support/raw_ostream.h>
 #include <cmath>
 #include <cstring>
@@ -1574,7 +1575,7 @@ void Encoder::encode(Instruction &inst) {
         r = mem.equal(a, b);
         if (cmp->getPredicate() == CmpInst::ICMP_NE)
           r = t.lnot(r);
-        bind(&inst, r);
+        bind(&inst, assuming(r));
         return;
       }
       a = mem.address(a);
@@ -1876,6 +1877,17 @@ bool Encoder::intrinsic(CallBase &c) {
     bind(&c, f->getIntrinsicID() == Intrinsic::fshl
                  ? t.extract(t.shl(t.concat(a, b), by), 2 * n - 1, n)
                  : t.extract(t.lshr(t.concat(a, b), by), n - 1, 0));
+    return true;
+  }
+  // x86's add with carry: {carry out, a + b + carry in}, any nonzero carry
+  // in counting as 1, as the back end's add of 0xff to it sets the flag.
+  if (f->getIntrinsicID() == Intrinsic::x86_addcarry_32 ||
+      f->getIntrinsicID() == Intrinsic::x86_addcarry_64) {
+    Term a = value(c.getArgOperand(1)), b = value(c.getArgOperand(2));
+    unsigned n = a.width();
+    Term in = t.ite(t.eq(value(c.getArgOperand(0)), t.bv(0, 8)), t.bv(0, n + 1), t.bv(1, n + 1));
+    Term sum = t.add(t.add(t.zext(a, 1), t.zext(b, 1)), in);
+    bind(&c, t.concat(t.extract(sum, n - 1, 0), t.zext(t.extract(sum, n, n), 7)));
     return true;
   }
   Term (Terms::*op)(const Term &, const Term &) = nullptr;

@@ -15,9 +15,11 @@ BAD_SIGNATURE = re.compile(r"\bnonnull\b|\bnoalias\b|\bdereferenceable(_or_null)
 # glibc writes __attribute__ ((__const__)) out on these prototypes instead
 # of through __attribute_const__, so models/prelude.h cannot undo it (and
 # __const__ also spells the const qualifier); difftime's has it up to some
-# release after 2.39 (CI's) and before 2.42. Their models only compute, so
-# const holds; an unused div(x, 0) losing its division check is the cost.
-CONST_IN_GLIBC = {"div", "ldiv", "lldiv", "imaxdiv", "imaxabs", "difftime"}
+# release after 2.39 (CI's) and before 2.42; <netinet/in.h> writes it on
+# the byte-order functions. Their models only compute, so const holds; an
+# unused div(x, 0) losing its division check is the cost.
+CONST_IN_GLIBC = {"div", "ldiv", "lldiv", "imaxdiv", "imaxabs", "difftime",
+                  "ntohl", "ntohs", "htonl", "htons"}
 failures = []
 for library in libraries:
     text = subprocess.run([llvm_dis, library, "-o", "-"], capture_output=True, text=True,

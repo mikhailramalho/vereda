@@ -186,11 +186,11 @@ static cl::opt<Property> property(
                clEnumValN(Property::ValidFree, "valid-free",
                           "a free of a pointer no allocator returned, or already freed"),
                clEnumValN(Property::ValidMemSafety, "valid-memsafety",
-                          "an invalid free, a null dereference or a dereference of a freed "
-                          "object; TRUE when none is found, though memtrack is not checked"),
+                          "an invalid free, an invalid dereference, or a heap object no "
+                          "pointer in memory points to at main's return, exit or _Exit"),
                clEnumValN(Property::ValidMemCleanup, "valid-memcleanup",
                           "a heap object not freed where the program ends: at main's "
-                          "return, exit or _Exit"),
+                          "return, exit, _Exit, abort or a failed assert"),
                clEnumValN(Property::Termination, "termination",
                           "every run ends: TRUE when SCEV bounds every loop and nothing "
                           "recurses, or when the bound unwinds every loop; never FALSE")),
@@ -730,6 +730,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     svcomp(!bug || property == Property::Termination ? "UNKNOWN"
            : property == Property::UnreachCall ? "FALSE_REACH"
            : property == Property::ValidMemCleanup ? "FALSE_MEMCLEANUP"
+           : verdict.check->property == vereda::checks::Property::MemoryLeak ? "FALSE_MEMTRACK"
            : property == Property::ValidFree ||
                    (property == Property::ValidMemSafety && !deref()) ? "FALSE_FREE"
            : property == Property::ValidMemSafety ? "FALSE_DEREF"
@@ -738,8 +739,6 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
   outs() << "\n";
-  // valid-memsafety answers TRUE too, though memory tracking is not checked,
-  // so that a benchmark run shows the tasks whose violation Vereda misses.
   svcomp("TRUE");
   return finish(0);
 }
@@ -820,7 +819,7 @@ static int run(int argc, char **argv) {
                        ubUninitCheck && property == Property::All,
                        ubPointerCheck && (property == Property::All ||
                                           property == Property::ValidMemSafety),
-                       errorLabel, unchecked);
+                       errorLabel, unchecked, property == Property::ValidMemSafety);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;

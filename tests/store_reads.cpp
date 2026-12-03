@@ -76,6 +76,61 @@ int main() {
   Term flags = t.ite(c, t.store(a, k, t.bv(1, 32)), t.store(other, k, t.bv(0, 32)));
   assert(t.eq(t.select(flags, k), t.bv(1, 32)) == c);
 
+  // An unrelated outer write must not hide a different-valued inner choice.
+  Term d = t.symbol("d", (*solver)->mkBoolSort());
+  Term inner = t.ite(c, t.store(original, t.bv(700, 64), v),
+                        t.store(other, t.bv(700, 64), w));
+  Term outer = t.ite(d, t.store(inner, t.bv(701, 64), t.bv(41, 32)), inner);
+  Term chosenValue = t.ite(c, v, w);
+  assert(t.select(outer, t.bv(700, 64)) == chosenValue);
+  equal(t.fromSolver((*solver)->mkArraySelect(t.solverTerm(outer),
+                                            t.solverTerm(t.bv(700, 64)))), chosenValue);
+
+  // Joined bytes recover the original word and its conditional assignment.
+  auto byteArrays = (*solver)->mkArraySort(indexSort, (*solver)->mkBVSort(8));
+  for (unsigned bits : {32u, 64u}) {
+    Term x = t.symbol("nested-x-" + std::to_string(bits), (*solver)->mkBVSort(bits));
+    Term y = t.symbol("nested-y-" + std::to_string(bits), (*solver)->mkBVSort(bits));
+    Term bytes = t.symbol("nested-bytes-" + std::to_string(bits), byteArrays);
+    Term a = bytes, b = bytes;
+    for (unsigned byte = 0; byte < bits / 8; ++byte) {
+      a = t.store(a, t.bv(byte, 64), t.extract(x, 8 * byte + 7, 8 * byte));
+      b = t.store(b, t.bv(byte, 64), t.extract(y, 8 * byte + 7, 8 * byte));
+    }
+    Term joined = t.ite(c, a, b);
+    Term outer = t.ite(d, t.store(joined, t.bv(16, 64), t.bv(42, 8)), joined);
+    Term word;
+    for (unsigned byte = 0; byte < bits / 8; ++byte) {
+      Term read = t.select(outer, t.bv(byte, 64));
+      Term raw = t.fromSolver((*solver)->mkArraySelect(t.solverTerm(outer),
+                                                     t.solverTerm(t.bv(byte, 64))));
+      equal(read, raw);
+      word = word ? t.concat(read, word) : read;
+    }
+    assert(word == t.ite(c, x, y));
+    Term changed = t.ite(d, word, t.bv(-2, bits));
+    equal(t.ite(d, t.eq(changed, word), t.boolean(true)), t.boolean(true));
+
+    // An unknown intervening index may alias the read; keep an exact fallback.
+    Term barrier = t.ite(d, t.store(joined, k, t.bv(43, 8)), joined);
+    Term read = t.select(barrier, t.bv(0, 64));
+    Term raw = t.fromSolver((*solver)->mkArraySelect(t.solverTerm(barrier),
+                                                   t.solverTerm(t.bv(0, 64))));
+    equal(read, raw);
+    assert(read != t.extract(word, 7, 0));
+  }
+
+  // Shared subtrees still consume one common read budget, not one per arm.
+  Term deep = t.store(original, t.bv(700, 64), v);
+  for (unsigned i = 0; i < 32; ++i) {
+    Term guard = t.symbol("nested-guard-" + std::to_string(i), (*solver)->mkBoolSort());
+    deep = t.ite(guard, t.store(deep, t.bv(701, 64), v),
+                        t.store(deep, t.bv(702, 64), w));
+  }
+  Term bounded = t.select(deep, t.bv(700, 64));
+  assert(bounded != v);
+  assert(t.select(deep, t.bv(700, 64)) == bounded);
+
   // Short byte-store suffixes resolve every byte, including modular wrap.
   for (unsigned width : {8u, 32u, 64u}) for (unsigned encoded : {0u, 1u, 2u}) {
     std::string tag = std::to_string(width) + "-prefix-" + std::to_string(encoded);

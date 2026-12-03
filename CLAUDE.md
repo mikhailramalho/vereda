@@ -18,7 +18,7 @@ ctest --test-dir build -j$(nproc)                         # everything, incl. ~6
 ctest --test-dir build -R 'vereda/loop_nested$' --output-on-failure   # one test
 ```
 
-Vereda builds with LLVM 23 and rustc 1.100.0 only. With `DOWNLOAD_DEPENDENCIES`, a given `LLVM_DIR`, else an
+Vereda builds with LLVM 23 only, and takes any rustc built on LLVM 23 (1.100.0 is the pinned one). With `DOWNLOAD_DEPENDENCIES`, a given `LLVM_DIR`, else an
 LLVM 23 in `/usr/lib/llvm-23`, else the pinned release (downloaded) is used, its own
 clang/lld becoming the compiler and linker (the release is an LTO build). camada is
 downloaded unless `camada_DIR` is given, and mimalloc's sources (built in place of glibc's
@@ -27,7 +27,7 @@ malloc) unless `MIMALLOC_SOURCE_DIR` is. Set
 `DOWNLOAD_DEPENDENCIES`, set `LLVM_DIR` (LLVM 23) and `camada_DIR`. A build directory
 configured with an older LLVM fails to configure; reconfigure it with `cmake --fresh`.
 
-Rust uses `RUSTC_EXECUTABLE` when given, else rustc 1.100.0 on PATH, else (with
+Rust uses `RUSTC_EXECUTABLE` when given, else the rustc on PATH if it is built on LLVM 23, else (with
 `DOWNLOAD_DEPENDENCIES`) the pinned compiler and standard library installed under
 the dependency directory. CMake saves the selected path beside the binary;
 `vereda.py file.rs` uses it, or `--rustc`/`RUSTC` to override it. Rust compiles at

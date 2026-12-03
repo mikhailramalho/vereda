@@ -272,13 +272,17 @@ static void keepExpiredLocals(Module &m) {
             return ii && ii->getIntrinsicID() == Intrinsic::lifetime_end;
           }))
         continue;
+      // Through phis and selects too: data = c ? &a : 0; *data loads through
+      // a phi until InstCombine folds a constant c (#770).
       SmallPtrSet<Instruction *, 8> accesses;
+      SmallPtrSet<Value *, 8> seen{a};
       SmallVector<Value *, 8> pointers{a};
       while (!pointers.empty())
         for (User *u : pointers.pop_back_val()->users())
-          if (isa<GetElementPtrInst>(u))
-            pointers.push_back(u);
-          else if (auto *ui = dyn_cast<Instruction>(u);
+          if (isa<GetElementPtrInst, PHINode, SelectInst>(u)) {
+            if (seen.insert(u).second)
+              pointers.push_back(u);
+          } else if (auto *ui = dyn_cast<Instruction>(u);
                    ui && (getLoadStorePointerOperand(ui) ||
                           (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
             accesses.insert(ui); // a call may read or write through it too
@@ -318,6 +322,46 @@ static void keepExpiredLocals(Module &m) {
         }
     }
   }
+}
+
+// SROA splits a local that holds no array into scalars and clamps a
+// memset, memcpy or memmove into or out of it to its size, which drops the
+// bytes a constant length reaches past its end, and with them the walker's
+// length check (#752). Such a local stays in memory, held there by the
+// no-op __vereda_uninitialised as a local holding an array is. After
+// mem2reg, which turns a pointer to the local kept in another local into
+// the alloca itself; before SROA.
+static void keepOverrunLocals(Module &m) {
+  const DataLayout &dl = m.getDataLayout();
+  FunctionCallee keep =
+      m.getOrInsertFunction("__vereda_uninitialised", Type::getVoidTy(m.getContext()),
+                            PointerType::getUnqual(m.getContext()));
+  SmallPtrSet<AllocaInst *, 4> kept;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      auto *mi = dyn_cast<MemIntrinsic>(&i);
+      auto *len = mi ? dyn_cast<ConstantInt>(mi->getLength()) : nullptr;
+      if (!len)
+        continue;
+      SmallVector<Value *, 2> ptrs{mi->getRawDest()};
+      if (auto *mt = dyn_cast<MemTransferInst>(mi))
+        ptrs.push_back(mt->getRawSource());
+      for (Value *p : ptrs) {
+        APInt off(dl.getIndexTypeSizeInBits(p->getType()), 0);
+        auto *a = dyn_cast<AllocaInst>(p->stripAndAccumulateConstantOffsets(dl, off, true));
+        std::optional<TypeSize> size = a ? a->getAllocationSize(dl) : std::nullopt;
+        if (!size || size->isScalable() || kept.contains(a))
+          continue;
+        int64_t begin = off.getSExtValue();
+        uint64_t n = len->getZExtValue(), bytes = size->getFixedValue();
+        if (begin >= 0 && uint64_t(begin) <= bytes && n <= bytes - uint64_t(begin))
+          continue;
+        kept.insert(a);
+        IRBuilder<> b(a->getNextNode());
+        b.SetCurrentDebugLocation(DebugLoc());
+        b.CreateCall(keep, {a});
+      }
+    }
 }
 
 // After mem2reg, a check made on a pointer read from a local
@@ -1109,12 +1153,19 @@ static Value *convert(IRBuilder<> &b, Value *v, Type *to, const DataLayout &dl) 
 // each convertible, or no parameters at all, as a definition without a
 // prototype has. The result must convert too unless unused. A variadic call
 // is taken as typed by its arguments, as CBMC does: through a pointer
-// without a prototype, clang calls with type (...).
+// without a prototype, clang calls with type (...). Through a pointer, a
+// call returning void runs only functions returning void and the other way
+// round, as calling a function through another type is undefined (C17
+// 6.5.2.2p9); CBMC is laxer, but ESBMC calls only what its value sets give,
+// and a lax match let a void (*)(T *) call run an int (*)(U *) probe (#775).
 static bool compatible(const CallInst &c, const Function &f, const DataLayout &dl) {
   FunctionType *call = c.getFunctionType(), *ft = f.getFunctionType();
   if (call == ft)
     return true;
   if (f.isIntrinsic() || ft->isVarArg())
+    return false;
+  if (!isa<Function>(c.getCalledOperand()->stripPointerCasts()) &&
+      call->getReturnType()->isVoidTy() != ft->getReturnType()->isVoidTy())
     return false;
   if (!call->getReturnType()->isVoidTy() && !c.use_empty() &&
       (ft->getReturnType()->isVoidTy() ||
@@ -2135,6 +2186,30 @@ static SmallVector<GlobalVariable *, 4> unconstantWritten(Module &m) {
   return written.takeVector();
 }
 
+// A program that includes glibc's headers declares atoi, strlen and others
+// pure or const, which clang turns into willreturn and memory(read) or
+// memory(none) on the declaration and each call: InstCombine then deletes a
+// call whose result is unused, before linkModels links the model whose
+// checks it should run (#702). Those attributes go from the declarations of
+// the functions the models define, and from their calls.
+static void keepModelledCalls(Module &m, const StringSet<> &models) {
+  AttributeMask fn, ret;
+  fn.addAttribute(Attribute::WillReturn);
+  fn.addAttribute(Attribute::Memory);
+  ret.addAttribute(Attribute::NoAlias);
+  for (Function &f : m) {
+    if (!f.isDeclaration() || !models.contains(f.getName()))
+      continue;
+    f.removeFnAttrs(fn);
+    f.removeRetAttrs(ret);
+    for (User *u : f.users())
+      if (auto *c = dyn_cast<CallBase>(u); c && c->getCalledFunction() == &f) {
+        c->removeFnAttrs(fn);
+        c->removeRetAttrs(ret);
+      }
+  }
+}
+
 // InstCombine's library call simplification marks the strings strcmp,
 // strcpy, strdup or puts take nonnull, and then drops a null choice passed
 // to one as undefined behaviour, before the model, linked later, can check
@@ -2268,6 +2343,18 @@ static void runAtexitHandlers(Module &m, StringRef entry) {
     }
   for (Instruction *i : at)
     CallInst::Create(run, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
+}
+
+// Without threads (the walker refuses pthread_create) a thread-local
+// variable's address is the variable's own (#760).
+static void dropThreadLocalAddresses(Module &m) {
+  for (Function &f : m)
+    if (f.getIntrinsicID() == Intrinsic::threadlocal_address)
+      for (User *u : make_early_inc_range(f.users())) {
+        auto *c = cast<CallInst>(u);
+        c->replaceAllUsesWith(c->getArgOperand(0));
+        c->eraseFromParent();
+      }
 }
 
 // Rust's C main passes the source main to std::rt::lang_start. Verify that
@@ -2541,7 +2628,8 @@ static void markErrorLabels(Module &m, StringRef label) {
 // which names globals without a use; and no call in the entry function
 // returns twice. The initial value is stored at the entry. Runs after
 // linkModels, so that a model using a global of the same name still shares it.
-static bool promoteEntryGlobals(Module &m, StringRef entry) {
+// With memtrack, a pointer stays global (load.h).
+static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
   Function *f = m.getFunction(entry);
   if (!f || f->isDeclaration() || !f->use_empty() || !m.getModuleInlineAsm().empty())
     return false;
@@ -2565,7 +2653,7 @@ static bool promoteEntryGlobals(Module &m, StringRef entry) {
     if (g.hasInitializer() && !g.isConstant() && !g.isThreadLocal() &&
         !g.isExternallyInitialized() && !g.hasSection() &&
         (g.hasLocalLinkage() || g.hasExternalLinkage()) &&
-        (ty->isIntegerTy() || ty->isPointerTy() || ty->isFloatingPointTy()) &&
+        (ty->isIntegerTy() || (ty->isPointerTy() && !memtrack) || ty->isFloatingPointTy()) &&
         llvm::all_of(g.users(), [&](User *u) { return plainUse(u, g); }))
       promoted.push_back(&g);
   }
@@ -2604,7 +2692,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
-                                       const std::set<std::string> &uncheckedSanitizers) {
+                                       const std::set<std::string> &uncheckedSanitizers,
+                                       bool memtrack) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -2624,6 +2713,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   nameSanitizerChecks(*module);
   lowerRustMain(*module);
   renameRustShims(*module);
+  dropThreadLocalAddresses(*module);
   if (!errorLabel.empty())
     markErrorLabels(*module, errorLabel);
   if (alignmentCheck)
@@ -2644,6 +2734,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
     return std::move(e);
   settleDerefChecks(*module);
+  keepOverrunLocals(*module);
   if (derefCheck) {
     checkUnusedLoads(*module);
     keepExpiredLocals(*module);
@@ -2660,6 +2751,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // otherwise aborts when InstCombine needs more than one iteration.
   SmallVector<GlobalVariable *, 4> written = unconstantWritten(*module);
   StringSet<> modelledNames = modelled(models, module->getDataLayout());
+  keepModelledCalls(*module, modelledNames);
   keepNullChoices(*module, modelledNames);
   if (Error e = runPipeline(*module,
                             "function(instcombine<no-verify-fixpoint>,"
@@ -2692,16 +2784,17 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck))
     return std::move(e);
-  if (promoteEntryGlobals(*module, entry))
+  if (promoteEntryGlobals(*module, entry, memtrack))
     if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))
       return std::move(e);
-  // Intercepted assertion failures and the object-size query retain no
-  // pointer or address. Annotate them before function-attrs so callers do
+  // Intercepted assertion failures, the object-size query and the stream
+  // marker retain no pointer or address. Annotate them before function-attrs so callers do
   // not appear to expose their string objects.
   for (Function &af : *module) {
     if (!af.isDeclaration() ||
         !(isAssertFail(af.getName(), af.arg_size()) ||
-          (af.getName() == "__vereda_object_size" && af.arg_size() == 1)))
+          ((af.getName() == "__vereda_object_size" || af.getName() == "__vereda_library_held") &&
+           af.arg_size() == 1)))
       continue;
     Attribute noCap = Attribute::getWithCaptureInfo(module->getContext(), CaptureInfo::none());
     for (Argument &arg : af.args())

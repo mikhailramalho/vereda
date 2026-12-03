@@ -107,12 +107,13 @@ camada::SMTExprRef Terms::solverTerm(const Ref &e) {
 }
 
 void Terms::releaseWalkTables() {
-  litCond = Ref();
-  decltype(litList)().swap(litList);
+  decltype(literalCache)().swap(literalCache);
+  decltype(noBounds)().swap(noBounds);
   decltype(entries)().swap(entries);
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
   decltype(nodes)().swap(nodes);
+  decltype(symbols)().swap(symbols);
   decltype(bvs)().swap(bvs);
   decltype(made)().swap(made);
   decltype(implied)().swap(implied);
@@ -248,15 +249,15 @@ bool Terms::within(const Ref &e, unsigned cap) const {
 
 void Terms::literals(const Ref &cond, bool holds,
                      llvm::function_ref<void(const Ref &, bool)> f) const {
-  // Encoder::learn asks for one condition's literals three times in a row
-  // (equalities, narrow, truths): the last list is kept and replayed.
-  if (!(litCond && litCond == cond && litHolds == holds)) {
-    litList.clear();
-    collectLiterals(cond, holds, litList);
-    litCond = cond;
-    litHolds = holds;
+  auto key = std::make_pair(cond.id(), unsigned(holds));
+  auto it = literalCache.find(key);
+  if (it == literalCache.end()) {
+    if (literalCache.size() >= MaxLiteralLists)
+      literalCache.clear();
+    it = literalCache.try_emplace(key).first;
+    collectLiterals(cond, holds, it->second);
   }
-  auto list = litList; // f may ask for another condition's
+  auto list = it->second; // f may ask for others, which may clear the cache
   for (auto &[x, h] : list)
     f(x, h);
 }
@@ -484,9 +485,177 @@ Ref Terms::add(const Ref &a0, const Ref &b0) {
           return sub(bv(*c1 + c2), n->b);
         }
       }
+      // Adding a constant cannot merge symbolic summands in an already-normalised sum.
+      return ca ? makeComm(Op::Add, b, a) : makeComm(Op::Add, a, b);
     }
-    return ca ? makeComm(Op::Add, b, a) : makeComm(Op::Add, a, b);
+    // An already-interned Add was normalised when built (or built directly via
+    // make(), in which case returning it skips a fold but remains sound).
+    if (Ref existing = memoFind({Op::Add, a.id(), b.id(), nullptr, 0, 0}))
+      return existing;
+    if (Ref existing = memoFind({Op::Add, b.id(), a.id(), nullptr, 0, 0}))
+      return existing;
+    auto isLinear = [&](const Ref &e) {
+      const Node *n = node(e);
+      return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
+                   (n->op == Op::Shl && constant(n->b)));
+    };
+    if (a != b && !isLinear(a) && !isLinear(b))
+      return makeComm(Op::Add, a, b);
+    return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}},
+                  [&] { return makeComm(Op::Add, a, b); });
   }
+}
+
+// Where e comes in the order rebuilt linear sums sort summands in: symbols,
+// then nodes, each as made during the walk, so the same on every run (ids are
+// addresses); a term made outside the walk sorts last.
+std::pair<unsigned, uint32_t> Terms::rank(const Ref &e) const {
+  if (constant(e))
+    return {3, 0};
+  if (auto it = symbols.find(e.id()); it != symbols.end())
+    return {0, it->second};
+  if (auto it = nodes.find(e.id()); it != nodes.end())
+    return {1, it->second};
+  return {2, 0};
+}
+
+static uint64_t keyOf(const Ref &e) { return reinterpret_cast<uintptr_t>(e.id()); }
+
+// The factors of a product or constant left-shift: constants multiply into k,
+// and the remaining factors are appended to out (up to MaxLinearOperands deep).
+void Terms::factors(const Ref &e, APInt &k, llvm::SmallVectorImpl<Ref> &out) {
+  llvm::SmallVector<Ref, 8> work{e};
+  unsigned expanded = 0;
+  while (!work.empty()) {
+    Ref x = work.pop_back_val();
+    if (const APInt *c = constant(x)) {
+      k *= *c;
+      continue;
+    }
+    const Node *n = node(x);
+    if (n && n->op == Op::Mul && ++expanded < MaxLinearOperands) {
+      work.push_back(n->b);
+      work.push_back(n->a);
+      continue;
+    }
+    if (n && n->op == Op::Shl && ++expanded < MaxLinearOperands) {
+      if (const APInt *c = constant(n->b)) {
+        if (c->uge(k.getBitWidth()))
+          k = APInt(k.getBitWidth(), 0);
+        else
+          k <<= c->getZExtValue();
+        work.push_back(n->a);
+        continue;
+      }
+    }
+    out.push_back(x);
+  }
+}
+
+// The sum of each term times its coefficient (see shaped), keyed as a linear
+// form: Add and Sub chains (up to MaxLinearOperands deep), products, and
+// constant left-shifts read back as terms and coefficients, equal terms merged
+// (x + 2x is 3x, x - x is 0). After cancellation or coefficient merging, a
+// smaller sum is written as (p1 + p2) - n1 - n2 + c, with terms in rank order.
+Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
+                  llvm::function_ref<Ref()> original) {
+  unsigned w = work[0].first.width();
+  APInt k(w, 0);
+  struct Part {
+    llvm::SmallVector<Ref, 4> factors; // sorted by key; their product is the term
+    APInt coef;
+  };
+  auto rankLess = [&](const Ref &x, const Ref &y) {
+    auto rx = rank(x), ry = rank(y);
+    return rx != ry ? rx < ry : keyOf(x) < keyOf(y);
+  };
+  llvm::SmallVector<Part, MaxLinearOperands> parts;
+  unsigned symbolic = 0, expanded = 0;
+  while (!work.empty()) {
+    auto [e, coef] = work.pop_back_val();
+    if (const APInt *c = constant(e)) {
+      k += coef * *c;
+      continue;
+    }
+    const Node *n = node(e);
+    if (n && (n->op == Op::Add || n->op == Op::Sub) && ++expanded < MaxLinearOperands) {
+      work.push_back({n->b, n->op == Op::Sub ? -coef : coef});
+      work.push_back({n->a, coef});
+      continue;
+    }
+    APInt m(w, 1);
+    llvm::SmallVector<Ref, 4> fs;
+    if (n && (n->op == Op::Mul || (n->op == Op::Shl && constant(n->b))))
+      factors(e, m, fs);
+    else
+      fs.push_back(e);
+    if (fs.size() == 1 && !m.isOne() && ++expanded < MaxLinearOperands)
+      if (const Node *s = node(fs[0]); s && (s->op == Op::Add || s->op == Op::Sub)) {
+        work.push_back({fs[0], coef * m});
+        continue;
+      }
+    if (fs.empty()) {
+      k += coef * m;
+      continue;
+    }
+    std::sort(fs.begin(), fs.end(), rankLess);
+    ++symbolic;
+    parts.push_back({std::move(fs), coef * m});
+  }
+  if (parts.empty())
+    return bv(k);
+  if (parts.size() <= 1)
+    return original();
+  auto less = [&](const Part &x, const Part &y) {
+    return std::lexicographical_compare(x.factors.begin(), x.factors.end(), y.factors.begin(),
+                                        y.factors.end(), rankLess);
+  };
+  std::sort(parts.begin(), parts.end(), less);
+  bool anyMerge = false;
+  for (size_t i = 1; i < parts.size(); ++i)
+    if (parts[i - 1].factors == parts[i].factors) {
+      anyMerge = true;
+      break;
+    }
+  // Rebuild only when symbolic summands merge or cancel; reassociating
+  // sums when no symbolic summand merges can hurt SAT on pointer/offset chains.
+  if (!anyMerge)
+    return original();
+  llvm::SmallVector<Part, MaxLinearOperands> merged;
+  for (Part &p : parts) {
+    if (!merged.empty() && merged.back().factors == p.factors)
+      merged.back().coef += p.coef;
+    else
+      merged.push_back(std::move(p));
+  }
+  llvm::erase_if(merged, [](const Part &p) { return p.coef.isZero(); });
+  if (merged.empty())
+    return bv(k);
+  auto term = [&](const Part &p, const APInt &c) {
+    Ref t = p.factors[0];
+    for (size_t i = 1; i < p.factors.size(); ++i)
+      t = mul(t, p.factors[i]);
+    if (c.isOne())
+      return t;
+    if (c.isPowerOf2())
+      return shl(t, bv(c.logBase2(), c.getBitWidth()));
+    return mul(t, bv(c));
+  };
+  llvm::SmallVector<Ref, MaxLinearOperands> plus, minus;
+  for (const Part &p : merged) {
+    if (p.coef.isNegative() && !p.coef.isMinSignedValue())
+      minus.push_back(term(p, -p.coef));
+    else
+      plus.push_back(term(p, p.coef));
+  }
+  Ref r = plus.empty() ? bv(k) : plus[0];
+  for (size_t i = 1; i < plus.size(); ++i)
+    r = make({Op::Add, r, plus[i]});
+  for (const Ref &m : minus)
+    r = make({Op::Sub, r, m});
+  if (!plus.empty() && !k.isZero())
+    r = make({Op::Add, r, bv(k)});
+  return r;
 }
 
 Ref Terms::sub(const Ref &a, const Ref &b) {
@@ -517,6 +686,12 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
         }
       }
     }
+    // Cancel c - (c - y) to y verbatim; avoid reshaping c2 - (y +/- c1) into
+    // (c2 -/+ c1) - y, which breaks sharing of y +/- c1 across byte-offset
+    // subtractions (#726, survey 2026-12-02-bitwuzla-term-sharing-sensitivity).
+    if (ca)
+      if (const Node *n = node(rhs); n && n->op == Op::Sub && n->a == lhs)
+        return n->b;
     if (!ca && !cb) {
       const Node *x = node(lhs), *y = node(rhs);
       if (x && x->op == Op::Sub && x->a == rhs) {
@@ -568,7 +743,20 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
     }
     unsigned budget = 32;
     if (Ref r = cancel(lhs, rhs, budget)) return r;
-    return make({Op::Sub, lhs, rhs});
+    // Subtracting a constant cannot merge symbolic summands in an already-normalised sum.
+    if (ca || cb)
+      return make({Op::Sub, lhs, rhs});
+    if (Ref existing = memoFind({Op::Sub, lhs.id(), rhs.id(), nullptr, 0, 0}))
+      return existing;
+    auto isLinear = [&](const Ref &e) {
+      const Node *n = node(e);
+      return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
+                   (n->op == Op::Shl && constant(n->b)));
+    };
+    if (!isLinear(lhs) && !isLinear(rhs))
+      return make({Op::Sub, lhs, rhs});
+    return linear({{lhs, APInt(lhs.width(), 1)}, {rhs, APInt::getAllOnes(lhs.width())}},
+                  [&] { return make({Op::Sub, lhs, rhs}); });
   }
 }
 
@@ -762,7 +950,8 @@ Ref Terms::shl(const Ref &a0, const Ref &b0) {
     a = n->a;
   }
 }
-// As shl, to the right (#708).
+// A logical right shift by the width or more is 0 (SMT-LIB), and
+// (x >> c1) >> c2 is x >> (c1 + c2) for amounts below the width (#708), looped.
 Ref Terms::lshr(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -832,6 +1021,8 @@ Ref Terms::bvor(const Ref &a0, const Ref &b0) {
     FOLD2(bv(*ca | *cb))
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvor(x, y); }))
       return r;
+    if ((ca && ca->isAllOnes()) || (cb && cb->isAllOnes()))
+      return bv(APInt::getAllOnes(a.width()));
     if (cb && cb->isZero()) return a;
     if (ca && ca->isZero()) return b;
     if (a == b) return a;
@@ -845,9 +1036,24 @@ Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
     FOLD2(bv(*ca ^ *cb))
     if (cb && cb->isZero()) return a;
     if (ca && ca->isZero()) return b;
+    if (cb)
+      if (const Node *n = node(a); n && n->op == Op::BVNot) {
+        a = n->a;
+        b = bv(~*cb);
+        continue;
+      }
+    if (ca)
+      if (const Node *n = node(b); n && n->op == Op::BVNot) {
+        b = n->a;
+        a = bv(~*ca);
+        continue;
+      }
     if (a == b) return bv(0, a.width());
-    if (!regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
-      return makeComm(Op::BVXor, a, b);
+    if (regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
+      continue;
+    if (cb && cb->isAllOnes()) return bvnot(a);
+    if (ca && ca->isAllOnes()) return bvnot(b);
+    return makeComm(Op::BVXor, a, b);
   }
 }
 Ref Terms::bvnot(const Ref &a) {
@@ -1059,6 +1265,60 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb) return boolean(*ca == *cb);
   if (a.isBV() && b.isBV()) {
+    if (!ca && !cb) {
+      auto shlMulEqual = [&](const Ref &s, const Ref &m) {
+        const Node *ns = node(s), *nm = node(m);
+        if (!ns || ns->op != Op::Shl || !nm || nm->op != Op::Mul)
+          return false;
+        const APInt *c = constant(ns->b);
+        if (!c || c->uge(s.width()))
+          return false;
+        const APInt *k = constant(nm->b);
+        const Ref &y = k ? nm->a : nm->b;
+        if (!k)
+          k = constant(nm->a);
+        return k && ns->a == y && k->isPowerOf2() && c->getZExtValue() == k->logBase2();
+      };
+      if (shlMulEqual(a, b) || shlMulEqual(b, a))
+        return boolean(true);
+      auto negMulEqual = [&](const Ref &subNode, const Ref &mulNode) {
+        const Node *ns = node(subNode), *nm = node(mulNode);
+        if (!ns || ns->op != Op::Sub || !nm || nm->op != Op::Mul)
+          return false;
+        const APInt *z = constant(ns->a);
+        if (!z || !z->isZero())
+          return false;
+        const APInt *k = constant(nm->b);
+        const Ref &y = k ? nm->a : nm->b;
+        if (!k)
+          k = constant(nm->a);
+        return k && k->isAllOnes() && ns->b == y;
+      };
+      if (negMulEqual(a, b) || negMulEqual(b, a))
+        return boolean(true);
+      auto splitOffset = [&](const Ref &e) -> std::pair<Ref, APInt> {
+        if (const Node *n = node(e)) {
+          if (n->op == Op::Add) {
+            if (const APInt *k = constant(n->b))
+              return {n->a, *k};
+            if (const APInt *k = constant(n->a))
+              return {n->b, *k};
+          } else if (n->op == Op::Sub) {
+            if (const APInt *k = constant(n->b))
+              return {n->a, -(*k)};
+          }
+        }
+        return {e, APInt(e.width(), 0)};
+      };
+      auto [ba, oa] = splitOffset(a);
+      auto [bb, ob] = splitOffset(b);
+      if (ba == bb)
+        return boolean(oa == ob);
+      const Node *na = node(a), *nb = node(b);
+      if (na && nb && na->op == Op::Sub && nb->op == Op::Sub && na->b == nb->b)
+        if (const APInt *c1 = constant(na->a), *c2 = constant(nb->a); c1 && c2)
+          return boolean(*c1 == *c2);
+    }
     const Ref *c = ca ? &a : cb ? &b : nullptr;
     const Ref &x = ca ? b : a;
     if (c) {
@@ -1188,19 +1448,42 @@ Ref Terms::lnot(const Ref &a) {
   return make({Op::Not, a});
 }
 
+bool Terms::negates(const Ref &c, const Ref &x, const Node *nx) const {
+  if (nx && nx->op == Op::Not)
+    return nx->a == c;
+  const Node *nc = node(c);
+  return nc && nc->op == Op::Not && nc->a == x;
+}
+
 Ref Terms::land(const Ref &a, const Ref &b) {
-  if (isFalse(a) || isFalse(b)) return boolean(false);
-  if (isTrue(a)) return b;
-  if (isTrue(b) || a == b) return a;
-  const Node *na = node(a), *nb = node(b);
-  if ((na && na->op == Op::Not && na->a == b) ||
-      (nb && nb->op == Op::Not && nb->a == a))
-    return boolean(false);
-  // A condition the guard already has: g and c is g, and g and not c is
-  // false, which prunes the edge while it is walked.
-  if (int k = conjunct(a, b))
-    return k > 0 ? a : boolean(false);
-  return make({Op::And, a, b});
+  Ref lhs = a, rhs = b;
+  for (;;) {
+    if (isFalse(lhs) || isFalse(rhs)) return boolean(false);
+    if (isTrue(lhs)) return rhs;
+    if (isTrue(rhs) || lhs == rhs) return lhs;
+    const Node *na = node(lhs), *nb = node(rhs);
+    if ((na && na->op == Op::Not && na->a == rhs) || (nb && nb->op == Op::Not && nb->a == lhs))
+      return boolean(false);
+    // Absorption keeps a reloaded nullable pointer test equal to its guard.
+    if (na && na->op == Op::Or && (na->a == rhs || na->b == rhs))
+      return rhs;
+    if (nb && nb->op == Op::Or && (nb->a == lhs || nb->b == lhs))
+      return lhs;
+    // Complement reduction: a and (not a or b) is a and b, a keeping its side.
+    if (nb && nb->op == Op::Or) {
+      if (negates(nb->a, lhs, na)) { rhs = nb->b; continue; }
+      if (negates(nb->b, lhs, na)) { rhs = nb->a; continue; }
+    }
+    if (na && na->op == Op::Or) {
+      if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
+      if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
+    }
+    // A condition the guard already has: g and c is g, and g and not c is
+    // false, which prunes the edge while it is walked.
+    if (int k = conjunct(lhs, rhs))
+      return k > 0 ? lhs : boolean(false);
+    return make({Op::And, lhs, rhs});
+  }
 }
 Ref Terms::lor(const Ref &a, const Ref &b) {
   Ref lhs = a, rhs = b;
@@ -1214,12 +1497,37 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
       return boolean(true);
     // Branches rejoining, as ESBMC's guard |= with the one-conjunct suffixes
     // it sees in practice: (p and x) or (p and y) is p and (x or y), so an
-    // if/else diamond joins back to p, and p or (p and x) is p.
+    // if/else diamond joins back to p, and p or (p and x) is p, as is
+    // p or (x and p).
     bool andA = na && na->op == Op::And, andB = nb && nb->op == Op::And;
-    if (andB && nb->a == lhs)
+    if (andB && (nb->a == lhs || nb->b == lhs))
       return lhs;
-    if (andA && na->a == rhs)
+    if (andA && (na->a == rhs || na->b == rhs))
       return rhs;
+    // (not u or not v) or (u and v) is true, in either pairing and order: the
+    // last arm of an if (u && v) join, once the first two have become
+    // not u or not v.
+    if (const Node *o = andB && na && na->op == Op::Or   ? na
+                        : andA && nb && nb->op == Op::Or ? nb
+                                                         : nullptr) {
+      const Node *n = o == na ? nb : na;
+      auto negated = [this](const Ref &c, const Ref &x) {
+        const Node *nc = node(c), *nx = node(x);
+        return (nc && nc->op == Op::Not && nc->a == x) || (nx && nx->op == Op::Not && nx->a == c);
+      };
+      if ((negated(o->a, n->a) && negated(o->b, n->b)) ||
+          (negated(o->a, n->b) && negated(o->b, n->a)))
+        return boolean(true);
+    }
+    // Complement reduction: a or (not a and b) is a or b, a keeping its side.
+    if (andB) {
+      if (negates(nb->a, lhs, na)) { rhs = nb->b; continue; }
+      if (negates(nb->b, lhs, na)) { rhs = nb->a; continue; }
+    }
+    if (andA) {
+      if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
+      if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
+    }
     if (andA && andB && na->a == nb->a && lorDepth < MaxFoldDepth) {
       FoldGuard guard(lorDepth);
       return land(na->a, lor(na->b, nb->b));
@@ -1601,12 +1909,38 @@ Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {
   llvm_unreachable("operation");
 }
 
-Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps) {
+Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
   const Node *n = steps ? node(arr) : nullptr;
   for (; steps > 0; --steps) {
-    if (n && n->op == Op::Ite) { // a join: both sides must hold the same value
+    if (n && n->op == Op::Ite) {
       --steps;
-      Ref a = n->b, b = n->c, x = read(a, i, steps), y = x ? read(b, i, steps) : Ref();
+      Ref guard = n->a, a = n->b, b = n->c;
+      if (join == Join::Check || join == Join::Rebuild) {
+        Ref x = read(a, i, steps, join), y = x ? read(b, i, steps, join) : Ref();
+        return !y ? Ref() : join == Join::Check ? x : ite(guard, x, y);
+      }
+      if (join == Join::Top) {
+        // Sides that reach one array past their stores at other indices
+        // read the same value from it, though the choices inside it differ
+        // there (#723): its value, as an ite of their sides' values, which a
+        // dry run first finds, so that a read that fails builds nothing.
+        auto past = [&](Ref &x) {
+          for (const Node *m = node(x); steps && m && m->op == Op::Store; m = node(x), --steps) {
+            const APInt *cs = constant(m->b);
+            if (!cs || *cs == i)
+              return;
+            x = m->a;
+          }
+        };
+        past(a);
+        past(b);
+        if (a == b) {
+          unsigned dry = steps;
+          Ref c = a;
+          return read(c, i, dry, Join::Check) ? read(a, i, steps, Join::Rebuild) : Ref();
+        }
+      }
+      Ref x = read(a, i, steps, Join::Same), y = x ? read(b, i, steps, Join::Same) : Ref();
       return y && x == y ? x : Ref();
     }
     if (!n || n->op != Op::Store)
@@ -1638,8 +1972,9 @@ bool Terms::arithmetic(const Ref &e) {
     const Node &n = entries[it->second].n;
     return n.op == Op::Select ? nullptr : &n;
   };
-  auto own = [](Op op) {
-    return op == Op::Mul || op == Op::UDiv || op == Op::SDiv || op == Op::URem || op == Op::SRem;
+  auto own = [](const Node &n) {
+    return n.op == Op::Mul || n.op == Op::UDiv || n.op == Op::SDiv || n.op == Op::URem ||
+           n.op == Op::SRem;
   };
   auto known = [&](const void *p) { return !inner(p) || arith.count(p); };
   auto value = [&](const void *p) { return inner(p) && arith.lookup(p); };
@@ -1653,7 +1988,7 @@ bool Terms::arithmetic(const Ref &e) {
     const Node &n = *inner(p);
     const void *kids[] = {n.a.id(), n.b.id(), n.c.id()};
     bool ready = true;
-    if (!own(n.op))
+    if (!own(n))
       for (const void *k : kids)
         if (k && !known(k)) {
           stack.push_back(k);
@@ -1662,7 +1997,7 @@ bool Terms::arithmetic(const Ref &e) {
     if (!ready)
       continue;
     stack.pop_back();
-    bool r = own(n.op);
+    bool r = own(n);
     for (const void *k : kids)
       r = r || (k && value(k));
     arith.try_emplace(p, r);
@@ -1861,6 +2196,14 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
   } else if (op == '-') {
     lo = S(a.first) - b.second, hi = S(a.second) - b.first;
   } else {
+    // Multiplying by smin(w) = 2^(w-1) (e.g. from shl(x, w-1)) yields 0 for
+    // even x and smin(w) for odd x, always within [smin(w), 0].
+    if (b.first == b.second && b.first == smin(w))
+      return a.first == 0 && a.second == 0 ? std::make_pair(int64_t(0), int64_t(0))
+                                           : std::make_pair(smin(w), int64_t(0));
+    if (a.first == a.second && a.first == smin(w))
+      return b.first == 0 && b.second == 0 ? std::make_pair(int64_t(0), int64_t(0))
+                                           : std::make_pair(smin(w), int64_t(0));
     S c[] = {S(a.first) * b.first, S(a.first) * b.second, S(a.second) * b.first,
              S(a.second) * b.second};
     lo = *std::min_element(c, c + 4), hi = *std::max_element(c, c + 4);
@@ -2006,6 +2349,10 @@ int Terms::decide(const Ref &cmp, Known known, KnownBool truth) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth) {
+  if (isTrue(cmp))
+    return 1;
+  if (isFalse(cmp))
+    return 0;
   if (depth == 0) {
     decisionBudget = 64;
     knownItes = knownSItes = MaxKnownItes;
@@ -2362,15 +2709,18 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         r = rebuild(*n, p, q, c);
     }
     break;
-  case Op::Not: r = lnot(go(a)); break;
-  case Op::And: {
-    Ref p = go(a);
-    r = isFalse(p) ? p : land(p, go(b));
+  case Op::Not:
+    if (Ref p = go(a); p != a)
+      r = lnot(p);
     break;
-  }
+  case Op::And:
   case Op::Or: {
     Ref p = go(a);
-    r = isTrue(p) ? p : lor(p, go(b));
+    if (n->op == Op::And ? isFalse(p) : isTrue(p)) {
+      r = p;
+    } else if (Ref q = go(b); p != a || q != b) {
+      r = n->op == Op::And ? land(p, q) : lor(p, q);
+    }
     break;
   }
   case Op::Ite: {
@@ -2452,15 +2802,18 @@ Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth)
 }
 
 Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
-  if (inAssuming || constant(e) || !e.isBV())
+  auto key = std::make_pair(cond.id(), unsigned(holds));
+  if (inAssuming || constant(e) || !e.isBV() || noBounds.contains(key))
     return e;
   llvm::SmallDenseMap<const void *, Bounds, 4> got;
   auto none = [](const Ref &) -> std::optional<Bounds> { return std::nullopt; };
   inAssuming = true; // narrow's range queries, too
   narrow(cond, holds, none, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
   inAssuming = false;
-  if (got.empty())
+  if (got.empty()) {
+    noBounds.insert(key);
     return e;
+  }
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(it->second);
