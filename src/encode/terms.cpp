@@ -1448,24 +1448,40 @@ Ref Terms::lnot(const Ref &a) {
   return make({Op::Not, a});
 }
 
+bool Terms::complementary(const Ref &x, const Ref &y) const {
+  const Node *nx = node(x), *ny = node(y);
+  return (nx && nx->op == Op::Not && nx->a == y) || (ny && ny->op == Op::Not && ny->a == x);
+}
+
 Ref Terms::land(const Ref &a, const Ref &b) {
-  if (isFalse(a) || isFalse(b)) return boolean(false);
-  if (isTrue(a)) return b;
-  if (isTrue(b) || a == b) return a;
-  const Node *na = node(a), *nb = node(b);
-  if ((na && na->op == Op::Not && na->a == b) ||
-      (nb && nb->op == Op::Not && nb->a == a))
-    return boolean(false);
-  // Absorption keeps a reloaded nullable pointer test equal to its guard.
-  if (na && na->op == Op::Or && (na->a == b || na->b == b))
-    return b;
-  if (nb && nb->op == Op::Or && (nb->a == a || nb->b == a))
-    return a;
-  // A condition the guard already has: g and c is g, and g and not c is
-  // false, which prunes the edge while it is walked.
-  if (int k = conjunct(a, b))
-    return k > 0 ? a : boolean(false);
-  return make({Op::And, a, b});
+  Ref lhs = a, rhs = b;
+  for (;;) {
+    if (isFalse(lhs) || isFalse(rhs)) return boolean(false);
+    if (isTrue(lhs)) return rhs;
+    if (isTrue(rhs) || lhs == rhs) return lhs;
+    if (complementary(lhs, rhs))
+      return boolean(false);
+    const Node *na = node(lhs), *nb = node(rhs);
+    // Absorption keeps a reloaded nullable pointer test equal to its guard.
+    if (na && na->op == Op::Or && (na->a == rhs || na->b == rhs))
+      return rhs;
+    if (nb && nb->op == Op::Or && (nb->a == lhs || nb->b == lhs))
+      return lhs;
+    // Complement reduction: a and (not a or b) is a and b, a keeping its side.
+    if (nb && nb->op == Op::Or) {
+      if (complementary(lhs, nb->a)) { rhs = nb->b; continue; }
+      if (complementary(lhs, nb->b)) { rhs = nb->a; continue; }
+    }
+    if (na && na->op == Op::Or) {
+      if (complementary(rhs, na->a)) { lhs = na->b; continue; }
+      if (complementary(rhs, na->b)) { lhs = na->a; continue; }
+    }
+    // A condition the guard already has: g and c is g, and g and not c is
+    // false, which prunes the edge while it is walked.
+    if (int k = conjunct(lhs, rhs))
+      return k > 0 ? lhs : boolean(false);
+    return make({Op::And, lhs, rhs});
+  }
 }
 Ref Terms::lor(const Ref &a, const Ref &b) {
   Ref lhs = a, rhs = b;
@@ -1479,12 +1495,22 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
       return boolean(true);
     // Branches rejoining, as ESBMC's guard |= with the one-conjunct suffixes
     // it sees in practice: (p and x) or (p and y) is p and (x or y), so an
-    // if/else diamond joins back to p, and p or (p and x) is p.
+    // if/else diamond joins back to p, and p or (p and x) is p, as is
+    // p or (x and p).
     bool andA = na && na->op == Op::And, andB = nb && nb->op == Op::And;
-    if (andB && nb->a == lhs)
+    if (andB && (nb->a == lhs || nb->b == lhs))
       return lhs;
-    if (andA && na->a == rhs)
+    if (andA && (na->a == rhs || na->b == rhs))
       return rhs;
+    // Complement reduction: a or (not a and b) is a or b, a keeping its side.
+    if (andB) {
+      if (complementary(lhs, nb->a)) { rhs = nb->b; continue; }
+      if (complementary(lhs, nb->b)) { rhs = nb->a; continue; }
+    }
+    if (andA) {
+      if (complementary(rhs, na->a)) { lhs = na->b; continue; }
+      if (complementary(rhs, na->b)) { lhs = na->a; continue; }
+    }
     if (andA && andB && na->a == nb->a && lorDepth < MaxFoldDepth) {
       FoldGuard guard(lorDepth);
       return land(na->a, lor(na->b, nb->b));
