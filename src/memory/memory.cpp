@@ -88,6 +88,11 @@ Term Memory::base(Term obj) {
   Term c, x, y;
   if (t.split(obj, c, x, y))
     return t.ite(c, base(x), base(y));
+  // A pointer of bytes nothing wrote has its bits for an address, as one
+  // made from an integer (object 0) has: they may hold any object's.
+  Term garbage = t.bv(GarbageProvenance, ObjBits);
+  if (obj == garbage)
+    return objects[0].base;
   if (const APInt *id = t.constant(obj); id && id->ult(objects.size())) {
     uint64_t idx = id->getZExtValue();
     ensureLayout(idx);
@@ -101,6 +106,8 @@ Term Memory::base(Term obj) {
     for (unsigned id = 0; id < objects.size(); ++id)
       if (id == 0 || objects[id].exposed)
         t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), objects[id].base));
+    if (trackGarbage)
+      t.addConstraint(t.eq(t.select(bases, garbage), objects[0].base));
   }
   return t.select(bases, obj);
 }
@@ -317,14 +324,17 @@ Term Memory::isNull(Term p) {
 
 Term Memory::equal(Term p, Term q) {
   // Null is equal by both measures: no allocated object holds address 0, and
-  // an outside pointer in object 0 has nonzero offset (address != 0).
+  // an outside pointer in object 0 has nonzero offset (address != 0). One of
+  // bytes nothing wrote is compared by address too.
   Term z = null();
   if (p == z)
     return isNull(q);
   if (q == z)
     return isNull(p);
   auto out = [&](Term x) {
-    return t.land(t.eq(object(x), t.bv(0, ObjBits)), t.lnot(t.eq(offset(x), t.bv(0, ptrBits))));
+    Term o = object(x),
+         r = t.land(t.eq(o, t.bv(0, ObjBits)), t.lnot(t.eq(offset(x), t.bv(0, ptrBits))));
+    return trackGarbage ? t.lor(r, t.eq(o, t.bv(GarbageProvenance, ObjBits))) : r;
   };
   Term outside = t.lor(out(p), out(q));
   if (t.isFalse(outside))

@@ -24,7 +24,10 @@ as before. The dereference checks (`__vereda_check_deref`, and the stores a
 bodyless call makes) flag a pointer into it as ESBMC's
 `invalid-pointer-dereference` ("dereference failure: invalid pointer"),
 which gives FALSE_DEREF. Comparing, copying or storing such a pointer is not
-a failure; writing integers over the bytes ends the garbage.
+a failure; writing integers over the bytes ends the garbage. Such a pointer
+has its bits for an address, as one made from an integer has, and compares
+by address like one: the bytes may hold any object's address, even one
+allocated later (ESBMC's github_7855-reread-later-object failed until it did).
 
 A first version flagged every pointer made from an integer outside the
 program: it gave tree-2 the right verdict but failed `deref_null_argv`,
@@ -34,11 +37,11 @@ result, a nondet address), which are valid to read through.
 The three Juliet tasks #770 also lists already give FALSE_DEREF on main
 (expired-pointer-dereference).
 
-Results: tree-2 gives FALSE_DEREF at line 585 in 4 s (`inspect`, where ASan
-stops). Vereda's suite (1,496) and the 976 imported ESBMC tests on pointers
-and memory keep their verdicts. New tests: `deref_garbage.c` (FALSE_DEREF,
-UNKNOWN on main, which keeps following
-pointers outside the program up to the bound) and `deref_garbage_null.c` (TRUE).
+Results: tree-2 gives FALSE_DEREF at line 585 in 3 s (`inspect`, where ASan
+stops). Vereda's suite (1,508) and the 6,537 imported ESBMC tests keep their
+verdicts. New tests: `deref_garbage.c` (FALSE_DEREF, UNKNOWN on main, which
+keeps following pointers outside the program up to the bound) and
+`deref_garbage_null.c` (TRUE).
 
 Cost. On the 461 SV-COMP memory-safety tasks (`--incremental-bmc`, 30 s,
 20 at a time, against main with #800, which this needs: without it
