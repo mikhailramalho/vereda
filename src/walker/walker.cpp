@@ -2341,6 +2341,10 @@ private:
     if (isAssertFail(name, c.arg_size()) || name == "reach_error" || name == "__VERIFIER_error") {
       if (opts.assertions && counts(false))
         assertion(c, guard, name.str(), "");
+      // A failed assert ends the program, which valid-memcleanup checks as
+      // ESBMC does.
+      if (isAssertFail(name, c.arg_size()))
+        leaks(c, guard, st);
       // Under --multi-property the path goes on past the failure, as ESBMC's does.
       return opts.multiProperty ? guard : t.boolean(false);
     }
@@ -2372,10 +2376,12 @@ private:
       mem.havoc(st, enc.value(c.getArgOperand(0)));
       return guard;
     }
-    if (name == "exit" || name == "_Exit")
+    // abort ends the program too, and valid-memcleanup checks it as SV-COMP
+    // and ESBMC do.
+    if (name == "abort" || name == "exit" || name == "_Exit") {
       leaks(c, guard, st);
-    if (name == "abort" || name == "exit" || name == "_Exit")
       return t.boolean(false);
+    }
     // A struct result stays unsupported: the bodyless functions returning
     // one are mostly libgcc's complex arithmetic (__muldc3), whose result C
     // defines, so a nondet one would give wrong FAILEDs.
