@@ -164,16 +164,21 @@ def tasks_of(svb, category, task_filter):
 
 def needs(svb, task):
     """The sparse-checkout patterns of the files a task needs: its task file,
-    its input files and the headers beside them."""
+    its input files and the headers beside them, and the property files it
+    names, every one of which BenchExec reads (eca-rers2018 keeps its own)."""
     c = os.path.join(svb, "c")
     with open(os.path.join(c, task), encoding="utf-8") as f:
-        inputs = yaml.safe_load(f).get("input_files", [])
+        spec = yaml.safe_load(f)
+    inputs = spec.get("input_files", [])
     inputs = [inputs] if isinstance(inputs, str) else inputs
-    files = [os.path.normpath(os.path.join(os.path.dirname(task), i)) for i in inputs]
+    here = os.path.dirname(task)
+    files = [os.path.normpath(os.path.join(here, i)) for i in inputs]
+    properties = [os.path.normpath(os.path.join(here, p["property_file"]))
+                  for p in spec.get("properties", [])]
 
     def literal(path):  # the patterns are globs
         return re.sub(r"([][*?\\])", r"\\\1", f"/c/{path}")
-    return ({literal(task)} | {literal(f) for f in files}
+    return ({literal(task)} | {literal(f) for f in files + properties}
             | {literal(os.path.dirname(f)) + "/*.h" for f in files})
 
 
