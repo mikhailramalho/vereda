@@ -312,16 +312,21 @@ private:
   struct Node;
   // f(lit, holds) for each implied literal, expanding not, true and, false
   // or and Bool ites whose constant arm forces a side. Other connectives
-  // stay opaque literals. At most 64 terms, each sign walked once, nearer
+  // stay opaque literals. At most 128 terms, each sign walked once, nearer
   // the top first.
   void literals(const Ref &cond, bool holds,
                 llvm::function_ref<void(const Ref &, bool)> f) const;
   void collectLiterals(const Ref &cond, bool holds,
                        llvm::SmallVectorImpl<std::pair<Ref, bool>> &out) const;
-  // literals' last condition and its list.
-  mutable Ref litCond;
-  mutable bool litHolds = false;
-  mutable llvm::SmallVector<std::pair<Ref, bool>, 16> litList;
+  // literals' lists by condition and polarity. They depend on the terms
+  // alone, not on path facts: Encoder::learn asks for one condition's three
+  // times in a row (equalities, narrow, truths), and a walk asks for the same
+  // allocation guards again and again (uthash at bound 200: 1,420 distinct
+  // lists, 2.77 million requests). Past MaxLiteralLists the cache starts
+  // over, which bounds its memory at a few thousand short lists.
+  static constexpr unsigned MaxLiteralLists = 4096;
+  mutable llvm::DenseMap<std::pair<const void *, unsigned>,
+                         llvm::SmallVector<std::pair<Ref, bool>, 4>> literalCache;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that

@@ -1575,7 +1575,7 @@ void Encoder::encode(Instruction &inst) {
         r = mem.equal(a, b);
         if (cmp->getPredicate() == CmpInst::ICMP_NE)
           r = t.lnot(r);
-        bind(&inst, r);
+        bind(&inst, assuming(r));
         return;
       }
       a = mem.address(a);

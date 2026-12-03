@@ -107,8 +107,7 @@ camada::SMTExprRef Terms::solverTerm(const Ref &e) {
 }
 
 void Terms::releaseWalkTables() {
-  litCond = Ref();
-  decltype(litList)().swap(litList);
+  decltype(literalCache)().swap(literalCache);
   decltype(entries)().swap(entries);
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
@@ -249,15 +248,15 @@ bool Terms::within(const Ref &e, unsigned cap) const {
 
 void Terms::literals(const Ref &cond, bool holds,
                      llvm::function_ref<void(const Ref &, bool)> f) const {
-  // Encoder::learn asks for one condition's literals three times in a row
-  // (equalities, narrow, truths): the last list is kept and replayed.
-  if (!(litCond && litCond == cond && litHolds == holds)) {
-    litList.clear();
-    collectLiterals(cond, holds, litList);
-    litCond = cond;
-    litHolds = holds;
+  auto key = std::make_pair(cond.id(), unsigned(holds));
+  auto it = literalCache.find(key);
+  if (it == literalCache.end()) {
+    if (literalCache.size() >= MaxLiteralLists)
+      literalCache.clear();
+    it = literalCache.try_emplace(key).first;
+    collectLiterals(cond, holds, it->second);
   }
-  auto list = litList; // f may ask for another condition's
+  auto list = it->second; // f may ask for others, which may clear the cache
   for (auto &[x, h] : list)
     f(x, h);
 }
@@ -2694,15 +2693,18 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         r = rebuild(*n, p, q, c);
     }
     break;
-  case Op::Not: r = lnot(go(a)); break;
-  case Op::And: {
-    Ref p = go(a);
-    r = isFalse(p) ? p : land(p, go(b));
+  case Op::Not:
+    if (Ref p = go(a); p != a)
+      r = lnot(p);
     break;
-  }
+  case Op::And:
   case Op::Or: {
     Ref p = go(a);
-    r = isTrue(p) ? p : lor(p, go(b));
+    if (n->op == Op::And ? isFalse(p) : isTrue(p)) {
+      r = p;
+    } else if (Ref q = go(b); p != a || q != b) {
+      r = n->op == Op::And ? land(p, q) : lor(p, q);
+    }
     break;
   }
   case Op::Ite: {
