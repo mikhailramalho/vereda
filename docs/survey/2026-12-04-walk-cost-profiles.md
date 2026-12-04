@@ -17,7 +17,7 @@ I re-ran the 128 uthash memory-safety runs that timed out. Each had a 60 s cap, 
 | valid-memcleanup | 56 timeouts | 22 correct TRUE, 11 correct FALSE (about 50 s each), 23 timeouts |
 | valid-memsafety | 72 timeouts | 72 timeouts |
 
-The valid-memsafety variants call `exit(-1)` on failure instead of spinning. valid-memtrack inspects memory at exit, so their per-iteration states are still merged.
+The valid-memsafety variants call `exit(-1)` on failure instead of spinning. valid-memtrack inspects memory at exit, so their per-iteration states are still merged (#880).
 
 ## NoOverflows-Juliet: `recv` and `atoi` (fixed by #845)
 
@@ -33,4 +33,4 @@ I prepared every NoOverflows task with current main and capped each run at 5 s. 
 
 234 timeouts, all labelled `true`. main's loop never ends, and the only check at each bound is its unwinding assertion. The bound grows by 2 per step, and each walk and solve takes a few milliseconds, so the cost is the number of steps.
 
-Follow-up issues: #878
+Follow-up issues: #878, #880

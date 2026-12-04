@@ -1779,7 +1779,8 @@ private:
   }
 
   // Whether an allocation failing at c only exits: c's block tests its result
-  // against null and the null side calls exit at once (exitsWithoutMemory).
+  // against null and the null side calls exit or spins at once
+  // (exitsWithoutMemory).
   // Before the test the block may store the result and load it back from
   // where it went (the same constant fields of the same address), load from
   // allocas only ever loaded and stored, and compute addresses. Nothing else
