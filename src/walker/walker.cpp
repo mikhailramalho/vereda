@@ -2372,12 +2372,18 @@ private:
     if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull") {
       if (!accessChecked())
         return guard;
-      Term violated = name == "__vereda_check_nonnull"
-                          ? t.land(guard, mem.equal(enc.value(c.getArgOperand(0)), mem.null()))
-                          : guard;
+      Term null = name == "__vereda_check_nonnull"
+                      ? mem.equal(enc.value(c.getArgOperand(0)), mem.null())
+                      : t.boolean(true);
+      Term violated = t.land(guard, null);
       if (!t.isFalse(violated))
         assertion(c, violated, "null pointer passed as argument, which is declared to never be null",
                   "", nullptr, checks::Property::NullDereference);
+      // A recovering handler has already reached a definite failure, just
+      // as assert(false) has. Keep exploring it only in multi-property mode.
+      // A symbolic raw precondition remains no assumption.
+      if (!opts.multiProperty && t.isTrue(null))
+        return t.boolean(false);
       return guard;
     }
     if (name == "__vereda_check_divisor" || name == "__vereda_check_count_zero" ||
