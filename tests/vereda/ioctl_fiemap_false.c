@@ -1,6 +1,6 @@
 // EXPECT: ^VERIFICATION FAILED$
 // FS_IOC_FIEMAP writes extents past the struct fiemap its size bits give,
-// so it may write all of the object, as a request of unknown size.
+// so it keeps the bodyless call's havoc, as every request decoded from its bits.
 #include <assert.h>
 #include <linux/fiemap.h>
 #include <linux/fs.h>

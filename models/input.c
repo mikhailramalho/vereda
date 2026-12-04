@@ -6,8 +6,6 @@
 #include <errno.h>
 #include <limits.h>
 #include <linux/fb.h>
-#include <linux/fiemap.h>
-#include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -84,18 +82,21 @@ ssize_t recvfrom(int fd, void *buf, size_t n, int flags,
 // them here, and leaves those passing an integer, or nothing, to the
 // bodyless ioctl. What the call accesses through arg comes from the
 // request: its _IOC direction and size bits (bits 30 to 31 and 16 to 29),
-// or, for older requests without them, a small table. The kernel writes
-// the size's bytes of a request that reads (into the program), as input
-// does, with a store's checks, and reads those of one that only writes,
-// checked by touching the first and the last, as write does. For an
-// unknown request, or one of size 0, only the first byte is read, to check
-// that arg is not null, freed nor garbage, and the call goes to the
-// bodyless ioctl, which may write all of arg's object, as before. With a
-// known size, buffers that pointers in arg's object point to (SG_IO's) are
-// not written. The result is -1 or not negative.
+// or a small table of requests whose arguments hold no pointers. The
+// kernel writes the size's bytes of a request that reads (into the
+// program), as input does, with a store's checks, and reads those of one
+// that only writes, checked by touching the first and the last, as write
+// does. For an unknown request, or one of size 0, only the first byte is
+// read, to check that arg is not null, freed nor garbage. Only the table's
+// requests write no more than that; the others also call the bodyless
+// ioctl, which may write all of arg's object and what pointers in it point
+// to, as before: a request decoded from its bits may
+// hold such pointers (DRM's), or write more than its size (FS_IOC_FIEMAP).
+// The result is -1 or not negative.
 int __vereda_ioctl(int fd, unsigned long request, void *arg) {
   // The kernel takes the request as an unsigned int.
   unsigned cmd = request, dir = _IOC_DIR(cmd), size = _IOC_SIZE(cmd);
+  int known = 1;
   switch (cmd) {
   case TCGETS: // the kernel's struct termios, 36 bytes, not glibc's 60
     dir = _IOC_READ;
@@ -131,22 +132,18 @@ int __vereda_ioctl(int fd, unsigned long request, void *arg) {
     dir = _IOC_READ;
     size = sizeof(struct fb_fix_screeninfo);
     break;
-  case FS_IOC_FIEMAP: // writes extents past the struct its size bits give
-    dir = _IOC_NONE;
-    break;
+  default:
+    known = 0;
   }
-  int r;
+  // Before input_bytes, which would leave the pointers in arg nondet.
+  int r = known ? __VERIFIER_nondet_int() : ioctl(fd, request, arg);
   if (dir == _IOC_NONE || !size) {
     (void)*(const volatile char *)arg;
-    r = ioctl(fd, request, arg);
+  } else if (dir & _IOC_READ) {
+    input_bytes(arg, size);
   } else {
-    if (dir & _IOC_READ) {
-      input_bytes(arg, size);
-    } else {
-      (void)*(const volatile char *)arg;
-      (void)((const volatile char *)arg)[size - 1];
-    }
-    r = __VERIFIER_nondet_int();
+    (void)*(const volatile char *)arg;
+    (void)((const volatile char *)arg)[size - 1];
   }
   errno = __VERIFIER_nondet_int();
   __VERIFIER_assume(r >= -1);

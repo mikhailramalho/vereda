@@ -3,7 +3,10 @@
 #include <assert.h>
 #include <sys/ioctl.h>
 int main(void) {
-  int a[3] = {1, 2, 3};
-  ioctl(0, _IOWR('x', 1, int[2]), a);
-  assert(a[2] == 3);
+  struct {
+    struct winsize w;
+    int after;
+  } s = {{1, 2, 3, 4}, 5};
+  ioctl(0, TIOCGWINSZ, &s);
+  assert(s.after == 5);
 }

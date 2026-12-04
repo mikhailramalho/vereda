@@ -12,22 +12,31 @@ result below -1).
 
 `models/input.c` gains `__vereda_ioctl(int, unsigned long, void *)`. The
 request, cut to the kernel's 32-bit cmd, gives a direction and a size: its
-`_IOC` bits (30 to 31, 16 to 29) or, for older requests, a table: TCGETS
-(the kernel's 36-byte struct termios, not glibc's 60), TCSETS, TCSETSW,
-TCSETSF, TIOCGWINSZ, TIOCSWINSZ (busybox's stty and ls call them, though
-their sv-benchmarks tasks define their own ioctl), FIONREAD, FIONBIO, and FBIOGET_VSCREENINFO and FBIOGET_FSCREENINFO (the
+`_IOC` bits (30 to 31, 16 to 29) or a table of requests whose arguments
+hold no pointers: TCGETS (the kernel's 36-byte struct termios, not glibc's
+60), TCSETS, TCSETSW, TCSETSF, TIOCGWINSZ, TIOCSWINSZ (busybox's stty and
+ls call them, though their sv-benchmarks tasks define their own ioctl),
+FIONREAD, FIONBIO, and FBIOGET_VSCREENINFO and FBIOGET_FSCREENINFO (the
 framebuffer calls of `esbmc-unix2/27_exStbFb`, #625). The goblint
 coreutils tasks use `_IOC`-encoded requests (FICLONE, MTIOCGET,
-FS_IOC_FIEMAP). FS_IOC_FIEMAP's size bits cover only struct fiemap, but
-the kernel writes the extents after it, so the table makes it unknown.
+FS_IOC_FIEMAP).
+
 A request the kernel writes into the program goes through
 `__vereda_input_memory`, as read does: the store checks (null, garbage,
 freed, bounds over the whole size, read-only) and nondet bytes over the
-size, nothing more. A request that only reads touches its first and last
-byte, as the write model does, so it is checked and changes nothing. An
-unknown request reads the first byte, which checks null, freed and
-garbage, then calls the bodyless ioctl, which havocs as before. The result
-is -1 or not negative, errno nondet.
+size. A request that only reads touches its first and last byte, as the
+write model does. An unknown request, or one whose size is 0, reads the
+first byte, which checks null, freed and garbage. For the table's
+requests that is all: only the bytes they write become nondet. Every
+other request, those decoded from their `_IOC` bits included, also calls
+the bodyless ioctl, which keeps main's havoc of the object and of what
+pointers stored in it point to (#114): a decoded request may pass a struct
+holding a pointer the kernel writes through (DRM's `_IOWR` requests,
+SG_IO), or write more than its size bits say (FS_IOC_FIEMAP writes its
+extents after struct fiemap, and some drivers understate the direction).
+That call comes before `__vereda_input_memory`, whose nondet bytes would
+otherwise leave the struct's pointers pointing nowhere the program set.
+The result is -1 or not negative, errno nondet.
 
 ## Why ir redirects the calls
 
@@ -55,15 +64,9 @@ request only reads a constant.
 
 ## Open
 
-A request of known size writes only its own bytes, not the buffers that
-pointers in them point to: SG_IO, DRM and similar `_IOWR` requests pass
-a struct whose pointer the kernel writes through. Before, the bodyless
-call could write those too (#114). No task calls one of them; each needs
-a table entry that makes it unknown, as FS_IOC_FIEMAP, which writes past
-its struct, has.
-
-A request whose `_IOC` direction is set but whose size is 0 is treated as
-unknown, so it keeps the old havoc.
+Decoded requests are checked but not made precise: a decoded `_IOW` keeps
+the havoc although the kernel only reads. A table entry makes one precise
+once its argument is known to hold no pointers.
 
 An unknown request through a null pointer fails, as #720 asks, though a
 request that ignores its argument (TIOCNOTTY, TIOCEXCL) accepts null.
@@ -76,13 +79,16 @@ TIOCGWINSZ bounds, freed FIONREAD and `_IOW` bounds tests).
 
 On origin/main 51ac7722 and this branch, both Release builds with LLVM
 23.1.6, on ten shared cores with a 4 GB address-space cap and 300 s each:
-`ctest -L vereda` passes all 1673 tests (one skipped, as on main), and the
+`ctest -L vereda` passes all 1674 tests (one skipped, as on main), and the
 imported tests that mention ioctl (esbmc/31_cdaudio,
 esbmc-nonz3/29_exStbHwAcc, esbmc-unix2/27_exStbFb pass; 11_scull is KNOWNBUG,
 35_avinux and incremental-28 FUTURE) are unchanged. On main (0b4f9501, without the model) the eight new tests
 that expect a check to fail verify, and ioctl_prefix, ioctl_prefix_m32,
 ioctl_write_request and ioctl_unknown fail, on the whole object's havoc
-or a result below -1.
+or a result below -1. ioctl_decoded_pointer_false verified on the first
+version of this model (32c7ef37), which wrote only the bytes of decoded
+requests; the task comparison below was run on that version, whose
+decoded requests havocked less than they do now.
 
 Of the sv-benchmarks tasks, 22 LDV files contain `ioctl(`, all for a
 driver's ioctl handlers; none declares libc's ioctl, so the redirect does
