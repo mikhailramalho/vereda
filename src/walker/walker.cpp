@@ -2275,6 +2275,8 @@ private:
                 "pclose of a stream popen did not open", "");
       return t.boolean(false);
     }
+    if (name == "__vereda_input_unsupported")
+      throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
       throw Unsupported("longjmp back past a value its setjmp needs in " +
                         llvm::demangle(c.getFunction()->getName().str()));
@@ -2289,18 +2291,29 @@ private:
 
     // Bodyless verifier functions, as ESBMC treats them by default: a defined
     // one is an ordinary call, except reach_error under unreach-call, above.
-    if (name == "__VERIFIER_nondet_memory") {
+    if (name == "__VERIFIER_nondet_memory" || name == "__vereda_input_memory") {
       Term p = enc.value(c.getArgOperand(0)), len = enc.value(c.getArgOperand(1));
+      bool input = name == "__vereda_input_memory";
+      if (input) {
+        Term touched = t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width()))));
+        const Instruction &at = c.getDebugLoc() || !site ? c : *site;
+        // Filtered properties must not acquire writes()'s readonly
+        // precondition. Counted checks still report the invalid write.
+        storeChecks(at, touched, p, 1, st, counts(false));
+        lengthCheck(c, guard, len, {p}, "dereference failure: input length exceeds object bounds",
+                    checks::Property::ArrayBounds);
+      }
       std::optional<uint64_t> n = single(len, guard);
       if (t.isFalse(guard))
         return guard;
-      if (n) {
-        if (*n)
+      if (n && (!input || *n <= memory::Memory::MaxBytes)) {
+        if (*n && !input)
           writes(c, guard, p);
         mem.havoc(st, p, *n);
-      } else { // as memset of a symbolic length
+      } else { // symbolic lengths, or input extents too large for the byte path
         len = enc.resize(len, mem.pointerBits(), false);
-        writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), p);
+        if (!input)
+          writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), p);
         mem.havoc(st, p, len, rangeBound(len, guard, {p}));
       }
       return guard;
@@ -3044,10 +3057,12 @@ private:
   // a bodyless call makes (printf's %n, scanf's conversions): those ir's
   // checkDereferences puts before a store, that p is not null nor into a
   // freed object, as __vereda_check_deref makes them, then accessChecks'
-  // and writes'. Like accessChecks, it prunes nothing.
+  // and writes'. Like accessChecks, it prunes nothing. The input helper
+  // skips uncounted readonly checks, whose precondition would prune paths.
   void storeChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
-                   const memory::State &st) {
-    writes(inst, guard, p);
+                   const memory::State &st, bool checkWrites = true) {
+    if (checkWrites)
+      writes(inst, guard, p);
     if (!accessChecked())
       return;
     Term null = t.land(guard, mem.equal(p, mem.null()));
