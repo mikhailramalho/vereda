@@ -73,6 +73,7 @@ struct FunctionInfo {
   DenseMap<const Loop *, SmallVector<BasicBlock *, 8>> regionBlocks;
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
+  DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
   DenseMap<std::pair<const Loop *, unsigned>, std::pair<uint64_t, uint64_t>> boundedLoop;
 };
 
@@ -1241,6 +1242,8 @@ private:
       if (i > 0) {
         Term reached = anyGuard(it->second);
         if (unwind && i >= unwind) {
+          if (iterateRest(frame, fi, l, i))
+            return;
           size_t beforeChecks = checks.size(), beforeTrace = trace.size();
           bool checkpointable = canCheckpoint(reached);
           bool immediateCheckpoint = checkpointable && stack.size() == 1 &&
@@ -1495,39 +1498,10 @@ private:
     Transition tr;
     tr.preMem = merged(arrivals, guard);
     mem.setContext(guard);
-    for (const Value *o : analysis::writtenObjects(*l)) {
-      auto *a = dyn_cast<AllocaInst>(o);
-      if (a && !current(fi.li, a, l))
-        throw Unsupported("a loop transition writing an alloca made in another loop");
-      if (!holdsNoPointers(o))
-        throw Unsupported("a loop transition writing an object that may hold pointers");
-      Term p = a ? enc.bound(a) : enc.value(o);
-      // havoc marks the object initialised, as an unknown call may write it
-      // all; here a byte is initialised if it was before the loop or an
-      // earlier iteration may have written it, so the bytes the loop never
-      // writes keep their state.
-      std::vector<Term> init;
-      if (opts.uninitCheck) {
-        const APInt *size = t.constant(mem.size(mem.object(p)));
-        if (!size || size->ugt(memory::Memory::MaxBytes))
-          throw Unsupported("a loop transition over a large object under --ub-uninit-check");
-        init = mem.initBytes(tr.preMem, p, size->getZExtValue());
-        Type *flag = Type::getInt1Ty(header->getContext());
-        for (Term &b : init)
-          b = t.lor(b, enc.fresh(flag, "pre.init"));
-      }
-      mem.havoc(tr.preMem, p);
-      if (!init.empty())
-        mem.setInitBytes(tr.preMem, p, init);
-    }
-    for (PHINode &phi : header->phis()) {
-      if (containsPointer(phi.getType()))
-        throw Unsupported("a loop transition with a pointer phi");
-      tr.pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
-    }
+    SmallVector<Term, 2> pre = anyIteration(fi, l, tr.preMem);
+    tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
-    frame.arrivals[header].push_back(
-        {guard, SmallVector<Term, 2>(tr.pre.begin(), tr.pre.end()), tr.preMem, common(arrivals)});
+    frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
     iterating = &tr;
     size_t baseDepth = callStack.size();
     region(frame, fi, l);
@@ -1548,6 +1522,101 @@ private:
       }
     }
     transitions->push_back(std::move(tr));
+  }
+
+  // Havocs in st every object an iteration of l may write and gives each of
+  // l's header phis a fresh value, so that st and the phis cover the state
+  // at the start of any iteration of l, from the memory st has as l is
+  // entered. Throws Unsupported where it cannot.
+  SmallVector<Term, 2> anyIteration(FunctionInfo &fi, Loop *l, memory::State &st) {
+    BasicBlock *header = l->getHeader();
+    SmallVector<Term, 2> pre;
+    for (const Value *o : analysis::writtenObjects(*l)) {
+      auto *a = dyn_cast<AllocaInst>(o);
+      if (a && !current(fi.li, a, l))
+        throw Unsupported("a loop transition writing an alloca made in another loop");
+      if (!holdsNoPointers(o))
+        throw Unsupported("a loop transition writing an object that may hold pointers");
+      Term p = a ? enc.bound(a) : enc.value(o);
+      // havoc marks the object initialised, as an unknown call may write it
+      // all; here a byte is initialised if it was before the loop or an
+      // earlier iteration may have written it, so the bytes the loop never
+      // writes keep their state.
+      std::vector<Term> init;
+      if (opts.uninitCheck) {
+        const APInt *size = t.constant(mem.size(mem.object(p)));
+        if (!size || size->ugt(memory::Memory::MaxBytes))
+          throw Unsupported("a loop transition over a large object under --ub-uninit-check");
+        init = mem.initBytes(st, p, size->getZExtValue());
+        Type *flag = Type::getInt1Ty(header->getContext());
+        for (Term &b : init)
+          b = t.lor(b, enc.fresh(flag, "pre.init"));
+      }
+      mem.havoc(st, p);
+      if (!init.empty())
+        mem.setInitBytes(st, p, init);
+    }
+    for (PHINode &phi : header->phis()) {
+      if (containsPointer(phi.getType()))
+        throw Unsupported("a loop transition with a pointer phi");
+      pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
+    }
+    return pre;
+  }
+
+  // Under termination, a loop SCEV bounds ends on every path from its entry
+  // (analysis/termination.h), so it needs no unwinding check: at the bound,
+  // one iteration from a state that covers the start of every iteration
+  // left (anyIteration) stands for them all, and the paths that leave l in
+  // it go on after l. Its checks and the loops and calls in it are walked
+  // as in any iteration, so the bound decides only the loops SCEV cannot
+  // count (#363). False, with nothing walked, when l is not such a loop:
+  // SCEV cannot count it, it is in a function with an llvm.assume, whose
+  // condition SCEV takes as known and the walker does not, or its state
+  // cannot be covered so. Nor when SCEV bounds it by a constant: a deeper
+  // bound unwinds it completely, with the exact values the havoc would
+  // lose (a hash over a key's four bytes, after which every bucket became
+  // possible, cost 62 uthash tasks their answer).
+  bool iterateRest(Frame &frame, FunctionInfo &fi, Loop *l, unsigned i) {
+    if (opts.property != Property::Termination || summary || iterating)
+      return false;
+    BasicBlock *header = l->getHeader();
+    Function &f = *header->getParent();
+    auto [known, inserted] = fi.restIterated.try_emplace(l, false);
+    if (inserted) {
+      Function *assume = f.getParent()->getFunction("llvm.assume");
+      const SCEV *max = loopsFor(fi, f).scev().getSymbolicMaxBackedgeTakenCount(l);
+      known->second =
+          (!assume || none_of(assume->users(),
+                              [&](User *u) { return cast<Instruction>(u)->getFunction() == &f; })) &&
+          !isa<SCEVCouldNotCompute>(max) && !isa<SCEVConstant>(max);
+    }
+    if (!known->second)
+      return false;
+    SmallVector<Arrival, 2> &arrivals = frame.arrivals[header];
+    Term guard = anyGuard(arrivals);
+    memory::State st = merged(arrivals, guard);
+    mem.setContext(guard);
+    SmallVector<Term, 2> pre;
+    try {
+      pre = anyIteration(fi, l, st);
+    } catch (const Unsupported &) {
+      known->second = false;
+      return false;
+    }
+    // A deeper bound resumes here and unrolls l further, as after an
+    // unwinding check.
+    if (canCheckpoint(guard))
+      checkpoint(frame, l, i);
+    else if (!stopped && !t.isFalse(guard))
+      truncatedInner = true;
+    encode::Encoder::Facts facts = common(arrivals);
+    frame.arrivals[header] = {{guard, pre, std::move(st), std::move(facts)}};
+    size_t baseDepth = callStack.size();
+    region(frame, fi, l);
+    drive(frame, l, baseDepth);
+    frame.arrivals.erase(header);
+    return true;
   }
 
   // Whether the term bound to i is its value as l is entered: i is outside
