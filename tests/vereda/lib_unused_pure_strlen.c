@@ -1,7 +1,7 @@
 // RUN: --property-file %S/properties/valid-memsafety.prp
 // RUN: -m32 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^FALSE_DEREF$
-// EXPECT: \[main\.null-pointer-dereference\.1\]  line 13  dereference
+// EXPECT: \[main\.null-pointer-dereference\.\d+\]  line 13  null pointer passed as argument
 // As lib_unused_pure_call, for strlen, which glibc declares pure and
 // nonnull: the unused call to the model stays, with its null check (#702).
 #include <string.h>

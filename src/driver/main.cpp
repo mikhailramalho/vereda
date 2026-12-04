@@ -81,8 +81,9 @@ static cl::opt<bool> forceMallocSuccess("force-malloc-success",
                                         cl::desc("malloc never returns null"));
 static cl::opt<bool> ubPointerCheck(
     "ub-pointer-check",
-    cl::desc("Check null dereferences, accesses to freed memory, writes into string literals "
-             "and const objects, and frees (default on; =false disables)"),
+    cl::desc("Check null dereferences and nonnull arguments, accesses to freed memory, "
+             "writes into string literals and const objects, and frees "
+             "(default on; =false disables)"),
     cl::init(true));
 static cl::opt<bool> ubPointerRelationCheck(
     "ub-pointer-relation-check",

@@ -44,7 +44,7 @@ static bool callsNothing(StringRef name) {
          is_contained<StringRef>({"__vereda_check_access", "__vereda_check_alignment",
                                   "__vereda_check_call",
                                   "__vereda_check_count_zero",
-                                  "__vereda_check_deref", "__vereda_check_divisor",
+                                  "__vereda_check_nonnull", "__vereda_check_deref", "__vereda_check_divisor",
                                   "__vereda_check_float_cast_overflow",
                                   "__vereda_havoc", "__vereda_object_size", "__vereda_library_held",
                                   "__vereda_uninitialised", "__vereda_longjmp_unmatched",

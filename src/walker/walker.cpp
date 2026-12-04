@@ -2586,6 +2586,23 @@ private:
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
+    if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull") {
+      if (!accessChecked())
+        return guard;
+      Term null = name == "__vereda_check_nonnull"
+                      ? mem.equal(enc.value(c.getArgOperand(0)), mem.null())
+                      : t.boolean(true);
+      Term violated = t.land(guard, null);
+      if (!t.isFalse(violated))
+        assertion(c, violated, "null pointer passed as argument, which is declared to never be null",
+                  "", nullptr, checks::Property::NullDereference);
+      // A recovering handler has already reached a definite failure, just
+      // as assert(false) has. Keep exploring it only in multi-property mode.
+      // A symbolic raw precondition remains no assumption.
+      if (!opts.multiProperty && t.isTrue(null))
+        return t.boolean(false);
+      return guard;
+    }
     if (name == "__vereda_check_divisor" || name == "__vereda_check_count_zero" ||
         name == "__vereda_check_float_cast_overflow") {
       // An uncounted check is no assumption either: it would prune the
@@ -2655,8 +2672,11 @@ private:
       Term p = enc.value(c.getArgOperand(0)), length = enc.value(c.getArgOperand(2));
       unsigned kind = cast<ConstantInt>(c.getArgOperand(3))->getZExtValue();
       Term touched = t.lnot(t.eq(length, t.bv(0, length.width())));
+      // A pointer the path already found not null (a branch on it, a nonnull
+      // argument check or an earlier dereference) leaves no null check: a
+      // model rereading its argument would otherwise add one per read.
       Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne()
-                      ? t.land(touched, mem.equal(p, mem.null()))
+                      ? t.land(touched, enc.assuming(mem.equal(p, mem.null())))
                       : t.boolean(false);
       Term freed = t.land(touched, mem.freed(st, p));
       Term invalid = t.land(touched, mem.garbage(p));

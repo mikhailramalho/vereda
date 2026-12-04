@@ -92,7 +92,8 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
     auto *ok = dyn_cast<ConstantInt>(c.getArgOperand(0));
     return (ok && ok->isOne()) || counted.preconditions;
   }
-  if (name == "__vereda_check_call" || name == "__vereda_check_alignment" ||
+  if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull" ||
+      name == "__vereda_check_call" || name == "__vereda_check_alignment" ||
       name == "__vereda_check_deref" || name == "__vereda_check_access" ||
       name == "__vereda_check_same_object")
     return counted.preconditions;
