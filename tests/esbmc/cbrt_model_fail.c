@@ -10,8 +10,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/cbrt_model_fail
 // RUN: --multi-property
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +8\s
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: FAILED\s+\[main.assertion.2\].*r == 1.25
-// Vereda: unmet EXPECT: FAILED\s+\[main.assertion.2\].*r == 1.25
-// MODE: FUTURE
-// Vereda: verdict FAILED

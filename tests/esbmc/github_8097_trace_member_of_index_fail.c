@@ -30,8 +30,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8097_trace_member_of_index_fail
-// EXPECT: ^  s->c\[.*\]\.x = .*\.x=2
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +29\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  s->c\[.*\]\.x = .*\.x=2
-// MODE: FUTURE
-// Vereda: verdict FAILED

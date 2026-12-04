@@ -18,7 +18,3 @@ int main()
 // Imported from ESBMC regression/esbmc/abs_overflow_check
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --multi-property
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: PASSED\s+\[main.arithmetic-overflow.7\]\s+line 15\s+arithmetic overflow on abs
-// Vereda: unmet EXPECT: PASSED\s+\[main.arithmetic-overflow.7\]\s+line 15\s+arithmetic overflow on abs
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

@@ -264,30 +264,13 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
   return v;
 }
 
-Verdict decideNonIncremental(
-    encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
-    function_ref<std::pair<encode::Terms *, const checks::Checks *>()> freshWalk,
-    function_ref<void(encode::Terms &, const checks::Checks &, size_t, Model &)> violated,
-    bool &solverUsed) {
+Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, bool all,
+                             bool skipUnwindModel,
+                             function_ref<void(const checks::Check &, Model &)> violated,
+                             bool &solverUsed) {
   Verdict v;
   v.status.assign(checks.size(), Status::NotChecked);
   solverUsed = false;
-
-  encode::Terms *curT = &t;
-  const checks::Checks *curChecks = &checks;
-  bool currentDirty = false;
-
-  auto ensureFresh = [&]() -> bool {
-    if (!currentDirty)
-      return true;
-    auto [nt, nc] = freshWalk();
-    if (!nt || !nc)
-      return false;
-    curT = nt;
-    curChecks = nc;
-    currentDirty = false;
-    return true;
-  };
 
   struct Group {
     camada::SMTExprRef expr;
@@ -303,8 +286,8 @@ Verdict decideNonIncremental(
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
       if (callViolated) {
-        Model model(curT->solver(), *curT);
-        violated(*curT, *curChecks, idx, model);
+        Model model(t.solver(), t);
+        violated(checks[idx], model);
       }
     };
 
@@ -312,11 +295,11 @@ Verdict decideNonIncremental(
     for (size_t i = 0; i < checks.size(); ++i) {
       if (checks[i].isUnwinding() != unwinding)
         continue;
-      if (curT->isFalse((*curChecks)[i].violated)) {
+      if (t.isFalse(checks[i].violated)) {
         v.status[i] = Status::Holds;
         continue;
       }
-      if (unwinding && skipUnwindModel && curT->isTrue((*curChecks)[i].violated)) {
+      if (unwinding && skipUnwindModel && t.isTrue(checks[i].violated)) {
         if (!all) {
           reportFirst(i, /*callViolated=*/false);
           return v;
@@ -343,16 +326,17 @@ Verdict decideNonIncremental(
     };
 
     while (!pending.empty()) {
-      if (!ensureFresh())
-        return unknown(pending[0], "failed to create fresh solver");
-      camada::SMTSolver &s = curT->solver();
+      // A later query must not see the disjunction an earlier one asserted.
+      if (solverUsed)
+        t.renew();
+      camada::SMTSolver &s = t.solver();
       std::vector<Group> groups;
       DenseMap<const void *, size_t> byId;
       for (size_t idx : pending) {
-        const checks::Check &check = (*curChecks)[idx];
+        const checks::Check &check = checks[idx];
         auto [it, fresh] = byId.try_emplace(check.violated.id(), groups.size());
         if (fresh)
-          groups.push_back({curT->solverTerm(check.violated), {idx}});
+          groups.push_back({t.solverTerm(check.violated), {idx}});
         else
           groups[it->second].indices.push_back(idx);
       }
@@ -372,9 +356,7 @@ Verdict decideNonIncremental(
         return gs.size() == 1 ? gs.begin() : llvm::find_if(gs, violatedInModel);
       };
       s.addConstraint(disjunction(s, exprs(groups)));
-      currentDirty = true;
-      if (curT == &t)
-        solverUsed = true;
+      solverUsed = true;
 
       switch (encode::checked(s, s.check())) {
       case camada::CheckResult::UNSAT:
@@ -448,14 +430,14 @@ Verdict decideNonIncremental(
         if (failed.empty())
           return unknown(pending[0], "the solver's model violates no check");
         std::sort(failed.begin(), failed.end());
-        Model model(s, *curT);
+        Model model(s, t);
         for (size_t idx : failed) {
           v.status[idx] = Status::Fails;
           if (!v.check) {
             v.kind = Verdict::Violated;
             v.check = &checks[idx];
           }
-          violated(*curT, *curChecks, idx, model);
+          violated(checks[idx], model);
         }
         pending = std::move(next);
         break;

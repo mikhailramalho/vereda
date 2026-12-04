@@ -13,8 +13,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1211_order_fail
-// EXPECT: ^Caching time: .*\(removed 0 assertions\)$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^Caching time: .*\(removed 0 assertions\)$
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -41,9 +41,9 @@ int main(void)
 // Needs: __ESBMC_loop_invariant
 // Needs: --synthesise-loop-invariants
 // RUN: --synthesise-loop-invariants --multi-property
-// MODE: FUTURE
 // EXPECT: \A(?![\s\S]*Synthesised loop invariants)[\s\S]*\Z
 // EXPECT: ^WARNING: --synthesise-loop-invariants added no invariant: no loop matched the affine counter/accumulator shape, or every match was declined; the run proceeds unchanged$
-// EXPECT: ^  PASSED       \[main\.assertion\.\d+\]  line 34  loop invariant base case \[i <= 4\]$
-// EXPECT: ^  PASSED       \[main\.assertion\.\d+\]  line 34  loop invariant base case \[return_value\S* == 4\]$
+// EXPECT: ^  SUCCESS      \[main\.assertion\.\d+\]  line +34  loop invariant base case \[i <= 4\]$
+// EXPECT: ^  SUCCESS      \[main\.assertion\.\d+\]  line +34  loop invariant base case \[return_value\S* == 4\]$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE

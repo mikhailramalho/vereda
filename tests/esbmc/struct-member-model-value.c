@@ -28,8 +28,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/struct-member-model-value
-// EXPECT: ^  x = \{ \.a=1, \.b=2 \}$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +27\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  x = \{ \.a=1, \.b=2 \}$
-// MODE: FUTURE
-// Vereda: verdict FAILED

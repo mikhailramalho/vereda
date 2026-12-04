@@ -187,6 +187,9 @@ public:
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
+  // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
+  // wrote them yet. Other memory starts with the integer provenance.
+  void markGarbage(State &st, encode::Term p);
   // Path-sensitive byte-level initialisation tracking (active when trackInit is true).
   void markUninitialised(State &st, encode::Term p);
   void markInitialised(State &st, encode::Term p);
@@ -267,7 +270,8 @@ public:
   // into and to any object reached. An object reached is written only
   // where some object reached holds a pointer to it, and a written object
   // may point to it only there, as far as a stored pointer's provenance has
-  // at most MaxReachCondition nodes; past that, on every path (#505).
+  // at most MaxReachCondition logical nodes (symbol-to-constant equalities
+  // count as literals); past that, on every path (#505).
   void havocCall(State &st, llvm::ArrayRef<encode::Term> written,
                  llvm::ArrayRef<encode::Term> read, bool reach);
   // Where free(p) is undefined in st (C17 7.22.3.3p2), by ESBMC's reasons:
@@ -278,6 +282,15 @@ public:
     encode::Term integer, nonHeap, offset, dead;
   };
   InvalidFree invalidFree(const State &st, encode::Term p);
+  // Where p was read from bytes of a heap or stack object that nothing
+  // wrote and is not null: dereferencing it is undefined.
+  encode::Term garbage(encode::Term p);
+  bool mayHoldGarbage(uint64_t o) const;
+  // Whether bytes nothing wrote are told apart from an integer's, which
+  // only the dereference checks use: each integer store over them then
+  // stores its provenance too, which can double the solving time of a
+  // program writing many integers to the heap or the stack.
+  bool trackGarbage = false;
   // Where p points into a heap object the path freed (st.dead); false where
   // p is null, made from an integer, or into an object not from the heap.
   encode::Term freed(const State &st, encode::Term p);
@@ -315,7 +328,8 @@ public:
   static constexpr uint64_t MaxBytes = 1 << 20;
   static constexpr uint64_t MinSeparate = 1024;
   // Nodes of a stored pointer's provenance up to which havocCall follows
-  // it only where it points to an object (#505).
+  // it only where it points to an object (#505). Symbol-to-constant equalities
+  // count as Boolean literals, including compact selector comparisons.
   static constexpr unsigned MaxReachCondition = 16;
 
 private:
@@ -505,6 +519,10 @@ private:
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
+  // The object of a pointer load made (kept alive) -> where it is garbage,
+  // which load knows: comparing the object with the garbage id instead
+  // makes the solver go through every provenance store before it.
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> garbageOf;
   unsigned fresh = 0;
   unsigned nextBase = 1;
   bool trackInit = false;

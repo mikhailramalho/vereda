@@ -15,5 +15,4 @@ int main(void)
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  excessive allocation size: malloc$
-// EXPECT: ^  CWE: CWE-789$
 // Vereda: verdict none

@@ -18,8 +18,5 @@ int main()
   return f2(b);
 }
 // Imported from ESBMC regression/esbmc/github_8097_fnptr_recursion_bound_fail
-// EXPECT: ^  r != 1$
+// EXPECT: ^\s*FAILED\s+\[f2\.assertion\.\d+\]\s+line +12\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  r != 1$
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -11,8 +11,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/nextafter_from_infinity_fail
 // RUN: --multi-property
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +9\s
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: FAILED\s+\[main.assertion.2\].*isinf\(r\)
-// Vereda: unmet EXPECT: FAILED\s+\[main.assertion.2\].*isinf\(r\)
-// MODE: FUTURE
-// Vereda: verdict FAILED

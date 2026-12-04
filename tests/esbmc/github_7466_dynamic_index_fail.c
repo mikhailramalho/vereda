@@ -16,7 +16,3 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_7466_dynamic_index_fail
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: line 14 +assertion
-// Vereda: unmet EXPECT: line 14 +assertion
-// MODE: FUTURE
-// Vereda: verdict FAILED

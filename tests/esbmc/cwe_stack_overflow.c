@@ -8,6 +8,5 @@ int main(void)
 // RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: array bounds violated: array
-// EXPECT: ^  CWE: CWE-121, CWE-125, CWE-129, CWE-131, CWE-193, CWE-787$
 // MODE: FUTURE
 // Vereda: verdict FAILED

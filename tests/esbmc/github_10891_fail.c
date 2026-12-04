@@ -16,7 +16,7 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_10891_fail
 // RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: PASSED +\[main\.assertion\.[0-9]+\] +line [0-9]+ +dereference failure: Object accessed with incompatible base type
-// Vereda: unmet EXPECT: PASSED +\[main\.assertion\.[0-9]+\] +line [0-9]+ +dereference failure: Object accessed with incompatible base type
+// EXPECT: SUCCESS +\[main\.assertion\.[0-9]+\] +line [0-9]+ +dereference failure: Object accessed with incompatible base type
+// Vereda: unmet EXPECT: SUCCESS +\[main\.assertion\.[0-9]+\] +line [0-9]+ +dereference failure: Object accessed with incompatible base type
 // MODE: FUTURE
 // Vereda: verdict FAILED
