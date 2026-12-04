@@ -49,7 +49,7 @@ ReachSafety tasks from SV-Benchmarks f3feef51, their YAML data models and
 the unreach-call property, plus uthash_SFH_test9-2.i with unlimited k steps.
 Every case retained its expected verdict. Combined CPU across all eighteen
 was 1736.12 seconds on main and 1737.84 with the change, a 0.10% increase.
-The largest archive memory increase was 4%, below the 10% allowance.
+The largest archive memory increase was 4%.
 
 The imported key and framebuffer fixtures used their own RUN flags.
 Two pairs reversed build order on CPU 34. Wall seconds and reported peak
