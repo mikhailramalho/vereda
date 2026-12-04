@@ -389,6 +389,14 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   auto &checks = state->checks;
   auto &trace = state->trace;
   unsigned symbols = 0;
+  // Peak memory after the walk covers the walker and the terms it built;
+  // the growth during solving is the solver's search. Printed also for a
+  // walk that fails, so its time shows in the log.
+  auto walked = [&] {
+    info() << "Walk time: " << walkTime.elapsed() << " (" << checks.size()
+           << (checks.size() == 1 ? " check, " : " checks, ") << symbols
+           << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+  };
   constexpr unsigned MaxBoundedUnroll = 1024;
   unsigned boundedLimit = !incrementalBMC
                               ? (bound ? 0u : MaxBoundedUnroll)
@@ -418,21 +426,20 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
-    if (Error e = state->walk ? state->walk->advance(bound)
-                             : vereda::walker::walk(fn, walkOpts, enc, memory, checks, trace))
-      return finish(unknown(toString(std::move(e))));
+    Error e = state->walk ? state->walk->advance(bound)
+                          : vereda::walker::walk(fn, walkOpts, enc, memory, checks, trace);
     symbols = enc.symbolCount();
+    if (e) {
+      walked();
+      return finish(unknown(toString(std::move(e))));
+    }
   }
   if (!state->resumable()) {
     state->walk.reset();
     state->encoder.reset();
     state->memory.reset();
   }
-  // Peak memory after the walk covers the walker and the terms it built;
-  // the growth during solving is the solver's search.
-  info() << "Walk time: " << walkTime.elapsed() << " (" << checks.size()
-         << (checks.size() == 1 ? " check, " : " checks, ") << symbols
-         << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+  walked();
   outs().flush(); // solving may run until a timeout kills the process
 
   if (dumpSMTOnly || dumpSMTToo) {
