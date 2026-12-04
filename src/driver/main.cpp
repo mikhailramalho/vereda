@@ -695,6 +695,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     auto deref = [&] {
       vereda::checks::Property p = verdict.check->property;
       return p == vereda::checks::Property::NullDereference ||
+             p == vereda::checks::Property::CodeDereference ||
              p == vereda::checks::Property::UseAfterFree ||
              p == vereda::checks::Property::MemcpyBounds ||
              p == vereda::checks::Property::MemsetBounds ||

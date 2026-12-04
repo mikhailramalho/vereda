@@ -574,6 +574,22 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
   return r;
 }
 
+Memory::InvalidCode Memory::invalidCode(Term p) {
+  Term obj = object(p), no = t.boolean(false);
+  InvalidCode bad{no, no};
+  Term offsetBad = t.lnot(t.eq(offset(p), t.bv(0, ptrBits)));
+  for (uint64_t o : candidates(p)) {
+    if (o == 0 || o >= objects.size())
+      continue;
+    Term in = t.eq(obj, t.bv(o, ObjBits));
+    if (isa_and_nonnull<Function>(objects[o].constant))
+      bad.offset = t.lor(bad.offset, t.land(in, offsetBad));
+    else
+      bad.data = t.lor(bad.data, in);
+  }
+  return bad;
+}
+
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   Term obj = object(p), real = t.boolean(false);
   heap = scalar = true;

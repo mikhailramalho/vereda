@@ -1260,6 +1260,14 @@ static void lowerCalls(Module &m) {
           addressTaken.push_back(&f);
       collectedAddressTaken = true;
     }
+    FunctionCallee check = m.getOrInsertFunction(
+        "__vereda_check_call", b.getVoidTy(), c->getCalledOperand()->getType());
+    auto *checkFunction = cast<Function>(check.getCallee());
+    checkFunction->setDoesNotThrow();
+    checkFunction->setOnlyAccessesInaccessibleMemory();
+    checkFunction->addParamAttr(
+        0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+    b.CreateCall(check, {c->getCalledOperand()});
     BasicBlock *head = c->getParent();
     BasicBlock *tail = head->splitBasicBlock(c, head->getName() + ".called");
     head->getTerminator()->eraseFromParent();

@@ -2353,6 +2353,31 @@ private:
                   nullptr, checks::Property::FloatCastOverflow);
       return t.boolean(false);
     }
+    if (name == "__vereda_check_call") {
+      if (!accessChecked())
+        return guard;
+      Term p = enc.value(c.getArgOperand(0));
+      Term null = enc.assuming(mem.equal(p, mem.null()));
+      memory::Memory::InvalidCode bad = mem.invalidCode(p);
+      Term data = enc.assuming(bad.data), offset = enc.assuming(bad.offset);
+      const Instruction &at = c.getDebugLoc() || !site ? c : *site;
+      if (!t.isFalse(null))
+        assertion(at, t.land(guard, null), "dereference failure: NULL pointer", "",
+                  &nullCheck[0], checks::Property::NullDereference);
+      if (!t.isFalse(data))
+        assertion(at, t.land(guard, data),
+                  "dereference failure: Data object accessed with code type", "",
+                  nullptr, checks::Property::CodeDereference);
+      if (!t.isFalse(offset))
+        assertion(at, t.land(guard, offset),
+                  "dereference failure: nonzero offset in function pointer", "",
+                  c.getArgOperand(0), checks::Property::CodeDereference);
+      if (opts.multiProperty)
+        return guard;
+      Term holds = t.lnot(t.lor(null, t.lor(data, offset)));
+      enc.learn(holds, enc.facts);
+      return t.land(guard, holds);
+    }
     if (name == "__vereda_check_alignment") {
       uint64_t align = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
       // As below: an uncounted check must not prune the paths violating it.

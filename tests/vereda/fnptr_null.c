@@ -1,10 +1,9 @@
-// A call through a pointer that is no function of this program goes to an
-// unknown function, as ESBMC's open world has it: the path goes on and the
-// result is unconstrained.
+// Calling null fails before the later unknown callback can execute.
 // RUN: --unwind 2
-// EXPECT: no body for function __vereda_unknown_target
+// RUN: -m32 --property-file %S/properties/valid-memsafety.prp
+// EXPECT: main.null-pointer-dereference.1
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: line 16
+// EXPECT-NOT: no body for function __vereda_unknown_target
 extern void __VERIFIER_assert(int);
 extern int (*callback)(int);
 static int one(void) { return 1; }
