@@ -111,4 +111,27 @@ All ten are incorrectly SUCCESSFUL on main and FAILED with the PR, with
 an explicit bounds diagnostic required by the test. This distinguishes
 actual memory-access checks from aborting at an insufficient supplied bound.
 
+The strengthened fortify_copies_false.c now runs in multi-property mode.
+It requires the copied-byte and untouched-suffix assertion to PASS before
+the deliberate false assertion FAILS. An overall FAILED verdict alone no
+longer passes this test: the bodyless main fallback can produce that verdict
+without proving what the model wrote. Both ILP32 and LP64 configurations
+pass with the PR models and fail the successful-property expectation on
+main at fa9364a5.
+
+## Existing printf checked variants
+
+This PR does not add printf-family models. models/printf.c already delegates
+__sprintf_chk, __snprintf_chk and __asprintf_chk, and their va_list forms,
+to the corresponding unfortified writing models. Those wrappers currently
+ignore flag and the advertised destination size: ordinary memory checks
+validate the actual object, but do not implement glibc's independent slen
+abort rule or all flag-dependent format restrictions.
+
+The stream-output __printf_chk, __fprintf_chk, __vprintf_chk and
+__vfprintf_chk forms have no dedicated model here. They retain the existing
+opaque-call behavior; memory-writing checked wrappers must not be mistaken
+for complete coverage of fortified output. #858 tracks the remaining
+fortified string/output coverage and checked-output semantics.
+
 Follow-up issues: #858 (remaining fortified string and output functions).
