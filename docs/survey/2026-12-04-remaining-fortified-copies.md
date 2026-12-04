@@ -31,7 +31,10 @@ later supplied-bound abort. Checked concatenation and wide string copies now
 check the supplied bound before each character access, preserving earlier writes
 and their actual-object checks. A zero bound stops these functions before a
 source read; a zero count in a fixed-count call reads and writes nothing,
-including through a read-only destination.
+including through a read-only destination. That includes `__strncat_chk` and
+`__wcsncat_chk`: glibc writes their final NUL only when the last character
+copied was not NUL, so a zero count leaves the destination alone (native glibc
+runs `__strncat_chk(c, "abc", 0, 2)` on a const `c` cleanly).
 
 Narrow `__strcpy_chk` and `__stpcpy_chk` are different: generic glibc computes
 `strlen(src)`, checks the supplied bound and only then copies. Keep the existing

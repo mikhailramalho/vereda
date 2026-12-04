@@ -506,9 +506,13 @@ char *__strncat_chk(char *dst, const char *src, size_t n, size_t destlen) {
     if (!c)
       return dst;
   }
-  if (d == destlen)
-    __chk_fail();
-  dst[d] = 0;
+  // As glibc, write the final NUL only when the last character copied was
+  // not NUL; a zero count copies none and writes nothing.
+  if (n) {
+    if (d == destlen)
+      __chk_fail();
+    dst[d] = 0;
+  }
   return dst;
 }
 
@@ -622,9 +626,11 @@ wchar_t *__wcsncat_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destle
     if (!c)
       return dst;
   }
-  if (d == destlen)
-    __chk_fail();
-  dst[d] = 0;
+  if (n) {
+    if (d == destlen)
+      __chk_fail();
+    dst[d] = 0;
+  }
   return dst;
 }
 
