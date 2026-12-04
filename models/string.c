@@ -6,6 +6,7 @@
 // as far as the result needs, as glibc's do: the walker unrolls every
 // iteration, and --unwind bounds each loop.
 #include <stddef.h>
+#include <stdint.h>
 
 void *memset(void *, int, size_t);
 void *malloc(size_t);
@@ -58,12 +59,29 @@ char *strcpy(char *dst, const char *src) {
   return dst;
 }
 
+char *stpcpy(char *dst, const char *src) {
+  while ((*dst = *src)) {
+    ++dst;
+    ++src;
+  }
+  return dst;
+}
+
 char *strncpy(char *dst, const char *src, size_t n) {
   size_t i = 0;
   for (; i < n && src[i]; ++i)
     dst[i] = src[i];
   memset(dst + i, 0, n - i); // the padding, without a loop
   return dst;
+}
+
+char *stpncpy(char *dst, const char *src, size_t n) {
+  size_t i = 0;
+  for (; i < n && src[i]; ++i)
+    dst[i] = src[i];
+  char *end = dst + i;
+  memset(dst + i, 0, n - i);
+  return end;
 }
 
 char *strcat(char *dst, const char *src) {
@@ -437,6 +455,177 @@ char *__strcpy_chk(char *dst, const char *src, size_t destlen) {
   if (srclen >= destlen)
     __chk_fail();
   return strcpy(dst, src);
+}
+
+char *__stpcpy_chk(char *dst, const char *src, size_t destlen) {
+  // Unlike the wide counterpart, glibc sizes the source before any write.
+  size_t len = strlen(src);
+  if (len >= destlen)
+    __chk_fail();
+  memcpy(dst, src, len + 1);
+  return dst + len;
+}
+
+char *__strncpy_chk(char *dst, const char *src, size_t n, size_t destlen) {
+  if (n > destlen)
+    __chk_fail();
+  return strncpy(dst, src, n);
+}
+
+char *__stpncpy_chk(char *dst, const char *src, size_t n, size_t destlen) {
+  if (n > destlen)
+    __chk_fail();
+  return stpncpy(dst, src, n);
+}
+
+// Check the supplied bound before each access, preserving prefix writes
+// and their actual-object checks when a later character will abort.
+char *__strcat_chk(char *dst, const char *src, size_t destlen) {
+  size_t d = strnlen(dst, destlen);
+  if (d == destlen)
+    __chk_fail();
+  for (size_t i = 0;; ++i) {
+    if (d == destlen)
+      __chk_fail();
+    char c = src[i];
+    dst[d++] = c;
+    if (!c)
+      return dst;
+  }
+}
+
+char *__strncat_chk(char *dst, const char *src, size_t n, size_t destlen) {
+  size_t d = strnlen(dst, destlen);
+  if (d == destlen)
+    __chk_fail();
+  for (size_t i = 0; i < n; ++i) {
+    if (d == destlen)
+      __chk_fail();
+    char c = src[i];
+    dst[d++] = c;
+    if (!c)
+      return dst;
+  }
+  if (d == destlen)
+    __chk_fail();
+  dst[d] = 0;
+  return dst;
+}
+
+// glibc's wide checked sizes count wchar_t elements, rather than bytes.
+static size_t checked_wcsnlen(const wchar_t *src, size_t n) {
+  size_t len = 0;
+  while (len < n && src[len])
+    ++len;
+  return len;
+}
+
+wchar_t *__wmemcpy_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
+  if (n > destlen)
+    __chk_fail();
+  // Keep the count in elements: converting it to bytes may wrap size_t.
+  for (size_t i = 0; i < n; ++i)
+    dst[i] = src[i];
+  return dst;
+}
+
+wchar_t *__wmemmove_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
+  if (n > destlen)
+    __chk_fail();
+  if ((uintptr_t)dst < (uintptr_t)src) {
+    for (size_t i = 0; i < n; ++i)
+      dst[i] = src[i];
+  } else {
+    while (n) {
+      --n;
+      dst[n] = src[n];
+    }
+  }
+  return dst;
+}
+
+wchar_t *__wmempcpy_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
+  __wmemcpy_chk(dst, src, n, destlen);
+  return dst + n;
+}
+
+wchar_t *__wmemset_chk(wchar_t *dst, wchar_t c, size_t n, size_t destlen) {
+  if (n > destlen)
+    __chk_fail();
+  return wmemset(dst, c, n);
+}
+
+wchar_t *__wcscpy_chk(wchar_t *dst, const wchar_t *src, size_t destlen) {
+  for (size_t i = 0;; ++i) {
+    if (i == destlen)
+      __chk_fail();
+    wchar_t c = src[i];
+    dst[i] = c;
+    if (!c)
+      return dst;
+  }
+}
+
+wchar_t *__wcpcpy_chk(wchar_t *dst, const wchar_t *src, size_t destlen) {
+  for (size_t i = 0;; ++i) {
+    if (i == destlen)
+      __chk_fail();
+    wchar_t c = src[i];
+    dst[i] = c;
+    if (!c)
+      return dst + i;
+  }
+}
+
+wchar_t *__wcsncpy_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
+  if (n > destlen)
+    __chk_fail();
+  size_t i = 0;
+  for (; i < n && src[i]; ++i)
+    dst[i] = src[i];
+  for (; i < n; ++i)
+    dst[i] = 0;
+  return dst;
+}
+
+wchar_t *__wcpncpy_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
+  if (n > destlen)
+    __chk_fail();
+  size_t len = checked_wcsnlen(src, n);
+  __wcsncpy_chk(dst, src, n, destlen);
+  return dst + len;
+}
+
+wchar_t *__wcscat_chk(wchar_t *dst, const wchar_t *src, size_t destlen) {
+  size_t d = checked_wcsnlen(dst, destlen);
+  if (d == destlen)
+    __chk_fail();
+  for (size_t i = 0;; ++i) {
+    if (d == destlen)
+      __chk_fail();
+    wchar_t c = src[i];
+    dst[d++] = c;
+    if (!c)
+      return dst;
+  }
+}
+
+wchar_t *__wcsncat_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
+  size_t d = checked_wcsnlen(dst, destlen);
+  if (d == destlen)
+    __chk_fail();
+  for (size_t i = 0; i < n; ++i) {
+    if (d == destlen)
+      __chk_fail();
+    wchar_t c = src[i];
+    dst[d++] = c;
+    if (!c)
+      return dst;
+  }
+  if (d == destlen)
+    __chk_fail();
+  dst[d] = 0;
+  return dst;
 }
 
 char *__strdup(const char *s) {
