@@ -523,6 +523,7 @@ private:
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
+  static constexpr char callInvalidCheck = 0;
   static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
@@ -1824,8 +1825,16 @@ private:
   // Allocation-failure exits collect one state per loop iteration. These
   // states are unused unless the selected property inspects memory at exit:
   // valid-memcleanup at each, valid-memsafety at exit and _Exit but not at
-  // abort (leaks).
-  bool exitsWithoutMemory(const BasicBlock &bb) const {
+  // abort (leaks). Nor does any property but termination inspect them where
+  // the block only enters an endless loop, which ends its paths (loop());
+  // merging uthash's one per iteration grew with the bound.
+  bool exitsWithoutMemory(const BasicBlock &bb) {
+    if (auto *br = dyn_cast<UncondBrInst>(bb.getTerminator());
+        br && bb.size() == 1 && opts.property != Property::Termination) {
+      FunctionInfo &fi = info(*const_cast<Function *>(bb.getParent()));
+      Loop *l = fi.li.getLoopFor(br->getSuccessor(0));
+      return l && l->getHeader() == br->getSuccessor(0) && !l->contains(&bb) && endless(fi, l);
+    }
     if (opts.property == Property::ValidMemCleanup || bb.size() != 2 ||
         !isa<UnreachableInst>(bb.back()))
       return false;
@@ -1840,7 +1849,8 @@ private:
   }
 
   // Whether an allocation failing at c only exits: c's block tests its result
-  // against null and the null side calls exit at once (exitsWithoutMemory).
+  // against null and the null side calls exit or spins at once
+  // (exitsWithoutMemory).
   // Before the test the block may store the result and load it back from
   // where it went (the same constant fields of the same address), load from
   // allocas only ever loaded and stored, and compute addresses. Nothing else
@@ -1848,7 +1858,7 @@ private:
   // pointers, which the success checks the same way), and once the result is
   // stored nothing else is loaded, since that could read the result too. A
   // failure there violates no property, so the call is taken to succeed.
-  bool failureExits(const CallBase &c) const {
+  bool failureExits(const CallBase &c) {
     if (c.isTerminator()) // an invoke
       return false;
     SmallVector<const Value *, 2> holders; // where the result was stored
@@ -2449,6 +2459,35 @@ private:
                   nullptr, checks::Property::FloatCastOverflow);
       return t.boolean(false);
     }
+    if (name == "__vereda_check_call") {
+      if (!accessChecked())
+        return guard;
+      Term p = enc.value(c.getArgOperand(0));
+      Term null = enc.assuming(mem.equal(p, mem.null()));
+      memory::Memory::InvalidCode bad = mem.invalidCode(p);
+      Term data = enc.assuming(bad.data), offset = enc.assuming(bad.offset);
+      Term invalid = enc.assuming(bad.invalid);
+      const Instruction &at = c.getDebugLoc() || !site ? c : *site;
+      if (!t.isFalse(null))
+        assertion(at, t.land(guard, null), "dereference failure: NULL pointer", "",
+                  &nullCheck[0], checks::Property::NullDereference);
+      if (!t.isFalse(data))
+        assertion(at, t.land(guard, data),
+                  "dereference failure: Data object accessed with code type", "",
+                  nullptr, checks::Property::CodeDereference);
+      if (!t.isFalse(offset))
+        assertion(at, t.land(guard, offset),
+                  "dereference failure: nonzero offset in function pointer", "",
+                  c.getArgOperand(0), checks::Property::CodeDereference);
+      if (!t.isFalse(invalid))
+        assertion(at, t.land(guard, invalid), "dereference failure: invalid code pointer", "",
+                  &callInvalidCheck, checks::Property::InvalidPointer);
+      if (opts.multiProperty)
+        return guard;
+      Term holds = t.lnot(t.lor(t.lor(null, invalid), t.lor(data, offset)));
+      enc.learn(holds, enc.facts);
+      return t.land(guard, holds);
+    }
     if (name == "__vereda_check_alignment") {
       uint64_t align = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
       // As below: an uncounted check must not prune the paths violating it.
@@ -2600,9 +2639,9 @@ private:
       throw Unsupported("call to " + llvm::demangle(name.str()) + " returning a struct at " +
                         ir::location(c).display());
     // An unknown external returns an unconstrained value and may write all
-    // of each object it gets a pointer to (read, fgets, ioctl), except a
-    // constant and what its attributes, which LLVM infers for the C library,
-    // say it only reads. With a constant format without positional
+    // of each object it gets a pointer to (the bodyless ioctl the model
+    // calls for requests outside its table), except a constant and what its
+    // attributes, which LLVM infers for the C library, say it only reads. With a constant format without positional
     // arguments, scanf writes its variadic arguments as scan says, and
     // printf only those of its %n conversions, as printed says. Unless its
     // attributes say it writes only its arguments' memory, it may also
