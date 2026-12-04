@@ -100,8 +100,8 @@ original main timeout. The good no-overflow case takes 1.41 seconds in the final
 repetitions versus the original 200.20-second timeout. The bad twin remains
 FALSE_OVERFLOW with recvResult == 13 in its fourteen-byte buffer and data ==
 INT_MAX. Its small stable time cost is 0.71 to 0.81 seconds; RSS rises from
-76760 to 83576 KiB, or 8.88 percent. This is within the requested ten-percent
-memory allowance, not a claim of zero overhead.
+76760 to 83576 KiB, or 8.88 percent. The targeted improvement therefore has
+a small, stable time and memory cost on the bad twin.
 
 | Task/checks | Main | Final | Main/final RSS KiB |
 | --- | --- | --- | --- |
