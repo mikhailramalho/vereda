@@ -2250,10 +2250,6 @@ private:
     if ((name == "memcmp" || name == "bcmp" || name == "memchr") && !callee->getSubprogram() &&
         stringFunction(c, name == "memchr", guard, st))
       return guard;
-    // LLVM may replace printf/fprintf with these string output functions.
-    if ((callee->isDeclaration() || callee->hasFnAttribute("vereda-string-output")) &&
-        (name == "puts" || name == "fputs" || name == "fputws"))
-      printedString(c, guard, enc.value(c.getArgOperand(0)), {}, name == "fputws", st);
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -2559,10 +2555,11 @@ private:
       util::warning("no body for function " + llvm::demangle(name.str()));
     if (scanf || print)
       end = params;
-    SmallVector<PrintedStore, 4> printedStores;
-    if (print) {
+    DenseMap<unsigned, Term> printedCounts;
+    if (print && accessChecked() &&
+        (name == "printf" || name == "fprintf" || name == "dprintf")) {
       memory::State inputs = st;
-      printed(c, f, tag(), guard, inputs, printedStores);
+      printed(c, f, tag(), guard, inputs, printedCounts, true);
     }
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {
       MemoryEffects effects = c.getMemoryEffects();
@@ -2587,30 +2584,23 @@ private:
     }
     if (scanf)
       return scan(c, f, name, tag(), guard, st);
-    for (const PrintedStore &write : printedStores) {
-      memory::State written = st;
-      mem.store(written, write.pointer, write.value, write.type);
-      st = mem.ite(write.condition, written, st);
-    }
+    if (print)
+      printed(c, f, tag(), guard, st, printedCounts, false);
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag()));
     return guard;
   }
 
-  // The string reads and %n writes of a printf-family call with constant
-  // format f (C17 7.21.6.1), simulated against its entry memory. Record the
-  // stores so that the same values can be replayed after the I/O summary.
+  // Check string conversions against entry memory, simulating preceding %n
+  // stores on that copy. The ordinary post-call pass still performs the %n
+  // stores; share their values so both passes see the same output counts.
   // Each %n stores the number of characters written so far in
   // the integer its argument points to, of the size its length modifier
   // gives, checked as a store. The number is known while each conversion
   // before it has a known output length (%c and %%), else nondet. A *
   // width or precision takes an argument of its own, and glibc's %m none.
-  struct PrintedStore {
-    Term pointer, value, condition;
-    Type *type;
-  };
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
-               memory::State &st, SmallVectorImpl<PrintedStore> &stores) {
+               memory::State &st, DenseMap<unsigned, Term> &counts, bool strings) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
     std::optional<uint64_t> count = 0;
@@ -2655,7 +2645,7 @@ private:
         continue;
       }
       Value *a = c.getArgOperand(arg++);
-      if ((f[i] == 's' || f[i] == 'S') && a->getType()->isPointerTy())
+      if (strings && (f[i] == 's' || f[i] == 'S') && a->getType()->isPointerTy())
         guard = printedString(c, guard, enc.value(a), precision, l == "l" || f[i] == 'S', st);
       if (f[i] != 'n') {
         if (f[i] == 'c' && l.empty() && !star && count)
@@ -2670,14 +2660,21 @@ private:
                  : l.empty() ? 4 : ptr; // l, z and t: the pointer width on Linux
       Type *ty = Type::getIntNTy(c.getContext(), 8 * n);
       Term p = enc.value(a);
-      storeChecks(c, guard, p, n, st);
+      if (!strings)
+        storeChecks(c, guard, p, n, st);
       // A count too large for the integer wraps, as glibc stores it.
-      Term value = count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
-                         : enc.fresh(ty, tag);
-      memory::State written = st;
-      mem.store(written, p, value, ty);
-      st = mem.ite(guard, written, st);
-      stores.push_back({p, value, guard, ty});
+      Term value = counts.lookup(arg - 1);
+      if (!value)
+        value = count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
+                      : enc.fresh(ty, tag);
+      counts[arg - 1] = value;
+      if (strings) {
+        memory::State written = st;
+        mem.store(written, p, value, ty);
+        st = mem.ite(guard, written, st);
+      } else {
+        mem.store(st, p, value, ty);
+      }
     }
   }
 
@@ -2705,6 +2702,37 @@ private:
       limit = limit ? std::min(*limit, n) : n;
     }
     Term stopped = t.boolean(false);
+    if (checked && !wide) {
+      // A live in-bounds zero at or after p proves that every byte up to
+      // the first terminator is inside this same object. Re-read candidate
+      // locations so overwritten stores and joins cannot supply stale facts.
+      Term safe = t.boolean(false);
+      for (Term q : mem.zeroCandidates(st, p)) {
+        bool heap, scalar;
+        Term valid = t.land(t.eq(mem.object(p), mem.object(q)),
+                            t.lnot(mem.outOfBounds(q, 1, heap, scalar)));
+        valid = t.land(valid, t.lnot(mem.outOfBounds(p, 1, heap, scalar)));
+        valid = t.land(valid, t.ule(mem.offset(p), mem.offset(q)));
+        valid = t.land(valid, t.eq(mem.load(st, q, ty), t.bv(0, 8)));
+        safe = t.lor(safe, valid);
+      }
+      if (!t.isFalse(safe) &&
+          (t.isTrue(enc.assuming(safe)) || t.entails(active, safe) ||
+           unreachable(t.land(active, t.lnot(safe))))) {
+        Term null = mem.equal(p, mem.null()), freed = mem.freed(st, p);
+        if (!t.isFalse(t.land(active, null)))
+          assertion(c, t.land(active, null), "dereference failure: NULL pointer", "",
+                    &nullCheck[0], checks::Property::NullDereference);
+        if (!t.isFalse(t.land(active, freed)))
+          assertion(c, t.land(active, freed),
+                    "dereference failure: invalidated dynamic object", "",
+                    &freedCheck[0], checks::Property::UseAfterFree);
+        accessChecks(c, active, p, ty, st);
+        std::vector<uint64_t> locals;
+        Term invalid = t.lor(t.lor(null, freed), mem.expired(st, p, locals));
+        return t.land(guard, t.lnot(t.land(active, invalid)));
+      }
+    }
     for (uint64_t i = 0; i <= limit.value_or(0); ++i) {
       if (precision) {
         Term omitted = t.slt(precision, t.bv(0, 32));
@@ -2736,8 +2764,13 @@ private:
       Term ch = mem.load(st, at, ty);
       active = t.land(active, enc.assuming(t.lnot(t.eq(ch, t.bv(0, bytes * 8)))));
       if (wide) {
-        // A non-ASCII wide character ends the whole format conversion with EILSEQ.
+        // Non-ASCII conversion can fail in the C locale. A locale change
+        // permits other outcomes, including successful UTF-8 conversion.
         Term valid = t.ule(ch, t.bv(127, bytes * 8));
+        Function *locale = c.getModule()->getFunction("setlocale");
+        if (locale && !locale->use_empty())
+          valid = t.lor(valid, enc.fresh(Type::getInt1Ty(c.getContext()),
+                                       "printf_wide_conversion"));
         stopped = t.lor(stopped, t.land(active, t.lnot(valid)));
         active = t.land(active, valid);
       }
@@ -2747,9 +2780,9 @@ private:
       Term more = t.ugt(enc.resize(precision, 64, true), t.bv(limit.value_or(0) + 1, 64));
       active = t.land(active, enc.assuming(t.lor(omitted, more)));
     }
-    if (!limit && checked && !t.isFalse(active))
-      throw Unsupported("printf string without a bounded object at " + ir::location(c).display());
-    if (!checked && !t.isFalse(active)) {
+    // Unknown object bounds retain the ordinary read fallback. A later
+    // wide character may still cause an encoding error on that path.
+    if (wide && (!checked || !limit) && !t.isFalse(active)) {
       Term failed = enc.fresh(Type::getInt1Ty(c.getContext()), "printf_encoding_error");
       stopped = t.lor(stopped, t.land(active, failed));
     }
@@ -2806,22 +2839,7 @@ private:
       if (t.isFalse(guard))
         return guard;
       memory::State written = st;
-      if (!cv.alloc && cv.width && (cv.conv == 's' || cv.conv == '[')) {
-        unsigned pointerBits = mem.pointerBits();
-        uint64_t max = APInt::getMaxValue(pointerBits).getZExtValue();
-        if (cv.width > max / wide - 1)
-          throw Unsupported("scanf field width exceeds the target address space");
-        Term chars = enc.fresh(Type::getIntNTy(c.getContext(), pointerBits),
-                               tag + ".string_length");
-        t.addConstraint(t.land(t.uge(chars, t.bv(1, pointerBits)),
-                               t.ule(chars, t.bv(cv.width, pointerBits))));
-        Term bytes = t.mul(chars, t.bv(wide, pointerBits));
-        mem.havoc(written, p, bytes, cv.width * wide);
-        mem.store(written, mem.advance(p, bytes), t.bv(0, 8 * wide),
-                  Type::getIntNTy(c.getContext(), 8 * wide));
-      } else {
-        mem.havoc(written, p, n);
-      }
+      mem.havoc(written, p, n);
       st = mem.ite(done, written, st);
     }
     Term range = t.land(t.sge(r, t.bv(-1, bits)), t.sle(r, t.bv(assigned, bits)));

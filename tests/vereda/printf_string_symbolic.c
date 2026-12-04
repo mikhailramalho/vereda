@@ -1,8 +1,9 @@
-// An address-space-sized interval must not become a native enumeration.
+// An address-space-sized interval keeps the plain-read fallback.
 // RUN: --unwind 2 -m32
 // RUN: --unwind 2 -m64
 // RUN: --unwind 2 -DWIDE=1
-// EXPECT: ^VERIFICATION UNKNOWN: unsupported: printf string without a bounded object
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^VERIFICATION UNKNOWN
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>

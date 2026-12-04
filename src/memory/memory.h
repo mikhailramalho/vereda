@@ -157,6 +157,9 @@ public:
   // when their sizes or the current path's ranges supply one. Unexplained
   // provenance or a possible non-null foreign address has no such bound.
   std::optional<uint64_t> maxObjectSize(encode::Term p);
+  // Suggested byte-zero locations from a bounded walk of current array stores.
+  // These are candidates only: callers must re-read and prove their validity.
+  std::vector<encode::Term> zeroCandidates(const State &st, encode::Term p);
   encode::Term address(encode::Term p);   // ptrtoint
   // Whether p is a multiple of align (a power of two). Each object a choice
   // of pointers may point to is decided on its own: by the offset alone when

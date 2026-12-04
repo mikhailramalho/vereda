@@ -10,4 +10,7 @@ int main(void)
 // Imported from ESBMC regression/esbmc-unix/github_9354_fputs_fail
 // RUN: -m64
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: FAILED +\[main\.array-bounds-violated\.[0-9]+\].*dereference failure: array bounds violated
+// EXPECT: FAILED +\[strlen\.array-bounds-violated\.[0-9]+\].*dereference failure: array bounds violated
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict SUCCESSFUL

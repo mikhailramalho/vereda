@@ -217,6 +217,10 @@ def header(origin, mode, args, expected, test_dir, builtins):
     sources call the __ESBMC_ and __CPROVER_ functions in builtins."""
     flags, files, missing = translate(args, test_dir)
     regexes = [r for r in expected if r.split()[0] not in DIRECTIVES]
+    # EOF leaves these buffers uninitialized before printf reads them.
+    if origin in {"cstd/scanf", "cstd/scanf_malloc_2"}:
+        regexes = [r.replace("VERIFICATION SUCCESSFUL", "VERIFICATION FAILED") for r in regexes]
+        mode = "CORE"
     # These pointer-relation tests rely on ESBMC assuming the symbolic size bound.
     if origin in {"esbmc/ptr_rel_huge_object_alloca", "esbmc/ptr_rel_huge_object_vla"}:
         if "--vla-size-check=false" not in flags:
@@ -224,9 +228,6 @@ def header(origin, mode, args, expected, test_dir, builtins):
     if origin in {"esbmc/vla_above_ptrdiff_max", "esbmc/vla_no_size_check_fail"}:
         regexes = [r.replace("object size exceeds PTRDIFF_MAX", "alloca: size exceeds PTRDIFF_MAX")
                    for r in regexes]
-    # String-output checks belong to the call site, rather than the model's strlen.
-    if origin == "esbmc-unix/github_9354_fputs_fail":
-        regexes = [r.replace(r"strlen\.", r"main\.") for r in regexes]
     # Explicit target flags satisfy these requirements independently of the host.
     target = "-m64" if "-m64" in flags else "-m32" if "-m32" in flags else None
     architectures = {"REQUIRES arch32": "-m32", "REQUIRES arch64": "-m64"}
@@ -907,8 +908,6 @@ PRESERVED_TESTS = {
 # Tests Vereda gets wrong in a way to fix, by ESBMC path: they are imported
 # as KNOWNBUG, with the reason.
 KNOWN_BUGS = {
-    "cstd/scanf": "upstream safe expectation ignores scanf failure; see #837",
-    "cstd/scanf_malloc_2": "upstream safe expectation ignores scanf failure; see #837",
     "esbmc/array_loop_summary_counter": "out of memory, over 16 GB",
     "esbmc/array_loop_summary_decrement": "out of memory, over 16 GB",
     "esbmc/array_loop_summary_store": "out of memory, over 16 GB",
