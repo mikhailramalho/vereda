@@ -55,7 +55,8 @@ class Tool(benchexec.tools.template.BaseTool2):
 
     def get_value_from_output(self, output, identifier):
         """The reason column (identifier "reason"): why there is no verdict,
-        the text after VERIFICATION UNKNOWN, or the last error line."""
+        the text after VERIFICATION UNKNOWN, the last error line, or the
+        first error clang gave compiling the task."""
         if identifier != "reason":
             return None
         for line in reversed(output):
@@ -64,4 +65,7 @@ class Tool(benchexec.tools.template.BaseTool2):
         for line in reversed(output):
             if line.startswith(("vereda.py: ", "vereda: ")):
                 return line.strip()
+        for line in output:
+            if ": error: " in line:
+                return "clang: " + line.split(": error: ", 1)[1].strip()
         return None
