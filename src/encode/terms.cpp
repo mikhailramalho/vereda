@@ -1986,6 +1986,67 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
   return it != filled.end() ? it->second.second : Ref();
 }
 
+bool Terms::guardStrides(const Ref &e, bool guard) {
+  enum : unsigned {
+    Nonlinear = 1, ValueArithmetic = 2, ComplexChoice = 4,
+    All = Nonlinear | ValueArithmetic | ComplexChoice
+  };
+  if (!e || e.entry())
+    return true;
+  auto inner = [this](const void *p) -> const Node * {
+    if (!p || (reinterpret_cast<uintptr_t>(p) & 1))
+      return nullptr;
+    auto it = nodes.find(p);
+    if (it == nodes.end())
+      return nullptr;
+    const Node &n = entries[it->second].n;
+    return n.op == Op::Select ? nullptr : &n;
+  };
+  auto known = [&](const void *p) { return !inner(p) || strides.count(p); };
+  auto value = [&](const void *p) { return inner(p) ? strides.lookup(p) : 0u; };
+  llvm::SmallVector<const void *, 32> stack{e.id()};
+  while (!stack.empty()) {
+    const void *p = stack.back();
+    if (known(p)) {
+      stack.pop_back();
+      continue;
+    }
+    const Node &n = *inner(p);
+    bool arithmetic = n.op == Op::Mul || n.op == Op::UDiv || n.op == Op::SDiv ||
+                      n.op == Op::URem || n.op == Op::SRem;
+    bool hard = arithmetic;
+    if (n.op == Op::Mul) {
+      const APInt *a = constant(n.a), *b = constant(n.b);
+      hard = !((a && a->isPowerOf2()) || (b && b->isPowerOf2()));
+    }
+    // A nonlinear root already decides the result, without visiting its DAG.
+    if (hard) {
+      stack.pop_back();
+      strides.try_emplace(p, Nonlinear);
+      continue;
+    }
+    const void *kids[] = {n.a.id(), n.b.id(), n.c.id()};
+    bool ready = true;
+    for (const void *k : kids)
+      if (k && !known(k)) {
+        stack.push_back(k);
+        ready = false;
+      }
+    if (!ready)
+      continue;
+    stack.pop_back();
+    unsigned flags = arithmetic ? ValueArithmetic : 0u;
+    if (n.op == Op::Ite && (!constant(n.b) || !constant(n.c)))
+      flags |= ComplexChoice;
+    // An ITE guard is shared by the byte choices, so only nonlinear
+    // arithmetic there disqualifies it. Its value arms stay simple.
+    for (unsigned i = 0; i < 3; ++i)
+      flags |= value(kids[i]) & (n.op == Op::Ite && i == 0 ? Nonlinear : All);
+    strides.try_emplace(p, flags);
+  }
+  return !(value(e.id()) & (guard ? Nonlinear : All));
+}
+
 bool Terms::arithmetic(const Ref &e) {
   if (!e || e.entry())
     return false;
