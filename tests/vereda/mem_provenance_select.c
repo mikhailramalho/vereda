@@ -48,6 +48,10 @@ static void sync(struct Stream *s) {
     }
   }
   *output = buffer;
+#ifdef INVERT
+  // writer may now clear p through the joined stream's buffer.
+  stream->buffer = (char *)output;
+#endif
   writer(s);
 }
 int main(void) {
@@ -57,9 +61,5 @@ int main(void) {
     return 0;
   __VERIFIER_assert(p != 0);
   sync(s);
-#ifdef INVERT
-  __VERIFIER_assert(p == 0);
-#else
   __VERIFIER_assert(p != 0);
-#endif
 }

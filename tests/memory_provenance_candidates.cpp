@@ -24,6 +24,7 @@ int main() {
       };
       Term root = allocate(), a = allocate(shape != 3), b = allocate(shape != 3);
       Term unrelated = allocate(), privateUnrelated = allocate(false);
+      Term filled = allocate(); // only shape 1's other arm fills with it
       if (shape == 3) {
         mem.own(st, a);
         mem.own(st, b);
@@ -40,7 +41,7 @@ int main() {
       array = t.store(array, t.bv(1, bits), mem.object(b));
       if (shape == 1)
         array = t.ite(t.symbol("choice", (*solver)->mkBoolSort()), array,
-                      t.constArray(indexSort, mem.object(b)));
+                      t.constArray(indexSort, mem.object(filled)));
       // Capped explained and unexplained tails use the same exposed fallback.
       // The uncapped shape also exercises explicit private provenance values.
       if (shape >= 4)
@@ -55,12 +56,18 @@ int main() {
       st.known.set({bId, 0}, {t.bv(23, 8), intProv});
       st.known.set({rootId, 0}, {t.bv(0, 8), provenance});
       st.known.set({unrelatedId, 0}, {t.bv(42, 8), intProv});
+      uint64_t filledId = t.constant(mem.object(filled))->getZExtValue();
+      st.known.set({filledId, 0}, {t.bv(31, 8), intProv});
       uint64_t privateId = t.constant(mem.object(privateUnrelated))->getZExtValue();
       st.known.set({privateId, 0}, {t.bv(57, 8), intProv});
       mem.havocCall(st, {root}, {}, true);
       auto *byte = llvm::Type::getInt8Ty(ctx);
       for (auto [target, old] : {std::pair{a, 17u}, std::pair{b, 23u}}) {
         Term changed = t.lnot(t.eq(mem.load(st, target, byte), t.bv(old, 8)));
+        assert((*solver)->checkSatAssuming({t.solverTerm(changed)}) == camada::CheckResult::SAT);
+      }
+      if (shape == 1) {
+        Term changed = t.lnot(t.eq(mem.load(st, filled, byte), t.bv(31, 8)));
         assert((*solver)->checkSatAssuming({t.solverTerm(changed)}) == camada::CheckResult::SAT);
       }
       Term loaded = mem.load(st, unrelated, byte);

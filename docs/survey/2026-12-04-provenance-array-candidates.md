@@ -12,8 +12,9 @@ arms, and a constant array contributes its fill value. Ignoring the read
 index is conservative because every possible array value remains covered.
 Each array node is visited once and at most 256 array nodes are expanded.
 An unexplained symbol retains the existing exposed-object fallback.
-Exhausting the budget on a known array includes every allocated object,
-including private objects that may be hidden below the unvisited tail.
+Exhausting the budget on a known array falls back to the exposed objects
+too; 2026-12-04-capped-provenance-exposure-proof.md shows why that covers
+the unvisited tail.
 
 The original reproducer uses the #409 stream model with its two
 workarounds removed. Main at ebbd4b6d reports the final assertion false;
@@ -89,8 +90,12 @@ increase did not recur in the two additional comparisons.
 The full Vereda suite completed 1521 configurations with zero failures
 and one existing skip. The imported sample selected 934 configurations,
 with zero failures and 490 existing skips. The reduced positive C test
-fails on main with both data models and passes with this change. Its
-inverted assertion fails with this change on both data models, and the
-memory-stage unit test passes all eight width/shape combinations.
+fails on main with both data models and passes with this change. Its twin stores a pointer to the asserted
+local through the joined stream, so the bodyless writer may clear it, and
+fails on both data models. Dropping any one branch of the array walk
+leaves the twin failing (the local reaches the writer by another route),
+so the memory-stage unit test guards the walk: each of the four mutants
+(stored array, choice arm, fill value, unexplained fallback) fails it,
+and it passes all twelve width/shape combinations unmutated.
 
 Follow-up issues: #409.
