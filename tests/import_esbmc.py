@@ -784,6 +784,7 @@ ESBMC_ONLY = [
 
 # Single tests left out, by ESBMC path, with the reason.
 SKIPPED_TESTS = {
+    "cbmc/01_cbmc_Pointer24": "increments an uninitialized pointer, which C leaves undefined; ESBMC's answer rests on its object model",
     "esbmc/github_243": "64-bit CIL Linux driver benchmark run under -m32; OOMs over 4 GiB in CI",
     "esbmc/vasprintf_unbounded_s_no_overflow": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
     "esbmc/vasprintf_unbounded_s_overflow_fail": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
@@ -801,7 +802,21 @@ LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, p
 # property and line (docs/survey/2026-12-04-esbmc-only-expectations.md).
 VEREDA_EXPECTATIONS = ("expectations rewritten for Vereda: the checks it folds and ESBMC's "
                        "numbering, text and trace values dropped")
+SAME_OBJECT_REWRITTEN = ("rewritten without __ESBMC_same_object and __ESBMC_POINTER_OBJECT, which "
+                         "Vereda does not support: == and != tell objects apart, and a relational "
+                         "comparison says two pointers share one")
 PRESERVED_TESTS = {
+    "k-induction/github_7964_leave_entry": SAME_OBJECT_REWRITTEN,
+    "esbmc/bitcast_pointer_to_pointer_fold": SAME_OBJECT_REWRITTEN,
+    "esbmc/github_10798_fail": SAME_OBJECT_REWRITTEN,
+    "esbmc/github_10798_memcpy_fail": SAME_OBJECT_REWRITTEN,
+    "esbmc/github_10798_struct_fail": SAME_OBJECT_REWRITTEN,
+    "esbmc/github_9272_object_fail": SAME_OBJECT_REWRITTEN,
+    "esbmc/irep2_only_pointer_intrinsics": SAME_OBJECT_REWRITTEN,
+    "esbmc/same-object1": SAME_OBJECT_REWRITTEN,
+    "esbmc/same-object2": SAME_OBJECT_REWRITTEN,
+    "esbmc/same_object_distinct_fold": SAME_OBJECT_REWRITTEN,
+    "esbmc/same_object_distinct_fold_fail": SAME_OBJECT_REWRITTEN,
     "esbmc-unix/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "parallel-solving/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "bitwuzla/github_1352-success": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 5 to stay well inside the test timeout",

@@ -10,10 +10,10 @@ int main()
   int *p = &x;
   void *q = *(void **)&p;
   __VERIFIER_assert(q != NULL); // q is not NULL
-  __VERIFIER_assert(__ESBMC_same_object(q, &x)); // q points at x
+  __VERIFIER_assert(q == &x); // q points at x
   return 0;
 }
 // Imported from ESBMC regression/esbmc/bitcast_pointer_to_pointer_fold
-// Needs: __ESBMC_same_object
-// MODE: FUTURE
+// Rewritten without __ESBMC_same_object and __ESBMC_POINTER_OBJECT: == and != tell objects apart,
+// and a relational comparison, which must stay in one object, says two pointers share one.
 // EXPECT: ^VERIFICATION SUCCESSFUL$
