@@ -3,7 +3,7 @@
 // RUN: -m32 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: main.null-pointer-dereference.1
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT-NOT: no body for function __vereda_unknown_target
+// EXPECT-NOT: call through a pointer to no function of the program
 extern void __VERIFIER_assert(int);
 extern int (*callback)(int);
 static int one(void) { return 1; }
