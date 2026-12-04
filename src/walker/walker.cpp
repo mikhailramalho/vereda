@@ -1755,8 +1755,16 @@ private:
   // Allocation-failure exits collect one state per loop iteration. These
   // states are unused unless the selected property inspects memory at exit:
   // valid-memcleanup at each, valid-memsafety at exit and _Exit but not at
-  // abort (leaks).
-  bool exitsWithoutMemory(const BasicBlock &bb) const {
+  // abort (leaks). Nor does any property but termination inspect them where
+  // the block only enters an endless loop, which ends its paths (loop());
+  // merging uthash's one per iteration grew with the bound.
+  bool exitsWithoutMemory(const BasicBlock &bb) {
+    if (auto *br = dyn_cast<UncondBrInst>(bb.getTerminator());
+        br && bb.size() == 1 && opts.property != Property::Termination) {
+      FunctionInfo &fi = info(*const_cast<Function *>(bb.getParent()));
+      Loop *l = fi.li.getLoopFor(br->getSuccessor(0));
+      return l && l->getHeader() == br->getSuccessor(0) && !l->contains(&bb) && endless(fi, l);
+    }
     if (opts.property == Property::ValidMemCleanup || bb.size() != 2 ||
         !isa<UnreachableInst>(bb.back()))
       return false;
@@ -1771,7 +1779,8 @@ private:
   }
 
   // Whether an allocation failing at c only exits: c's block tests its result
-  // against null and the null side calls exit at once (exitsWithoutMemory).
+  // against null and the null side calls exit or spins at once
+  // (exitsWithoutMemory).
   // Before the test the block may store the result and load it back from
   // where it went (the same constant fields of the same address), load from
   // allocas only ever loaded and stored, and compute addresses. Nothing else
@@ -1779,7 +1788,7 @@ private:
   // pointers, which the success checks the same way), and once the result is
   // stored nothing else is loaded, since that could read the result too. A
   // failure there violates no property, so the call is taken to succeed.
-  bool failureExits(const CallBase &c) const {
+  bool failureExits(const CallBase &c) {
     if (c.isTerminator()) // an invoke
       return false;
     SmallVector<const Value *, 2> holders; // where the result was stored
