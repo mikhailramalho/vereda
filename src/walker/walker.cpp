@@ -3215,8 +3215,8 @@ private:
   // The one value v takes where guard holds (0 if it holds nowhere), which
   // the solver checks unless folding terms as they are built, the path's
   // bounds or a guard already found infeasible settle it. None when v may
-  // take several. A proven-infeasible path also clears guard so its caller
-  // stops walking instead of treating the result as a reachable zero size.
+  // take several. A uniqueness proof also holds on an infeasible path,
+  // so that case checks feasibility before returning the candidate.
   std::optional<uint64_t> single(Term v, Term &guard) {
     if (const APInt *c = t.constant(v))
       return c->getLimitedValue();
@@ -3229,14 +3229,27 @@ private:
       return r->lo;
     // Symbolic memory-size queries can train the final solve (#452).
     t.preserveQueryState();
-    camada::CheckResult feasible = encode::checked(s, s.checkSatAssuming({t.solverTerm(guard)}));
+    constexpr uint64_t candidate = 0;
+    Term different = t.lnot(t.eq(v, t.bv(candidate, v.width())));
+    // An UNSAT result proves the candidate on every feasible execution.
+    // A SAT result supplies the witness for the ordinary uniqueness check.
+    auto feasible = encode::checked(s, s.checkSatAssuming(
+        {t.solverTerm(guard), t.solverTerm(different)}));
     if (feasible == camada::CheckResult::UNSAT) {
-      unsatGuards.insert(guard.id());
-      guard = t.boolean(false);
-      return 0; // the path is infeasible
+      if (unreachable(guard)) {
+        guard = t.boolean(false);
+        return 0;
+      }
+      return candidate;
     }
     if (feasible != camada::CheckResult::SAT)
       return std::nullopt;
+    uint64_t epoch = t.constraintsEpoch();
+    if (satEpoch != epoch) {
+      satGuards.clear();
+      satEpoch = epoch;
+    }
+    satGuards.insert(guard.id());
     auto model = s.getBVUnsigned(t.solverTerm(v));
     if (!model)
       return std::nullopt;
