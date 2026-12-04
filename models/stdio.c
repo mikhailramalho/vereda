@@ -2,8 +2,8 @@
 // descriptors. A bodyless call gives the objects it gets pointers to nondet
 // contents, so a stream must be an object of its own: a pointer from a
 // bodyless fopen could point anywhere, and such a call refuses it. fmemopen
-// and open_memstream keep the memory their streams write to in the stream
-// (see below).
+// and open_memstream keep the memory their streams write to in the stream,
+// so that the bodyless calls on it write there (see below).
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -35,6 +35,61 @@ void __vereda_library_held(const void *p);
 // read of a stream pointer has to walk past.
 extern FILE __vereda_stdin, __vereda_stdout, __vereda_stderr;
 FILE *stdin = &__vereda_stdin, *stdout = &__vereda_stdout, *stderr = &__vereda_stderr;
+
+// The most recent open_memstream stream, its ptr and size arguments and its
+// buffer. They are globals, not fields of the FILE, because a bodyless call
+// that gets the stream rewrites every field. A later open_memstream
+// replaces them (with nulls where it fails), and the earlier stream's
+// buffer then never moves.
+static FILE *memstream;
+static char **memstream_ptr;
+static size_t *memstream_size;
+static char *memstream_buf;
+
+// A buffer for an open_memstream stream, or null: glibc's always holds the
+// terminating NUL, so it has at least a byte.
+static char *memstream_alloc(void) {
+  size_t n = __VERIFIER_nondet_ulong();
+  __VERIFIER_assume(n >= 1);
+  return malloc(n);
+}
+
+// glibc's _IO_mem_sync on s, the memstream: where the buffer is full, it
+// grows, which moves it (unless the allocation fails), then *ptr and *size
+// are updated (#409). The new buffer goes into s, the stream fflush got,
+// not through memstream: a pointer loaded from a global that was null on
+// other paths has no single object, and a store through it makes the
+// stream's pointers unknown to the bodyless calls on it, which would then
+// write every object the program exposed (#809).
+static void memstream_sync(FILE *s) {
+  if (__VERIFIER_nondet_int()) {
+    char *b = memstream_alloc();
+    if (b) {
+      free(memstream_buf);
+      memstream_buf = b;
+      s->_IO_buf_base = b;
+    }
+  }
+  *memstream_ptr = memstream_buf;
+  *memstream_size = __VERIFIER_nondet_ulong();
+}
+
+// glibc's _IO_mem_finish: *ptr = realloc(buffer, length + 1), which keeps
+// the block, moves it (freeing the old one), or fails, where *ptr is null
+// and _IO_str_finish frees the old buffer (#409).
+static void memstream_finish(void) {
+  char *old = memstream_buf;
+  char *b = __VERIFIER_nondet_int() ? old : memstream_alloc();
+  if (b != old)
+    free(old);
+  *memstream_ptr = b;
+  if (b)
+    *memstream_size = __VERIFIER_nondet_ulong();
+  memstream = NULL;
+  memstream_ptr = NULL;
+  memstream_size = NULL;
+  memstream_buf = NULL;
+}
 
 // Each stream opened is a new object, or null when opening fails.
 static FILE *stream(void) {
@@ -195,15 +250,23 @@ FILE *fmemopen(void *buf, size_t size, const char *mode) {
 
 // open_memstream (POSIX) writes into a buffer it allocates, which the
 // program frees after fclose, and keeps *ptr and *size up to date at each
-// flush. Here the buffer, of a nondet size, is allocated at the open and
-// never moves: *ptr gets it there, and the stream keeps it and size, so
-// that the bodyless calls writing to the stream change its contents and
-// *size but not *ptr.
+// flush. The buffer, of a nondet size, is allocated at the open, and *ptr
+// gets it there. The stream keeps it and size, so that the bodyless calls
+// writing to the stream change its contents and *size. glibc moves it at a
+// full fflush and at every fclose (memstream_sync, memstream_finish), so a
+// pointer kept from before may point to freed memory.
 FILE *open_memstream(char **ptr, size_t *size) {
+  // Where the open fails, the record is null, not the earlier stream's: a
+  // pointer loaded from it is then this stream's or null, which a store
+  // through it resolves, never a choice of two objects (#809).
+  memstream = NULL;
+  memstream_ptr = NULL;
+  memstream_size = NULL;
+  memstream_buf = NULL;
   FILE *s = stream();
   if (!s)
     return NULL;
-  char *b = malloc(__VERIFIER_nondet_ulong());
+  char *b = memstream_alloc();
   if (!b) {
     free(s);
     return NULL;
@@ -212,6 +275,10 @@ FILE *open_memstream(char **ptr, size_t *size) {
   *size = __VERIFIER_nondet_ulong();
   s->_IO_buf_base = b;
   s->_IO_buf_end = (char *)size;
+  memstream = s;
+  memstream_ptr = ptr;
+  memstream_size = size;
+  memstream_buf = b;
   return s;
 }
 
@@ -240,8 +307,10 @@ char *tempnam(const char *dir, const char *pfx) {
 // C17 7.21.5.2: fflush returns 0 or EOF. It writes nothing the program sees
 // but the buffer of an fmemopen or open_memstream stream, which the bodyless
 // fflush_unlocked writes as the other bodyless calls on such a stream do.
-// fflush(NULL) flushes those streams too, but writes nothing here.
+// fflush(NULL) flushes the memstream too (glibc flushes all streams).
 int fflush(FILE *s) {
+  if (memstream && (!s || s == memstream))
+    memstream_sync(s ? s : memstream);
   if (s)
     fflush_unlocked(s);
   return __VERIFIER_nondet_int() ? EOF : 0;
@@ -252,6 +321,8 @@ int fflush(FILE *s) {
 // is a double free. The standard streams are no allocation and stay.
 int fclose(FILE *s) {
   fflush(s);
+  if (memstream && s == memstream)
+    memstream_finish();
   if (s != &__vereda_stdin && s != &__vereda_stdout && s != &__vereda_stderr)
     free(s);
   return __VERIFIER_nondet_int() ? EOF : 0;
