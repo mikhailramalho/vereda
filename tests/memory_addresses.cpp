@@ -49,6 +49,19 @@ int main() {
     auto chosen = mem.invalidCode(t.ite(g, invalid, external));
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(chosen.invalid, g)))}) ==
            camada::CheckResult::UNSAT);
+    // The same raw address may now overlap an object allocated later.
+    auto before = mem.markObjects();
+    Term data = mem.allocate(t.bv(8, bits), 8, t.boolean(true));
+    Term inside = t.ule(t.sub(t.bv(1234, bits), mem.address(data)), t.bv(8, bits));
+    auto after = mem.invalidCode(external);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(after.data, inside)))}) ==
+           camada::CheckResult::UNSAT);
+    mem.rollbackObjects(before);
+    Term next = mem.allocate(t.bv(8, bits), 8, t.boolean(true));
+    Term nextInside = t.ule(t.sub(t.bv(1234, bits), mem.address(next)), t.bv(8, bits));
+    auto rolled = mem.invalidCode(external);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(rolled.data, nextInside)))}) ==
+           camada::CheckResult::UNSAT);
   }
 
   // Deep pointer-choice chains must not overflow the stack in aligned, isNull,
