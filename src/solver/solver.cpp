@@ -88,16 +88,18 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
         if (r == camada::CheckResult::UNKNOWN)
           return encode::checked(s, s.checkSatAssuming({expr}));
       }
-      // A resumed bound may ask the same unsplit claim. The union is now
-      // proved false under the current solver constraints; remember that
-      // consequence for the lifetime of this solver instance.
+      // Each UNSAT answer discharges its assumption. The constraints in
+      // this scope therefore entail !expr. Assert it at the same scope:
+      // adding constraints at the next bound preserves that implication,
+      // popping this scope removes the lemma, and renewal only replays
+      // Terms' recorded constraints. This solver-local lemma is not replayed.
       s.addConstraint(s.mkNot(expr));
       return camada::CheckResult::UNSAT;
     }
   return encode::checked(s, s.checkSatAssuming({expr}));
 }
 
-Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
+Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                function_ref<void(const checks::Check &, Model &)> violated) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
@@ -136,7 +138,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
       }
       // As in decideNonIncremental: a constant failure needs no solver call,
       // and a call would switch Bitwuzla to its incremental mode.
-      if (unwinding && skipUnwindModel && t.isTrue(check.violated)) {
+      if (unwinding && incrementalBMC && t.isTrue(check.violated)) {
         if (!all) {
           reportFirst(i);
           return v;
@@ -159,7 +161,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
 
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
-        switch (checkJoined(t, checks[g.indices[0]].violated, g.expr, skipUnwindModel && !unwinding)) {
+        switch (checkJoined(t, checks[g.indices[0]].violated, g.expr, incrementalBMC && !unwinding)) {
         case camada::CheckResult::SAT: {
           if (!all) {
             reportFirst(g.indices[0]);

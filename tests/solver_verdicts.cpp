@@ -179,7 +179,8 @@ int main() {
       auto failed = t.lnot(t.lor(t.eq(x, y), t.eq(y, t.bv(255, 8))));
       auto claim = t.land(paths, failed);
       t.addConstraint(path(n - 1));
-      t.addConstraint(t.eq(y, t.bv(sat ? 254 : 255, 8)));
+      s->push();
+      s->addConstraint(t.solverTerm(t.eq(y, t.bv(sat ? 254 : 255, 8))));
       checks::Checks checks{{checks::Property::Assertion, {}, "", "", 0, claim}};
       bool reported = false;
       auto v = solver::decide(t, checks, false, true, [&](const auto &, solver::Model &) {
@@ -191,6 +192,20 @@ int main() {
       assert(v.status[0] == (sat ? Status::Fails : Status::Holds));
       if (!sat)
         assert(Counting::calls == (n >= 4 && n <= 16 ? n : 1));
+      if (!sat && n == 4) {
+        // A later bound can add a path and reach a new violation while
+        // the old claim remains impossible under the retained constraints.
+        auto next = t.lor(claim, path(n - 1));
+        checks[0].violated = next;
+        auto later = solver::decide(t, checks, false, true, [&](const auto &, solver::Model &) {
+          assert(s->getBool(t.solverTerm(next)).value());
+        });
+        assert(later.status[0] == Status::Fails);
+      }
+      s->pop();
+      // Dropping the premise must drop its consequence too: exactly the
+      // original claim can now fail, with x still fixed on the last path.
+      assert(s->checkSatAssuming({t.solverTerm(claim)}) == camada::CheckResult::SAT);
     }
   }
 
