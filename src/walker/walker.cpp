@@ -3202,8 +3202,7 @@ private:
       return r->lo;
     // Symbolic memory-size queries can train the final solve (#452).
     t.preserveQueryState();
-    // Reuse a model value, or try zero for a term not queried before.
-    uint64_t candidate = singleValues.lookup(v.id());
+    constexpr uint64_t candidate = 0;
     Term different = t.lnot(t.eq(v, t.bv(candidate, v.width())));
     // An UNSAT result proves the candidate on every feasible execution.
     // A SAT result supplies the witness for the ordinary uniqueness check.
@@ -3218,10 +3217,15 @@ private:
     }
     if (feasible != camada::CheckResult::SAT)
       return std::nullopt;
+    uint64_t epoch = t.constraintsEpoch();
+    if (satEpoch != epoch) {
+      satGuards.clear();
+      satEpoch = epoch;
+    }
+    satGuards.insert(guard.id());
     auto model = s.getBVUnsigned(t.solverTerm(v));
     if (!model)
       return std::nullopt;
-    singleValues[v.id()] = model.value();
     Term other = t.lnot(t.eq(v, t.bv(model.value(), v.width())));
     if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(other)})) !=
         camada::CheckResult::UNSAT)
@@ -3866,7 +3870,6 @@ private:
   DenseSet<const void *> unsatGuards;
   DenseSet<const void *> satGuards;
   uint64_t satEpoch = 0;
-  DenseMap<const void *, uint64_t> singleValues;
   // The iteration of a summarised loop being walked: its index, its store,
   // and once walked, the store's guard and bits.
   struct Summarising {

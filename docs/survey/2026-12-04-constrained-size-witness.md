@@ -8,12 +8,11 @@ took 38.40, 12.01 and 3.91 seconds; uniqueness queries took another 8.15
 seconds. This fixture does not demonstrate a benefit from caching guesses.
 
 The first query now asks whether guard and size != candidate is feasible.
-The candidate is a previously observed model value of that term, initially
-zero. SAT supplies the model for the existing uniqueness query. UNSAT
+The candidate is zero. A SAT answer also caches the guard as feasible
+at the current constraint epoch. SAT supplies the model for the existing uniqueness query. UNSAT
 proves that size equals the candidate wherever the guard holds. The walker
 then checks feasibility to preserve infeasible-path pruning from #791.
-The cached number is always proved again, so facts do not leak between
-paths. Each solver-entering call still needs at most two solver queries.
+Each accepted candidate is proved on its own path. Each solver-entering call still needs at most two solver queries.
 Constant, range-singleton and known-infeasible shortcuts still apply.
 
 ## Measurements
@@ -31,15 +30,17 @@ reported peak MB are listed in matching run order.
 | uthash_SFH_test9-2.i, pair 2 | 97.90 | 82.49 | 517 | 516 |
 
 Both floppy runs report FAILED and both uthash runs report SUCCESSFUL
-with either build. Floppy's median wall time falls from 81.09 to 68.33
+with either build. In these local observations, floppy's median wall time falls from 81.09 to 68.33
 seconds. Its walk times fall from 40.50/35.58 to 29.78/29.64 seconds.
-The final solve improves as well. The timings vary between repetitions,
-so the individual pairs are retained instead of extrapolating the gain.
+The final solve improves as well. The timings vary between repetitions. These loaded-machine observations
+do not establish a stable gain. CI bench validation is required. The
+measurements below precede removal of the unhelpful candidate cache and
+the addition of SAT feasibility caching; they describe the first revision.
 
 The paired 17-task ReachSafety screen retains every expected verdict.
 Combined CPU falls from 1731.55 to 1716.64 seconds. The largest per-task
 increase is 4.9% on softmax_7; the largest decrease is 9.7% on Fermat.
-Fermat's peak memory rises 6%, within the user's 10% allowance.
+Fermat's peak memory rises 6%.
 A separate softmax_7 confirmation takes 104.11 seconds on main and
 103.10 with the change, with 389 and 398 MB peak memory respectively.
 An additional LP64 Fermat comparison takes 133.03 and 122.82 seconds,
@@ -48,8 +49,7 @@ with 800 and 780 MB. The official 17-task Fermat run above uses ILP32.
 The existing Vereda suite passes 1516 configurations, with one existing
 skip. The new repeated-size test passes on ILP32 and LP64. A sample of
 934 imported configurations also has zero failures. The new test checks
-that a model value cached from an earlier operation does not constrain
-a later operation that can use another size. Existing #791 tests retain
+that each memory operation can use either allowed symbolic size. Existing #791 tests retain
 their checks that infeasible size queries stop the path immediately.
 
 ## Rejected alternatives
@@ -63,5 +63,5 @@ An early uniqueness proof without feasibility pruning passed uthash but
 failed seven #791 configurations. Retaining feasibility checks in that
 case avoids the extra walking and passes those regressions.
 
-This change addresses #827 by changing how the initial witness is found.
+This change addresses part of #827 by changing how the initial witness is found.
 Every accepted size retains its solver proof.

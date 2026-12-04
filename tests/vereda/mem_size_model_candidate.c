@@ -1,4 +1,4 @@
-// Reusing a size model must still prove the size on each memory operation.
+// A candidate size must be proved on each memory operation.
 // RUN: -m32
 // RUN: -m64
 // EXPECT: ^VERIFICATION SUCCESSFUL$
