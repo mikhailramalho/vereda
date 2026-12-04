@@ -646,16 +646,11 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
   if (incrementalBMC && verdict.check && !bug) {
     const auto &c = *verdict.check;
-    info() << "Bound " << bound << " too small: " << c.comment << " ["
-           << c.loc.function << "." << c.kind() << "."
-           << vereda::checks::number(checks, c) << "] ";
-    if (!c.loc.file.empty() && c.loc.file != "<unknown>") {
-      outs() << "file " << c.loc.file << " line " << c.loc.line;
-      if (c.loc.col)
-        outs() << " column " << c.loc.col;
-      outs() << " ";
-    }
-    outs() << "function " << llvm::demangle(c.loc.function) << "\n";
+    info() << "Bound " << bound << " too small: " << c.comment
+           << " function " << c.loc.function;
+    if (c.loc.line)
+      outs() << " line " << c.loc.line;
+    outs() << "\n";
     *unwindsAt = verdict.check->unwindsAt;
     // The solver holds the last phase's query; a resumed walk needs it without.
     if (initialSolverUsed) {

@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <map>
 #include <string>
-#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -72,24 +71,6 @@ inline bool before(const Check &a, const Check &b) {
 }
 
 using Checks = std::vector<Check>;
-
-// The result-table number of one check, including stable ordering of ties.
-// Incremental progress needs only this check, without sorting the whole table.
-inline unsigned number(const Checks &checks, const Check &selected) {
-  unsigned index = 1;
-  bool preceding = true;
-  for (const Check &c : checks) {
-    if (&c == &selected) {
-      preceding = false;
-      continue;
-    }
-    if (c.loc.function == selected.loc.function &&
-        std::string_view(c.kind()) == selected.kind() &&
-        (before(c, selected) || (preceding && !before(selected, c))))
-      ++index;
-  }
-  return index;
-}
 
 // Numbers each function's checks of one kind from 1 in that order, as ESBMC
 // does, so an id does not depend on the order of the walk. Unwinding
