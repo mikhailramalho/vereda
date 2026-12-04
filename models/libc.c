@@ -14,6 +14,7 @@
 #define __nonnull(params)
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fenv.h>
 #include <limits.h>
 #include <stdint.h>
 #include <time.h>
@@ -98,9 +99,14 @@ time_t time(time_t *t) {
   return now;
 }
 
-// C17 7.27.2.2: time1 - time0 in seconds, computed in long double and then
-// rounded to double, as glibc's on x86, where a long double holds any time_t.
-double difftime(time_t time1, time_t time0) { return (long double)time1 - (long double)time0; }
+// One extra signed bit holds the exact difference of any two time_t values.
+double difftime(time_t time1, time_t time0) {
+#pragma STDC FENV_ACCESS ON
+  typedef signed _BitInt(sizeof(time_t) * CHAR_BIT + 1) difference_t;
+  if (fegetround() == FE_DOWNWARD && time1 == time0)
+    return -0.0;
+  return (double)((difference_t)time1 - time0);
+}
 
 // C17 7.27.2.5: any time, with the nanoseconds below a second. glibc's
 // reads clock base - 1, so TIME_UTC, the realtime clock, always succeeds;
