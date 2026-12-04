@@ -39,9 +39,25 @@ pointer parameter, rather than the declaration's new captures(none).
 All eighteen guardrail tasks have byte-identical prepared IR before and
 after the annotation. The comparison uses the same front-end flags and
 model widths, opt -passes=strip, and removes ModuleID comments. None of
-those modules contains __vereda_input_memory. The full eighteen-case timing
-screen in the byte-input-model survey therefore remains applicable; this
-annotation does not change those tasks' prepared programs.
+those modules contains __vereda_input_memory. This proves prepared-program
+identity, but does not replace measuring the final native binary.
+
+A fresh final-binary screen compares source 1e24a8a2 with main ebbd4b6d.
+It uses physical CPUs 25-29, sequential same-core pairs, alternating order,
+a 200-second wall cap and 6 GB address-space limit. The first 17 inputs
+are archived SV-Benchmarks f3feef51 with their YAML data models and
+unreach-call. The eighteenth is uthash_SFH_test9-2.i with unlimited k steps
+and the default host width and checks. All 18 retain their verdicts,
+without errors or timeouts. Total CPU is 1647.41 versus 1638.80 seconds;
+this small change establishes no general improvement. Maximum RSS
+increase is 2.5%.
+
+The initial short hardness_kloop_100_1loop_file-46 pair is 10.8% slower.
+Three alternating fixed-core repeats have identical 1.28-second median
+CPU time on both binaries, so that slowdown does not persist. Fermat's
+initial 5.5% reduction is not confirmed and is not claimed as a speedup.
+Other initial CPU increases remain below 5%. This final native screen
+supersedes relying on the earlier binary's timings alone.
 
 ## Affected measurements
 
