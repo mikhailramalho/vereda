@@ -24,9 +24,14 @@
 #include <cstdlib>
 #include <new>
 #include <cerrno>
+#include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <set>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #ifdef VEREDA_MIMALLOC
 #include <mimalloc.h>
@@ -236,7 +241,18 @@ static const int ErrorExit = 6;
 
 [[noreturn]] static void outOfMemory() {
   outs().flush();
-  std::fputs("vereda: out of memory\n", stderr);
+  // The new-handler may run with no memory left for std::string or stdio's
+  // buffers, so the report, with the process's own peak, is formatted on the
+  // stack and written to stderr, leaving stdout dumps untouched.
+  char report[96] = "vereda: out of memory\n";
+  char *end = report + std::strlen(report);
+  rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+    end = std::copy_n("[INFO] Peak memory: ", 20, end);
+    end = std::to_chars(end, std::end(report) - 4, usage.ru_maxrss / 1024).ptr; // KB on Linux
+    end = std::copy_n(" MB\n", 4, end);
+  }
+  (void)!::write(STDERR_FILENO, report, end - report);
   std::_Exit(ErrorExit);
 }
 
