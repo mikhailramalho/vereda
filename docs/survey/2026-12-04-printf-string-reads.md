@@ -79,9 +79,9 @@ runs on the previous CPU allocation are excluded from these results.
 The Vereda suite completed 1,553 configurations with zero failures and
 the existing path_facts_late_branch skip. The imported sample selected
 every seventh configuration through index 8,000 and passed all 934
-configurations, including existing skips. The focused string-output and scanf
-runs passed
-all 53 configurations. A direct integration test imposes a ten-second
+configurations, including existing skips. The focused string-output and
+scanf runs passed all 53 configurations. A direct integration test imposes
+a ten-second
 subprocess deadline on symbolic-size narrow and wide strings, so a native
 scan over a pointer-sized interval fails rather than becoming a skipped
 regression test.
