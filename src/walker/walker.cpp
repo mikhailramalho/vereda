@@ -2275,6 +2275,8 @@ private:
                 "pclose of a stream popen did not open", "");
       return t.boolean(false);
     }
+    if (name == "__vereda_input_unsupported")
+      throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
       throw Unsupported("longjmp back past a value its setjmp needs in " +
                         llvm::demangle(c.getFunction()->getName().str()));
@@ -2289,8 +2291,11 @@ private:
 
     // Bodyless verifier functions, as ESBMC treats them by default: a defined
     // one is an ordinary call, except reach_error under unreach-call, above.
-    if (name == "__VERIFIER_nondet_memory") {
+    if (name == "__VERIFIER_nondet_memory" || name == "__vereda_input_memory") {
       Term p = enc.value(c.getArgOperand(0)), len = enc.value(c.getArgOperand(1));
+      if (name == "__vereda_input_memory")
+        lengthCheck(c, guard, len, {p}, "dereference failure: input length exceeds object bounds",
+                    checks::Property::ArrayBounds);
       std::optional<uint64_t> n = single(len, guard);
       if (t.isFalse(guard))
         return guard;
