@@ -15,6 +15,6 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_8709_alloca_assign_use_after_return_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^\s*FAILED\s+\[main\.invalidated-dynamic-object\.1\]\s+line 13\s+dereference failure: invalidated dynamic object$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^\s*FAILED\s+\[main\.invalidated-dynamic-object\.1\]\s+line 13\s+dereference failure: invalidated dynamic object$
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED
