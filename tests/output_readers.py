@@ -286,3 +286,11 @@ assert import_esbmc.translate("--timeout 60s --unwind 2", ".") == ([], [], [])
 assert import_esbmc.translate("--timeout=30 --k-induction", ".") == ([], [], ["--k-induction"])
 lines = import_esbmc.header("suite/timeout", "CORE", "--timeout 60s --k-induction", [], ".", [])
 assert "// Needs: --k-induction" in lines and "// RUN: --k-induction" in lines, lines
+
+# Linked string-output checks retain the call site's property function.
+lines = import_esbmc.header("esbmc-unix/github_9354_fputs_fail", "CORE", "",
+                           [r"FAILED +\[strlen\.array-bounds-violated\.[0-9]+\]"], ".", [])
+assert r"// EXPECT: FAILED +\[main\.array-bounds-violated\.[0-9]+\]" in lines
+# The upstream safe metadata does not imply that input conversion succeeds.
+assert "cstd/scanf" in import_esbmc.KNOWN_BUGS
+assert "cstd/scanf_malloc_2" in import_esbmc.KNOWN_BUGS
