@@ -79,3 +79,12 @@ above 5% is neural-networks/softmax_7_unsafe.c-amalgamation, 128.16 to
 give 122.24 to 127.56 seconds (+4.4%) and 128.01 to 123.96 seconds
 (-3.2%). Peak memory stays within 1.1%. The larger initial difference does
 not reproduce consistently.
+
+## Full CI promotion
+
+The full imported CI suite additionally detects github_2240_fail's data
+call, which used to be marked FUTURE with SUCCESSFUL. Its upstream
+message expects a standalone ESBMC diagnostic line. Match the diagnostic
+inside Vereda's property output, preserve that translation in the importer,
+and promote the fixture to CORE with recorded FAILED. No verifier code
+changes are needed for this CI finding.

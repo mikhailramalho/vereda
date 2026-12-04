@@ -224,6 +224,9 @@ def header(origin, mode, args, expected, test_dir, builtins):
     if origin in {"esbmc/vla_above_ptrdiff_max", "esbmc/vla_no_size_check_fail"}:
         regexes = [r.replace("object size exceeds PTRDIFF_MAX", "alloca: size exceeds PTRDIFF_MAX")
                    for r in regexes]
+    if origin == "esbmc/github_2240_fail":
+        message = "dereference failure: Data object accessed with code type"
+        regexes = [message if r == "^  " + message + "$" else r for r in regexes]
     # Explicit target flags satisfy these requirements independently of the host.
     target = "-m64" if "-m64" in flags else "-m32" if "-m32" in flags else None
     architectures = {"REQUIRES arch32": "-m32", "REQUIRES arch64": "-m64"}
