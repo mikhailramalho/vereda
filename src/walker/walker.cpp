@@ -2752,7 +2752,8 @@ private:
     // (optind, environ, a variable of a file not given) and the memory
     // outside the program, as they belong to code Vereda does not see, and
     // the objects reached through pointers stored in an object it gets
-    // (#114), which LLVM counts as such other memory too. The mutex and
+    // (#114), which LLVM counts as such other memory too. Outside the C
+    // library, such a function may also change the locale. The mutex and
     // condition-variable calls write only the lock or condition they get,
     // which the program does not read, so they write nothing here and keep
     // the rest of an object holding one.
@@ -2775,6 +2776,11 @@ private:
     }
     if (scanf || print)
       end = params;
+    // Wide conversion reachability observes the input before the I/O summary.
+    // printed mirrors preceding %n writes into this snapshot in format order.
+    std::optional<memory::State> printInput;
+    if (print)
+      printInput = st;
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {
       MemoryEffects effects = c.getMemoryEffects();
       bool other = isModSet(effects.getModRef(IRMemLocation::Other));
@@ -2788,6 +2794,8 @@ private:
               .push_back(enc.value(a));
       }
       if (other) {
+        LibFunc lib;
+        localeUnknown |= !tlii.getLibFunc(name, lib);
         for (GlobalVariable *g : externs)
           written.push_back(enc.value(g));
         written.push_back(mem.outside());
@@ -2799,10 +2807,81 @@ private:
     if (scanf)
       return scan(c, f, name, tag(), guard, st);
     if (print)
-      printed(c, f, tag(), guard, st);
+      printed(c, f, tag(), guard, st, *printInput);
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag()));
     return guard;
+  }
+
+  // Whether a wide conversion can reach the next printf conversion. Known
+  // C-locale characters are exact; unresolved input, precision or suffixes
+  // keep both outcomes. This models only output failure, not string bounds.
+  Term widePrinted(CallBase &c, Value *a, bool string, Term precision,
+                   const std::string &tag, memory::State &st) {
+    auto unknown = [&] { return enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".wide_ok"); };
+    Term cLocale = t.boolean(!localeUnknown);
+    if (const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_c_ctype"))
+      cLocale = t.land(cLocale, t.lnot(t.eq(mem.load(st, mem.global(g), g->getValueType()),
+                                            t.bv(0, 32))));
+    // A C-locale wchar outside ASCII must fail. A locale change may permit
+    // it, but can also have failed or selected an incompatible encoding.
+    auto nonAscii = [&] {
+      return t.isTrue(cLocale) ? t.boolean(false) : t.land(t.lnot(cLocale), unknown());
+    };
+    // glibc's conversions skip the Unicode tag characters U+E0000..U+E007F:
+    // they write nothing and do not fail.
+    auto converts = [&](Term ch) {
+      return t.lor(t.ule(ch, t.bv(127, ch.width())),
+                   t.ule(t.sub(ch, t.bv(0xE0000, ch.width())), t.bv(0x7F, ch.width())));
+    };
+    if (!string)
+      return t.lor(enc.assuming(converts(enc.value(a))), nonAscii());
+    uint64_t remaining = UINT64_MAX;
+    if (precision) {
+      const APInt *v = t.constant(precision);
+      if (!v)
+        return unknown();
+      if (!v->isNegative())
+        remaining = v->getZExtValue();
+      if (!remaining)
+        return t.boolean(true);
+    }
+    Term p = enc.value(a);
+    const APInt *size = t.constant(mem.size(mem.object(p))), *off = t.constant(mem.offset(p));
+    if (!size || !off || off->ugt(*size))
+      return unknown();
+    uint64_t available =
+        std::min((*size - *off).udiv(4).getLimitedValue(), memory::Memory::MaxBytes / 4);
+    Type *i32 = Type::getInt32Ty(c.getContext());
+    // glibc (2.42) converts in pieces of at most 256 bytes, each reading at
+    // most one character more than it may write, so no character after the
+    // precision's last byte is read. In the C locale an ASCII character
+    // writes one byte and a tag character none.
+    for (uint64_t i = 0; remaining;) {
+      uint64_t limit = std::min<uint64_t>(256, remaining), out = 0;
+      for (uint64_t k = 0; k <= limit && out < limit; ++k, ++i) {
+        if (i == available)
+          return unknown();
+        Term ch = mem.load(st, mem.advance(p, t.bv(4 * i, mem.pointerBits())), i32);
+        const APInt *v = t.constant(ch);
+        if (!v) // what follows is not examined
+          return t.lor(t.land(enc.assuming(converts(ch)), unknown()), nonAscii());
+        if (v->isZero())
+          return t.boolean(true);
+        if (v->ule(127))
+          ++out;
+        else if (v->ult(0xE0000) || v->ugt(0xE007F))
+          return nonAscii();
+        else if (!t.isTrue(cLocale))
+          return unknown();
+      }
+      // A piece of tag characters alone makes glibc read the byte before its
+      // buffer (wcsrtombs.c): printf then aborts or stops the conversion.
+      if (!out)
+        return unknown();
+      remaining -= out;
+    }
+    return t.boolean(true);
   }
 
   // The %n conversions of a printf-family call with the constant format f
@@ -2812,9 +2891,11 @@ private:
   // before it has a known output length (%c and %%), else nondet. A *
   // width or precision takes an argument of its own, and glibc's %m none.
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
-               memory::State &st) {
+               memory::State &st, memory::State &input) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
+    Term reached = t.boolean(true);
+    SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
     for (size_t i = 0; i < f.size() && arg < c.arg_size(); ++i) {
       if (f[i] != '%' || i + 1 == f.size() || f[++i] == '%') {
@@ -2830,19 +2911,25 @@ private:
       uint64_t width = 0;
       for (; i < f.size() && isDigit(f[i]); ++i)
         width = width * 10 + (f[i] - '0');
+      Term precision;
       if (i < f.size() && f[i] == '.') {
         ++i;
         if (i < f.size() && f[i] == '*') {
+          if (arg < c.arg_size())
+            precision = enc.value(c.getArgOperand(arg));
           ++arg;
           ++i;
+        } else {
+          uint64_t digits = 0;
+          for (; i < f.size() && isDigit(f[i]); ++i)
+            digits = std::min<uint64_t>(INT_MAX, digits * 10 + (f[i] - '0'));
+          precision = t.bv(digits, 32);
         }
-        for (; i < f.size() && isDigit(f[i]); ++i)
-          ;
       }
       size_t from = i;
       for (; i < f.size() && StringRef("hljztLq").contains(f[i]); ++i)
         ;
-      if (i == f.size() || arg == c.arg_size())
+      if (i == f.size() || arg >= c.arg_size())
         break;
       StringRef l = f.slice(from, i);
       if (f[i] == 'm') {
@@ -2851,24 +2938,36 @@ private:
       }
       Value *a = c.getArgOperand(arg++);
       if (f[i] != 'n') {
+        // Examined at the next %n, so none after the last.
+        if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
+          wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
         if (f[i] == 'c' && l.empty() && !star && count)
           *count += std::max<uint64_t>(width, 1);
         else
           count.reset();
         continue;
       }
+      for (auto [w, string, precision] : wide)
+        reached = t.land(reached, widePrinted(c, w, string, precision, tag, input));
+      wide.clear();
+      if (t.isFalse(reached))
+        break;
       if (!a->getType()->isPointerTy()) // undefined behaviour, not checked
         continue;
       uint64_t n = l == "hh" ? 1 : l == "h" ? 2 : l == "ll" || l == "L" || l == "q" || l == "j" ? 8
                  : l.empty() ? 4 : ptr; // l, z and t: the pointer width on Linux
       Type *ty = Type::getIntNTy(c.getContext(), 8 * n);
       Term p = enc.value(a);
-      storeChecks(c, guard, p, n, st);
-      // A count too large for the integer wraps, as glibc stores it.
-      mem.store(st, p,
-                count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
-                      : enc.fresh(ty, tag),
-                ty);
+      storeChecks(c, t.land(guard, reached), p, n, st);
+      // A count too large for the integer wraps, as glibc stores it. Preserve
+      // the incoming bytes on paths where an earlier conversion failed.
+      Term value = count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
+                         : enc.fresh(ty, tag);
+      memory::State written = st, writtenInput = input;
+      mem.store(written, p, value, ty);
+      mem.store(writtenInput, p, value, ty);
+      st = mem.ite(reached, written, st);
+      input = mem.ite(reached, writtenInput, input);
     }
   }
 
@@ -4165,6 +4264,9 @@ private:
   // except the models' stdin, stdout and stderr objects, whose contents no
   // program reads and which a call that gets the stream writes anyway.
   GlobalVariable *errnoObject = nullptr;
+  // Whether a call to code Vereda does not see, which may change the
+  // locale, has been walked on any path; wide conversions then may succeed.
+  bool localeUnknown = false;
   SmallVector<GlobalVariable *, 4> externs;
 };
 
