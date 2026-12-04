@@ -128,10 +128,16 @@ public:
   enum class Kind : uint8_t { Static, Stack, Heap };
   // A new object of size bytes (pointer-width term) that exists when exists
   // holds; its layout constraints bind only then. Returns its start. An
-  // address converted to a pointer may land in it only if exposed.
+  // address converted to a pointer may land in it only if exposed. Under
+  // reuseFreed, a heap object may also start where a heap object freed in
+  // *freed starts, as an allocator may hand a freed block back (#753): one
+  // at least as large, where no object still live starts.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
-                              Kind kind = Kind::Stack);
+                              Kind kind = Kind::Stack, const State *freed = nullptr);
+  // Set where the program compares pointers converted to integers, the
+  // only way it can see two objects share an address.
+  bool reuseFreed = false;
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
@@ -475,6 +481,9 @@ private:
   };
   llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
   llvm::DenseMap<uint64_t, uint64_t> fieldOwners;
+  // A heap object placed after the others (a root) -> the later heap
+  // objects that may start where it starts, and each of those -> its roots.
+  llvm::DenseMap<uint64_t, llvm::SmallVector<uint64_t, 2>> takers, roots;
   // Provenance array source for a lambda provenance array: when fromObject is
   // set, only bytes belonging to *fromObject are read from array (indexed by
   // offset if byOffset, else by whole pointer); otherwise array is the same

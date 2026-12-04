@@ -133,7 +133,8 @@ Term Memory::fits(Term size) {
                                     t.bv(1, ptrBits)));
 }
 
-Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind) {
+Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
+                      const State *freed) {
   unsigned id = objects.size();
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   baseToObj[b.id()] = id;
@@ -168,6 +169,49 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term obj = t.bv(id, ObjBits);
   if (sizes)
     t.addConstraint(t.eq(t.select(sizes, obj), size));
+  // Where it may start where a freed heap object d starts: no object still
+  // live there, of those placed there (d's roots and the objects that may
+  // have taken their start since).
+  Term reused = t.boolean(false);
+  llvm::SmallVector<uint64_t, 4> at;
+  if (freed && reuseFreed && kind == Kind::Heap && !t.isFalse(exists))
+    for (uint64_t d = 1; d < id; ++d) {
+      auto dead = [&](uint64_t y) { return t.select(freed->dead, t.bv(y, ObjBits)); };
+      if (objects[d].kind != Kind::Heap || t.isFalse(dead(d)))
+        continue;
+      ensureLayout(d);
+      Term start = objects[d].base;
+      Term here = t.land(dead(d), t.land(t.eq(b, start), t.ule(size, objects[d].size)));
+      auto it = roots.find(d);
+      llvm::SmallVector<uint64_t, 2> rs = it == roots.end() ? llvm::SmallVector<uint64_t, 2>{d}
+                                                            : it->second;
+      for (uint64_t r : rs) {
+        at.push_back(r);
+        llvm::SmallVector<uint64_t, 4> there{r};
+        llvm::append_range(there, takers.lookup(r));
+        for (uint64_t y : there)
+          if (y != d)
+            here = t.land(here, t.lor(dead(y), t.lnot(t.eq(objects[y].base, start))));
+      }
+      reused = t.lor(reused, here);
+    }
+  if (!t.isFalse(reused)) {
+    Term layout = t.lor(reused, t.land(t.ugt(b, end), t.lnot(t.uaddo(b, size))));
+    if (align > 1)
+      layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)), t.bv(0, ptrBits)));
+    t.addConstraint(unconditional ? layout : t.implies(exists, layout));
+    if (bases && exposed)
+      t.addConstraint(t.eq(t.select(bases, obj), b));
+    objects.push_back({b, size, exists, align, exposed, true, kind});
+    llvm::sort(at);
+    at.erase(std::unique(at.begin(), at.end()), at.end());
+    for (uint64_t r : at)
+      takers[r].push_back(id);
+    roots[id].assign(at.begin(), at.end());
+    // One that takes a freed object's start takes no new space.
+    end = t.ite(t.land(exists, t.ugt(b, end)), e, end);
+    return ptr(obj, t.bv(0, ptrBits));
+  }
   if (defer && (!bases || !exposed)) {
     // Layout constraints are asserted on demand by ensureLayout() when this
     // object's base address is first observed. Because all deferred objects
@@ -198,7 +242,11 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
     shifts.erase(id);
     fieldStorage.erase(id);
     fieldOwners.erase(id);
+    takers.erase(id);
+    roots.erase(id);
   }
+  for (auto &[r, ts] : takers)
+    llvm::erase_if(ts, [&](uint64_t y) { return y >= mark.objects; });
   objects.resize(mark.objects);
   reserved = mark.reserved;
   endBounded = mark.endBounded;
@@ -389,6 +437,9 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     bool ready;
     bool picked;
   };
+  // An object whose start a later one may share, after it was freed, does
+  // not end the search: the later one, alive where both started, wins it.
+  auto alone = [&](uint64_t id) { return !takers.count(id) && !roots.count(id); };
   SmallVector<Frame, 16> work;
   work.push_back({root, {}, {}, {}, false, false});
   while (!work.empty()) {
@@ -420,7 +471,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
           within = t.boolean(d);
       }
       Term inside = t.land(o.exists, within);
-      if (t.isTrue(inside) || (context && t.entails(context, inside))) {
+      if (alone(*id) && (t.isTrue(inside) || (context && t.entails(context, inside)))) {
         memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
         continue;
       }
@@ -459,7 +510,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         continue;
       ensureLayout(id);
       const Object &o = objects[id];
-      // One past the end still belongs to the object: the gap keeps it unique.
+      // One past the end still belongs to the object: the gap keeps it unique,
+      // but for objects sharing a start, where the latest one wins.
       // Only an object the path allocated holds an address: elsewhere its base
       // is free, and address 0 could land in it as a non-null pointer. Where
       // it exists its end does not wrap, so a is in it iff a - base <= size,
@@ -482,7 +534,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
                         t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
       }
       Term inside = t.land(o.exists, within);
-      if (t.isTrue(inside) || (context && t.entails(context, inside))) {
+      if (alone(id) && (t.isTrue(inside) || (context && t.entails(context, inside)))) {
         memo[a.id()] = ptr(t.bv(id, ObjBits), x);
         matched = true;
         break;

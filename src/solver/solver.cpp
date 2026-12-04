@@ -73,7 +73,33 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
   return s.mkOr(disjunction(s, exprs.take_front(mid)), disjunction(s, exprs.drop_front(mid)));
 }
 
-Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
+// Solve each incoming path with the same failed postcondition. A model of
+// any part violates the original claim; all parts must be UNSAT to prove it.
+static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &claim,
+                                       const camada::SMTExprRef &expr, bool split) {
+  auto &s = t.solver();
+  SmallVector<encode::Term, 16> paths;
+  if (split)
+    if (encode::Term failed = t.joinedFailure(claim, paths)) {
+      for (const auto &path : paths) {
+        auto r = encode::checked(s, s.checkSatAssuming({t.solverTerm(t.land(path, failed))}));
+        if (r == camada::CheckResult::SAT)
+          return r;
+        if (r == camada::CheckResult::UNKNOWN)
+          return encode::checked(s, s.checkSatAssuming({expr}));
+      }
+      // Each UNSAT answer discharges its assumption. The constraints in
+      // this scope therefore entail !expr. Assert it at the same scope:
+      // adding constraints at the next bound preserves that implication,
+      // popping this scope removes the lemma, and renewal only replays
+      // Terms' recorded constraints. This solver-local lemma is not replayed.
+      s.addConstraint(s.mkNot(expr));
+      return camada::CheckResult::UNSAT;
+    }
+  return encode::checked(s, s.checkSatAssuming({expr}));
+}
+
+Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                function_ref<void(const checks::Check &, Model &)> violated) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
@@ -112,7 +138,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
       }
       // As in decideNonIncremental: a constant failure needs no solver call,
       // and a call would switch Bitwuzla to its incremental mode.
-      if (unwinding && skipUnwindModel && t.isTrue(check.violated)) {
+      if (unwinding && incrementalBMC && t.isTrue(check.violated)) {
         if (!all) {
           reportFirst(i);
           return v;
@@ -135,7 +161,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
 
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
-        switch (encode::checked(s, s.checkSatAssuming({g.expr}))) {
+        switch (checkJoined(t, checks[g.indices[0]].violated, g.expr, incrementalBMC && !unwinding)) {
         case camada::CheckResult::SAT: {
           if (!all) {
             reportFirst(g.indices[0]);
