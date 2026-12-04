@@ -668,6 +668,19 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   return finish(0);
 }
 
+// Under no-overflow the walker checks only clang's sanitizer traps and
+// handlers, and Rust's overflow panics. LLVM folds away the checks it
+// proves, so with none of them left no bound can fail one (#870).
+static bool hasOverflowChecks(const Module &m) {
+  for (const Function &f : m) {
+    StringRef n = f.getName();
+    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
+                           n.starts_with("_R") || n.starts_with("_ZN")))
+      return true;
+  }
+  return false;
+}
+
 static int run(int argc, char **argv) {
   cl::SetVersionPrinter(printVersion);
   // With an error stream, a bad option returns false instead of exiting with 1.
@@ -787,6 +800,15 @@ static int run(int argc, char **argv) {
     }
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
+  }
+
+  if (property == Property::NoOverflow && !hasOverflowChecks(**module)) {
+    results();
+    outs() << "\nNo overflow check is left after IR preparation\n\n";
+    WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
+    outs() << "\n";
+    svcomp("TRUE");
+    return finish(0);
   }
 
   std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;
