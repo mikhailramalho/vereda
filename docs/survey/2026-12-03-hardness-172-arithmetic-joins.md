@@ -1,10 +1,9 @@
-# Keep arithmetic guards out of reconstructed byte choices
+# Keep costly arithmetic guards in nested array reads
 
 The ILP32 ReachSafety task hardness_kloop_100_1loop_file-172 proves a
-property of one iteration. With camada 0.27 and LLVM 23.1.6, the parent
-of #740 (7a390374) solves its first bound in 4.59 s. The next commit
-(94771510) exceeds 200 s on the same bound after a walk of 0.012 s.
-Main at 5408b408 also exceeds 200 s.
+property of one iteration. The historical timing baseline is Vereda cd080df7. A separate
+bisect identified 94771510 (#740) as the first revision to exceed the
+200 s limit on bound 1. The walk took 0.012 s at that revision.
 
 The first divergent array read in the historical bound-1 dumps is a read
 of var_1_15. An outer choice writes other addresses and both sides reach
@@ -24,13 +23,19 @@ to prove it equal to the conditional value.
 
 ## Measurements
 
-With the SV-COMP fixture from f3feef51, incremental BMC, and the
-unreach-call property, three alternating runs on one core gave:
+The benchmark input and its ILP32 task definition come from revision
+f3feef51 of the separate SV-Benchmarks repository. All three Vereda
+builds used LLVM 23.1.6, camada 0.27, incremental BMC and the unreach-call
+property. The baseline and patched timings are three alternating runs on
+one core. Unpatched main was tested with a 200 s limit.
 
 | Revision | Full verification wall times | Median |
 | --- | --- | --- |
 | Historical baseline cd080df7 | 6.07, 5.24, 5.84 s | 5.84 s |
+| Main 5408b408 | timed out at 200 s | — |
 | Main 5408b408 with guard check | 8.71, 7.60, 8.96 s | 8.71 s |
+
+The patched median remains 2.87 s (49%) above the historical baseline.
 
 The bound-1 dump on main shrinks from 42,716 to 41,187 bytes. On
 hardness_kloop_25_1loop_file-163, the original #723 target, the
@@ -43,5 +48,5 @@ Two neighboring hardness tasks run concurrently with the same 200 s
 limit showed no material change: 100/file-46 took 196.91 and 196.81 s;
 50/file-76 reached the limit in both builds. The 32_floppy watch-list
 case took 121.66 and 121.53 s. On 27_exStbFb the baseline timed out
-and the candidate reported FAILED in 187.28 s. This single cutoff crossing
-does not establish a stable speedup on that task.
+and the candidate returned the expected VERIFICATION FAILED in 187.28 s,
+gaining a correct result within the time limit.
