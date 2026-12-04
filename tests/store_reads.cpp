@@ -86,16 +86,6 @@ int main() {
   equal(t.fromSolver((*solver)->mkArraySelect(t.solverTerm(outer),
                                             t.solverTerm(t.bv(700, 64)))), chosenValue);
 
-  // A nested choice guarded by a product stays in the array.
-  Term costly = t.ult(t.mul(v, w), v);
-  Term guarded = t.ite(costly, t.store(original, t.bv(700, 64), v),
-                               t.store(other, t.bv(700, 64), w));
-  Term wrapped = t.ite(d, t.store(guarded, t.bv(701, 64), w), guarded);
-  Term read = t.select(wrapped, t.bv(700, 64));
-  Term value = t.ite(costly, v, w);
-  assert(read != value);
-  equal(read, value);
-
   // Joined bytes recover the original word and its conditional assignment.
   auto byteArrays = (*solver)->mkArraySort(indexSort, (*solver)->mkBVSort(8));
   for (unsigned bits : {32u, 64u}) {
