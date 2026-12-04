@@ -8,7 +8,6 @@
 #include "solver/solver.h"
 #include <camada/solvers/bitwuzlasolver.h>
 #include <cassert>
-#include <memory>
 #include <vector>
 
 using namespace vereda;
@@ -19,8 +18,12 @@ namespace {
 // Bitwuzla that answers unknown from the unknownFrom-th check on, and whose
 // model, with noModel, satisfies no term asked about.
 struct Faulty : camada::BitwuzlaSolver {
-  static inline unsigned checksMade = 0, unknownFrom = ~0u;
+  static inline unsigned checksMade = 0, unknownFrom = ~0u, renewals = 0;
   static inline bool noModel = false;
+  void renewImpl() override {
+    ++renewals;
+    camada::BitwuzlaSolver::renewImpl();
+  }
   camada::CheckResult checkImpl() override {
     return ++checksMade >= unknownFrom ? camada::CheckResult::UNKNOWN
                                        : camada::BitwuzlaSolver::checkImpl();
@@ -58,15 +61,11 @@ struct Query {
   }
 };
 
-Verdict decide(Query &q, bool all, std::unique_ptr<Query> &fresh) {
+Verdict decide(Query &q, bool all) {
   bool used;
   return solver::decideNonIncremental(
       q.t, q.checks, all, /*skipUnwindModel=*/false,
-      [&]() -> std::pair<encode::Terms *, const checks::Checks *> {
-        fresh = std::make_unique<Query>(q.checks[1].property);
-        return {&fresh->t, &fresh->checks};
-      },
-      [](encode::Terms &, const checks::Checks &, size_t, solver::Model &) {}, used);
+      [](const checks::Check &, solver::Model &) {}, used);
 }
 } // namespace
 
@@ -101,15 +100,14 @@ int main() {
     assert(s.checkSatAssuming({t.solverTerm(eight)}) == camada::CheckResult::UNSAT);
   }
 
-  // The assertion fails; the unwinding phase, on a fresh solver, answers
+  // The assertion fails; the unwinding phase, on a renewed solver, answers
   // unknown. The failure stands and the unwinding assertion is not checked.
   {
     Faulty::checksMade = 0;
     Faulty::unknownFrom = 2;
     Query q(checks::Property::Unwinding);
-    std::unique_ptr<Query> fresh;
-    Verdict v = decide(q, /*all=*/true, fresh);
-    assert(fresh);
+    Verdict v = decide(q, /*all=*/true);
+    assert(Faulty::renewals == 1);
     assert(v.kind == Verdict::Violated && v.check == &q.checks[0]);
     assert(v.status[0] == Status::Fails && v.status[1] == Status::NotChecked);
   }
@@ -119,8 +117,7 @@ int main() {
     Faulty::unknownFrom = ~0u;
     Faulty::noModel = true;
     Query q(checks::Property::Assertion);
-    std::unique_ptr<Query> fresh;
-    Verdict v = decide(q, all, fresh);
+    Verdict v = decide(q, all);
     assert(v.kind == Verdict::Unknown);
     assert(v.status[0] == Status::NotChecked && v.status[1] == Status::NotChecked);
   }
@@ -245,10 +242,9 @@ int main() {
     bool used = false;
     Verdict v = solver::decideNonIncremental(
         t, checks, /*all=*/false, /*skipUnwindModel=*/false,
-        []() -> std::pair<encode::Terms *, const checks::Checks *> { return {nullptr, nullptr}; },
-        [&](encode::Terms &mt, const checks::Checks &mc, size_t idx, solver::Model &) {
-          reportedIdx = idx;
-          auto b = mt.solver().getBool(mt.solverTerm(mc[idx].violated));
+        [&](const checks::Check &c, solver::Model &) {
+          reportedIdx = &c - checks.data();
+          auto b = s->getBool(t.solverTerm(c.violated));
           modelMatches = b && b.value();
         },
         used);
@@ -288,13 +284,7 @@ int main() {
                              [&](const checks::Check &, solver::Model &m) { seen(m); })
             : solver::decideNonIncremental(
                   t, checks, true, false,
-                  []() -> std::pair<encode::Terms *, const checks::Checks *> {
-                    return {nullptr, nullptr};
-                  },
-                  [&](encode::Terms &, const checks::Checks &, size_t, solver::Model &m) {
-                    seen(m);
-                  },
-                  used);
+                  [&](const checks::Check &, solver::Model &m) { seen(m); }, used);
     assert(v.kind == Verdict::Violated);
     assert(v.status[0] == Status::Fails && v.status[1] == Status::Fails &&
            v.status[2] == Status::Fails);
