@@ -18,10 +18,12 @@ inline llvm::raw_ostream &info() {
 inline void progress(const llvm::Twine &msg) {
   llvm::WithColor(llvm::outs(), llvm::raw_ostream::CYAN) << "[PROGRESS]";
   llvm::outs() << " " << msg << "\n";
+  llvm::outs().flush();
 }
 inline void warning(const llvm::Twine &msg) {
   llvm::WithColor(llvm::outs(), llvm::raw_ostream::YELLOW, /*Bold=*/true) << "[WARNING]";
   llvm::outs() << " " << msg << "\n";
+  llvm::outs().flush();
 }
 
 inline void results() {
