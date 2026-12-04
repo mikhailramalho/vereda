@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Disabled call checks must not retain target loads in prepared IR."""
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+frontend, binary, clang = sys.argv[1:]
+sources = [
+    "extern int (*target)(void); int main(void) { return target(); }",
+    """#include <setjmp.h>
+#include <stdlib.h>
+extern int (*target)(void);
+extern void (*handler)(void);
+jmp_buf env;
+int main(void) {
+  atexit(handler);
+  if (!setjmp(env)) return target();
+  return 0;
+}
+""",
+]
+policies = [([], True), (["--ub-pointer-check=false"], False),
+            (["--property", "unreach-call"], False),
+            (["--property", "no-overflow"], False)]
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    for number, source in enumerate(sources):
+        fixture = root / f"case{number}.c"
+        fixture.write_text(source)
+        for run, (flags, enabled) in enumerate(policies):
+            dump = root / f"dump{number}-{run}"
+            command = [sys.executable, frontend, "--bin", binary, "--clang", clang,
+                       str(fixture), "--dump-ir-only", "--dump-dir", str(dump)] + flags
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            assert result.returncode == 0, result.stdout + result.stderr
+            ir = "\n".join(p.read_text() for p in dump.glob("*.ll"))
+            assert ir, result.stdout + result.stderr
+            present = "call void @__vereda_check_call(" in ir
+            assert present == enabled, (number, flags, ir)
+            if number == 0 and not enabled:
+                assert not re.search(r"^@target\s*=|load ptr, ptr @target", ir, re.M), ir

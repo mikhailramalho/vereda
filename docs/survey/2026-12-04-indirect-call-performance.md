@@ -72,3 +72,16 @@ for rejected candidates. The original PR's earlier successful guardrail
 screen does not negate this imported-test regression.
 
 Follow-up issues: #824 (unresolved indirect-call performance).
+
+## Review: remove disabled instrumentation before optimization
+
+Call lowering now receives the effective pointer-check policy from ir::load,
+including its early longjmp path and later library-model path. When checks
+are disabled or the property filters them out, no call-check helper is
+inserted and otherwise unused callback loads can be eliminated normally.
+The IR integration regression covers plain calls, longjmp and model atexit
+callbacks, and requires default checks to remain present. It fails against
+the old PR on the disabled-pointer configuration and passes after the fix.
+This addresses instrumentation overhead in disabled/filtered modes only;
+the default-mode key-input regression above remains a merge blocker. The
+original eighteen-case unreach-call screen did not exercise target validation.

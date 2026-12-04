@@ -1218,7 +1218,7 @@ static std::pair<CallInst *, Value *> callAs(IRBuilder<> &b, CallInst &c, Functi
 // tests: a pointer known to be one of a few functions walks only those.
 // A direct call to a defined function of another type is converted the same
 // way.
-static void lowerCalls(Module &m) {
+static void lowerCalls(Module &m, bool checkTargets) {
   const DataLayout &dl = m.getDataLayout();
   DenseMap<FunctionType *, Function *> unknown; // one per type, so one warning
   SmallVector<CallInst *, 8> calls;
@@ -1260,14 +1260,16 @@ static void lowerCalls(Module &m) {
           addressTaken.push_back(&f);
       collectedAddressTaken = true;
     }
-    FunctionCallee check = m.getOrInsertFunction(
-        "__vereda_check_call", b.getVoidTy(), c->getCalledOperand()->getType());
-    auto *checkFunction = cast<Function>(check.getCallee());
-    checkFunction->setDoesNotThrow();
-    checkFunction->setOnlyAccessesInaccessibleMemory();
-    checkFunction->addParamAttr(
-        0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
-    b.CreateCall(check, {c->getCalledOperand()});
+    if (checkTargets) {
+      FunctionCallee check = m.getOrInsertFunction(
+          "__vereda_check_call", b.getVoidTy(), c->getCalledOperand()->getType());
+      auto *checkFunction = cast<Function>(check.getCallee());
+      checkFunction->setDoesNotThrow();
+      checkFunction->setOnlyAccessesInaccessibleMemory();
+      checkFunction->addParamAttr(
+          0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+      b.CreateCall(check, {c->getCalledOperand()});
+    }
     BasicBlock *head = c->getParent();
     BasicBlock *tail = head->splitBasicBlock(c, head->getName() + ".called");
     head->getTerminator()->eraseFromParent();
@@ -1885,10 +1887,10 @@ static bool isLongjmp(StringRef n) {
 // those changed since the setjmp indeterminate; the value they had is the
 // one a program compiled at -O0 sees, and sv-benchmarks' longjmp tasks
 // expect it (42-poison-reduced_true).
-static void lowerLongjmp(Module &m) {
+static void lowerLongjmp(Module &m, bool checkTargets) {
   if (none_of(m, [](Function &f) { return isSetjmp(f.getName()) || isLongjmp(f.getName()); }))
     return;
-  lowerCalls(m); // a longjmp through a pointer becomes a direct call
+  lowerCalls(m, checkTargets); // a longjmp through a pointer becomes a direct call
   auto callee = [](Instruction &inst) -> Function * {
     auto *c = dyn_cast<CallInst>(&inst);
     return c ? dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts()) : nullptr;
@@ -2382,7 +2384,7 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
         f.deleteBody();
   if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
     return createStringError(inconvertibleErrorCode(), "cannot link " + path);
-  lowerCalls(m);
+  lowerCalls(m, derefCheck);
   stripUBAssumptions(m);
   return Error::success();
 }
@@ -2784,7 +2786,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (alignmentCheck)
     checkAlignments(*module, compiledByClang(*module));
   nondetLocals(*module, uninitCheck);
-  lowerLongjmp(*module);
+  lowerLongjmp(*module, derefCheck);
   if (divByZeroCheck)
     checkDivisors(*module);
   if (countZeroCheck)
@@ -2806,7 +2808,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   }
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
-  lowerCalls(*module); // before InstCombine, which folds tests of constants
+  lowerCalls(*module, derefCheck); // before InstCombine, which folds tests of constants
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
   lowerInlineAsm(*module);
