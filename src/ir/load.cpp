@@ -2372,8 +2372,17 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
             return c && c->getCalledOperand() == d && !compatible(*c, f, m.getDataLayout());
           }))
         f.deleteBody();
+  SmallVector<std::string, 3> stringOutputModels;
+  for (StringRef name : {"puts", "fputs", "fputws"}) {
+    Function *declaration = m.getFunction(name), *body = models->getFunction(name);
+    if (declaration && declaration->isDeclaration() && body && !body->isDeclaration())
+      stringOutputModels.push_back(name.str());
+  }
   if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
     return createStringError(inconvertibleErrorCode(), "cannot link " + path);
+  for (const std::string &name : stringOutputModels)
+    if (Function *f = m.getFunction(name); f && !f->isDeclaration())
+      f->addFnAttr("vereda-string-output");
   lowerCalls(m);
   stripUBAssumptions(m);
   return Error::success();

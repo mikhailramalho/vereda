@@ -2236,6 +2236,10 @@ private:
     if ((name == "memcmp" || name == "bcmp" || name == "memchr") && !callee->getSubprogram() &&
         stringFunction(c, name == "memchr", guard, st))
       return guard;
+    // LLVM may replace printf/fprintf with these string output functions.
+    if ((callee->isDeclaration() || callee->hasFnAttribute("vereda-string-output")) &&
+        (name == "puts" || name == "fputs" || name == "fputws"))
+      printedString(c, guard, enc.value(c.getArgOperand(0)), {}, name == "fputws", st);
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -2517,9 +2521,15 @@ private:
     StringRef f;
     bool format = c.getFunctionType()->isVarArg() && params &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
-    bool scanf = format && name.ends_with("scanf"), print = format && name.ends_with("printf");
+    bool scanf = format && name.ends_with("scanf");
+    bool print = format && (name.ends_with("printf") || name.ends_with("printf_chk"));
     if (scanf || print)
       end = params;
+    SmallVector<PrintedStore, 4> printedStores;
+    if (print) {
+      memory::State inputs = st;
+      printed(c, f, tag(), guard, inputs, printedStores);
+    }
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {
       MemoryEffects effects = c.getMemoryEffects();
       bool other = isModSet(effects.getModRef(IRMemLocation::Other));
@@ -2543,25 +2553,34 @@ private:
     }
     if (scanf)
       return scan(c, f, name, tag(), guard, st);
-    if (print)
-      printed(c, f, tag(), guard, st);
+    for (const PrintedStore &write : printedStores) {
+      memory::State written = st;
+      mem.store(written, write.pointer, write.value, write.type);
+      st = mem.ite(write.condition, written, st);
+    }
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag()));
     return guard;
   }
 
-  // The %n conversions of a printf-family call with the constant format f
-  // (C17 7.21.6.1): each stores the number of characters written so far in
+  // The string reads and %n writes of a printf-family call with constant
+  // format f (C17 7.21.6.1), simulated against its entry memory. Record the
+  // stores so that the same values can be replayed after the I/O summary.
+  // Each %n stores the number of characters written so far in
   // the integer its argument points to, of the size its length modifier
   // gives, checked as a store. The number is known while each conversion
   // before it has a known output length (%c and %%), else nondet. A *
   // width or precision takes an argument of its own, and glibc's %m none.
+  struct PrintedStore {
+    Term pointer, value, condition;
+    Type *type;
+  };
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
-               memory::State &st) {
+               memory::State &st, SmallVectorImpl<PrintedStore> &stores) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
     std::optional<uint64_t> count = 0;
-    for (size_t i = 0; i < f.size() && arg < c.arg_size(); ++i) {
+    for (size_t i = 0; i < f.size() && arg < c.arg_size() && !t.isFalse(guard); ++i) {
       if (f[i] != '%' || i + 1 == f.size() || f[++i] == '%') {
         if (count)
           ++*count;
@@ -2575,14 +2594,21 @@ private:
       uint64_t width = 0;
       for (; i < f.size() && isDigit(f[i]); ++i)
         width = width * 10 + (f[i] - '0');
+      Term precision;
       if (i < f.size() && f[i] == '.') {
+        precision = t.bv(0, 32);
         ++i;
         if (i < f.size() && f[i] == '*') {
+          if (arg < c.arg_size())
+            precision = enc.resize(enc.value(c.getArgOperand(arg)), 32, true);
           ++arg;
           ++i;
+        } else {
+          uint64_t digits = 0;
+          for (; i < f.size() && isDigit(f[i]); ++i)
+            digits = std::min<uint64_t>(INT32_MAX, digits * 10 + (f[i] - '0'));
+          precision = t.bv(digits, 32);
         }
-        for (; i < f.size() && isDigit(f[i]); ++i)
-          ;
       }
       size_t from = i;
       for (; i < f.size() && StringRef("hljztLq").contains(f[i]); ++i)
@@ -2595,6 +2621,8 @@ private:
         continue;
       }
       Value *a = c.getArgOperand(arg++);
+      if ((f[i] == 's' || f[i] == 'S') && a->getType()->isPointerTy())
+        guard = printedString(c, guard, enc.value(a), precision, l == "l" || f[i] == 'S', st);
       if (f[i] != 'n') {
         if (f[i] == 'c' && l.empty() && !star && count)
           *count += std::max<uint64_t>(width, 1);
@@ -2610,11 +2638,88 @@ private:
       Term p = enc.value(a);
       storeChecks(c, guard, p, n, st);
       // A count too large for the integer wraps, as glibc stores it.
-      mem.store(st, p,
-                count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
-                      : enc.fresh(ty, tag),
-                ty);
+      Term value = count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
+                         : enc.fresh(ty, tag);
+      memory::State written = st;
+      mem.store(written, p, value, ty);
+      st = mem.ite(guard, written, st);
+      stores.push_back({p, value, guard, ty});
     }
+  }
+
+  // The characters printf may read for %s or the C locale's %ls. A zero
+  // precision reads nothing. Negative dynamic precision is omitted. Return
+  // where conversion succeeds, so an encoding error stops later specifiers.
+  Term printedString(const CallBase &c, Term guard, Term p, Term precision,
+                     bool wide, memory::State &st) {
+    bool checked = accessChecked();
+    if (!checked && !wide)
+      return guard;
+    Term active = guard;
+    if (precision)
+      active = t.land(active, enc.assuming(t.lnot(t.eq(precision, t.bv(0, 32)))));
+    if (t.isFalse(active))
+      return guard;
+    unsigned bytes = wide ? 4 : 1, bits = mem.pointerBits();
+    Type *ty = Type::getIntNTy(c.getContext(), bytes * 8);
+    std::optional<uint64_t> limit = mem.maxObjectSize(p);
+    if (limit)
+      *limit /= bytes;
+    if (const APInt *prec = precision ? t.constant(precision) : nullptr;
+        prec && !prec->isNegative()) {
+      uint64_t n = prec->getZExtValue();
+      limit = limit ? std::min(*limit, n) : n;
+    }
+    Term stopped = t.boolean(false);
+    for (uint64_t i = 0; i <= limit.value_or(0); ++i) {
+      if (precision) {
+        Term omitted = t.slt(precision, t.bv(0, 32));
+        Term within = t.ugt(enc.resize(precision, 64, true), t.bv(i, 64));
+        active = t.land(active, enc.assuming(t.lor(omitted, within)));
+      }
+      if (t.isFalse(active))
+        return t.land(guard, t.lnot(stopped));
+      Term at = mem.advance(p, t.bv(i * bytes, bits));
+      if (checked) {
+        Term null = mem.equal(at, mem.null()), freed = mem.freed(st, at);
+        if (!t.isFalse(t.land(active, null)))
+          assertion(c, t.land(active, null), "dereference failure: NULL pointer", "",
+                    &nullCheck[0], checks::Property::NullDereference);
+        if (!t.isFalse(t.land(active, freed)))
+          assertion(c, t.land(active, freed), "dereference failure: invalidated dynamic object", "",
+                    &freedCheck[0], checks::Property::UseAfterFree);
+        accessChecks(c, active, at, ty, st);
+        bool heap, scalar;
+        std::vector<uint64_t> locals;
+        Term invalid = t.lor(t.lor(null, freed),
+                            t.lor(mem.outOfBounds(at, bytes, heap, scalar),
+                                  mem.expired(st, at, locals)));
+        stopped = t.lor(stopped, t.land(active, invalid));
+        active = t.land(active, enc.assuming(t.lnot(invalid)));
+        if (t.isFalse(active))
+          return t.land(guard, t.lnot(stopped));
+      }
+      Term ch = mem.load(st, at, ty);
+      active = t.land(active, enc.assuming(t.lnot(t.eq(ch, t.bv(0, bytes * 8)))));
+      if (wide) {
+        // A non-ASCII wide character ends the whole format conversion with EILSEQ.
+        Term valid = t.ule(ch, t.bv(127, bytes * 8));
+        stopped = t.lor(stopped, t.land(active, t.lnot(valid)));
+        active = t.land(active, valid);
+      }
+    }
+    if (precision) {
+      Term omitted = t.slt(precision, t.bv(0, 32));
+      Term more = t.ugt(enc.resize(precision, 64, true), t.bv(limit.value_or(0) + 1, 64));
+      active = t.land(active, enc.assuming(t.lor(omitted, more)));
+    }
+    if (!limit && checked && !t.isFalse(active))
+      throw Unsupported("printf string without a bounded object at " + ir::location(c).display());
+    if (!checked && !t.isFalse(active)) {
+      Term failed = enc.fresh(Type::getInt1Ty(c.getContext()), "printf_encoding_error");
+      stopped = t.lor(stopped, t.land(active, failed));
+    }
+    return t.land(guard, t.lnot(stopped));
   }
 
   // The variadic arguments of scanf, fscanf and sscanf for a constant format
@@ -2667,7 +2772,22 @@ private:
       if (t.isFalse(guard))
         return guard;
       memory::State written = st;
-      mem.havoc(written, p, n);
+      if (!cv.alloc && cv.width && (cv.conv == 's' || cv.conv == '[')) {
+        unsigned pointerBits = mem.pointerBits();
+        uint64_t max = APInt::getMaxValue(pointerBits).getZExtValue();
+        if (cv.width > max / wide - 1)
+          throw Unsupported("scanf field width exceeds the target address space");
+        Term chars = enc.fresh(Type::getIntNTy(c.getContext(), pointerBits),
+                               tag + ".string_length");
+        t.addConstraint(t.land(t.uge(chars, t.bv(1, pointerBits)),
+                               t.ule(chars, t.bv(cv.width, pointerBits))));
+        Term bytes = t.mul(chars, t.bv(wide, pointerBits));
+        mem.havoc(written, p, bytes, cv.width * wide);
+        mem.store(written, mem.advance(p, bytes), t.bv(0, 8 * wide),
+                  Type::getIntNTy(c.getContext(), 8 * wide));
+      } else {
+        mem.havoc(written, p, n);
+      }
       st = mem.ite(done, written, st);
     }
     Term range = t.land(t.sge(r, t.bv(-1, bits)), t.sle(r, t.bv(assigned, bits)));

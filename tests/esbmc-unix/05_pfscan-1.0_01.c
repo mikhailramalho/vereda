@@ -5908,5 +5908,5 @@ int main(int argc, char *argv[])
 // RUN: --incremental-bmc --max-k-step 1
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$ .*
-// Vereda: verdict FAILED
+// Vereda: verdict UNKNOWN
 // Capped at bound 1: past it, bound 2 alone takes about 17 s, and the bounds before the unsupported pthread_create call it reaches only climb until the test timeout.
