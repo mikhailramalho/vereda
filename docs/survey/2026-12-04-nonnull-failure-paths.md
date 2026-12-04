@@ -91,8 +91,8 @@ unreach-call property. The eighteenth uses the requested uthash fixture with
 --unlimited-k-steps, default checks and host width. All 18 verdicts match and
 all runs finish within their cap. CPU time increases are at most 3.33%; peak
 RSS increases are at most 4.45%. The apparent 7.6% Fermat improvement is
-unconfirmed and no speedup is claimed. The optional repeat was stopped at the
-user's stop request; its incomplete figures are excluded.
+unconfirmed and no speedup is claimed. Incomplete optional-repeat figures
+are excluded.
 
 | Task | CPU main/fix, s | RSS main/fix, MiB |
 | --- | ---: | ---: |
