@@ -39,7 +39,10 @@ source read; a zero count in a fixed-count call reads and writes nothing,
 including through a read-only destination. That includes `__strncat_chk` and
 `__wcsncat_chk`: glibc writes their final NUL only when the last character
 copied was not NUL, so a zero count leaves the destination alone (native glibc
-runs `__strncat_chk(c, "abc", 0, 2)` on a const `c` cleanly).
+runs `__strncat_chk(c, "abc", 0, 2)` on a const `c` cleanly). `__strcat_chk` and
+`__wcscat_chk` are the bounded forms with a `SIZE_MAX` count, whose final NUL
+write is then unreachable, and `__wcscpy_chk` is `__wcpcpy_chk` returning the
+destination.
 
 Narrow `__strcpy_chk` and `__stpcpy_chk` are different: generic glibc computes
 `strlen(src)`, checks the supplied bound and only then copies. Keep the existing
