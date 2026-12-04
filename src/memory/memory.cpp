@@ -2889,11 +2889,12 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
   for (uint64_t o : objs)
     flush(st, o);
   Term dObj = object(dst), dOff = offset(dst), intProv = t.bv(IntProvenance, ObjBits);
-  std::string id = std::to_string(fresh++);
   // below with byte d of the range replaced by value(d): below holds the
   // bytes of object o, indexed by offset if own() gave o its arrays, or
-  // (no o) the shared arrays.
+  // (no o) the shared arrays. Each wrap names its lambdas apart: one name
+  // and sort is one symbol, so a second wrap would read the first's.
   auto wrap = [&](const State::Cell &below, std::optional<uint64_t> o) {
+    std::string id = std::to_string(fresh++);
     bool byOffset = o && owned.count(*o);
     SMTSortRef index = byOffset ? s.mkBVSort(ptrBits) : pointerSort();
     auto inRange = [=, this](const Term &j) -> std::pair<Term, Term> {
