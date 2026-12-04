@@ -35,7 +35,7 @@ The timeout wrapper returned 125 and did not provide usable child CPU or
 peak-memory accounting; no child remained running. That variant is not
 retained.
 
-All measurements ran on the same shared host, with LLVM 23.1.6, camada 0.27,
+The original measurements below ran on the same shared host, with LLVM 23.1.6, camada 0.27,
 mimalloc 3.7.0 and RelWithDebInfo builds. Paired binaries used one worker on
 the same physical core, CPUs 30 through 34, with alternating order; the second
 affected-target round reversed order. Other work used disjoint cores, but
@@ -122,3 +122,26 @@ This deliberately leaves strides in data arms and more complex byte value DAGs
 under the existing flush rule. Further formula-form choices remain tracked in
 #745; no numerical depth or node cutoff was selected from these fixtures.
 Follow-up issues: #745.
+
+## Review: independent benchmark box
+
+The shared-host screen does not establish the speed claim on its own, and
+the CI bench did not reproduce the lib_glob gain. Three alternating-order
+pairs were therefore run on labtop, pinned to CPU 2, with no concurrent
+verifier or build jobs observed. Both source archives were built there with
+RelWithDebInfo, LLVM 23.1.6, camada 0.27 and mimalloc 3.7.0. The baseline
+archive is ebbd4b6d and the PR archive is 0a2923e7 (source b82f28a0). No
+build ran during timing. Each arm uses the fixture's own RUN flags, a
+300-second wall cap and 6 GB address-space cap. All twelve runs return
+SUCCESSFUL.
+
+| Test | Main wall pairs, s | PR wall pairs, s | Median wall change |
+| --- | --- | --- | ---: |
+| lib_glob | 4.599, 4.582, 4.572 | 4.197, 4.116, 4.158 | -9.3% |
+| lib_glob_append | 1.812, 1.800, 1.809 | 1.606, 1.604, 1.615 | -11.2% |
+
+Median CPU times are 4.57/4.15 and 1.80/1.60 seconds, respectively. Median
+peak RSS is 297840/280276 KiB for glob (-5.9%) and 166796/176648 KiB for
+glob_append (+5.9%). The box supports a repeatable gain on these two
+fixtures, including the append memory trade-off. It does not establish a
+universal speedup or replace the separate CI no-regression requirement.
