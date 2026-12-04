@@ -378,3 +378,47 @@ size_t strlcpy(char *dst, const char *src, size_t size) {
   }
   return srclen;
 }
+
+// glibc fortified copies abort before writing beyond the supplied bound.
+void abort(void) __attribute__((noreturn));
+void __chk_fail(void) __attribute__((noreturn));
+
+void __chk_fail(void) {
+  abort();
+}
+
+void *__memset_chk(void *dst, int c, size_t len, size_t destlen) {
+  if (len > destlen)
+    __chk_fail();
+  return memset(dst, c, len);
+}
+
+void *__memcpy_chk(void *dst, const void *src, size_t len, size_t destlen) {
+  if (len > destlen)
+    __chk_fail();
+  return memcpy(dst, src, len);
+}
+
+void *__memmove_chk(void *dst, const void *src, size_t len, size_t destlen) {
+  if (len > destlen)
+    __chk_fail();
+  return memmove(dst, src, len);
+}
+
+void *__mempcpy_chk(void *dst, const void *src, size_t len, size_t destlen) {
+  if (len > destlen)
+    __chk_fail();
+  memcpy(dst, src, len);
+  return (char *)dst + len;
+}
+
+char *__strcpy_chk(char *dst, const char *src, size_t destlen) {
+  size_t srclen = strlen(src);
+  if (srclen >= destlen)
+    __chk_fail();
+  return strcpy(dst, src);
+}
+
+char *__strdup(const char *s) {
+  return strdup(s);
+}
