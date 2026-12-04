@@ -29,6 +29,23 @@ int main() {
       assert(s.checkSatAssuming(query) == camada::CheckResult::UNSAT);
     }
   };
+  // Check builder shape before solver lowering: equivalence alone also
+  // passes when the narrowing implementation is absent.
+  Term smallX = symbol(3), smallY = symbol(5);
+  Term x32 = t.zext(smallX, 29), y32 = t.zext(smallY, 27);
+  Term product8 = t.mul(t.extract(x32, 7, 0), t.extract(y32, 7, 0));
+  assert(t.mul(x32, y32) == t.zext(product8, 24));
+  Term quotient5 = t.udiv(t.extract(x32, 4, 0), t.extract(y32, 4, 0));
+  Term zeroCase = t.eq(y32, t.bv(0, 32));
+  Term expectedDivision = t.ite(zeroCase, t.bv(llvm::APInt::getAllOnes(32)),
+                                 t.zext(quotient5, 27));
+  assert(t.udiv(x32, y32) == expectedDivision);
+  Term remainder5 = t.urem(t.extract(x32, 4, 0), t.extract(y32, 4, 0));
+  assert(t.urem(x32, y32) == t.zext(remainder5, 27));
+  Term memoryX = t.concat(t.bv(0, 29), smallX);
+  Term memoryY = t.concat(t.bv(0, 27), smallY);
+  Term memoryProduct8 = t.mul(t.extract(memoryX, 7, 0), t.extract(memoryY, 7, 0));
+  assert(t.mul(memoryX, memoryY) == t.zext(memoryProduct8, 24));
   for (unsigned width : {1u, 2u, 8u, 32u, 64u}) {
     // Unknown widths and wrapping products must keep their original meaning.
     prove(symbol(width), symbol(width));

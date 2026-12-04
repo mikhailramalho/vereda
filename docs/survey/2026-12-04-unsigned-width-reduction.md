@@ -139,3 +139,17 @@ process CPU and RSS figures are excluded because the wrapper did not reap
 the verifier's resource usage. No benchmark body was modified.
 
 Follow-up issues: #725, for the still-open signed and remaining width work.
+
+## Review: construction shape and measurement host
+
+The unit now checks builder identity against explicit narrow 8-bit products
+and 5-bit division/remainder, extended to the original width, including the
+original-width divide-by-zero arm and zero-high byte concatenations. These
+checks run before solver lowering. Linking the strengthened unit against
+main's unchanged library fails at the product-shape assertion; the PR
+library passes the shape checks and all existing equivalence proofs.
+
+All timing numbers in this entry come from the shared main machine, not
+the benchmark box. The near-flat guardrail total is not a performance-gain
+claim. The demonstrated benefit is narrower terms, smaller failure formulas
+and reduced solve time in the stated memory/summary cases.
