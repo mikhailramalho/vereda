@@ -2551,8 +2551,15 @@ private:
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
     bool scanf = format && name.ends_with("scanf"), print = format && name.ends_with("printf");
     // These are modelled here, so they need no warning.
-    if (!scanf && !print && warned.insert(callee).second)
-      util::warning("no body for function " + llvm::demangle(name.str()));
+    if (!scanf && !print) {
+      if (name.starts_with("__vereda_unknown_target")) {
+        if (warnedUnknownTarget.insert(&c).second)
+          util::warning("call through a pointer to no function of the program at " +
+                        ir::location(c).display());
+      } else if (warned.insert(callee).second) {
+        util::warning("no body for function " + llvm::demangle(name.str()));
+      }
+    }
     if (scanf || print)
       end = params;
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {
@@ -3916,6 +3923,9 @@ private:
   DenseMap<const CallBase *, unsigned> recursionNumber;
   DenseMap<const Function *, unsigned> recursionsIn;
   SmallPtrSet<const Function *, 8> warned;
+  // Calls to __vereda_unknown_target warned once per instruction (not per
+  // callee type), so the user sees each call site of the pointer.
+  SmallPtrSet<const Instruction *, 8> warnedUnknownTarget;
   DenseSet<const void *> unsatGuards;
   DenseSet<const void *> satGuards;
   uint64_t satEpoch = 0;
