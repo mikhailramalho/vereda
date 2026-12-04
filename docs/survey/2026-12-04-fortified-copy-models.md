@@ -98,3 +98,17 @@ Both large timing differences reversed sign, and their observed ranges
 overlap. The smaller hardness difference disappeared. These differences
 remain unresolved timing noise; no stable time regression appeared. All repeated
 verdicts agree. The first-sweep aggregate summarizes these guardrails.
+
+## Review: actual destination bounds
+
+The deliberately false assertion is an existing-behavior guard, not a
+baseline-failing demonstration. Ten new configurations cover all five
+fortified copy models at ILP32 and LP64. Each supplies a bound larger than
+the actual two-byte destination, with nondeterministic length/bound inputs
+that retain the fortified calls through LLVM. The wrapper accepts its
+supplied bound, and the ordinary copy reports the actual object overflow.
+All ten are incorrectly SUCCESSFUL on main and FAILED with the PR, with
+an explicit bounds diagnostic required by the test. This distinguishes
+actual memory-access checks from aborting at an insufficient supplied bound.
+
+Follow-up issues: #858 (remaining fortified string and output functions).
