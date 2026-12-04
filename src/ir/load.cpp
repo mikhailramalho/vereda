@@ -324,10 +324,11 @@ static void keepExpiredLocals(Module &m) {
   }
 }
 
-// SROA splits a local that holds no array into scalars and clamps a
-// memset, memcpy or memmove into or out of it to its size, which drops the
-// bytes a constant length reaches past its end, and with them the walker's
-// length check (#752). Such a local stays in memory, held there by the
+// SROA splits a local that holds no array into scalars, drops a load or
+// store at a constant offset outside it, and clamps one that crosses its
+// end, or a memset, memcpy or memmove into or out of it, to its size. That
+// drops the bytes past its end, and with them the walker's bounds or length
+// check (#752, #860). Such a local stays in memory, held there by the
 // no-op __vereda_uninitialised as a local holding an array is. After
 // mem2reg, which turns a pointer to the local kept in another local into
 // the alloca itself; before SROA.
@@ -339,13 +340,18 @@ static void keepOverrunLocals(Module &m) {
   SmallPtrSet<AllocaInst *, 4> kept;
   for (Function &f : m)
     for (Instruction &i : instructions(f)) {
-      auto *mi = dyn_cast<MemIntrinsic>(&i);
-      auto *len = mi ? dyn_cast<ConstantInt>(mi->getLength()) : nullptr;
-      if (!len)
-        continue;
-      SmallVector<Value *, 2> ptrs{mi->getRawDest()};
-      if (auto *mt = dyn_cast<MemTransferInst>(mi))
-        ptrs.push_back(mt->getRawSource());
+      SmallVector<Value *, 2> ptrs;
+      uint64_t n = 0;
+      if (Value *p = getLoadStorePointerOperand(&i)) {
+        ptrs.push_back(p);
+        n = dl.getTypeStoreSize(getLoadStoreType(&i)).getFixedValue();
+      } else if (auto *mi = dyn_cast<MemIntrinsic>(&i);
+                 mi && isa<ConstantInt>(mi->getLength())) {
+        ptrs.push_back(mi->getRawDest());
+        if (auto *mt = dyn_cast<MemTransferInst>(mi))
+          ptrs.push_back(mt->getRawSource());
+        n = cast<ConstantInt>(mi->getLength())->getZExtValue();
+      }
       for (Value *p : ptrs) {
         APInt off(dl.getIndexTypeSizeInBits(p->getType()), 0);
         auto *a = dyn_cast<AllocaInst>(p->stripAndAccumulateConstantOffsets(dl, off, true));
@@ -353,7 +359,7 @@ static void keepOverrunLocals(Module &m) {
         if (!size || size->isScalable() || kept.contains(a))
           continue;
         int64_t begin = off.getSExtValue();
-        uint64_t n = len->getZExtValue(), bytes = size->getFixedValue();
+        uint64_t bytes = size->getFixedValue();
         if (begin >= 0 && uint64_t(begin) <= bytes && n <= bytes - uint64_t(begin))
           continue;
         kept.insert(a);
