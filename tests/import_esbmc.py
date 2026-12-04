@@ -83,8 +83,9 @@ OVERFLOW = {
     "--unsigned-overflow-check": [SIGNED, "--unsigned-overflow-check", SHIFT],
     "--ub-shift-check": [SIGNED, SHIFT],
 }
-# ESBMC's --no-standard-checks also turns off its bounds, alignment,
-# pointer-relation and scanf checks, which Vereda does not have.
+# ESBMC's --no-standard-checks also turns off its bounds, alignment and
+# scanf checks, which Vereda does not have, and its pointer-relation check,
+# which Vereda makes only under the pointer check.
 NO_STANDARD = ["--ub-pointer-check=false", "--ub-div-by-zero-check=false",
                "--vla-size-check=false"]
 RENAMED = {
@@ -96,6 +97,7 @@ RENAMED = {
     # 32-bit x86 with macOS's ABI; -m32 is the closest target Vereda has.
     "--i386-macos": ["-m32"],
     "--no-pointer-check": ["--ub-pointer-check=false"],
+    "--no-pointer-relation-check": ["--ub-pointer-relation-check=false"],
     "--no-vla-size-check": ["--vla-size-check=false"],
     "--no-standard-checks": NO_STANDARD, "--no-standard-check": NO_STANDARD,
     "--bitwuzla": ["--solver", "bitwuzla"], "--z3": ["--solver", "z3"],
@@ -144,7 +146,7 @@ IGNORED_WITH_VALUE = {
     "--neurosym-model-prog",
 }
 DROPPED = {"--summarize-array-loops", "--no-bounds-check",
-           "--no-align-check", "--no-pointer-relation-check", "--no-fp-overflow-check",
+           "--no-align-check", "--no-fp-overflow-check",
            "--no-simplify", "--no-slice"} | IGNORED_FLAGS
 
 
@@ -288,10 +290,10 @@ def header(origin, mode, args, expected, test_dir, builtins):
 # unknown verdict for a property), and its wording for a failed
 # assert(), 'assertion <condition>' or a bare 'assertion' (Vereda names the
 # check function, as in __assert_fail; 'unwinding assertion loop N' is common
-# to both).
+# to both), also after a written word boundary (\bassertion).
 ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|properties failed.*, .*(?:passed|unknown)"
                           r"|(?<!unwinding)(?<!unwinding )(?<!unwinding\\s)(?<!unwinding\\s\+)"
-                          r"\bassertion(?:(?: |\\s)(?!loop)|\$?$)")
+                          r"(?:\b|(?<=\\b))assertion(?:(?: |\\s)(?!loop)|\$?$)")
 # ESBMC's own log lines, warnings and CWE tags, on the unescaped expectation:
 # Vereda prints none of them.
 ESBMC_LOG = re.compile(r"Field-sensitive SSA splits|Caching time:|Symex completed in"

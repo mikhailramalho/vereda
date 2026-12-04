@@ -87,6 +87,48 @@ static void checkDivisors(Module &m) {
   }
 }
 
+// C17 6.5.8p5 defines <, <=, > and >= on pointers only into one object, or
+// one past its end. Before the passes fold such a comparison (with a
+// constant it may become an equality) or the pointers lose their names,
+// each goes through __vereda_check_same_object(p, q), on which the walker
+// makes ESBMC's same-object check. Its vereda.expr metadata holds ESBMC's
+// SAME-OBJECT(p, q) when both pointers are read from named locals.
+static void checkPointerRelations(Module &m) {
+  LLVMContext &ctx = m.getContext();
+  auto name = [](Value *v) -> StringRef {
+    auto *l = dyn_cast<LoadInst>(v);
+    if (auto *a = l ? dyn_cast<AllocaInst>(l->getPointerOperand()) : nullptr)
+      for (DbgVariableRecord *d : findDVRDeclares(a))
+        return d->getVariable()->getName();
+    return "";
+  };
+  Function *check = nullptr;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      auto *cmp = dyn_cast<ICmpInst>(&i);
+      if (!cmp || cmp->isEquality() || !cmp->getOperand(0)->getType()->isPointerTy())
+        continue;
+      if (!check) {
+        auto *ptr = PointerType::getUnqual(ctx);
+        check = cast<Function>(
+            m.getOrInsertFunction("__vereda_check_same_object", Type::getVoidTy(ctx), ptr, ptr)
+                .getCallee());
+        // As the dereference check: kept, and capturing nothing.
+        check->setDoesNotThrow();
+        check->setOnlyAccessesInaccessibleMemory();
+        for (unsigned arg : {0, 1})
+          check->addParamAttr(arg, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+      }
+      Value *p = cmp->getOperand(0), *q = cmp->getOperand(1);
+      CallInst *c = CallInst::Create(check, {p, q}, "", cmp->getIterator());
+      c->setDebugLoc(cmp->getDebugLoc());
+      if (StringRef a = name(p), b = name(q); !a.empty() && !b.empty()) {
+        std::string expr = ("SAME-OBJECT(" + a + ", " + b + ")").str();
+        c->setMetadata("vereda.expr", MDNode::get(ctx, MDString::get(ctx, expr)));
+      }
+    }
+}
+
 // The base an access's offsets start from: q->b reads at q + 4, which is
 // not null when q is. A loop's pointer that only advances from where it
 // starts has that start as its base: strcmp's s + k is not null when s is
@@ -2750,7 +2792,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool floatCastOverflowCheck, bool alignmentCheck,
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
                                        const std::set<std::string> &uncheckedSanitizers,
-                                       bool memtrack) {
+                                       bool memtrack, bool pointerRelationCheck) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -2785,6 +2827,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     checkFloatCasts(*module);
   if (derefCheck)
     checkDereferences(*module);
+  if (pointerRelationCheck && compiledByClang(*module))
+    checkPointerRelations(*module);
   tagDeclaredAllocas(*module);
   // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
   // as llvm.expect, which the walker does not know.

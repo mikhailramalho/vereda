@@ -79,6 +79,11 @@ static cl::opt<bool> ubPointerCheck(
     cl::desc("Check null dereferences, accesses to freed memory, writes into string literals "
              "and const objects, and frees (default on; =false disables)"),
     cl::init(true));
+static cl::opt<bool> ubPointerRelationCheck(
+    "ub-pointer-relation-check",
+    cl::desc("Check that <, <=, > and >= compare pointers into one object, under the pointer "
+             "check (default on; =false disables)"),
+    cl::init(true));
 static cl::opt<bool> noAssertions("no-assertions", cl::desc("Do not check user assertions"));
 static cl::opt<std::string> errorLabel("error-label", cl::value_desc("label"),
                                        cl::desc("Check that the C label <label> is never reached"));
@@ -298,6 +303,8 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("unwinding-assertions");
   if (all && ubPointerCheck)
     on.push_back("pointer");
+  if (all && ubPointerCheck && ubPointerRelationCheck)
+    on.push_back("pointer-relation");
   if (property == Property::ValidFree)
     on.push_back("valid-free");
   if (property == Property::ValidMemSafety)
@@ -764,7 +771,8 @@ static int run(int argc, char **argv) {
                        ubUninitCheck && property == Property::All,
                        ubPointerCheck && (property == Property::All ||
                                           property == Property::ValidMemSafety),
-                       errorLabel, unchecked, property == Property::ValidMemSafety);
+                       errorLabel, unchecked, property == Property::ValidMemSafety,
+                       ubPointerCheck && ubPointerRelationCheck && property == Property::All);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
