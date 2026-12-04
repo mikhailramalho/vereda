@@ -232,6 +232,8 @@ public:
   // e as add(a, b) or sub(a, b).
   bool isAdd(const Ref &e, Ref &a, Ref &b) const;
   bool isSub(const Ref &e, Ref &a, Ref &b) const;
+  // e as select(a, i).
+  bool selected(const Ref &e, Ref &a, Ref &i) const;
   // e as store(a, i, v).
   bool stored(const Ref &e, Ref &a, Ref &i, Ref &v) const;
   // The value every index of e holds, if e is a constant array; else null.

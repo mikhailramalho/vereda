@@ -51,6 +51,11 @@ if(TARGET libvereda)
   add_test(NAME vereda/memory_pointer_context COMMAND vereda-memory-pointer-context)
   set_tests_properties(vereda/memory_pointer_context PROPERTIES LABELS vereda TIMEOUT 60)
 
+  add_executable(vereda-memory-provenance-candidates memory_provenance_candidates.cpp)
+  target_link_libraries(vereda-memory-provenance-candidates PRIVATE libvereda)
+  add_test(NAME vereda/memory_provenance_candidates COMMAND vereda-memory-provenance-candidates)
+  set_tests_properties(vereda/memory_provenance_candidates PROPERTIES LABELS vereda TIMEOUT 60)
+
   add_executable(vereda-memory-addresses memory_addresses.cpp)
   target_link_libraries(vereda-memory-addresses PRIVATE libvereda)
   add_test(NAME vereda/memory_addresses COMMAND vereda-memory-addresses)
