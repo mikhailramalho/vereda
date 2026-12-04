@@ -1,4 +1,5 @@
 // RUN: --unwind 12 --force-malloc-success
+// RUN: --unwind 12 --force-malloc-success -m32
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <assert.h>
 #include <stdlib.h>

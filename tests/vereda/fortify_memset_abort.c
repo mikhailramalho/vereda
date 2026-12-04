@@ -1,4 +1,5 @@
 // RUN: --unwind 8
+// RUN: --unwind 8 -m32
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <assert.h>
 #include <stddef.h>

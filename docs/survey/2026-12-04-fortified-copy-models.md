@@ -36,7 +36,9 @@ Eight regression tests were written before the models. Seven fail on the
 baseline; the deliberately false assertion already fails there. All eight
 pass with the models, including the string bound equal to its length.
 After strengthening the valid strcpy call to overwrite different bytes,
-the final focused eight-test run also passed (1.10 seconds wall time).
+the focused eight-test run also passed (1.10 seconds wall time).
+Final review added ILP32 configurations for all eight cases; the sixteen
+configurations pass on both pointer widths.
 Native glibc checks agree on the successful results and on SIGABRT for all
 five insufficient bounds. Prepared IR retains all five fortified call
 names and both internal aliases, and links their model definitions.
@@ -96,4 +98,3 @@ Both large timing differences reversed sign, and their observed ranges
 overlap. The smaller hardness difference disappeared. These differences
 remain unresolved timing noise; no stable time regression appeared. All repeated
 verdicts agree. The first-sweep aggregate summarizes these guardrails.
-
