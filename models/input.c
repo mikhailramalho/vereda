@@ -1,9 +1,14 @@
-// Models of byte input through unknown file descriptors. A socket receive
-// can copy a bad-checksum datagram before retrying and returning a shorter
-// message, zero or an error. Without descriptor state, preserve the bytes
-// beyond the request, but do not promise a suffix untouched past the result.
+// Models of byte input through unknown file descriptors, and of ioctl. A
+// socket receive can copy a bad-checksum datagram before retrying and
+// returning a shorter message, zero or an error. Without descriptor state,
+// preserve the bytes beyond the request, but do not promise a suffix
+// untouched past the result.
 #include <errno.h>
 #include <limits.h>
+#include <linux/fb.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -72,5 +77,78 @@ ssize_t recvfrom(int fd, void *buf, size_t n, int flags,
     }
     input_bytes(address, copied);
   }
+  return r;
+}
+
+// ioctl (Linux), for the calls whose third argument is a pointer: ir sends
+// them here, and leaves those passing an integer, or nothing, to the
+// bodyless ioctl. What the call accesses through arg comes from the
+// request: its _IOC direction and size bits (bits 30 to 31 and 16 to 29),
+// or, for older requests without them, a small table. The kernel writes
+// the size's bytes of a request that reads (into the program), as input
+// does, with a store's checks, and reads those of one that only writes,
+// checked by touching the first and the last, as write does. For an
+// unknown request, or one of size 0, only the first byte is read, to check
+// that arg is not null, freed nor garbage, and the call goes to the
+// bodyless ioctl, which may write all of arg's object, as before. With a
+// known size, buffers that pointers in arg's object point to (SG_IO's) are
+// not written. The result is -1 or not negative.
+int __vereda_ioctl(int fd, unsigned long request, void *arg) {
+  // The kernel takes the request as an unsigned int.
+  unsigned cmd = request, dir = _IOC_DIR(cmd), size = _IOC_SIZE(cmd);
+  switch (cmd) {
+  case TCGETS: // the kernel's struct termios, 36 bytes, not glibc's 60
+    dir = _IOC_READ;
+    size = 36;
+    break;
+  case TCSETS:
+  case TCSETSW:
+  case TCSETSF:
+    dir = _IOC_WRITE;
+    size = 36;
+    break;
+  case TIOCGWINSZ:
+    dir = _IOC_READ;
+    size = sizeof(struct winsize);
+    break;
+  case TIOCSWINSZ:
+    dir = _IOC_WRITE;
+    size = sizeof(struct winsize);
+    break;
+  case FIONREAD:
+    dir = _IOC_READ;
+    size = sizeof(int);
+    break;
+  case FIONBIO:
+    dir = _IOC_WRITE;
+    size = sizeof(int);
+    break;
+  case FBIOGET_VSCREENINFO:
+    dir = _IOC_READ;
+    size = sizeof(struct fb_var_screeninfo);
+    break;
+  case FBIOGET_FSCREENINFO:
+    dir = _IOC_READ;
+    size = sizeof(struct fb_fix_screeninfo);
+    break;
+  case FS_IOC_FIEMAP: // writes extents past the struct its size bits give
+    dir = _IOC_NONE;
+    break;
+  }
+  int r;
+  if (dir == _IOC_NONE || !size) {
+    (void)*(const volatile char *)arg;
+    r = ioctl(fd, request, arg);
+  } else {
+    if (dir & _IOC_READ) {
+      input_bytes(arg, size);
+    } else {
+      (void)*(const volatile char *)arg;
+      (void)((const volatile char *)arg)[size - 1];
+    }
+    r = __VERIFIER_nondet_int();
+  }
+  errno = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= -1);
   return r;
 }
