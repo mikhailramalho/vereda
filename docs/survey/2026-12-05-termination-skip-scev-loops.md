@@ -123,3 +123,5 @@ array for that reason).
   stores as no capture in `provenanceCaptured`, as `exposed` already does.
 - The loops SCEV cannot count are the main obstacle; counting loops whose
   exit reads memory (#360) and non-termination (#39) address them.
+
+Follow-up issues: #916, #917.
