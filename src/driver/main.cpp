@@ -24,6 +24,9 @@
 #include <cstdlib>
 #include <new>
 #include <cerrno>
+#include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <set>
@@ -239,41 +242,17 @@ static const int ErrorExit = 6;
 [[noreturn]] static void outOfMemory() {
   outs().flush();
   // The new-handler may run with no memory left for std::string or stdio's
-  // buffers. Format the process's own peak on the stack and write to stderr,
-  // leaving stdout dumps untouched even when their preparation runs out.
-  char report[sizeof("vereda: out of memory\n[INFO] Peak memory:  MB\n") +
-              3 * sizeof(long)] = "vereda: out of memory\n";
-  size_t size = sizeof("vereda: out of memory\n") - 1;
+  // buffers, so the report, with the process's own peak, is formatted on the
+  // stack and written to stderr, leaving stdout dumps untouched.
+  char report[96] = "vereda: out of memory\n";
+  char *end = report + std::strlen(report);
   rusage usage;
   if (getrusage(RUSAGE_SELF, &usage) == 0) {
-    auto append = [&](const char *s) {
-      while (*s)
-        report[size++] = *s++;
-    };
-    append("[INFO] Peak memory: ");
-    unsigned long peak = usage.ru_maxrss / 1024; // KB on Linux
-    char digits[3 * sizeof(long)];
-    size_t count = 0;
-    do {
-      digits[count++] = '0' + peak % 10;
-      peak /= 10;
-    } while (peak);
-    while (count)
-      report[size++] = digits[--count];
-    append(" MB\n");
+    end = std::copy_n("[INFO] Peak memory: ", 20, end);
+    end = std::to_chars(end, std::end(report) - 4, usage.ru_maxrss / 1024).ptr; // KB on Linux
+    end = std::copy_n(" MB\n", 4, end);
   }
-  const char *next = report;
-  while (size) {
-    ssize_t written = ::write(STDERR_FILENO, next, size);
-    if (written > 0) {
-      next += written;
-      size -= written;
-    } else if (written < 0 && errno == EINTR) {
-      continue;
-    } else {
-      break;
-    }
-  }
+  (void)!::write(STDERR_FILENO, report, end - report);
   std::_Exit(ErrorExit);
 }
 
