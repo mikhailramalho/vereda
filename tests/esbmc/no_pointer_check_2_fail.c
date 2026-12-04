@@ -7,4 +7,5 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/no_pointer_check_2_fail
+// RUN: --ub-pointer-relation-check=false
 // EXPECT: ^VERIFICATION FAILED$

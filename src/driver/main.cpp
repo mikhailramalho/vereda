@@ -24,9 +24,14 @@
 #include <cstdlib>
 #include <new>
 #include <cerrno>
+#include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <set>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #ifdef VEREDA_MIMALLOC
 #include <mimalloc.h>
@@ -78,6 +83,11 @@ static cl::opt<bool> ubPointerCheck(
     "ub-pointer-check",
     cl::desc("Check null dereferences, accesses to freed memory, writes into string literals "
              "and const objects, and frees (default on; =false disables)"),
+    cl::init(true));
+static cl::opt<bool> ubPointerRelationCheck(
+    "ub-pointer-relation-check",
+    cl::desc("Check that <, <=, > and >= compare pointers into one object, under the pointer "
+             "check (default on; =false disables)"),
     cl::init(true));
 static cl::opt<bool> noAssertions("no-assertions", cl::desc("Do not check user assertions"));
 static cl::opt<std::string> errorLabel("error-label", cl::value_desc("label"),
@@ -236,7 +246,18 @@ static const int ErrorExit = 6;
 
 [[noreturn]] static void outOfMemory() {
   outs().flush();
-  std::fputs("vereda: out of memory\n", stderr);
+  // The new-handler may run with no memory left for std::string or stdio's
+  // buffers, so the report, with the process's own peak, is formatted on the
+  // stack and written to stderr, leaving stdout dumps untouched.
+  char report[96] = "vereda: out of memory\n";
+  char *end = report + std::strlen(report);
+  rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+    end = std::copy_n("[INFO] Peak memory: ", 20, end);
+    end = std::to_chars(end, std::end(report) - 4, usage.ru_maxrss / 1024).ptr; // KB on Linux
+    end = std::copy_n(" MB\n", 4, end);
+  }
+  (void)!::write(STDERR_FILENO, report, end - report);
   std::_Exit(ErrorExit);
 }
 
@@ -306,6 +327,8 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("unwinding-assertions");
   if (all && ubPointerCheck)
     on.push_back("pointer");
+  if (all && ubPointerCheck && ubPointerRelationCheck)
+    on.push_back("pointer-relation");
   if (property == Property::ValidFree)
     on.push_back("valid-free");
   if (property == Property::ValidMemSafety)
@@ -774,7 +797,8 @@ static int run(int argc, char **argv) {
                        ubUninitCheck && property == Property::All,
                        ubPointerCheck && (property == Property::All ||
                                           property == Property::ValidMemSafety),
-                       errorLabel, unchecked, property == Property::ValidMemSafety);
+                       errorLabel, unchecked, property == Property::ValidMemSafety,
+                       ubPointerCheck && ubPointerRelationCheck && property == Property::All);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;

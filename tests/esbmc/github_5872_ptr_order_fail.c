@@ -12,4 +12,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5872_ptr_order_fail
+// RUN: --ub-pointer-relation-check=false
 // EXPECT: ^VERIFICATION FAILED$
