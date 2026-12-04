@@ -2608,7 +2608,8 @@ private:
     // (optind, environ, a variable of a file not given) and the memory
     // outside the program, as they belong to code Vereda does not see, and
     // the objects reached through pointers stored in an object it gets
-    // (#114), which LLVM counts as such other memory too. The mutex and
+    // (#114), which LLVM counts as such other memory too. Outside the C
+    // library, such a function may also change the locale. The mutex and
     // condition-variable calls write only the lock or condition they get,
     // which the program does not read, so they write nothing here and keep
     // the rest of an object holding one.
@@ -2650,6 +2651,8 @@ private:
               .push_back(enc.value(a));
       }
       if (other) {
+        LibFunc lib;
+        localeUnknown |= !tlii.getLibFunc(name, lib);
         for (GlobalVariable *g : externs)
           written.push_back(enc.value(g));
         written.push_back(mem.outside());
@@ -2673,9 +2676,10 @@ private:
   Term widePrinted(CallBase &c, Value *a, bool string, Term precision,
                    const std::string &tag, memory::State &st) {
     auto unknown = [&] { return enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".wide_ok"); };
-    Term cLocale = t.boolean(true);
+    Term cLocale = t.boolean(!localeUnknown);
     if (const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_c_ctype"))
-      cLocale = t.lnot(t.eq(mem.load(st, mem.global(g), g->getValueType()), t.bv(0, 32)));
+      cLocale = t.land(cLocale, t.lnot(t.eq(mem.load(st, mem.global(g), g->getValueType()),
+                                            t.bv(0, 32))));
     // A C-locale wchar outside ASCII must fail. A locale change may permit
     // it, but can also have failed or selected an incompatible encoding.
     auto nonAscii = [&] {
@@ -4115,6 +4119,9 @@ private:
   // except the models' stdin, stdout and stderr objects, whose contents no
   // program reads and which a call that gets the stream writes anyway.
   GlobalVariable *errnoObject = nullptr;
+  // Whether a call to code Vereda does not see, which may change the
+  // locale, has been walked on any path; wide conversions then may succeed.
+  bool localeUnknown = false;
   SmallVector<GlobalVariable *, 4> externs;
 };
 

@@ -55,7 +55,13 @@ fail or select an incompatible encoding, so non-ASCII conversion can both
 succeed and fail afterward. This follows the existing conservative
 collation precedent, without claiming full locale fidelity. Volatile
 stores keep the flag in model and linked program IR; the private model
-state is not passed to ordinary bodyless-call havoc.
+state is not passed to ordinary bodyless-call havoc. A bodyless call that
+may write memory outside the program and is not a C library function
+(LLVM's TargetLibraryInfo does not name it) may change the locale too, as
+an unseen init() calling setlocale(LC_ALL, "C.UTF-8") does natively, or
+uselocale. The flag is often not linked then, as the program need not call
+setlocale, so the walker instead records that it walked such a call, on
+any path, and wide conversions after it keep both outcomes.
 
 ## Validation
 
