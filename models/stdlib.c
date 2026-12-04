@@ -253,7 +253,10 @@ void freeaddrinfo(struct addrinfo *ai) {
   }
 }
 
-// Any value from 0 to RAND_MAX (C17 7.22.2.1), so srand needs no model.
+// Any value from 0 to RAND_MAX (C17 7.22.2.1), whatever the seed: srand does
+// nothing.
+void srand(unsigned seed) { (void)seed; }
+
 int rand(void) {
   int r = __VERIFIER_nondet_int();
   __VERIFIER_assume(r >= 0 && r <= 2147483647); // glibc's RAND_MAX
@@ -391,10 +394,12 @@ static unsigned long long strto(const char *nptr, char **endptr, int base,
   } else if (!base)
     base = *s == '0' ? 8 : 10;
   unsigned long long limit = max + (sign && neg), n = 0;
+  unsigned long long cutoff = limit / base;
+  int lastDigit = limit % base;
   int over = 0;
   const char *start = s;
   for (int d; (d = digit(*s)) < base; ++s) {
-    if (n > (limit - d) / base)
+    if (n > cutoff || (n == cutoff && d > lastDigit))
       over = 1;
     else
       n = n * base + d;
@@ -435,4 +440,10 @@ int atexit(void (*f)(void)) {
 void __vereda_atexit_run(void) {
   while (atexit_count)
     atexit_handlers[--atexit_count]();
+}
+
+unsigned long __strtoul_internal(const char *s, char **end, int base, int group) {
+  // The supported C locale has no thousands separator or digit grouping.
+  (void)group;
+  return strtoul(s, end, base);
 }

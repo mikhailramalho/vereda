@@ -1,5 +1,6 @@
 // RUN: --unwind 4
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// strcmp compares bytes as unsigned char, so every byte below 0x80 sorts first.
 #include <string.h>
 
 extern unsigned char __VERIFIER_nondet_uchar(void);

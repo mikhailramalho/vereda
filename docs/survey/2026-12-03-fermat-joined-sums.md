@@ -9,11 +9,13 @@ p = joined + x is also used elsewhere, rewriting p + joined as
 2 * joined + x leaves the solver with both forms.
 
 Retain the incoming expression when normalization would rebuild multiple
-distinct products and one of their factors is a choice. This applies to conditional expressions as well as control-flow joins.
+distinct products and one of their factors is a choice. This applies to
+conditional expressions as well as control-flow joins.
 The entire sum is retained: choice + x + x can therefore keep both x terms.
-Single-product coefficient folds still apply. This selects between equivalent bit-vector
-expressions. A unit test checks that the shared operand survives and asks
-Bitwuzla to refute a difference from the expanded form.
+Single-product coefficient folds still apply. This selects between
+equivalent bit-vector expressions. A unit test checks that the shared
+operand survives and asks Bitwuzla to refute a difference from the
+expanded form.
 
 On main 780035a9 with only this change, full verification fell from 172.80 s
 to 99.02 s, both TRUE. Bound 9 solving fell from 109.08 s to 57.34 s.

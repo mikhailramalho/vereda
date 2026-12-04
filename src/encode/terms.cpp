@@ -848,6 +848,30 @@ bool Terms::sumChoice(const Ref &e, Ref &c, Ref &x, Ref &y, unsigned depth) {
   return false;
 }
 
+unsigned Terms::unsignedBits(const Ref &root) {
+  Ref e = root;
+  for (;;) {
+    if (const APInt *c = constant(e))
+      return c->getActiveBits();
+    const Node *n = node(e);
+    if (n && n->op == Op::ZExt) {
+      e = n->a;
+      continue;
+    }
+    if (n && n->op == Op::Concat)
+      if (const APInt *hi = constant(n->a)) {
+        if (!hi->isZero())
+          return n->b.width() + hi->getActiveBits();
+        e = n->b;
+        continue;
+      }
+    // Peel structural zero high bits before populating the range cache.
+    if (auto r = range(e))
+      return std::bit_width(r->hi);
+    return e.width();
+  }
+}
+
 Ref Terms::mul(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -857,6 +881,13 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
+    // A product needs the sum of its operands' unsigned widths. Keep the
+    // constant regrouping shapes used by division and remainder folds.
+    if (!ca && !cb) {
+      uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
+      if (k < a.width())
+        return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+    }
     if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
       return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
   }
@@ -899,6 +930,16 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::UDiv ? constant(n->b) : nullptr;
     if (!cb || cb->isZero() || !c1 || c1->isZero()) {
+      if (!cb) {
+        unsigned k = std::max(1u, std::max(unsignedBits(a), unsignedBits(b)));
+        if (k < a.width()) {
+          Ref result = zext(udiv(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+          // SMT division by zero is all ones at the original width.
+          auto divisor = range(b);
+          return divisor && divisor->lo ? result
+              : ite(eq(b, bv(0, b.width())), bv(APInt::getAllOnes(a.width())), result);
+        }
+      }
       // x / 2^k is x >> k (#708).
       if (cb && cb->isPowerOf2())
         return lshr(a, bv(cb->logBase2(), a.width()));
@@ -948,6 +989,12 @@ Ref Terms::urem(const Ref &a0, const Ref &b0) {
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::URem ? constant(n->b) : nullptr;
     if (!cb || cb->isZero() || !c1 || c1->isZero() || !c1->urem(*cb).isZero()) {
+      if (!cb) {
+        unsigned k = std::max(1u, std::max(unsignedBits(a), unsignedBits(b)));
+        if (k < a.width())
+          // Remainder by zero returns a, which already fits in k bits.
+          return zext(urem(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+      }
       // x % 2^k is the low k bits of x, zero-extended (#708).
       if (cb && cb->isPowerOf2()) {
         unsigned k = cb->logBase2();
@@ -2002,6 +2049,67 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
   }
   auto it = filled.find(arr.id());
   return it != filled.end() ? it->second.second : Ref();
+}
+
+bool Terms::guardStrides(const Ref &e, bool guard) {
+  enum : unsigned {
+    Nonlinear = 1, ValueArithmetic = 2, ComplexChoice = 4,
+    All = Nonlinear | ValueArithmetic | ComplexChoice
+  };
+  if (!e || e.entry())
+    return true;
+  auto inner = [this](const void *p) -> const Node * {
+    if (!p || (reinterpret_cast<uintptr_t>(p) & 1))
+      return nullptr;
+    auto it = nodes.find(p);
+    if (it == nodes.end())
+      return nullptr;
+    const Node &n = entries[it->second].n;
+    return n.op == Op::Select ? nullptr : &n;
+  };
+  auto known = [&](const void *p) { return !inner(p) || strides.count(p); };
+  auto value = [&](const void *p) { return inner(p) ? strides.lookup(p) : 0u; };
+  llvm::SmallVector<const void *, 32> stack{e.id()};
+  while (!stack.empty()) {
+    const void *p = stack.back();
+    if (known(p)) {
+      stack.pop_back();
+      continue;
+    }
+    const Node &n = *inner(p);
+    bool arithmetic = n.op == Op::Mul || n.op == Op::UDiv || n.op == Op::SDiv ||
+                      n.op == Op::URem || n.op == Op::SRem;
+    bool hard = arithmetic;
+    if (n.op == Op::Mul) {
+      const APInt *a = constant(n.a), *b = constant(n.b);
+      hard = !((a && a->isPowerOf2()) || (b && b->isPowerOf2()));
+    }
+    // A nonlinear root already decides the result, without visiting its DAG.
+    if (hard) {
+      stack.pop_back();
+      strides.try_emplace(p, Nonlinear);
+      continue;
+    }
+    const void *kids[] = {n.a.id(), n.b.id(), n.c.id()};
+    bool ready = true;
+    for (const void *k : kids)
+      if (k && !known(k)) {
+        stack.push_back(k);
+        ready = false;
+      }
+    if (!ready)
+      continue;
+    stack.pop_back();
+    unsigned flags = arithmetic ? ValueArithmetic : 0u;
+    if (n.op == Op::Ite && (!constant(n.b) || !constant(n.c)))
+      flags |= ComplexChoice;
+    // An ITE guard is shared by the byte choices, so only nonlinear
+    // arithmetic there disqualifies it. Its value arms stay simple.
+    for (unsigned i = 0; i < 3; ++i)
+      flags |= value(kids[i]) & (n.op == Op::Ite && i == 0 ? Nonlinear : All);
+    strides.try_emplace(p, flags);
+  }
+  return !(value(e.id()) & (guard ? Nonlinear : All));
 }
 
 bool Terms::arithmetic(const Ref &e) {

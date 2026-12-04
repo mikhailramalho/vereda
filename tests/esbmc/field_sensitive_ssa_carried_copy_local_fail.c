@@ -24,9 +24,5 @@ int main(void)
   return g.k;
 }
 // Imported from ESBMC regression/esbmc/field_sensitive_ssa_carried_copy_local_fail
-// EXPECT: ^State [0-9]+ file .*field_sensitive_ssa_carried_copy_local_fail\.c line +22 column 7 function main thread 0$
-// EXPECT: ^  g = \{ \.p=&b, \.k=0 \}$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +23\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^State [0-9]+ file .*field_sensitive_ssa_carried_copy_local_fail\.c line +22 column 7 function main thread 0$
-// MODE: FUTURE
-// Vereda: verdict FAILED

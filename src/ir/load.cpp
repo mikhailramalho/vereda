@@ -2846,14 +2846,18 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (promoteEntryGlobals(*module, entry, memtrack))
     if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))
       return std::move(e);
-  // Intercepted assertion failures, the object-size query and the stream
-  // marker retain no pointer or address. Annotate them before function-attrs so callers do
-  // not appear to expose their string objects.
+  // These intercepted helpers retain no pointer provenance or absolute
+  // address. Annotate them before function-attrs so callers do not appear
+  // to expose their objects. Non-capture implies no memory-purity claim:
+  // havoc and byte input write bytes, free checks inspect lifetime, and
+  // library-held marks allocation metadata.
   for (Function &af : *module) {
     if (!af.isDeclaration() ||
         !(isAssertFail(af.getName(), af.arg_size()) ||
-          ((af.getName() == "__vereda_object_size" || af.getName() == "__vereda_library_held") &&
-           af.arg_size() == 1)))
+          ((af.getName() == "__vereda_object_size" || af.getName() == "__vereda_library_held" ||
+            af.getName() == "__vereda_havoc" || af.getName() == "__vereda_check_free") &&
+           af.arg_size() == 1) ||
+          (af.getName() == "__vereda_input_memory" && af.arg_size() == 2)))
       continue;
     Attribute noCap = Attribute::getWithCaptureInfo(module->getContext(), CaptureInfo::none());
     for (Argument &arg : af.args())

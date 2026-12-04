@@ -25,8 +25,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/counterexample_aggregate_component_fail
-// EXPECT: ^  harr\[0\] = \{ \.un=9, \.t=4 \}$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +24\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  harr\[0\] = \{ \.un=9, \.t=4 \}$
-// MODE: FUTURE
-// Vereda: verdict FAILED

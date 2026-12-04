@@ -1510,8 +1510,8 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
       camada::SMTExprRef xNeg = s.mkFPLt(x, zero);
       camada::SMTExprRef fix =
           s.mkAnd(s.mkNot(s.mkFPIsZero(r)), s.mkXor(xNeg, s.mkFPLt(r, zero)));
-      camada::SMTExprRef res =
-          s.mkIte(fix, s.mkIte(xNeg, s.mkFPSub(r, absY, e), s.mkFPAdd(r, absY, e)), r);
+      camada::SMTExprRef signedY = s.mkIte(xNeg, s.mkFPNeg(absY), absY);
+      camada::SMTExprRef res = s.mkIte(fix, s.mkFPAdd(r, signedY, e), r);
       result = bv ? fromBVFloat(res, ty) : bits(res, ty);
       break;
     }

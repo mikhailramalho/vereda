@@ -97,6 +97,7 @@ struct Return {
 };
 
 struct Frame {
+  SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
   DenseMap<const BasicBlock *, SmallVector<Arrival, 2>> arrivals;
   SmallVector<Return, 2> returns;
   // The iteration being walked of each loop being unrolled.
@@ -176,6 +177,7 @@ struct PendingCall {
   Term guard;
   memory::State st;
   CallState context;
+  SmallVector<Term, 4> locals;
 };
 
 // A pointer the counterexample names (witness/counterexample.cpp).
@@ -219,6 +221,7 @@ public:
     for (Function &fn : m)
       if (Term p = mem.globalIfAny(&fn))
         nameObject(p, {fn.getName().str(), nullptr, "", true});
+    mem.trackGarbage = counts(false) || opts.property == Property::ValidMemSafety;
     memory::State st = mem.initial();
     for (const GlobalVariable &g : m.globals())
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
@@ -391,6 +394,7 @@ private:
         callStack.push_back({std::move(frame), std::move(pc.context), curStop});
         curStop = nullptr;
         frame = Frame();
+        frame.locals = std::move(pc.locals);
         frame.arrivals[&pc.callee->getEntryBlock()].push_back(
             {pc.guard, {}, std::move(pc.st), enc.facts});
         stack.push_back(pc.callee);
@@ -518,7 +522,7 @@ private:
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -541,7 +545,10 @@ private:
                              t.bv(cap, bits))
                      : enc.resize(argc, bits, false);
     Term size = t.mul(t.add(count, t.bv(1, bits)), t.bv(bytes, bits));
-    Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)));
+    // The runtime's storage, live for the whole program: static, so an entry
+    // past the modelled ones is an unknown pointer, not bytes nothing wrote.
+    Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)),
+                             memory::Memory::Kind::Static);
     enc.bind(f.getArg(1), argv);
     Type *ptrTy = f.getArg(1)->getType();
     // Each argument is a string of its own (C17 5.1.2.2.1p2): an object of
@@ -553,7 +560,8 @@ private:
     LLVMContext &ctx = f.getContext();
     for (unsigned i = 0; i <= MaxArgs; ++i) {
       Term at = mem.advance(argv, t.bv(i * bytes, bits));
-      Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)));
+      Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)),
+                              memory::Memory::Kind::Static);
       mem.store(st, mem.advance(arg, t.bv(MaxArgBytes - 1, bits)), t.bv(0, 8),
                 Type::getInt8Ty(ctx));
       // argv[0] is always an argument: argc is at least 1.
@@ -1890,7 +1898,7 @@ private:
         mem.setContext(guard); // the callee's blocks set their own
       }
       else {
-        if (!memoryAccess(inst, guard, st))
+        if (!memoryAccess(frame, inst, guard, st))
           enc.encode(inst);
         if (t.isFalse(guard))
           break;
@@ -2001,8 +2009,14 @@ private:
         arrive(frame, bb, succ, t.land(guard, to), st, to);
     } else if (auto *ret = dyn_cast<ReturnInst>(&term)) {
       Value *v = ret->getReturnValue();
+      memory::State returned = st;
+      // An automatic object ends with its invocation even when the IR has
+      // no lifetime markers. Keep object identities, since recursive calls
+      // and renewed loop locals rebind the same alloca instruction.
+      for (Term p : frame.locals)
+        mem.setLive(returned, p, false);
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
-                               st, enc.facts});
+                               std::move(returned), enc.facts});
       if (stack.size() == 1) // the entry function's return ends the program
         leaks(term, guard, st);
     } else if (isa<UnreachableInst>(term)) {
@@ -2128,7 +2142,7 @@ private:
         // pointers into the old one stay expired.
         if (start && a->isStaticAlloca() && !t.isFalse(mem.expired(st, p, locals)) &&
             renews(cast<IntrinsicInst>(c), *a))
-          newLocal(*a, t.bv(a->getDataLayout().getTypeAllocSize(a->getAllocatedType()),
+          newLocal(frame, *a, t.bv(a->getDataLayout().getTypeAllocSize(a->getAllocatedType()),
                             mem.pointerBits()),
                    guard, st);
         else
@@ -2275,6 +2289,8 @@ private:
                 "pclose of a stream popen did not open", "");
       return t.boolean(false);
     }
+    if (name == "__vereda_input_unsupported")
+      throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
       throw Unsupported("longjmp back past a value its setjmp needs in " +
                         llvm::demangle(c.getFunction()->getName().str()));
@@ -2289,18 +2305,29 @@ private:
 
     // Bodyless verifier functions, as ESBMC treats them by default: a defined
     // one is an ordinary call, except reach_error under unreach-call, above.
-    if (name == "__VERIFIER_nondet_memory") {
+    if (name == "__VERIFIER_nondet_memory" || name == "__vereda_input_memory") {
       Term p = enc.value(c.getArgOperand(0)), len = enc.value(c.getArgOperand(1));
+      bool input = name == "__vereda_input_memory";
+      if (input) {
+        Term touched = t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width()))));
+        const Instruction &at = c.getDebugLoc() || !site ? c : *site;
+        // Filtered properties must not acquire writes()'s readonly
+        // precondition. Counted checks still report the invalid write.
+        storeChecks(at, touched, p, 1, st, counts(false));
+        lengthCheck(c, guard, len, {p}, "dereference failure: input length exceeds object bounds",
+                    checks::Property::ArrayBounds);
+      }
       std::optional<uint64_t> n = single(len, guard);
       if (t.isFalse(guard))
         return guard;
-      if (n) {
-        if (*n)
+      if (n && (!input || *n <= memory::Memory::MaxBytes)) {
+        if (*n && !input)
           writes(c, guard, p);
         mem.havoc(st, p, *n);
-      } else { // as memset of a symbolic length
+      } else { // symbolic lengths, or input extents too large for the byte path
         len = enc.resize(len, mem.pointerBits(), false);
-        writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), p);
+        if (!input)
+          writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), p);
         mem.havoc(st, p, len, rangeBound(len, guard, {p}));
       }
       return guard;
@@ -2404,8 +2431,9 @@ private:
     // A load or store through c's pointer argument follows (ir's
     // checkDereferences), or a memory operation of the length the third
     // says: where it is not 0, it must not be into the null object, which
-    // ir says it may be by the second argument, nor into a heap object the
-    // path already freed. The fourth picks the null check's wording.
+    // ir says it may be by the second argument, read from bytes nothing
+    // wrote (Memory::garbage), nor into a heap object the path already
+    // freed. The fourth picks the null check's wording.
     if (name == "__vereda_check_deref") {
       if (!counts(false) && opts.property != Property::ValidMemSafety)
         return guard;
@@ -2420,6 +2448,7 @@ private:
                       ? t.land(touched, mem.equal(p, mem.null()))
                       : t.boolean(false);
       Term freed = t.land(touched, mem.freed(st, p));
+      Term invalid = t.land(touched, mem.garbage(p));
       // In a model, at the program's call to it.
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       Term holds = t.boolean(true);
@@ -2432,6 +2461,11 @@ private:
         assertion(at, t.land(guard, freed), "dereference failure: invalidated dynamic object",
                   "", &freedCheck[kind], checks::Property::UseAfterFree);
         holds = t.land(holds, t.lnot(freed));
+      }
+      if (!t.isFalse(invalid)) {
+        assertion(at, t.land(guard, invalid), "dereference failure: invalid pointer", "",
+                  &invalidCheck[kind], checks::Property::InvalidPointer);
+        holds = t.land(holds, t.lnot(invalid));
       }
       if (opts.multiProperty || t.isTrue(holds)) // goes on past a failure, as an assertion does
         return guard;
@@ -2511,13 +2545,14 @@ private:
     // condition-variable calls write only the lock or condition they get,
     // which the program does not read, so they write nothing here and keep
     // the rest of an object holding one.
-    if (warned.insert(callee).second)
-      util::warning("no body for function " + llvm::demangle(name.str()));
     unsigned params = c.getFunctionType()->getNumParams(), end = c.arg_size();
     StringRef f;
     bool format = c.getFunctionType()->isVarArg() && params &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
     bool scanf = format && name.ends_with("scanf"), print = format && name.ends_with("printf");
+    // These are modelled here, so they need no warning.
+    if (!scanf && !print && warned.insert(callee).second)
+      util::warning("no body for function " + llvm::demangle(name.str()));
     if (scanf || print)
       end = params;
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {
@@ -2729,6 +2764,7 @@ private:
     SmallVector<Shadow, 4> passed;
     for (Value *arg : c.args())
       passed.push_back(shadows.lookup(arg));
+    SmallVector<Term, 4> locals;
     const DataLayout &dl = mem.layout();
     for (Argument &arg : callee.args()) {
       unsigned i = arg.getArgNo();
@@ -2743,6 +2779,8 @@ private:
           align = std::max(align, a->value());
         Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg));
         mem.copy(st, copy, val, size);
+        if (accessChecked() && provenanceCaptured(&arg))
+          locals.push_back(copy);
         val = copy;
       }
       enc.bind(&arg, val);
@@ -2760,7 +2798,7 @@ private:
     context.mem = st;
     if (t.isFalse(guard))
       return leave(Frame(), context, st);
-    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context)};
+    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context), std::move(locals)};
     return {};
   }
 
@@ -3042,12 +3080,15 @@ private:
 
   // The checks of a store of n bytes through p where guard holds, for one
   // a bodyless call makes (printf's %n, scanf's conversions): those ir's
-  // checkDereferences puts before a store, that p is not null nor into a
-  // freed object, as __vereda_check_deref makes them, then accessChecks'
-  // and writes'. Like accessChecks, it prunes nothing.
+  // checkDereferences puts before a store, that p is not null, garbage
+  // (Memory::garbage) nor into a freed object, as __vereda_check_deref
+  // makes them, then accessChecks' and writes'. Like accessChecks, it prunes
+  // nothing. The input helper skips uncounted readonly checks, whose
+  // precondition would prune paths.
   void storeChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
-                   const memory::State &st) {
-    writes(inst, guard, p);
+                   const memory::State &st, bool checkWrites = true) {
+    if (checkWrites)
+      writes(inst, guard, p);
     if (!accessChecked())
       return;
     Term null = t.land(guard, mem.equal(p, mem.null()));
@@ -3058,6 +3099,10 @@ private:
     if (!t.isFalse(freed))
       assertion(inst, freed, "dereference failure: invalidated dynamic object", "",
                 &freedCheck[0], checks::Property::UseAfterFree);
+    Term invalid = t.land(guard, mem.garbage(p));
+    if (!t.isFalse(invalid))
+      assertion(inst, invalid, "dereference failure: invalid pointer", "", &invalidCheck[0],
+                checks::Property::InvalidPointer);
     accessChecks(inst, guard, p, Type::getIntNTy(inst.getContext(), 8 * n), st);
   }
 
@@ -3188,8 +3233,8 @@ private:
   // The one value v takes where guard holds (0 if it holds nowhere), which
   // the solver checks unless folding terms as they are built, the path's
   // bounds or a guard already found infeasible settle it. None when v may
-  // take several. A proven-infeasible path also clears guard so its caller
-  // stops walking instead of treating the result as a reachable zero size.
+  // take several. A uniqueness proof also holds on an infeasible path,
+  // so that case checks feasibility before returning the candidate.
   std::optional<uint64_t> single(Term v, Term &guard) {
     if (const APInt *c = t.constant(v))
       return c->getLimitedValue();
@@ -3202,14 +3247,27 @@ private:
       return r->lo;
     // Symbolic memory-size queries can train the final solve (#452).
     t.preserveQueryState();
-    camada::CheckResult feasible = encode::checked(s, s.checkSatAssuming({t.solverTerm(guard)}));
+    constexpr uint64_t candidate = 0;
+    Term different = t.lnot(t.eq(v, t.bv(candidate, v.width())));
+    // An UNSAT result proves the candidate on every feasible execution.
+    // A SAT result supplies the witness for the ordinary uniqueness check.
+    auto feasible = encode::checked(s, s.checkSatAssuming(
+        {t.solverTerm(guard), t.solverTerm(different)}));
     if (feasible == camada::CheckResult::UNSAT) {
-      unsatGuards.insert(guard.id());
-      guard = t.boolean(false);
-      return 0; // the path is infeasible
+      if (unreachable(guard)) {
+        guard = t.boolean(false);
+        return 0;
+      }
+      return candidate;
     }
     if (feasible != camada::CheckResult::SAT)
       return std::nullopt;
+    uint64_t epoch = t.constraintsEpoch();
+    if (satEpoch != epoch) {
+      satGuards.clear();
+      satEpoch = epoch;
+    }
+    satGuards.insert(guard.id());
     auto model = s.getBVUnsigned(t.solverTerm(v));
     if (!model)
       return std::nullopt;
@@ -3236,7 +3294,7 @@ private:
   // instruction.
   // A new object of size bytes for local a, which exists where guard holds,
   // bound to a.
-  void newLocal(AllocaInst &a, Term size, Term guard, memory::State &st) {
+  void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
     Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
     if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
       mem.setScalar(p);
@@ -3247,6 +3305,8 @@ private:
     if (opts.uninitCheck)
       mem.markUninitialised(st, p);
     enc.bind(&a, p);
+    if (accessChecked() && mortal(a))
+      frame.locals.push_back(p);
   }
 
   // Whether lifetime.start s of a mortal local a starts a's next life as a
@@ -3269,7 +3329,7 @@ private:
     return it->second = true;
   }
 
-  bool memoryAccess(Instruction &inst, Term &guard, memory::State &st) {
+  bool memoryAccess(Frame &frame, Instruction &inst, Term &guard, memory::State &st) {
     if (auto *a = dyn_cast<AllocaInst>(&inst)) {
       const DataLayout &dl = a->getDataLayout();
       unsigned bits = mem.pointerBits();
@@ -3299,7 +3359,7 @@ private:
       }
       Term size = zeroSize ? t.bv(0, bits)
                            : t.mul(enc.resize(count, bits, false), t.bv(elemSize, bits));
-      newLocal(*a, size, guard, st);
+      newLocal(frame, *a, size, guard, st);
       return true;
     }
     auto checkInitRead = [&](Term p, Value *ptr, Type *ty) {
@@ -3778,8 +3838,10 @@ private:
         mem.fill(st, p, t.bv(0, 8));
       else if (!t.isFalse(ok))
         mem.set(st, p, t.bv(0, 8), n->getZExtValue());
-    } else if (opts.uninitCheck) {
-      mem.markUninitialised(st, p);
+    } else {
+      mem.markGarbage(st, p);
+      if (opts.uninitCheck)
+        mem.markUninitialised(st, p);
     }
     enc.bind(&c, t.ite(ok, p, mem.null()));
   }

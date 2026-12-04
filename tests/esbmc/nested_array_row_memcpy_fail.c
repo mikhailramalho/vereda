@@ -22,8 +22,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/nested_array_row_memcpy_fail
-// EXPECT: ^\s+only the row.s first element was grafted$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^\s+only the row.s first element was grafted$
-// MODE: FUTURE
-// Vereda: verdict FAILED

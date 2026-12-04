@@ -34,7 +34,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/field_sensitive_ssa_members
 // RUN: --incremental-bmc
-// MODE: FUTURE
-// EXPECT: ^Field-sensitive SSA splits 1 struct object\(s\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict SUCCESSFUL

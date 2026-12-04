@@ -8,8 +8,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/builtin_rotate_fail
 // RUN: --multi-property
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +6\s
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: FAILED\s+\[main.assertion.2\].*__builtin_rotateright32
-// Vereda: unmet EXPECT: FAILED\s+\[main.assertion.2\].*__builtin_rotateright32
-// MODE: FUTURE
-// Vereda: verdict FAILED

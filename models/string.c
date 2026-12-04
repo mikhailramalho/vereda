@@ -200,6 +200,24 @@ size_t wcslen(const wchar_t *s) {
   return n;
 }
 
+// C17 7.29.4.2.1: copies through the first zero wide character inclusive.
+wchar_t *wcscpy(wchar_t *dst, const wchar_t *src) {
+  wchar_t *d = dst;
+  while ((*d++ = *src++))
+    ;
+  return dst;
+}
+
+// C17 7.29.4.2.2: copies at most n wide elements, stops at source zero,
+// pads the rest; no extra terminator after n.
+wchar_t *wcsncpy(wchar_t *dst, const wchar_t *src, size_t n) {
+  size_t i = 0;
+  for (; i < n && src[i]; ++i)
+    dst[i] = src[i];
+  memset((char *)dst + i * sizeof(wchar_t), 0, (n - i) * sizeof(wchar_t));
+  return dst;
+}
+
 // wcsdup (POSIX): strdup for a wide string.
 wchar_t *wcsdup(const wchar_t *s) {
   size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
@@ -379,4 +397,48 @@ size_t strlcpy(char *dst, const char *src, size_t size) {
     dst[i] = 0;
   }
   return srclen;
+}
+
+// glibc fortified copies abort before writing beyond the supplied bound.
+void abort(void) __attribute__((noreturn));
+void __chk_fail(void) __attribute__((noreturn));
+
+void __chk_fail(void) {
+  abort();
+}
+
+void *__memset_chk(void *dst, int c, size_t len, size_t destlen) {
+  if (len > destlen)
+    __chk_fail();
+  return memset(dst, c, len);
+}
+
+void *__memcpy_chk(void *dst, const void *src, size_t len, size_t destlen) {
+  if (len > destlen)
+    __chk_fail();
+  return memcpy(dst, src, len);
+}
+
+void *__memmove_chk(void *dst, const void *src, size_t len, size_t destlen) {
+  if (len > destlen)
+    __chk_fail();
+  return memmove(dst, src, len);
+}
+
+void *__mempcpy_chk(void *dst, const void *src, size_t len, size_t destlen) {
+  if (len > destlen)
+    __chk_fail();
+  memcpy(dst, src, len);
+  return (char *)dst + len;
+}
+
+char *__strcpy_chk(char *dst, const char *src, size_t destlen) {
+  size_t srclen = strlen(src);
+  if (srclen >= destlen)
+    __chk_fail();
+  return strcpy(dst, src);
+}
+
+char *__strdup(const char *s) {
+  return strdup(s);
 }
