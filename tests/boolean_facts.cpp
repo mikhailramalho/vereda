@@ -335,4 +335,14 @@ int main() {
   Term shared = t.lor(s, t.land(g, p));
   Term nonComp = t.lor(shared, t.land(g, q));
   assert(t.substitute(nonComp, shared, r) == t.lor(r, t.land(g, q)));
+  // A call that returns null when p and an object when not p and q, then
+  // a branch on the result not being null, folded under the path's facts
+  // to not p and q: the guard settles that compound condition by its
+  // operands, and the arm it contradicts drops out, leaving the guard of
+  // the object's return, whose spine later folds look up (#792).
+  Term object = t.land(t.land(g, t.lnot(p)), q);
+  Term returned = t.lor(t.land(g, p), object);
+  assert(t.land(returned, t.land(t.lnot(p), q)) == object);
+  assert(t.land(returned, t.lnot(t.land(t.lnot(p), q))) == t.land(g, p));
+  assert(t.land(object, t.land(p, r)) == t.boolean(false));
 }
