@@ -19,6 +19,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/time_h_strftime_null_fmt_fail
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
