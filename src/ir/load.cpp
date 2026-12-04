@@ -87,6 +87,36 @@ static void checkDivisors(Module &m) {
   }
 }
 
+// C17 6.5.8p5 defines <, <=, > and >= on pointers only into one object, or
+// one past its end. Before the passes fold such a comparison (with a
+// constant it may become an equality) or the pointers lose their names,
+// each goes through __vereda_check_same_object(p, q), on which the walker
+// makes ESBMC's same-object check.
+static void checkPointerRelations(Module &m) {
+  LLVMContext &ctx = m.getContext();
+  Function *check = nullptr;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      auto *cmp = dyn_cast<ICmpInst>(&i);
+      if (!cmp || cmp->isEquality() || !cmp->getOperand(0)->getType()->isPointerTy())
+        continue;
+      if (!check) {
+        auto *ptr = PointerType::getUnqual(ctx);
+        check = cast<Function>(
+            m.getOrInsertFunction("__vereda_check_same_object", Type::getVoidTy(ctx), ptr, ptr)
+                .getCallee());
+        // As the dereference check: kept, and capturing nothing.
+        check->setDoesNotThrow();
+        check->setOnlyAccessesInaccessibleMemory();
+        for (unsigned arg : {0, 1})
+          check->addParamAttr(arg, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+      }
+      CallInst *c = CallInst::Create(check, {cmp->getOperand(0), cmp->getOperand(1)}, "",
+                                     cmp->getIterator());
+      c->setDebugLoc(cmp->getDebugLoc());
+    }
+}
+
 // The base an access's offsets start from: q->b reads at q + 4, which is
 // not null when q is. A loop's pointer that only advances from where it
 // starts has that start as its base: strcmp's s + k is not null when s is
@@ -2840,7 +2870,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool floatCastOverflowCheck, bool alignmentCheck,
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
                                        const std::set<std::string> &uncheckedSanitizers,
-                                       bool memtrack) {
+                                       bool memtrack, bool pointerRelationCheck) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -2875,6 +2905,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     checkFloatCasts(*module);
   if (derefCheck)
     checkDereferences(*module);
+  if (pointerRelationCheck && compiledByClang(*module))
+    checkPointerRelations(*module);
   tagDeclaredAllocas(*module);
   // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
   // as llvm.expect, which the walker does not know.

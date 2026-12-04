@@ -2459,6 +2459,27 @@ private:
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
+    // A relational comparison of two pointers (ir's checkPointerRelations),
+    // which must point into one object, its end included as the object
+    // and offset pointers have it. Object 0 is two, as ESBMC has them: null,
+    // and the addresses outside the program.
+    if (name == "__vereda_check_same_object") {
+      if (!counts(false))
+        return guard;
+      Term p = enc.value(c.getArgOperand(0)), q = enc.value(c.getArgOperand(1));
+      Term holds = t.land(t.eq(mem.object(p), mem.object(q)),
+                          t.eq(mem.equal(p, mem.null()), mem.equal(q, mem.null())));
+      if (t.isTrue(holds))
+        return guard;
+      assertion(c, t.land(guard, t.lnot(holds)),
+                "Relational comparison between pointers is only valid for pointers to the "
+                "same object",
+                "", nullptr, checks::Property::SameObject);
+      if (opts.multiProperty) // goes on past a failure, as an assertion does
+        return guard;
+      enc.learn(holds, enc.facts);
+      return t.land(guard, holds);
+    }
     // A load whose value was unused (ir's checkUnusedLoads): its checks,
     // for the number of bytes the second argument says.
     if (name == "__vereda_check_access") {

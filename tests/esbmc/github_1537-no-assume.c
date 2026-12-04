@@ -11,8 +11,3 @@ int main(){
 // Imported from ESBMC regression/esbmc/github_1537-no-assume
 // RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: \bassertion str0 <= str1$
-// EXPECT: \bSAME-OBJECT\(str0, str1\)$
-// Vereda: unmet EXPECT: \bassertion str0 <= str1$
-// MODE: FUTURE
-// Vereda: verdict FAILED

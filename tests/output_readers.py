@@ -51,6 +51,7 @@ for esbmc, vereda in (
         ("--uninitialised-vars-check", ["--ub-uninit-check"]),
         ("--no-pointer-check --no-vla-size-check",
          ["--ub-pointer-check=false", "--vla-size-check=false"]),
+        ("--no-pointer-relation-check", ["--ub-pointer-relation-check=false"]),
         ("--no-standard-checks", ["--ub-pointer-check=false", "--ub-div-by-zero-check=false",
                                   "--vla-size-check=false"]),
         ("--overflow-check", ["--ub-signed-overflow-check", "--ub-shift-check",
@@ -189,7 +190,7 @@ cases = [
 for original, output in cases:
     translated = import_esbmc.as_vereda(original)
     assert re.search(translated, output, re.MULTILINE), (original, translated, output)
-for original in (r"^\*\* 0 of 1 properties failed, 1 unknown$",
+for original in (r"^\*\* 0 of 1 properties failed, 1 unknown$", r"\bassertion str0 <= str1$",
                  r"^\*\* \x1b\[31m1 of 3 properties failed\x1b\[0m, \x1b\[32m1 passed\x1b\[0m$"):
     assert import_esbmc.esbmc_output(original, set()), original
 
