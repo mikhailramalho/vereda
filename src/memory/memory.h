@@ -341,13 +341,9 @@ private:
   // Moves the known bytes an access at p may alias into the arrays: those
   // of the objects p may point into.
   void prepare(State &st, encode::Term p);
-  // Whether every known provenance value in an array names an exposed
-  // object, with unexplained memory retaining its exposed-only invariant.
-  bool onlyExposed(encode::Term array);
   // The objects p may point into, through choices and explained array reads.
   // An unexplained read includes object 0 and every exposed object, or sets
-  // *read so the caller adds those. A capped known array uses that fallback
-  // only after excluding private values; otherwise every object is included.
+  // *read so the caller adds those. Budget exhaustion uses the same fallback.
   // Without integers, none for an object fromAddress made.
   std::vector<uint64_t> candidates(encode::Term p, bool integers = true,
                                    bool *read = nullptr);
@@ -503,10 +499,6 @@ private:
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
-  // Kept-alive terms and whether their known provenance values all name
-  // exposed objects. Existing exposures are fixed until object rollback.
-  using ExposureMemo = llvm::DenseMap<const void *, std::pair<encode::Term, bool>>;
-  std::unique_ptr<ExposureMemo> exposedProvenance;
   unsigned fresh = 0;
   unsigned nextBase = 1;
   bool trackInit = false;

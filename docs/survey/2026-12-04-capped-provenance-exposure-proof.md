@@ -1,38 +1,41 @@
-# Preserve private memory when a provenance walk reaches its cap
+# Use the ordinary fallback when provenance expansion reaches its cap
 
-The #809 candidate expansion in #836 was correct but its capped fallback
-was too broad. The initial local sample missed regressions subsequently
-found by CI: 32_floppy increased from 36.98 to 135.09 seconds and
-lib_glob_append from 3.18 to 6.26 seconds. These supersede the initial
-screen's implication that no affected fixture became slower.
+The #809 candidate expansion in #836 initially included every object when
+its 256-node array budget left a known tail unexplored. CI found that this
+regressed 32_floppy from 36.98 to 135.09 seconds and lib_glob_append from
+3.18 to 6.26 seconds. The extra candidates included unrelated private
+objects, making their bytes subject to opaque-call havoc.
 
-The 256-node array budget included every object when a known provenance
-array remained unexplored. This preserved private targets hidden below
-the cap, but also made unrelated private objects reachable by opaque
-calls. Their known bytes were then flushed or havoced unnecessarily.
-An uncapped diagnostic traversal confirmed that the capped tails in both
-fixtures contained no private targets. The object tables nevertheless
-contained five real private objects in lib_glob_append and thirty-one
-in 32_floppy.
+A subsequent version added an uncapped, memoized onlyExposed traversal to
+prove that the remaining array held exposed IDs. It restored those two
+fixtures, as measured below, but treated unexplained leaves as exposed
+anyway. A stricter diagnostic variant rejected unexplained leaves; it was
+not pushed. Neither version established a general invariant about stored
+provenance, and the extra traversal defeated the ordinary search bound.
 
-The capped walk now proves whether every known value in the remaining
-array names an exposed object. Stores, array choices, constant fills,
-projected value choices and nested selects are traversed as a shared DAG.
-An unexplained symbol retains the existing exposed-only provenance
-invariant. A private value or invalid constant prevents the proof and
-retains the conservative all-object fallback. The normal candidate walk
-still expands at most 256 array nodes.
+The review simplification removes that traversal, its memo and rollback
+invalidation. Budget exhaustion uses precisely the same fallback as an
+unexplained array: object zero and exposed objects, or the read marker
+whose caller supplies that set. The normal walk still expands at most
+256 distinct array nodes. It retains the existing memory-model assumption
+that unexplained pointer reads range over exposed objects. This change
+makes no broader proof of that assumption. Explicit known stores below
+the cap still contribute their values, including private IDs.
 
-The structural proof is memoized independently of path constraints.
-Entries retain their terms, whose structure is immutable. Existing object
-exposures do not change; appending an object cannot invalidate a successful
-proof. Rolling back allocations clears the memo before IDs can be reused
-with different exposure. The memo is allocated lazily. Tests hide an owned
-private target below 300 stores, append an unrelated private object after
-warming an exposed-only proof, and reuse an exposed ID for a private
-object after rollback, on both pointer widths.
+The solver-backed unit covers stores, choices, unknown arrays and capped
+explained and unexplained tails on ILP32 and LP64. Both capped tails must
+include unrelated exposed objects and preserve unrelated private bytes.
+Tests that depended on the removed cache and a different capped fallback
+are removed.
 
-## Measurements
+Candidate recovery also makes bounds validation stricter. A pointer read
+from a provenance array previously had no concrete candidates for the
+bounds check. Safe and failing C twins now load a pointer from a symbolic
+slot: index 1 into a two-element int array is valid, while index 2 must
+report an array-bounds violation. Both pointer widths are tested. This is
+an intentional behavior change beyond narrowing opaque-call havoc sets.
+
+## Historical measurements before the review simplification
 
 Both binaries use LLVM 23.1.6 and camada 0.27. The baseline is exact main
 at ebbd4b6d; the corrected implementation extends #836 at cae9cc35.
@@ -81,7 +84,7 @@ seconds in the screen and 1.52 to 1.44 seconds in the confirmation. These
 small improvements are not the reason for the change; restoring the two
 CI cases while preserving private-target soundness is.
 
-The full Vereda suite passed all 1521 configurations, with one existing
-skip. The imported sample passed all 934 configurations.
+The results above describe the previous implementation, not the review
+simplification. Fresh validation against current main is recorded below.
 
 Follow-up issues: #409.

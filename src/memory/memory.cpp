@@ -222,10 +222,6 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 }
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
-  // Exposure summaries refer to object IDs; suffix allocations may reuse
-  // those IDs with a different exposure after rollback.
-  if (exposedProvenance && mark.objects < objects.size())
-    exposedProvenance->clear();
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
   // entries. Add any new per-object map to this loop.
@@ -1506,60 +1502,6 @@ void Memory::prepare(State &st, Term p) {
     flush(st, o);
 }
 
-// Structural exposure is independent of path facts. Unknown provenance
-// already ranges over exposed objects; known array values must be checked
-// before applying that fallback to an unfinished array walk.
-bool Memory::onlyExposed(Term root) {
-  if (!exposedProvenance)
-    exposedProvenance = std::make_unique<ExposureMemo>();
-  auto &memo = *exposedProvenance;
-  struct Pending {
-    Term term;
-    bool array, ready;
-  };
-  llvm::SmallVector<Pending, 32> work{{root, true, false}};
-  while (!work.empty()) {
-    auto [e, array, ready] = work.pop_back_val();
-    if (memo.contains(e.id()))
-      continue;
-    llvm::SmallVector<std::pair<Term, bool>, 2> children;
-    Term c, x, y;
-    if (array) {
-      if (Term value = t.filledWith(e))
-        children.push_back({value, false});
-      else if (t.stored(e, x, c, y)) {
-        children.push_back({x, true});
-        children.push_back({y, false});
-      } else if (t.choice(e, c, x, y)) {
-        children.push_back({x, true});
-        children.push_back({y, true});
-      }
-    } else if (const APInt *id = t.constant(e)) {
-      bool exposed = id->isZero() || id->isAllOnes() ||
-                     (id->ult(objects.size()) && objects[id->getZExtValue()].exposed);
-      memo.try_emplace(e.id(), e, exposed);
-      continue;
-    } else if (t.projectedChoice(e, c, x, y)) {
-      children.push_back({x, false});
-      children.push_back({y, false});
-    } else if (t.selected(e, x, y)) {
-      children.push_back({x, true});
-    }
-    if (!ready && !children.empty()) {
-      work.push_back({e, array, true});
-      for (const auto &[child, isArray] : children)
-        if (!memo.contains(child.id()))
-          work.push_back({child, isArray, false});
-      continue;
-    }
-    bool exposed = llvm::all_of(children, [&](const auto &child) {
-      return memo.find(child.first.id())->second.second;
-    });
-    memo.try_emplace(e.id(), e, exposed);
-  }
-  return memo.find(root.id())->second.second;
-}
-
 std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   std::vector<uint64_t> r;
   std::vector<Term> work{p};
@@ -1577,11 +1519,7 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
       // its index. Unexplained arrays and budget exhaustion retain a
       // conservative fallback.
       if (++arrays > 256) {
-        // Only use the exposed-object fallback after proving that no
-        // known value in this tail names a private object.
-        if (!onlyExposed(e))
-          for (uint64_t id = 0; id < objects.size(); ++id)
-            r.push_back(id);
+        // Use the same exposed-object fallback as an unexplained array.
         fromMemory = true;
       } else if (Term value = t.filledWith(e)) {
         work.push_back(value);
