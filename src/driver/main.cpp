@@ -255,6 +255,14 @@ static int unknown(const Twine &reason) {
 // usual, so that its leak check still runs, and so does a run whose standard
 // output failed, for outs()'s destructor to report it.
 static int finish(int code) {
+  // Also cover runs that stop before walking. ASan returns through main after
+  // an inner finish(), so emit the total only once. Keep stdout-only dumps
+  // parseable as LLVM IR or SMT-LIB.
+  static bool reported = false;
+  if (!reported && !((dumpIROnly || dumpSMTOnly) && dumpDir.empty())) {
+    info() << "Peak memory: " << vereda::util::peakMemory() << "\n";
+    reported = true;
+  }
   outs().flush();
   errs().flush();
   if (!LLVM_ADDRESS_SANITIZER_BUILD && !outs().has_error()) {
@@ -648,6 +656,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     auto deref = [&] {
       vereda::checks::Property p = verdict.check->property;
       return p == vereda::checks::Property::NullDereference ||
+             p == vereda::checks::Property::CodeDereference ||
+             p == vereda::checks::Property::InvalidPointer ||
              p == vereda::checks::Property::UseAfterFree ||
              p == vereda::checks::Property::InvalidPointer ||
              p == vereda::checks::Property::MemcpyBounds ||
@@ -900,10 +910,10 @@ int main(int argc, char **argv) {
   }, nullptr);
 #endif
   try {
-    return run(argc, argv);
+    return finish(run(argc, argv));
   } catch (const std::bad_alloc &) {
     outOfMemory();
   } catch (const vereda::Unsupported &e) { // a solver abort (solver::throwOnAbort)
-    return unknown(e.what());
+    return finish(unknown(e.what()));
   }
 }
