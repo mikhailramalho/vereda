@@ -835,8 +835,6 @@ unsigned Terms::unsignedBits(const Ref &root) {
   for (;;) {
     if (const APInt *c = constant(e))
       return c->getActiveBits();
-    if (auto r = range(e))
-      return std::bit_width(r->hi);
     const Node *n = node(e);
     if (n && n->op == Op::ZExt) {
       e = n->a;
@@ -849,6 +847,9 @@ unsigned Terms::unsignedBits(const Ref &root) {
         e = n->b;
         continue;
       }
+    // Peel structural zero high bits before populating the range cache.
+    if (auto r = range(e))
+      return std::bit_width(r->hi);
     return e.width();
   }
 }
