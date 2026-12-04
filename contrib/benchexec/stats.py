@@ -184,8 +184,10 @@ def report(stats, top):  # pylint: disable=too-many-locals
             exps = [getattr(s, phase + "_exp") for s in group]
             counts = collections.Counter(growth(p) for p in exps if p is not None)
             if counts:
-                print(f"| {name} | {phase} | " + " | ".join(str(counts[c]) for c in classes)
-                      + " |")
+                # Cubic or worse in bold: those are the runs to look at.
+                print(f"| {name} | {phase} | " + " | ".join(
+                    f"**{counts[c]}**" if counts[c] and c in classes[3:] else str(counts[c])
+                    for c in classes) + " |")
     for phase in ("walk", "solve"):
         worst = sorted((s for s in stats if getattr(s, phase + "_exp") is not None),
                        key=lambda s, phase=phase: -getattr(s, phase + "_exp"))[:top]
@@ -215,7 +217,10 @@ def report(stats, top):  # pylint: disable=too-many-locals
     for name, group in sets:
         total = sum(s.cpu for s in group) or 1e-9
         parts = [sum(getattr(s, x) for s in group) for x in ("prep", "walk", "solve")]
-        shares = [f"{100 * p / total:.0f}%" for p in parts + [total - sum(parts)]]
+        parts.append(total - sum(parts))
+        # The largest share in bold: where the set's time went.
+        shares = [f"**{100 * p / total:.0f}%**" if p == max(parts) else f"{100 * p / total:.0f}%"
+                  for p in parts]
         print(f"| {name} | {total / 60:.0f} min | " + " | ".join(shares)
               + f" | {sum(s.steps for s in group)} | "
               f"{statistics.median(s.symbols for s in group):g} |")
