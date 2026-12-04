@@ -2100,8 +2100,8 @@ bool Terms::guardStrides(const Ref &e, bool guard, bool *hasArithmetic) {
     // An ITE guard is shared by the byte choices, so only nonlinear
     // arithmetic there disqualifies it. Its value arms stay simple.
     for (unsigned i = 0; i < 3; ++i)
-      flags |= (value(kids[i]) & AnyArithmetic) |
-               (value(kids[i]) & (n.op == Op::Ite && i == 0 ? Nonlinear : All));
+      flags |= value(kids[i]) &
+               (AnyArithmetic | (n.op == Op::Ite && i == 0 ? Nonlinear : All));
     strides.try_emplace(p, flags);
     arith.try_emplace(p, flags & AnyArithmetic);
   }
