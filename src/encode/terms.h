@@ -241,7 +241,8 @@ public:
   // A byte with arithmetic only in shared choice guards, all power-of-two
   // products, and each value choice between constants. For a guard itself,
   // only the restriction on arithmetic applies. Array reads stay opaque.
-  bool guardStrides(const Ref &e, bool guard = false);
+  // Also returns the ordinary arithmetic summary when requested.
+  bool guardStrides(const Ref &e, bool guard = false, bool *hasArithmetic = nullptr);
 
   // What a path's conditions bound a term of at most 64 bits to: its least
   // and greatest value as an unsigned and as a signed number, and up to
