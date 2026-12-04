@@ -8,8 +8,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/builtin_bitreverse_fail
 // RUN: --multi-property
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +6\s
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: FAILED\s+\[main.assertion.2\].*__builtin_bitreverse16
-// Vereda: unmet EXPECT: FAILED\s+\[main.assertion.2\].*__builtin_bitreverse16
-// MODE: FUTURE
-// Vereda: verdict FAILED

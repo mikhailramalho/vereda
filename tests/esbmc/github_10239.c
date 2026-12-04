@@ -9,8 +9,4 @@ int main(int argc, char **argv)
 }
 // Imported from ESBMC regression/esbmc/github_10239
 // RUN: --multi-property
-// EXPECT: ^\s*PASSED\s+\[main\.null-pointer-dereference\.1\]
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^\s*PASSED\s+\[main\.null-pointer-dereference\.1\]
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

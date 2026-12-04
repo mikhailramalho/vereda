@@ -20,7 +20,3 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/long_double_member_layout_fail
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: line 18 +assertion
-// Vereda: unmet EXPECT: line 18 +assertion
-// MODE: FUTURE
-// Vereda: verdict FAILED

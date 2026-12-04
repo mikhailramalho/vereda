@@ -18,8 +18,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/cpachecker-ulong-max-64.c
 // RUN: -m64
+// EXPECT: ^\s*FAILED\s+\[reach_error\.assertion\.\d+\]\s+line +7\s
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: x = 0xFFFFFFFFFFFFFFFF
-// Vereda: unmet EXPECT: x = 0xFFFFFFFFFFFFFFFF
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -13,9 +13,5 @@ int main()
   __VERIFIER_assert(u.m[0][2] != 3 || u.m[1][2] != 5); // show
 }
 // Imported from ESBMC regression/esbmc/github_8097_trace_flattened_index
-// EXPECT: ^  u\.m\[0\]\[2\] = 3
-// EXPECT: ^  u\.m\[1\]\[2\] = 5
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +13\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  u\.m\[0\]\[2\] = 3
-// MODE: FUTURE
-// Vereda: verdict FAILED

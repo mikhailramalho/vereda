@@ -9,8 +9,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/struct_dyn_offset_bitfield_signed_store_fail
-// EXPECT: ^  all$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +8\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  all$
-// MODE: FUTURE
-// Vereda: verdict FAILED

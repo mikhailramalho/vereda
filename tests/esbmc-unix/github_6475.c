@@ -36,5 +36,4 @@ int main(void)
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*Deadlocked state.*$
-// EXPECT: ^  CWE: CWE-833$
 // Vereda: verdict none

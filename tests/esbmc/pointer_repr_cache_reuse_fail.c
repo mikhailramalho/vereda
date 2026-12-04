@@ -26,7 +26,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/pointer_repr_cache_reuse_fail
 // RUN: -m64 --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  FAILED +\[main\.assertion\.\d+\] +line +\d+ +assertion
-// Vereda: unmet EXPECT: ^  FAILED +\[main\.assertion\.\d+\] +line +\d+ +assertion
-// MODE: FUTURE
-// Vereda: verdict FAILED

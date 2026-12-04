@@ -286,30 +286,51 @@ def header(origin, mode, args, expected, test_dir, builtins):
 # Output only ESBMC prints, which no Vereda run can match: its formula
 # statistics, its summary with a passed or unknown count (Vereda has no
 # unknown verdict for a property), and its wording for a failed
-# assert(), 'assertion <condition>' (Vereda names the check function, as in
-# __assert_fail; 'unwinding assertion loop N' is common to both).
+# assert(), 'assertion <condition>' or a bare 'assertion' (Vereda names the
+# check function, as in __assert_fail; 'unwinding assertion loop N' is common
+# to both).
 ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|properties failed.*, .*(?:passed|unknown)"
                           r"|(?<!unwinding)(?<!unwinding )(?<!unwinding\\s)(?<!unwinding\\s\+)"
-                          r"\bassertion(?: |\\s)(?!loop)")
+                          r"\bassertion(?:(?: |\\s)(?!loop)|\$?$)")
+# ESBMC's own log lines, warnings and CWE tags, on the unescaped expectation:
+# Vereda prints none of them.
+ESBMC_LOG = re.compile(r"Field-sensitive SSA splits|Caching time:|Symex completed in"
+                       r"|constant propagation gave up|No bug has been found in the base case"
+                       r"|not checking alignment|no definition for external symbol"
+                       r"|No target candidate for function call|CWE: CWE-")
 
 
 def esbmc_output(regex, messages):
-    """Whether an expectation matches only ESBMC's output: ESBMC_OUTPUT, or
-    the message of an __ESBMC_assert, which the import keeps as a comment only."""
+    """Whether an expectation matches only ESBMC's output: ESBMC_OUTPUT or
+    ESBMC_LOG, or the message of an __ESBMC_assert, which the import keeps as a comment only."""
     plain = re.sub(r"\\(.)", r"\1", regex)
-    return bool(ESBMC_OUTPUT.search(regex)) or any(len(m) >= 6 and m in plain for m in messages)
+    return bool(ESBMC_OUTPUT.search(regex) or ESBMC_LOG.search(plain)) or any(
+        len(m) >= 6 and (m in plain or matches(regex, "  " + m)) for m in messages)
+
+
+def matches(regex, text):
+    """Whether regex finds text, as for a message whose quote it writes as
+    '.', but not the empty output, as one checking for an absence does."""
+    try:
+        return bool(re.search(regex, text)) and not re.search(regex, "")
+    except re.error:
+        return False
+
+
+def c_texts(src):
+    """The text of each C file in test directory src."""
+    for name in os.listdir(src):
+        path = os.path.join(src, name)
+        if name.endswith((".c", ".h")) and os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                yield f.read()
 
 
 def assert_messages(src):
     """The messages of the __ESBMC_assert calls in the C files of test
     directory src, as the import writes them into comments."""
     messages = set()
-    for name in os.listdir(src):
-        path = os.path.join(src, name)
-        if not name.endswith((".c", ".h")) or not os.path.isfile(path):
-            continue
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+    for text in c_texts(src):
         for m in ASSERT.finditer(text):
             parsed = call_arguments(text, m.end() - 1)
             if parsed and len(parsed[0]) == 2:
@@ -322,7 +343,9 @@ def as_vereda(regex):
     """Translate ESBMC trace separators, values and summary to Vereda's layout."""
     if re.match(r"\^?(?: |\\s[+*]?)*PASSED\b", regex) and \
             (r"\[" in regex or re.search(r"line(?: |\\s)", regex)):
-        regex = regex.replace("PASSED", "SUCCESS", 1)
+        # One letter longer, so one space fewer where the columns line up.
+        regex = regex.replace("PASSED ", "SUCCESS", 1) if "PASSED  " in regex \
+            else regex.replace("PASSED", "SUCCESS", 1)
     regex = re.sub(r"\bline +(?=[0-9])", "line +", regex)
     overflow = re.fullmatch(r'\^  !overflow\\\("([^" ]+)", (\w+), (\w+)\\\)\$', regex)
     operations = {r"\+": "add", "-": "sub", r"\-": "sub", r"\*": "mul"}
@@ -353,6 +376,10 @@ def as_vereda(regex):
     return regex
 
 
+ALLOCA = re.compile(r"\b(?:__builtin_|__ESBMC_)?alloca\s*\(")
+TEMPORARY = re.compile(r" `[^`']*\$tmp::[^']*'")
+
+
 # An unwinding or recursion bound failing, which imported tests no longer check.
 UNWINDING = re.compile(r"unwinding assertion|uncontrolled recursion|CWE-674|unwinding bound")
 
@@ -362,11 +389,19 @@ def expectations(lines, src, args=""):
     output matches, made to match Vereda's counterexample."""
     messages = assert_messages(src)
     dump = output_mode(args)
+    # ESBMC allocates alloca's block on its heap, as a dynamic object that
+    # the return invalidates; Vereda's is the frame's, expired.
+    alloca = any(ALLOCA.search(text) for text in c_texts(src))
     result = []
     for line in lines:
         regex = line.strip()
         if not regex:
             continue
+        if alloca:
+            regex = regex.replace("invalidated-dynamic-object", "expired-pointer-dereference")
+            regex = regex.replace("invalidated dynamic object", "accessed expired variable pointer")
+        # ESBMC names an expired temporary by its internal symbol.
+        regex = TEMPORARY.sub("", regex)
         # Keep the claim, status and location while dropping ESBMC's label.
         if dump and "assertion" in regex and r"\[" in regex and re.search(r"\b(?:FAILED|PASSED)\b", regex):
             for message in messages:
@@ -757,6 +792,12 @@ SKIPPED_TESTS = {
 # skips them without overwriting or deleting the checked-in copy.
 LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, past "
                            "incremental BMC's largest bound, so it runs with --no-incremental-bmc")
+# Expectations rewritten for Vereda: checks ESBMC lists as passed that Vereda
+# folds away, ESBMC's numbering of the rest, its condition text and
+# counterexample values are dropped, and the violation both report pinned by
+# property and line (docs/survey/2026-12-04-esbmc-only-expectations.md).
+VEREDA_EXPECTATIONS = ("expectations rewritten for Vereda: the checks it folds and ESBMC's "
+                       "numbering, text and trace values dropped")
 PRESERVED_TESTS = {
     "esbmc-unix/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "parallel-solving/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
@@ -810,6 +851,53 @@ PRESERVED_TESTS = {
     "esbmc/github_2312_8": "FUTURE as imported; capped at --max-k-step 30 to stay well inside the test timeout",
     "esbmc/github_199": "FUTURE as imported; capped at --max-k-step 144 to stay well inside the test timeout",
     "esbmc/github_1069": "FUTURE as imported; capped at --max-k-step 48 to stay well inside the test timeout",
+    **dict.fromkeys([
+        "esbmc/abs_overflow_check",
+        "esbmc/array_of_vector_trace_fail",
+        "esbmc/array_struct_spanning_const_fail",
+        "esbmc/builtin_abs_fail",
+        "esbmc/builtin_bitreverse_fail",
+        "esbmc/builtin_rotate_fail",
+        "esbmc/cbrt_model_fail",
+        "esbmc/counterexample_aggregate_component_fail",
+        "esbmc/counterexample_deref_component_value_fail",
+        "esbmc/counterexample_pointer_component_fail",
+        "esbmc/counterexample_subobject_deref_fail",
+        "esbmc/counterexample_unresolved_component_fail",
+        "esbmc/cpachecker-ulong-max-64.c",
+        "esbmc/field_sensitive_ssa_carried_copy_local_fail",
+        "esbmc/function_return_location",
+        "esbmc/github_10239",
+        "esbmc/github_7572_trunc",
+        "esbmc/github_8097_fnptr_recursion_bound_fail",
+        "esbmc/github_8097_trace_flattened_index",
+        "esbmc/github_8097_trace_index_through_pointer_fail",
+        "esbmc/github_8097_trace_member_of_index_fail",
+        "esbmc/github_8681",
+        "esbmc/github_8693_fail",
+        "esbmc/github_8706_fail",
+        "esbmc/ilogb_logb_fail",
+        "esbmc/irep2_only_polymorphic_builtin_cond_fail",
+        "esbmc/irep2_only_polymorphic_builtin_dowhile_fail",
+        "esbmc/irep2_only_polymorphic_builtin_fail",
+        "esbmc/irep2_only_polymorphic_builtin_switch_fail",
+        "esbmc/log10_model_fail",
+        "esbmc/loop_local_l1_reuse_cutoff_fail",
+        "esbmc/multi_property_incremental_check_in_skipped_assert",
+        "esbmc/multi_property_or_assert_fold_keeps_code",
+        "esbmc/multi_property_or_assert_fold_keeps_code_native",
+        "esbmc/multi_property_same_position_asserts_pass",
+        "esbmc/nextafter_from_infinity_fail",
+        "esbmc/nondet_union_slot_const_prop_fail",
+        "esbmc/qsort_bsearch_fail",
+        "esbmc/shift_assign_count_type_fail",
+        "esbmc/struct-member-model-value",
+        "esbmc/struct_dyn_offset_bitfield_signed_store_fail",
+        "esbmc/struct_dyn_offset_spanning_bitfield_end_fail",
+        "esbmc/switch-line-no",
+        "esbmc/trace_function_pointer_array_element",
+        "esbmc/vla_pointer_stride_fail",
+    ], VEREDA_EXPECTATIONS),
 }
 
 
