@@ -16,6 +16,7 @@ Its first violation is now the NULL call at line 467.
 
 **Not adopted.** Two alternatives were considered:
 - Skipping the check where the only target is unknown would drop the null check that ESBMC makes.
-- Making every address-taken function a candidate, so the fallback means "no function at all", would lengthen the chain at every call through an unknown pointer.
+- Making every address-taken function a candidate, called with missing arguments unconstrained, so that the fallback means "no function at all", brings back #775. A pointer read from memory nothing initialised then reaches functions of any type, and `fnptr_void_mismatch` (reduced from an LDV task that is expected true) answers FALSE_REACH. SV-COMP's rules say a task that checks reachability has no undefined behaviour, so on such tasks the type filter loses nothing.
+- With pointer checks off, ending the paths that call through null, as the crash of a real run does, would mean reading the pointer that this change avoids reading. It would also be the one check that the property does not count but that still prunes paths. Under the same rules, it changes no answer on a valid task.
 
 Answering UNKNOWN when the fallback is reachable under properties it does not violate (unreach-call, no-overflow) is not done here.
