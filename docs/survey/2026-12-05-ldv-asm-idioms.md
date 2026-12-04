@@ -72,3 +72,5 @@ asm calls a C function, which writes what any unknown call writes.
 The per-cpu `movb` with an i32 value, the asm with "memory" clobbers above,
 and the pointer `cmpxchg` (`={ax},=*m,r,0,*m` on an i64 slot holding a
 pointer, 4 sources) remain.
+
+Follow-up issues: #910, #911, #912, #913.
