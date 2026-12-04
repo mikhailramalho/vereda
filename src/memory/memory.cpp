@@ -1701,10 +1701,12 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     r.dead = t.ite(c, a0.dead, b0.dead);
     return r;
   }
-  // An object whose bytes would become a choice between two values that
-  // multiply or divide goes to the arrays on both sides instead. There the
-  // solver bit-blasts a stored value only where a read needs it; as a choice,
-  // all of them up front (RERS Problem14 ran out of memory). So does one
+  // Arithmetic-bearing byte choices normally go to the arrays on both
+  // sides: the solver bit-blasts a stored value only where a read needs it,
+  // rather than all values up front (RERS Problem14 ran out of memory).
+  // Constant-arm choices may stay when their arithmetic is only strides in
+  // shared guards. A new complex value choice flushes at the next join,
+  // unless folding reduces it back to a choice of constants. So does one
   // with more than MaxChoices bytes that differ, counted before any byte is
   // read: reading many bytes from a side that flushed the object walks the
   // flush's stores for each, and a choice per byte of a large object copied
@@ -1726,7 +1728,10 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     if (moved.count(k.first))
       continue;
     State::Cell xa = x ? *x : readByte(a, ptr(k)), yb = y ? *y : readByte(b, ptr(k));
-    if (xa.data != yb.data && (t.arithmetic(xa.data) || t.arithmetic(yb.data)))
+    if (xa.data != yb.data &&
+        (t.arithmetic(xa.data) || t.arithmetic(yb.data)) &&
+        !(t.guardStrides(xa.data) && t.guardStrides(yb.data) &&
+          t.guardStrides(c, true)))
       moved.insert(k.first);
     sides.push_back({k, {xa, yb}});
   }

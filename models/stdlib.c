@@ -394,10 +394,12 @@ static unsigned long long strto(const char *nptr, char **endptr, int base,
   } else if (!base)
     base = *s == '0' ? 8 : 10;
   unsigned long long limit = max + (sign && neg), n = 0;
+  unsigned long long cutoff = limit / base;
+  int lastDigit = limit % base;
   int over = 0;
   const char *start = s;
   for (int d; (d = digit(*s)) < base; ++s) {
-    if (n > (limit - d) / base)
+    if (n > cutoff || (n == cutoff && d > lastDigit))
       over = 1;
     else
       n = n * base + d;

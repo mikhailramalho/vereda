@@ -55,6 +55,18 @@ int main() {
   assert(t.arithmetic(t.mul(x, t.bv(8, 32))));
   assert(t.arithmetic(threeX));
 
+  // A joined value can appear both in a shared partial sum and on its own.
+  Term cond = t.symbol("cond", (*solver)->mkBoolSort());
+  Term joined = t.ite(cond, x, y);
+  Term partial = t.add(joined, x);
+  Term sum = t.add(partial, joined);
+  Term left, right;
+  assert(t.isAdd(sum, left, right));
+  assert((left == partial && right == joined) || (left == joined && right == partial));
+  Term expanded = t.add(t.shl(joined, t.bv(1, 32)), x);
+  auto different = (*solver)->mkNot((*solver)->mkEqual(t.solverTerm(sum), t.solverTerm(expanded)));
+  assert((*solver)->checkSatAssuming({different}) == camada::CheckResult::UNSAT);
+
   // Opposite symbolic terms cancel through nested sums.
   assert(t.add(t.sub(y, x), x) == y);
   assert(t.sub(t.add(t.add(x, y), t.bv(5, 32)), t.add(x, t.bv(5, 32))) == y);

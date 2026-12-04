@@ -238,6 +238,10 @@ public:
   Ref filledWith(const Ref &e) const;
   // Whether e multiplies, divides or takes a remainder, outside of arrays.
   bool arithmetic(const Ref &e);
+  // A byte with arithmetic only in shared choice guards, all power-of-two
+  // products, and each value choice between constants. For a guard itself,
+  // only the restriction on arithmetic applies. Array reads stay opaque.
+  bool guardStrides(const Ref &e, bool guard = false);
 
   // What a path's conditions bound a term of at most 64 bits to: its least
   // and greatest value as an unsigned and as a signed number, and up to
@@ -484,6 +488,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<std::pair<const void *, const void *>, bool> implied;
   bool entails(const Ref &guard, const Ref &lit, unsigned depth, unsigned &budget);
   llvm::DenseMap<const void *, bool> arith;
+  // Nonlinear arithmetic, value arithmetic and nonconstant-arm choices.
+  llvm::DenseMap<const void *, unsigned> strides;
   // Constant arrays built here (kept alive, so the key stays theirs) and
   // the value each holds, plus memoisation by (index sort, value).
   llvm::DenseMap<const void *, std::pair<Ref, Ref>> filled;
@@ -545,6 +551,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   }
   // How many low bits of e, a sum or product, are known to be zero.
   unsigned zeros(const Ref &e);
+  // Bits needed for every unsigned value of e, using only global ranges
+  // and structural zero extensions. Zero needs no bits.
+  unsigned unsignedBits(const Ref &e);
   // zeros' results for sums and products, kept as ranges are.
   llvm::DenseMap<const void *, unsigned> zeroBits;
   llvm::DenseMap<const void *, std::pair<Ref, uint64_t>> bounds;

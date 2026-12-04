@@ -34,11 +34,13 @@ size_t strnlen(const char *s, size_t max) {
 
 int strcmp(const char *a, const char *b) {
   const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
-  while (*x && *x == *y) {
+  for (;;) {
+    unsigned char left = *x, right = *y;
+    if (left != right || !left)
+      return left - right;
     ++x;
     ++y;
   }
-  return *x - *y;
 }
 
 int strncmp(const char *a, const char *b, size_t n) {
@@ -196,6 +198,24 @@ size_t wcslen(const wchar_t *s) {
   while (s[n])
     ++n;
   return n;
+}
+
+// C17 7.29.4.2.1: copies through the first zero wide character inclusive.
+wchar_t *wcscpy(wchar_t *dst, const wchar_t *src) {
+  wchar_t *d = dst;
+  while ((*d++ = *src++))
+    ;
+  return dst;
+}
+
+// C17 7.29.4.2.2: copies at most n wide elements, stops at source zero,
+// pads the rest; no extra terminator after n.
+wchar_t *wcsncpy(wchar_t *dst, const wchar_t *src, size_t n) {
+  size_t i = 0;
+  for (; i < n && src[i]; ++i)
+    dst[i] = src[i];
+  memset((char *)dst + i * sizeof(wchar_t), 0, (n - i) * sizeof(wchar_t));
+  return dst;
 }
 
 // wcsdup (POSIX): strdup for a wide string.
