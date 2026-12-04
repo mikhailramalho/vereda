@@ -2540,9 +2540,9 @@ private:
       throw Unsupported("call to " + llvm::demangle(name.str()) + " returning a struct at " +
                         ir::location(c).display());
     // An unknown external returns an unconstrained value and may write all
-    // of each object it gets a pointer to (read, fgets, ioctl), except a
-    // constant and what its attributes, which LLVM infers for the C library,
-    // say it only reads. With a constant format without positional
+    // of each object it gets a pointer to (the bodyless ioctl the model
+    // calls for requests outside its table), except a constant and what its
+    // attributes, which LLVM infers for the C library, say it only reads. With a constant format without positional
     // arguments, scanf writes its variadic arguments as scan says, and
     // printf only those of its %n conversions, as printed says. Unless its
     // attributes say it writes only its arguments' memory, it may also

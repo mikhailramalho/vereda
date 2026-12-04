@@ -2402,6 +2402,28 @@ static void runAtexitHandlers(Module &m, StringRef entry) {
     CallInst::Create(run, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
 }
 
+// A call to a bodyless ioctl whose third argument is a pointer goes to the
+// models' __vereda_ioctl, which checks and writes what the request says
+// (#720). A variadic model cannot tell a pointer from an integer argument
+// (FICLONE passes a descriptor) or see that there is none (_IO requests),
+// so the other calls stay bodyless, as before. Before linkModels.
+static void redirectIoctl(Module &m) {
+  Function *ioctl = m.getFunction("ioctl");
+  if (!ioctl || !ioctl->isDeclaration())
+    return;
+  LLVMContext &ctx = m.getContext();
+  Type *i32 = Type::getInt32Ty(ctx), *ptr = PointerType::getUnqual(ctx),
+       *request = m.getDataLayout().getIntPtrType(ctx);
+  for (User *u : make_early_inc_range(ioctl->users()))
+    if (auto *c = dyn_cast<CallInst>(u);
+        c && c->getCalledOperand() == ioctl && c->getType() == i32 && c->arg_size() == 3 &&
+        c->getArgOperand(0)->getType() == i32 && c->getArgOperand(1)->getType() == request &&
+        c->getArgOperand(2)->getType() == ptr) {
+      c->setCalledFunction(m.getOrInsertFunction("__vereda_ioctl", i32, i32, request, ptr));
+      c->setTailCallKind(CallInst::TCK_None);
+    }
+}
+
 // Without threads (the walker refuses pthread_create) a thread-local
 // variable's address is the variable's own (#760).
 static void dropThreadLocalAddresses(Module &m) {
@@ -2840,6 +2862,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   stripUBAssumptions(*module);
   dropUninitialisedRecords(*module);
   runAtexitHandlers(*module, entry);
+  redirectIoctl(*module);
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck))
     return std::move(e);
