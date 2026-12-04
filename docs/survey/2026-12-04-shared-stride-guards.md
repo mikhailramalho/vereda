@@ -35,7 +35,8 @@ The timeout wrapper returned 125 and did not provide usable child CPU or
 peak-memory accounting; no child remained running. That variant is not
 retained.
 
-The original measurements below ran on the same shared host, with LLVM 23.1.6, camada 0.27,
+The original measurements below ran on the shared main machine, with
+LLVM 23.1.6, camada 0.27,
 mimalloc 3.7.0 and RelWithDebInfo builds. Paired binaries used one worker on
 the same physical core, CPUs 30 through 34, with alternating order; the second
 affected-target round reversed order. Other work used disjoint cores, but
