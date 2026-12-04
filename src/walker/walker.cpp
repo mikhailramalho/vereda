@@ -73,6 +73,7 @@ struct FunctionInfo {
   DenseMap<const Loop *, SmallVector<BasicBlock *, 8>> regionBlocks;
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
+  DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
   DenseMap<std::pair<const Loop *, unsigned>, std::pair<uint64_t, uint64_t>> boundedLoop;
 };
 
@@ -1241,6 +1242,8 @@ private:
       if (i > 0) {
         Term reached = anyGuard(it->second);
         if (unwind && i >= unwind) {
+          if (iterateRest(frame, fi, l, i))
+            return;
           size_t beforeChecks = checks.size(), beforeTrace = trace.size();
           bool checkpointable = canCheckpoint(reached);
           bool immediateCheckpoint = checkpointable && stack.size() == 1 &&
@@ -1495,39 +1498,10 @@ private:
     Transition tr;
     tr.preMem = merged(arrivals, guard);
     mem.setContext(guard);
-    for (const Value *o : analysis::writtenObjects(*l)) {
-      auto *a = dyn_cast<AllocaInst>(o);
-      if (a && !current(fi.li, a, l))
-        throw Unsupported("a loop transition writing an alloca made in another loop");
-      if (!holdsNoPointers(o))
-        throw Unsupported("a loop transition writing an object that may hold pointers");
-      Term p = a ? enc.bound(a) : enc.value(o);
-      // havoc marks the object initialised, as an unknown call may write it
-      // all; here a byte is initialised if it was before the loop or an
-      // earlier iteration may have written it, so the bytes the loop never
-      // writes keep their state.
-      std::vector<Term> init;
-      if (opts.uninitCheck) {
-        const APInt *size = t.constant(mem.size(mem.object(p)));
-        if (!size || size->ugt(memory::Memory::MaxBytes))
-          throw Unsupported("a loop transition over a large object under --ub-uninit-check");
-        init = mem.initBytes(tr.preMem, p, size->getZExtValue());
-        Type *flag = Type::getInt1Ty(header->getContext());
-        for (Term &b : init)
-          b = t.lor(b, enc.fresh(flag, "pre.init"));
-      }
-      mem.havoc(tr.preMem, p);
-      if (!init.empty())
-        mem.setInitBytes(tr.preMem, p, init);
-    }
-    for (PHINode &phi : header->phis()) {
-      if (containsPointer(phi.getType()))
-        throw Unsupported("a loop transition with a pointer phi");
-      tr.pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
-    }
+    SmallVector<Term, 2> pre = anyIteration(fi, l, tr.preMem);
+    tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
-    frame.arrivals[header].push_back(
-        {guard, SmallVector<Term, 2>(tr.pre.begin(), tr.pre.end()), tr.preMem, common(arrivals)});
+    frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
     iterating = &tr;
     size_t baseDepth = callStack.size();
     region(frame, fi, l);
@@ -1548,6 +1522,101 @@ private:
       }
     }
     transitions->push_back(std::move(tr));
+  }
+
+  // Havocs in st every object an iteration of l may write and gives each of
+  // l's header phis a fresh value, so that st and the phis cover the state
+  // at the start of any iteration of l, from the memory st has as l is
+  // entered. Throws Unsupported where it cannot.
+  SmallVector<Term, 2> anyIteration(FunctionInfo &fi, Loop *l, memory::State &st) {
+    BasicBlock *header = l->getHeader();
+    SmallVector<Term, 2> pre;
+    for (const Value *o : analysis::writtenObjects(*l)) {
+      auto *a = dyn_cast<AllocaInst>(o);
+      if (a && !current(fi.li, a, l))
+        throw Unsupported("a loop transition writing an alloca made in another loop");
+      if (!holdsNoPointers(o))
+        throw Unsupported("a loop transition writing an object that may hold pointers");
+      Term p = a ? enc.bound(a) : enc.value(o);
+      // havoc marks the object initialised, as an unknown call may write it
+      // all; here a byte is initialised if it was before the loop or an
+      // earlier iteration may have written it, so the bytes the loop never
+      // writes keep their state.
+      std::vector<Term> init;
+      if (opts.uninitCheck) {
+        const APInt *size = t.constant(mem.size(mem.object(p)));
+        if (!size || size->ugt(memory::Memory::MaxBytes))
+          throw Unsupported("a loop transition over a large object under --ub-uninit-check");
+        init = mem.initBytes(st, p, size->getZExtValue());
+        Type *flag = Type::getInt1Ty(header->getContext());
+        for (Term &b : init)
+          b = t.lor(b, enc.fresh(flag, "pre.init"));
+      }
+      mem.havoc(st, p);
+      if (!init.empty())
+        mem.setInitBytes(st, p, init);
+    }
+    for (PHINode &phi : header->phis()) {
+      if (containsPointer(phi.getType()))
+        throw Unsupported("a loop transition with a pointer phi");
+      pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
+    }
+    return pre;
+  }
+
+  // Under termination, a loop SCEV bounds ends on every path from its entry
+  // (analysis/termination.h), so it needs no unwinding check: at the bound,
+  // one iteration from a state that covers the start of every iteration
+  // left (anyIteration) stands for them all, and the paths that leave l in
+  // it go on after l. Its checks and the loops and calls in it are walked
+  // as in any iteration, so the bound decides only the loops SCEV cannot
+  // count (#363). False, with nothing walked, when l is not such a loop:
+  // SCEV cannot count it, it is in a function with an llvm.assume, whose
+  // condition SCEV takes as known and the walker does not, or its state
+  // cannot be covered so. Nor when SCEV bounds it by a constant: a deeper
+  // bound unwinds it completely, with the exact values the havoc would
+  // lose (a hash over a key's four bytes, after which every bucket became
+  // possible, cost 62 uthash tasks their answer).
+  bool iterateRest(Frame &frame, FunctionInfo &fi, Loop *l, unsigned i) {
+    if (opts.property != Property::Termination || summary || iterating)
+      return false;
+    BasicBlock *header = l->getHeader();
+    Function &f = *header->getParent();
+    auto [known, inserted] = fi.restIterated.try_emplace(l, false);
+    if (inserted) {
+      Function *assume = f.getParent()->getFunction("llvm.assume");
+      const SCEV *max = loopsFor(fi, f).scev().getSymbolicMaxBackedgeTakenCount(l);
+      known->second =
+          (!assume || none_of(assume->users(),
+                              [&](User *u) { return cast<Instruction>(u)->getFunction() == &f; })) &&
+          !isa<SCEVCouldNotCompute>(max) && !isa<SCEVConstant>(max);
+    }
+    if (!known->second)
+      return false;
+    SmallVector<Arrival, 2> &arrivals = frame.arrivals[header];
+    Term guard = anyGuard(arrivals);
+    memory::State st = merged(arrivals, guard);
+    mem.setContext(guard);
+    SmallVector<Term, 2> pre;
+    try {
+      pre = anyIteration(fi, l, st);
+    } catch (const Unsupported &) {
+      known->second = false;
+      return false;
+    }
+    // A deeper bound resumes here and unrolls l further, as after an
+    // unwinding check.
+    if (canCheckpoint(guard))
+      checkpoint(frame, l, i);
+    else if (!stopped && !t.isFalse(guard))
+      truncatedInner = true;
+    encode::Encoder::Facts facts = common(arrivals);
+    frame.arrivals[header] = {{guard, pre, std::move(st), std::move(facts)}};
+    size_t baseDepth = callStack.size();
+    region(frame, fi, l);
+    drive(frame, l, baseDepth);
+    frame.arrivals.erase(header);
+    return true;
   }
 
   // Whether the term bound to i is its value as l is entered: i is outside
@@ -1766,17 +1835,74 @@ private:
       Loop *l = fi.li.getLoopFor(br->getSuccessor(0));
       return l && l->getHeader() == br->getSuccessor(0) && !l->contains(&bb) && endless(fi, l);
     }
-    if (opts.property == Property::ValidMemCleanup || bb.size() != 2 ||
-        !isa<UnreachableInst>(bb.back()))
+    StringRef f = endCall(bb);
+    if (opts.property == Property::ValidMemCleanup || f.empty())
       return false;
+    return f == "abort" || opts.property != Property::ValidMemSafety;
+  }
+
+  // The function bb calls when all it does is end the program by calling
+  // abort, exit or _Exit; empty otherwise.
+  static StringRef endCall(const BasicBlock &bb) {
+    if (bb.size() != 2 || !isa<UnreachableInst>(bb.back()))
+      return {};
     const auto *c = dyn_cast<CallInst>(&bb.front());
     const Function *f = c ? c->getCalledFunction() : nullptr;
-    if (!f || !f->isDeclaration())
-      return false;
-    if (f->getName() == "abort")
-      return true;
-    return opts.property != Property::ValidMemSafety &&
-           (f->getName() == "exit" || f->getName() == "_Exit");
+    if (!f || !f->isDeclaration() ||
+        !llvm::is_contained({"abort", "exit", "_Exit"}, f->getName()))
+      return {};
+    return f->getName();
+  }
+
+  // The most instructions one arrival may walk in an end region
+  // (endsOnArrival). The region is walked once per arrival, every path of it
+  // in full, so this bounds what each arrival adds to the walk.
+  static constexpr unsigned MaxEndRegion = 64;
+  static constexpr unsigned NoEndRegion = ~0u;
+
+  // The instructions walked from bb over all its paths, when each ends the
+  // program at unreachable (after a call to exit, abort or another function
+  // that does not return), outside any loop and calling no function with a
+  // body, whose walk the driver would suspend and resume in its block's
+  // place in the region (finishBlock). More than budget otherwise. Only
+  // results that hold at any budget are kept. The entry function's
+  // return is left out: there each arrival's leak check reads every pointer
+  // in its state again, which cost more than the merge (survey).
+  unsigned endRegion(const BasicBlock &bb, unsigned budget) {
+    if (auto it = endRegions.find(&bb); it != endRegions.end())
+      return it->second;
+    auto bodyless = [](const Instruction &i) {
+      const auto *c = dyn_cast<CallBase>(&i);
+      return !c || (c->getCalledFunction() && c->getCalledFunction()->isDeclaration());
+    };
+    if (!isa<UncondBrInst, CondBrInst, SwitchInst, UnreachableInst>(bb.getTerminator()) ||
+        info(const_cast<Function &>(*bb.getParent())).li.getLoopFor(&bb) ||
+        !all_of(bb, bodyless))
+      return endRegions[&bb] = NoEndRegion;
+    unsigned work = bb.size();
+    SmallPtrSet<const BasicBlock *, 4> seen; // the terminator arrives once per block
+    for (const BasicBlock *succ : successors(&bb)) {
+      if (work > budget)
+        break;
+      if (!seen.insert(succ).second)
+        continue;
+      unsigned w = endRegion(*succ, budget - work);
+      if (w == NoEndRegion)
+        return endRegions[&bb] = NoEndRegion;
+      work += w;
+    }
+    if (work <= budget || budget == MaxEndRegion) // exact, or too large at any budget
+      endRegions[&bb] = work;
+    return work;
+  }
+
+  // Whether an arrival at bb walks it at once (arrive): the selected
+  // property inspects memory where the program ends, and every path from bb
+  // ends it within MaxEndRegion instructions (endRegion).
+  bool endsOnArrival(const BasicBlock &bb) {
+    return (opts.property == Property::ValidMemSafety ||
+            opts.property == Property::ValidMemCleanup) &&
+           !exitsWithoutMemory(bb) && endRegion(bb, MaxEndRegion) <= MaxEndRegion;
   }
 
   // Whether an allocation failing at c only exits: c's block tests its result
@@ -1961,6 +2087,28 @@ private:
               const memory::State &st, Term edge = {}) {
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
+    // Where every path from succ ends the program, the end inspects memory
+    // there (leaks) and nothing comes after, so succ is walked on arrival,
+    // against the arriving path's own state and values, its phis taking
+    // this edge's; so are its successors, which end the program too. This
+    // is the merge block() would do, one arrival at a time. Merged, every
+    // iteration's allocation failure added a state, which grew with the
+    // bound (#880), and by the time the block came up the frame's values
+    // were the last iteration's, not the ones the leak check needs as roots.
+    if (!iterating && !summary && endsOnArrival(*succ)) {
+      encode::Encoder::Facts facts = enc.facts;
+      if (edge)
+        enc.learn(edge, enc.facts);
+      SmallVector<Term, 2> values;
+      for (PHINode &phi : succ->phis())
+        values.push_back(enc.value(phi.getIncomingValueForBlock(pred)));
+      for (auto [phi, v] : zip(succ->phis(), values))
+        enc.bind(&phi, v);
+      memory::State at = st;
+      walkInstructions(frame, succ->begin(), guard, at);
+      enc.facts = std::move(facts);
+      return;
+    }
     Arrival a{guard, {}, st, enc.facts};
     if (edge)
       enc.learn(edge, a.facts);
@@ -2471,6 +2619,27 @@ private:
                 isDiv     ? checks::Property::DivisionByZero
                 : isCount ? checks::Property::CountZero
                           : checks::Property::FloatCastOverflow);
+      if (opts.multiProperty) // goes on past a failure, as an assertion does
+        return guard;
+      enc.learn(holds, enc.facts);
+      return t.land(guard, holds);
+    }
+    // A relational comparison of two pointers (ir's checkPointerRelations),
+    // which must point into one object, its end included as the object
+    // and offset pointers have it. Object 0 is two, as ESBMC has them: null,
+    // and the addresses outside the program.
+    if (name == "__vereda_check_same_object") {
+      if (!counts(false))
+        return guard;
+      Term p = enc.value(c.getArgOperand(0)), q = enc.value(c.getArgOperand(1));
+      Term holds = t.land(t.eq(mem.object(p), mem.object(q)),
+                          t.eq(mem.equal(p, mem.null()), mem.equal(q, mem.null())));
+      if (t.isTrue(holds))
+        return guard;
+      assertion(c, t.land(guard, t.lnot(holds)),
+                "Relational comparison between pointers is only valid for pointers to the "
+                "same object",
+                "", nullptr, checks::Property::SameObject);
       if (opts.multiProperty) // goes on past a failure, as an assertion does
         return guard;
       enc.learn(holds, enc.facts);
@@ -3964,6 +4133,7 @@ private:
   DenseMap<const Value *, bool> noPointers;         // holdsNoPointers, per alloca and global
   DenseMap<const Value *, std::optional<FieldLayout>> fieldLayouts;
   DenseMap<const Function *, RustCallInfo> rustCalls;
+  DenseMap<const BasicBlock *, unsigned> endRegions; // endRegion, where it does not depend on the budget
   DenseMap<const Value *, bool> copies;   // copyOnly, per load, argument and call
   DenseMap<const Value *, Shadow> shadows;
   DenseMap<const Value *, std::optional<NamedObject>> namedObjects;
