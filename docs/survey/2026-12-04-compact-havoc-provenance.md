@@ -20,7 +20,9 @@ through N select the corresponding object only where its
 existing condition holds. Code zero, unused codes and unavailable choices
 fall back to integer provenance. The guarded constant-ID arms remain, so
 candidate discovery still sees private objects reached through stored
-pointers. Nothing changes which objects the call holds or overwrites.
+pointers. For a fixed held-object list, this changes only the choice
+encoding. The reachability-budget adjustment below preserves precision at
+the Boolean-selector boundary.
 
 For any fixed assignment to the existing program terms, both encodings
 produce exactly the same set: integer provenance plus the held IDs whose
@@ -88,9 +90,7 @@ Neither the selector nor that pruning change alone resolves the full
 indirect-call regression. The pruning experiment is not retained. Keep
 #838 blocked and track that remaining work in #824 and #859.
 
-
-
-## Validation against current main
+## Initial local validation before the budget review
 
 Baseline: 27c8f70efc6146ad42be17bfd24335d18d8d109f. Each candidate is
 independent of the other. Builds and regression suites run on assigned
@@ -144,10 +144,12 @@ speedup; CI remains the separate no-regression gate.
 
 On current main, opposite-order magic-field pairs take 16.72/16.73
 seconds against 4.61/4.71 with the change. Callback-field pairs take
-19.13/19.83 against 5.31/5.21 seconds. All return FAILED. The fresh
-current-main integration with #838 still takes 126.93 seconds, including
-99.97 seconds solving bound 2, so #838 remains blocked. This PR addresses
-the main-only retained-data-read cost, not the complete call-target cost.
+19.13/19.83 against 5.31/5.21 seconds. All return FAILED. The pre-review
+integration with #838 took 126.93 seconds, including 99.97 seconds solving
+bound 2. That predates the budget correction and does not establish the
+final merged-stack performance. #838 stays blocked pending its own bench.
+This PR addresses the main-only retained-data-read cost, not the complete
+call-target cost.
 
 The current-main Vereda suite completes 1618 selections with zero
 failures and one existing skip. The imported sample completes 934
@@ -163,5 +165,70 @@ seven-test watchlist retains all verdicts. CPU seconds, main/change:
 | lib_glob | 16.67 | 17.23 |
 | lib_glob_append | 5.85 | 5.85 |
 | 26_exStbKey | 3.65 | 2.64 |
+
+## Review: preserve the reachability budget
+
+The encoded choice has the same domain for a fixed held-object list, but
+each selector equality adds syntax. At the 16-node reachability limit, a
+three-object example has 14 nodes with Boolean selectors and 18 with the
+compact representation. Counting all those nodes could therefore trigger
+the existing over-approximation earlier on a subsequent call.
+
+The reachability budget now treats equality between a bit-vector symbol
+and a constant as one Boolean literal, just like an old selector Boolean.
+The limit stays 16. Terms::within keeps its full-node behavior by default;
+only the reachability caller selects the comparison-leaf mode. Arithmetic
+inside comparisons remains traversed, and no candidate is excluded.
+
+The unit checks the old/new cost at that boundary, both comparison orders
+and the ordinary default node count. Two successive opaque calls must
+preserve bytes in a private target when its availability guard is false.
+A mutation restoring the full-node reachability budget fails that solver
+proof. The original domain and selector tests remain. The review code
+completes 1618 Vereda selections with zero failures and one existing skip,
+and all 934 sampled imported selections with zero failures including
+expected skips.
+
+## Review: local guardrails after the budget correction
+
+The corrected build repeats the same 18 guardrails and seven imported
+watchlist tests against 27c8f70e on CPUs 31-39, with nine workers and no
+own build or suite running. Every verdict matches, and all 50 executions
+finish below the 200-second cap. The 18 guardrails total 1638.97 CPU
+seconds on main and 1632.28 with the correction (-0.4%); their largest
+individual increases are 2.0% CPU and 4.1% peak RSS. This is a shared-host
+no-regression check, not a broad speed claim.
+
+The watchlist retains all verdicts. The initial 33_s3_srvr_blast_04 pair
+increases from 130.02 to 149.62 CPU seconds. Two confirmation pairs on
+CPUs 35 and 37, in opposite orders, take 128.98/127.39 and 130.61/131.74
+CPU seconds (main/PR). Their RSS changes are -0.6% and +0.9%. The initial
+15% time increase does not reproduce. No persistent increase above 5% CPU
+or 10% RSS is observed in this local watchlist check.
+
+## Review: final benchmark-box measurements
+
+The shared-machine timings above are historical diagnostics, not the
+final speed claim. Exact baseline 27c8f70e and implementation 4373cb75
+with the comparison-leaf review correction were built on labtop. Both
+use RelWithDebInfo, LLVM 23.1.6, camada 0.27 and mimalloc 3.7.0. No other
+verifier or compiler job was observed before timing. Builds finished
+before measurements. Three alternating-order pairs run serially on CPU 2,
+with a 200-second wall cap and 6 GB address-space cap per arm.
+
+All eighteen runs return FAILED on the same incomplete DirectFB-model
+fixture; no application fault is newly established. Wall times are seconds.
+
+| Read | Main pairs | PR pairs | Median change |
+| --- | --- | --- | ---: |
+| unchanged | .959, .952, .947 | .568, .576, .575 | -39.6% |
+| magic | 4.059, 4.093, 4.038 | 1.164, 1.190, 1.167 | -71.2% |
+| callback | 4.828, 4.786, 4.810 | 1.302, 1.274, 1.290 | -73.2% |
+
+Median CPU times, main/PR, are .94/.56, 4.04/1.15 and 4.79/1.28
+seconds. Median peak RSS is 237524/126068, 436088/311760 and
+449040/314108 KiB: decreases of 46.9%, 28.5% and 30.0%. The box confirms
+the targeted field-read gain. It does not establish a general speedup or
+clear #838's separate merge blocker.
 
 Follow-up issues: #824, #859, #861.

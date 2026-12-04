@@ -20,6 +20,14 @@ int main() {
       llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
       Memory mem(t, dl);
       auto st = mem.initial();
+      Term variable = t.symbol("budget", (*solver)->mkBVSort(bits));
+      for (Term eq : {t.eq(variable, t.bv(3, bits)),
+                      t.eq(t.bv(3, bits), variable)}) {
+        assert(!t.within(eq, 1));
+        assert(t.within(eq, 1, Terms::Budget::ComparisonLeaves));
+      }
+      Term arithmetic = t.eq(t.mul(variable, variable), t.bv(9, bits));
+      assert(!t.within(arithmetic, 1, Terms::Budget::ComparisonLeaves));
       auto *ptr = llvm::PointerType::get(ctx, 0);
       Term root = mem.allocate(t.bv((count + 1) * bits / 8, bits),
                                8, t.boolean(true), count != 0);
@@ -32,6 +40,7 @@ int main() {
         mem.store(st, mem.advance(root, t.bv(i * bits / 8, bits)),
                   t.ite(where, target, mem.null()), ptr);
         targets.push_back({mem.object(target), where});
+        mem.store(st, target, t.bv(16 + i, 8), llvm::Type::getInt8Ty(ctx));
       }
       Term unrelated = mem.allocate(t.bv(16, bits), 8, t.boolean(true), false);
       mem.havocCall(st, {root}, {}, true);
@@ -55,6 +64,29 @@ int main() {
       }
       unsat(t.lnot(allowed));
       unsat(t.eq(prov, mem.object(unrelated)));
+      if (count == 3) {
+        // Comparison literals preserve the old Boolean-choice reach budget.
+        Term legacy = integer;
+        unsigned n = 0;
+        for (const auto &[target, where] : targets) {
+          Term pick = t.symbol("legacy" + std::to_string(n++),
+                               (*solver)->mkBoolSort());
+          legacy = t.ite(t.land(where, pick), target, legacy);
+        }
+        assert(t.within(legacy, Memory::MaxReachCondition));
+        assert(!t.within(prov, Memory::MaxReachCondition));
+        for (unsigned cap = 0; cap < 32; ++cap)
+          assert(t.within(legacy, cap) ==
+                 t.within(prov, cap, Terms::Budget::ComparisonLeaves));
+        auto again = st;
+        mem.havocCall(again, {root}, {}, true);
+        for (unsigned i = 1; i < targets.size(); ++i) {
+          auto [target, where] = targets[i];
+          Term p = mem.ptr(target, t.bv(0, bits));
+          Term value = mem.load(again, p, llvm::Type::getInt8Ty(ctx));
+          unsat(t.land(t.lnot(where), t.lnot(t.eq(value, t.bv(16 + i, 8)))));
+        }
+      }
       if (!count) {
         assert(prov == integer);
         continue;

@@ -261,7 +261,8 @@ public:
   // into and to any object reached. An object reached is written only
   // where some object reached holds a pointer to it, and a written object
   // may point to it only there, as far as a stored pointer's provenance has
-  // at most MaxReachCondition nodes; past that, on every path (#505).
+  // at most MaxReachCondition logical nodes (symbol-to-constant equalities
+  // count as literals); past that, on every path (#505).
   void havocCall(State &st, llvm::ArrayRef<encode::Term> written,
                  llvm::ArrayRef<encode::Term> read, bool reach);
   // Where free(p) is undefined in st (C17 7.22.3.3p2), by ESBMC's reasons:
@@ -309,7 +310,8 @@ public:
   static constexpr uint64_t MaxBytes = 1 << 20;
   static constexpr uint64_t MinSeparate = 1024;
   // Nodes of a stored pointer's provenance up to which havocCall follows
-  // it only where it points to an object (#505).
+  // it only where it points to an object (#505). Symbol-to-constant equalities
+  // count as Boolean literals, including compact selector comparisons.
   static constexpr unsigned MaxReachCondition = 16;
 
 private:

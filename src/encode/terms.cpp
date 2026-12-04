@@ -255,7 +255,7 @@ Ref Terms::joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const 
   return paths.size() >= 4 ? n->b : Ref();
 }
 
-bool Terms::within(const Ref &e, unsigned cap) const {
+bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
   llvm::SmallVector<Ref, 16> work{e};
   llvm::DenseSet<const void *> seen;
   while (!work.empty()) {
@@ -264,10 +264,18 @@ bool Terms::within(const Ref &e, unsigned cap) const {
       continue;
     if (seen.size() > cap)
       return false;
-    if (const Node *n = node(x))
+    if (const Node *n = node(x)) {
+      auto symbol = [](const Ref &v) {
+        return v && !v.entry() && v.isBV() &&
+               v.ref()->getKind() == camada::SMTExprKind::Symbol;
+      };
+      if (budget == Budget::ComparisonLeaves && n->op == Op::Eq &&
+          ((constant(n->a) && symbol(n->b)) || (constant(n->b) && symbol(n->a))))
+        continue;
       for (const Ref &op : {n->a, n->b, n->c})
         if (op)
           work.push_back(op);
+    }
   }
   return true;
 }

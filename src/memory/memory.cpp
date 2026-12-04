@@ -2298,7 +2298,8 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   Term prov = t.bv(IntProvenance, ObjBits);
   std::string id = std::to_string(fresh++);
   // One selector gives the same values as independent Boolean choices:
-  // each held object where available, or integer provenance via tag zero.
+  // each held object where available. Zero, unused codes and choices whose
+  // availability guard is false all fall back to integer provenance.
   // Keeping the guarded ID arms preserves private targets for candidates().
   if (!held.empty()) {
     unsigned width = std::max(1u, llvm::Log2_64_Ceil(held.size() + 1));
@@ -2492,7 +2493,9 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     // Where a byte of prov points to x, while that stays small: a larger
     // condition costs more to build and solve than the havoc it spares
     // (#505).
-    bool small = exact || t.within(prov, MaxReachCondition);
+    // Selector-code equalities cost one literal, like the old Boolean choices.
+    bool small = exact ||
+                 t.within(prov, MaxReachCondition, encode::Terms::Budget::ComparisonLeaves);
     bool guarded = exact && index && in.size() > 1;
     for (uint64_t o : in) {
       Term lands = guarded ? into(index, o, integers) : t.boolean(true);
