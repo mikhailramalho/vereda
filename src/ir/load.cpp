@@ -91,17 +91,9 @@ static void checkDivisors(Module &m) {
 // one past its end. Before the passes fold such a comparison (with a
 // constant it may become an equality) or the pointers lose their names,
 // each goes through __vereda_check_same_object(p, q), on which the walker
-// makes ESBMC's same-object check. Its vereda.expr metadata holds ESBMC's
-// SAME-OBJECT(p, q) when both pointers are read from named locals.
+// makes ESBMC's same-object check.
 static void checkPointerRelations(Module &m) {
   LLVMContext &ctx = m.getContext();
-  auto name = [](Value *v) -> StringRef {
-    auto *l = dyn_cast<LoadInst>(v);
-    if (auto *a = l ? dyn_cast<AllocaInst>(l->getPointerOperand()) : nullptr)
-      for (DbgVariableRecord *d : findDVRDeclares(a))
-        return d->getVariable()->getName();
-    return "";
-  };
   Function *check = nullptr;
   for (Function &f : m)
     for (Instruction &i : instructions(f)) {
@@ -119,13 +111,9 @@ static void checkPointerRelations(Module &m) {
         for (unsigned arg : {0, 1})
           check->addParamAttr(arg, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
       }
-      Value *p = cmp->getOperand(0), *q = cmp->getOperand(1);
-      CallInst *c = CallInst::Create(check, {p, q}, "", cmp->getIterator());
+      CallInst *c = CallInst::Create(check, {cmp->getOperand(0), cmp->getOperand(1)}, "",
+                                     cmp->getIterator());
       c->setDebugLoc(cmp->getDebugLoc());
-      if (StringRef a = name(p), b = name(q); !a.empty() && !b.empty()) {
-        std::string expr = ("SAME-OBJECT(" + a + ", " + b + ")").str();
-        c->setMetadata("vereda.expr", MDNode::get(ctx, MDString::get(ctx, expr)));
-      }
     }
 }
 

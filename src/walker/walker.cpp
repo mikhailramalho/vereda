@@ -2432,12 +2432,10 @@ private:
                           t.eq(mem.equal(p, mem.null()), mem.equal(q, mem.null())));
       if (t.isTrue(holds))
         return guard;
-      MDNode *expr = c.getMetadata("vereda.expr");
       assertion(c, t.land(guard, t.lnot(holds)),
                 "Relational comparison between pointers is only valid for pointers to the "
                 "same object",
-                expr ? cast<MDString>(expr->getOperand(0))->getString().str() : "", nullptr,
-                checks::Property::SameObject);
+                "", nullptr, checks::Property::SameObject);
       if (opts.multiProperty) // goes on past a failure, as an assertion does
         return guard;
       enc.learn(holds, enc.facts);

@@ -11,4 +11,3 @@ int main(){
 // Imported from ESBMC regression/esbmc/github_1537-assume
 // RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: \bSAME-OBJECT\(str0, str1\)$

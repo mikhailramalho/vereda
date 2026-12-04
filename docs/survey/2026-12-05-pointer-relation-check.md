@@ -3,8 +3,10 @@
 C17 6.5.8p5 defines `<`, `<=`, `>` and `>=` on pointers only into one object,
 or one past its end. ESBMC checks this in `goto_checkt::pointer_rel_check` as
 `same-object-violation`, worded "Relational comparison between pointers is
-only valid for pointers to the same object", with the claim `SAME-OBJECT(p, q)`.
-Vereda now makes the same check.
+only valid for pointers to the same object". Vereda now makes the same check,
+with the same id and message. It does not print ESBMC's `SAME-OBJECT(p, q)`
+claim line, ESBMC's own expression syntax, which no other Vereda check
+prints.
 
 ## Gating
 
@@ -32,9 +34,7 @@ instruments the module before any pass, as it does for divisors:
 `checkPointerRelations` puts `__vereda_check_same_object(p, q)` before each
 relational `icmp` on two pointers. The function is declared as the dereference
 check is (nounwind, inaccessible memory only, capturing nothing), so the passes
-keep the call but do not treat the pointers as escaping. The call carries
-`vereda.expr` metadata with `SAME-OBJECT(p, q)` when both operands are loads
-of locals a declare record names, which is all ESBMC's imported tests need.
+keep the call but do not treat the pointers as escaping.
 
 Rejected: checking at the encoder's `icmp` (the comparison may be gone or
 turned into an equality), and checking `ptrtoint` comparisons (a program may
@@ -72,7 +72,6 @@ after a written `\b`, and now does; no other imported test changes with it.
 Eleven imported tests run with `--ub-pointer-relation-check=false` now, as
 their test.desc asks.
 
-Remaining gaps: the `SAME-OBJECT` line is printed only for two named locals
-(ESBMC also prints `&x`, `p + 1` and member expressions); the `[INFO] Checks`
+Remaining gap: the `[INFO] Checks`
 line lists `pointer-relation` for IR not compiled by clang, where the check is
 not made.

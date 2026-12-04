@@ -286,12 +286,13 @@ def header(origin, mode, args, expected, test_dir, builtins):
 
 
 # Output only ESBMC prints, which no Vereda run can match: its formula
-# statistics, its summary with a passed or unknown count (Vereda has no
-# unknown verdict for a property), and its wording for a failed
-# assert(), 'assertion <condition>' or a bare 'assertion' (Vereda names the
-# check function, as in __assert_fail; 'unwinding assertion loop N' is common
-# to both), also after a written word boundary (\bassertion).
-ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|properties failed.*, .*(?:passed|unknown)"
+# statistics, its SAME-OBJECT(p, q) claim lines, its summary with a passed
+# or unknown count (Vereda has no unknown verdict for a property), and its
+# wording for a failed assert(), 'assertion <condition>' or a bare
+# 'assertion' (Vereda names the check function, as in __assert_fail;
+# 'unwinding assertion loop N' is common to both), also after a written
+# word boundary (\bassertion).
+ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|SAME-OBJECT|properties failed.*, .*(?:passed|unknown)"
                           r"|(?<!unwinding)(?<!unwinding )(?<!unwinding\\s)(?<!unwinding\\s\+)"
                           r"(?:\b|(?<=\\b))assertion(?:(?: |\\s)(?!loop)|\$?$)")
 # ESBMC's own log lines, warnings and CWE tags, on the unescaped expectation:
