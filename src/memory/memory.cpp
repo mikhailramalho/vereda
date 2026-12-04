@@ -2297,10 +2297,17 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   // call holds one, so that a later call reaches them again.
   Term prov = t.bv(IntProvenance, ObjBits);
   std::string id = std::to_string(fresh++);
-  for (const auto &[x, where] : held)
-    prov = t.ite(t.land(where, t.symbol("havoc_provenance#" + id + "." + std::to_string(x),
-                                        s.mkBoolSort())),
-                 t.bv(x, ObjBits), prov);
+  // One selector gives the same values as independent Boolean choices:
+  // each held object where available, or integer provenance via tag zero.
+  // Keeping the guarded ID arms preserves private targets for candidates().
+  if (!held.empty()) {
+    unsigned width = std::max(1u, llvm::Log2_64_Ceil(held.size() + 1));
+    Term pick = t.symbol("havoc_provenance#" + id, s.mkBVSort(width));
+    uint64_t tag = 0;
+    for (const auto &[x, where] : held)
+      prov = t.ite(t.land(where, t.eq(pick, t.bv(++tag, width))),
+                   t.bv(x, ObjBits), prov);
+  }
   for (size_t i = 0; i < ps.size(); ++i) {
     if (i < written.size())
       havocWith(st, ps[i], std::nullopt, prov, false);
