@@ -32,10 +32,10 @@ struct Verdict {
 // Incremental mode: asks one solver about each check under its own assumption,
 // assertions before unwinding assertions. Calls violated on each satisfiable
 // one while its model is available, and stops there unless all is set.
-// With skipUnwindModel, an unwinding check that folds to true fails without a solver call,
-// as in decideNonIncremental.
+// In incremental BMC, split eligible safety queries and skip the solver call
+// for an unwinding check that already folds to true.
 // violated gets one Model per solver answer, shared by every check that answer violates.
-Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
+Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                llvm::function_ref<void(const checks::Check &, Model &)> violated);
 
 // Non-incremental mode: asserts each phase's disjunction directly and calls

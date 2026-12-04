@@ -308,6 +308,9 @@ public:
   // Two sufficient clauses whose disjunction is cond == holds. Only small
   // Boolean connectives are split; forced single-arm choices stay opaque.
   bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
+  // For a failed test after a multi-way join, return its common condition
+  // and the incoming paths. An empty result keeps the original query.
+  Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;
   // Whether e has at most cap distinct nodes, leaves included.
   bool within(const Ref &e, unsigned cap) const;
 
