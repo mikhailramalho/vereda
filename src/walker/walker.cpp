@@ -97,6 +97,7 @@ struct Return {
 };
 
 struct Frame {
+  SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
   DenseMap<const BasicBlock *, SmallVector<Arrival, 2>> arrivals;
   SmallVector<Return, 2> returns;
   // The iteration being walked of each loop being unrolled.
@@ -176,6 +177,7 @@ struct PendingCall {
   Term guard;
   memory::State st;
   CallState context;
+  SmallVector<Term, 4> locals;
 };
 
 // A pointer the counterexample names (witness/counterexample.cpp).
@@ -391,6 +393,7 @@ private:
         callStack.push_back({std::move(frame), std::move(pc.context), curStop});
         curStop = nullptr;
         frame = Frame();
+        frame.locals = std::move(pc.locals);
         frame.arrivals[&pc.callee->getEntryBlock()].push_back(
             {pc.guard, {}, std::move(pc.st), enc.facts});
         stack.push_back(pc.callee);
@@ -1890,7 +1893,7 @@ private:
         mem.setContext(guard); // the callee's blocks set their own
       }
       else {
-        if (!memoryAccess(inst, guard, st))
+        if (!memoryAccess(frame, inst, guard, st))
           enc.encode(inst);
         if (t.isFalse(guard))
           break;
@@ -2001,8 +2004,14 @@ private:
         arrive(frame, bb, succ, t.land(guard, to), st, to);
     } else if (auto *ret = dyn_cast<ReturnInst>(&term)) {
       Value *v = ret->getReturnValue();
+      memory::State returned = st;
+      // An automatic object ends with its invocation even when the IR has
+      // no lifetime markers. Keep object identities, since recursive calls
+      // and renewed loop locals rebind the same alloca instruction.
+      for (Term p : frame.locals)
+        mem.setLive(returned, p, false);
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
-                               st, enc.facts});
+                               std::move(returned), enc.facts});
       if (stack.size() == 1) // the entry function's return ends the program
         leaks(term, guard, st);
     } else if (isa<UnreachableInst>(term)) {
@@ -2128,7 +2137,7 @@ private:
         // pointers into the old one stay expired.
         if (start && a->isStaticAlloca() && !t.isFalse(mem.expired(st, p, locals)) &&
             renews(cast<IntrinsicInst>(c), *a))
-          newLocal(*a, t.bv(a->getDataLayout().getTypeAllocSize(a->getAllocatedType()),
+          newLocal(frame, *a, t.bv(a->getDataLayout().getTypeAllocSize(a->getAllocatedType()),
                             mem.pointerBits()),
                    guard, st);
         else
@@ -2729,6 +2738,7 @@ private:
     SmallVector<Shadow, 4> passed;
     for (Value *arg : c.args())
       passed.push_back(shadows.lookup(arg));
+    SmallVector<Term, 4> locals;
     const DataLayout &dl = mem.layout();
     for (Argument &arg : callee.args()) {
       unsigned i = arg.getArgNo();
@@ -2743,6 +2753,8 @@ private:
           align = std::max(align, a->value());
         Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg));
         mem.copy(st, copy, val, size);
+        if (accessChecked() && provenanceCaptured(&arg))
+          locals.push_back(copy);
         val = copy;
       }
       enc.bind(&arg, val);
@@ -2760,7 +2772,7 @@ private:
     context.mem = st;
     if (t.isFalse(guard))
       return leave(Frame(), context, st);
-    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context)};
+    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context), std::move(locals)};
     return {};
   }
 
@@ -3236,7 +3248,7 @@ private:
   // instruction.
   // A new object of size bytes for local a, which exists where guard holds,
   // bound to a.
-  void newLocal(AllocaInst &a, Term size, Term guard, memory::State &st) {
+  void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
     Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
     if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
       mem.setScalar(p);
@@ -3247,6 +3259,8 @@ private:
     if (opts.uninitCheck)
       mem.markUninitialised(st, p);
     enc.bind(&a, p);
+    if (accessChecked() && mortal(a))
+      frame.locals.push_back(p);
   }
 
   // Whether lifetime.start s of a mortal local a starts a's next life as a
@@ -3269,7 +3283,7 @@ private:
     return it->second = true;
   }
 
-  bool memoryAccess(Instruction &inst, Term &guard, memory::State &st) {
+  bool memoryAccess(Frame &frame, Instruction &inst, Term &guard, memory::State &st) {
     if (auto *a = dyn_cast<AllocaInst>(&inst)) {
       const DataLayout &dl = a->getDataLayout();
       unsigned bits = mem.pointerBits();
@@ -3299,7 +3313,7 @@ private:
       }
       Term size = zeroSize ? t.bv(0, bits)
                            : t.mul(enc.resize(count, bits, false), t.bv(elemSize, bits));
-      newLocal(*a, size, guard, st);
+      newLocal(frame, *a, size, guard, st);
       return true;
     }
     auto checkInitRead = [&](Term p, Value *ptr, Type *ty) {
