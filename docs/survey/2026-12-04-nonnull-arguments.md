@@ -19,8 +19,12 @@ models retain the existing attribute-stripping behavior; explicit source
 attributes still receive Clang's checks.
 
 The walker records a NullDereference property at the call's source location,
-with UBSan's diagnostic wording, and continues the path. Diagnostic runtime
-descriptors are discarded before object layout.
+with UBSan's diagnostic wording. A definite failure ends its path in single-
+property mode; symbolic raw preconditions and multi-property checks continue.
+Disabled or filtered checks make no assumptions and do not prune. Diagnostic
+runtime descriptors are discarded before object layout. The final policy and
+CI regression investigation are recorded in
+[the failure-path follow-up](2026-12-04-nonnull-failure-paths.md).
 
 C2y's null-plus-zero memory policy remains in force. Redundant sanitizer
 handlers for the existing length-checked memory operations are removed only
@@ -44,8 +48,9 @@ through that pointer. An unchecked fopen result can therefore expose a real
 failure path when passed to fputs. The nullable pathname of freopen remains
 accepted.
 
-The final full own suite completed 1,561 selections with no failures and one
-existing KNOWNBUG skipped. The imported sample selected 934 tests (444 passed,
+The original pre-CI own suite completed 1,561 selections with no failures and
+one existing KNOWNBUG skipped. The imported sample selected 934 tests (444
+passed,
 490 skipped), with no failures or recorded verdict changes. The check adds no
 assumptions in unreach-call or no-overflow mode; regressions reach reach_error
 and signed overflow after the null call respectively. Both last-occurrence
@@ -54,7 +59,12 @@ contracts, source location, and user definitions are covered. Freed-but-
 nonnull unused atoi/strlen calls retain model-read coverage independently of
 the new source preconditions.
 
-## Measurements
+## Original pre-CI measurements
+
+The following screen predates CI's framebuffer regression. Its neutral
+results did not cover that affected case and are not the final validation.
+See [the failure-path follow-up](2026-12-04-nonnull-failure-paths.md) for the
+completed investigation, final correctness gates and 19 paired measurements.
 
 Both builds used RelWithDebInfo, LLVM 23.1.6, camada 0.27 and mimalloc 3.7.0,
 with dependencies downloaded or supplied to CMake. Builds and suites used CPUs
@@ -66,8 +76,9 @@ The first 17 guardrails use SV-Benchmarks revision
 f3feef51a07ffe7c6ef58f3da3b7fe041af4fd25, their YAML data models, and unreach-
 call with incremental BMC. The eighteenth is the requested
 uthash_SFH_test9-2.i command with --unlimited-k-steps, default checks and host
-width. Every run has a 200-second wall cap and a 6 GB address-space cap. All
-18 verdicts matched, and every run finished within its cap. The source
+width. Every run has a 200-second wall cap and a 6 GB address-space cap. In
+that original screen, all 18 verdicts matched, and every run finished within its
+cap. The source
 preconditions are filtered out on the 17 unreach-call tasks.
 
 Original paired CPU and peak process RSS measurements follow. Short task
@@ -119,6 +130,6 @@ verdicts remain unchanged.
 These small wall-time differences do not establish a speed change. Median RSS
 increases on these affected cases were 0.44-1.40%.
 
-Final review shares each of the seven source cases between ILP32 and
+Original review shares each of the seven source cases between ILP32 and
 LP64 RUN configurations. All fourteen configurations pass after folding
 the identical source twins; implementation code is unchanged.
