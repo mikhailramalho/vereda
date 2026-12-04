@@ -230,6 +230,31 @@ bool Terms::alternatives(const Ref &cond, bool holds, Ref &a, Ref &b) {
   return true;
 }
 
+Ref Terms::joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const {
+  const Node *n = node(e);
+  if (!n || n->op != Op::And)
+    return {};
+  const Node *join = node(n->a), *test = node(n->b);
+  if (!join || join->op != Op::Or || !test || test->op != Op::Not)
+    return {};
+  const Node *success = node(test->a);
+  if (!success || success->op != Op::Or)
+    return {};
+  paths.push_back(n->a);
+  for (unsigned i = 0; i < paths.size();) {
+    const Node *part = node(paths[i]);
+    if (!part || part->op != Op::Or) {
+      ++i;
+      continue;
+    }
+    if (paths.size() == 16)
+      return {};
+    paths[i] = part->a;
+    paths.push_back(part->b);
+  }
+  return paths.size() >= 4 ? n->b : Ref();
+}
+
 bool Terms::within(const Ref &e, unsigned cap) const {
   llvm::SmallVector<Ref, 16> work{e};
   llvm::DenseSet<const void *> seen;

@@ -164,6 +164,36 @@ int main() {
     assert(reported == 2);
   }
 
+  // A failed postcondition applies to every incoming path. A satisfying
+  // path must leave a model of the original claim, including that condition.
+  for (unsigned n : {3u, 4u, 16u, 17u}) {
+    for (bool sat : {false, true}) {
+      Counting::calls = 0;
+      camada::SMTSolverRef s{new Counting()};
+      encode::Terms t{*s};
+      auto x = t.symbol("x", s->mkBVSort(8)), y = t.symbol("y", s->mkBVSort(8));
+      auto path = [&](unsigned i) { return t.eq(x, t.bv(i, 8)); };
+      auto paths = path(0);
+      for (unsigned i = 1; i < n; ++i)
+        paths = t.lor(paths, path(i));
+      auto failed = t.lnot(t.lor(t.eq(x, y), t.eq(y, t.bv(255, 8))));
+      auto claim = t.land(paths, failed);
+      t.addConstraint(path(n - 1));
+      t.addConstraint(t.eq(y, t.bv(sat ? 254 : 255, 8)));
+      checks::Checks checks{{checks::Property::Assertion, {}, "", "", 0, claim}};
+      bool reported = false;
+      auto v = solver::decide(t, checks, false, true, [&](const auto &, solver::Model &) {
+        auto value = s->getBool(t.solverTerm(claim));
+        assert(value && value.value());
+        reported = true;
+      });
+      assert(reported == sat);
+      assert(v.status[0] == (sat ? Status::Fails : Status::Holds));
+      if (!sat)
+        assert(Counting::calls == (n >= 4 && n <= 16 ? n : 1));
+    }
+  }
+
   // Non-incremental single-property solving narrows to the lowest failing
   // group by binary search, keeping solver push depth at most 1 and preserving
   // a satisfying model for the reported check.

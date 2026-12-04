@@ -73,6 +73,30 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
   return s.mkOr(disjunction(s, exprs.take_front(mid)), disjunction(s, exprs.drop_front(mid)));
 }
 
+// Solve each incoming path with the same failed postcondition. A model of
+// any part violates the original claim; all parts must be UNSAT to prove it.
+static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &claim,
+                                       const camada::SMTExprRef &expr, bool split) {
+  auto &s = t.solver();
+  SmallVector<encode::Term, 16> paths;
+  if (split)
+    if (encode::Term failed = t.joinedFailure(claim, paths)) {
+      for (const auto &path : paths) {
+        auto r = encode::checked(s, s.checkSatAssuming({t.solverTerm(t.land(path, failed))}));
+        if (r == camada::CheckResult::SAT)
+          return r;
+        if (r == camada::CheckResult::UNKNOWN)
+          return encode::checked(s, s.checkSatAssuming({expr}));
+      }
+      // A resumed bound may ask the same unsplit claim. The union is now
+      // proved false under the current solver constraints; remember that
+      // consequence for the lifetime of this solver instance.
+      s.addConstraint(s.mkNot(expr));
+      return camada::CheckResult::UNSAT;
+    }
+  return encode::checked(s, s.checkSatAssuming({expr}));
+}
+
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool skipUnwindModel,
                function_ref<void(const checks::Check &, Model &)> violated) {
   camada::SMTSolver &s = t.solver();
@@ -135,7 +159,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool sk
 
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
-        switch (encode::checked(s, s.checkSatAssuming({g.expr}))) {
+        switch (checkJoined(t, checks[g.indices[0]].violated, g.expr, skipUnwindModel && !unwinding)) {
         case camada::CheckResult::SAT: {
           if (!all) {
             reportFirst(g.indices[0]);
