@@ -551,6 +551,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   }
   // How many low bits of e, a sum or product, are known to be zero.
   unsigned zeros(const Ref &e);
+  // Bits needed for every unsigned value of e, using only global ranges
+  // and structural zero extensions. Zero needs no bits.
+  unsigned unsignedBits(const Ref &e);
   // zeros' results for sums and products, kept as ranges are.
   llvm::DenseMap<const void *, unsigned> zeroBits;
   llvm::DenseMap<const void *, std::pair<Ref, uint64_t>> bounds;

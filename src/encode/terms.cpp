@@ -839,6 +839,30 @@ bool Terms::sumChoice(const Ref &e, Ref &c, Ref &x, Ref &y, unsigned depth) {
   return false;
 }
 
+unsigned Terms::unsignedBits(const Ref &root) {
+  Ref e = root;
+  for (;;) {
+    if (const APInt *c = constant(e))
+      return c->getActiveBits();
+    const Node *n = node(e);
+    if (n && n->op == Op::ZExt) {
+      e = n->a;
+      continue;
+    }
+    if (n && n->op == Op::Concat)
+      if (const APInt *hi = constant(n->a)) {
+        if (!hi->isZero())
+          return n->b.width() + hi->getActiveBits();
+        e = n->b;
+        continue;
+      }
+    // Peel structural zero high bits before populating the range cache.
+    if (auto r = range(e))
+      return std::bit_width(r->hi);
+    return e.width();
+  }
+}
+
 Ref Terms::mul(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -848,6 +872,13 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
+    // A product needs the sum of its operands' unsigned widths. Keep the
+    // constant regrouping shapes used by division and remainder folds.
+    if (!ca && !cb) {
+      uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
+      if (k < a.width())
+        return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+    }
     if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
       return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
   }
@@ -890,6 +921,16 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::UDiv ? constant(n->b) : nullptr;
     if (!cb || cb->isZero() || !c1 || c1->isZero()) {
+      if (!cb) {
+        unsigned k = std::max(1u, std::max(unsignedBits(a), unsignedBits(b)));
+        if (k < a.width()) {
+          Ref result = zext(udiv(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+          // SMT division by zero is all ones at the original width.
+          auto divisor = range(b);
+          return divisor && divisor->lo ? result
+              : ite(eq(b, bv(0, b.width())), bv(APInt::getAllOnes(a.width())), result);
+        }
+      }
       // x / 2^k is x >> k (#708).
       if (cb && cb->isPowerOf2())
         return lshr(a, bv(cb->logBase2(), a.width()));
@@ -939,6 +980,12 @@ Ref Terms::urem(const Ref &a0, const Ref &b0) {
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::URem ? constant(n->b) : nullptr;
     if (!cb || cb->isZero() || !c1 || c1->isZero() || !c1->urem(*cb).isZero()) {
+      if (!cb) {
+        unsigned k = std::max(1u, std::max(unsignedBits(a), unsignedBits(b)));
+        if (k < a.width())
+          // Remainder by zero returns a, which already fits in k bits.
+          return zext(urem(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+      }
       // x % 2^k is the low k bits of x, zero-extended (#708).
       if (cb && cb->isPowerOf2()) {
         unsigned k = cb->logBase2();
