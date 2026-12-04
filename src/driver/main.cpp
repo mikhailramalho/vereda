@@ -24,9 +24,14 @@
 #include <cstdlib>
 #include <new>
 #include <cerrno>
+#include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <set>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #ifdef VEREDA_MIMALLOC
 #include <mimalloc.h>
@@ -237,7 +242,18 @@ static const int ErrorExit = 6;
 
 [[noreturn]] static void outOfMemory() {
   outs().flush();
-  std::fputs("vereda: out of memory\n", stderr);
+  // The new-handler may run with no memory left for std::string or stdio's
+  // buffers, so the report, with the process's own peak, is formatted on the
+  // stack and written to stderr, leaving stdout dumps untouched.
+  char report[96] = "vereda: out of memory\n";
+  char *end = report + std::strlen(report);
+  rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+    end = std::copy_n("[INFO] Peak memory: ", 20, end);
+    end = std::to_chars(end, std::end(report) - 4, usage.ru_maxrss / 1024).ptr; // KB on Linux
+    end = std::copy_n(" MB\n", 4, end);
+  }
+  (void)!::write(STDERR_FILENO, report, end - report);
   std::_Exit(ErrorExit);
 }
 
@@ -256,6 +272,14 @@ static int unknown(const Twine &reason) {
 // usual, so that its leak check still runs, and so does a run whose standard
 // output failed, for outs()'s destructor to report it.
 static int finish(int code) {
+  // Also cover runs that stop before walking. ASan returns through main after
+  // an inner finish(), so emit the total only once. Keep stdout-only dumps
+  // parseable as LLVM IR or SMT-LIB.
+  static bool reported = false;
+  if (!reported && !((dumpIROnly || dumpSMTOnly) && dumpDir.empty())) {
+    info() << "Peak memory: " << vereda::util::peakMemory() << "\n";
+    reported = true;
+  }
   outs().flush();
   errs().flush();
   if (!LLVM_ADDRESS_SANITIZER_BUILD && !outs().has_error()) {
@@ -903,10 +927,10 @@ int main(int argc, char **argv) {
   }, nullptr);
 #endif
   try {
-    return run(argc, argv);
+    return finish(run(argc, argv));
   } catch (const std::bad_alloc &) {
     outOfMemory();
   } catch (const vereda::Unsupported &e) { // a solver abort (solver::throwOnAbort)
-    return unknown(e.what());
+    return finish(unknown(e.what()));
   }
 }
