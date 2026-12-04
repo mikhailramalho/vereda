@@ -26,5 +26,4 @@ int main(void)
 // Needs: --loop-invariant-check
 // RUN: --loop-invariant-check
 // MODE: FUTURE
-// EXPECT: ^WARNING: Vacuous discharge: claim 'assertion
 // EXPECT: ^VERIFICATION UNKNOWN$

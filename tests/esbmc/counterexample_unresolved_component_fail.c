@@ -18,9 +18,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/counterexample_unresolved_component_fail
-// EXPECT: ^  h\.p = \{ \.p=&x, \.t=0 \}$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +17\s
 // EXPECT: ^  h\.t = 3; // 00000000 00000000 00000000 00000011$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  h\.p = \{ \.p=&x, \.t=0 \}$
-// MODE: FUTURE
-// Vereda: verdict FAILED

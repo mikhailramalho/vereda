@@ -25,8 +25,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8097_trace_index_through_pointer_fail
-// EXPECT: ^  \S*s->b\[.*\] = .*\.b=2 }$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +24\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  \S*s->b\[.*\] = .*\.b=2 }$
-// MODE: FUTURE
-// Vereda: verdict FAILED

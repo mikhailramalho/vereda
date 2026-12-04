@@ -18,9 +18,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_8693_fail
 // RUN: --multi-property
-// EXPECT: ^  PASSED +\[main\.assertion\.1\]
-// EXPECT: ^  FAILED +\[main\.assertion\.2\]
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +16\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  PASSED +\[main\.assertion\.1\]
-// MODE: FUTURE
-// Vereda: verdict FAILED

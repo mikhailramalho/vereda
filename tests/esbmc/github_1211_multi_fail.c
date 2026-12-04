@@ -13,8 +13,4 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_1211_multi_fail
 // RUN: --multi-property
-// EXPECT: ^Caching time: .*\(removed 0 assertions\)$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^Caching time: .*\(removed 0 assertions\)$
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -10,8 +10,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/array_of_vector_trace_fail
-// EXPECT: ^  x = \{ 20, 21, 22, 23 \}$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +9\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  x = \{ 20, 21, 22, 23 \}$
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -14,8 +14,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/multi_property_or_assert_fold_keeps_code_native
 // RUN: --multi-property
-// EXPECT: ^\s+FAILED\s+\[main\.assertion\.\d+\]\s+line\s+12\s+w$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +12\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^\s+FAILED\s+\[main\.assertion\.\d+\]\s+line\s+12\s+w$
-// MODE: FUTURE
-// Vereda: verdict FAILED

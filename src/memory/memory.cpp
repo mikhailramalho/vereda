@@ -20,6 +20,10 @@ namespace vereda::memory {
 
 static const unsigned ObjBits = 32;
 static const int64_t IntProvenance = -1; // a byte that holds no pointer
+// A byte nothing wrote. Read from a heap or stack object, a pointer made of
+// it points into this pseudo-object unless it is null: dereferencing it is
+// undefined (Memory::garbage). Elsewhere it reads as an integer's.
+static const int64_t GarbageProvenance = -2;
 
 static unsigned storeBits(const DataLayout &dl, Type *ty) {
   return 8 * dl.getTypeStoreSize(ty).getFixedValue();
@@ -84,6 +88,11 @@ Term Memory::base(Term obj) {
   Term c, x, y;
   if (t.split(obj, c, x, y))
     return t.ite(c, base(x), base(y));
+  // A pointer of bytes nothing wrote has its bits for an address, as one
+  // made from an integer (object 0) has: they may hold any object's.
+  Term garbage = t.bv(GarbageProvenance, ObjBits);
+  if (obj == garbage)
+    return objects[0].base;
   if (const APInt *id = t.constant(obj); id && id->ult(objects.size())) {
     uint64_t idx = id->getZExtValue();
     ensureLayout(idx);
@@ -97,6 +106,8 @@ Term Memory::base(Term obj) {
     for (unsigned id = 0; id < objects.size(); ++id)
       if (id == 0 || objects[id].exposed)
         t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), objects[id].base));
+    if (trackGarbage)
+      t.addConstraint(t.eq(t.select(bases, garbage), objects[0].base));
   }
   return t.select(bases, obj);
 }
@@ -396,14 +407,17 @@ Term Memory::isNull(Term p) {
 
 Term Memory::equal(Term p, Term q) {
   // Null is equal by both measures: no allocated object holds address 0, and
-  // an outside pointer in object 0 has nonzero offset (address != 0).
+  // an outside pointer in object 0 has nonzero offset (address != 0). One of
+  // bytes nothing wrote is compared by address too.
   Term z = null();
   if (p == z)
     return isNull(q);
   if (q == z)
     return isNull(p);
   auto out = [&](Term x) {
-    return t.land(t.eq(object(x), t.bv(0, ObjBits)), t.lnot(t.eq(offset(x), t.bv(0, ptrBits))));
+    Term o = object(x),
+         r = t.land(t.eq(o, t.bv(0, ObjBits)), t.lnot(t.eq(offset(x), t.bv(0, ptrBits))));
+    return trackGarbage ? t.lor(r, t.eq(o, t.bv(GarbageProvenance, ObjBits))) : r;
   };
   Term outside = t.lor(out(p), out(q));
   if (t.isFalse(outside))
@@ -609,6 +623,47 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
   return r;
 }
 
+Term Memory::garbage(Term p) {
+  if (!trackGarbage)
+    return t.boolean(false);
+  // Through every choice, also one under a pointer's object bits (atoi's
+  // p + 1 past a sign), down to constants and loaded objects; an unknown
+  // leaf may be garbage. A worklist, as isNullMemo: the choices can chain
+  // once per loop iteration, too deep to recurse through (#852).
+  Term id = t.bv(GarbageProvenance, ObjBits), root = object(p);
+  DenseMap<const void *, Term> memo;
+  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
+  while (!work.empty()) {
+    auto [o, ready] = work.pop_back_val();
+    if (memo.contains(o.id()))
+      continue;
+    if (t.constant(o)) {
+      memo[o.id()] = t.boolean(o == id);
+      continue;
+    }
+    if (auto it = garbageOf.find(o.id()); it != garbageOf.end()) {
+      memo[o.id()] = it->second.second;
+      continue;
+    }
+    Term c, x, y;
+    if (!t.projectedChoice(o, c, x, y)) {
+      memo[o.id()] = t.eq(o, id);
+      continue;
+    }
+    if (!ready) {
+      work.push_back({o, true});
+      if (!memo.contains(y.id()))
+        work.push_back({y, false});
+      if (!memo.contains(x.id()))
+        work.push_back({x, false});
+      continue;
+    }
+    Term r = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+    memo[o.id()] = r;
+  }
+  return memo.lookup(root.id());
+}
+
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   Term obj = object(p), real = t.boolean(false);
   heap = scalar = true;
@@ -789,6 +844,13 @@ void Memory::markInitialisedObject(State &st, uint64_t o) {
   st.knownInit.eraseObject(o);
   st.initFlushed.eraseObject(o);
   st.objInit.set({o, 0}, t.boolean(true));
+}
+
+void Memory::markGarbage(State &st, Term p) {
+  std::optional<Key> k = key(p);
+  if (trackGarbage && k && !st.separate.find({k->first, 0}))
+    st.separate.set({k->first, 0},
+                    {st.data, t.constArray(pointerSort(), t.bv(GarbageProvenance, ObjBits))});
 }
 
 void Memory::markUninitialised(State &st, Term p) {
@@ -1248,6 +1310,15 @@ Term Memory::index(uint64_t object, Term at) {
   return owned.count(object) ? t.extract(offset(at), ptrBits - 1, shifts.lookup(object)) : at;
 }
 
+// Whether bytes nothing wrote of object o are garbage: those of a stack or
+// heap object, or of a field partition of one. A static object's read as an
+// integer's, as argv's entries past the modelled ones.
+bool Memory::mayHoldGarbage(uint64_t o) const {
+  if (auto it = fieldOwners.find(o); it != fieldOwners.end())
+    o = it->second;
+  return trackGarbage && objects[o].kind != Kind::Static;
+}
+
 void Memory::own(State &st, Term p, unsigned bits) {
   std::optional<Key> k = key(p);
   if (!k || k->first == 0)
@@ -1258,9 +1329,11 @@ void Memory::own(State &st, Term p, unsigned bits) {
     shifts[o] = shift;
   SMTSortRef offsets = s.mkBVSort(ptrBits - shift);
   std::string n = std::to_string(o) + "#" + std::to_string(fresh++);
-  Term prov = t.bv(IntProvenance, ObjBits);
   State::Cell initial{t.symbol("object#" + n, s.mkArraySort(offsets, s.mkBVSort(bits))),
-                      shift ? prov : t.constArray(offsets, prov)};
+                      shift ? t.bv(IntProvenance, ObjBits)
+                            : t.constArray(offsets, t.bv(mayHoldGarbage(o) ? GarbageProvenance
+                                                                           : IntProvenance,
+                                                         ObjBits))};
   owned[o] = initial;
   st.separate.set({o, 0}, initial);
 }
@@ -1278,9 +1351,9 @@ void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Fie
     if (sizes)
       t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), size));
     Term at = ptr(t.bv(id, ObjBits), t.bv(0, ptrBits));
+    fieldOwners[id] = root;
     own(st, at, field.pointer ? 8 : 8 * field.bytes);
     storage.fields.push_back({field, id});
-    fieldOwners[id] = root;
   }
   fieldStorage[root] = std::move(storage);
 }
@@ -1663,10 +1736,12 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     r.dead = t.ite(c, a0.dead, b0.dead);
     return r;
   }
-  // An object whose bytes would become a choice between two values that
-  // multiply or divide goes to the arrays on both sides instead. There the
-  // solver bit-blasts a stored value only where a read needs it; as a choice,
-  // all of them up front (RERS Problem14 ran out of memory). So does one
+  // Arithmetic-bearing byte choices normally go to the arrays on both
+  // sides: the solver bit-blasts a stored value only where a read needs it,
+  // rather than all values up front (RERS Problem14 ran out of memory).
+  // Constant-arm choices may stay when their arithmetic is only strides in
+  // shared guards. A new complex value choice flushes at the next join,
+  // unless folding reduces it back to a choice of constants. So does one
   // with more than MaxChoices bytes that differ, counted before any byte is
   // read: reading many bytes from a side that flushed the object walks the
   // flush's stores for each, and a choice per byte of a large object copied
@@ -1688,7 +1763,15 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     if (moved.count(k.first))
       continue;
     State::Cell xa = x ? *x : readByte(a, ptr(k)), yb = y ? *y : readByte(b, ptr(k));
-    if (xa.data != yb.data && (t.arithmetic(xa.data) || t.arithmetic(yb.data)))
+    auto keep = [&] {
+      bool ax, ay;
+      bool sx = t.guardStrides(xa.data, false, &ax);
+      if (ax && !sx)
+        return false;
+      bool sy = t.guardStrides(yb.data, false, &ay);
+      return !(ax || ay) || (sx && sy && t.guardStrides(c, true));
+    };
+    if (xa.data != yb.data && !keep())
       moved.insert(k.first);
     sides.push_back({k, {xa, yb}});
   }
@@ -1711,27 +1794,39 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   return r;
 }
 
-// Once per term: the choices of a pointer's joins share their sides.
-Term Memory::nonNull(Term p) {
-  llvm::DenseMap<const void *, Term> memo;
-  std::function<Term(Term)> go = [&](Term p) -> Term {
+// Once per term: the choices of a pointer's joins share their sides. A
+// worklist, as isNullMemo: the choices can chain once per loop iteration,
+// too deep to recurse through (#852). A choice is visited first to pick the
+// sides it keeps, then again once they are done.
+Term Memory::nonNull(Term root) {
+  enum Step { New, Both, OnlyX, OnlyY };
+  DenseMap<const void *, Term> memo;
+  SmallVector<std::pair<Term, Step>, 16> work{{root, New}};
+  while (!work.empty()) {
+    auto [p, step] = work.pop_back_val();
+    if (memo.contains(p.id()))
+      continue;
     Term c, x, y;
-    if (!t.choice(p, c, x, y))
-      return p;
-    if (auto it = memo.find(p.id()); it != memo.end())
-      return it->second;
-    Term r;
-    if (t.isTrue(isNull(y)))
-      r = go(x);
-    else if (t.isTrue(isNull(x)))
-      r = go(y);
-    else if (Term a = go(x), b = go(y); a == x && b == y)
-      r = p;
-    else
-      r = t.ite(c, a, b);
-    return memo[p.id()] = r;
-  };
-  return go(p);
+    if (!t.choice(p, c, x, y)) {
+      memo[p.id()] = p;
+      continue;
+    }
+    if (step == New) {
+      step = t.isTrue(isNull(y)) ? OnlyX : t.isTrue(isNull(x)) ? OnlyY : Both;
+      work.push_back({p, step});
+      if (step != OnlyX)
+        work.push_back({y, New});
+      if (step != OnlyY)
+        work.push_back({x, New});
+      continue;
+    }
+    Term a = memo.lookup(x.id()), b = memo.lookup(y.id());
+    memo[p.id()] = step == OnlyX ? a
+                   : step == OnlyY ? b
+                   : a == x && b == y ? p
+                                      : t.ite(c, a, b);
+  }
+  return memo.lookup(root.id());
 }
 
 // Bits in memory order: byte i of the store is bits [8i+7, 8i].
@@ -1851,21 +1946,35 @@ Term Memory::load(State &st, Term p, Type *ty) {
           });
         }
       }
+      // Bytes nothing wrote, of a heap or stack object: a pointer of them
+      // that is not null points to no object. Elsewhere they are an integer's.
+      // Its address is its bits (base), so ptr(obj, bits - base(obj)) below
+      // is that pointer.
+      Term garbageId = t.bv(GarbageProvenance, ObjBits),
+           wild = trackGarbage ? t.eq(obj, garbageId) : t.boolean(false), tame = wild;
+      if (!t.isFalse(wild)) {
+        Term own = t.boolean(false), at = object(p);
+        for (uint64_t o : candidates(p))
+          if (o && o < objects.size() && mayHoldGarbage(o))
+            own = t.lor(own, t.eq(at, t.bv(o, ObjBits)));
+        wild = t.land(wild, t.land(own, t.lnot(t.eq(bits, t.bv(0, ptrBits)))));
+        tame = t.land(tame, t.lnot(wild));
+      }
       // Bytes of an integer, among them a pointer made from one (see store),
       // which an object allocated since may now cover: the address is
       // converted now, as a fresh conversion would be (#75).
-      Term isInt = t.eq(obj, t.bv(IntProvenance, ObjBits));
-      if (t.isTrue(isInt))
-        return fromAddress(bits);
-      Term r = t.isFalse(isInt)
-                   ? ptr(obj, t.sub(bits, base(obj)))
-                   : t.ite(isInt, fromAddress(bits), ptr(obj, t.sub(bits, base(obj))));
+      Term isInt = t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), tame);
+      Term r = t.isTrue(isInt)  ? fromAddress(bits)
+               : t.isFalse(isInt) ? ptr(obj, t.sub(bits, base(obj)))
+                                  : t.ite(isInt, fromAddress(bits), ptr(obj, t.sub(bits, base(obj))));
       // r == null() iff bits == 0 and (isInt || obj == 0): avoids both
       // fromAddress(bits) and select(bases, obj), while still distinguishing
       // a wild out-of-bounds pointer (obj != 0, bits == 0) from null.
-      if (!t.constant(r) && !nullEq.count(r.id()))
+      if (!t.isTrue(isInt) && !t.constant(r) && !nullEq.count(r.id()))
         nullEq[r.id()] = {r, t.land(t.eq(bits, t.bv(0, ptrBits)),
                                     t.lor(isInt, t.eq(obj, t.bv(0, ObjBits))))};
+      if (Term o = object(r); trackGarbage && !t.constant(o))
+        garbageOf.try_emplace(o.id(), o, wild);
       return r;
     }
     if (ty->isIntegerTy(1))
@@ -2327,10 +2436,18 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   // call holds one, so that a later call reaches them again.
   Term prov = t.bv(IntProvenance, ObjBits);
   std::string id = std::to_string(fresh++);
-  for (const auto &[x, where] : held)
-    prov = t.ite(t.land(where, t.symbol("havoc_provenance#" + id + "." + std::to_string(x),
-                                        s.mkBoolSort())),
-                 t.bv(x, ObjBits), prov);
+  // One selector gives the same values as independent Boolean choices:
+  // each held object where available. Zero, unused codes and choices whose
+  // availability guard is false all fall back to integer provenance.
+  // Keeping the guarded ID arms preserves private targets for candidates().
+  if (!held.empty()) {
+    unsigned width = std::max(1u, llvm::Log2_64_Ceil(held.size() + 1));
+    Term pick = t.symbol("havoc_provenance#" + id, s.mkBVSort(width));
+    uint64_t tag = 0;
+    for (const auto &[x, where] : held)
+      prov = t.ite(t.land(where, t.eq(pick, t.bv(++tag, width))),
+                   t.bv(x, ObjBits), prov);
+  }
   for (size_t i = 0; i < ps.size(); ++i) {
     if (i < written.size())
       havocWith(st, ps[i], std::nullopt, prov, false);
@@ -2515,7 +2632,9 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     // Where a byte of prov points to x, while that stays small: a larger
     // condition costs more to build and solve than the havoc it spares
     // (#505).
-    bool small = exact || t.within(prov, MaxReachCondition);
+    // Selector-code equalities cost one literal, like the old Boolean choices.
+    bool small = exact ||
+                 t.within(prov, MaxReachCondition, encode::Terms::Budget::ComparisonLeaves);
     bool guarded = exact && index && in.size() > 1;
     for (uint64_t o : in) {
       Term lands = guarded ? into(index, o, integers) : t.boolean(true);
@@ -2556,7 +2675,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (!seen.insert(e.id()).second || (dest && source == dest && shared.count(e.id())))
             continue;
           if (Term f = t.filledWith(e)) {
-            if (f == intProv)
+            if (f == intProv || f == t.bv(GarbageProvenance, ObjBits)) // no pointer
               continue;
             if (!dest)
               throw Unsupported("memory whose provenance is not known");

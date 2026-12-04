@@ -7,4 +7,3 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_562_fail
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: assertion

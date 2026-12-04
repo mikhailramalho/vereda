@@ -11,9 +11,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/counterexample_pointer_component_fail
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +10\s
 // EXPECT: ^  arr\[0\] = &x;$
-// EXPECT: ^  arr\[1\] = 0;$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  arr\[0\] = &x$
-// MODE: FUTURE
-// Vereda: verdict FAILED

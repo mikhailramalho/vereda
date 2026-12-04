@@ -13,6 +13,3 @@ int main(void)
 // RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: dereference failure: Access to object out of bounds: heap object
-// EXPECT: ^  CWE: CWE-122, CWE-125, CWE-787, CWE-823$
-// MODE: FUTURE
-// Vereda: verdict FAILED

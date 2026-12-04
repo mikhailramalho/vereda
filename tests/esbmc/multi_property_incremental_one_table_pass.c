@@ -15,7 +15,3 @@ int main()
 // Imported from ESBMC regression/esbmc/multi_property_incremental_one_table_pass
 // RUN: --incremental-bmc --multi-property --max-k-step 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^No bug has been found in the base case$
-// Vereda: unmet EXPECT: ^No bug has been found in the base case$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

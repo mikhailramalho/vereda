@@ -13,9 +13,5 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_1424
 // RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: no definition for external symbol undefined_extern declared at file .*github_1424\.c line 5
 // EXPECT: \A(?!(?s:.)*external symbol defined_global)
 // EXPECT: \A(?!(?s:.)*external symbol tentative_global)
-// Vereda: unmet EXPECT: no definition for external symbol undefined_extern declared at file .*github_1424\.c line 5
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

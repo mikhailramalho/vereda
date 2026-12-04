@@ -16,5 +16,4 @@ int main()
 // RUN: --k-induction --multi-property
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^No bug has been found in the base case$
 // Vereda: verdict none

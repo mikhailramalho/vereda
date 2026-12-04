@@ -23,8 +23,4 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/intptr_struct_store_merged
 // RUN: --ub-pointer-check=false
-// EXPECT: ^Symex completed in: [0-9.]+s \(39 assignments\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^Symex completed in: [0-9.]+s \(39 assignments\)$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

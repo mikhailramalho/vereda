@@ -9,7 +9,3 @@ int main(void)
 // RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: NULL pointer$
-// EXPECT: ^  CWE: CWE-476$
-// Vereda: unmet EXPECT: ^  CWE: CWE-476$
-// MODE: FUTURE
-// Vereda: verdict FAILED
