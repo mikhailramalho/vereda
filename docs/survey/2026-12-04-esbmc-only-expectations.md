@@ -71,11 +71,15 @@ github_10382_fail); ESBMC's incompatible base type and same-object checks
 (github_10891_fail, github_1537); alignment, which Vereda checks only under
 `--ub-alignment-check` while ESBMC does by default (the four github_7707
 tests; with the flag two pass and two fold the check); github_7855, where
-Vereda does not report the dereference of the null container's member at
-line 28; github_8524_null_fail, where Vereda prints `(null)` for a NULL
+Vereda does not report `(void)copy.next->next` at line 28, which reads no
+value (UBSan, like Vereda, stops at the member access through the null
+container at line 35); github_8524_null_fail, where Vereda prints `(null)` for a NULL
 `%s` as glibc does; github_8700_fail, where Vereda reports the overflow at
 line 10 as `__builtin_unreachable`; and
 multi_property_incremental_check_in_skipped_assert_fail, whose bounds
 violation at i == 2 Vereda does not list.
 
 In all, 106 imported tests go from FUTURE to CORE.
+
+Follow-up issues: #352 (alignment on by default), #863 (argv's and envp's
+string lengths), #864 (same-object comparisons), #865 (`_BitInt` overflow).
