@@ -22,7 +22,8 @@ namespace vereda::ir {
 // With alignmentCheck, preserves typed memory alignment checks before InstCombine.
 // With uninitCheck, keeps uninitialised locals in memory for read checking.
 // With derefCheck, preserves a not-null check of each access's pointer
-// before optimisation.
+// before optimisation, and checks arguments declared nonnull (including
+// Clang's recoverable nonnull-attribute checks).
 // With errorLabel, reaching a C label of that name fails a check.
 // The clang sanitizer traps of the kinds in uncheckedSanitizers (as
 // -fsanitize= names them) are left out.

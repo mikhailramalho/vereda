@@ -2369,6 +2369,17 @@ private:
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
+    if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull") {
+      if (!accessChecked())
+        return guard;
+      Term violated = name == "__vereda_check_nonnull"
+                          ? t.land(guard, mem.equal(enc.value(c.getArgOperand(0)), mem.null()))
+                          : guard;
+      if (!t.isFalse(violated))
+        assertion(c, violated, "null pointer passed as argument, which is declared to never be null",
+                  "", nullptr, checks::Property::NullDereference);
+      return guard;
+    }
     if (name == "__vereda_check_divisor" || name == "__vereda_check_count_zero" ||
         name == "__vereda_check_float_cast_overflow") {
       // An uncounted check is no assumption either: it would prune the

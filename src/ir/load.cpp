@@ -1079,6 +1079,111 @@ static void dropSafeChecks(Module &m, StringRef name) {
     check->eraseFromParent();
 }
 
+// C2y permits null for a zero-length memory operation. System headers still
+// declare these arguments nonnull; use our length-aware access checks instead
+// of Clang's stronger header contract. Follow the recovering handler's paths
+// to the guarded call, through any sibling argument checks.
+static bool guardsMemoryOperation(const CallInst &handler) {
+  const BasicBlock *pred = handler.getParent()->getSinglePredecessor();
+  auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
+  auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+  if (!cmp || !cmp->isEquality())
+    return false;
+  const Value *arg =
+      isa<ConstantPointerNull>(cmp->getOperand(1))   ? cmp->getOperand(0)
+      : isa<ConstantPointerNull>(cmp->getOperand(0)) ? cmp->getOperand(1)
+                                                     : nullptr;
+  if (!arg)
+    return false;
+  SmallVector<const BasicBlock *, 4> todo;
+  SmallPtrSet<const BasicBlock *, 8> seen;
+  for (const BasicBlock *next : successors(handler.getParent()))
+    todo.push_back(next);
+  bool found = false;
+  while (!todo.empty()) {
+    const BasicBlock *bb = todo.pop_back_val();
+    if (!seen.insert(bb).second)
+      continue;
+    bool callFound = false;
+    for (const Instruction &i : *bb) {
+      auto *c = dyn_cast<CallBase>(&i);
+      if (!c)
+        continue;
+      const Function *f = c->getCalledFunction();
+      if (f && f->getName() == "__ubsan_handle_nonnull_arg")
+        continue;
+      const DILocation *at = handler.getDebugLoc().get(),
+                       *loc = c->getDebugLoc().get();
+      // Memory intrinsics have a distinct debug atom for the same call.
+      if (!at || !loc || at->getLine() != loc->getLine() ||
+          at->getColumn() != loc->getColumn() ||
+          at->getScope() != loc->getScope() ||
+          at->getInlinedAt() != loc->getInlinedAt() ||
+          none_of(c->args(), [&](const Use &use) { return use.get() == arg; }))
+        return false;
+      bool memory = isa<MemIntrinsic>(c);
+      if (f && f->isDeclaration() && c->arg_size() == 3)
+        memory |= is_contained<StringRef>(
+            {"memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr"},
+            f->getName());
+      if (!memory)
+        return false;
+      found = callFound = true;
+      break;
+    }
+    if (callFound)
+      continue;
+    if (!isa<BranchInst>(bb->getTerminator()))
+      return false;
+    for (const BasicBlock *next : successors(bb))
+      todo.push_back(next);
+  }
+  return found;
+}
+
+// Clang's nonnull-attribute checks retain source declaration contracts that
+// are not represented by LLVM parameter attributes. Raw IR may instead carry
+// nonnull on a declaration or call. Preserve those contracts before stripping
+// UB assumptions, and leave definitions (including later library models) alone.
+static void checkNonnullArguments(Module &m, bool enabled) {
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f))) {
+      auto *c = dyn_cast<CallInst>(&i);
+      Function *callee = c ? c->getCalledFunction() : nullptr;
+      if (!c)
+        continue;
+      if (callee && callee->getName() == "__ubsan_handle_nonnull_arg") {
+        if (!enabled || guardsMemoryOperation(*c))
+          c->eraseFromParent();
+        else
+          // Only the failing branch and its source location are needed. Drop
+          // the runtime diagnostic descriptor before object layout analysis.
+          c->setArgOperand(0, ConstantPointerNull::get(cast<PointerType>(
+                                  c->getArgOperand(0)->getType())));
+        continue;
+      }
+      if (!enabled ||
+          (callee && (!callee->isDeclaration() || callee->isIntrinsic())))
+        continue;
+      for (unsigned n = 0; n < c->arg_size(); ++n) {
+        Value *arg = c->getArgOperand(n);
+        if (!arg->getType()->isPointerTy() ||
+            !c->paramHasAttr(n, Attribute::NonNull))
+          continue;
+        IRBuilder<> b(c);
+        b.SetCurrentDebugLocation(c->getDebugLoc());
+        FunctionCallee check = m.getOrInsertFunction(
+            "__vereda_check_nonnull", b.getVoidTy(), arg->getType());
+        auto *fn = cast<Function>(check.getCallee());
+        fn->setDoesNotThrow();
+        fn->setOnlyAccessesInaccessibleMemory();
+        fn->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(),
+                                                          CaptureInfo::none()));
+        b.CreateCall(check, {arg});
+      }
+    }
+}
+
 // Poison-generating flags, attributes and metadata let LLVM assume no
 // undefined behaviour; the walker must not. Strip them before InstCombine
 // (which would fold checks with them) and after (which may infer them back,
@@ -2764,6 +2869,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                              path + " carries mustprogress; compile with -fno-finite-loops");
 
   pruneUnreachable(*module, entry);
+  checkNonnullArguments(*module, derefCheck);
   stripUBAssumptions(*module);
   dropSanitizerChecks(*module, uncheckedSanitizers);
   recordSanitizers(*module);
