@@ -5,5 +5,5 @@ int main(void) {
     return p[q];
 }
 // Imported from ESBMC regression/esbmc/no_pointer_check_1_fail
-// RUN: --force-malloc-success
+// RUN: --ub-pointer-relation-check=false --force-malloc-success
 // EXPECT: ^VERIFICATION FAILED$

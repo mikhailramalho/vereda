@@ -9,5 +9,3 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc/fam_false_0
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

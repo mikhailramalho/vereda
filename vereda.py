@@ -381,6 +381,7 @@ def main():
     count_zero = False
     float_cast_overflow = False
     alignment = False
+    pointer_check = True
     multi_property = False
     for flag in forwarded:
         name = flag.partition("=")[0]
@@ -390,6 +391,8 @@ def main():
             count_zero = boolean(flag)
         if name == "--ub-float-cast-overflow-check":
             float_cast_overflow = boolean(flag)
+        if name == "--ub-pointer-check":
+            pointer_check = boolean(flag)
         if name == "--ub-alignment-check":
             alignment = boolean(flag)
         if name == "--multi-property":
@@ -411,6 +414,12 @@ def main():
             flags += ["-fsanitize=integer-divide-by-zero",
                       "-fno-sanitize-recover=integer-divide-by-zero",
                       "-fsanitize-debug-trap-reasons=none"]
+
+    if (any(i.endswith((".c", ".i")) for i in inputs) and pointer_check
+            and selected.property in ("all", "valid-memsafety")):
+        # Recoverable checks keep both paths: filtering pointer properties must
+        # not turn the nonnull contract into an assumption.
+        flags += ["-fsanitize=nonnull-attribute", "-fsanitize-recover=nonnull-attribute"]
 
     def run(cmd):
         if args.verbose:
