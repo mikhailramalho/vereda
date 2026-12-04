@@ -220,17 +220,14 @@ def report(stats, top):  # pylint: disable=too-many-locals
 
     print("\n### Where the time went\n")
     print("Total CPU time and, of it, IR preparation, walk and solve. A walk or solve a limit "
-          "stopped counts with its phase when the log shows it starting (logs since #871). "
-          "Other is the front end, compiling, the trace and the stopped steps the log does not "
-          "place.\n")
-    print("| Set | CPU | IR | Walk | Solve | Other | Steps | Symbols (median) |")
-    print("|---|---|---|---|---|---|---|---|")
+          "stopped counts with its phase when the log shows it starting (logs since #871).\n")
+    print("| Set | CPU | IR | Walk | Solve | Steps | Symbols (median) |")
+    print("|---|---|---|---|---|---|---|")
     for name, group in sets:
         total = sum(s.cpu for s in group) or 1e-9
         parts = [sum(s.prep for s in group)] + [
             sum(getattr(s, x) + (max(0.0, s.cpu - s.prep - s.walk - s.solve) if s.cut == x else 0)
                 for s in group) for x in ("walk", "solve")]
-        parts.append(total - sum(parts))
         # The largest share in bold: where the set's time went.
         shares = [f"**{100 * p / total:.0f}%**" if p == max(parts) else f"{100 * p / total:.0f}%"
                   for p in parts]
