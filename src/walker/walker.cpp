@@ -2553,9 +2553,11 @@ private:
     // These are modelled here, so they need no warning.
     if (!scanf && !print) {
       if (name.starts_with("__vereda_unknown_target")) {
-        if (warnedUnknownTarget.insert(&c).second)
+        // In a model, at the program's call to it.
+        const Instruction &at = c.getDebugLoc() || !site ? c : *site;
+        if (warnedUnknownTarget.insert(&at).second)
           util::warning("call through a pointer to no function of the program at " +
-                        ir::location(c).display());
+                        ir::location(at).display());
       } else if (warned.insert(callee).second) {
         util::warning("no body for function " + llvm::demangle(name.str()));
       }

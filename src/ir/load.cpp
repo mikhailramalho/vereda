@@ -1220,7 +1220,7 @@ static std::pair<CallInst *, Value *> callAs(IRBuilder<> &b, CallInst &c, Functi
 // way.
 static void lowerCalls(Module &m) {
   const DataLayout &dl = m.getDataLayout();
-  DenseMap<FunctionType *, Function *> unknown; // one per type, so one warning
+  DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> calls;
   for (Function &f : m)
     for (Instruction &inst : instructions(f))
