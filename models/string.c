@@ -34,11 +34,13 @@ size_t strnlen(const char *s, size_t max) {
 
 int strcmp(const char *a, const char *b) {
   const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
-  while (*x && *x == *y) {
+  for (;;) {
+    unsigned char left = *x, right = *y;
+    if (left != right || !left)
+      return left - right;
     ++x;
     ++y;
   }
-  return *x - *y;
 }
 
 int strncmp(const char *a, const char *b, size_t n) {
