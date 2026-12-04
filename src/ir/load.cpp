@@ -1260,16 +1260,6 @@ static void lowerCalls(Module &m, bool checkTargets) {
           addressTaken.push_back(&f);
       collectedAddressTaken = true;
     }
-    if (checkTargets) {
-      FunctionCallee check = m.getOrInsertFunction(
-          "__vereda_check_call", b.getVoidTy(), c->getCalledOperand()->getType());
-      auto *checkFunction = cast<Function>(check.getCallee());
-      checkFunction->setDoesNotThrow();
-      checkFunction->setOnlyAccessesInaccessibleMemory();
-      checkFunction->addParamAttr(
-          0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
-      b.CreateCall(check, {c->getCalledOperand()});
-    }
     BasicBlock *head = c->getParent();
     BasicBlock *tail = head->splitBasicBlock(c, head->getName() + ".called");
     head->getTerminator()->eraseFromParent();
@@ -1307,6 +1297,24 @@ static void lowerCalls(Module &m, bool checkTargets) {
       if (!none)
         none = Function::Create(c->getFunctionType(), GlobalValue::ExternalLinkage,
                                 "__vereda_unknown_target", m);
+      // Only a pointer that is no compatible function of the program gets
+      // here, so its check costs nothing on the calls the chain resolves. A
+      // pointer loaded only to be called is not read for it: the check sees
+      // null, as ESBMC reports a pointer it knows nothing about, and the
+      // walker reads no field through an unknown object (#824, 26_exStbKey).
+      if (checkTargets) {
+        FunctionCallee check = m.getOrInsertFunction("__vereda_check_call", b.getVoidTy(),
+                                                     c->getCalledOperand()->getType());
+        auto *checkFunction = cast<Function>(check.getCallee());
+        checkFunction->setDoesNotThrow();
+        checkFunction->setOnlyAccessesInaccessibleMemory();
+        checkFunction->addParamAttr(
+            0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+        Value *target = c->getCalledOperand();
+        if (isa<LoadInst>(target) && target->hasOneUse())
+          target = ConstantPointerNull::get(cast<PointerType>(target->getType()));
+        b.CreateCall(check, {target});
+      }
       branch(*none, b.GetInsertBlock());
     }
     if (result)
