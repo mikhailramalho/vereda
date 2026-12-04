@@ -81,6 +81,14 @@ inline std::string sanitizerCheck(unsigned code) {
   return "sanitizer check " + std::to_string(code);
 }
 
+// Whether a call to name ends a failed sanitizer check that load() names and
+// the walker can go on past under --multi-property: clang's trap, or the
+// division and float-cast handlers clang calls under -fsanitize-trap.
+inline bool isSanitizerTrap(llvm::StringRef name) {
+  return name == "llvm.ubsantrap" || name == "__ubsan_handle_divrem_overflow_abort" ||
+         name == "__ubsan_handle_float_cast_overflow_abort";
+}
+
 // ESBMC's comment for a division by zero, which load() gives a division
 // trap that checks only the divisor (#514), as the walker's own check.
 inline constexpr const char *DivisionByZero = "division by zero";

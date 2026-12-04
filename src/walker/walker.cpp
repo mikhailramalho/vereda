@@ -2137,10 +2137,13 @@ private:
               trace.add(Step::Branch, taken[i], site->locId, *site->takenTextId[i]);
       // Under --multi-property a path goes on past a failed sanitizer check,
       // as past a failed assertion, with the value the instruction computes.
+      // A branch between two failing checks (a signed shl's) keeps its edges.
       Term edge[2] = {c, t.lnot(c)};
-      if (opts.multiProperty)
+      bool fails[2] = {opts.multiProperty && failsCheck(*br->getSuccessor(0)),
+                       opts.multiProperty && failsCheck(*br->getSuccessor(1))};
+      if (fails[0] != fails[1])
         for (unsigned i = 0; i < 2; ++i)
-          if (failsCheck(*br->getSuccessor(i))) {
+          if (fails[i]) {
             taken[1 - i] = guard;
             edge[1 - i] = Term();
           }
@@ -3202,9 +3205,7 @@ private:
         return false;
       if (f->getName() == "llvm.ubsantrap")
         return counts(true);
-      return (f->getName() == "__ubsan_handle_float_cast_overflow_abort" ||
-              f->getName() == "__ubsan_handle_divrem_overflow_abort") &&
-             counts(false);
+      return ir::isSanitizerTrap(f->getName()) && counts(false);
     };
     auto *br = dyn_cast<CondBrInst>(bb.getTerminator());
     return br ? trap(*br->getSuccessor(0)) && trap(*br->getSuccessor(1)) : trap(bb);

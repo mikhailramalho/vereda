@@ -809,6 +809,7 @@ SAME_OBJECT_REWRITTEN = ("rewritten without __ESBMC_same_object and __ESBMC_POIN
                          "Vereda does not support: == and != tell objects apart, and a relational "
                          "comparison says two pointers share one")
 PRESERVED_TESTS = {
+    "esbmc/github_8700_fail": VEREDA_EXPECTATIONS,
     "k-induction/github_7964_leave_entry": SAME_OBJECT_REWRITTEN,
     "esbmc/bitcast_pointer_to_pointer_fold": SAME_OBJECT_REWRITTEN,
     "esbmc/github_10798_fail": SAME_OBJECT_REWRITTEN,

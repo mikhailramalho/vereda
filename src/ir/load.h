@@ -28,6 +28,7 @@ namespace vereda::ir {
 // -fsanitize= names them) are left out.
 // With pointerRelationCheck, keeps a check that the pointers of each relational
 // comparison in C point into one object, before optimisation.
+// With multiProperty, keeps continuations after failed sanitizer checks.
 // With memtrack, a global pointer stays a global, which valid-memtrack counts
 // as keeping its object tracked at the end, where a local would not.
 llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::LLVMContext &ctx,
@@ -43,7 +44,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    const std::set<std::string>
                                                        &uncheckedSanitizers = {},
                                                    bool memtrack = false,
-                                                   bool pointerRelationCheck = false);
+                                                   bool pointerRelationCheck = false,
+                                                   bool multiProperty = false);
 
 // Whether the loader runs code g names, outside the entry's calls: a
 // constructor or destructor list, a global placed in one of their sections,

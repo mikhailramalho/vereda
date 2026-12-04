@@ -798,7 +798,8 @@ static int run(int argc, char **argv) {
                        ubPointerCheck && (property == Property::All ||
                                           property == Property::ValidMemSafety),
                        errorLabel, unchecked, property == Property::ValidMemSafety,
-                       ubPointerCheck && ubPointerRelationCheck && property == Property::All);
+                       ubPointerCheck && ubPointerRelationCheck && property == Property::All,
+                       multiProperty);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
