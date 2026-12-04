@@ -76,3 +76,14 @@ CPU 20 reversed the initial order, then reversed it again. Their baseline
 and repair wall times were respectively 3.71/3.71 and 3.61/3.61 seconds;
 the initial increase did not persist. All watchlist verdicts agreed, and
 its largest RSS increase was under 1%.
+
+The full CI regression run found six imported fixtures whose recorded verdict
+changed from SUCCESSFUL to the intended FAILED. Promote github_286_2, whose
+expectations now all match. The five github_8691/github_8709 alloca escape
+fixtures retain their exact ESBMC property/location expectations and FUTURE
+mode: their accesses are now rejected, but Vereda reports expired stack
+objects rather than ESBMC's invalidated-dynamic-object diagnostic. Refresh
+the recorded verdicts without weakening those expectations. A targeted run
+of all six then passes or skips as appropriate.
+
+Follow-up issues: #849 (imported alloca diagnostic normalization).
