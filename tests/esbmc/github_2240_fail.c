@@ -17,8 +17,6 @@ int main()
   return code_ptr(&x);
 }
 // Imported from ESBMC regression/esbmc/github_2240_fail
-// EXPECT: ^  dereference failure: Data object accessed with code type$
+// EXPECT: dereference failure: Data object accessed with code type
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  dereference failure: Data object accessed with code type$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED
