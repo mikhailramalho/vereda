@@ -287,21 +287,65 @@ def summary(new_dir, old_dir=None):
     return 1 if any(r.category == "wrong" for r in new["Vereda"].values()) else 0
 
 
-def reasons(new, limit=30):
-    """Vereda's runs with no verdict, crash or error, by reason (its numbers
-    replaced, so that one cause is one row), most frequent first."""
-    counts = collections.Counter()
-    for run in new.get("Vereda", {}).values():
-        k = kind(run)
-        if k in ("Unknown", "Crash", "Error"):
-            why = re.sub(r"\d+", "N", run.reason) if run.reason else run.status
-            counts[(k, why)] += 1
-    if not counts:
+# Where a reason happened, "at file F line L column C function G" or "at
+# function G": dropped from the reason, so that one cause is one row, and
+# the function counted apart.
+LOCATION = re.compile(r" at (?:file \S+ line \d+(?: column \d+)? )?function ([\w.$]+)")
+
+
+def reason(run):
+    """(why, function) for a run with no verdict: Vereda's reason without its
+    location and with its numbers replaced, and the function it names; for a
+    memory-safety answer naming another subproperty than the task's, which
+    BenchExec counts as unknown, the two subproperties; else the status."""
+    if run.reason:
+        where = LOCATION.search(run.reason)
+        why = re.sub(r"\d+", "N", LOCATION.sub("", run.reason))
+        return why, re.sub(r"___\d+$", "", where.group(1)) if where else None
+    if (run.status or "").startswith("false(") and run.expected:
+        return f"answered {run.status}, expected {run.expected}", None
+    return run.status, None
+
+
+def counted(counter, top=4):
+    """The most frequent keys of counter with their counts, then how many
+    others."""
+    shown = ", ".join(f"{k} {n}" for k, n in counter.most_common(top))
+    return shown + (f", {len(counter) - top} more" if len(counter) > top else "")
+
+
+def reasons(new, limit=40):
+    """Vereda's unknown answers by reason, most frequent first, with the sets
+    they come from and the functions they name; then every crash and error,
+    by task."""
+    runs = new.get("Vereda", {})
+    sets = collections.defaultdict(collections.Counter)
+    functions = collections.defaultdict(collections.Counter)
+    for run in runs.values():
+        if kind(run) == "Unknown":
+            why, function = reason(run)
+            sets[why][run.set] += 1
+            if function:
+                functions[why][function] += 1
+    failed = sorted((kind(r), t, r) for t, r in runs.items() if kind(r) in ("Crash", "Error"))
+    if not sets and not failed:
         return
     print("\n### Unknown, crashes and errors by reason\n")
-    print("| Kind | Reason | Tasks |\n|---|---|---|")
-    for (k, why), n in counts.most_common(limit):
-        print(f"| {k} | `{why}` | {n} |")
+    rows = sorted(sets, key=lambda why: -sum(sets[why].values()))
+    if rows:
+        print("Unknown: Vereda gave no verdict, or (memory safety) a violation of another "
+              "subproperty than the task's.\n")
+        print("| Reason | Tasks | Sets | Functions |\n|---|---|---|---|")
+        for why in rows[:limit]:
+            print(f"| `{why}` | {sum(sets[why].values())} | {counted(sets[why])} | "
+                  f"{counted(functions[why]) or '-'} |")
+        if len(rows) > limit:
+            rest = sum(sum(sets[why].values()) for why in rows[limit:])
+            print(f"\n{len(rows) - limit} more reasons, {rest} tasks.")
+    if failed:
+        print("\n| Kind | Task | Status | Reason |\n|---|---|---|---|")
+        for k, task, run in failed:
+            print(f"| {k} | `{task}` | {run.status} | {run.reason or '-'} |")
 
 
 def both_correct(new, a, b, sets):
