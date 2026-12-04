@@ -78,6 +78,7 @@ String reads now include Memory::garbage, matching direct dereferences.
 A heap-loaded uninitialized pointer exercises the new invalid-pointer
 claim. Object-zero integer addresses remain a separate model limitation;
 they are not garbage provenance, so this check alone does not reject them.
+Issue #629 tracks exactly that existing dereference-policy gap.
 
 The string checks have distinct null, freed, invalid, expired and bounds
 claim keys. They cannot merge with a later %n write's diagnostic at the
@@ -141,4 +142,72 @@ The figures describe the completed e7436115 experiment, not the final
 reviewed source. The latest source is measured separately against the
 same main revision before any new performance claim is made.
 
-Follow-up issues: #263, #632, #833, #834, #835, #837, #876, #881.
+## Final review validation
+
+The reviewed source committed as d4e71e19 was built just before that
+commit, so its binary version banner still identifies e7436115. It
+includes all four later review fixes described above. The direct baseline
+is cb868870. No scanf model change is included on either side.
+
+All 18 guardrails completed with unchanged verdicts. Total CPU was
+1,635.54 s on main and 1,634.34 s with the review, a 0.07% difference.
+No individual guardrail increased by more than 5% CPU or 10% peak RSS.
+This is a shared-host regression screen, not a speedup claim.
+
+The table gives CPU seconds. P05 denotes combinations/Problem05_label
+with the listed token_ring suffix and .cil-1 ending. The gcd tasks are
+also combinations; hardness names expand to hardness_kloop_N_1loop_file-M.
+The other shortened names identify the same standard ReachSafety tasks
+used by the earlier 18-case screens.
+
+| Task | Main | Review |
+| --- | ---: | ---: |
+| P05/40 + token_ring.02 | 108.50 | 108.50 |
+| P05/41 + token_ring.01 | 98.28 | 99.77 |
+| P05/44 + token_ring.02 | 101.15 | 100.28 |
+| P05/47 + token_ring.01 | 108.60 | 109.24 |
+| gcd_1+newton_2_5 | 113.11 | 114.03 |
+| gcd_1+newton_3_5 | 111.78 | 110.86 |
+| gcd_2+newton_3_7 | 109.42 | 109.87 |
+| floats-nonlinear/coral-benchmark20 | 111.41 | 109.89 |
+| hardness 100/file-46 | 1.51 | 1.42 |
+| hardness 50/file-76 | 1.06 | 1.08 |
+| hardware lazyMod.brp2.4.prop1 | 125.07 | 125.95 |
+| neural log_5 | 119.89 | 118.75 |
+| neural poly_8_8_8 | 116.44 | 116.46 |
+| neural softmax_7 | 118.00 | 117.53 |
+| seq-pthread/cs_fib_longer-1 | 89.08 | 89.01 |
+| hardness 100/file-172 | 8.34 | 8.26 |
+| fermat1-ll_valuebound20 | 89.73 | 90.32 |
+| uthash_SFH_test9-2 | 104.17 | 103.12 |
+
+The additional tests use their actual RUN flags and the same 200-second
+wall and 6 GB address-space limits. Their CPU times are:
+
+| Task | Main | Review |
+| --- | ---: | ---: |
+| 32_floppy | 112.87 | 112.59 |
+| 27_exStbFb | 90.20 | timeout at 200 s wall |
+| 33_s3_srvr_blast_04 | 148.42 | 143.92 |
+| 11_cars | 23.39 | 23.97 |
+| lib_glob | 19.68 | 18.74 |
+| lib_glob_append | 8.70 | 8.75 |
+| 26_exStbKey | 2.83 | 20.35 |
+
+All completed watch-list verdicts agree. 26_exStbKey still costs 7.2 times
+main's CPU and 3.2 times its peak RSS (151 versus 490 MiB). Its final walk
+is 1.17 s, but solving takes 17.96 s. 27_exStbFb still times out during
+the bound-8 walk where main completes. The timeout's incomplete child
+accounting is excluded from CPU and memory comparisons.
+
+The recovered BusyBox seq-1 source uses the same frozen revision with
+-m64 and default checks. Under a 60-second wall / 6 GB address-space cap,
+main times out and the review reports out of memory after 55 CPU seconds.
+This differs from the earlier physical-memory cgroup screen, so those
+cutoff memory figures are not directly compared. Neither run completes.
+
+The four code-review comments and constant-expansion cap are addressed,
+but these performance blockers remain. The PR stays on hold. Issue #883
+records the cases and next investigation; #881 remains deferred.
+
+Follow-up issues: #263, #629, #632, #833, #834, #835, #837, #876, #881, #883.
