@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Disabled call checks must not retain target loads in prepared IR."""
+"""A call through a pointer the program also reads elsewhere is checked only
+under pointer checks; a pointer loaded only to be called is never checked, and
+its load is not kept in prepared IR."""
 import pathlib
 import re
 import subprocess
@@ -9,6 +11,7 @@ import tempfile
 frontend, binary, clang = sys.argv[1:]
 sources = [
     "extern int (*target)(void); int main(void) { return target(); }",
+    "extern int (*target)(void); int main(void) { int (*f)(void) = target; return f ? f() : 0; }",
     """#include <setjmp.h>
 #include <stdlib.h>
 extern int (*target)(void);
@@ -38,6 +41,6 @@ with tempfile.TemporaryDirectory() as tmp:
             ir = "\n".join(p.read_text() for p in dump.glob("*.ll"))
             assert ir, result.stdout + result.stderr
             present = "call void @__vereda_check_call(" in ir
-            assert present == enabled, (number, flags, ir)
-            if number == 0 and not enabled:
+            assert present == (enabled and number == 1), (number, flags, ir)
+            if number == 0:
                 assert not re.search(r"^@target\s*=|load ptr, ptr @target", ir, re.M), ir

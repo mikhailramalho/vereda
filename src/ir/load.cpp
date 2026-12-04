@@ -1281,12 +1281,9 @@ static void lowerCalls(Module &m, bool checkTargets) {
     LLVMContext &ctx = m.getContext();
     bool onlyHandlers = named && head->getParent()->getName() == "__vereda_atexit_run" &&
                         all_of(handlers, [&](Function *f) { return compatible(*c, *f, dl); });
-    bool skipped = false; // a function of the program the chain does not test
     for (Function *f : onlyHandlers ? handlers.getArrayRef() : ArrayRef<Function *>(addressTaken)) {
-      if (!compatible(*c, *f, dl)) {
-        skipped = true;
+      if (!compatible(*c, *f, dl))
         continue;
-      }
       BasicBlock *call = BasicBlock::Create(ctx, "call." + f->getName(), head->getParent(), tail);
       BasicBlock *next = BasicBlock::Create(ctx, "", head->getParent(), tail);
       b.CreateCondBr(b.CreateICmpEQ(c->getCalledOperand(), f), call, next);
@@ -1302,13 +1299,11 @@ static void lowerCalls(Module &m, bool checkTargets) {
                                 "__vereda_unknown_target", m);
       // Only a pointer that is no compatible function of the program gets
       // here, so its check costs nothing on the calls the chain resolves. A
-      // pointer loaded only to be called is not read for it when the program
-      // has no other function it could be: the check sees null, as ESBMC
-      // reports a pointer it knows nothing about, and the walker reads no
-      // field through an unknown object (#824, 26_exStbKey). A function of
-      // another type is called all the same, so where the chain skipped one
-      // the check reads the pointer and lets it through.
-      if (checkTargets) {
+      // pointer loaded only to be called is not checked, as on main: reading
+      // it for the check alone would read fields through unknown objects
+      // (#824, 26_exStbKey), and nothing then says it is not null.
+      Value *target = c->getCalledOperand();
+      if (checkTargets && !(isa<LoadInst>(target) && target->hasOneUse())) {
         FunctionCallee check = m.getOrInsertFunction("__vereda_check_call", b.getVoidTy(),
                                                      c->getCalledOperand()->getType());
         auto *checkFunction = cast<Function>(check.getCallee());
@@ -1316,9 +1311,6 @@ static void lowerCalls(Module &m, bool checkTargets) {
         checkFunction->setOnlyAccessesInaccessibleMemory();
         checkFunction->addParamAttr(
             0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
-        Value *target = c->getCalledOperand();
-        if (!skipped && isa<LoadInst>(target) && target->hasOneUse())
-          target = ConstantPointerNull::get(cast<PointerType>(target->getType()));
         b.CreateCall(check, {target});
       }
       branch(*none, b.GetInsertBlock());
