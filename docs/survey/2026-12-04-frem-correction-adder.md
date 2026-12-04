@@ -17,7 +17,9 @@ identical, including the path that returns a signed zero.
 On main at `ebbd4b6d` and the single-adder prototype, all eight focused
 configurations retained their verdicts. The local screen invoked the C
 fixtures directly, using each default configuration plus a second run of
-`fmod_nondet` with `--fp2bv`. Solve times in seconds:
+`fmod_nondet` with `--fp2bv`. These local numbers use a different
+configuration from the dedicated machine RUN-flag measurements below.
+Their absolute times cannot be compared directly. Solve times in seconds:
 
 | Test | Main | One adder |
 | --- | ---: | ---: |
