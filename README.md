@@ -144,6 +144,7 @@ The main verifier flags:
 | `--no-assertions` | Disable user assertion checks; unwinding and recursion checks remain enabled |
 | `--error-label L` | Report reaching the C label `L` as a failed assertion, `error label`, as ESBMC's `--error-label` (off with `--no-assertions`) |
 | `--ub-pointer-check` | Check writes into string literals and const objects, and invalid frees (default on; `=false` disables) |
+| `--ub-pointer-relation-check` | Check that `<`, `<=`, `>` and `>=` on C pointers compare pointers into one object or one past its end, ESBMC's `same-object-violation`; made only with `--ub-pointer-check` and without `--property` (default on; `=false` disables, as ESBMC's `--no-pointer-relation-check`) |
 | `--ub-div-by-zero-check` | Check integer division/remainder by zero (default on for C and IR inputs unless `--property` is given; `=false` disables) |
 | `--ub-count-zero-check` | Check undefined zero arguments to `clz`/`ctz` builtins and LLVM count intrinsics; defined-zero variants remain valid (opt-in) |
 | `--ub-float-cast-overflow-check` | Check out-of-range floating-point to integer conversions (opt-in) |
