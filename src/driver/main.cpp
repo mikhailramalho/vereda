@@ -645,7 +645,12 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   for (size_t i = 0; i < checks.size(); ++i)
     bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
   if (incrementalBMC && verdict.check && !bug) {
-    info() << "Bound " << bound << " too small: " << verdict.check->comment << "\n";
+    const auto &c = *verdict.check;
+    info() << "Bound " << bound << " too small: " << c.comment
+           << " function " << c.loc.function;
+    if (c.loc.line)
+      outs() << " line " << c.loc.line;
+    outs() << "\n";
     *unwindsAt = verdict.check->unwindsAt;
     // The solver holds the last phase's query; a resumed walk needs it without.
     if (initialSolverUsed) {
