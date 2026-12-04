@@ -1754,27 +1754,39 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   return r;
 }
 
-// Once per term: the choices of a pointer's joins share their sides.
-Term Memory::nonNull(Term p) {
-  llvm::DenseMap<const void *, Term> memo;
-  std::function<Term(Term)> go = [&](Term p) -> Term {
+// Once per term: the choices of a pointer's joins share their sides. A
+// worklist, as isNullMemo: the choices can chain once per loop iteration,
+// too deep to recurse through (#852). A choice is visited first to pick the
+// sides it keeps, then again once they are done.
+Term Memory::nonNull(Term root) {
+  enum Step { New, Both, OnlyX, OnlyY };
+  DenseMap<const void *, Term> memo;
+  SmallVector<std::pair<Term, Step>, 16> work{{root, New}};
+  while (!work.empty()) {
+    auto [p, step] = work.pop_back_val();
+    if (memo.contains(p.id()))
+      continue;
     Term c, x, y;
-    if (!t.choice(p, c, x, y))
-      return p;
-    if (auto it = memo.find(p.id()); it != memo.end())
-      return it->second;
-    Term r;
-    if (t.isTrue(isNull(y)))
-      r = go(x);
-    else if (t.isTrue(isNull(x)))
-      r = go(y);
-    else if (Term a = go(x), b = go(y); a == x && b == y)
-      r = p;
-    else
-      r = t.ite(c, a, b);
-    return memo[p.id()] = r;
-  };
-  return go(p);
+    if (!t.choice(p, c, x, y)) {
+      memo[p.id()] = p;
+      continue;
+    }
+    if (step == New) {
+      step = t.isTrue(isNull(y)) ? OnlyX : t.isTrue(isNull(x)) ? OnlyY : Both;
+      work.push_back({p, step});
+      if (step != OnlyX)
+        work.push_back({y, New});
+      if (step != OnlyY)
+        work.push_back({x, New});
+      continue;
+    }
+    Term a = memo.lookup(x.id()), b = memo.lookup(y.id());
+    memo[p.id()] = step == OnlyX ? a
+                   : step == OnlyY ? b
+                   : a == x && b == y ? p
+                                      : t.ite(c, a, b);
+  }
+  return memo.lookup(root.id());
 }
 
 // Bits in memory order: byte i of the store is bits [8i+7, 8i].

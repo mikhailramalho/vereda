@@ -4,6 +4,8 @@
 #include "memory/memory.h"
 #include "solver/solver.h"
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Type.h>
 #include <cassert>
 
 using vereda::encode::Term;
@@ -70,5 +72,24 @@ int main() {
     // 200,000 levels down to address 0 (null) without hitting the 32-split cap.
     mem.setContext(t.lnot(c));
     assert(mem.fromAddress(addrChain) == mem.null());
+  }
+
+  // A load through a pointer advanced once per loop iteration drops the null
+  // sides of a choice per iteration without overflowing the stack (#852).
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl("e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    auto boolSort = (*solver)->mkBoolSort();
+    Term p0 = mem.allocate(t.bv(512, 64), 8, t.boolean(true));
+    Term chain = p0;
+    for (unsigned i = 0; i < 500000; ++i)
+      chain = t.ite(t.symbol("c" + std::to_string(i), boolSort),
+                    mem.advance(p0, t.bv(i % 512, 64)), chain);
+    llvm::LLVMContext ctx;
+    vereda::memory::State st = mem.initial();
+    mem.load(st, chain, llvm::Type::getInt8Ty(ctx));
   }
 }
