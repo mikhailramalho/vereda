@@ -1,8 +1,9 @@
-// An address-space-sized interval keeps the plain-read fallback.
+// A symbolic-size uninitialized string may overread its object.
+// MODE: KNOWNBUG
 // RUN: --unwind 2 -m32
 // RUN: --unwind 2 -m64
 // RUN: --unwind 2 -DWIDE=1
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: ^VERIFICATION UNKNOWN
 #include <stdio.h>
 #include <stdlib.h>

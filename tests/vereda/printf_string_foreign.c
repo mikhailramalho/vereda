@@ -1,6 +1,8 @@
 // A foreign object-zero address is different from a known null pointer.
+// MODE: KNOWNBUG
 // RUN: --unwind 2
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: dereference failure: invalid pointer
 // EXPECT-NOT: ^VERIFICATION UNKNOWN
 #include <stdio.h>
 #include <stdint.h>

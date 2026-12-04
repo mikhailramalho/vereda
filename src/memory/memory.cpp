@@ -148,9 +148,11 @@ std::optional<uint64_t> Memory::maxObjectSize(Term p) {
       if (!t.isFalse(foreign) && (!context || !t.entails(context, t.lnot(foreign))))
         return std::nullopt;
     }
-    if (const APInt *size = t.constant(objects[id].size))
+    if (const APInt *size = t.constant(objects[id].size)) {
+      if (size->ugt(MaxBytes))
+        return std::nullopt;
       bound = std::max(bound, size->getLimitedValue());
-    else if (auto range = known ? t.range(objects[id].size, known) : t.range(objects[id].size)) {
+    } else if (auto range = known ? t.range(objects[id].size, known) : t.range(objects[id].size)) {
       // Native byte operations have a bounded expansion for symbolic sizes.
       if (range->hi > MaxBytes)
         return std::nullopt;

@@ -61,19 +61,84 @@ No scanf fix or benchmark benefit from it is included here.
 Validation uses LLVM 23.1.6, camada 0.27 and RelWithDebInfo builds on the
 shared machine, restricted to CPUs 20-39 and 60-79. Timing screens here
 are regression diagnostics, not final speed claims from the benchmark box.
-Final suite and paired-screen results are recorded below after completion.
+The latest review selects 1,694 Vereda configurations and 934 imported
+configurations, both with zero failures, including existing skips. Its
+42 focused configurations also have zero failures. Six focused runs are
+explicit KNOWNBUGs rather than claimed successes.
 
-The competition source revision is f3feef51a07ffe7c6ef58f3da3b7fe041af4fd25.
-Actions run 46948623690 selects svcomp27-freeze, whose annotated tag object
-is 512ee1818822b96cec1b27341112a9d3b46c8d5a. The benchmark sources are taken
-from the tag's commit, rather than treating the tag object as a commit.
+## Follow-up review
 
-An initial 72-task Juliet memsafety screen changed three safe-labelled
-CWE690 tasks from TRUE to FALSE. Their ldv_strcpy wrapper omits the NUL.
-All three sources are byte-identical at the competition revision and
-upstream 033f2a20c9384f79225e98d060a7b3719d5a66e7. This is the same benchmark
-wrapper defect tracked in #834, not evidence that the metadata is correct.
-The tasks are char_malloc_02_good, char_malloc_68_good and
-char_realloc_67_good under CWE690_NULL_Deref_From_Return.
+The string prepass runs only with pointer checking enabled. Unreachable
+unchecked branches and their three redundant test files are removed.
+The symbolic malloc test now expects FAILED in KNOWNBUG mode: a successful
+one-character fallback does not prove the uninitialized string terminates.
+The same honest expectation is used for the foreign integer-address case.
+
+String reads now include Memory::garbage, matching direct dereferences.
+A heap-loaded uninitialized pointer exercises the new invalid-pointer
+claim. Object-zero integer addresses remain a separate model limitation;
+they are not garbage provenance, so this check alone does not reject them.
+
+The string checks have distinct null, freed, invalid, expired and bounds
+claim keys. They cannot merge with a later %n write's diagnostic at the
+same call. A multi-property regression checks two separate NULL claims
+for printf("%s%n", NULL, NULL), in both pointer widths.
+
+Constant object bounds and precisions now respect Memory::MaxBytes, as
+symbolic-size bounds already did. Above that boundary the checker uses
+the incomplete plain-read fallback rather than expanding a huge scan.
+Two 64 MB unterminated-buffer configurations, including a constant
+precision, complete promptly and remain KNOWNBUGs. This is an expansion
+limit, not a proof that the unscanned suffix is safe. Issue #835 tracks
+a complete treatment of that suffix.
+
+NUL proofs are attempted only for finite scans: they cannot shorten the
+one-character fallback for unresolved bounds. This avoids spending solver
+queries on a proof that would not change what that fallback checks.
+
+## Measurements before the latest review
+
+Sources use f3feef51a07ffe7c6ef58f3da3b7fe041af4fd25, the commit behind
+svcomp27-freeze selected by Actions run 46948623690. All builds use
+LLVM 23.1.6, camada 0.27 and RelWithDebInfo. The CPU allocation is
+20-39,60-79 on this shared machine; these are diagnostic screens rather
+than speed claims from the dedicated benchmark box.
+
+The completed e7436115 comparison against main cb868870 ran all 4,411
+canonical Juliet memsafety tasks per build. Neither build produced UNKNOWN
+or timed out. Total CPU was 786.63 versus 795.29 s, an increase of 1.10%.
+Twenty-one CWE121 fgets cases grew by more than 25% and exceeded one CPU
+second. CWE129_fgets_01_good rose from 0.44 to 1.41 s, and
+CWE129_fgets_65_good from 0.46 to 1.34 s; the largest head time in that
+group was 2.15 s. The aggregate does not make those costs disappear.
+
+All 76 changed verdicts were safe-labelled CWE690 char_malloc/realloc
+variants becoming FALSE_DEREF. Every changed source contains the same
+ldv_strcpy definition, memcpy(dest, src, strlen(src)), omitting the zero.
+All 76 input files were byte-identical at the competition revision and
+upstream 033f2a20c9384f79225e98d060a7b3719d5a66e7. These are the wrapper
+problem tracked in #834, not evidence of an incorrect read check.
+
+A 70-task SoftwareSystems screen with default checks retained the same
+11 successful, 16 failed and ten UNKNOWN results. One exit-6 error was
+unchanged. Main had 32 timeouts; the change had 31 timeouts and one memory
+limit stop. BusyBox seq-1 changed from a 60-second timeout at 3.80 GB to
+the 6 GB limit after 58.91 CPU seconds. Neither completed verification.
+This is a resource exception, so these measurements do not establish
+unchanged memory use. They precede the redundant-proof removal above.
+
+The 18 guardrails were flat in aggregate: 1,625.24 versus 1,624.87 CPU
+seconds, with unchanged verdicts. They run under unreach-call, except
+uthash, and therefore do not measure the new string-check cost. Seven
+additional cases used their actual RUN flags. They exposed two exceptions:
+26_exStbKey rose from 2.81 to 50.20 CPU seconds, and 27_exStbFb changed
+from FAILED at 94.08 CPU seconds to a 200-second timeout. The timed-out
+run's incomplete child accounting is not used for a CPU or RSS comparison.
+These findings keep the PR on hold until the reviewed source is rechecked.
+
+The machine reboot removed the temporary artifacts after these runs.
+The figures describe the completed e7436115 experiment, not the final
+reviewed source. The latest source is measured separately against the
+same main revision before any new performance claim is made.
 
 Follow-up issues: #263, #632, #833, #834, #835, #837, #876, #881.

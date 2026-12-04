@@ -523,6 +523,9 @@ private:
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
   static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
+  static constexpr char printedNullCheck = 0, printedFreedCheck = 0,
+                        printedInvalidCheck = 0, printedBoundsCheck = 0,
+                        printedExpiredCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -2678,14 +2681,37 @@ private:
     }
   }
 
+  // String reads have their own claim keys: a later %n store at the same
+  // call must not merge its diagnostic with the string conversion's check.
+  Term printedReadChecks(const CallBase &c, Term guard, Term p, Type *ty,
+                         const memory::State &st) {
+    Term null = t.land(guard, mem.equal(p, mem.null()));
+    if (!t.isFalse(null))
+      assertion(c, null, "dereference failure: NULL pointer", "", &printedNullCheck,
+                checks::Property::NullDereference);
+    Term freed = t.land(guard, mem.freed(st, p));
+    if (!t.isFalse(freed))
+      assertion(c, freed, "dereference failure: invalidated dynamic object", "",
+                &printedFreedCheck, checks::Property::UseAfterFree);
+    Term invalid = t.land(guard, mem.garbage(p));
+    if (!t.isFalse(invalid))
+      assertion(c, invalid, "dereference failure: invalid pointer", "",
+                &printedInvalidCheck, checks::Property::InvalidPointer);
+    accessChecks(c, guard, p, ty, st, true);
+    bool heap, scalar;
+    std::vector<uint64_t> locals;
+    uint64_t bytes = mem.layout().getTypeStoreSize(ty).getFixedValue();
+    Term outside = mem.outOfBounds(p, bytes, heap, scalar);
+    Term expired = mem.expired(st, p, locals);
+    return t.lor(t.lor(null, freed),
+                 t.lor(invalid, t.land(guard, t.lor(outside, expired))));
+  }
+
   // The characters printf may read for %s or the C locale's %ls. A zero
   // precision reads nothing. Negative dynamic precision is omitted. Return
   // where conversion succeeds, so an encoding error stops later specifiers.
   Term printedString(const CallBase &c, Term guard, Term p, Term precision,
                      bool wide, memory::State &st) {
-    bool checked = accessChecked();
-    if (!checked && !wide)
-      return guard;
     Term active = guard;
     if (precision)
       active = t.land(active, enc.assuming(t.lnot(t.eq(precision, t.bv(0, 32)))));
@@ -2699,10 +2725,11 @@ private:
     if (const APInt *prec = precision ? t.constant(precision) : nullptr;
         prec && !prec->isNegative()) {
       uint64_t n = prec->getZExtValue();
-      limit = limit ? std::min(*limit, n) : n;
+      if (n <= memory::Memory::MaxBytes)
+        limit = limit ? std::min(*limit, n) : n;
     }
     Term stopped = t.boolean(false);
-    if (checked && !wide) {
+    if (limit && !wide) {
       // A live in-bounds zero at or after p proves that every byte up to
       // the first terminator is inside this same object. Re-read candidate
       // locations so overwritten stores and joins cannot supply stale facts.
@@ -2719,18 +2746,8 @@ private:
       if (!t.isFalse(safe) &&
           (t.isTrue(enc.assuming(safe)) || t.entails(active, safe) ||
            unreachable(t.land(active, t.lnot(safe))))) {
-        Term null = mem.equal(p, mem.null()), freed = mem.freed(st, p);
-        if (!t.isFalse(t.land(active, null)))
-          assertion(c, t.land(active, null), "dereference failure: NULL pointer", "",
-                    &nullCheck[0], checks::Property::NullDereference);
-        if (!t.isFalse(t.land(active, freed)))
-          assertion(c, t.land(active, freed),
-                    "dereference failure: invalidated dynamic object", "",
-                    &freedCheck[0], checks::Property::UseAfterFree);
-        accessChecks(c, active, p, ty, st);
-        std::vector<uint64_t> locals;
-        Term invalid = t.lor(t.lor(null, freed), mem.expired(st, p, locals));
-        return t.land(guard, t.lnot(t.land(active, invalid)));
+        Term invalid = printedReadChecks(c, active, p, ty, st);
+        return t.land(guard, t.lnot(invalid));
       }
     }
     for (uint64_t i = 0; i <= limit.value_or(0); ++i) {
@@ -2742,25 +2759,11 @@ private:
       if (t.isFalse(active))
         return t.land(guard, t.lnot(stopped));
       Term at = mem.advance(p, t.bv(i * bytes, bits));
-      if (checked) {
-        Term null = mem.equal(at, mem.null()), freed = mem.freed(st, at);
-        if (!t.isFalse(t.land(active, null)))
-          assertion(c, t.land(active, null), "dereference failure: NULL pointer", "",
-                    &nullCheck[0], checks::Property::NullDereference);
-        if (!t.isFalse(t.land(active, freed)))
-          assertion(c, t.land(active, freed), "dereference failure: invalidated dynamic object", "",
-                    &freedCheck[0], checks::Property::UseAfterFree);
-        accessChecks(c, active, at, ty, st);
-        bool heap, scalar;
-        std::vector<uint64_t> locals;
-        Term invalid = t.lor(t.lor(null, freed),
-                            t.lor(mem.outOfBounds(at, bytes, heap, scalar),
-                                  mem.expired(st, at, locals)));
-        stopped = t.lor(stopped, t.land(active, invalid));
-        active = t.land(active, enc.assuming(t.lnot(invalid)));
-        if (t.isFalse(active))
-          return t.land(guard, t.lnot(stopped));
-      }
+      Term invalid = printedReadChecks(c, active, at, ty, st);
+      stopped = t.lor(stopped, invalid);
+      active = t.land(active, enc.assuming(t.lnot(invalid)));
+      if (t.isFalse(active))
+        return t.land(guard, t.lnot(stopped));
       Term ch = mem.load(st, at, ty);
       active = t.land(active, enc.assuming(t.lnot(t.eq(ch, t.bv(0, bytes * 8)))));
       if (wide) {
@@ -2782,7 +2785,7 @@ private:
     }
     // Unknown object bounds retain the ordinary read fallback. A later
     // wide character may still cause an encoding error on that path.
-    if (wide && (!checked || !limit) && !t.isFalse(active)) {
+    if (wide && !limit && !t.isFalse(active)) {
       Term failed = enc.fresh(Type::getInt1Ty(c.getContext()), "printf_encoding_error");
       stopped = t.lor(stopped, t.land(active, failed));
     }
@@ -3157,7 +3160,7 @@ private:
   // (Memory::expired), named when it can be only one, and the bytes must
   // fit in p's object (Memory::outOfBounds), named by the object's kind.
   void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
-                    const memory::State &st) {
+                    const memory::State &st, bool stringRead = false) {
     if (!accessChecked())
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
@@ -3167,7 +3170,7 @@ private:
       std::string comment = "dereference failure: accessed expired variable pointer";
       if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
         comment += " `" + name->name + "'";
-      assertion(at, expired, std::move(comment), "", &expiredCheck,
+      assertion(at, expired, std::move(comment), "", stringRead ? &printedExpiredCheck : &expiredCheck,
                 checks::Property::ExpiredPointer);
     }
     bool heap, scalar;
@@ -3182,7 +3185,7 @@ private:
                              : "dereference failure: Access to object out of bounds")
                      : (heap ? "dereference failure: array bounds violated: heap object"
                              : "dereference failure: array bounds violated"),
-              "", &boundsCheck,
+              "", stringRead ? &printedBoundsCheck : &boundsCheck,
               scalar ? (heap ? checks::Property::HeapObjectBounds : checks::Property::ObjectBounds)
                      : (heap ? checks::Property::HeapArrayBounds : checks::Property::ArrayBounds));
   }
