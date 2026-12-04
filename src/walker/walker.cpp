@@ -206,6 +206,7 @@ public:
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str()));
     Module &m = *f.getParent();
+    mem.reuseFreed = m.getModuleFlag("vereda.address-compares");
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
@@ -3767,7 +3768,7 @@ private:
     ok = t.land(ok, mem.fits(size));
     if (!opts.forceMallocSuccess && !failureExits(c))
       ok = t.land(ok, enc.fresh(Type::getInt1Ty(c.getContext()), "malloc_succeeds"));
-    Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap);
+    Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap, &st);
     if (isCalloc) {
       // A size that is not constant gets a constant array of zeros, whatever
       // it is on the path. A product beyond the largest object makes ok
