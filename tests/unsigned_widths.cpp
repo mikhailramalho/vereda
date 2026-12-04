@@ -57,11 +57,13 @@ int main() {
   // whose source symbol may be zero.
   prove(t.zext(symbol(4), 28), t.add(t.zext(symbol(3), 29), t.bv(1, 32)));
 
-  Term a = symbol(8), b = symbol(8);
-  t.bound(a, 13);
-  t.bound(b, 7);
-  prove(a, b, {s.mkBVUlt(t.solverTerm(a), t.solverTerm(t.bv(13, 8))),
-               s.mkBVUlt(t.solverTerm(b), t.solverTerm(t.bv(7, 8)))});
+  for (unsigned width : {8u, 32u, 64u}) {
+    Term a = symbol(width), b = symbol(width);
+    t.bound(a, 13);
+    t.bound(b, 7);
+    prove(a, b, {s.mkBVUlt(t.solverTerm(a), t.solverTerm(t.bv(13, width))),
+                 s.mkBVUlt(t.solverTerm(b), t.solverTerm(t.bv(7, width)))});
+  }
 
   // Querying a path's bounds must never make those bounds available to the
   // globally shared builder or poison its range cache.
@@ -74,5 +76,9 @@ int main() {
   assert(t.range(u, onlyOnPath)->hi == 3);
   assert(t.range(v, onlyOnPath)->hi == 3);
   prove(u, v);
+  Term nextU = t.add(u, t.bv(1, 32)), nextV = t.add(v, t.bv(1, 32));
+  assert(t.range(nextU, onlyOnPath)->hi == 4);
+  assert(t.range(nextV, onlyOnPath)->hi == 4);
+  prove(nextU, nextV);
   return 0;
 }
