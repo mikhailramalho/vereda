@@ -107,3 +107,5 @@ and later compute expm1f, log1pf, tanhf and erff with CORE-MATH's
 correctly rounded code. The safe tasks that compare two calls (monotonicity,
 derivative, inverse) mostly still time out with a cheaper model; they need
 facts about the function, not only a cheaper formula.
+
+Follow-up issues: #906, #907, #908, #909.
