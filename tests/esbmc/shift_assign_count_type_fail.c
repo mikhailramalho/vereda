@@ -13,8 +13,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/shift_assign_count_type_fail
 // RUN: --ub-signed-overflow-check --ub-shift-check
-// EXPECT: ^  undefined behavior on shift operation lshr$
+// EXPECT: ^\s*FAILED\s+\[main\.shift-undefined-behavior\.\d+\]\s+line +11\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  undefined behavior on shift operation lshr$
-// MODE: FUTURE
-// Vereda: verdict FAILED

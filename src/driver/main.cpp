@@ -383,14 +383,21 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   // Later solving phases need fresh instances to discard earlier properties.
   // The first phase keeps marked walk-query state unless --fresh-solver asks
   // to discard it (#452). Across incremental-BMC bounds, renewing is opt-in.
-  bool canRenew = solver.supports(camada::SolverFeature::Renew);
-  bool renewBeforeSolve = !incrementalSolver && (!incrementalBMC || freshSolver) && canRenew;
+  bool renewBeforeSolve = !incrementalSolver && (!incrementalBMC || freshSolver);
   progress((state->resumable() ? "Resuming " : "Walking ") + entry);
   vereda::util::Stopwatch walkTime;
   auto &terms = state->terms;
   auto &checks = state->checks;
   auto &trace = state->trace;
   unsigned symbols = 0;
+  // Peak memory after the walk covers the walker and the terms it built;
+  // the growth during solving is the solver's search. Printed also for a
+  // walk that fails, so its time shows in the log.
+  auto walked = [&] {
+    info() << "Walk time: " << walkTime.elapsed() << " (" << checks.size()
+           << (checks.size() == 1 ? " check, " : " checks, ") << symbols
+           << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+  };
   constexpr unsigned MaxBoundedUnroll = 1024;
   unsigned boundedLimit = !incrementalBMC
                               ? (bound ? 0u : MaxBoundedUnroll)
@@ -420,21 +427,20 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
-    if (Error e = state->walk ? state->walk->advance(bound)
-                             : vereda::walker::walk(fn, walkOpts, enc, memory, checks, trace))
-      return finish(unknown(toString(std::move(e))));
+    Error e = state->walk ? state->walk->advance(bound)
+                          : vereda::walker::walk(fn, walkOpts, enc, memory, checks, trace);
     symbols = enc.symbolCount();
+    if (e) {
+      walked();
+      return finish(unknown(toString(std::move(e))));
+    }
   }
   if (!state->resumable()) {
     state->walk.reset();
     state->encoder.reset();
     state->memory.reset();
   }
-  // Peak memory after the walk covers the walker and the terms it built;
-  // the growth during solving is the solver's search.
-  info() << "Walk time: " << walkTime.elapsed() << " (" << checks.size()
-         << (checks.size() == 1 ? " check, " : " checks, ") << symbols
-         << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+  walked();
   outs().flush(); // solving may run until a timeout kills the process
 
   if (dumpSMTOnly || dumpSMTToo) {
@@ -517,11 +523,9 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     }
   }
   bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
-  bool mayRewalk =
-      !useIncremental && !canRenew && (multiProperty || (hasNonConstAssert && hasNonConstUnwind));
   // A resumable walk still points into the IR, and an open unwinding check may
   // ask for a larger bound, which walks the IR again.
-  if (!state->resumable() && !mayRewalk) {
+  if (!state->resumable()) {
     trace.releaseInternTables();
     if (releaseModule && (!incrementalBMC || !hasOpenUnwind))
       releaseModule->reset();
@@ -538,11 +542,10 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     raw_string_ostream(msg) << "Solving time: " << solveTime.elapsed() << " (peak memory "
                             << vereda::util::peakMemory() << ")";
     info() << msg << "\n";
+    outs().flush();
   };
-  auto onViolated = [&](const vereda::checks::Checks &curChecks,
-                        const vereda::walker::Trace &curTrace, size_t idx,
-                        vereda::solver::Model &model) {
-    const vereda::checks::Check &c = curChecks[idx];
+  auto onViolated = [&](const vereda::checks::Check &c, vereda::solver::Model &model) {
+    size_t idx = &c - checks.data();
     // Under --incremental-bmc an unwound loop asks for a larger bound;
     // it is not a bug to show.
     if (incrementalBMC && !isAssertion(c))
@@ -553,12 +556,12 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     // One reader per solver answer, shared by every check it violates and by
     // the witness, so no value is asked of the solver twice.
     model.assumeTrue(c.violated);
-    vereda::witness::printCounterexample(model, curTrace, curChecks, idx, outs(),
+    vereda::witness::printCounterexample(model, trace, checks, idx, outs(),
                                            showLibraryStates);
     if (witnessInfo && !witnessWritten) {
       outs().flush(); // the file may be standard output too
       Error err = vereda::witness::violationWitness(
-          model, curTrace, curChecks, idx, *witnessInfo, entry,
+          model, trace, checks, idx, *witnessInfo, entry,
           [&](function_ref<void(raw_ostream &)> write) {
             witnessWritten = true;
             std::error_code ec;
@@ -572,70 +575,14 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
         errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
     }
   };
-  std::unique_ptr<BMCState> freshState;
-  bool initialSolverUsed = false;
+  bool solverUsed = false;
   if (renewBeforeSolve)
     terms.renew(/*force=*/freshSolver);
   vereda::solver::Verdict verdict =
       useIncremental
-          ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC,
-                                   [&](const vereda::checks::Check &c,
-                                       vereda::solver::Model &model) {
-                                     onViolated(checks, trace, &c - checks.data(), model);
-                                   })
-          : vereda::solver::decideNonIncremental(
-                terms, checks, multiProperty, incrementalBMC,
-                [&]() -> std::pair<vereda::encode::Terms *, const vereda::checks::Checks *> {
-                  if (canRenew) {
-                    terms.renew(/*force=*/true);
-                    return {&terms, &checks};
-                  }
-                  freshState.reset();
-                  Expected<camada::SMTSolverRef> created =
-                      vereda::solver::create(solverKind, /*incremental=*/false);
-                  if (!created) {
-                    consumeError(created.takeError());
-                    return {nullptr, nullptr};
-                  }
-                  try {
-                    freshState = std::make_unique<BMCState>(std::move(*created), fn, checkUninit);
-                  } catch (const vereda::Unsupported &) {
-                    return {nullptr, nullptr};
-                  }
-                  vereda::walker::Options rewalkOpts{bound,
-                                                     !noUnwindingAssertions || incrementalBMC,
-                                                     forceMallocSuccess,
-                                                     property,
-                                                     /*showIterations=*/false,
-                                                     !noSummarizeArrayLoops,
-                                                     !witnessFile.empty(),
-                                                     ubPointerCheck,
-                                                     vlaSizeCheck,
-                                                     !noAssertions,
-                                                     multiProperty,
-                                                     checkUninit,
-                                                     boundedLimit,
-                                                     loopBounds};
-                  rewalkOpts.pragmaBounds = !incrementalBMC;
-                  if (Error e = vereda::walker::walk(fn, rewalkOpts, *freshState->encoder,
-                                                     *freshState->memory, freshState->checks,
-                                                     freshState->trace)) {
-                    consumeError(std::move(e));
-                    return {nullptr, nullptr};
-                  }
-                  freshState->encoder.reset();
-                  freshState->memory.reset();
-                  freshState->terms.releaseWalkTables();
-                  freshState->trace.releaseInternTables();
-                  return {&freshState->terms, &freshState->checks};
-                },
-                [&](vereda::encode::Terms &curTerms, const vereda::checks::Checks &curChecks,
-                    size_t idx, vereda::solver::Model &model) {
-                  const vereda::walker::Trace &curTrace =
-                      (&curTerms == &terms) ? trace : freshState->trace;
-                  onViolated(curChecks, curTrace, idx, model);
-                },
-                initialSolverUsed);
+          ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated)
+          : vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
+                                                 onViolated, solverUsed);
   if (!traced)
     solvingTime();
 
@@ -646,10 +593,16 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   for (size_t i = 0; i < checks.size(); ++i)
     bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
   if (incrementalBMC && verdict.check && !bug) {
-    info() << "Bound " << bound << " too small: " << verdict.check->comment << "\n";
+    const auto &c = *verdict.check;
+    info() << "Bound " << bound << " too small: " << c.comment
+           << " function " << c.loc.function;
+    if (c.loc.line)
+      outs() << " line " << c.loc.line;
+    outs() << "\n";
+    outs().flush();
     *unwindsAt = verdict.check->unwindsAt;
     // The solver holds the last phase's query; a resumed walk needs it without.
-    if (initialSolverUsed) {
+    if (solverUsed) {
       if (state->resumable())
         terms.renew();
       else
@@ -696,7 +649,10 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     auto deref = [&] {
       vereda::checks::Property p = verdict.check->property;
       return p == vereda::checks::Property::NullDereference ||
+             p == vereda::checks::Property::CodeDereference ||
+             p == vereda::checks::Property::InvalidPointer ||
              p == vereda::checks::Property::UseAfterFree ||
+             p == vereda::checks::Property::InvalidPointer ||
              p == vereda::checks::Property::MemcpyBounds ||
              p == vereda::checks::Property::MemsetBounds ||
              p == vereda::checks::Property::MemcmpBounds ||
@@ -720,6 +676,19 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   outs() << "\n";
   svcomp("TRUE");
   return finish(0);
+}
+
+// Under no-overflow the walker checks only clang's sanitizer traps and
+// handlers, and Rust's overflow panics. LLVM folds away the checks it
+// proves, so with none of them left no bound can fail one (#870).
+static bool hasOverflowChecks(const Module &m) {
+  for (const Function &f : m) {
+    StringRef n = f.getName();
+    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
+                           n.starts_with("_R") || n.starts_with("_ZN")))
+      return true;
+  }
+  return false;
 }
 
 static int run(int argc, char **argv) {
@@ -841,6 +810,15 @@ static int run(int argc, char **argv) {
     }
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
+  }
+
+  if (property == Property::NoOverflow && !hasOverflowChecks(**module)) {
+    results();
+    outs() << "\nNo overflow check is left after IR preparation\n\n";
+    WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
+    outs() << "\n";
+    svcomp("TRUE");
+    return finish(0);
   }
 
   std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;

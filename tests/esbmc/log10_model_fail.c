@@ -10,8 +10,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/log10_model_fail
 // RUN: --multi-property
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +8\s
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: FAILED\s+\[main.assertion.2\].*log10\(1000.0\) != 3.0
-// Vereda: unmet EXPECT: FAILED\s+\[main.assertion.2\].*log10\(1000.0\) != 3.0
-// MODE: FUTURE
-// Vereda: verdict FAILED

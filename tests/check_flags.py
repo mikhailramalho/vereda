@@ -336,7 +336,10 @@ with tempfile.TemporaryDirectory() as directory:
                       " for (unsigned i = 0; i < 1024; ++i) a[i] = i / d; return 0; }\n")
     for property_name in ("unreach-call", "no-overflow"):
         flags = ["--property", property_name]
-        output = check(command + [str(source)] + flags, 0, "Summarised 1 array loop(s)")
+        # No-overflow has no check left here, so it answers without a walk (#870).
+        output = check(command + [str(source)] + flags, 0,
+                       "Summarised 1 array loop(s)" if property_name == "unreach-call"
+                       else "No overflow check is left")
         assert "VERIFICATION SUCCESSFUL" in output, output
         prepared = check(command + [str(source), "--dump-ir-only"] + flags, 0, "define")
         assert "__vereda_check_divisor" not in prepared, prepared

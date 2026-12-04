@@ -1,7 +1,7 @@
 // --incremental-bmc raises the bound past failed recursion unwinding
 // assertions too: f(3) recurses four deep.
 // RUN: --incremental-bmc
-// EXPECT: ^\[INFO\] Bound 3 too small: recursion unwinding assertion$
+// EXPECT: ^\[INFO\] Bound 3 too small: recursion unwinding assertion function f line [0-9]+$
 // EXPECT-NOT: ^\[INFO\] Bound 4 too small
 // EXPECT: ^VERIFICATION FAILED$
 extern void __VERIFIER_assert(int);

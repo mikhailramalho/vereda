@@ -26,8 +26,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/nondet_union_slot_const_prop_fail
-// EXPECT: ^State 1 file .*nondet_union_slot_const_prop_fail\.c line 25 column 3 function main thread 0$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +25\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^State 1 file .*nondet_union_slot_const_prop_fail\.c line 25 column 3 function main thread 0$
-// MODE: FUTURE
-// Vereda: verdict FAILED

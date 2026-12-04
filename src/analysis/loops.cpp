@@ -93,7 +93,8 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
     return (ok && ok->isOne()) || counted.preconditions;
   }
   if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull" ||
-      name == "__vereda_check_alignment" || name == "__vereda_check_deref" ||
+      name == "__vereda_check_call" || name == "__vereda_check_alignment" ||
+      name == "__vereda_check_deref" ||
       name == "__vereda_check_access")
     return counted.preconditions;
   if (name == "__ubsan_handle_divrem_overflow_abort")

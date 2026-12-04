@@ -10,10 +10,23 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_test(NAME vereda/fnptr_check_policy
+           COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/fnptr_check_policy.py"
+                   "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+                   "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/fnptr_check_policy PROPERTIES LABELS vereda TIMEOUT 120)
+  add_executable(vereda-unsigned-widths unsigned_widths.cpp)
+  target_link_libraries(vereda-unsigned-widths PRIVATE libvereda)
+  add_test(NAME vereda/unsigned_widths COMMAND vereda-unsigned-widths)
+  set_tests_properties(vereda/unsigned_widths PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/count_zeros
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/count_zeros.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/count_zeros PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/progress_flush
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/progress_flush.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/progress_flush PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/float_cast_overflow
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/float_cast_overflow.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
@@ -42,6 +55,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-store-reads PRIVATE libvereda)
   add_test(NAME vereda/store_reads COMMAND vereda-store-reads)
   set_tests_properties(vereda/store_reads PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-memory-stride-joins memory_stride_joins.cpp)
+  target_link_libraries(vereda-memory-stride-joins PRIVATE libvereda)
+  add_test(NAME vereda/memory_stride_joins COMMAND vereda-memory-stride-joins)
+  set_tests_properties(vereda/memory_stride_joins PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-memory-flush memory_flush.cpp)
   target_link_libraries(vereda-memory-flush PRIVATE libvereda)
   add_test(NAME vereda/memory_flush COMMAND vereda-memory-flush)
@@ -50,6 +67,11 @@ if(TARGET libvereda)
   target_link_libraries(vereda-memory-pointer-context PRIVATE libvereda)
   add_test(NAME vereda/memory_pointer_context COMMAND vereda-memory-pointer-context)
   set_tests_properties(vereda/memory_pointer_context PROPERTIES LABELS vereda TIMEOUT 60)
+
+  add_executable(vereda-memory-havoc-provenance memory_havoc_provenance.cpp)
+  target_link_libraries(vereda-memory-havoc-provenance PRIVATE libvereda)
+  add_test(NAME vereda/memory_havoc_provenance COMMAND vereda-memory-havoc-provenance)
+  set_tests_properties(vereda/memory_havoc_provenance PROPERTIES LABELS vereda TIMEOUT 60)
 
   add_executable(vereda-memory-addresses memory_addresses.cpp)
   target_link_libraries(vereda-memory-addresses PRIVATE libvereda)

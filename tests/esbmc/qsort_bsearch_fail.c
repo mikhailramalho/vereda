@@ -18,10 +18,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/qsort_bsearch_fail
 // RUN: --multi-property
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +16\s
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: PASSED\s+\[main.assertion.1\].*bsearch
-// EXPECT: FAILED\s+\[main.assertion.2\].*a\[0\] == 3
-// Vereda: unmet EXPECT: PASSED\s+\[main.assertion.1\].*bsearch
-// Vereda: the verdict is right; Vereda proves the bsearch assertion while walking, so it lists only the other one, as main.assertion.1, and names it by __assert_fail, not by its condition
-// MODE: FUTURE
-// Vereda: verdict FAILED

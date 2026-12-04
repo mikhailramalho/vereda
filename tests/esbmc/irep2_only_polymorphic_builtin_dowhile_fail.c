@@ -13,8 +13,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/irep2_only_polymorphic_builtin_dowhile_fail
 // RUN: --std c11 --incremental-bmc
-// EXPECT: ^\s*FAILED\s+\[__c11_atomic_load\.null-pointer-dereference\.1\]\s+line +11\s+dereference failure: NULL pointer$
+// EXPECT: ^\s*FAILED\s+\[main\.null-pointer-dereference\.\d+\]\s+line +11\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^\s*FAILED\s+\[__c11_atomic_load\.null-pointer-dereference\.1\]\s+line +11\s+dereference failure: NULL pointer$
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -4,6 +4,8 @@
 #include "memory/memory.h"
 #include "solver/solver.h"
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Type.h>
 #include <cassert>
 
 using vereda::encode::Term;
@@ -30,6 +32,39 @@ int main() {
         assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(recovered, expected)))}) ==
                camada::CheckResult::UNSAT);
       }
+
+  // Unknown external code addresses and invalid object provenance differ.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    unsigned objBits = mem.object(mem.null()).width();
+    Term external = mem.ptr(t.bv(0, objBits), t.bv(1234, bits));
+    Term invalid = mem.ptr(t.bv(-2, objBits), t.bv(0, bits));
+    auto unknownCode = mem.invalidCode(external), badCode = mem.invalidCode(invalid);
+    assert(t.isFalse(unknownCode.data) && t.isFalse(unknownCode.offset) &&
+           t.isFalse(unknownCode.invalid));
+    assert(t.isTrue(badCode.invalid));
+    Term g = t.symbol("invalid_choice", (*solver)->mkBoolSort());
+    auto chosen = mem.invalidCode(t.ite(g, invalid, external));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(chosen.invalid, g)))}) ==
+           camada::CheckResult::UNSAT);
+    // The same raw address may now overlap an object allocated later.
+    auto before = mem.markObjects();
+    Term data = mem.allocate(t.bv(8, bits), 8, t.boolean(true));
+    Term inside = t.ule(t.sub(t.bv(1234, bits), mem.address(data)), t.bv(8, bits));
+    auto after = mem.invalidCode(external);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(after.data, inside)))}) ==
+           camada::CheckResult::UNSAT);
+    mem.rollbackObjects(before);
+    Term next = mem.allocate(t.bv(8, bits), 8, t.boolean(true));
+    Term nextInside = t.ule(t.sub(t.bv(1234, bits), mem.address(next)), t.bv(8, bits));
+    auto rolled = mem.invalidCode(external);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(rolled.data, nextInside)))}) ==
+           camada::CheckResult::UNSAT);
+  }
 
   // Deep pointer-choice chains must not overflow the stack in aligned, isNull,
   // or fromAddress.
@@ -70,5 +105,24 @@ int main() {
     // 200,000 levels down to address 0 (null) without hitting the 32-split cap.
     mem.setContext(t.lnot(c));
     assert(mem.fromAddress(addrChain) == mem.null());
+  }
+
+  // A load through a pointer advanced once per loop iteration drops the null
+  // sides of a choice per iteration without overflowing the stack (#852).
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl("e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    auto boolSort = (*solver)->mkBoolSort();
+    Term p0 = mem.allocate(t.bv(512, 64), 8, t.boolean(true));
+    Term chain = p0;
+    for (unsigned i = 0; i < 500000; ++i)
+      chain = t.ite(t.symbol("c" + std::to_string(i), boolSort),
+                    mem.advance(p0, t.bv(i % 512, 64)), chain);
+    llvm::LLVMContext ctx;
+    vereda::memory::State st = mem.initial();
+    mem.load(st, chain, llvm::Type::getInt8Ty(ctx));
   }
 }

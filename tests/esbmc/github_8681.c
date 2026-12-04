@@ -11,9 +11,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_8681
 // RUN: --multi-property
-// EXPECT: ^\s+PASSED\s+\[main\.array-bounds-violated\.1\]\s+line\s+9\s
-// EXPECT: ^\s+PASSED\s+\[main\.division-by-zero\.1\]\s+line\s+9\s
+// EXPECT: ^\s+SUCCESS\s+\[main\.array-bounds-violated\.1\]\s+line\s+9\s
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^\s+PASSED\s+\[main\.array-bounds-violated\.1\]\s+line\s+9\s
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

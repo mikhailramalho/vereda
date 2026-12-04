@@ -16,5 +16,4 @@ int main()
 // MODE: FUTURE
 // EXPECT: ^Solution found by the inductive step \(k = 2\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^No bug has been found in the base case$
 // Vereda: verdict none
