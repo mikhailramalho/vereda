@@ -38,7 +38,7 @@ STOPPED = ("Timeout", "Out of memory", "Crash", "Error")
 
 Stats = collections.namedtuple(
     "Stats", "set task kind cpu k stage solved steps prep walk solve symbols walk_exp solve_exp "
-             "bodyless")
+             "bodyless cut")
 
 
 def runs(directory):
@@ -90,7 +90,9 @@ def parse(item):
     # flushes its output only after each walk, and a limit's SIGKILL loses
     # the rest, so a run that ends after a walk was solving that bound or
     # walking the next.
-    k, stage, solved, prep, symbols = 0, "none", False, 0.0, 0
+    # cut: the walk or solve the log shows starting but not ending, the step
+    # a limit stopped; the driver flushes each progress line since #871.
+    k, stage, solved, prep, symbols, cut = 0, "none", False, 0.0, 0, None
     ks, walks, solves, bodyless = [], [], [], set()
     try:
         f = io.TextIOWrapper(ZIPS[logs].open(member), errors="replace")
@@ -100,6 +102,10 @@ def parse(item):
         for line in f:
             if line.startswith("[PROGRESS] Checking bound k = "):
                 k = int(line[30:])
+            elif line.startswith(("[PROGRESS] Walking ", "[PROGRESS] Resuming ")):
+                cut = "walk"
+            elif line.startswith("[PROGRESS] Solving with "):
+                cut = "solve"
             elif line.startswith("[INFO] Walk time: "):
                 m = WALK.match(line)
                 stage = "walk"
@@ -107,9 +113,11 @@ def parse(item):
                 walks.append(float(m[1]))
                 solves.append(0.0)
                 symbols = int(m[3])
+                cut = None
             elif line.startswith("[INFO] Solving time: "):
                 solved = True
                 stage = "solve"
+                cut = None
                 if solves:
                     solves[-1] = float(line[21:line.index("s ")])
             elif line.startswith("[WARNING] no body for function "):
@@ -119,9 +127,10 @@ def parse(item):
                 prep = float(line[28:].strip().rstrip("s"))
             elif line.startswith("VERIFICATION "):
                 stage = "verdict"
+                cut = None
     return Stats(cat, task, ci.kind(info), info.cputime, k, stage, solved, len(ks), prep,
                  sum(walks), sum(solves), symbols, exponent(ks, walks), exponent(ks, solves),
-                 tuple(sorted(bodyless)))
+                 tuple(sorted(bodyless)), cut)
 
 
 def growth(p):
@@ -210,13 +219,17 @@ def report(stats, top):  # pylint: disable=too-many-locals
         print(f"| `{fn}` | {sum(c.values())} | " + " | ".join(str(c[x]) for x in cols) + " |")
 
     print("\n### Where the time went\n")
-    print("Total CPU time and, of it, IR preparation, walk and solve; the rest is compiling, "
-          "the trace and the steps a limit stopped.\n")
-    print("| Set | CPU | IR | Walk | Solve | Rest | Steps | Symbols (median) |")
+    print("Total CPU time and, of it, IR preparation, walk and solve. A walk or solve a limit "
+          "stopped counts with its phase when the log shows it starting (logs since #871). "
+          "Other is the front end, compiling, the trace and the stopped steps the log does not "
+          "place.\n")
+    print("| Set | CPU | IR | Walk | Solve | Other | Steps | Symbols (median) |")
     print("|---|---|---|---|---|---|---|---|")
     for name, group in sets:
         total = sum(s.cpu for s in group) or 1e-9
-        parts = [sum(getattr(s, x) for s in group) for x in ("prep", "walk", "solve")]
+        parts = [sum(s.prep for s in group)] + [
+            sum(getattr(s, x) + (max(0.0, s.cpu - s.prep - s.walk - s.solve) if s.cut == x else 0)
+                for s in group) for x in ("walk", "solve")]
         parts.append(total - sum(parts))
         # The largest share in bold: where the set's time went.
         shares = [f"**{100 * p / total:.0f}%**" if p == max(parts) else f"{100 * p / total:.0f}%"
