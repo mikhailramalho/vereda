@@ -3,26 +3,22 @@
 // message, zero or an error. Without descriptor state, preserve the bytes
 // beyond the request, but do not promise a suffix untouched past the result.
 #include <errno.h>
+#include <limits.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 long __VERIFIER_nondet_long(void);
 unsigned long __VERIFIER_nondet_ulong(void);
+unsigned char __VERIFIER_nondet_uchar(void);
 int __VERIFIER_nondet_int(void);
 unsigned int __VERIFIER_nondet_uint(void);
-char __VERIFIER_nondet_char(void);
 void __VERIFIER_assume(int);
 void __vereda_input_memory(void *, size_t);
 void __vereda_input_unsupported(void);
 
 static void input_bytes(void *buf, size_t n) {
-  if (n) {
-    // Check the actual copied range, including null and freed pointers,
-    // without reading uninitialised input or unrolling a byte loop.
-    ((char *)buf)[0] = __VERIFIER_nondet_char();
-    ((char *)buf)[n - 1] = __VERIFIER_nondet_char();
+  if (n)
     __vereda_input_memory(buf, n);
-  }
 }
 
 static ssize_t input(void *buf, size_t n) {
@@ -31,7 +27,10 @@ static ssize_t input(void *buf, size_t n) {
   // The unsigned comparison preserves counts above SSIZE_MAX. A signed
   // cast of n would instead erase successful reads of those counts.
   __VERIFIER_assume(r >= -1 && (r == -1 || (size_t)r <= n));
-  size_t copied = __VERIFIER_nondet_ulong();
+  // Small requests need only a byte of nondeterminism. Larger requests
+  // retain the full unsigned range, including counts above SSIZE_MAX.
+  size_t copied = n <= UCHAR_MAX ? __VERIFIER_nondet_uchar()
+                                : __VERIFIER_nondet_ulong();
   // Successful input supplies at least r bytes, but checksum-on-copy
   // retries may already have modified a longer prefix of this request.
   __VERIFIER_assume(copied <= n && (r < 0 || copied >= (size_t)r));

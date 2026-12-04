@@ -5,7 +5,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <unistd.h>
-long __VERIFIER_nondet_long(void) { return LONG_MAX; }
+__attribute__((used)) long __VERIFIER_nondet_long(void) { return LONG_MAX; }
 int main(void) {
   char b[4];
   read(0, b + 2, SIZE_MAX);

@@ -5,12 +5,12 @@
 // UINT_MAX bytes at offset two wrap the source endpoint on ILP32.
 #include <limits.h>
 #include <sys/socket.h>
-long __VERIFIER_nondet_long(void) { return -1; }
-int __VERIFIER_nondet_int(void) { return 1; }
-unsigned long __VERIFIER_nondet_ulong(void) {
-  static unsigned calls;
-  return calls++ ? UINT_MAX : 0;
+__attribute__((used)) long __VERIFIER_nondet_long(void) { return -1; }
+__attribute__((used)) int __VERIFIER_nondet_int(void) { return 1; }
+__attribute__((used)) unsigned long __VERIFIER_nondet_ulong(void) {
+  return UINT_MAX;
 }
+
 int main(void) {
   char a[4];
   socklen_t n = UINT_MAX;

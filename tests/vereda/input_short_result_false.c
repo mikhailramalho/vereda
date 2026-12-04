@@ -3,8 +3,8 @@
 // shorter datagram is returned. Descriptor state is not tracked.
 #include <assert.h>
 #include <unistd.h>
-long __VERIFIER_nondet_long(void) { return 1; }
-unsigned long __VERIFIER_nondet_ulong(void) { return 2; }
+__attribute__((used)) long __VERIFIER_nondet_long(void) { return 1; }
+__attribute__((used)) unsigned char __VERIFIER_nondet_uchar(void) { return 2; }
 int main(void) {
   char b[3] = {7, 9, 11};
   read(0, b, 2);
