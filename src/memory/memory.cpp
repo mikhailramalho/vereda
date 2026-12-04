@@ -509,7 +509,7 @@ State Memory::initial() {
   SMTSortRef index = pointerSort();
   std::string n = std::to_string(fresh++);
   State st{t.symbol("memory#" + n, s.mkArraySort(index, s.mkBVSort(8))),
-           t.constArray(index, t.bv(trackGarbage ? GarbageProvenance : IntProvenance, ObjBits))};
+           t.constArray(index, t.bv(IntProvenance, ObjBits))};
   if (trackInit)
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
@@ -537,7 +537,22 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
 }
 
 Term Memory::garbage(Term p) {
-  return t.eq(object(p), t.bv(GarbageProvenance, ObjBits));
+  if (!trackGarbage)
+    return t.boolean(false);
+  Term id = t.bv(GarbageProvenance, ObjBits);
+  llvm::DenseMap<const void *, Term> memo;
+  std::function<Term(Term)> go = [&](Term o) -> Term {
+    if (t.constant(o))
+      return t.boolean(o == id);
+    if (auto it = garbageOf.find(o.id()); it != garbageOf.end())
+      return it->second.second;
+    if (auto it = memo.find(o.id()); it != memo.end())
+      return it->second;
+    Term c, x, y;
+    Term r = t.split(o, c, x, y) ? t.ite(c, go(x), go(y)) : t.eq(o, id);
+    return memo[o.id()] = r;
+  };
+  return go(object(p));
 }
 
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
@@ -720,6 +735,13 @@ void Memory::markInitialisedObject(State &st, uint64_t o) {
   st.knownInit.eraseObject(o);
   st.initFlushed.eraseObject(o);
   st.objInit.set({o, 0}, t.boolean(true));
+}
+
+void Memory::markGarbage(State &st, Term p) {
+  std::optional<Key> k = key(p);
+  if (trackGarbage && k && !st.separate.find({k->first, 0}))
+    st.separate.set({k->first, 0},
+                    {st.data, t.constArray(pointerSort(), t.bv(GarbageProvenance, ObjBits))});
 }
 
 void Memory::markUninitialised(State &st, Term p) {
@@ -1786,20 +1808,22 @@ Term Memory::load(State &st, Term p, Type *ty) {
       }
       // Bytes nothing wrote, of a heap or stack object: a pointer of them
       // that is not null points to no object. Elsewhere they are an integer's.
+      // Its address is its bits (base), so ptr(obj, bits - base(obj)) below
+      // is that pointer.
       Term garbageId = t.bv(GarbageProvenance, ObjBits),
-           wild = trackGarbage ? t.eq(obj, garbageId) : t.boolean(false);
+           wild = trackGarbage ? t.eq(obj, garbageId) : t.boolean(false), tame = wild;
       if (!t.isFalse(wild)) {
         Term own = t.boolean(false), at = object(p);
         for (uint64_t o : candidates(p))
           if (o && o < objects.size() && objects[o].kind != Kind::Static)
             own = t.lor(own, t.eq(at, t.bv(o, ObjBits)));
-        obj = t.ite(wild, t.bv(IntProvenance, ObjBits), obj);
         wild = t.land(wild, t.land(own, t.lnot(t.eq(bits, t.bv(0, ptrBits)))));
+        tame = t.land(tame, t.lnot(wild));
       }
       // Bytes of an integer, among them a pointer made from one (see store),
       // which an object allocated since may now cover: the address is
       // converted now, as a fresh conversion would be (#75).
-      Term isInt = t.eq(obj, t.bv(IntProvenance, ObjBits));
+      Term isInt = t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), tame);
       Term r = t.isTrue(isInt)  ? fromAddress(bits)
                : t.isFalse(isInt) ? ptr(obj, t.sub(bits, base(obj)))
                                   : t.ite(isInt, fromAddress(bits), ptr(obj, t.sub(bits, base(obj))));
@@ -1809,7 +1833,9 @@ Term Memory::load(State &st, Term p, Type *ty) {
       if (!t.isTrue(isInt) && !t.constant(r) && !nullEq.count(r.id()))
         nullEq[r.id()] = {r, t.land(t.eq(bits, t.bv(0, ptrBits)),
                                     t.lor(isInt, t.eq(obj, t.bv(0, ObjBits))))};
-      return t.isFalse(wild) ? r : t.ite(wild, ptr(garbageId, bits), r);
+      if (Term o = object(r); trackGarbage && !t.constant(o))
+        garbageOf.try_emplace(o.id(), o, wild);
+      return r;
     }
     if (ty->isIntegerTy(1))
       return t.eq(t.extract(bits, 0, 0), t.bv(1, 1));
@@ -2919,11 +2945,12 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
   for (uint64_t o : objs)
     flush(st, o);
   Term dObj = object(dst), dOff = offset(dst), intProv = t.bv(IntProvenance, ObjBits);
-  std::string id = std::to_string(fresh++);
   // below with byte d of the range replaced by value(d): below holds the
   // bytes of object o, indexed by offset if own() gave o its arrays, or
-  // (no o) the shared arrays.
+  // (no o) the shared arrays. Each wrap names its lambdas apart: one name
+  // and sort is one symbol, so a second wrap would read the first's.
   auto wrap = [&](const State::Cell &below, std::optional<uint64_t> o) {
+    std::string id = std::to_string(fresh++);
     bool byOffset = o && owned.count(*o);
     SMTSortRef index = byOffset ? s.mkBVSort(ptrBits) : pointerSort();
     auto inRange = [=, this](const Term &j) -> std::pair<Term, Term> {

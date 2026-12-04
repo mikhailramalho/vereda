@@ -3789,8 +3789,10 @@ private:
         mem.fill(st, p, t.bv(0, 8));
       else if (!t.isFalse(ok))
         mem.set(st, p, t.bv(0, 8), n->getZExtValue());
-    } else if (opts.uninitCheck) {
-      mem.markUninitialised(st, p);
+    } else {
+      mem.markGarbage(st, p);
+      if (opts.uninitCheck)
+        mem.markUninitialised(st, p);
     }
     enc.bind(&c, t.ite(ok, p, mem.null()));
   }

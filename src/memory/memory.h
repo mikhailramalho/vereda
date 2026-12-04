@@ -175,6 +175,9 @@ public:
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
+  // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
+  // wrote them yet. Other memory starts with the integer provenance.
+  void markGarbage(State &st, encode::Term p);
   // Path-sensitive byte-level initialisation tracking (active when trackInit is true).
   void markUninitialised(State &st, encode::Term p);
   void markInitialised(State &st, encode::Term p);
@@ -498,6 +501,10 @@ private:
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
+  // The object of a pointer load made (kept alive) -> where it is garbage,
+  // which load knows: comparing the object with the garbage id instead
+  // makes the solver go through every provenance store before it.
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> garbageOf;
   unsigned fresh = 0;
   unsigned nextBase = 1;
   bool trackInit = false;
