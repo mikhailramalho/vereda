@@ -66,7 +66,6 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Module.h>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <vector>
 

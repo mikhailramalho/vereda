@@ -87,4 +87,79 @@ CI cases while preserving private-target soundness is.
 The results above describe the previous implementation, not the review
 simplification. Fresh validation against current main is recorded below.
 
-Follow-up issues: #409.
+## Validation after the review simplification
+
+The baseline is GitHub main c62a777c. The independent #836 build is based
+on merge f2da4767, with the unused memory header removed. A scratch merge
+with #866 at 3afbf1dd adds only that PR's seven files relative to #836;
+the CMake conflict retains both memory unit-test targets. Builds use
+RelWithDebInfo, LLVM 23.1.6, camada 0.27 and mimalloc 3.7.0, and finish
+before timing starts.
+
+The independent build passes all 1659 Vereda selections, with one existing
+skip. The combined build passes all 1660, with the same skip. Both pass
+934 imported selections, including expected skips. Builds and suites use
+CPUs 20-39 and 60-79. The new bounds twins run on both pointer widths:
+main accepts both accesses, missing the invalid index 2; each corrected
+build accepts index 1 and reports the expected bounds violation at 2.
+The original reduced safe #809 reproducer still fails on main and passes
+with candidate recovery on both widths.
+
+The three-way local screen uses the same archived seventeen ReachSafety
+tasks and uthash configuration described above, plus seven watchlist
+fixtures with their RUN flags. Each fixture rotates build order on one
+physical core, with nine workers on CPUs 31-39, a 200-second wall cap and
+6 GB address-space cap. No own build or suite overlaps the timings. All
+75 executions complete and retain their verdicts. The eighteen-case CPU
+totals are 1655.63 seconds on main, 1653.07 for #836 alone and 1657.66
+for the combination. This shared-host screen establishes no broad gain.
+
+| Task | Main CPU s | #836 | +#866 | RSS change #836 / +#866 |
+| --- | ---: | ---: | ---: | ---: |
+| P05/40+ring02 | 109.0 | 109.96 | 109.96 | +1.3% / +1.9% |
+| P05/41+ring01 | 99.68 | 98.57 | 99.57 | +3.0% / +3.1% |
+| P05/44+ring02 | 103.52 | 103.33 | 101.9 | -0.5% / +0.7% |
+| P05/47+ring01 | 112.03 | 112.08 | 114.03 | +0.4% / -0.6% |
+| gcd1+newton2_5 | 115.39 | 115.11 | 114.25 | +13.6% / +7.0% |
+| gcd1+newton3_5 | 111.62 | 112.88 | 111.86 | +0.8% / -2.8% |
+| gcd2+newton3_7 | 111.5 | 111.43 | 113.08 | +2.7% / +1.6% |
+| coral20 | 114.04 | 113.1 | 112.73 | +0.2% / -1.3% |
+| hardness100/46 | 1.46 | 1.48 | 1.43 | -0.0% / -0.1% |
+| hardness50/76 | 1.03 | 1.03 | 1.04 | +0.0% / +0.0% |
+| lazyMod/brp2.4 | 125.17 | 125.72 | 124.62 | -0.2% / +0.3% |
+| log5 | 117.42 | 118.45 | 118.54 | -3.7% / +3.1% |
+| poly8 | 118.19 | 117.96 | 119.46 | -0.4% / -0.2% |
+| softmax7 | 119.48 | 115.74 | 119.46 | -0.3% / -0.3% |
+| cs_fib_longer | 89.18 | 89.76 | 90.09 | +1.5% / +1.2% |
+| hardness100/172 | 8.42 | 8.42 | 8.41 | +0.4% / -0.1% |
+| Fermat20 | 91.69 | 91.47 | 91.4 | +0.5% / +1.3% |
+| uthash | 106.81 | 106.58 | 105.83 | -0.9% / -1.8% |
+| 32_floppy | 89.96 | 91.61 | 113.77 | -1.1% / +1.4% |
+| 27_exStbFb | 96.79 | 96.16 | 96.37 | +3.9% / -1.2% |
+| 33_s3_srvr_blast_04 | 161.23 | 153.09 | 132.85 | -1.0% / +0.3% |
+| 11_cars | 23.67 | 24.69 | 24.51 | -7.1% / -7.9% |
+| lib_glob | 20.28 | 18.54 | 19.67 | -11.7% / -11.7% |
+| lib_glob_append | 8.88 | 7.19 | 7.11 | +2.5% / +1.2% |
+| 26_exStbKey | 3.49 | 3.54 | 2.88 | -0.0% / -34.0% |
+
+The initial gcd1+newton2_5 RSS increase is 13.6% for #836 alone. Two
+opposite-order confirmations reduce it to 0.6% and 7.9%; CPU changes are
+-5.3% and +6.3%. Their wall/CPU differences show shared-host contention.
+All verdicts remain SUCCESSFUL. The initial memory increase does not
+persist above 10%, but these pairs are not a stable speed measurement.
+
+For 32_floppy, the independent #836/main CPU pairs are 82.76/86.15 and
+88.74/83.18 seconds. Combined #836+#866 takes 104.68 and 107.10 seconds,
+so its roughly 25% slowdown repeats while its walk stays near 27 seconds
+and 321 symbols. The extra cost is in the final solve. Attribution against
+#866 alone on the same main revision is checked separately.
+
+A fourth build merges #866 at 3afbf1dd into the same main c62a777c,
+without #836. Its two opposite-order floppy pairs take 112.54/86.82
+and 112.07/91.69 CPU seconds (#866/main), with matching FAILED verdicts.
+The slowdown therefore also exists without candidate recovery; #873
+tracks this newer-main regression and blocks #866 pending a fix. Do not
+attribute this combined-stack slowdown to the cap simplification, or use
+its old-main field-read gains to dismiss the new result.
+
+Follow-up issues: #409, #873.
