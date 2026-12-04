@@ -27,6 +27,8 @@
 #include <map>
 #include <numeric>
 #include <set>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #ifdef VEREDA_MIMALLOC
 #include <mimalloc.h>
@@ -236,7 +238,42 @@ static const int ErrorExit = 6;
 
 [[noreturn]] static void outOfMemory() {
   outs().flush();
-  std::fputs("vereda: out of memory\n", stderr);
+  // The new-handler may run with no memory left for std::string or stdio's
+  // buffers. Format the process's own peak on the stack and write to stderr,
+  // leaving stdout dumps untouched even when their preparation runs out.
+  char report[sizeof("vereda: out of memory\n[INFO] Peak memory:  MB\n") +
+              3 * sizeof(long)] = "vereda: out of memory\n";
+  size_t size = sizeof("vereda: out of memory\n") - 1;
+  rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+    auto append = [&](const char *s) {
+      while (*s)
+        report[size++] = *s++;
+    };
+    append("[INFO] Peak memory: ");
+    unsigned long peak = usage.ru_maxrss / 1024; // KB on Linux
+    char digits[3 * sizeof(long)];
+    size_t count = 0;
+    do {
+      digits[count++] = '0' + peak % 10;
+      peak /= 10;
+    } while (peak);
+    while (count)
+      report[size++] = digits[--count];
+    append(" MB\n");
+  }
+  const char *next = report;
+  while (size) {
+    ssize_t written = ::write(STDERR_FILENO, next, size);
+    if (written > 0) {
+      next += written;
+      size -= written;
+    } else if (written < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
   std::_Exit(ErrorExit);
 }
 
