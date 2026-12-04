@@ -2533,13 +2533,14 @@ private:
     // condition-variable calls write only the lock or condition they get,
     // which the program does not read, so they write nothing here and keep
     // the rest of an object holding one.
-    if (warned.insert(callee).second)
-      util::warning("no body for function " + llvm::demangle(name.str()));
     unsigned params = c.getFunctionType()->getNumParams(), end = c.arg_size();
     StringRef f;
     bool format = c.getFunctionType()->isVarArg() && params &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
     bool scanf = format && name.ends_with("scanf"), print = format && name.ends_with("printf");
+    // These are modelled here, so they need no warning.
+    if (!scanf && !print && warned.insert(callee).second)
+      util::warning("no body for function " + llvm::demangle(name.str()));
     if (scanf || print)
       end = params;
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {

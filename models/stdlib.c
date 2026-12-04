@@ -253,7 +253,10 @@ void freeaddrinfo(struct addrinfo *ai) {
   }
 }
 
-// Any value from 0 to RAND_MAX (C17 7.22.2.1), so srand needs no model.
+// Any value from 0 to RAND_MAX (C17 7.22.2.1), whatever the seed: srand does
+// nothing.
+void srand(unsigned seed) { (void)seed; }
+
 int rand(void) {
   int r = __VERIFIER_nondet_int();
   __VERIFIER_assume(r >= 0 && r <= 2147483647); // glibc's RAND_MAX
