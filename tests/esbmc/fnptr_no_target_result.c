@@ -13,6 +13,5 @@ int main(void)
 // Needs: --closed-world-fnptr
 // RUN: --ub-pointer-check=false --closed-world-fnptr
 // MODE: FUTURE
-// EXPECT: ^No target candidate for function call \*ext_cb; assuming unreachable \(--closed-world-fnptr\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

@@ -11,9 +11,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/cwe_uninit_array
 // RUN: --ub-uninit-check --incremental-bmc
-// Vereda: unmet EXPECT: ^  CWE: CWE-457$ (Vereda prints no CWE line)
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  use of uninitialized variable: scores$
-// EXPECT: ^  CWE: CWE-457$
-// Vereda: verdict FAILED

@@ -73,7 +73,8 @@ it got worse, is now right (promote it), or just changed (re-mark it). New test 
 `tests/import_esbmc.py <esbmc>/regression [suite ...]` imports ESBMC's C tests,
 translating flags and dropping expectations only ESBMC's output can match (its VCC
 counts, its summary with a passed count, its `assertion <cond>` wording, `__ESBMC_assert`
-messages); tests needing flags Vereda lacks become FUTURE with a `// Needs:` line,
+messages, its own log lines, warnings and CWE tags); an alloca block ESBMC calls an
+invalidated dynamic object is Vereda's expired stack object; tests needing flags Vereda lacks become FUTURE with a `// Needs:` line,
 and so do tests still calling an `__ESBMC_*` or `__CPROVER_*` function after the renames
 (Vereda supports only `__VERIFIER_*` builtins), which `tests/run.py` skips without running;
 `--mark` flips the mode of tests Vereda currently disagrees with. Every test has a 300 s

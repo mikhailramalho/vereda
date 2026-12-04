@@ -12,7 +12,4 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_8691_builtin_alloca_assign_fail
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^\s*FAILED\s+\[main\.invalidated-dynamic-object\.1\]\s+line 11\s+dereference failure: invalidated dynamic object$
-// Vereda: unmet EXPECT: ^\s*FAILED\s+\[main\.invalidated-dynamic-object\.1\]\s+line 11\s+dereference failure: invalidated dynamic object$
-// MODE: FUTURE
-// Vereda: verdict FAILED
+// EXPECT: ^\s*FAILED\s+\[main\.expired-pointer-dereference\.1\]\s+line +11\s+dereference failure: accessed expired variable pointer$

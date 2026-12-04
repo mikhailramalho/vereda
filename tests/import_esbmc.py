@@ -286,30 +286,51 @@ def header(origin, mode, args, expected, test_dir, builtins):
 # Output only ESBMC prints, which no Vereda run can match: its formula
 # statistics, its summary with a passed or unknown count (Vereda has no
 # unknown verdict for a property), and its wording for a failed
-# assert(), 'assertion <condition>' (Vereda names the check function, as in
-# __assert_fail; 'unwinding assertion loop N' is common to both).
+# assert(), 'assertion <condition>' or a bare 'assertion' (Vereda names the
+# check function, as in __assert_fail; 'unwinding assertion loop N' is common
+# to both).
 ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|properties failed.*, .*(?:passed|unknown)"
                           r"|(?<!unwinding)(?<!unwinding )(?<!unwinding\\s)(?<!unwinding\\s\+)"
-                          r"\bassertion(?: |\\s)(?!loop)")
+                          r"\bassertion(?:(?: |\\s)(?!loop)|\$?$)")
+# ESBMC's own log lines, warnings and CWE tags, on the unescaped expectation:
+# Vereda prints none of them.
+ESBMC_LOG = re.compile(r"Field-sensitive SSA splits|Caching time:|Symex completed in"
+                       r"|constant propagation gave up|No bug has been found in the base case"
+                       r"|not checking alignment|no definition for external symbol"
+                       r"|No target candidate for function call|CWE: CWE-")
 
 
 def esbmc_output(regex, messages):
-    """Whether an expectation matches only ESBMC's output: ESBMC_OUTPUT, or
-    the message of an __ESBMC_assert, which the import keeps as a comment only."""
+    """Whether an expectation matches only ESBMC's output: ESBMC_OUTPUT or
+    ESBMC_LOG, or the message of an __ESBMC_assert, which the import keeps as a comment only."""
     plain = re.sub(r"\\(.)", r"\1", regex)
-    return bool(ESBMC_OUTPUT.search(regex)) or any(len(m) >= 6 and m in plain for m in messages)
+    return bool(ESBMC_OUTPUT.search(regex) or ESBMC_LOG.search(plain)) or any(
+        len(m) >= 6 and (m in plain or matches(regex, "  " + m)) for m in messages)
+
+
+def matches(regex, text):
+    """Whether regex finds text, as for a message whose quote it writes as
+    '.', but not the empty output, as one checking for an absence does."""
+    try:
+        return bool(re.search(regex, text)) and not re.search(regex, "")
+    except re.error:
+        return False
+
+
+def c_texts(src):
+    """The text of each C file in test directory src."""
+    for name in os.listdir(src):
+        path = os.path.join(src, name)
+        if name.endswith((".c", ".h")) and os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                yield f.read()
 
 
 def assert_messages(src):
     """The messages of the __ESBMC_assert calls in the C files of test
     directory src, as the import writes them into comments."""
     messages = set()
-    for name in os.listdir(src):
-        path = os.path.join(src, name)
-        if not name.endswith((".c", ".h")) or not os.path.isfile(path):
-            continue
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+    for text in c_texts(src):
         for m in ASSERT.finditer(text):
             parsed = call_arguments(text, m.end() - 1)
             if parsed and len(parsed[0]) == 2:
@@ -353,6 +374,10 @@ def as_vereda(regex):
     return regex
 
 
+ALLOCA = re.compile(r"\b(?:__builtin_|__ESBMC_)?alloca\s*\(")
+TEMPORARY = re.compile(r" `[^`']*\$tmp::[^']*'")
+
+
 # An unwinding or recursion bound failing, which imported tests no longer check.
 UNWINDING = re.compile(r"unwinding assertion|uncontrolled recursion|CWE-674|unwinding bound")
 
@@ -362,11 +387,19 @@ def expectations(lines, src, args=""):
     output matches, made to match Vereda's counterexample."""
     messages = assert_messages(src)
     dump = output_mode(args)
+    # ESBMC allocates alloca's block on its heap, as a dynamic object that
+    # the return invalidates; Vereda's is the frame's, expired.
+    alloca = any(ALLOCA.search(text) for text in c_texts(src))
     result = []
     for line in lines:
         regex = line.strip()
         if not regex:
             continue
+        if alloca:
+            regex = regex.replace("invalidated-dynamic-object", "expired-pointer-dereference")
+            regex = regex.replace("invalidated dynamic object", "accessed expired variable pointer")
+        # ESBMC names an expired temporary by its internal symbol.
+        regex = TEMPORARY.sub("", regex)
         # Keep the claim, status and location while dropping ESBMC's label.
         if dump and "assertion" in regex and r"\[" in regex and re.search(r"\b(?:FAILED|PASSED)\b", regex):
             for message in messages:

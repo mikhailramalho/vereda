@@ -20,5 +20,4 @@ int main(void)
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^Recurrent state shows a non-terminating execution.*$
-// EXPECT: ^CWE: CWE-835$
 // Vereda: verdict none

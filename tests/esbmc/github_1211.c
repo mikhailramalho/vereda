@@ -18,8 +18,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1211
-// EXPECT: ^Caching time: .*\(removed 2 assertions\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^Caching time: .*\(removed 2 assertions\)$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

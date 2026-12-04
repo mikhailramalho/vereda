@@ -14,5 +14,4 @@ int main(void)
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: dead store: assignment to x never read
-// EXPECT: ^  CWE: CWE-563$
 // Vereda: verdict none
