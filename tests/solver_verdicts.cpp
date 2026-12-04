@@ -71,6 +71,29 @@ Verdict decide(Query &q, bool all, std::unique_ptr<Query> &fresh) {
 } // namespace
 
 int main() {
+  // Progress uses the result-table number even when the walk emits checks
+  // out of source order. Equal positions and comments retain walk order;
+  // another function or property kind has its own counter.
+  {
+    checks::Checks claims{
+        {checks::Property::Unwinding, {"input.c", 20, 3, "f"}, "same", "", 77, {}},
+        {checks::Property::Unwinding, {"input.c", 20, 3, "f"}, "same", "", 77, {}},
+        {checks::Property::Assertion, {"input.c", 10, 3, "f"}, "z", "", 77, {}},
+        {checks::Property::Assertion, {"input.c", 10, 3, "f"}, "a", "", 77, {}},
+        {checks::Property::Unwinding, {"input.c", 1, 3, "g"}, "same", "", 77, {}},
+        {checks::Property::DivisionByZero, {"input.c", 1, 3, "f"}, "same", "", 77, {}},
+        {checks::Property::Assertion, {"input.c", 30, 3, "f"}, "last", "", 77, {}}};
+    const unsigned expected[] = {3, 4, 2, 1, 1, 1, 5};
+    for (size_t i = 0; i < claims.size(); ++i) {
+      assert(checks::number(claims, claims[i]) == expected[i]);
+      assert(claims[i].index == 77);
+    }
+    checks::number(claims);
+    for (size_t i = 0; i < claims.size(); ++i) {
+      assert(claims[i].index == expected[i]);
+      assert(checks::number(claims, claims[i]) == expected[i]);
+    }
+  }
   // Only marked queries suppress automatic renewal, including an incomplete
   // search. Forced and later-phase renewal discard that state, while keeping
   // global constraints and all existing term handles valid.
