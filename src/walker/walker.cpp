@@ -1757,17 +1757,23 @@ private:
   // valid-memcleanup at each, valid-memsafety at exit and _Exit but not at
   // abort (leaks).
   bool exitsWithoutMemory(const BasicBlock &bb) const {
-    if (opts.property == Property::ValidMemCleanup || bb.size() != 2 ||
-        !isa<UnreachableInst>(bb.back()))
+    StringRef f = endCall(bb);
+    if (opts.property == Property::ValidMemCleanup || f.empty())
       return false;
+    return f == "abort" || opts.property != Property::ValidMemSafety;
+  }
+
+  // The function bb calls when all it does is end the program by calling
+  // abort, exit or _Exit; empty otherwise.
+  static StringRef endCall(const BasicBlock &bb) {
+    if (bb.size() != 2 || !isa<UnreachableInst>(bb.back()))
+      return {};
     const auto *c = dyn_cast<CallInst>(&bb.front());
     const Function *f = c ? c->getCalledFunction() : nullptr;
-    if (!f || !f->isDeclaration())
-      return false;
-    if (f->getName() == "abort")
-      return true;
-    return opts.property != Property::ValidMemSafety &&
-           (f->getName() == "exit" || f->getName() == "_Exit");
+    if (!f || !f->isDeclaration() ||
+        !llvm::is_contained({"abort", "exit", "_Exit"}, f->getName()))
+      return {};
+    return f->getName();
   }
 
   // Whether an allocation failing at c only exits: c's block tests its result
@@ -1951,6 +1957,21 @@ private:
               const memory::State &st, Term edge = {}) {
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
+    // A block that only ends the program inspects memory there (leaks) and
+    // nothing after, so it is walked on arrival, against the arriving path's
+    // own state and values. Merged, every iteration's allocation failure
+    // added a state, which grew with the bound (#880), and by the time the
+    // block came up the frame's values were the last iteration's, not the
+    // ones the leak check needs as roots.
+    if (!iterating && !summary && !endCall(*succ).empty() && !exitsWithoutMemory(*succ)) {
+      encode::Encoder::Facts facts = enc.facts;
+      if (edge)
+        enc.learn(edge, enc.facts);
+      memory::State at = st;
+      walkInstructions(frame, succ->begin(), guard, at);
+      enc.facts = std::move(facts);
+      return;
+    }
     Arrival a{guard, {}, st, enc.facts};
     if (edge)
       enc.learn(edge, a.facts);
