@@ -2681,46 +2681,60 @@ private:
     auto nonAscii = [&] {
       return t.isTrue(cLocale) ? t.boolean(false) : t.land(t.lnot(cLocale), unknown());
     };
-    if (!string) {
-      Term ch = enc.value(a);
-      return t.lor(enc.assuming(t.ule(ch, t.bv(127, ch.width()))), nonAscii());
-    }
-    uint64_t limit = memory::Memory::MaxBytes / 4;
+    // glibc's conversions skip the Unicode tag characters U+E0000..U+E007F:
+    // they write nothing and do not fail.
+    auto converts = [&](Term ch) {
+      return t.lor(t.ule(ch, t.bv(127, ch.width())),
+                   t.ule(t.sub(ch, t.bv(0xE0000, ch.width())), t.bv(0x7F, ch.width())));
+    };
+    if (!string)
+      return t.lor(enc.assuming(converts(enc.value(a))), nonAscii());
+    uint64_t remaining = UINT64_MAX;
     if (precision) {
       const APInt *v = t.constant(precision);
       if (!v)
         return unknown();
       if (!v->isNegative())
-        limit = std::min(limit, v->getLimitedValue());
-      if (!limit)
+        remaining = v->getZExtValue();
+      if (!remaining)
         return t.boolean(true);
     }
     Term p = enc.value(a);
     const APInt *size = t.constant(mem.size(mem.object(p))), *off = t.constant(mem.offset(p));
     if (!size || !off || off->ugt(*size))
       return unknown();
-    uint64_t available = (*size - *off).udiv(4).getLimitedValue();
-    uint64_t n = std::min(limit, available);
+    uint64_t available =
+        std::min((*size - *off).udiv(4).getLimitedValue(), memory::Memory::MaxBytes / 4);
     Type *i32 = Type::getInt32Ty(c.getContext());
-    for (uint64_t i = 0; i < n; ++i) {
-      Term ch = mem.load(st, mem.advance(p, t.bv(4 * i, mem.pointerBits())), i32);
-      if (t.isFalse(enc.assuming(t.ule(ch, t.bv(127, ch.width())))))
-        return nonAscii();
-      const APInt *v = t.constant(ch);
-      if (!v)
+    // glibc (2.42) converts in pieces of at most 256 bytes, each reading at
+    // most one character more than it may write, so no character after the
+    // precision's last byte is read. In the C locale an ASCII character
+    // writes one byte and a tag character none.
+    for (uint64_t i = 0; remaining;) {
+      uint64_t limit = std::min<uint64_t>(256, remaining), out = 0;
+      for (uint64_t k = 0; k <= limit && out < limit; ++k, ++i) {
+        if (i == available)
+          return unknown();
+        Term ch = mem.load(st, mem.advance(p, t.bv(4 * i, mem.pointerBits())), i32);
+        const APInt *v = t.constant(ch);
+        if (!v) // what follows is not examined
+          return t.lor(t.land(enc.assuming(converts(ch)), unknown()), nonAscii());
+        if (v->isZero())
+          return t.boolean(true);
+        if (v->ule(127))
+          ++out;
+        else if (v->ult(0xE0000) || v->ugt(0xE007F))
+          return nonAscii();
+        else if (!t.isTrue(cLocale))
+          return unknown();
+      }
+      // A piece of tag characters alone makes glibc read the byte before its
+      // buffer (wcsrtombs.c): printf then aborts or stops the conversion.
+      if (!out)
         return unknown();
-      if (v->isZero())
-        return t.boolean(true);
-      if (v->ugt(127))
-        return nonAscii();
+      remaining -= out;
     }
-    // In the C locale each preceding ASCII character occupies one byte, so
-    // a known precision exhausted here stops before reading another wchar.
-    if (precision)
-      if (const APInt *v = t.constant(precision);
-          v && !v->isNegative() && v->ule(n))
-        return t.boolean(true);
-    return unknown();
+    return t.boolean(true);
   }
 
   // The %n conversions of a printf-family call with the constant format f

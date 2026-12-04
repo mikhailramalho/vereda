@@ -24,11 +24,23 @@ wide conversion's encoding error. Each count store and its pointer checks
 use the accumulated conversion-reached predicate. Failed paths retain
 the original bytes and do not report pointer failures for skipped stores.
 
-For %lc, the C-locale success predicate is unsigned wchar <= 127, simplified
-with the current path facts. For %ls, known ASCII characters are examined
-until a terminator, precision stop or known non-ASCII character. A symbolic
-character already proved outside ASCII gives the same known failure;
-other unresolved input retains both success and failure possibilities.
+glibc's C-locale conversion skips the Unicode tag characters
+U+E0000..U+E007F (its UNICODE_TAG_HANDLER): they write no byte and do not
+fail. Natively (glibc 2.42), printf("%ls%n") of {c, 0} gives r=1 n=1 for
+c = 0x7f, r=-1 for 0x80, 0x100 and 0xe0080, and r=0 n=0 for 0xe0000,
+0xe0041 and 0xe007f; %lc agrees. For %lc, the C-locale success predicate
+is an unsigned wchar <= 127 or a tag character, simplified with the current
+path facts. For %ls, known characters are examined as glibc 2.42's printf
+converts them: in pieces of at most 256 output bytes (or the remaining
+precision), each reading at most one character more than it may write, a
+tag character writing nothing. So a tag character neither uses up the
+precision nor hides a later failure: %.1ls of {tag, 'A', 0x100} succeeds
+and %.2ls of it fails, natively too. A piece of tag characters alone makes
+glibc's wcsrtombs read the byte before printf's buffer; natively %.1ls of
+{tag, tag} aborts on a glibc assertion. That case, and a tag character
+after a possible locale change, keep both outcomes. A symbolic character
+fails where it can be neither ASCII nor a tag character, and otherwise
+retains both possibilities.
 Unknown bounds, unknown precision and unexamined suffixes introduce a
 fresh per-conversion outcome, never a new UNKNOWN verdict or an assumed
 successful scan. Known prefixes are bounded by the object and precision,
