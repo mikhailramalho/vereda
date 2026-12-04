@@ -1,9 +1,10 @@
 # Keep costly arithmetic guards in nested array reads
 
 The ILP32 ReachSafety task hardness_kloop_100_1loop_file-172 proves a
-property of one iteration. The historical timing baseline is Vereda cd080df7. A separate
-bisect identified 94771510 (#740) as the first revision to exceed the
-200 s limit on bound 1. The walk took 0.012 s at that revision.
+property of one iteration. Vereda cd080df7 is the baseline because it was the
+reference revision in the original SV-COMP performance comparison that flagged
+this regression. A separate bisect identified 94771510 (#740) as the first
+revision to exceed the 200 s limit on bound 1. The walk took 0.012 s there.
 
 The first divergent array read in the historical bound-1 dumps is a read
 of var_1_15. An outer choice writes other addresses and both sides reach
@@ -44,9 +45,10 @@ Also rejecting arithmetic *values* in the inner branches solved file-172
 quickly but changed file-163 back to a larger formula; the check is kept
 on the guard alone.
 
-Two neighboring hardness tasks run concurrently with the same 200 s
-limit showed no material change: 100/file-46 took 196.91 and 196.81 s;
-50/file-76 reached the limit in both builds. The 32_floppy watch-list
+Hardness 100/file-46 crossed the 200 s cutoff in one paired run (main timed
+out, patched took 177.29 s). In another pair both finished, in 196.91 and
+196.81 s respectively. These runs establish no repeatable file-46 speedup.
+Hardness 50/file-76 timed out on both builds. The 32_floppy watch-list
 case took 121.66 and 121.53 s. On 27_exStbFb the baseline timed out
 and the candidate returned the expected VERIFICATION FAILED in 187.28 s,
 gaining a correct result within the time limit.
