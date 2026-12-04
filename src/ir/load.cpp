@@ -324,10 +324,11 @@ static void keepExpiredLocals(Module &m) {
   }
 }
 
-// SROA splits a local that holds no array into scalars and clamps a
-// memset, memcpy or memmove into or out of it to its size, which drops the
-// bytes a constant length reaches past its end, and with them the walker's
-// length check (#752). Such a local stays in memory, held there by the
+// SROA splits a local that holds no array into scalars, drops a load or
+// store at a constant offset outside it, and clamps one that crosses its
+// end, or a memset, memcpy or memmove into or out of it, to its size. That
+// drops the bytes past its end, and with them the walker's bounds or length
+// check (#752, #860). Such a local stays in memory, held there by the
 // no-op __vereda_uninitialised as a local holding an array is. After
 // mem2reg, which turns a pointer to the local kept in another local into
 // the alloca itself; before SROA.
@@ -339,13 +340,18 @@ static void keepOverrunLocals(Module &m) {
   SmallPtrSet<AllocaInst *, 4> kept;
   for (Function &f : m)
     for (Instruction &i : instructions(f)) {
-      auto *mi = dyn_cast<MemIntrinsic>(&i);
-      auto *len = mi ? dyn_cast<ConstantInt>(mi->getLength()) : nullptr;
-      if (!len)
-        continue;
-      SmallVector<Value *, 2> ptrs{mi->getRawDest()};
-      if (auto *mt = dyn_cast<MemTransferInst>(mi))
-        ptrs.push_back(mt->getRawSource());
+      SmallVector<Value *, 2> ptrs;
+      uint64_t n = 0;
+      if (Value *p = getLoadStorePointerOperand(&i)) {
+        ptrs.push_back(p);
+        n = dl.getTypeStoreSize(getLoadStoreType(&i)).getFixedValue();
+      } else if (auto *mi = dyn_cast<MemIntrinsic>(&i);
+                 mi && isa<ConstantInt>(mi->getLength())) {
+        ptrs.push_back(mi->getRawDest());
+        if (auto *mt = dyn_cast<MemTransferInst>(mi))
+          ptrs.push_back(mt->getRawSource());
+        n = cast<ConstantInt>(mi->getLength())->getZExtValue();
+      }
       for (Value *p : ptrs) {
         APInt off(dl.getIndexTypeSizeInBits(p->getType()), 0);
         auto *a = dyn_cast<AllocaInst>(p->stripAndAccumulateConstantOffsets(dl, off, true));
@@ -353,7 +359,7 @@ static void keepOverrunLocals(Module &m) {
         if (!size || size->isScalable() || kept.contains(a))
           continue;
         int64_t begin = off.getSExtValue();
-        uint64_t n = len->getZExtValue(), bytes = size->getFixedValue();
+        uint64_t bytes = size->getFixedValue();
         if (begin >= 0 && uint64_t(begin) <= bytes && n <= bytes - uint64_t(begin))
           continue;
         kept.insert(a);
@@ -1218,7 +1224,7 @@ static std::pair<CallInst *, Value *> callAs(IRBuilder<> &b, CallInst &c, Functi
 // tests: a pointer known to be one of a few functions walks only those.
 // A direct call to a defined function of another type is converted the same
 // way.
-static void lowerCalls(Module &m) {
+static void lowerCalls(Module &m, bool checkTargets) {
   const DataLayout &dl = m.getDataLayout();
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> calls;
@@ -1297,6 +1303,22 @@ static void lowerCalls(Module &m) {
       if (!none)
         none = Function::Create(c->getFunctionType(), GlobalValue::ExternalLinkage,
                                 "__vereda_unknown_target", m);
+      // Only a pointer that is no compatible function of the program gets
+      // here, so its check costs nothing on the calls the chain resolves. A
+      // pointer loaded only to be called is not checked, as on main: reading
+      // it for the check alone would read fields through unknown objects
+      // (#824, 26_exStbKey), and nothing then says it is not null.
+      Value *target = c->getCalledOperand();
+      if (checkTargets && !(isa<LoadInst>(target) && target->hasOneUse())) {
+        FunctionCallee check = m.getOrInsertFunction("__vereda_check_call", b.getVoidTy(),
+                                                     c->getCalledOperand()->getType());
+        auto *checkFunction = cast<Function>(check.getCallee());
+        checkFunction->setDoesNotThrow();
+        checkFunction->setOnlyAccessesInaccessibleMemory();
+        checkFunction->addParamAttr(
+            0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+        b.CreateCall(check, {target});
+      }
       branch(*none, b.GetInsertBlock());
     }
     if (result)
@@ -1877,10 +1899,10 @@ static bool isLongjmp(StringRef n) {
 // those changed since the setjmp indeterminate; the value they had is the
 // one a program compiled at -O0 sees, and sv-benchmarks' longjmp tasks
 // expect it (42-poison-reduced_true).
-static void lowerLongjmp(Module &m) {
+static void lowerLongjmp(Module &m, bool checkTargets) {
   if (none_of(m, [](Function &f) { return isSetjmp(f.getName()) || isLongjmp(f.getName()); }))
     return;
-  lowerCalls(m); // a longjmp through a pointer becomes a direct call
+  lowerCalls(m, checkTargets); // a longjmp through a pointer becomes a direct call
   auto callee = [](Instruction &inst) -> Function * {
     auto *c = dyn_cast<CallInst>(&inst);
     return c ? dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts()) : nullptr;
@@ -2374,7 +2396,7 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
         f.deleteBody();
   if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
     return createStringError(inconvertibleErrorCode(), "cannot link " + path);
-  lowerCalls(m);
+  lowerCalls(m, derefCheck);
   stripUBAssumptions(m);
   return Error::success();
 }
@@ -2798,7 +2820,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (alignmentCheck)
     checkAlignments(*module, compiledByClang(*module));
   nondetLocals(*module, uninitCheck);
-  lowerLongjmp(*module);
+  lowerLongjmp(*module, derefCheck);
   if (divByZeroCheck)
     checkDivisors(*module);
   if (countZeroCheck)
@@ -2820,7 +2842,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   }
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
-  lowerCalls(*module); // before InstCombine, which folds tests of constants
+  lowerCalls(*module, derefCheck); // before InstCombine, which folds tests of constants
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
   lowerInlineAsm(*module);
