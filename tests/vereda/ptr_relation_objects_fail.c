@@ -1,7 +1,7 @@
 // Comparing pointers into two locals with < is undefined (C17 6.5.8p5):
 // ESBMC's same-object check, with its id and wording.
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  FAILED +\[main\.same-object-violation\.1\]  line 13  Relational comparison between pointers is only valid for pointers to the same object$
+// EXPECT: ^  FAILED +\[main\.same-object-violation\.1\]  line 12  Relational comparison between pointers is only valid for pointers to the same object$
 extern int __VERIFIER_nondet_int(void);
 
 int main(void) {
