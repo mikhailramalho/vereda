@@ -646,6 +646,15 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
   // sums when no symbolic summand merges can hurt SAT on pointer/offset chains.
   if (!anyMerge)
     return original();
+  // Rebuilding a sum of distinct terms can separate a shared incoming
+  // value from its arithmetic. Keep the sum intact if a factor is an ite.
+  if (llvm::any_of(parts, [&](const Part &p) {
+        return llvm::any_of(p.factors, [&](const Ref &f) {
+          const Node *n = node(f);
+          return n && n->op == Op::Ite;
+        });
+      }) && parts.front().factors != parts.back().factors)
+    return original();
   llvm::SmallVector<Part, MaxLinearOperands> merged;
   for (Part &p : parts) {
     if (!merged.empty() && merged.back().factors == p.factors)
