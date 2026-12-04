@@ -1784,6 +1784,57 @@ private:
     return f->getName();
   }
 
+  // The most instructions one arrival may walk in an end region
+  // (endsOnArrival). The region is walked once per arrival, every path of it
+  // in full, so this bounds what each arrival adds to the walk.
+  static constexpr unsigned MaxEndRegion = 64;
+  static constexpr unsigned NoEndRegion = ~0u;
+
+  // The instructions walked from bb over all its paths, when each ends the
+  // program at unreachable (after a call to exit, abort or another function
+  // that does not return), outside any loop and calling no function with a
+  // body, whose walk the driver would suspend and resume in its block's
+  // place in the region (finishBlock). More than budget otherwise. Only
+  // results that hold at any budget are kept. The entry function's
+  // return is left out: there each arrival's leak check reads every pointer
+  // in its state again, which cost more than the merge (survey).
+  unsigned endRegion(const BasicBlock &bb, unsigned budget) {
+    if (auto it = endRegions.find(&bb); it != endRegions.end())
+      return it->second;
+    auto bodyless = [](const Instruction &i) {
+      const auto *c = dyn_cast<CallBase>(&i);
+      return !c || (c->getCalledFunction() && c->getCalledFunction()->isDeclaration());
+    };
+    if (!isa<UncondBrInst, CondBrInst, SwitchInst, UnreachableInst>(bb.getTerminator()) ||
+        info(const_cast<Function &>(*bb.getParent())).li.getLoopFor(&bb) ||
+        !all_of(bb, bodyless))
+      return endRegions[&bb] = NoEndRegion;
+    unsigned work = bb.size();
+    SmallPtrSet<const BasicBlock *, 4> seen; // the terminator arrives once per block
+    for (const BasicBlock *succ : successors(&bb)) {
+      if (work > budget)
+        break;
+      if (!seen.insert(succ).second)
+        continue;
+      unsigned w = endRegion(*succ, budget - work);
+      if (w == NoEndRegion)
+        return endRegions[&bb] = NoEndRegion;
+      work += w;
+    }
+    if (work <= budget || budget == MaxEndRegion) // exact, or too large at any budget
+      endRegions[&bb] = work;
+    return work;
+  }
+
+  // Whether an arrival at bb walks it at once (arrive): the selected
+  // property inspects memory where the program ends, and every path from bb
+  // ends it within MaxEndRegion instructions (endRegion).
+  bool endsOnArrival(const BasicBlock &bb) {
+    return (opts.property == Property::ValidMemSafety ||
+            opts.property == Property::ValidMemCleanup) &&
+           !exitsWithoutMemory(bb) && endRegion(bb, MaxEndRegion) <= MaxEndRegion;
+  }
+
   // Whether an allocation failing at c only exits: c's block tests its result
   // against null and the null side calls exit or spins at once
   // (exitsWithoutMemory).
@@ -1966,16 +2017,23 @@ private:
               const memory::State &st, Term edge = {}) {
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
-    // A block that only ends the program inspects memory there (leaks) and
-    // nothing after, so it is walked on arrival, against the arriving path's
-    // own state and values. Merged, every iteration's allocation failure
-    // added a state, which grew with the bound (#880), and by the time the
-    // block came up the frame's values were the last iteration's, not the
-    // ones the leak check needs as roots.
-    if (!iterating && !summary && !endCall(*succ).empty() && !exitsWithoutMemory(*succ)) {
+    // Where every path from succ ends the program, the end inspects memory
+    // there (leaks) and nothing comes after, so succ is walked on arrival,
+    // against the arriving path's own state and values, its phis taking
+    // this edge's; so are its successors, which end the program too. This
+    // is the merge block() would do, one arrival at a time. Merged, every
+    // iteration's allocation failure added a state, which grew with the
+    // bound (#880), and by the time the block came up the frame's values
+    // were the last iteration's, not the ones the leak check needs as roots.
+    if (!iterating && !summary && endsOnArrival(*succ)) {
       encode::Encoder::Facts facts = enc.facts;
       if (edge)
         enc.learn(edge, enc.facts);
+      SmallVector<Term, 2> values;
+      for (PHINode &phi : succ->phis())
+        values.push_back(enc.value(phi.getIncomingValueForBlock(pred)));
+      for (auto [phi, v] : zip(succ->phis(), values))
+        enc.bind(&phi, v);
       memory::State at = st;
       walkInstructions(frame, succ->begin(), guard, at);
       enc.facts = std::move(facts);
@@ -3935,6 +3993,7 @@ private:
   DenseMap<const Value *, bool> noPointers;         // holdsNoPointers, per alloca and global
   DenseMap<const Value *, std::optional<FieldLayout>> fieldLayouts;
   DenseMap<const Function *, RustCallInfo> rustCalls;
+  DenseMap<const BasicBlock *, unsigned> endRegions; // endRegion, where it does not depend on the budget
   DenseMap<const Value *, bool> copies;   // copyOnly, per load, argument and call
   DenseMap<const Value *, Shadow> shadows;
   DenseMap<const Value *, std::optional<NamedObject>> namedObjects;
