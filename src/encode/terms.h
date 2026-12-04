@@ -241,7 +241,9 @@ public:
   // A byte with arithmetic only in shared choice guards, all power-of-two
   // products, and each value choice between constants. For a guard itself,
   // only the restriction on arithmetic applies. Array reads stay opaque.
-  // Also returns the ordinary arithmetic summary when requested.
+  // If hasArithmetic is non-null, writes whether any multiplication,
+  // division or remainder occurs outside array reads, including in guards.
+  // The same summary is cached for later arithmetic() queries.
   bool guardStrides(const Ref &e, bool guard = false, bool *hasArithmetic = nullptr);
 
   // What a path's conditions bound a term of at most 64 bits to: its least

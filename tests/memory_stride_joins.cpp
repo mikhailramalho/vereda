@@ -26,18 +26,23 @@ int main() {
     Term other = mem.advance(second, t.bv(5, width));
     Term g = t.symbol("g", (*solver)->mkBoolSort());
     Term h = t.symbol("h", (*solver)->mkBoolSort());
-    // Compare the combined summary with arithmetic queried independently first.
+    // Classify first so arithmetic() must use the newly populated memo.
     auto sort = (*solver)->mkBVSort(width);
     Term array = t.symbol("array", (*solver)->mkArraySort(sort, sort));
     Term complex = t.ite(g, index, t.add(index, t.bv(1, width)));
-    for (Term e : {t.bv(0, width), index, t.mul(index, t.bv(8, width)),
-                   t.mul(index, index), choose, stride, complex,
-                   t.select(array, t.mul(index, index))}) {
-      bool expected = t.arithmetic(e), actual;
+    std::pair<Term, bool> cases[] = {
+        {t.bv(0, width), false}, {index, false},
+        {t.mul(index, t.bv(8, width)), true}, {t.mul(index, index), true},
+        {choose, true}, {stride, true}, {complex, false},
+        {t.select(array, t.mul(index, index)), false}};
+    for (auto [e, expected] : cases) {
+      bool actual;
       t.guardStrides(e, false, &actual);
       assert(actual == expected);
+      assert(t.arithmetic(e) == expected);
       t.guardStrides(e, true, &actual);
       assert(actual == expected);
+      assert(t.arithmetic(e) == expected);
     }
     auto a = initial, b = initial;
     mem.store(a, slot, stride, ptr);
