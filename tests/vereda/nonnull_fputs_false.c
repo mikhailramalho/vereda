@@ -1,4 +1,5 @@
 // RUN: -m32 --unwind 3
+// RUN: -m64 --unwind 3
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: null pointer passed as argument, which is declared to never be null
 #include <stdio.h>

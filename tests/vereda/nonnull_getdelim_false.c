@@ -1,3 +1,4 @@
+// RUN: -m32 --unwind 3
 // RUN: -m64 --unwind 3
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: null pointer passed as argument, which is declared to never be null
@@ -7,7 +8,8 @@
 extern int __VERIFIER_nondet_int(void);
 static void done(void) {}
 int main(void) {
-  void (*handler)(void) = __VERIFIER_nondet_int() ? done : NULL;
-  atexit(handler);
+  FILE *f = __VERIFIER_nondet_int() ? stdin : NULL;
+  char *line = NULL; size_t n = 0;
+  getdelim(&line, &n, '\n', f);
   return 0;
 }
