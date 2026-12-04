@@ -99,3 +99,32 @@ Only the dereference checks read garbage, so it is tracked only when they
 are on (no property file, or valid-memsafety). Under unreach-call or
 no-overflow malloc marks nothing and loads build no garbage terms, so
 ReachSafety keeps today's cost.
+
+## Review: 27_exStbFb
+
+CI's bench put esbmc-unix2/27_exStbFb at 1.7 to 1.8 times main's time
+(main 113 to 142 s, this branch 200 to 225 s, one core of the shared main
+machine each, side by side). The branch raised 93 checks against main's 70.
+The 23 extra were invalid-pointer checks from strcmp and atoi on `argv[i]`,
+and from the YUV buffer pointers, and none folded: `garbage()` split only a
+choice between two constant objects, so a pointer moved past atoi's blanks
+and sign, whose object is an extract of a pointer choice, stayed an
+`object == garbage` comparison, 2,010 of them on that task. argv also took
+the stack's default: its entries past the nine modelled ones started as
+garbage, though the runtime wrote them.
+
+`garbage()` now follows every choice, under the pointer's bits too, with a
+worklist as `isNullMemo`'s. argv and its strings are static objects, and a
+static object's (or its field partition's) bytes nothing wrote read as an
+integer's, as before this branch. The task walks 70 checks again and takes
+127.7 s. `deref_garbage_argv.c` and `deref_garbage_sign.c` raise an
+invalid-pointer check on the branch before this change and none after.
+Under `-m32` main and this branch both report a false array-bounds failure
+on `argv[i]` (#632), which the argv test therefore leaves out.
+
+A static argv is also a root at exit, as a global is: a block stored into
+`argv[1]` is now tracked (`argv_memtrack.c`: TRUE where main said
+FALSE_MEMTRACK) and still not cleaned up (FALSE_MEMCLEANUP).
+LeakSanitizer reports no leak for it.
+
+Follow-up issues: #632.

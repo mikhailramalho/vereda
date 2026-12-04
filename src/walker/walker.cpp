@@ -545,7 +545,10 @@ private:
                              t.bv(cap, bits))
                      : enc.resize(argc, bits, false);
     Term size = t.mul(t.add(count, t.bv(1, bits)), t.bv(bytes, bits));
-    Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)));
+    // The runtime's storage, live for the whole program: static, so an entry
+    // past the modelled ones is an unknown pointer, not bytes nothing wrote.
+    Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)),
+                             memory::Memory::Kind::Static);
     enc.bind(f.getArg(1), argv);
     Type *ptrTy = f.getArg(1)->getType();
     // Each argument is a string of its own (C17 5.1.2.2.1p2): an object of
@@ -557,7 +560,8 @@ private:
     LLVMContext &ctx = f.getContext();
     for (unsigned i = 0; i <= MaxArgs; ++i) {
       Term at = mem.advance(argv, t.bv(i * bytes, bits));
-      Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)));
+      Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)),
+                              memory::Memory::Kind::Static);
       mem.store(st, mem.advance(arg, t.bv(MaxArgBytes - 1, bits)), t.bv(0, 8),
                 Type::getInt8Ty(ctx));
       // argv[0] is always an argument: argc is at least 1.

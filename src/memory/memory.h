@@ -278,6 +278,7 @@ public:
   // Where p was read from bytes of a heap or stack object that nothing
   // wrote and is not null: dereferencing it is undefined.
   encode::Term garbage(encode::Term p);
+  bool mayHoldGarbage(uint64_t o) const;
   // Whether bytes nothing wrote are told apart from an integer's, which
   // only the dereference checks use: each integer store over them then
   // stores its provenance too, which can double the solving time of a

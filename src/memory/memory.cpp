@@ -591,20 +591,42 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
 Term Memory::garbage(Term p) {
   if (!trackGarbage)
     return t.boolean(false);
-  Term id = t.bv(GarbageProvenance, ObjBits);
-  llvm::DenseMap<const void *, Term> memo;
-  std::function<Term(Term)> go = [&](Term o) -> Term {
-    if (t.constant(o))
-      return t.boolean(o == id);
-    if (auto it = garbageOf.find(o.id()); it != garbageOf.end())
-      return it->second.second;
-    if (auto it = memo.find(o.id()); it != memo.end())
-      return it->second;
+  // Through every choice, also one under a pointer's object bits (atoi's
+  // p + 1 past a sign), down to constants and loaded objects; an unknown
+  // leaf may be garbage. A worklist, as isNullMemo: the choices can chain
+  // once per loop iteration, too deep to recurse through (#852).
+  Term id = t.bv(GarbageProvenance, ObjBits), root = object(p);
+  DenseMap<const void *, Term> memo;
+  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
+  while (!work.empty()) {
+    auto [o, ready] = work.pop_back_val();
+    if (memo.contains(o.id()))
+      continue;
+    if (t.constant(o)) {
+      memo[o.id()] = t.boolean(o == id);
+      continue;
+    }
+    if (auto it = garbageOf.find(o.id()); it != garbageOf.end()) {
+      memo[o.id()] = it->second.second;
+      continue;
+    }
     Term c, x, y;
-    Term r = t.split(o, c, x, y) ? t.ite(c, go(x), go(y)) : t.eq(o, id);
-    return memo[o.id()] = r;
-  };
-  return go(object(p));
+    if (!t.projectedChoice(o, c, x, y)) {
+      memo[o.id()] = t.eq(o, id);
+      continue;
+    }
+    if (!ready) {
+      work.push_back({o, true});
+      if (!memo.contains(y.id()))
+        work.push_back({y, false});
+      if (!memo.contains(x.id()))
+        work.push_back({x, false});
+      continue;
+    }
+    Term r = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+    memo[o.id()] = r;
+  }
+  return memo.lookup(root.id());
 }
 
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
@@ -1253,6 +1275,15 @@ Term Memory::index(uint64_t object, Term at) {
   return owned.count(object) ? t.extract(offset(at), ptrBits - 1, shifts.lookup(object)) : at;
 }
 
+// Whether bytes nothing wrote of object o are garbage: those of a stack or
+// heap object, or of a field partition of one. A static object's read as an
+// integer's, as argv's entries past the modelled ones.
+bool Memory::mayHoldGarbage(uint64_t o) const {
+  if (auto it = fieldOwners.find(o); it != fieldOwners.end())
+    o = it->second;
+  return trackGarbage && objects[o].kind != Kind::Static;
+}
+
 void Memory::own(State &st, Term p, unsigned bits) {
   std::optional<Key> k = key(p);
   if (!k || k->first == 0)
@@ -1265,8 +1296,8 @@ void Memory::own(State &st, Term p, unsigned bits) {
   std::string n = std::to_string(o) + "#" + std::to_string(fresh++);
   State::Cell initial{t.symbol("object#" + n, s.mkArraySort(offsets, s.mkBVSort(bits))),
                       shift ? t.bv(IntProvenance, ObjBits)
-                            : t.constArray(offsets, t.bv(trackGarbage ? GarbageProvenance
-                                                                      : IntProvenance,
+                            : t.constArray(offsets, t.bv(mayHoldGarbage(o) ? GarbageProvenance
+                                                                           : IntProvenance,
                                                          ObjBits))};
   owned[o] = initial;
   st.separate.set({o, 0}, initial);
@@ -1285,9 +1316,9 @@ void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Fie
     if (sizes)
       t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), size));
     Term at = ptr(t.bv(id, ObjBits), t.bv(0, ptrBits));
+    fieldOwners[id] = root;
     own(st, at, field.pointer ? 8 : 8 * field.bytes);
     storage.fields.push_back({field, id});
-    fieldOwners[id] = root;
   }
   fieldStorage[root] = std::move(storage);
 }
@@ -1867,7 +1898,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
       if (!t.isFalse(wild)) {
         Term own = t.boolean(false), at = object(p);
         for (uint64_t o : candidates(p))
-          if (o && o < objects.size() && objects[o].kind != Kind::Static)
+          if (o && o < objects.size() && mayHoldGarbage(o))
             own = t.lor(own, t.eq(at, t.bv(o, ObjBits)));
         wild = t.land(wild, t.land(own, t.lnot(t.eq(bits, t.bv(0, ptrBits)))));
         tame = t.land(tame, t.lnot(wild));
