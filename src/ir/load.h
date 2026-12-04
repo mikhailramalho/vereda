@@ -26,6 +26,8 @@ namespace vereda::ir {
 // With errorLabel, reaching a C label of that name fails a check.
 // The clang sanitizer traps of the kinds in uncheckedSanitizers (as
 // -fsanitize= names them) are left out.
+// With pointerRelationCheck, keeps a check that the pointers of each relational
+// comparison in C point into one object, before optimisation.
 // With memtrack, a global pointer stays a global, which valid-memtrack counts
 // as keeping its object tracked at the end, where a local would not.
 llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::LLVMContext &ctx,
@@ -40,7 +42,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    llvm::StringRef errorLabel = "",
                                                    const std::set<std::string>
                                                        &uncheckedSanitizers = {},
-                                                   bool memtrack = false);
+                                                   bool memtrack = false,
+                                                   bool pointerRelationCheck = false);
 
 // Whether the loader runs code g names, outside the entry's calls: a
 // constructor or destructor list, a global placed in one of their sections,

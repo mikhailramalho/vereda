@@ -83,8 +83,9 @@ OVERFLOW = {
     "--unsigned-overflow-check": [SIGNED, "--unsigned-overflow-check", SHIFT],
     "--ub-shift-check": [SIGNED, SHIFT],
 }
-# ESBMC's --no-standard-checks also turns off its bounds, alignment,
-# pointer-relation and scanf checks, which Vereda does not have.
+# ESBMC's --no-standard-checks also turns off its bounds, alignment and
+# scanf checks, which Vereda does not have, and its pointer-relation check,
+# which Vereda makes only under the pointer check.
 NO_STANDARD = ["--ub-pointer-check=false", "--ub-div-by-zero-check=false",
                "--vla-size-check=false"]
 RENAMED = {
@@ -96,6 +97,7 @@ RENAMED = {
     # 32-bit x86 with macOS's ABI; -m32 is the closest target Vereda has.
     "--i386-macos": ["-m32"],
     "--no-pointer-check": ["--ub-pointer-check=false"],
+    "--no-pointer-relation-check": ["--ub-pointer-relation-check=false"],
     "--no-vla-size-check": ["--vla-size-check=false"],
     "--no-standard-checks": NO_STANDARD, "--no-standard-check": NO_STANDARD,
     "--bitwuzla": ["--solver", "bitwuzla"], "--z3": ["--solver", "z3"],
@@ -144,7 +146,7 @@ IGNORED_WITH_VALUE = {
     "--neurosym-model-prog",
 }
 DROPPED = {"--summarize-array-loops", "--no-bounds-check",
-           "--no-align-check", "--no-pointer-relation-check", "--no-fp-overflow-check",
+           "--no-align-check", "--no-fp-overflow-check",
            "--no-simplify", "--no-slice"} | IGNORED_FLAGS
 
 
@@ -224,6 +226,9 @@ def header(origin, mode, args, expected, test_dir, builtins):
     if origin in {"esbmc/vla_above_ptrdiff_max", "esbmc/vla_no_size_check_fail"}:
         regexes = [r.replace("object size exceeds PTRDIFF_MAX", "alloca: size exceeds PTRDIFF_MAX")
                    for r in regexes]
+    if origin == "esbmc/github_2240_fail":
+        message = "dereference failure: Data object accessed with code type"
+        regexes = [message if r == "^  " + message + "$" else r for r in regexes]
     # Explicit target flags satisfy these requirements independently of the host.
     target = "-m64" if "-m64" in flags else "-m32" if "-m32" in flags else None
     architectures = {"REQUIRES arch32": "-m32", "REQUIRES arch64": "-m64"}
@@ -284,14 +289,15 @@ def header(origin, mode, args, expected, test_dir, builtins):
 
 
 # Output only ESBMC prints, which no Vereda run can match: its formula
-# statistics, its summary with a passed or unknown count (Vereda has no
-# unknown verdict for a property), and its wording for a failed
-# assert(), 'assertion <condition>' or a bare 'assertion' (Vereda names the
-# check function, as in __assert_fail; 'unwinding assertion loop N' is common
-# to both).
-ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|properties failed.*, .*(?:passed|unknown)"
+# statistics, its SAME-OBJECT(p, q) claim lines, its summary with a passed
+# or unknown count (Vereda has no unknown verdict for a property), and its
+# wording for a failed assert(), 'assertion <condition>' or a bare
+# 'assertion' (Vereda names the check function, as in __assert_fail;
+# 'unwinding assertion loop N' is common to both), also after a written
+# word boundary (\bassertion).
+ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|SAME-OBJECT|properties failed.*, .*(?:passed|unknown)"
                           r"|(?<!unwinding)(?<!unwinding )(?<!unwinding\\s)(?<!unwinding\\s\+)"
-                          r"\bassertion(?:(?: |\\s)(?!loop)|\$?$)")
+                          r"(?:\b|(?<=\\b))assertion(?:(?: |\\s)(?!loop)|\$?$)")
 # ESBMC's own log lines, warnings and CWE tags, on the unescaped expectation:
 # Vereda prints none of them.
 ESBMC_LOG = re.compile(r"Field-sensitive SSA splits|Caching time:|Symex completed in"
@@ -781,6 +787,7 @@ ESBMC_ONLY = [
 
 # Single tests left out, by ESBMC path, with the reason.
 SKIPPED_TESTS = {
+    "cbmc/01_cbmc_Pointer24": "increments an uninitialized pointer, which C leaves undefined; ESBMC's answer rests on its object model",
     "esbmc/github_243": "64-bit CIL Linux driver benchmark run under -m32; OOMs over 4 GiB in CI",
     "esbmc/vasprintf_unbounded_s_no_overflow": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
     "esbmc/vasprintf_unbounded_s_overflow_fail": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
@@ -798,7 +805,21 @@ LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, p
 # property and line (docs/survey/2026-12-04-esbmc-only-expectations.md).
 VEREDA_EXPECTATIONS = ("expectations rewritten for Vereda: the checks it folds and ESBMC's "
                        "numbering, text and trace values dropped")
+SAME_OBJECT_REWRITTEN = ("rewritten without __ESBMC_same_object and __ESBMC_POINTER_OBJECT, which "
+                         "Vereda does not support: == and != tell objects apart, and a relational "
+                         "comparison says two pointers share one")
 PRESERVED_TESTS = {
+    "k-induction/github_7964_leave_entry": SAME_OBJECT_REWRITTEN,
+    "esbmc/bitcast_pointer_to_pointer_fold": SAME_OBJECT_REWRITTEN,
+    "esbmc/github_10798_fail": SAME_OBJECT_REWRITTEN,
+    "esbmc/github_10798_memcpy_fail": SAME_OBJECT_REWRITTEN,
+    "esbmc/github_10798_struct_fail": SAME_OBJECT_REWRITTEN,
+    "esbmc/github_9272_object_fail": SAME_OBJECT_REWRITTEN,
+    "esbmc/irep2_only_pointer_intrinsics": SAME_OBJECT_REWRITTEN,
+    "esbmc/same-object1": SAME_OBJECT_REWRITTEN,
+    "esbmc/same-object2": SAME_OBJECT_REWRITTEN,
+    "esbmc/same_object_distinct_fold": SAME_OBJECT_REWRITTEN,
+    "esbmc/same_object_distinct_fold_fail": SAME_OBJECT_REWRITTEN,
     "esbmc-unix/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "parallel-solving/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "bitwuzla/github_1352-success": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 5 to stay well inside the test timeout",

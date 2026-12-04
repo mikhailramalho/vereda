@@ -87,6 +87,16 @@ def test_files(root, name):
     return None
 
 
+def fixture(test):
+    """What a run of test depends on: its flags and its files without their
+    comment lines, so that a rewritten source is a new fixture but a changed
+    header (an expectation, a mode) is not."""
+    def code(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return [l for l in f if not l.lstrip().startswith(("//", ";"))]
+    return test[0], [code(p) for p in test[1]]
+
+
 @contextlib.contextmanager
 def started(root, binary, clang, test, tmp, memory_limit):
     """Starts vereda.py from root on test with binary, in directory tmp, and
@@ -308,7 +318,7 @@ def main():  # pylint: disable=too-many-locals
             sys.exit(f"bench.py: no test {name}")
         mode = run.parse(head_test[1][0])["MODE"]
         base_test = test_files(args.base_root, name)
-        new_fixture = base_test is None or base_test[0] != head_test[0]
+        new_fixture = base_test is None or fixture(base_test) != fixture(head_test)
         if new_fixture:
             base_test = head_test
         # A recorded timeout for an older configuration is not its baseline.

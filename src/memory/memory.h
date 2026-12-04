@@ -160,6 +160,12 @@ public:
   // symbolic object's base would come from the bases array, which knows only
   // exposed objects.
   encode::Term aligned(encode::Term p, uint64_t align);
+  // A call target may name data, a nonzero function offset or an invalid
+  // object ID. Object 0 with a nonzero address remains possible external code.
+  struct InvalidCode {
+    encode::Term data, offset, invalid;
+  };
+  InvalidCode invalidCode(encode::Term p);
   // p == q: object and offset equal, or, when one is outside the program,
   // the addresses: it may hold the address of an object allocated since it
   // was converted.

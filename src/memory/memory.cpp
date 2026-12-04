@@ -272,7 +272,8 @@ void Memory::allocateGlobals(const Module &m,
   // pointer to it is an ordinary pointer: stored, compared and called.
   for (const Function &f : m)
     if (f.hasAddressTaken(nullptr, false, true, false, false, /*IgnoreCastedDirectCall=*/true)) {
-      globals[&f] = allocate(t.bv(1, ptrBits), 1, t.boolean(true), exposed(&f), Kind::Static);
+      globals[&f] = allocate(t.bv(1, ptrBits), f.getAlign().valueOrOne().value(),
+                             t.boolean(true), exposed(&f), Kind::Static);
       objects.back().constant = &f;
     }
 }
@@ -586,6 +587,43 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
   // nonHeap too.
   r.offset = t.land(t.lnot(t.eq(obj, t.bv(0, ObjBits))), t.lnot(atStart));
   return r;
+}
+
+Memory::InvalidCode Memory::invalidCode(Term p) {
+  Term obj = object(p), no = t.boolean(false);
+  InvalidCode bad{no, no, no};
+  Term offsetBad = t.lnot(t.eq(offset(p), t.bv(0, ptrBits)));
+  for (uint64_t o : candidates(p)) {
+    if (o == 0)
+      continue;
+    Term in = t.eq(obj, t.bv(o, ObjBits));
+    if (o >= objects.size()) {
+      bad.invalid = t.lor(bad.invalid, in);
+      continue;
+    }
+    if (isa_and_nonnull<Function>(objects[o].constant))
+      bad.offset = t.lor(bad.offset, t.land(in, offsetBad));
+    else
+      bad.data = t.lor(bad.data, in);
+  }
+  // A raw address can land in an object allocated since its conversion.
+  // Compare its address where object 0 is selected, without changing the
+  // open-world alternative outside the program's exposed objects.
+  Term raw = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(isNull(p)));
+  if (!t.isFalse(raw)) {
+    for (size_t o = 1; o < objects.size(); ++o) {
+      if (!objects[o].exposed)
+        continue;
+      ensureLayout(o);
+      Term off = t.sub(offset(p), objects[o].base);
+      Term in = t.land(raw, t.land(objects[o].exists, t.ule(off, objects[o].size)));
+      if (isa_and_nonnull<Function>(objects[o].constant))
+        bad.offset = t.lor(bad.offset, t.land(in, t.lnot(t.eq(off, t.bv(0, ptrBits)))));
+      else
+        bad.data = t.lor(bad.data, in);
+    }
+  }
+  return bad;
 }
 
 Term Memory::garbage(Term p) {
