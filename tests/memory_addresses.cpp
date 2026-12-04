@@ -31,6 +31,26 @@ int main() {
                camada::CheckResult::UNSAT);
       }
 
+  // Unknown external code addresses and invalid object provenance differ.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    unsigned objBits = mem.object(mem.null()).width();
+    Term external = mem.ptr(t.bv(0, objBits), t.bv(1234, bits));
+    Term invalid = mem.ptr(t.bv(-2, objBits), t.bv(0, bits));
+    auto unknownCode = mem.invalidCode(external), badCode = mem.invalidCode(invalid);
+    assert(t.isFalse(unknownCode.data) && t.isFalse(unknownCode.offset) &&
+           t.isFalse(unknownCode.invalid));
+    assert(t.isTrue(badCode.invalid));
+    Term g = t.symbol("invalid_choice", (*solver)->mkBoolSort());
+    auto chosen = mem.invalidCode(t.ite(g, invalid, external));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(chosen.invalid, g)))}) ==
+           camada::CheckResult::UNSAT);
+  }
+
   // Deep pointer-choice chains must not overflow the stack in aligned, isNull,
   // or fromAddress.
   {

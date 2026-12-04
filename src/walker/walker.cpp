@@ -518,6 +518,7 @@ private:
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
+  static constexpr char callInvalidCheck = 0;
   static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
@@ -2360,6 +2361,7 @@ private:
       Term null = enc.assuming(mem.equal(p, mem.null()));
       memory::Memory::InvalidCode bad = mem.invalidCode(p);
       Term data = enc.assuming(bad.data), offset = enc.assuming(bad.offset);
+      Term invalid = enc.assuming(bad.invalid);
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       if (!t.isFalse(null))
         assertion(at, t.land(guard, null), "dereference failure: NULL pointer", "",
@@ -2372,9 +2374,12 @@ private:
         assertion(at, t.land(guard, offset),
                   "dereference failure: nonzero offset in function pointer", "",
                   c.getArgOperand(0), checks::Property::CodeDereference);
+      if (!t.isFalse(invalid))
+        assertion(at, t.land(guard, invalid), "dereference failure: invalid code pointer", "",
+                  &callInvalidCheck, checks::Property::InvalidPointer);
       if (opts.multiProperty)
         return guard;
-      Term holds = t.lnot(t.lor(null, t.lor(data, offset)));
+      Term holds = t.lnot(t.lor(t.lor(null, invalid), t.lor(data, offset)));
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }

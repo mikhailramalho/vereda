@@ -576,12 +576,16 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
 
 Memory::InvalidCode Memory::invalidCode(Term p) {
   Term obj = object(p), no = t.boolean(false);
-  InvalidCode bad{no, no};
+  InvalidCode bad{no, no, no};
   Term offsetBad = t.lnot(t.eq(offset(p), t.bv(0, ptrBits)));
   for (uint64_t o : candidates(p)) {
-    if (o == 0 || o >= objects.size())
+    if (o == 0)
       continue;
     Term in = t.eq(obj, t.bv(o, ObjBits));
+    if (o >= objects.size()) {
+      bad.invalid = t.lor(bad.invalid, in);
+      continue;
+    }
     if (isa_and_nonnull<Function>(objects[o].constant))
       bad.offset = t.lor(bad.offset, t.land(in, offsetBad));
     else

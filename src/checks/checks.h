@@ -13,7 +13,7 @@
 namespace vereda::checks {
 
 enum class Property { Assertion, ArithmeticOverflow, Shift, DivisionByZero, CountZero, FloatCastOverflow, Alignment, UninitialisedRead, ArrayBounds,
-                      InvalidFree, FreeNonDynamic, FreeOffset, DoubleFree, NullDereference, CodeDereference,
+                      InvalidFree, FreeNonDynamic, FreeOffset, DoubleFree, NullDereference, CodeDereference, InvalidPointer,
                       UseAfterFree, MemcpyBounds, MemsetBounds, MemcmpBounds, HeapArrayBounds, ObjectBounds, HeapObjectBounds, ExpiredPointer, MemoryLeak, Unwinding, Recursion };
 
 struct Check {
@@ -53,6 +53,7 @@ struct Check {
     case Property::NullDereference: return "null-pointer-dereference";
     // ESBMC gives a data object called as code an assertion id.
     case Property::CodeDereference: return "assertion";
+    case Property::InvalidPointer: return "invalid-pointer-dereference";
     case Property::UseAfterFree: return "invalidated-dynamic-object";
     case Property::MemcpyBounds: return "memcpy-out-of-bounds";
     case Property::MemsetBounds: return "memset-out-of-bounds";
