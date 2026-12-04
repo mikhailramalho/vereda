@@ -226,13 +226,19 @@ wchar_t *wcscpy(wchar_t *dst, const wchar_t *src) {
   return dst;
 }
 
-// C17 7.29.4.2.2: copies at most n wide elements, stops at source zero,
-// pads the rest; no extra terminator after n.
-wchar_t *wcsncpy(wchar_t *dst, const wchar_t *src, size_t n) {
+// POSIX wcpncpy: wcsncpy returning the end of the copied prefix.
+wchar_t *wcpncpy(wchar_t *dst, const wchar_t *src, size_t n) {
   size_t i = 0;
   for (; i < n && src[i]; ++i)
     dst[i] = src[i];
   memset((char *)dst + i * sizeof(wchar_t), 0, (n - i) * sizeof(wchar_t));
+  return dst + i;
+}
+
+// C17 7.29.4.2.2: copies at most n wide elements, stops at source zero,
+// pads the rest; no extra terminator after n.
+wchar_t *wcsncpy(wchar_t *dst, const wchar_t *src, size_t n) {
+  wcpncpy(dst, src, n);
   return dst;
 }
 
@@ -527,25 +533,13 @@ static size_t checked_wcsnlen(const wchar_t *src, size_t n) {
 wchar_t *__wmemcpy_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
   if (n > destlen)
     __chk_fail();
-  // Keep the count in elements: converting it to bytes may wrap size_t.
-  for (size_t i = 0; i < n; ++i)
-    dst[i] = src[i];
-  return dst;
+  return wmemcpy(dst, src, n);
 }
 
 wchar_t *__wmemmove_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
   if (n > destlen)
     __chk_fail();
-  if ((uintptr_t)dst < (uintptr_t)src) {
-    for (size_t i = 0; i < n; ++i)
-      dst[i] = src[i];
-  } else {
-    while (n) {
-      --n;
-      dst[n] = src[n];
-    }
-  }
-  return dst;
+  return wmemmove(dst, src, n);
 }
 
 wchar_t *__wmempcpy_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
@@ -584,20 +578,13 @@ wchar_t *__wcpcpy_chk(wchar_t *dst, const wchar_t *src, size_t destlen) {
 wchar_t *__wcsncpy_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
   if (n > destlen)
     __chk_fail();
-  size_t i = 0;
-  for (; i < n && src[i]; ++i)
-    dst[i] = src[i];
-  for (; i < n; ++i)
-    dst[i] = 0;
-  return dst;
+  return wcsncpy(dst, src, n);
 }
 
 wchar_t *__wcpncpy_chk(wchar_t *dst, const wchar_t *src, size_t n, size_t destlen) {
   if (n > destlen)
     __chk_fail();
-  size_t len = checked_wcsnlen(src, n);
-  __wcsncpy_chk(dst, src, n, destlen);
-  return dst + len;
+  return wcpncpy(dst, src, n);
 }
 
 wchar_t *__wcscat_chk(wchar_t *dst, const wchar_t *src, size_t destlen) {

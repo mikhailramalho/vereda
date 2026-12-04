@@ -20,9 +20,14 @@ route, and a zero-count read-only test exposed the missing stpncpy model.
 
 Fixed-count checked functions compare their element count with the supplied
 bound before accessing either buffer. Equality is allowed. Wide checked bounds
-count `wchar_t` elements, not bytes. The new wide copy and padding loops keep
-counts in elements, avoiding the `n * sizeof(wchar_t)` wrap in the ordinary wide
-primitive models. Return pointers distinguish the first NUL from the end of an
+count `wchar_t` elements, not bytes. As in glibc, the fixed-count functions then
+call the ordinary copy (wmemcpy, wmemmove, wcsncpy and a new wcpncpy model, of
+which wcsncpy is now a wrapper). glibc's own byte count wraps there too: natively,
+`__wmemcpy_chk(d, s, SIZE_MAX / 4 + 1, SIZE_MAX / 4 + 1)`, and the same count
+for wmemmove, wmempcpy, wcsncpy and wcpncpy, returns normally.
+The ordinary models' wrap is #887. A first version copied element by element to
+avoid the wrap, which left a loop to unroll: a 2,000-element `__wmemcpy_chk` gave
+UNKNOWN at bound 384 where plain wmemcpy answers in 0.2 seconds. Return pointers distinguish the first NUL from the end of an
 unterminated fixed-length copy; short copies pad through `n`.
 
 An initially considered preflight length check for every string function was
@@ -63,9 +68,9 @@ supplied bound, on both ILP32 and LP64. Additional tests cover overlapping
 moves, truncated copies without NUL, padding, zero counts, zero supplied bounds
 and read-only destinations. Six independent tests combine actual prefix overflow
 with a later supplied-bound abort. Separate narrow strcpy and stpcpy controls
-require their preflight abort to suppress all copying. Five wide-count tests use
-`SIZE_MAX / sizeof(wchar_t) + 1` to expose byte-count wrap instead of accepting
-a spurious zero-byte copy.
+require their preflight abort to suppress all copying. A 2,000-element test
+checks that the fixed-count wide functions answer as their ordinary models do,
+without a bound.
 
 Native guard-page tests place the destination's sole readable element just
 before a protected page. All six interleaved functions fault on their second
