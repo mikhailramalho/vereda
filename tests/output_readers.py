@@ -138,6 +138,14 @@ for walk_tag, solve_tag in (("", ""), ("", "[PROGRESS] "), ("[INFO] ", "[INFO] "
               f"{solve_tag}Solving time: 0.250s (peak memory 60 MB)\n")
     assert run.numbers(output) == (0.125, 0.25, 60)
 
+# New binaries report memory even when neither walking nor solving ran.
+assert run.numbers("[INFO] Peak memory: 73 MB\n") == (None, None, 73)
+assert run.numbers("Peak memory: 41 MB\n") == (None, None, 41)
+assert run.numbers("no statistics\n") == (None, None, None)
+assert run.numbers("[INFO] Walk time: 0.125s (1 check, 0 symbols, peak memory 20 MB)\n"
+                   "[PROGRESS] Solving time: 0.25s (peak memory 60 MB)\n"
+                   "[INFO] Peak memory: 75 MB\n") == (0.125, 0.25, 75)
+
 # Literal prefiltering must retain the old anchors and Unicode word boundary.
 for prefix in ("", "\n", "prefix ", "prefix\n", "\r"):
     for status in ("SUCCESSFUL", "FAILED", "UNKNOWN", "INVALID"):
