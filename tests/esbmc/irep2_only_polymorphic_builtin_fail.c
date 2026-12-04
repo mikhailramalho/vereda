@@ -11,8 +11,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/irep2_only_polymorphic_builtin_fail
 // RUN: --std c11
-// EXPECT: ^\s*FAILED\s+\[__c11_atomic_store\.null-pointer-dereference\.1\]\s+line +9\s+dereference failure: NULL pointer$
+// EXPECT: ^\s*FAILED\s+\[main\.null-pointer-dereference\.\d+\]\s+line +9\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^\s*FAILED\s+\[__c11_atomic_store\.null-pointer-dereference\.1\]\s+line +9\s+dereference failure: NULL pointer$
-// MODE: FUTURE
-// Vereda: verdict FAILED

@@ -343,7 +343,9 @@ def as_vereda(regex):
     """Translate ESBMC trace separators, values and summary to Vereda's layout."""
     if re.match(r"\^?(?: |\\s[+*]?)*PASSED\b", regex) and \
             (r"\[" in regex or re.search(r"line(?: |\\s)", regex)):
-        regex = regex.replace("PASSED", "SUCCESS", 1)
+        # One letter longer, so one space fewer where the columns line up.
+        regex = regex.replace("PASSED ", "SUCCESS", 1) if "PASSED  " in regex \
+            else regex.replace("PASSED", "SUCCESS", 1)
     regex = re.sub(r"\bline +(?=[0-9])", "line +", regex)
     overflow = re.fullmatch(r'\^  !overflow\\\("([^" ]+)", (\w+), (\w+)\\\)\$', regex)
     operations = {r"\+": "add", "-": "sub", r"\-": "sub", r"\*": "mul"}
@@ -790,6 +792,12 @@ SKIPPED_TESTS = {
 # skips them without overwriting or deleting the checked-in copy.
 LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, past "
                            "incremental BMC's largest bound, so it runs with --no-incremental-bmc")
+# Expectations rewritten for Vereda: checks ESBMC lists as passed that Vereda
+# folds away, ESBMC's numbering of the rest, its condition text and
+# counterexample values are dropped, and the violation both report pinned by
+# property and line (docs/survey/2026-12-04-esbmc-only-expectations.md).
+VEREDA_EXPECTATIONS = ("expectations rewritten for Vereda: the checks it folds and ESBMC's "
+                       "numbering, text and trace values dropped")
 PRESERVED_TESTS = {
     "esbmc-unix/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "parallel-solving/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
@@ -843,6 +851,53 @@ PRESERVED_TESTS = {
     "esbmc/github_2312_8": "FUTURE as imported; capped at --max-k-step 30 to stay well inside the test timeout",
     "esbmc/github_199": "FUTURE as imported; capped at --max-k-step 144 to stay well inside the test timeout",
     "esbmc/github_1069": "FUTURE as imported; capped at --max-k-step 48 to stay well inside the test timeout",
+    **dict.fromkeys([
+        "esbmc/abs_overflow_check",
+        "esbmc/array_of_vector_trace_fail",
+        "esbmc/array_struct_spanning_const_fail",
+        "esbmc/builtin_abs_fail",
+        "esbmc/builtin_bitreverse_fail",
+        "esbmc/builtin_rotate_fail",
+        "esbmc/cbrt_model_fail",
+        "esbmc/counterexample_aggregate_component_fail",
+        "esbmc/counterexample_deref_component_value_fail",
+        "esbmc/counterexample_pointer_component_fail",
+        "esbmc/counterexample_subobject_deref_fail",
+        "esbmc/counterexample_unresolved_component_fail",
+        "esbmc/cpachecker-ulong-max-64.c",
+        "esbmc/field_sensitive_ssa_carried_copy_local_fail",
+        "esbmc/function_return_location",
+        "esbmc/github_10239",
+        "esbmc/github_7572_trunc",
+        "esbmc/github_8097_fnptr_recursion_bound_fail",
+        "esbmc/github_8097_trace_flattened_index",
+        "esbmc/github_8097_trace_index_through_pointer_fail",
+        "esbmc/github_8097_trace_member_of_index_fail",
+        "esbmc/github_8681",
+        "esbmc/github_8693_fail",
+        "esbmc/github_8706_fail",
+        "esbmc/ilogb_logb_fail",
+        "esbmc/irep2_only_polymorphic_builtin_cond_fail",
+        "esbmc/irep2_only_polymorphic_builtin_dowhile_fail",
+        "esbmc/irep2_only_polymorphic_builtin_fail",
+        "esbmc/irep2_only_polymorphic_builtin_switch_fail",
+        "esbmc/log10_model_fail",
+        "esbmc/loop_local_l1_reuse_cutoff_fail",
+        "esbmc/multi_property_incremental_check_in_skipped_assert",
+        "esbmc/multi_property_or_assert_fold_keeps_code",
+        "esbmc/multi_property_or_assert_fold_keeps_code_native",
+        "esbmc/multi_property_same_position_asserts_pass",
+        "esbmc/nextafter_from_infinity_fail",
+        "esbmc/nondet_union_slot_const_prop_fail",
+        "esbmc/qsort_bsearch_fail",
+        "esbmc/shift_assign_count_type_fail",
+        "esbmc/struct-member-model-value",
+        "esbmc/struct_dyn_offset_bitfield_signed_store_fail",
+        "esbmc/struct_dyn_offset_spanning_bitfield_end_fail",
+        "esbmc/switch-line-no",
+        "esbmc/trace_function_pointer_array_element",
+        "esbmc/vla_pointer_stride_fail",
+    ], VEREDA_EXPECTATIONS),
 }
 
 

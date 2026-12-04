@@ -32,8 +32,8 @@ int main(void)
 // Needs: __ESBMC_loop_invariant
 // Needs: --synthesise-loop-invariants
 // RUN: --synthesise-loop-invariants --multi-property
-// MODE: FUTURE
 // EXPECT: \A(?![\s\S]*Synthesised loop invariants)[\s\S]*\Z
-// EXPECT: ^  PASSED       \[main\.assertion\.\d+\]  line 25  loop invariant base case \[i <= 4\]$
-// EXPECT: ^  FAILED       \[main\.assertion\.\d+\]  line 25  loop invariant base case \[return_value\S* == 5\]$
+// EXPECT: ^  SUCCESS      \[main\.assertion\.\d+\]  line +25  loop invariant base case \[i <= 4\]$
+// EXPECT: ^  FAILED       \[main\.assertion\.\d+\]  line +25  loop invariant base case \[return_value\S* == 5\]$
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE

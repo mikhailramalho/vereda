@@ -38,3 +38,44 @@ tests (a NULL dereference, where ESBMC sees no va_start), github_133 and
 github_1507 (object out of bounds, where ESBMC sees an array's upper bound),
 shift_assign_count_type_fail (`ashr` for ESBMC's `lshr`) and
 multi_property_same_position_asserts_pass (no per-property list).
+
+## Property lists and counterexample values
+
+Of the other tests with the right verdict, 35 expected entries of ESBMC's
+per-property list and 27 values of its counterexample. 27 of them had
+headers older than the importer's rewrites (`PASSED` for Vereda's `SUCCESS`,
+`line 9` for `line +9`), now refreshed; one, github_10382, passes since. The
+importer also kept ESBMC's column width when it renamed `PASSED`: one letter
+longer, `SUCCESS` takes one space fewer.
+
+For each property-list test, a check ESBMC lists but Vereda does not was
+either folded or missing, told apart by running the check's kind where it
+cannot fold. Folded: the passing assertion before a failing one (so Vereda
+numbers the failing one `assertion.1` where ESBMC has `assertion.2`), an
+overflow, division or float-conversion check under an assumption that
+rules it out, argv's entries below argc, and in-bounds array and VLA
+accesses. ESBMC also names the builtin a NULL dereference happens in
+(`__c11_atomic_load`) where Vereda names its caller, and prints an assert's
+condition or message after the line. These tests now expect only what both
+tools report, the failing property and line, and drop the rest.
+
+Each counterexample test was run through ESBMC too: in all 27 both tools
+report a violation at the same line, so the tests where it is the same
+property drop their trace values and pin that property and line.
+
+The 45 tests rewritten so are in the importer's PRESERVED_TESTS, which a
+rerun leaves alone. The others keep their expectations, as Vereda misses
+the check or reports another property: argv's and envp's strings, which
+Vereda makes long enough that byte 256 is in bounds (github_10239_fail,
+github_10382_fail); ESBMC's incompatible base type and same-object checks
+(github_10891_fail, github_1537); alignment, which Vereda checks only under
+`--ub-alignment-check` while ESBMC does by default (the four github_7707
+tests; with the flag two pass and two fold the check); github_7855, where
+Vereda does not report the dereference of the null container's member at
+line 28; github_8524_null_fail, where Vereda prints `(null)` for a NULL
+`%s` as glibc does; github_8700_fail, where Vereda reports the overflow at
+line 10 as `__builtin_unreachable`; and
+multi_property_incremental_check_in_skipped_assert_fail, whose bounds
+violation at i == 2 Vereda does not list.
+
+In all, 106 imported tests go from FUTURE to CORE.

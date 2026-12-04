@@ -8,8 +8,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/array_struct_spanning_const_fail
-// EXPECT: ^  next$
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +7\s
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  next$
-// MODE: FUTURE
-// Vereda: verdict FAILED

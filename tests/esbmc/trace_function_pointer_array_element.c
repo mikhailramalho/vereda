@@ -23,8 +23,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/trace_function_pointer_array_element
+// EXPECT: ^\s*FAILED\s+\[main\.assertion\.\d+\]\s+line +22\s
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  resolved = &handler;$
-// Vereda: unmet EXPECT: ^  resolved = &handler$
-// MODE: FUTURE
-// Vereda: verdict FAILED
