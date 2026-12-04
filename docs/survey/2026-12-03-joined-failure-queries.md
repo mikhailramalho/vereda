@@ -13,9 +13,23 @@ retry the original query. If all are unsatisfiable, assert their proved
 consequence in the same solver instance. A later bound can then reuse it.
 On file-76 this reduced the second solve from 25.0 seconds to 0.004 seconds.
 
-With camada 0.27 and a 200-second limit, hardness 100/file-46 took 1.81 seconds
-against 192.11 on d0b63c3e, and 50/file-76 took 1.31 seconds against a timeout.
-Both returned TRUE. File-172 took 9.12 seconds. The uthash unlimited-k-steps
-guardrail reported 40 passed properties in 115.73 seconds. The benchmark
-used the task YAML data models and unreach-call property for the 17 ReachSafety
-cases, and the driver's defaults for uthash.
+Against unpatched main 5408b408, with LLVM 23.1.6, camada 0.27 and a
+200 s limit, hardness 100/file-46 and 50/file-76 both timed out. With
+only the solver change they returned TRUE in 2.01 s and 1.31 s,
+respectively. The #804 array-read change was absent from both binaries.
+File-172 still timed out with the solver change. The uthash unlimited-k-steps
+guardrail returned VERIFICATION SUCCESSFUL on both builds. The ReachSafety
+runs used each task's YAML data model and the unreach-call property.
+
+The shape filter and the 4–16 path bounds are performance heuristics.
+The upper bound limits the number of solver calls for easy unions. Across
+100 fresh Bitwuzla instances per configuration, an easy UNSAT union took
+247 microseconds whole and 330 split at four paths. At sixteen paths it took
+348 microseconds whole and 706 split. The timings include the decision and
+exclude solver and fixture construction.
+
+The subqueries' temporary assumptions are discharged before recording the
+lemma. The asserted consequence is scoped with its premises. Renewing the
+solver replays the constraints recorded by Terms and drops the solver-local
+lemma. The regression test checks a later violation while the lemma is live,
+then drops its premise and verifies that the original claim can fail.
