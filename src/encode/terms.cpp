@@ -647,7 +647,7 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
   if (!anyMerge)
     return original();
   // Rebuilding a sum of distinct terms can separate a shared incoming
-  // value from its arithmetic. Keep it intact across a control-flow join.
+  // value from its arithmetic. Keep the sum intact if a factor is an ite.
   if (llvm::any_of(parts, [&](const Part &p) {
         return llvm::any_of(p.factors, [&](const Ref &f) {
           const Node *n = node(f);
