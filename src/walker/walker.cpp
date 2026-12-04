@@ -1063,14 +1063,12 @@ private:
         bool ownsCheckpoint = cut->second;
         frame.cutAfterHeader.erase(cut);
         frame.iteration.erase(l);
-        bool cutBody = false;
         auto in = frame.arrivals.find(testedBody(l));
         if (in != frame.arrivals.end()) {
           Term reached = anyGuard(in->second);
           if (!t.isFalse(reached)) {
             unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
             boundUnwinding(fi, l);
-            cutBody = true;
           }
           frame.arrivals.erase(in);
         }
@@ -1081,7 +1079,7 @@ private:
         // open unwind claim conservatively keeps it without another query.
         // Active recursive binding marks refer to the checkpoint's journals,
         // so those journals must live until the recursive frames return.
-        if (!cutBody && ownsCheckpoint && !truncatedInner && enc.canDiscardCheckpoint() &&
+        if (ownsCheckpoint && enc.canDiscardCheckpoint() &&
             none_of(checks, [&](const checks::Check &check) {
               return check.isUnwinding() && !t.isFalse(check.violated);
             })) {
@@ -1333,7 +1331,6 @@ private:
             if (pendingCall || (stopped && stopped->immediate))
               return;
             region(frame, fi, l, header);
-            frame.iteration.erase(l);
             return;
           }
           size_t beforeChecks = checks.size(), beforeTrace = trace.size();
