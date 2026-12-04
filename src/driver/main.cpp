@@ -534,6 +534,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     raw_string_ostream(msg) << "Solving time: " << solveTime.elapsed() << " (peak memory "
                             << vereda::util::peakMemory() << ")";
     info() << msg << "\n";
+    outs().flush();
   };
   auto onViolated = [&](const vereda::checks::Check &c, vereda::solver::Model &model) {
     size_t idx = &c - checks.data();
@@ -590,6 +591,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     if (c.loc.line)
       outs() << " line " << c.loc.line;
     outs() << "\n";
+    outs().flush();
     *unwindsAt = verdict.check->unwindsAt;
     // The solver holds the last phase's query; a resumed walk needs it without.
     if (solverUsed) {
