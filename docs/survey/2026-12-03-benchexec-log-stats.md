@@ -39,9 +39,20 @@ Vereda's output, 20.5 million steps).
   the solve. ReachSafety-Hardware has 263 runs whose solve time grows faster
   than the cube of the bound.
 - Juliet's socket functions (`socket`, `recv`, `htons`, ...) have no body
-  in 1,368 NoOverflows-Juliet tasks: 684 are correct FALSE, and the other
-  684 are all of that category's timeouts.
+  in 1,368 NoOverflows-Juliet tasks: the 684 `_bad` ones are correct FALSE,
+  and the 684 `_good` ones are all of that category's timeouts. Without a
+  body, `recv` returns any value, so `inputBuffer[recvResult] = '\0'` may
+  miss the buffer and `atoi`'s loop has no end. With a `recv` that returns
+  -1 to n and writes that many bytes, appended to
+  `CWE190_Integer_Overflow__int_connect_socket_add_04_good.i`, main
+  (b20eaa5d) answers TRUE at bound 15, where it still times out without.
+- Every function without a body in a wrong verdict of this run (`ntohs`,
+  `ntohl`, `htonl`, `wmemchr`, `pthread_once`, the barrier functions,
+  `fflush`, `getenv`) has had a model since (#761, #762, #777). The
+  fortified copies coreutils calls (`__memset_chk`, `__memcpy_chk`,
+  `__memmove_chk`, `__strcpy_chk`, `__mempcpy_chk`) still have none.
 - Runs stepping through millions of bounds with small steps reach k in the
   tens of millions (ReachSafety-Loops' timeouts up to 26 million).
 
-Follow-up issues: none filed yet.
+Follow-up issues: #815 (flush after each progress line), #816 (name the
+loop's function in "Bound k too small").
