@@ -158,8 +158,39 @@ A fourth build merges #866 at 3afbf1dd into the same main c62a777c,
 without #836. Its two opposite-order floppy pairs take 112.54/86.82
 and 112.07/91.69 CPU seconds (#866/main), with matching FAILED verdicts.
 The slowdown therefore also exists without candidate recovery; #873
-tracks this newer-main regression and blocks #866 pending a fix. Do not
-attribute this combined-stack slowdown to the cap simplification, or use
-its old-main field-read gains to dismiss the new result.
+tracks this newer-main regression. Do not attribute it to the cap
+simplification, or use the old-main field-read gains to dismiss it.
+#866 and #867 landed while the comparisons were running; #873 therefore
+now tracks a regression already present on main.
+
+## Recheck after #866 and #867 landed
+
+Main advanced to 4970990f during validation. The final branch merges it,
+keeping both candidate and havoc provenance unit targets. A baseline tree
+is byte-for-byte identical to that main revision. Both builds are rebuilt
+before timing; the final branch again passes all 1660 Vereda selections
+with one existing skip and all 934 sampled imported selections.
+
+The targeted final comparison uses four workers on CPUs 31, 33, 35 and
+37, with the same caps and no own builds or suites running. CPU seconds
+and process peak RSS changes are:
+
+| Fixture / pair | Main CPU s | #836 CPU s | RSS change |
+| --- | ---: | ---: | ---: |
+| gcd1+newton2_5 / main first | 115.49 | 108.79 | -13.9% |
+| gcd1+newton2_5 / head first | 110.46 | 117.72 | -7.2% |
+| 32_floppy / main first | 111.23 | 105.19 | +1.6% |
+| 32_floppy / head first | 106.99 | 113.62 | -0.1% |
+| lib_glob | 17.45 | 14.89 | -14.7% |
+| lib_glob_append | 8.12 | 6.4 | +2.6% |
+
+All twelve executions retain their verdicts. The two-pair CPU means for
+gcd1+newton2_5 are 112.98/113.26 seconds (main/#836); for floppy they
+are 109.11/109.41. Each opposite-order pair changes in a different
+direction, so no stable time difference is established. The earlier
+memory flag does not repeat. Glob's time decreases are observations on
+this shared host, not benchmark-box claims. CI bench remains the separate
+regression gate. The higher floppy solve time already belongs to main
+and remains tracked in #873; candidate recovery does not fix it.
 
 Follow-up issues: #409, #873.
