@@ -5,7 +5,7 @@
 // EXPECT: ^\[WARNING\] call through a pointer to no function of the program at file \S*fnptr_null\.c line 14 column 3 function main$
 // EXPECT: ^\[WARNING\] call through a pointer to no function of the program at file \S*fnptr_null\.c line 15 column 11 function main$
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: line 16
+// EXPECT: FAILED +\[main\.assertion\.2\] +line 17
 extern void __VERIFIER_assert(int);
 extern int (*callback)(int);
 static int one(void) { return 1; }
