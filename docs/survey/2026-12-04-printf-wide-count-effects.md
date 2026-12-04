@@ -15,9 +15,9 @@ count model. Existing unknown counts stay nondeterministic.
 
 ## Model and conservative cases
 
-The format parser finds the final actual %n, excluding literal n and %%n.
-Calls without one do no wide-input analysis. Wide output after the last
-count store is not examined either. The input snapshot precedes the
+The count-store parser examines the wide conversions before a %n only when
+it reaches that %n, so calls without one do no wide-input analysis, and
+wide output after the last count store is not examined either. The input snapshot precedes the
 ordinary bodyless I/O summary, with earlier count stores mirrored into it
 in format order; aliasing writes can therefore create or remove a later
 wide conversion's encoding error. Each count store and its pointer checks

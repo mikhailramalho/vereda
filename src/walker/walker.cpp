@@ -144,34 +144,6 @@ static SmallVector<Conversion, 4> conversions(StringRef f) {
   return out;
 }
 
-// The last actual printf %n conversion, excluding escaped percents and
-// literal letters. Nothing after it can affect a count store.
-static std::optional<size_t> lastPrintedCount(StringRef f) {
-  std::optional<size_t> last;
-  for (size_t i = 0; i < f.size(); ++i) {
-    if (f[i] != '%' || ++i == f.size() || f[i] == '%')
-      continue;
-    for (; i < f.size() && StringRef("-+ #0'").contains(f[i]); ++i)
-      ;
-    if (i < f.size() && f[i] == '*')
-      ++i;
-    for (; i < f.size() && isDigit(f[i]); ++i)
-      ;
-    if (i < f.size() && f[i] == '.') {
-      ++i;
-      if (i < f.size() && f[i] == '*')
-        ++i;
-      for (; i < f.size() && isDigit(f[i]); ++i)
-        ;
-    }
-    for (; i < f.size() && StringRef("hljztLq").contains(f[i]); ++i)
-      ;
-    if (i < f.size() && f[i] == 'n')
-      last = i;
-  }
-  return last;
-}
-
 // Where a call to a variadic function left its arguments, for va_start.
 struct VarArgs {
   const Function *callee;
@@ -2634,9 +2606,8 @@ private:
       end = params;
     // Wide conversion reachability observes the input before the I/O summary.
     // printed mirrors preceding %n writes into this snapshot in format order.
-    std::optional<size_t> lastCount = print ? lastPrintedCount(f) : std::nullopt;
     std::optional<memory::State> printInput;
-    if (lastCount)
+    if (print)
       printInput = st;
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {
       MemoryEffects effects = c.getMemoryEffects();
@@ -2663,8 +2634,8 @@ private:
     }
     if (scanf)
       return scan(c, f, name, tag(), guard, st);
-    if (printInput)
-      printed(c, f.take_front(*lastCount + 1), tag(), guard, st, *printInput);
+    if (print)
+      printed(c, f, tag(), guard, st, *printInput);
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag()));
     return guard;
@@ -2752,6 +2723,7 @@ private:
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
     Term reached = t.boolean(true);
+    SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
     for (size_t i = 0; i < f.size() && arg < c.arg_size(); ++i) {
       if (f[i] != '%' || i + 1 == f.size() || f[++i] == '%') {
@@ -2794,18 +2766,20 @@ private:
       }
       Value *a = c.getArgOperand(arg++);
       if (f[i] != 'n') {
-        if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C') {
-          reached = t.land(reached, widePrinted(c, a, f[i] == 's' || f[i] == 'S',
-                                               precision, tag, input));
-          if (t.isFalse(reached))
-            break;
-        }
+        // Examined at the next %n, so none after the last.
+        if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
+          wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
         if (f[i] == 'c' && l.empty() && !star && count)
           *count += std::max<uint64_t>(width, 1);
         else
           count.reset();
         continue;
       }
+      for (auto [w, string, precision] : wide)
+        reached = t.land(reached, widePrinted(c, w, string, precision, tag, input));
+      wide.clear();
+      if (t.isFalse(reached))
+        break;
       if (!a->getType()->isPointerTy()) // undefined behaviour, not checked
         continue;
       uint64_t n = l == "hh" ? 1 : l == "h" ? 2 : l == "ll" || l == "L" || l == "q" || l == "j" ? 8
