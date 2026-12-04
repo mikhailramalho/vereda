@@ -1,0 +1,10 @@
+// RUN: --incremental-bmc --max-k-step 1 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+extern void __VERIFIER_assert(int);
+volatile unsigned counter;
+int main(void) {
+  do {
+    ++counter;
+  } while (counter < 1);
+  __VERIFIER_assert(counter == 1);
+}

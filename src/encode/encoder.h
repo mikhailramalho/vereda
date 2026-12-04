@@ -209,6 +209,9 @@ public:
     checkpointActive = false;
     logDepth = m.logDepth;
   }
+  // Active recursive binding marks refer to the checkpoint's journals.
+  // Retiring it while keeping live bindings is safe only after they return.
+  bool canDiscardCheckpoint() const { return checkpointActive && logDepth == 0; }
   void discardCheckpoint() {
     assert(checkpointActive);
     checkpointActive = false;
