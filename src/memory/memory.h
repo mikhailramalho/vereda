@@ -65,8 +65,8 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Module.h>
-#include <optional>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace vereda::memory {
@@ -360,11 +360,10 @@ private:
   // Moves the known bytes an access at p may alias into the arrays: those
   // of the objects p may point into.
   void prepare(State &st, encode::Term p);
-  // The objects p may point into: the constants its object chooses among,
-  // and, where that object was read from memory, object 0 and every exposed
-  // object. Without integers, none for an object fromAddress made. With
-  // read, it leaves out object 0 and the exposed objects and sets *read to
-  // whether p's object was read from memory.
+  // The objects p may point into, through choices and explained array reads.
+  // An unexplained read includes object 0 and every exposed object, or sets
+  // *read so the caller adds those. Budget exhaustion uses the same fallback.
+  // Without integers, none for an object fromAddress made.
   std::vector<uint64_t> candidates(encode::Term p, bool integers = true,
                                    bool *read = nullptr);
   // havoc, with prov the provenance of the bytes of a whole object written;

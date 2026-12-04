@@ -1616,10 +1616,36 @@ void Memory::prepare(State &st, Term p) {
 std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   std::vector<uint64_t> r;
   std::vector<Term> work{p};
+  llvm::SmallVector<Term, 8> arrayWork;
+  unsigned arrays = 0;
   llvm::SmallPtrSet<const void *, 16> seen;
   bool fromMemory = false;
-  while (!work.empty()) {
-    Term e = work.back(), c, x, y;
+  while (!work.empty() || !arrayWork.empty()) {
+    Term e, c, x, y;
+    if (!arrayWork.empty()) {
+      e = arrayWork.pop_back_val();
+      if (!seen.insert(e.id()).second)
+        continue;
+      // Follow the possible values of a provenance read, independent of
+      // its index. Unexplained arrays and budget exhaustion retain a
+      // conservative fallback.
+      if (++arrays > 256) {
+        // Use the same exposed-object fallback as an unexplained array.
+        fromMemory = true;
+      } else if (Term value = t.filledWith(e)) {
+        work.push_back(value);
+      } else if (t.stored(e, x, c, y)) {
+        arrayWork.push_back(x);
+        work.push_back(y);
+      } else if (t.choice(e, c, x, y)) {
+        arrayWork.push_back(x);
+        arrayWork.push_back(y);
+      } else {
+        fromMemory = true;
+      }
+      continue;
+    }
+    e = work.back();
     work.pop_back();
     // A choice of pointers whose sides are not constant keeps its object
     // inside, out of reach of object(): split the pointer first. A pointer
@@ -1642,6 +1668,8 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
         work.push_back(x);
         work.push_back(y);
       }
+    } else if (t.selected(e, x, y)) {
+      arrayWork.push_back(x);
     } else {
       fromMemory = true;
     }
@@ -2365,7 +2393,7 @@ Term Memory::into(Term obj, uint64_t o, bool integers) {
   llvm::DenseMap<const void *, Term> memo;
   std::function<Term(Term)> walk = [&](Term e) {
     Term c, x, y;
-    // As candidates() walks it.
+    // Split choices of whole pointers before projecting their object IDs.
     if (e.width() != ObjBits && !t.choice(e, c, x, y))
       e = object(e);
     if (fromInteger.count(e.id()))
