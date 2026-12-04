@@ -441,3 +441,9 @@ void __vereda_atexit_run(void) {
   while (atexit_count)
     atexit_handlers[--atexit_count]();
 }
+
+unsigned long __strtoul_internal(const char *s, char **end, int base, int group) {
+  // The supported C locale has no thousands separator or digit grouping.
+  (void)group;
+  return strtoul(s, end, base);
+}
