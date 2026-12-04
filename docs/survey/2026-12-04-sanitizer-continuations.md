@@ -21,6 +21,20 @@ walking behavior without disabling optimization or inventing checks in
 infeasible ordinary branches. The protected handler forms match those the
 walker recognizes: trap intrinsics, division aborts and float-cast aborts.
 
+A signed shl needs more. `nameSanitizerChecks` splits its trap into a
+branch between two traps, an overflow and an undefined shift, so the branch
+guarding the shl's continuation leads to that split block rather than to a
+trap. The loader counts such a block as a trap and wraps the branch into it.
+The walker gave both successors of a branch between two failing checks the
+full guard, so under `--multi-property` a symbolic `1 << s` with `s` in
+[0, 31] already reported a shift out of range on main, and, with the split
+branch kept from InstCombine, so would a constant one. It now keeps the
+edges of such a branch and goes on past a check only when one successor
+fails it. Three regressions cover `1 << 31` and `1 << 40` followed by an
+overflow, and the symbolic shift; each gives UBSan's verdicts. The three
+copies of the trap names, two in the loader and one in the walker, are now
+`ir::isSanitizerTrap`.
+
 The helper uses `Function::Create` and retains its pointer, so input defining
 `__vereda_keep_sanitizer_condition` is unaffected in both modes. Duplicate
 predecessor branches are wrapped once. Nothing crosses a new stage boundary.

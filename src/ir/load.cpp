@@ -912,9 +912,7 @@ static void nameSanitizerChecks(Module &m) {
     for (Instruction &i : instructions(f))
       if (auto *c = dyn_cast<CallBase>(&i))
         if (Function *callee = c->getCalledFunction())
-          if (callee->getName() == "llvm.ubsantrap" ||
-              callee->getName() == "__ubsan_handle_divrem_overflow_abort" ||
-              callee->getName() == "__ubsan_handle_float_cast_overflow_abort")
+          if (isSanitizerTrap(callee->getName()))
             calls.push_back(c);
   for (CallBase *c : calls) {
     StringRef callee = c->getCalledFunction()->getName();
@@ -1084,10 +1082,16 @@ static Function *keepSanitizerContinuations(Module &m) {
     for (Instruction &i : instructions(f))
       if (auto *c = dyn_cast<CallBase>(&i))
         if (Function *callee = c->getCalledFunction())
-          if (callee->getName() == "llvm.ubsantrap" ||
-              callee->getName() == "__ubsan_handle_divrem_overflow_abort" ||
-              callee->getName() == "__ubsan_handle_float_cast_overflow_abort")
+          if (isSanitizerTrap(callee->getName()))
             traps.insert(c->getParent());
+  // nameSanitizerChecks splits a signed shl's trap into a branch between two.
+  SmallVector<BasicBlock *, 4> splits;
+  for (BasicBlock *trap : traps)
+    for (BasicBlock *pred : predecessors(trap))
+      if (auto *br = dyn_cast<CondBrInst>(pred->getTerminator()))
+        if (traps.contains(br->getSuccessor(0)) && traps.contains(br->getSuccessor(1)))
+          splits.push_back(pred);
+  traps.insert(splits.begin(), splits.end());
   SmallPtrSet<CondBrInst *, 16> seen;
   SmallVector<CondBrInst *, 16> branches;
   for (BasicBlock *trap : traps)
