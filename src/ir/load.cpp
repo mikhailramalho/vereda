@@ -1504,7 +1504,7 @@ static std::string inlineInstructions(StringRef s, unsigned &bits) {
       size_t size = StringRef("bwlq").find(mn.back());
       if (size != StringRef::npos &&
           is_contained({"inc", "dec", "add", "sub", "xadd", "xchg", "cmpxchg", "bts", "btr",
-                        "sbb", "mov", "bswap"},
+                        "btc", "sbb", "mov", "bswap"},
                        mn.drop_back())) {
         mn = mn.drop_back();
         if (out.empty())
@@ -1527,7 +1527,8 @@ static std::string inlineInstructions(StringRef s, unsigned &bits) {
 // written there, with each operand's constraint as "=v" (a register output),
 // "v" (a register or constant input), "=*m" and "*m" (memory), or a digit
 // (an input tied to that output). Each reads, changes and writes the memory
-// at its first argument, which in one thread is an atomicrmw; then some set
+// at its first argument, which in one thread is an atomicrmw (a mov only
+// writes it, as this_cpu_write does); then some set
 // a flag: whether the result is zero (sete, into memory at argument 1), or
 // the old bit (setc, the same; sbb, as the result 0 or -1). value is the
 // argument added, subtracted, swapped in or giving the bit, or -1 for 1.
@@ -1547,12 +1548,16 @@ static const KernelAtomic kernelAtomics[] = {
     {"sub $2,$0 ; sete $1", "=*m,=*m,v,*m", 2, 'z'},
     {"bts $1,$0", "=*m,v,*m", 1, 0},
     {"btr $1,$0", "=*m,v,*m", 1, 0},
+    {"btc $1,$0", "=*m,v,*m", 1, 0},
     {"bts $2,$1 ; sbb $0,$0", "=v,=*m,v,*m", 1, 's'},
     {"btr $2,$1 ; sbb $0,$0", "=v,=*m,v,*m", 1, 's'},
+    {"btc $2,$1 ; sbb $0,$0", "=v,=*m,v,*m", 1, 's'},
     {"bts $2,$0 ; setc $1", "=*m,=*m,v,*m", 2, 'c'},
     {"btr $2,$0 ; setc $1", "=*m,=*m,v,*m", 2, 'c'},
+    {"btc $2,$0 ; setc $1", "=*m,=*m,v,*m", 2, 'c'},
     {"xchg $0,$1", "=v,=*m,0,*m", 1, 'o'},
     {"xadd $0,$1", "=v,=*m,0,*m", 1, 'o'},
+    {"mov $1,$0", "=*m,v,*m", 1, 0},
 };
 
 // Whether the program expects no return to next: it is unreachable, or a
@@ -1569,14 +1574,19 @@ static bool noReturn(Instruction *next) {
 
 // The IR for an asm in kernelAtomics (code and shape as there, ops its
 // constraints, bits as inlineInstructions gives), before c; null, with
-// nothing emitted, when the types do not fit.
-static Value *lowerKernelAtomic(CallInst *c, StringRef code, StringRef shape, StringRef ops,
+// nothing emitted, when the types do not fit. A per-cpu one (this_cpu_inc,
+// this_cpu_add, this_cpu_write), its operand %gs: relative, changes this
+// CPU's copy of the variable, which with one CPU is the variable itself;
+// a per-cpu read still gives any value.
+static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, StringRef ops,
                                 unsigned bits) {
+  for (size_t i; (i = code.find("%gs:")) != std::string::npos;)
+    code.erase(i, 4);
   const KernelAtomic *k = find_if(
       kernelAtomics, [&](const KernelAtomic &k) { return code == k.code && shape == k.ops; });
   if (k == std::end(kernelAtomics))
     return nullptr;
-  StringRef mn = code.take_until([](char ch) { return ch == ' '; });
+  StringRef mn = StringRef(code).take_until([](char ch) { return ch == ' '; });
   bool bit = mn.starts_with("bt");
   Type *ty = c->getType(), *t = c->getParamElementType(0);
   Type *flagTy = k->flag == 'z' || k->flag == 'c' ? c->getParamElementType(1) : nullptr;
@@ -1597,15 +1607,19 @@ static Value *lowerKernelAtomic(CallInst *c, StringRef code, StringRef shape, St
     Value *nr = b.CreateSExtOrTrunc(v, c->getDataLayout().getIntPtrType(c->getContext()));
     Value *byte = b.CreateGEP(b.getInt8Ty(), c->getArgOperand(0), b.CreateAShr(nr, 3));
     Value *mask = b.CreateShl(b.getInt8(1), b.CreateTrunc(b.CreateAnd(nr, 7), b.getInt8Ty()));
-    Value *old = mn == "bts" ? b.CreateAtomicRMW(AtomicRMWInst::Or, byte, mask, Align(1), order)
-                             : b.CreateAtomicRMW(AtomicRMWInst::And, byte, b.CreateNot(mask),
-                                                 Align(1), order);
+    auto op = mn == "bts"   ? AtomicRMWInst::Or
+              : mn == "btc" ? AtomicRMWInst::Xor
+                            : AtomicRMWInst::And;
+    Value *old =
+        b.CreateAtomicRMW(op, byte, mn == "btr" ? b.CreateNot(mask) : mask, Align(1), order);
     flag = b.CreateIsNotNull(b.CreateAnd(old, mask));
   } else {
     bool add = mn == "inc" || mn == "add" || mn == "xadd";
     if (!v)
       v = ConstantInt::get(t, 1);
-    auto op = mn == "xchg" ? AtomicRMWInst::Xchg : add ? AtomicRMWInst::Add : AtomicRMWInst::Sub;
+    auto op = mn == "xchg" || mn == "mov" ? AtomicRMWInst::Xchg
+              : add                         ? AtomicRMWInst::Add
+                                            : AtomicRMWInst::Sub;
     Value *old = b.CreateAtomicRMW(op, c->getArgOperand(0), v, MaybeAlign(), order);
     if (k->flag == 'o')
       return old;
@@ -1617,6 +1631,22 @@ static Value *lowerKernelAtomic(CallInst *c, StringRef code, StringRef shape, St
   if (flagTy)
     b.CreateStore(b.CreateZExt(flag, flagTy), c->getArgOperand(1));
   return PoisonValue::get(ty);
+}
+
+// Whether an asm calls through a function pointer in a global the program
+// declares without defining, as the kernel's paravirt calls do through
+// pv_irq_ops: its code is "call *$n", operand n a constant ("i") address in
+// such a global. kinds and operands are those of lowerInlineAsm.
+static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kinds,
+                         ArrayRef<StringRef> operands) {
+  unsigned n;
+  if (!code.consume_front("call *$") || code.getAsInteger(10, n) || n >= operands.size() ||
+      operands[n] != "i")
+    return false;
+  Value *p = c->getArgOperand(n - count(kinds.take_front(n), "=v"));
+  auto *g = p->getType()->isPointerTy() ? dyn_cast<GlobalVariable>(getUnderlyingObject(p))
+                                        : nullptr;
+  return g && g->isDeclaration();
 }
 
 // Inline asm (issue #19). The idioms of the kernel headers in SV-COMP's LDV
@@ -1632,10 +1662,14 @@ static Value *lowerKernelAtomic(CallInst *c, StringRef code, StringRef shape, St
 // store, and a read, a mov from memory into a register, writes no memory, so
 // it loses its "memory" clobber and the walker gives it a nondet value, as a
 // device register may hold anything (its operand is still loaded, for the
-// checks on the pointer). An asm with alternatives, code the kernel may
-// patch in at boot, or in Intel syntax is none of these. The walker handles
+// checks on the pointer). A paravirt call (callsOutside) calls a function
+// the program does not define, as lowerCalls has it, given the asm's
+// inputs: it may write memory, and the asm, without its "memory" clobber,
+// gives its register outputs nondet values. An asm with alternatives, code
+// the kernel may patch in at boot, or in Intel syntax is none of these. The walker handles
 // the rest.
 static void lowerInlineAsm(Module &m) {
+  DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> asms;
   for (Function &f : m)
     for (Instruction &inst : instructions(f))
@@ -1694,6 +1728,18 @@ static void lowerInlineAsm(Module &m) {
       c->setCalledOperand(InlineAsm::get(ia->getFunctionType(), ia->getAsmString(), ops,
                                          ia->hasSideEffects(), ia->isAlignStack(),
                                          ia->getDialect(), ia->canThrow()));
+    } else if (!StringRef(shape).contains("*m") && callsOutside(c, code, kinds, operands)) {
+      auto *ft = FunctionType::get(b.getVoidTy(), ia->getFunctionType()->params(), false);
+      Function *&f = unknown[ft];
+      if (!f)
+        f = Function::Create(ft, GlobalValue::ExternalLinkage, "__vereda_unknown_target", m);
+      b.CreateCall(f, SmallVector<Value *, 8>(c->args()));
+      if (ty->isVoidTy())
+        r = PoisonValue::get(ty);
+      else
+        c->setCalledOperand(InlineAsm::get(ia->getFunctionType(), ia->getAsmString(), ops,
+                                           ia->hasSideEffects(), ia->isAlignStack(),
+                                           ia->getDialect(), ia->canThrow()));
     } else {
       r = lowerKernelAtomic(c, code, shape, ops, bits);
     }
