@@ -1067,6 +1067,41 @@ static void checkFloatCasts(Module &m) {
   }
 }
 
+// Multi-property walking continues after failed sanitizer traps and the
+// division/float-cast abort handlers the walker recognises. Keep their branch
+// successors visible to InstCombine, which otherwise erases later checks in
+// the continuation of a constant failure. The caller removes the temporary
+// opaque identity calls after optimisation.
+static Function *keepSanitizerContinuations(Module &m) {
+  SmallPtrSet<BasicBlock *, 16> traps;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&i))
+        if (Function *callee = c->getCalledFunction())
+          if (callee->getName() == "llvm.ubsantrap" ||
+              callee->getName() == "__ubsan_handle_divrem_overflow_abort" ||
+              callee->getName() == "__ubsan_handle_float_cast_overflow_abort")
+            traps.insert(c->getParent());
+  SmallPtrSet<CondBrInst *, 16> seen;
+  SmallVector<CondBrInst *, 16> branches;
+  for (BasicBlock *trap : traps)
+    for (BasicBlock *pred : predecessors(trap))
+      if (auto *br = dyn_cast<CondBrInst>(pred->getTerminator()))
+        if (seen.insert(br).second)
+          branches.push_back(br);
+  if (branches.empty())
+    return nullptr;
+  Type *boolean = Type::getInt1Ty(m.getContext());
+  Function *identity = Function::Create(FunctionType::get(boolean, {boolean}, false),
+                                       GlobalValue::ExternalLinkage,
+                                       "__vereda_keep_sanitizer_condition", m);
+  for (CondBrInst *br : branches) {
+    IRBuilder<> b(br);
+    br->setCondition(b.CreateCall(identity, {br->getCondition()}));
+  }
+  return identity;
+}
+
 static void dropSafeChecks(Module &m, StringRef name) {
   Function *check = m.getFunction(name);
   if (!check)
@@ -2750,7 +2785,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool floatCastOverflowCheck, bool alignmentCheck,
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
                                        const std::set<std::string> &uncheckedSanitizers,
-                                       bool memtrack) {
+                                       bool memtrack, bool multiProperty) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -2811,10 +2846,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   keepModelledCalls(*module, modelledNames);
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
+  Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
   if (Error e = runPipeline(*module,
                             "function(instcombine<no-verify-fixpoint>,"
                             "scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
+  if (sanitizerCondition) {
+    for (User *u : make_early_inc_range(sanitizerCondition->users())) {
+      auto *c = cast<CallInst>(u);
+      c->replaceAllUsesWith(c->getArgOperand(0));
+      c->eraseFromParent();
+    }
+    sanitizerCondition->eraseFromParent();
+  }
   keepNullChoices(*module, {});
   keepAddressCompares(*module, false);
   intrinsicsToLibm(*module, modelledNames);

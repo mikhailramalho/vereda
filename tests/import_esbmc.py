@@ -799,6 +799,7 @@ LOOP_PAST_LARGEST_BOUND = ("its unsummarized run has a 100,000-iteration loop, p
 VEREDA_EXPECTATIONS = ("expectations rewritten for Vereda: the checks it folds and ESBMC's "
                        "numbering, text and trace values dropped")
 PRESERVED_TESTS = {
+    "esbmc/github_8700_fail": VEREDA_EXPECTATIONS,
     "esbmc-unix/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "parallel-solving/05_pfscan-1.0_01": "KNOWNBUG (pthread_create is unsupported); capped at --max-k-step 1, as every path to that call first runs a 256-iteration loop and the bounds before it only climb to the test timeout",
     "bitwuzla/github_1352-success": "KNOWNBUG: runs out of memory under incremental BMC once ESBMC's bound is gone; capped at --max-k-step 5 to stay well inside the test timeout",
