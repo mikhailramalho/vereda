@@ -2050,11 +2050,13 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
   return it != filled.end() ? it->second.second : Ref();
 }
 
-bool Terms::guardStrides(const Ref &e, bool guard) {
+bool Terms::guardStrides(const Ref &e, bool guard, bool *hasArithmetic) {
   enum : unsigned {
-    Nonlinear = 1, ValueArithmetic = 2, ComplexChoice = 4,
+    Nonlinear = 1, ValueArithmetic = 2, ComplexChoice = 4, AnyArithmetic = 8,
     All = Nonlinear | ValueArithmetic | ComplexChoice
   };
+  if (hasArithmetic)
+    *hasArithmetic = false;
   if (!e || e.entry())
     return true;
   auto inner = [this](const void *p) -> const Node * {
@@ -2086,7 +2088,8 @@ bool Terms::guardStrides(const Ref &e, bool guard) {
     // A nonlinear root already decides the result, without visiting its DAG.
     if (hard) {
       stack.pop_back();
-      strides.try_emplace(p, Nonlinear);
+      strides.try_emplace(p, Nonlinear | AnyArithmetic);
+      arith.try_emplace(p, true);
       continue;
     }
     const void *kids[] = {n.a.id(), n.b.id(), n.c.id()};
@@ -2099,16 +2102,21 @@ bool Terms::guardStrides(const Ref &e, bool guard) {
     if (!ready)
       continue;
     stack.pop_back();
-    unsigned flags = arithmetic ? ValueArithmetic : 0u;
+    unsigned flags = arithmetic ? ValueArithmetic | AnyArithmetic : 0u;
     if (n.op == Op::Ite && (!constant(n.b) || !constant(n.c)))
       flags |= ComplexChoice;
     // An ITE guard is shared by the byte choices, so only nonlinear
     // arithmetic there disqualifies it. Its value arms stay simple.
     for (unsigned i = 0; i < 3; ++i)
-      flags |= value(kids[i]) & (n.op == Op::Ite && i == 0 ? Nonlinear : All);
+      flags |= value(kids[i]) &
+               (AnyArithmetic | (n.op == Op::Ite && i == 0 ? Nonlinear : All));
     strides.try_emplace(p, flags);
+    arith.try_emplace(p, flags & AnyArithmetic);
   }
-  return !(value(e.id()) & (guard ? Nonlinear : All));
+  unsigned flags = value(e.id());
+  if (hasArithmetic)
+    *hasArithmetic = flags & AnyArithmetic;
+  return !(flags & (guard ? Nonlinear : All));
 }
 
 bool Terms::arithmetic(const Ref &e) {

@@ -1728,10 +1728,15 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     if (moved.count(k.first))
       continue;
     State::Cell xa = x ? *x : readByte(a, ptr(k)), yb = y ? *y : readByte(b, ptr(k));
-    if (xa.data != yb.data &&
-        (t.arithmetic(xa.data) || t.arithmetic(yb.data)) &&
-        !(t.guardStrides(xa.data) && t.guardStrides(yb.data) &&
-          t.guardStrides(c, true)))
+    auto keep = [&] {
+      bool ax, ay;
+      bool sx = t.guardStrides(xa.data, false, &ax);
+      if (ax && !sx)
+        return false;
+      bool sy = t.guardStrides(yb.data, false, &ay);
+      return !(ax || ay) || (sx && sy && t.guardStrides(c, true));
+    };
+    if (xa.data != yb.data && !keep())
       moved.insert(k.first);
     sides.push_back({k, {xa, yb}});
   }
