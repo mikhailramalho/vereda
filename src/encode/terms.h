@@ -243,7 +243,10 @@ public:
   // A byte with arithmetic only in shared choice guards, all power-of-two
   // products, and each value choice between constants. For a guard itself,
   // only the restriction on arithmetic applies. Array reads stay opaque.
-  bool guardStrides(const Ref &e, bool guard = false);
+  // If hasArithmetic is non-null, writes whether any multiplication,
+  // division or remainder occurs outside array reads, including in guards.
+  // The same summary is cached for later arithmetic() queries.
+  bool guardStrides(const Ref &e, bool guard = false, bool *hasArithmetic = nullptr);
 
   // What a path's conditions bound a term of at most 64 bits to: its least
   // and greatest value as an unsigned and as a signed number, and up to
@@ -317,8 +320,10 @@ public:
   // For a failed test after a multi-way join, return its common condition
   // and the incoming paths. An empty result keeps the original query.
   Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;
-  // Whether e has at most cap distinct nodes, leaves included.
-  bool within(const Ref &e, unsigned cap) const;
+  enum class Budget { Nodes, ComparisonLeaves };
+  // Whether e has at most cap distinct nodes, leaves included. ComparisonLeaves
+  // counts a bit-vector symbol's equality with a constant as one Boolean literal.
+  bool within(const Ref &e, unsigned cap, Budget budget = Budget::Nodes) const;
 
 private:
   struct Node;
