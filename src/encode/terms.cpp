@@ -230,6 +230,31 @@ bool Terms::alternatives(const Ref &cond, bool holds, Ref &a, Ref &b) {
   return true;
 }
 
+Ref Terms::joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const {
+  const Node *n = node(e);
+  if (!n || n->op != Op::And)
+    return {};
+  const Node *join = node(n->a), *test = node(n->b);
+  if (!join || join->op != Op::Or || !test || test->op != Op::Not)
+    return {};
+  const Node *success = node(test->a);
+  if (!success || success->op != Op::Or)
+    return {};
+  paths.push_back(n->a);
+  for (unsigned i = 0; i < paths.size();) {
+    const Node *part = node(paths[i]);
+    if (!part || part->op != Op::Or) {
+      ++i;
+      continue;
+    }
+    if (paths.size() == 16)
+      return {};
+    paths[i] = part->a;
+    paths.push_back(part->b);
+  }
+  return paths.size() >= 4 ? n->b : Ref();
+}
+
 bool Terms::within(const Ref &e, unsigned cap) const {
   llvm::SmallVector<Ref, 16> work{e};
   llvm::DenseSet<const void *> seen;
@@ -1924,6 +1949,10 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
     if (n && n->op == Op::Ite) {
       --steps;
       Ref guard = n->a, a = n->b, b = n->c;
+      // Memory joins leave expensive arithmetic in arrays. Rebuilding a byte
+      // choice under such a guard exposes that arithmetic at every read.
+      if (join == Join::Check && arithmetic(guard))
+        return {};
       if (join == Join::Check || join == Join::Rebuild) {
         Ref x = read(a, i, steps, join), y = x ? read(b, i, steps, join) : Ref();
         return !y ? Ref() : join == Join::Check ? x : ite(guard, x, y);
