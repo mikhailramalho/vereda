@@ -65,9 +65,15 @@ and lib_expf_false/lib_sinf_false FAILED. All ten runs completed. CPU
 ratios were 0.9855 to 1.0112; the largest RSS ratio was 1.0412. These do
 not establish a general speedup.
 
-The historical 18-task screen is still running at publication. Its partial
-results have not been inspected; no historical-screen clearance is claimed.
-The measured binaries and source remain frozen while the screen completes.
+The historical 18-task screen completed after the initial PR publication.
+All 36 runs completed without cutoffs or errors, with matching outcomes:
+ten FAILED and eight SUCCESSFUL per binary. CPU totals were
+1279.50/1281.29 seconds (descriptive only); the largest CPU increase on a
+long case was 2.61%, and the largest RSS increase was 2.93%. No repository
+margin or smaller diagnostic threshold was crossed. No repeat was needed.
+Actual affinity matches the recorded core for every run. All source and
+binary hashes still match the frozen manifest; no build or test overlapped
+the measurements.
 
 Evidence is retained in
 /tmp/vereda-numeric-slowdowns-47447603301/current-main-interval/ and the
