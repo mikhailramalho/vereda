@@ -194,6 +194,8 @@ public:
     assert(!checkpointActive);
     checkpointActive = true;
     prefixCursor = undoLog.size();
+    checkpointFresh = headerFresh = freshCount;
+    replayNext = replayEnd = 0;
     return CheckpointMark{logDepth};
   }
   void restoreCheckpoint(CheckpointMark m) {
@@ -208,6 +210,14 @@ public:
     suffixLog.clear();
     checkpointActive = false;
     logDepth = m.logDepth;
+    replayNext = checkpointFresh;
+    replayEnd = headerFresh;
+  }
+  // The checkpoint's loop header is evaluated: a restore replays it, and
+  // its replay names the symbols it makes as this walk did (fresh()).
+  void markHeaderEvaluated() {
+    if (checkpointActive)
+      headerFresh = freshCount;
   }
   // Active recursive binding marks refer to the checkpoint's journals.
   // Retiring it while keeping live bindings is safe only after they return.
@@ -382,6 +392,10 @@ private:
   Facts assumedFacts;
   llvm::DenseMap<const void *, Term> assumedCache;
   unsigned freshCount = 0;
+  // The fresh numbers from the active checkpoint to the end of its header,
+  // and those its replay has yet to reuse.
+  unsigned checkpointFresh = 0, headerFresh = 0;
+  unsigned replayNext = 0, replayEnd = 0;
 };
 
 std::string describe(const llvm::Value *v);

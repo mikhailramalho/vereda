@@ -1063,6 +1063,8 @@ private:
       auto cut = frame.cutAfterHeader.find(l);
       if (cut != frame.cutAfterHeader.end()) {
         bool ownsCheckpoint = cut->second;
+        if (ownsCheckpoint)
+          enc.markHeaderEvaluated();
         frame.cutAfterHeader.erase(cut);
         frame.iteration.erase(l);
         auto in = frame.arrivals.find(testedBody(l));
