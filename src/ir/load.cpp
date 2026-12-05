@@ -1675,8 +1675,11 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
 // lists. Blanks go but the one after the mnemonic, ${0:q} is $0, and the
 // mnemonics the idioms below use lose their size suffix (incl is inc); bits
 // is the first instruction's operand size as its suffix or a register
-// modifier (${0:k}) gives it, else 0.
-static std::string inlineInstructions(StringRef s, unsigned &bits) {
+// modifier (${0:k}) gives it, else 0. modifiers, when given, gets each
+// operand modifier (operand, letter) the normalization drops.
+static std::string inlineInstructions(
+    StringRef s, unsigned &bits,
+    SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr) {
   static const Regex modifier("\\$\\{([0-9]+):([a-zA-Z]+)\\}");
   std::string out;
   bool away = false;
@@ -1711,8 +1714,11 @@ static std::string inlineInstructions(StringRef s, unsigned &bits) {
       if (out.empty() && !bits && modifier.match(ops, &mod) && mod[2].size() == 1 &&
           StringRef("bwkq").contains(mod[2][0])) // a register of that size, as a suffix says
         bits = 8 << StringRef("bwkq").find(mod[2][0]);
-      while (modifier.match(ops))
+      while (modifier.match(ops, &mod)) {
+        if (modifiers)
+          modifiers->emplace_back(mod[1].str(), mod[2].str());
         ops = modifier.sub("$\\1", ops);
+      }
       out += (out.empty() ? "" : " ; ") + mn.str() + (ops.empty() ? "" : " " + ops);
     }
   }
@@ -1863,7 +1869,7 @@ static bool noReturn(Instruction *next) {
 // CPU's copy of the variable, which with one CPU is the variable itself;
 // a per-cpu read still gives any value.
 static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, StringRef ops,
-                                unsigned bits) {
+                                unsigned bits, bool byteRegister) {
   bool perCpu = code == "mov $1,%gs:$0";
   for (size_t i; (i = code.find("%gs:")) != std::string::npos;)
     code.erase(i, 4);
@@ -1876,16 +1882,26 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
   Type *ty = c->getType(), *t = c->getParamElementType(0);
   Type *flagTy = k->flag == 'z' || k->flag == 'c' ? c->getParamElementType(1) : nullptr;
   Value *v = k->value < 0 ? nullptr : c->getArgOperand(k->value);
+  const Triple &triple = c->getModule()->getTargetTriple();
+  unsigned registerBits = triple.isX86() ? (triple.isArch64Bit() ? 64 : 32) : 0;
+  // A 32-bit r constraint may select SI/DI, whose byte names need 64-bit
+  // mode. The q class restricts that mode to its four byte-capable GPRs.
+  bool registerByte = byteRegister && v &&
+                     (v->getType()->isIntegerTy(16) || v->getType()->isIntegerTy(32) ||
+                      v->getType()->isIntegerTy(64)) &&
+                     v->getType()->getIntegerBitWidth() <= registerBits &&
+                     (ops == "=*m,q,*m" || (registerBits == 64 && ops == "=*m,r,*m"));
   // CIL promotes the bool constants to i32. With "qi" a fitting constant
   // is an immediate byte; a wide register without a byte modifier is not.
   auto *immediate = dyn_cast_or_null<ConstantInt>(v);
   StringRef original = cast<InlineAsm>(c->getCalledOperand())->getAsmString().ltrim();
   bool byteOpcode = original.starts_with("movb ") || original.starts_with("movb\t");
-  bool truncate = perCpu && byteOpcode && mn == "mov" && bits == 8 && t &&
-                  t->isIntegerTy(8) &&
-                  ops == "=*m,qi,*m" && immediate && immediate->getBitWidth() == 32 &&
-                  (immediate->getValue().isIntN(8) ||
-                   immediate->getValue().isSignedIntN(8));
+  bool immediateByte = byteOpcode && ops == "=*m,qi,*m" && immediate &&
+                       immediate->getBitWidth() == 32 &&
+                       (immediate->getValue().isIntN(8) ||
+                        immediate->getValue().isSignedIntN(8));
+  bool truncate = perCpu && mn == "mov" && bits == 8 && t && t->isIntegerTy(8) &&
+                  (immediateByte || registerByte);
   if (!t || (flagTy && !flagTy->isIntegerTy(8)) || (k->flag == 's' && !ty->isIntegerTy()) ||
       (k->flag == 'o' && ty != t) ||
       // A constant offset is a register unless it fits "I" (0 to 31), and an
@@ -1984,7 +2000,10 @@ static void lowerInlineAsm(Module &m) {
       continue;
     }
     unsigned bits;
-    std::string code = inlineInstructions(ia->getAsmString(), bits);
+    SmallVector<std::pair<std::string, std::string>, 2> modifiers;
+    std::string code = inlineInstructions(ia->getAsmString(), bits, &modifiers);
+    bool byteRegister = modifiers.size() == 1 && modifiers[0].first == "1" &&
+                        modifiers[0].second == "b";
     SmallVector<StringRef, 4> operands;
     SmallVector<std::string, 4> kinds;
     for (StringRef k : split(ia->getConstraintString(), ','))
@@ -2061,7 +2080,7 @@ static void lowerInlineAsm(Module &m) {
                                            ia->hasSideEffects(), ia->isAlignStack(),
                                            ia->getDialect(), ia->canThrow()));
     } else {
-      r = lowerKernelAtomic(c, code, shape, ops, bits);
+      r = lowerKernelAtomic(c, code, shape, ops, bits, byteRegister);
     }
     if (!r)
       continue;
