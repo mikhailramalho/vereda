@@ -169,3 +169,33 @@ Follow-up issues: #525, #912. Issue #525 remains open for pointer display
 cases, allocation replay and more precise scope/lifetime handling. This
 slice adds only explicitly justified heap-copy rows to text output and does
 not claim that the whole issue is complete.
+
+
+## Review: metadata layering and lifetime tradeoff
+
+The debug-record eligibility parser now lives in `ir::debugPointerLocal`.
+It retains exactly the former scope, inline, fragment, identifier,
+address-space, pointer-width and debug-pointee checks. The walker calls
+that helper while retaining its per-function cache, dominance checks,
+runtime bindings and invocation identities. This moves 22 parser lines
+out of the walker (21 net lines after call-site wrapping); it does not
+remove the same complexity from the repository or change accepted rows.
+
+The current lifetime policy remains deliberately conservative: a reached
+free, realloc or unknown bodyless effect disables heap aliases for the
+whole trace, including earlier rows. The review does not silently weaken
+that policy or replace repeated/resumed-callee support. A narrower future
+slice could accept only direct local malloc/calloc SSA copies in functions
+without calls that may release or obscure them. That could avoid global
+invalidation hooks, but would omit argument-mediated copies and lose the
+current repeated/resumed-callee positive coverage. It is a different
+coverage tradeoff, deferred under #525 rather than implemented here.
+
+All 26 focused counterexample/trace configurations pass after the move,
+including both witness cases, repeated invocations, recursive scope,
+checkpoint resume, missing bindings and lifetime omissions. The private
+#935 integration keeps both the gated named-root update and the heap
+pointer trace fields. All 106 combined memtrack, memcleanup and focused
+text/witness configurations pass. The only merge conflicts retain both
+Frame identities (return address and trace invocation) and combine the
+gated root update with the pointer assignment/invalidation block.

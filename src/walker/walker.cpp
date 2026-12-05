@@ -3858,28 +3858,6 @@ private:
     return internLoc(inst.getDebugLoc(), inst.getFunction());
   }
 
-  // Only plain locals at the function's own lexical scope can name a holder.
-  // Keep address-based, fragmented, inlined and unknown locations out.
-  bool pointerLocal(const DbgRecord &rec, const ir::DbgAssign &a) {
-    auto *d = dyn_cast<DbgVariableRecord>(&rec);
-    if (!d || !d->getFunction()->getSubprogram() || d->getVariable()->getArg() ||
-        d->getVariable()->getScope() != d->getFunction()->getSubprogram() ||
-        d->getExpression()->getNumElements() || !d->getDebugLoc() ||
-        d->getDebugLoc().getInlinedAt() || !a.loc.line || a.loc.file.empty() ||
-        d->getDebugLoc().getScope() != d->getFunction()->getSubprogram() || a.artificial ||
-        !tracedPointer(a.value->getType()))
-      return false;
-    StringRef name = d->getVariable()->getName();
-    if (name.empty() || (!isAlpha(name.front()) && name.front() != '_') ||
-        any_of(name, [](char c) { return !isAlnum(c) && c != '_'; }))
-      return false;
-    const DIType *target = ir::pointee(a.type);
-    auto *pointer = dyn_cast_or_null<DIDerivedType>(ir::stripTypedefs(a.type));
-    return pointer && pointer->getTag() == dwarf::DW_TAG_pointer_type &&
-           pointer->getSizeInBits() == mem.pointerBits() && target &&
-           !isa<DISubroutineType>(target);
-  }
-
   // If any update cannot be followed, never register that variable as a holder.
   // Dominance excludes the out-of-region debug uses left behind by LCSSA.
   bool pointerHolder(const DbgVariableRecord &rec) {
@@ -3908,7 +3886,7 @@ private:
             ambiguous[var->getName()] = true;
           bool good = false;
           if (std::optional<ir::DbgAssign> a = ir::dbgAssign(d);
-              a && pointerLocal(d, *a)) {
+              a && ir::debugPointerLocal(d, *a, mem.pointerBits())) {
             if (auto *v = dyn_cast<Instruction>(a->value))
               good = v != &i && v->getFunction() == &f && fi.dt.dominates(v, &i);
             else if (auto *v = dyn_cast<Argument>(a->value))
@@ -3932,7 +3910,8 @@ private:
     if (inserted) {
       if (std::optional<ir::DbgAssign> a = ir::dbgAssign(rec)) {
         Type *ty = a->value->getType();
-        bool local = pointerLocal(rec, *a) && pointerHolder(cast<DbgVariableRecord>(rec));
+        bool local = ir::debugPointerLocal(rec, *a, mem.pointerBits()) &&
+                     pointerHolder(cast<DbgVariableRecord>(rec));
         it->second = CachedDbgAssign{trace.internLoc(a->loc), trace.internText(a->name),
                                      a->value, a->isUnsigned, ty->isFloatingPointTy(),
                                      ty->isPointerTy(), a->artificial, a->type, local};
