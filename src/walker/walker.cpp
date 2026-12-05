@@ -1498,7 +1498,7 @@ private:
     Transition tr;
     tr.preMem = merged(arrivals, guard);
     mem.setContext(guard);
-    SmallVector<Term, 2> pre = anyIteration(fi, l, tr.preMem);
+    SmallVector<Term, 2> pre = anyIteration(fi, l, tr.preMem, guard);
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
@@ -1528,39 +1528,91 @@ private:
   // l's header phis a fresh value, so that st and the phis cover the state
   // at the start of any iteration of l, from the memory st has as l is
   // entered. Throws Unsupported where it cannot.
-  SmallVector<Term, 2> anyIteration(FunctionInfo &fi, Loop *l, memory::State &st) {
+  SmallVector<Term, 2> anyIteration(FunctionInfo &fi, Loop *l, memory::State &st,
+                                   Term guard) {
     BasicBlock *header = l->getHeader();
-    SmallVector<Term, 2> pre;
-    for (const Value *o : analysis::writtenObjects(*l)) {
+    for (PHINode &phi : header->phis())
+      if (containsPointer(phi.getType()))
+        throw Unsupported("a loop transition with a pointer phi");
+    analysis::LoopWrites writes = analysis::loopWrites(*l);
+    if (!writes.pointerRoots.empty() && !writes.scalarOnly)
+      throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
+    if (opts.uninitCheck && writes.mayCopyInitialisation)
+      throw Unsupported("a loop transition that may copy uninitialised bytes");
+
+    struct Plan {
+      Term pointer;
+      std::vector<Term> init;
+    };
+    SmallVector<Plan, 8> plans;
+    DenseSet<const void *> planned;
+    auto add = [&](Term p, std::vector<Term> init) {
+      if (planned.insert(mem.object(p).id()).second)
+        plans.push_back({p, std::move(init)});
+    };
+    bool extended = !writes.pointerRoots.empty();
+    SmallVector<Term, 8> roots;
+    // Validate every known object and snapshot init on a copy. An error in
+    // a later root must not leave the earlier objects partially havocked.
+    for (const Value *o : writes.objects) {
       auto *a = dyn_cast<AllocaInst>(o);
       if (a && !current(fi.li, a, l))
         throw Unsupported("a loop transition writing an alloca made in another loop");
-      if (!holdsNoPointers(o))
+      if (!extended && !holdsNoPointers(o))
         throw Unsupported("a loop transition writing an object that may hold pointers");
       Term p = a ? enc.bound(a) : enc.value(o);
-      // havoc marks the object initialised, as an unknown call may write it
-      // all; here a byte is initialised if it was before the loop or an
-      // earlier iteration may have written it, so the bytes the loop never
-      // writes keep their state.
+      if (!p)
+        throw Unsupported("a loop transition writing an unbound object");
+      if (extended) {
+        roots.push_back(p);
+        continue;
+      }
       std::vector<Term> init;
       if (opts.uninitCheck) {
         const APInt *size = t.constant(mem.size(mem.object(p)));
         if (!size || size->ugt(memory::Memory::MaxBytes))
           throw Unsupported("a loop transition over a large object under --ub-uninit-check");
-        init = mem.initBytes(st, p, size->getZExtValue());
-        Type *flag = Type::getInt1Ty(header->getContext());
-        for (Term &b : init)
-          b = t.lor(b, enc.fresh(flag, "pre.init"));
+        memory::State copy = st;
+        init = mem.initBytes(copy, p, size->getZExtValue());
       }
-      mem.havoc(st, p);
-      if (!init.empty())
-        mem.setInitBytes(st, p, init);
+      add(p, std::move(init));
     }
-    for (PHINode &phi : header->phis()) {
-      if (containsPointer(phi.getType()))
-        throw Unsupported("a loop transition with a pointer phi");
+    for (const Value *v : writes.pointerRoots) {
+      bool invariant = false;
+      if (auto *a = dyn_cast<Argument>(v))
+        invariant = a->getParent() == header->getParent();
+      else if (auto *i = dyn_cast<Instruction>(v))
+        invariant = isa<LoadInst, CallBase>(i) && i->getFunction() == header->getParent() &&
+                    !l->contains(i) && fi.dt.dominates(i, header) && current(fi.li, i, l);
+      if (!invariant || !enc.bound(v))
+        throw Unsupported("a loop transition with a varying or unbound pointer root");
+      roots.push_back(enc.bound(v));
+    }
+    if (!roots.empty()) {
+      auto objects = mem.loopScalarObjects(st, roots, guard);
+      for (auto &object : objects) {
+        if (object.garbage)
+          throw Unsupported("a loop transition writing an object with garbage provenance");
+        add(object.pointer, std::move(object.initialised));
+      }
+    }
+    SmallVector<Term, 2> pre;
+    for (PHINode &phi : header->phis())
       pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
+
+    memory::State before = st;
+    for (Plan &plan : plans) {
+      // Scalar stores cannot add pointer IDs. The new roots were proved
+      // integer-only, while known roots retain the existing static proof.
+      mem.havoc(st, plan.pointer);
+      if (!plan.init.empty()) {
+        Type *flag = Type::getInt1Ty(header->getContext());
+        for (Term &b : plan.init)
+          b = t.lor(b, enc.fresh(flag, "pre.init"));
+        mem.setInitBytes(st, plan.pointer, plan.init);
+      }
     }
+    st = mem.ite(guard, st, before);
     return pre;
   }
 
@@ -1599,7 +1651,7 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre;
     try {
-      pre = anyIteration(fi, l, st);
+      pre = anyIteration(fi, l, st, guard);
     } catch (const Unsupported &) {
       known->second = false;
       return false;

@@ -10,6 +10,10 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_executable(vereda-loop-scalar-objects loop_scalar_objects.cpp)
+  target_link_libraries(vereda-loop-scalar-objects PRIVATE libvereda)
+  add_test(NAME vereda/loop_scalar_objects COMMAND vereda-loop-scalar-objects)
+  set_tests_properties(vereda/loop_scalar_objects PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/fnptr_check_policy
            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/fnptr_check_policy.py"
                    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>

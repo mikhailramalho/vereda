@@ -39,7 +39,8 @@ struct Run {
   const llvm::BasicBlock *header = nullptr;
   std::string error;
 
-  Run(const std::string &ir, llvm::StringRef loop, unsigned unwind = 0, bool uninit = false) {
+  Run(const std::string &ir, llvm::StringRef loop, unsigned unwind = 0, bool uninit = false,
+      llvm::StringRef owner = "main") {
     llvm::SmallString<64> path;
     int fd;
     assert(!llvm::sys::fs::createTemporaryFile("loop_transition", "ll", fd, path));
@@ -47,7 +48,7 @@ struct Run {
       llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
       os << Header << ir;
     }
-    auto loaded = ir::load(path, ctx);
+    auto loaded = ir::load(path, ctx, "", "", true, false, false, false, uninit);
     llvm::sys::fs::remove(path);
     assert(loaded);
     m = std::move(*loaded);
@@ -58,7 +59,9 @@ struct Run {
     mem = std::make_unique<memory::Memory>(*t, m->getDataLayout(), uninit);
     enc = std::make_unique<encode::Encoder>(*t, *mem);
     llvm::Function &main = *m->getFunction("main");
-    for (const llvm::BasicBlock &bb : main)
+    llvm::Function *loopFunction = m->getFunction(owner);
+    assert(loopFunction);
+    for (const llvm::BasicBlock &bb : *loopFunction)
       if (bb.getName() == loop)
         header = &bb;
     assert(header);
@@ -296,11 +299,11 @@ exit:
                            "  store ptr @x, ptr %p"),
              "loop");
   assert(stored.error.find("may hold pointers") != std::string::npos);
-  // A pointer loaded from memory points to an object the analysis cannot name.
+  // This invariant load is null: varying offsets could enter outside memory.
   Run loaded(loop(globals, "  %p = getelementptr inbounds i32, ptr %q, i64 %i\n"
                            "  store i32 0, ptr %p"),
              "loop");
-  assert(loaded.error.find("cannot place") != std::string::npos);
+  assert(loaded.error.find("may be null") != std::string::npos);
   Run unknown(loop(globals, "  call void @unknown(i64 %i)"), "loop");
   assert(unknown.error.find("call to unknown") != std::string::npos);
   Run pointer(R"(
@@ -389,6 +392,229 @@ exit:
   assert(violable);
 }
 
+// The same global appears through a callee argument and a direct name. The
+// complete object must be validated and havocked once, in the callee frame.
+void pointerArgument() {
+  Run r(R"(
+@a = global [2 x i32] zeroinitializer
+@b = global [2 x i32] zeroinitializer
+@g = global i32 17
+define void @fill(ptr %a) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%next, %body]
+  %c = icmp ult i64 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr i32, ptr %a, i64 %i
+  store i32 3, ptr %p
+  store i32 5, ptr @a
+  %next = add i64 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+define i32 @main() {
+  call void @fill(ptr @a)
+  call void @fill(ptr @b)
+  ret i32 0
+}
+)", "loop", 0, false, "fill");
+  assert(r.error.empty() && r.out.size() == 2);
+  for (unsigned index = 0; index < r.out.size(); ++index) {
+    auto &tr = r.out[index];
+    Term before = r.element(tr.preMem, "a", r.t->bv(1, 64));
+    assert(r.sat(r.t->land(tr.next, r.t->eq(before, r.t->bv(29, 32)))));
+    Term b = r.element(tr.preMem, "b", r.t->bv(1, 64));
+    if (index == 0)
+      assert(r.valid(r.t->eq(b, r.t->bv(0, 32))));
+    else
+      assert(r.sat(r.t->land(tr.next, r.t->eq(b, r.t->bv(31, 32)))));
+    Term g = r.mem->load(tr.postMem, r.mem->global(r.m->getNamedGlobal("g")),
+                         llvm::Type::getInt32Ty(r.ctx));
+    assert(r.valid(r.t->implies(tr.next, r.t->eq(g, r.t->bv(17, 32)))));
+  }
+}
+
+// A scalar copy into an otherwise integer-only object carries the source's
+// uninitialised-byte shadow. Summarising a write to its other element must
+// leave that shadow violable, including through an argument root.
+void pointerUninit() {
+  Run r(R"(
+declare void @__vereda_uninitialised(ptr captures(none)) memory(argmem: write)
+define void @fill(ptr %a) {
+entry:
+  %p = getelementptr i32, ptr %a, i64 1
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 3
+  br i1 %c, label %body, label %exit
+body:
+  %v = load i32, ptr %p
+  %ok = icmp eq i32 %v, 0
+  %z = zext i1 %ok to i32
+  call void @__VERIFIER_assert(i32 %z)
+  store i32 1, ptr %a
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+define i32 @main() {
+  %a = alloca [2 x i32]
+  store i32 0, ptr %a
+  %src = alloca i32
+  call void @__vereda_uninitialised(ptr %src)
+  %v = load i32, ptr %src
+  %p = getelementptr [2 x i32], ptr %a, i64 0, i64 1
+  store i32 %v, ptr %p
+  call void @fill(ptr %a)
+  ret i32 0
+}
+)", "loop", 0, true, "fill");
+  assert(r.error.empty() && r.out.size() == 1);
+  bool violable = false;
+  for (auto &[idx, violated] : r.out[0].checks)
+    if (r.checks[idx].property == checks::Property::UninitialisedRead && r.sat(violated))
+      violable = true;
+  assert(violable);
+}
+
+void privateCalleeLocal() {
+  Run r(R"(
+@g = global i32 0
+define void @step() {
+  %local = alloca i32
+  call void @__vereda_uninitialised(ptr %local)
+  store i32 7, ptr %local
+  %v = load i32, ptr %local
+  store i32 %v, ptr @g
+  ret void
+}
+declare void @__vereda_uninitialised(ptr captures(none)) memory(argmem: write)
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @step()
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop");
+  assert(r.error.empty() && r.out.size() == 1);
+}
+
+// A read-only attribute does not give an unmodelled declaration execution
+// semantics. Preserve the walker's fallback instead of summarising past it.
+void readonlyDeclaration() {
+  Run r(R"(
+@g = global i32 0
+declare i32 @unmodelled() memory(read)
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  %v = call i32 @unmodelled()
+  store i32 %v, ptr @g
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop");
+  assert(r.error.find("unmodelled") != std::string::npos);
+}
+
+void atomicCopy() {
+  Run r(R"(
+@a = global [4 x i8] zeroinitializer
+@b = global [4 x i8] zeroinitializer
+declare void @llvm.memcpy.element.unordered.atomic.p0.p0.i64(ptr, ptr, i64, i32 immarg)
+define void @copy(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @llvm.memcpy.element.unordered.atomic.p0.p0.i64(ptr align 1 %p, ptr align 1 @b, i64 4, i32 1)
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+define i32 @main() {
+  call void @copy(ptr @a)
+  ret i32 0
+}
+)", "loop", 0, false, "copy");
+  assert(r.error.find("copying or storing pointers") != std::string::npos);
+}
+
+void copiedInitialisationReset() {
+  Run r(R"(
+@a = global i32 0
+declare void @__vereda_uninitialised(ptr captures(none)) memory(argmem: write)
+define i32 @main() {
+entry:
+  %src = alloca i32
+  call void @__vereda_uninitialised(ptr %src)
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  %v = load i32, ptr %src
+  store i32 %v, ptr @a
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop", 0, true);
+  assert(r.error.find("may copy uninitialised bytes") != std::string::npos);
+}
+
+void escapingCalleeLocal() {
+  Run r(R"(
+@escaped = global ptr null
+define void @step() {
+  %local = alloca i32
+  store ptr %local, ptr @escaped
+  ret void
+}
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @step()
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop");
+  assert(r.error.find("allocation in its body") != std::string::npos);
+}
+
 int main() {
   scalars();
   array();
@@ -396,4 +622,11 @@ int main() {
   nested();
   unsupported();
   uninit();
+  pointerArgument();
+  pointerUninit();
+  privateCalleeLocal();
+  atomicCopy();
+  readonlyDeclaration();
+  copiedInitialisationReset();
+  escapingCalleeLocal();
 }

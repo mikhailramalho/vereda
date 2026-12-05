@@ -19,4 +19,20 @@ namespace vereda::analysis {
 // or only through its first argument.
 llvm::SmallSetVector<const llvm::Value *, 4> writtenObjects(const llvm::Loop &l);
 
+struct LoopWrites {
+  llvm::SmallSetVector<const llvm::Value *, 4> objects;
+  // Other underlying pointer values, bound in the loop's own frame. The
+  // walker must prove they remain current and invariant and place every
+  // possible destination before changing the pre-state.
+  llvm::SmallSetVector<const llvm::Value *, 4> pointerRoots;
+  bool scalarOnly = true;
+  bool mayCopyInitialisation = false;
+};
+
+// Like writtenObjects, but retains unplaced roots for runtime validation.
+// Rejects allocation/lifetime/unknown effects, recursive calls and pointer
+// writes through unmapped callee arguments. Copies are not scalar-only;
+// they may also reset initialization, as can copied load/argument results.
+LoopWrites loopWrites(const llvm::Loop &l);
+
 } // namespace vereda::analysis

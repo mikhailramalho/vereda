@@ -2378,6 +2378,170 @@ void Memory::havoc(State &st, Term p, std::optional<uint64_t> n) {
   havocWith(st, p, n, t.bv(IntProvenance, ObjBits), true);
 }
 
+std::vector<Memory::LoopScalarObject>
+Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard) {
+  if (t.isFalse(guard))
+    return {};
+  // Use only the loop's guard when pruning choices: a branch visited first
+  // must not hide another arm of a shared DAG reached under another branch.
+  auto alternatives = [&](Term e, SmallVectorImpl<Term> &work) {
+    Term c, x, y;
+    if (!t.projectedChoice(e, c, x, y))
+      return false;
+    if (t.entails(guard, c))
+      work.push_back(x);
+    else if (t.entails(guard, t.lnot(c)))
+      work.push_back(y);
+    else {
+      work.push_back(y);
+      work.push_back(x);
+    }
+    return true;
+  };
+  std::set<uint64_t> ids;
+  for (Term p : ps) {
+    if (!p || p.width() != ptrBits + ObjBits)
+      throw Unsupported("a loop write without a bound pointer");
+    Term obj = object(p);
+    Term inProgram = t.lnot(t.eq(obj, t.bv(0, ObjBits)));
+    SmallVector<Term, 8> work{p}, arrays;
+    SmallPtrSet<const void *, 16> seen;
+    while (!work.empty() || !arrays.empty()) {
+      if (!arrays.empty()) {
+        Term a = arrays.pop_back_val(), base, index, value;
+        if (!seen.insert(a.id()).second)
+          continue;
+        if (Term v = t.filledWith(a))
+          work.push_back(v);
+        else if (t.stored(a, base, index, value)) {
+          arrays.push_back(base);
+          work.push_back(value);
+        } else if (!alternatives(a, arrays)) {
+          throw Unsupported("a loop write through unexplained pointer provenance");
+        }
+        continue;
+      }
+      Term e = work.pop_back_val(), a, index;
+      if (e.width() != ObjBits) {
+        if (fromInteger.count(object(e).id()))
+          throw Unsupported("a loop write through an integer-derived pointer");
+        if (alternatives(e, work))
+          continue;
+        e = object(e);
+      }
+      if (fromInteger.count(e.id()))
+        throw Unsupported("a loop write through an integer-derived pointer");
+      if (!seen.insert(e.id()).second)
+        continue;
+      if (const APInt *id = t.constant(e)) {
+        uint64_t o = id->getZExtValue();
+        if (!o) {
+          // Even a null invariant base can acquire nonzero offsets in a
+          // later iteration. Require the loop guard to exclude that arm.
+          if (!t.isTrue(inProgram) && !t.entails(guard, inProgram))
+            throw Unsupported("a loop write whose base may be null or outside the program");
+        } else if (o >= objects.size() || objects[o].constant) {
+          throw Unsupported("a loop write into an unknown or constant object");
+        } else {
+          ids.insert(o);
+        }
+      } else if (alternatives(e, work)) {
+        continue;
+      } else if (t.selected(e, a, index)) {
+        arrays.push_back(a);
+      } else {
+        throw Unsupported("a loop write through unexplained pointer provenance");
+      }
+    }
+  }
+
+  // This is a structural proof, not absence of an edge in a reachability
+  // approximation. Unknown arrays fail rather than falling back to exposed
+  // objects; shared choices and copied provenance are walked as DAGs.
+  Term integer = t.bv(IntProvenance, ObjBits), garbage = t.bv(GarbageProvenance, ObjBits);
+  auto scalar = [&](Term root) {
+    bool hasGarbage = false;
+    SmallVector<Term, 8> work{root};
+    SmallPtrSet<const void *, 16> seen;
+    while (!work.empty()) {
+      Term e = work.pop_back_val();
+      if (!seen.insert(e.id()).second || e == integer)
+        continue;
+      if (e == garbage)
+        hasGarbage = true;
+      else if (!alternatives(e, work))
+        throw Unsupported("a loop write into an object with pointer provenance");
+    }
+    return hasGarbage;
+  };
+  std::vector<LoopScalarObject> result;
+  for (uint64_t id : ids) {
+    bool hasGarbage = false;
+    SmallVector<uint64_t, 8> fields{id};
+    DenseSet<uint64_t> seenFields;
+    while (!fields.empty()) {
+      uint64_t o = fields.pop_back_val();
+      if (!seenFields.insert(o).second)
+        continue;
+      st.known.forEach([&](Key k, const State::Cell &c) {
+        if (k.first == o)
+          hasGarbage |= scalar(c.prov);
+      });
+      if (auto it = fieldStorage.find(o); it != fieldStorage.end())
+        for (const FieldStorage &field : it->second.fields)
+          fields.push_back(field.object);
+      const State::Cell *own = st.separate.find({o, 0});
+      if (own && shifts.count(o)) {
+        hasGarbage |= scalar(own->prov);
+        continue;
+      }
+      struct Array {
+        Term value;
+        uint64_t source;
+        bool byOffset;
+      };
+      SmallVector<Array, 8> work{{own ? own->prov : st.prov, o, own && owned.count(o)}};
+      DenseSet<std::pair<const void *, uint64_t>> seen;
+      while (!work.empty()) {
+        Array a = work.pop_back_val();
+        if (!seen.insert({a.value.id(), 2 * a.source + a.byOffset}).second)
+          continue;
+        Term base, index, value;
+        if (Term fill = t.filledWith(a.value)) {
+          hasGarbage |= scalar(fill);
+        } else if (t.stored(a.value, base, index, value)) {
+          Term elsewhere = a.byOffset ? t.boolean(false)
+                                      : t.lnot(t.eq(object(index), t.bv(a.source, ObjBits)));
+          if (!t.isTrue(elsewhere) && !t.entails(guard, elsewhere))
+            hasGarbage |= scalar(value);
+          work.push_back({base, a.source, a.byOffset});
+        } else {
+          SmallVector<Term, 2> sides;
+          if (alternatives(a.value, sides)) {
+            for (Term side : sides)
+              work.push_back({side, a.source, a.byOffset});
+          } else if (auto it = provBelow.find(a.value.id()); it != provBelow.end()) {
+            for (const ProvEdge &edge : it->second.second)
+              work.push_back({edge.array, edge.fromObject.value_or(a.source), edge.byOffset});
+          } else {
+            throw Unsupported("a loop write into memory with unexplained provenance");
+          }
+        }
+      }
+    }
+    LoopScalarObject plan{ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)), hasGarbage, {}};
+    if (trackInit) {
+      const APInt *size = t.constant(objects[id].size);
+      if (!size || size->ugt(MaxBytes))
+        throw Unsupported("a loop transition over a large object under --ub-uninit-check");
+      State copy = st;
+      plan.initialised = initBytes(copy, plan.pointer, size->getZExtValue());
+    }
+    result.push_back(std::move(plan));
+  }
+  return result;
+}
+
 std::vector<std::pair<const GlobalVariable *, Term>> Memory::readOnly(Term p) {
   std::vector<std::pair<const GlobalVariable *, Term>> r;
   for (uint64_t o : candidates(p, false))
