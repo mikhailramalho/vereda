@@ -512,8 +512,59 @@ exit:
   assert(r.error.empty() && r.out.size() == 1);
 }
 
-// A read-only attribute does not give an unmodelled declaration execution
-// semantics. Preserve the walker's fallback instead of summarising past it.
+// Deferring strict checks must retain the extended path's capture proof:
+// a private callee local is safe, but its escaped address is not.
+void extendedCalleeLocal() {
+  for (bool escaping : {false, true}) {
+    std::string step = R"(
+@a = global i32 0
+@g = global i32 0
+@escaped = global ptr null
+declare void @__vereda_uninitialised(ptr captures(none)) memory(argmem: write)
+define void @step() {
+  %local = alloca i32
+  call void @__vereda_uninitialised(ptr %local)
+  store i32 7, ptr %local
+  %v = load i32, ptr %local
+  store i32 %v, ptr @g
+)";
+    if (escaping)
+      step += "  store ptr %local, ptr @escaped\n";
+    Run r(step + R"(
+  ret void
+}
+define void @fill(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @step()
+  store i32 3, ptr %p
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+define i32 @main() {
+  call void @fill(ptr @a)
+  ret i32 0
+}
+)", "loop", 0, false, "fill");
+    if (escaping)
+      assert(r.error.find("allocation in its body") != std::string::npos);
+    else {
+      assert(r.error.empty() && r.out.size() == 1);
+      assert(r.sat(r.out[0].next));
+    }
+  }
+}
+
+// Known-only loops retain the walker's existing readonly-call semantics.
+// The same call before a later unplaced write must still reject the
+// extended transition; the write-set scan must finish before choosing.
 void readonlyDeclaration() {
   Run r(R"(
 @g = global i32 0
@@ -534,7 +585,91 @@ exit:
   ret i32 0
 }
 )", "loop");
-  assert(r.error.find("unmodelled") != std::string::npos);
+  assert(r.error.empty() && r.out.size() == 1);
+  Run extended(R"(
+@a = global i32 0
+declare i32 @unmodelled() memory(read)
+define void @fill(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  %v = call i32 @unmodelled()
+  store i32 %v, ptr %p
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+define i32 @main() {
+  call void @fill(ptr @a)
+  ret i32 0
+}
+)", "loop", 0, false, "fill");
+  assert(extended.error.find("unmodelled") != std::string::npos);
+}
+
+// Effects supported for a known-only loop remain supported. The same
+// effect before a later argument write must reject the extended summary.
+void knownOnlyEffects() {
+  const std::string declarations = R"(
+@g = global i32 0
+@a = global i32 0
+declare ptr @malloc(i64)
+declare void @free(ptr)
+declare void @llvm.lifetime.start.p0(ptr captures(none))
+declare void @llvm.lifetime.end.p0(ptr captures(none))
+define i32 @read(ptr captures(none) %p) memory(argmem: read) {
+  %v = load i32, ptr %p
+  ret i32 %v
+}
+define void @fill(ptr captures(none) %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+)";
+  const std::string tail = R"(
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+define i32 @main() {
+  call void @fill(ptr @a)
+  ret i32 0
+}
+)";
+  for (bool local : {false, true}) {
+    std::string effect = local ? R"(
+  %tmp = alloca i32
+  call void @llvm.lifetime.start.p0(ptr %tmp)
+  store i32 7, ptr %tmp
+  %v = call i32 @read(ptr %tmp)
+)" : R"(
+  %heap = call ptr @malloc(i64 4)
+  call void @free(ptr %heap)
+)";
+    std::string end = local ?
+        "  call void @llvm.lifetime.end.p0(ptr %tmp)\n" : "";
+    std::string value = local ? "%v" : "7";
+    Run known(declarations + effect + "  store i32 " + value + ", ptr @g\n" + end + tail,
+              "loop", 0, false, "fill");
+    if (!known.error.empty())
+      llvm::errs() << "known-only effect (local=" << local << "): " << known.error << '\n';
+    assert(known.error.empty() && known.out.size() == 1);
+    assert(known.sat(known.out[0].next));
+    Run extended(declarations + effect + "  store i32 " + value + ", ptr %p\n" + end + tail,
+                 "loop", 0, false, "fill");
+    assert(extended.error.find(local ? "allocation in its body" : "lifetime effects") !=
+           std::string::npos);
+  }
 }
 
 void atomicCopy() {
@@ -568,10 +703,8 @@ void copiedInitialisationReset() {
   Run r(R"(
 @a = global i32 0
 declare void @__vereda_uninitialised(ptr captures(none)) memory(argmem: write)
-define i32 @main() {
+define void @fill(ptr %p, ptr %src) {
 entry:
-  %src = alloca i32
-  call void @__vereda_uninitialised(ptr %src)
   br label %loop
 loop:
   %i = phi i32 [0, %entry], [%next, %body]
@@ -579,13 +712,19 @@ loop:
   br i1 %c, label %body, label %exit
 body:
   %v = load i32, ptr %src
-  store i32 %v, ptr @a
+  store i32 %v, ptr %p
   %next = add i32 %i, 1
   br label %loop
 exit:
+  ret void
+}
+define i32 @main() {
+  %src = alloca i32
+  call void @__vereda_uninitialised(ptr %src)
+  call void @fill(ptr @a, ptr %src)
   ret i32 0
 }
-)", "loop", 0, true);
+)", "loop", 0, true, "fill");
   assert(r.error.find("may copy uninitialised bytes") != std::string::npos);
 }
 
@@ -612,7 +751,7 @@ exit:
   ret i32 0
 }
 )", "loop");
-  assert(r.error.find("allocation in its body") != std::string::npos);
+  assert(r.error.find("may hold pointers") != std::string::npos);
 }
 
 int main() {
@@ -625,8 +764,10 @@ int main() {
   pointerArgument();
   pointerUninit();
   privateCalleeLocal();
+  extendedCalleeLocal();
   atomicCopy();
   readonlyDeclaration();
+  knownOnlyEffects();
   copiedInitialisationReset();
   escapingCalleeLocal();
 }

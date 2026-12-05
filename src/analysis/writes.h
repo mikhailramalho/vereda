@@ -8,18 +8,9 @@
 
 namespace vereda::analysis {
 
-// The globals, and the allocas of l's function from before l, that an
-// iteration of l or a function it calls may write: through a store, an
-// atomic, a memset/memcpy/memmove destination, or a pointer argument of a
-// bodyless call. An alloca in l or in a callee is new in each iteration or
-// call, so none is listed. Throws Unsupported for a write through a pointer
-// into any other object (an argument, a pointer loaded from memory, a heap
-// object, an address made from an integer) and for a call without a body
-// that may write memory but is not one the walker models as writing nothing
-// or only through its first argument.
-llvm::SmallSetVector<const llvm::Value *, 4> writtenObjects(const llvm::Loop &l);
-
 struct LoopWrites {
+  // Globals and allocas of the loop's function made before the loop. Locals
+  // made in the loop or in a callee do not belong to its pre-state.
   llvm::SmallSetVector<const llvm::Value *, 4> objects;
   // Other underlying pointer values, bound in the loop's own frame. The
   // walker must prove they remain current and invariant and place every
@@ -29,10 +20,12 @@ struct LoopWrites {
   bool mayCopyInitialisation = false;
 };
 
-// Like writtenObjects, but retains unplaced roots for runtime validation.
-// Rejects allocation/lifetime/unknown effects, recursive calls and pointer
-// writes through unmapped callee arguments. Copies are not scalar-only;
-// they may also reset initialization, as can copied load/argument results.
+// Collect the complete write set before selecting the effect policy. With
+// known objects only, retain the existing local/allocation/lifetime and
+// readonly-call handling. Unplaced roots require runtime validation and
+// reject allocation/lifetime effects, recursion and unmapped callee writes.
+// Unknown writes always reject. Copies are not scalar-only and may reset
+// initialization, as can copied load/argument results.
 LoopWrites loopWrites(const llvm::Loop &l);
 
 } // namespace vereda::analysis

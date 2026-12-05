@@ -1575,9 +1575,10 @@ private:
       if (containsPointer(phi.getType()))
         throw Unsupported("a loop transition with a pointer phi");
     analysis::LoopWrites writes = analysis::loopWrites(*l);
-    if (!writes.pointerRoots.empty() && !writes.scalarOnly)
+    bool extended = !writes.pointerRoots.empty();
+    if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
-    if (opts.uninitCheck && writes.mayCopyInitialisation)
+    if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition that may copy uninitialised bytes");
 
     struct Plan {
@@ -1590,7 +1591,6 @@ private:
       if (planned.insert(mem.object(p).id()).second)
         plans.push_back({p, std::move(init)});
     };
-    bool extended = !writes.pointerRoots.empty();
     SmallVector<Term, 8> roots;
     // Validate every known object and snapshot init on a copy. An error in
     // a later root must not leave the earlier objects partially havocked.

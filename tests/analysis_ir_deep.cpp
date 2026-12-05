@@ -18,7 +18,7 @@
 #include <vector>
 
 int main() {
-  // 1. Deep call chain (20,000 functions) in termination() and writtenObjects().
+  // 1. Deep call chain (100,000 functions) in termination() and loopWrites().
   {
     llvm::LLVMContext ctx;
     llvm::Module mod("deep_calls", ctx);
@@ -76,8 +76,24 @@ int main() {
     llvm::DominatorTree dt(*mainFn);
     llvm::LoopInfo li(dt);
     assert(!li.empty());
-    auto written = vereda::analysis::writtenObjects(**li.begin());
-    assert(written.contains(g));
+    auto written = vereda::analysis::loopWrites(**li.begin());
+    assert(written.objects.contains(g));
+    assert(written.pointerRoots.empty());
+
+    // Also exercise the extended policy and its iterative recursion check
+    // over the same deep call graph. The pointer is obtained before the loop;
+    // this analysis records it for the walker's later runtime validation.
+    auto *rootFn = llvm::Function::Create(
+        llvm::FunctionType::get(llvm::PointerType::get(ctx, 0), false),
+        llvm::Function::ExternalLinkage, "root", mod);
+    llvm::IRBuilder<> before(entry->getTerminator());
+    auto *root = before.CreateCall(rootFn);
+    llvm::IRBuilder<> body(loopBB->getTerminator());
+    body.CreateStore(llvm::ConstantInt::get(i32, 2), root);
+    auto extended = vereda::analysis::loopWrites(**li.begin());
+    assert(extended.objects.contains(g));
+    assert(extended.pointerRoots.contains(root));
+    assert(extended.scalarOnly);
   }
 
   // 2. Deep DIDerivedType chain (20,000 pointer layers) in ir::sameType().

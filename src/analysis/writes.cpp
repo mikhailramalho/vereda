@@ -54,25 +54,27 @@ bool copiedInitialisation(const Value *root) {
 
 struct Writes {
   const Loop &l;
-  bool extended;
   LoopWrites result;
+  std::string extendedError;
+  SmallVector<const AllocaInst *, 4> calleeLocals;
   DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
   SmallPtrSet<const Function *, 8> walked;
   SmallVector<const Function *, 8> pending;
 
-  Writes(const Loop &loop, bool strict) : l(loop), extended(strict) {}
+  explicit Writes(const Loop &loop) : l(loop) {}
+
+  void rejectExtended(std::string error) {
+    if (extendedError.empty())
+      extendedError = std::move(error);
+  }
 
   void instruction(const Instruction &inst, bool inCallee = false) {
-    if (extended)
-      if (auto *a = dyn_cast<AllocaInst>(&inst)) {
-        // A private callee local is born after the iteration's pre-state
-        // and expires before returning. It cannot change an earlier object
-        // through a captured address, including a returned pointer.
-        if (!inCallee || !a->isStaticAlloca() ||
-            capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
-                                                  capturesAnything).WithRet))
-          throw Unsupported("a loop transition with an allocation in its body");
-      }
+    if (auto *a = dyn_cast<AllocaInst>(&inst)) {
+      if (!inCallee || !a->isStaticAlloca())
+        rejectExtended("a loop transition with an allocation in its body");
+      else
+        calleeLocals.push_back(a);
+    }
     SmallVector<const Value *, 2> targets;
     if (auto *s = dyn_cast<StoreInst>(&inst)) {
       result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
@@ -98,15 +100,12 @@ struct Writes {
       getUnderlyingObjects(p, under);
       for (const Value *o : under) {
         auto *a = dyn_cast<AllocaInst>(o);
-        if (isa<GlobalVariable>(o) || (a && (!extended || !inCallee) &&
-                                       a->getFunction() == l.getHeader()->getParent() &&
-                                       !l.contains(a)))
+        if (isa<GlobalVariable>(o) || (a && a->getFunction() == l.getHeader()->getParent() &&
+                                     !l.contains(a)))
           result.objects.insert(o);
         else if (!a) {
-          if (!extended)
-            throw Unsupported("a loop transition writing through a pointer it cannot place");
           if (inCallee)
-            throw Unsupported("a loop transition writing through an unmapped callee pointer");
+            rejectExtended("a loop transition writing through an unmapped callee pointer");
           result.pointerRoots.insert(o);
         }
       }
@@ -117,45 +116,42 @@ struct Writes {
     auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
     if (!f)
       throw Unsupported("a loop transition over an indirect call");
-    if (extended) {
-      if (!isa<CallInst>(c) || c.hasOperandBundles() ||
-          (c.getCalledFunction() != f && !f->isDeclaration()))
-        throw Unsupported("a loop transition over an indirect or exceptional call");
-      StringRef name = f->getName();
-      if (name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
-          name == "__vereda_library_held" || name.starts_with("llvm.lifetime") ||
-          name.starts_with("llvm.stacksave") || name.starts_with("llvm.stackrestore"))
-        throw Unsupported("a loop transition with allocation or lifetime effects");
-      for (unsigned i = 0; i < c.arg_size(); ++i)
-        if (c.paramHasAttr(i, Attribute::ByVal) || c.paramHasAttr(i, Attribute::InAlloca) ||
-            c.paramHasAttr(i, Attribute::Preallocated))
-          throw Unsupported("a loop transition with an implicit argument allocation");
-      if (isa<AnyMemIntrinsic>(c) || name == "memset" || name == "memcpy" ||
-          name == "memmove" || name == "__VERIFIER_nondet_memory") {
-        bool copy = isa<AnyMemTransferInst>(c) || name == "memcpy" || name == "memmove";
-        result.scalarOnly &= !copy;
-        result.mayCopyInitialisation |= copy;
-        targets.push_back(c.getArgOperand(0));
-        return;
-      }
-    }
+    if (!isa<CallInst>(c) || c.hasOperandBundles() ||
+        (c.getCalledFunction() != f && !f->isDeclaration()))
+      rejectExtended("a loop transition over an indirect or exceptional call");
+    StringRef name = f->getName();
+    if (name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
+        name == "__vereda_library_held" || name.starts_with("llvm.lifetime") ||
+        name.starts_with("llvm.stacksave") || name.starts_with("llvm.stackrestore"))
+      rejectExtended("a loop transition with allocation or lifetime effects");
+    for (unsigned i = 0; i < c.arg_size(); ++i)
+      if (c.paramHasAttr(i, Attribute::ByVal) || c.paramHasAttr(i, Attribute::InAlloca) ||
+          c.paramHasAttr(i, Attribute::Preallocated))
+        rejectExtended("a loop transition with an implicit argument allocation");
     if (!f->isDeclaration()) {
       calls[c.getFunction()].push_back(f);
       if (walked.insert(f).second)
         pending.push_back(f);
       return;
     }
-    StringRef name = f->getName();
-    if (writesNothing(name, c.arg_size()) ||
-        (c.onlyReadsMemory() && (!extended || (f->isIntrinsic() && !c.mayHaveSideEffects()))))
+    if (writesNothing(name, c.arg_size()))
       return;
+    if (c.onlyReadsMemory()) {
+      if (!f->isIntrinsic() || c.mayHaveSideEffects())
+        rejectExtended("a loop transition over a call to " + name.str());
+      return;
+    }
     if (isa<AnyMemIntrinsic>(c) || name == "memset" || name == "memcpy" || name == "memmove" ||
         name == "__VERIFIER_nondet_memory") {
+      bool copy = isa<AnyMemTransferInst>(c) || name == "memcpy" || name == "memmove";
+      result.scalarOnly &= !copy;
+      result.mayCopyInitialisation |= copy;
       targets.push_back(c.getArgOperand(0));
       return;
     }
-    if (extended || !f->isIntrinsic())
+    if (!f->isIntrinsic())
       throw Unsupported("a loop transition over a call to " + name.str());
+    rejectExtended("a loop transition over a call to " + name.str());
     for (unsigned i = 0; i < c.arg_size(); ++i)
       if (c.getArgOperand(i)->getType()->isPointerTy() && !c.onlyReadsMemory(i))
         targets.push_back(c.getArgOperand(i));
@@ -188,8 +184,8 @@ struct Writes {
   }
 };
 
-LoopWrites scan(const Loop &l, bool extended) {
-  Writes w(l, extended);
+LoopWrites scan(const Loop &l) {
+  Writes w(l);
   for (const BasicBlock *bb : l.blocks())
     for (const Instruction &inst : *bb)
       w.instruction(inst);
@@ -198,19 +194,25 @@ LoopWrites scan(const Loop &l, bool extended) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  if (extended)
+  if (!w.result.pointerRoots.empty()) {
+    if (!w.extendedError.empty())
+      throw Unsupported(w.extendedError);
+    // A private callee local is born after the pre-state and expires on
+    // return. Only extended loops need this capture proof; known-only loops
+    // keep their existing local handling without extra capture queries.
+    for (const AllocaInst *a : w.calleeLocals)
+      if (capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
+                                                capturesAnything).WithRet))
+        throw Unsupported("a loop transition with an allocation in its body");
     w.rejectRecursion();
+  }
   return std::move(w.result);
 }
 
 } // namespace
 
-SmallSetVector<const Value *, 4> writtenObjects(const Loop &l) {
-  return scan(l, false).objects;
-}
-
 LoopWrites loopWrites(const Loop &l) {
-  return scan(l, true);
+  return scan(l);
 }
 
 } // namespace vereda::analysis
