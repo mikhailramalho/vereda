@@ -5,7 +5,8 @@
 // EXPECT: ^TRUE$
 // EXPECT-NOT: ^UNKNOWN$
 // The outer symbolic count needs an arbitrary-iteration transition, while
-// the memory-dependent inner scan needs walking. The array's lifetime and
+// the memory-dependent inner scan needs walking (the masked index keeps the
+// object-size bound from counting it). The array's lifetime and
 // initialization in each iteration must keep the known-only transition.
 extern unsigned __VERIFIER_nondet_uint(void);
 
@@ -14,7 +15,7 @@ int main(void) {
   for (unsigned i = 0; i < n; ++i) {
     int a[4] = {1, 2, 0, 3};
     unsigned j = 0;
-    while (a[j])
+    while (a[j & 3])
       ++j;
     total += j;
   }
