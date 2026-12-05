@@ -53,3 +53,5 @@ no guard the rewrite could use, and one copy that was still unbounded. The
 plain integer programs with guards were mostly proved already. Taking loads
 and stores into the proof copy would need the copy to stay free of LLVM's
 reasoning from undefined behaviour, which is what the check guards against.
+
+Follow-up issues: #964, #973.
