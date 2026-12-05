@@ -2611,6 +2611,14 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   case Op::UAddO:
   case Op::USubO:
   case Op::UMulO: { // no overflow when the result's extremes fit
+    // Unsigned borrow is exactly a < b. Reuse the current path's Boolean
+    // facts without resetting this decision's shared work budget.
+    if (n->op == Op::USubO && truth) {
+      if (int d = decided(ult(n->a, n->b), known, truth, depth + 1); d >= 0)
+        return d;
+      if (int d = decided(ule(n->b, n->a), known, truth, depth + 1); d >= 0)
+        return !d;
+    }
     using U = unsigned __int128;
     std::optional<Range> x = rangeOf(n->a, known), y = x ? rangeOf(n->b, known) : std::nullopt;
     if (!x || !y)
