@@ -19,6 +19,3 @@ int main(void)
 // RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: (?s)\A(?!.*no body for function fseeko)
-// Vereda: unmet EXPECT: (?s)\A(?!.*no body for function fseeko)
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
