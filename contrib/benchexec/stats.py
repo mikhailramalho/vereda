@@ -38,7 +38,7 @@ STOPPED = ("Timeout", "Out of memory", "Crash", "Error")
 
 Stats = collections.namedtuple(
     "Stats", "set task kind cpu k stage solved steps prep walk solve symbols walk_exp solve_exp "
-             "bodyless cut")
+             "bodyless cut phase")
 
 
 def runs(directory):
@@ -86,13 +86,10 @@ def parse(item):
     logs, member, cat, task, info = item
     if logs not in ZIPS:
         ZIPS[logs] = zipfile.ZipFile(logs)  # pylint: disable=consider-using-with
-    # The last of a walk, a solve and the verdict the log shows: the driver
-    # flushes its output only after each walk, and a limit's SIGKILL loses
-    # the rest, so a run that ends after a walk was solving that bound or
-    # walking the next.
-    # cut: the walk or solve the log shows starting but not ending, the step
-    # a limit stopped; the driver flushes each progress line since #871.
+    # stage records the last completed step; phase records explicit progress.
+    # A walk can include auxiliary solver queries, so these are driver phases.
     k, stage, solved, prep, symbols, cut = 0, "none", False, 0.0, 0, None
+    phase = "other"
     ks, walks, solves, bodyless = [], [], [], set()
     try:
         f = io.TextIOWrapper(ZIPS[logs].open(member), errors="replace")
@@ -100,15 +97,22 @@ def parse(item):
         return None
     with f:
         for line in f:
-            if line.startswith("[PROGRESS] Checking bound k = "):
+            if line.startswith("[PROGRESS] Compiling "):
+                phase = "frontend"
+            elif line.startswith("[PROGRESS] Loading "):
+                phase = "preparation"
+            elif line.startswith("[PROGRESS] Checking bound k = "):
                 k = int(line[30:])
             elif line.startswith(("[PROGRESS] Walking ", "[PROGRESS] Resuming ")):
                 cut = "walk"
+                phase = "first walk" if not walks else "other"
             elif line.startswith("[PROGRESS] Solving with "):
                 cut = "solve"
+                phase = "first solve" if not solved else "other"
             elif line.startswith("[INFO] Walk time: "):
                 m = WALK.match(line)
                 stage = "walk"
+                phase = "other"
                 ks.append(k)
                 walks.append(float(m[1]))
                 solves.append(0.0)
@@ -117,6 +121,7 @@ def parse(item):
             elif line.startswith("[INFO] Solving time: "):
                 solved = True
                 stage = "solve"
+                phase = "other"
                 cut = None
                 if solves:
                     solves[-1] = float(line[21:line.index("s ")])
@@ -125,12 +130,14 @@ def parse(item):
                 bodyless.add(re.sub(r"\.\d+$", "", line[31:].strip()))
             elif line.startswith("[INFO] IR preparation time: "):
                 prep = float(line[28:].strip().rstrip("s"))
+                phase = "other"
             elif line.startswith("VERIFICATION "):
                 stage = "verdict"
+                phase = "other"
                 cut = None
     return Stats(cat, task, ci.kind(info), info.cputime, k, stage, solved, len(ks), prep,
                  sum(walks), sum(solves), symbols, exponent(ks, walks), exponent(ks, solves),
-                 tuple(sorted(bodyless)), cut)
+                 tuple(sorted(bodyless)), cut, phase)
 
 
 def growth(p):
@@ -159,12 +166,9 @@ def report(stats, top):  # pylint: disable=too-many-locals
     """Prints the Markdown report, with top rows in each ranked list."""
     sets = per_set(stats)
     print("### Where runs without a verdict stopped\n")
-    print("Runs that timed out, ran out of memory, crashed or failed, by the last walk or "
-          "solve their log shows. The driver flushes its output after each walk only, so a "
-          "run that ends after a walk was solving that bound or walking the next. Never "
-          "solved: no solve shows, so none finished or only the first before the walk the "
-          "limit stopped. Unfinished: CPU time not in a shown step (median), mostly the "
-          "step the limit stopped.\n")
+    print("Runs that timed out, ran out of memory, crashed or failed, by the last "
+          "completed walk or solve. Never solved means no solve finished. Unfinished "
+          "is CPU time not in a shown step (median), mostly the interrupted step.\n")
     print("| Set | Runs | No walk | After a walk | After a solve | Never solved | Unfinished |")
     print("|---|---|---|---|---|---|---|")
     for name, group in sets:
@@ -174,6 +178,17 @@ def report(stats, top):  # pylint: disable=too-many-locals
         print(f"| {name} | {len(stopped)} | {counts['none']} | {counts['walk']} | "
               f"{counts['solve']} | {sum(not s.solved for s in stopped)} | "
               + (f"{statistics.median(rest):.1f} s |" if rest else "- |"))
+
+    print("\n### Runs without a finished solve\n")
+    print("The last explicit progress marker, not inferred from missing timing lines. "
+          "First walk can include auxiliary SAT queries. Other includes old or truncated "
+          "logs without a matching start marker and later walks without a solve.\n")
+    phases = ["frontend", "preparation", "first walk", "first solve", "other"]
+    print("| Set | " + " | ".join(phases) + " |\n" + "|---" * 6 + "|")
+    for name, group in sets:
+        counts = collections.Counter(s.phase for s in group
+                                     if s.kind in STOPPED and not s.solved)
+        print(f"| {name} | " + " | ".join(str(counts[p]) for p in phases) + " |")
 
     kinds = ["Correct TRUE", "Correct FALSE", "Wrong TRUE", "Wrong FALSE"] + list(STOPPED[:2])
     print("\n### Bound reached\n")

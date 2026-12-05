@@ -55,6 +55,8 @@ if(TARGET libvereda)
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/peak_memory.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/peak_memory PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/benchexec_stats COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/benchexec_stats.py")
+  set_tests_properties(vereda/benchexec_stats PROPERTIES LABELS vereda TIMEOUT 30)
   add_test(NAME vereda/output_readers COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/output_readers.py")
   set_tests_properties(vereda/output_readers PROPERTIES LABELS vereda)
   add_test(NAME vereda/test_configurations COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_configurations.py")
