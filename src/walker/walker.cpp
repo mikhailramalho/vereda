@@ -638,11 +638,44 @@ private:
   }
 
   bool provenanceCaptured(const Value *v) {
+    struct Tracker : CaptureTracker {
+      bool capturedProvenance = false;
+      SmallVector<const Value *, 8> work;
+      SmallPtrSet<const Use *, 32> seen;
+      void tooManyUses() override { capturedProvenance = true; }
+      bool shouldExplore(const Use *u) override {
+        if (capturedProvenance || !seen.insert(u).second)
+          return false;
+        if (seen.size() > MaxCaptureUses) {
+          tooManyUses();
+          return false;
+        }
+        return true;
+      }
+      Action captured(const Use *u, UseCaptureInfo ci) override {
+        if (capturedProvenance)
+          return Stop;
+        auto *ce = dyn_cast<ConstantExpr>(u->getUser());
+        if (ce && ce->getType()->isPointerTy() &&
+            (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
+             ce->getOpcode() == Instruction::AddrSpaceCast)) {
+          // LLVM conservatively captures constant expressions. As in exposed,
+          // follow pointer-preserving expressions to their actual uses instead.
+          work.push_back(ce);
+          return ContinueIgnoringReturn;
+        }
+        capturedProvenance = capturesAnyProvenance(ci.UseCC);
+        return capturedProvenance ? Stop : Continue;
+      }
+    };
     auto [it, inserted] = capturedProvenance.try_emplace(v, true);
-    if (inserted)
-      it->second = capturesAnything(
-          PointerMayBeCaptured(v, CaptureComponents::Provenance, capturesAnything, MaxCaptureUses)
-              .WithRet);
+    if (inserted) {
+      Tracker tracker;
+      tracker.work.push_back(v);
+      while (!tracker.work.empty() && !tracker.capturedProvenance)
+        PointerMayBeCaptured(tracker.work.pop_back_val(), &tracker, MaxCaptureUses);
+      it->second = tracker.capturedProvenance;
+    }
     return it->second;
   }
 
@@ -655,7 +688,13 @@ private:
   // elements (elementBits), or 0 for none.
   unsigned ownsArrays(const Value *v, const DataLayout &dl) {
     auto [it, inserted] = owns.try_emplace(v, 0);
-    if (!inserted || provenanceCaptured(v))
+    if (!inserted)
+      return it->second;
+    // Keep storage eligibility stable: more precise capture tracking for
+    // holdsNoPointers does not by itself make private arrays profitable.
+    if (capturesAnything(
+            PointerMayBeCaptured(v, CaptureComponents::Provenance, capturesAnything, MaxCaptureUses)
+                .WithRet))
       return it->second;
     SmallVector<const Value *, 8> work{v};
     SmallPtrSet<const Value *, 8> seen;
