@@ -23,7 +23,13 @@ static int __VERIFIER_nondet_int(void) { return native_input; }
 #else
 extern int __VERIFIER_nondet_int(void);
 #endif
-#define STORE(dst,v,constraint) __asm__ volatile("movb %b1,%%gs:%0" : "+m"((dst).byte) : constraint(v) : "memory")
+#ifndef BYTE_MOVE
+#define BYTE_MOVE "movb %b1,%%gs:%0"
+#endif
+#define STORE(dst,v,constraint) __asm__ volatile(BYTE_MOVE : "+m"((dst).byte) : constraint(v) : "memory")
+#ifndef EXPECTED_LOW_BYTE
+#define EXPECTED_LOW_BYTE 0x34
+#endif
 int main(void){
  int symbolic = __VERIFIER_nondet_int();
 #ifdef NATIVE
@@ -59,7 +65,7 @@ int main(void){
  assert(restored==old);
 #endif
 #endif
- assert(s[0].byte==0x34 && s[2].byte==0xdd);
+ assert(s[0].byte==EXPECTED_LOW_BYTE && s[2].byte==0xdd);
 #if __SIZEOF_POINTER__ == 8
  assert(s[1].byte==0x34 && s[3].byte==0xdd);
  assert(s[4].byte==0xf0 && s[5].byte==0xf0);

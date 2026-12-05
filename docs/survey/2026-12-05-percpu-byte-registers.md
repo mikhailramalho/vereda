@@ -10,7 +10,7 @@ then uses the existing sequentially consistent byte exchange lowering and
 one-CPU per-CPU-variable abstraction.
 
 Recognition requires the exact normalized pre-segment-removal form
-`mov $1,%gs:$0`, an explicit first active movb mnemonic, precisely one active
+`mov $1,%gs:$0`, precisely one active
 operand modifier (operand 1, b), no active LOCK prefix, and an i8 memory
 view. Inputs must be i16, i32 or i64, no wider than the target x86 ISA's
 GPR width. The existing read/write memory-operand constraint shape is
@@ -18,6 +18,11 @@ retained. Register-only q is accepted on x86-32; q and r on x86-64. Pointer
 inputs, other memory widths and additional modifiers remain unsupported.
 The type exception does not add general pointer/integer reinterpretation
 or widen other atomic instruction shapes.
+
+An explicit byte register also determines the width of an unsized mov.
+Both spellings are supported; the mnemonic need not repeat the byte suffix.
+The review checks both spellings natively and in Vereda at 32 and 64 bits.
+Their false controls share the positive fixture instead of copying its body.
 
 The normalizer now records the original active operand modifiers before
 erasing them, plus whether an active LOCK prefix was dropped. A standalone
@@ -61,7 +66,7 @@ the memory destination. A native C i64/q input on i386 is rejected before
 IR is emitted, so its defensive width-bound regression is written as raw
 LLVM IR and is expected UNKNOWN, without a native-validity claim.
 
-Some controls, including h-modified and unsized register moves and a wider
+Some controls, including h-modified register moves and a wider
 memory view, compile natively but are intentionally outside this exception.
 Other IR controls cover multiple modifiers and pointer operands. Rejection
 is conservative and is not described as proof that every such form is an
@@ -73,8 +78,13 @@ rejects both. The legacy same-typed i8 path still accepts LOCK MOVB on main
 and this candidate; a separate native-backed follow-up, #942, tracks that
 existing normalization gap. No broader prefix-validity rewrite is included.
 
-This implementation is independent of #910/PR #929's fitting qi-immediate
-exception and starts from main alone. The source hunks may overlap when
+The review revision integrates merged #929 and uses one checked truncation
+condition for fitting qi immediates and explicitly byte-qualified registers.
+It retains the standalone LOCK refusal until #946's common legality check is
+available; removing it earlier would admit an invalid instruction.
+
+The original implementation was independent of #910/PR #929's fitting
+qi-immediate exception and started from main alone. The source hunks overlap when
 combined, but this does not copy the qi-constant exception or stack on it.
 The measurements are from independent runs. The original qi constant forms are
 outside this register-only
