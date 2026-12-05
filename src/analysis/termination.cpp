@@ -10,6 +10,11 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 
 using namespace llvm;
 
@@ -23,6 +28,8 @@ struct Prover {
   bool callbacks;
   DenseMap<const Function *, bool> visited{}; // false while on the call stack
   Termination result{};
+  bool countLoops = true;
+  bool verifierAssumptions = false;
 
   void visit(Function &entry);
   static void boundInclusive(Loop &l, const DominatorTree &dt);
@@ -64,6 +71,20 @@ static bool jumps(StringRef name) {
                                  name);
 }
 
+// Only this verifier builtin has blocking, rather than C undefined, failure.
+static bool verifierAssume(const CallBase &call) {
+  const Function *callee = call.getCalledFunction();
+  return isa<CallInst>(call) && callee && callee->isDeclaration() &&
+         callee->getName() == "__VERIFIER_assume" &&
+         call.getType()->isVoidTy() && call.arg_size() == 1 &&
+         call.getArgOperand(0)->getType()->isIntegerTy(32) &&
+         !callee->isVarArg() && callee->arg_size() == 1 &&
+         callee->getFunctionType() == call.getFunctionType() &&
+         call.getCallingConv() == CallingConv::C &&
+         callee->getCallingConv() == CallingConv::C &&
+         !call.hasOperandBundles();
+}
+
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   auto *callee = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
   std::string at = " at " + ir::location(c).display();
@@ -73,10 +94,12 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   // The walker refuses both, so it cannot vouch for them either.
   if (isa<InvokeInst>(c) || (!c.getCalledFunction() && !callee->isDeclaration()))
     return note(result.unseen, "invoke or call with a mismatched signature" + at);
+  if (callee->getName() == "__VERIFIER_assume" && !verifierAssume(c))
+    return note(result.unseen, "unsupported verifier assumption" + at);
   if (jumps(callee->getName()))
     return note(result.unseen, "non-local jump" + at);
   // SCEV would take the condition as known, which C leaves undefined when false.
-  if (callee->getIntrinsicID() == Intrinsic::assume)
+  if (callee->getIntrinsicID() == Intrinsic::assume && !verifierAssumptions)
     return note(result.unbounded, "__builtin_assume" + at);
   if (!callee->isDeclaration()) {
     callees.push_back(callee);
@@ -153,13 +176,15 @@ void Prover::visit(Function &entry) {
     ReversePostOrderTraversal<Function *> rpot(f);
     if (containsIrreducibleCFG<BasicBlock *>(rpot, li))
       note(result.unseen, "irreducible control flow in " + demangle(f->getName()));
-    Loops loops(*f, dt, li, tlii, {}, false);
-    for (Loop *l : li.getLoopsInPreorder())
-      boundInclusive(*l, dt);
-    for (Loop *l : li.getLoopsInPreorder())
-      if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)))
-        note(result.unbounded, "SCEV cannot bound the loop at " +
-                                   ir::location(l->getStartLoc(), f->getName()).display());
+    if (countLoops) {
+      Loops loops(*f, dt, li, tlii, {}, false);
+      for (Loop *l : li.getLoopsInPreorder())
+        boundInclusive(*l, dt);
+      for (Loop *l : li.getLoopsInPreorder())
+        if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)))
+          note(result.unbounded, "SCEV cannot bound the loop at " +
+                                     ir::location(l->getStartLoc(), f->getName()).display());
+    }
     SmallVector<Function *, 8> callees;
     for (Instruction &inst : instructions(*f))
       if (auto *c = dyn_cast<CallBase>(&inst))
@@ -180,7 +205,82 @@ Termination termination(Function &entry) {
   // (.pushsection .init_array), where no global shows them.
   if (!m.getModuleInlineAsm().empty())
     Prover::note(p.result.unseen, "module-level assembly");
+  // Audit the original reachable program before optimizing a proof copy. In
+  // particular an unreachable builtin assume, callback or recursive call must
+  // not disappear and turn a refusal into a proof.
+  Termination original = p.result;
+  p.countLoops = false;
   p.visit(entry);
+  Prover::note(p.result.unbounded, p.result.unseen);
+  if (!p.result.unbounded.empty()) {
+    // Preserve the old counting path's in-place inclusive-bound rewrites even
+    // when the audit prevents a proof-copy result from being trusted.
+    p.visited.clear();
+    p.result = original;
+    p.countLoops = true;
+    p.visit(entry);
+    Prover::note(p.result.unbounded, p.result.unseen);
+    return p.result;
+  }
+
+  bool hasAssumptions = any_of(p.visited, [](const auto &item) {
+    return any_of(instructions(*item.first), [](const Instruction &inst) {
+      auto *call = dyn_cast<CallBase>(&inst);
+      return call && verifierAssume(*call);
+    });
+  });
+  if (!hasAssumptions) {
+    p.visited.clear();
+    p.countLoops = true;
+    p.visit(entry);
+    Prover::note(p.result.unbounded, p.result.unseen);
+    return p.result;
+  }
+  auto copy = CloneModule(m);
+  for (const auto &item : p.visited) {
+    Function *f = copy->getFunction(item.first->getName());
+    for (auto it = inst_begin(f), end = inst_end(f); it != end;) {
+      Instruction &inst = *it++;
+      auto *call = dyn_cast<CallInst>(&inst);
+      if (!call || !verifierAssume(*call))
+        continue;
+      IRBuilder<> builder(call);
+      builder.CreateAssumption(builder.CreateICmpNE(
+          call->getArgOperand(0), builder.getInt32(0)));
+      call->eraseFromParent();
+    }
+  }
+  {
+    // Simplify the short-circuit condition before SCEV reads assumptions. All
+    // analyses below are constructed afresh on this copy, never on walked IR.
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    PassBuilder pb;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    FunctionPassManager passes;
+    passes.addPass(SimplifyCFGPass());
+    passes.addPass(InstCombinePass());
+    for (Function &f : *copy)
+      if (!f.isDeclaration())
+        passes.run(f, fam);
+  }
+  p.visited.clear();
+  p.countLoops = true;
+  p.verifierAssumptions = true;
+  p.visit(*copy->getFunction(entry.getName()));
+  if (!p.result.unbounded.empty()) {
+    // Keep the existing fallback's inclusive-bound rewrites and diagnostics.
+    p.visited.clear();
+    p.result = {};
+    p.verifierAssumptions = false;
+    p.visit(entry);
+  }
   Prover::note(p.result.unbounded, p.result.unseen);
   return p.result;
 }

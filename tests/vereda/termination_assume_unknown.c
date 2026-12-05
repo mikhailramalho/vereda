@@ -1,8 +1,9 @@
-// RUN: --property-file %S/properties/termination.prp --unwind 3
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
-// Every run ends, as the assumption makes n even, but SCEV does not use the
-// assumption and the walk cannot unwind 2^31 iterations: unknown, sound.
+// RUN: -m32 --property-file %S/properties/termination.prp --unwind 3
+// RUN: -m64 --property-file %S/properties/termination.prp --unwind 3
+// EXPECT: ^TRUE$
+// EXPECT-NOT: ^UNKNOWN$
+// Every admitted run ends. The proof copy exposes the assumption to SCEV;
+// the original module remains available for the ordinary walk.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assume(int);
 
