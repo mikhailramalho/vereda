@@ -88,7 +88,7 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
     return false;
   StringRef name = f->getName();
   if (name == "__vereda_check_divisor" || name == "__vereda_check_count_zero" ||
-      name == "__vereda_check_float_cast_overflow") {
+      name == "__vereda_check_float_cast_overflow" || name == "__vereda_check_memory_extent") {
     auto *ok = dyn_cast<ConstantInt>(c.getArgOperand(0));
     return (ok && ok->isOne()) || counted.preconditions;
   }
