@@ -85,8 +85,6 @@ static size_t wide_bytes(char *s, size_t cap, size_t len, wint_t ch, int n,
       char c = __VERIFIER_nondet_char();
       if (!c)
         c = 1;
-      if (!ch && i == n - 1)
-        c = 0;
       PUT(c);
     }
   }
