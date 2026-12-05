@@ -70,6 +70,16 @@ Verdict decide(Query &q, bool all) {
 } // namespace
 
 int main() {
+  // The static-proof path must preserve unavailable-backend errors without
+  // constructing a solver merely to ask whether this build supports it.
+  for (auto kind : {camada::SolverKind::Bitwuzla, camada::SolverKind::Z3,
+                    camada::SolverKind::CVC5, static_cast<camada::SolverKind>(-1)}) {
+    auto created = solver::create(kind);
+    assert(bool(created) == solver::available(kind));
+    if (!created)
+      llvm::consumeError(created.takeError());
+  }
+
   // Only marked queries suppress automatic renewal, including an incomplete
   // search. Forced and later-phase renewal discard that state, while keeping
   // global constraints and all existing term handles valid.

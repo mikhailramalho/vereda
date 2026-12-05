@@ -1,0 +1,211 @@
+// Assumption proofs use a private copy and cannot erase original refusals.
+#undef NDEBUG
+#include "analysis/termination.h"
+#include <cassert>
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/ValueSymbolTable.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/raw_ostream.h>
+#include <string>
+
+static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
+  static unsigned index = 0;
+  ++index;
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(ir, error, ctx);
+  assert(module);
+  std::string before, after;
+  llvm::raw_string_ostream a(before), b(after);
+  module->print(a, nullptr);
+  auto result = vereda::analysis::termination(*module->getFunction("main"));
+  module->print(b, nullptr);
+  assert(before == after);
+  if (result.unbounded.empty() != proven)
+    llvm::errs() << "case " << index << ": " << result.unbounded << "\n";
+  assert(result.unbounded.empty() == proven);
+  assert(result.unseen.empty() == !unseen);
+}
+
+int main() {
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    declare void @llvm.assume(i1)
+    define void @main() {
+      call void @llvm.assume(i1 false), !vereda.verifier.assume !0
+      call void @__VERIFIER_assume(i32 0)
+      ret void
+    }
+    !0 = distinct !{})",
+        false);
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    define void @main() {
+      call void @__VERIFIER_assume(i32 0)
+      call void @main()
+      ret void
+    })",
+        false);
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    declare void @unknown(ptr)
+    define void @callback() { ret void }
+    define void @main() {
+      call void @unknown(ptr @callback)
+      call void @__VERIFIER_assume(i32 0)
+      ret void
+    })",
+        false, true);
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    define void @main() {
+      call void @__VERIFIER_assume(i32 0) ["deopt"(i32 7)]
+      ret void
+    })", true);
+  check(R"(
+    declare void @__VERIFIER_assume(i64)
+    define void @main() {
+      call void @__VERIFIER_assume(i64 0)
+      ret void
+    })", true);
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    define void @main(ptr %callee) {
+      call void %callee(i32 0)
+      call void @__VERIFIER_assume(i32 0)
+      ret void
+    })",
+        false, true);
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    define void @main(i32 %n) {
+    entry:
+      %even = and i32 %n, 1
+      %ok = icmp eq i32 %even, 0
+      %arg = zext i1 %ok to i32
+      call void @__VERIFIER_assume(i32 %arg)
+      br label %loop
+    loop:
+      %i = phi i32 [0, %entry], [%next, %body]
+      %done = icmp eq i32 %i, %n
+      br i1 %done, label %exit, label %body
+    body:
+      %next = add i32 %i, 2
+      br label %loop
+    exit:
+      ret void
+    })",
+        true);
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    define void @main(i32 %n) {
+    entry:
+      %small = icmp ule i32 %n, 100
+      %arg = zext i1 %small to i32
+      call void @__VERIFIER_assume(i32 %arg)
+      %odd = and i32 %n, 1
+      %c = icmp ne i32 %odd, 0
+      br i1 %c, label %bad, label %pre
+    bad:
+      store i32 0, ptr null
+      br label %pre
+    pre:
+      br label %loop
+    loop:
+      %i = phi i32 [0, %pre], [%next, %loop]
+      %next = add i32 %i, 2
+      %more = icmp ne i32 %next, %n
+      br i1 %more, label %loop, label %exit
+    exit:
+      ret void
+    })", false);
+  for (llvm::StringRef value : {"poison", "undef"}) {
+    std::string ir = R"(
+      declare void @__VERIFIER_assume(i32)
+      define void @main(i32 %n) {
+      entry:
+        call void @__VERIFIER_assume(i32 )" + value.str() + R"()
+        br label %loop
+      loop:
+        %i = phi i32 [0, %entry], [%next, %loop]
+        %next = add i32 %i, 2
+        %more = icmp ne i32 %next, %n
+        br i1 %more, label %loop, label %exit
+      exit:
+        ret void
+      })";
+    check(ir, false);
+  }
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    define void @main(i32 %n) {
+    entry:
+      %bad = shl i32 1, 32
+      call void @__VERIFIER_assume(i32 %bad)
+      br label %loop
+    loop:
+      %i = phi i32 [0, %entry], [%next, %loop]
+      %next = add i32 %i, 2
+      %more = icmp ne i32 %next, %n
+      br i1 %more, label %loop, label %exit
+    exit:
+      ret void
+    })", false);
+
+  check(R"(
+    declare void @llvm.assume(i1) noreturn
+    declare void @__VERIFIER_assume(i32)
+    define void @main(i32 %n) {
+    entry:
+      %small = icmp ule i32 %n, 100
+      %arg = zext i1 %small to i32
+      call void @__VERIFIER_assume(i32 %arg)
+      br label %loop
+    loop:
+      %i = phi i32 [0, %entry], [%next, %loop]
+      %next = add i32 %i, 2
+      %more = icmp ne i32 %next, %n
+      br i1 %more, label %loop, label %exit
+    exit:
+      ret void
+    })", false);
+
+  // Refusal does not skip the original walk's guarded <= to < rewrite.
+  {
+    llvm::LLVMContext ctx;
+    llvm::SMDiagnostic error;
+    auto module = llvm::parseAssemblyString(R"(
+      declare void @llvm.assume(i1)
+      define void @main(i32 %n) {
+      entry:
+        call void @llvm.assume(i1 true)
+        %bounded = icmp ne i32 %n, -1
+        br i1 %bounded, label %pre, label %exit
+      pre:
+        br label %loop
+      loop:
+        %i = phi i32 [0, %pre], [%next, %body]
+        %within = icmp ule i32 %i, %n
+        br i1 %within, label %body, label %exit
+      body:
+        %next = add i32 %i, 1
+        br label %loop
+      exit:
+        ret void
+      })", error, ctx);
+    assert(module);
+    auto *main = module->getFunction("main");
+    auto *within = llvm::cast<llvm::ICmpInst>(main->getValueSymbolTable()->lookup("within"));
+    assert(within->getPredicate() == llvm::ICmpInst::ICMP_ULE);
+    auto result = vereda::analysis::termination(*main);
+    assert(!result.unbounded.empty());
+    assert(result.unseen.empty());
+    assert(within->getPredicate() == llvm::ICmpInst::ICMP_ULT);
+    auto *limit = llvm::dyn_cast<llvm::BinaryOperator>(within->getOperand(1));
+    assert(limit && limit->getOpcode() == llvm::Instruction::Add);
+  }
+
+}
