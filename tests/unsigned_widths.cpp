@@ -97,5 +97,47 @@ int main() {
   assert(t.range(nextU, onlyOnPath)->hi == 4);
   assert(t.range(nextV, onlyOnPath)->hi == 4);
   prove(nextU, nextV);
+  // Narrowing must keep numeric bounds, not just the narrower bit width.
+  // This is the return-expression shape at recursive depth 513 in ps3.
+  for (unsigned width : {32u, 64u}) {
+    Term y = t.urem(symbol(width), t.bv(513, width));
+    Term square = t.mul(y, y);
+    auto sq = t.range(square);
+    assert(sq && sq->lo == 0 && sq->hi == 512 * 512 && sq->stride == 1);
+    Term cube2 = t.mul(t.mul(t.mul(t.bv(2, width), y), y), y);
+    auto cube = t.range(cube2);
+    assert(cube && cube->lo == 0 && cube->hi == 268435456);
+    Term partial = t.sub(t.bv(0, width), cube2);
+    Term square3 = t.mul(t.bv(3, width), square);
+    assert(t.decide(t.ssubo(partial, square3), {}) == 0);
+    assert(t.decide(t.ssubo(t.sub(partial, square3), y), {}) == 0);
+  }
+  // A product of two strided intervals need not have either input stride.
+  Term even = t.mul(t.zext(symbol(3), 29), t.bv(2, 32));
+  auto strided = t.range(t.mul(even, t.zext(symbol(3), 29)));
+  assert(strided && strided->lo == 0 && strided->hi == 98 && strided->stride == 1);
+  // Wrapping endpoints must fall back, including products wider than uint64.
+  assert(!t.range(t.mul(symbol(8), symbol(8))));
+  Term wrapA = t.urem(symbol(8), t.bv(200, 8));
+  Term wrapB = t.urem(symbol(8), t.bv(200, 8));
+  assert(!t.range(t.mul(wrapA, wrapB)));
+  Term wideA = t.urem(symbol(64), t.bv(uint64_t(1) << 40, 64));
+  Term wideB = t.urem(symbol(64), t.bv(uint64_t(1) << 40, 64));
+  assert(!t.range(t.mul(wideA, wideB)));
+  // Path facts use scratch ranges; neither query may seed the global cache.
+  Term ctxA = symbol(32), ctxB = symbol(32), ctxProduct = t.mul(ctxA, ctxB);
+  auto context = [&](uint64_t lo, uint64_t hi) {
+    return [&, lo, hi](const Term &e) -> std::optional<Terms::Bounds> {
+      if (e == ctxA || e == ctxB)
+        return Terms::Bounds{lo, hi, int64_t(lo), int64_t(hi)};
+      return std::nullopt;
+    };
+  };
+  auto small = t.range(ctxProduct, context(0, 3));
+  auto larger = t.range(ctxProduct, context(0, 7));
+  assert(small && small->hi == 9 && larger && larger->hi == 49);
+  auto positive = t.range(ctxProduct, context(2, 7));
+  assert(positive && positive->lo == 4 && positive->hi == 49);
+  assert(!t.range(ctxProduct));
   return 0;
 }
