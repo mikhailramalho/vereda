@@ -2,6 +2,7 @@
 #include "analysis/loops.h"
 #include "ir/debug.h"
 #include "ir/load.h"
+#include "util/assert.h"
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
@@ -10,6 +11,12 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/Local.h>
 
 using namespace llvm;
 
@@ -23,6 +30,8 @@ struct Prover {
   bool callbacks;
   DenseMap<const Function *, bool> visited{}; // false while on the call stack
   Termination result{};
+  bool countLoops = true;
+  MDNode *verifierOrigin = nullptr;
 
   void visit(Function &entry);
   static void boundInclusive(Loop &l, const DominatorTree &dt);
@@ -66,6 +75,193 @@ static bool jumps(StringRef name) {
                                  name);
 }
 
+// Only this verifier builtin has blocking, rather than C undefined, failure.
+static bool verifierAssume(const CallBase &call) {
+  const Function *callee = call.getCalledFunction();
+  return isa<CallInst>(call) && callee && callee->isDeclaration() &&
+         callee->getName() == "__VERIFIER_assume" &&
+         call.getType()->isVoidTy() && call.arg_size() == 1 &&
+         call.getArgOperand(0)->getType()->isIntegerTy(32) &&
+         !callee->isVarArg() && callee->arg_size() == 1 &&
+         callee->getFunctionType() == call.getFunctionType() &&
+         call.getCallingConv() == CallingConv::C &&
+         callee->getCallingConv() == CallingConv::C &&
+         !call.hasOperandBundles();
+}
+
+// How the paths from a block go on: some end the run, some return from the
+// function, and some may loop or do what the proof cannot follow.
+enum Paths : unsigned { Ends = 1, Returns = 2, Unknown = 4 };
+
+// The paths from b, through the calls they make (#361). A path ends at abort,
+// exit, _Exit or a failed assert; it may also call bodyless functions and
+// defined functions whose own paths are known. A cycle, recursion, a bare
+// unreachable, a non-local jump or an indirect call makes it Unknown, and so
+// does a path longer than the recursion allows.
+static unsigned paths(const BasicBlock &b, DenseMap<const BasicBlock *, unsigned> &memo,
+                      unsigned depth = 0) {
+  if (depth > 1000)
+    return Unknown;
+  if (auto [it, fresh] = memo.try_emplace(&b, Unknown); !fresh)
+    return it->second; // Unknown while on the stack: a cycle
+  unsigned r = 0;
+  for (const Instruction &inst : b) {
+    auto *call = dyn_cast<CallInst>(&inst);
+    if (!call)
+      continue;
+    const Function *callee = call->getCalledFunction();
+    if (!callee || call->hasOperandBundles())
+      return memo[&b] = Unknown;
+    StringRef name = callee->getName();
+    if (callee->isDeclaration() && (is_contained({"abort", "exit", "_Exit"}, name) ||
+                                    isAssertFail(name, call->arg_size())))
+      return memo[&b] = Ends;
+    // A bodyless function returns or blocks, either of which ends this path
+    // (see call() below), as long as no handler of the program can run. A
+    // jump may resume the loop; a false assume would be UB.
+    if (callee->isDeclaration()) {
+      if (jumps(name) || callee->getIntrinsicID() == Intrinsic::assume)
+        return memo[&b] = Unknown;
+      continue;
+    }
+    unsigned inner = paths(callee->getEntryBlock(), memo, depth + 1);
+    if (inner & Unknown || !inner)
+      return memo[&b] = Unknown;
+    if (inner == Ends)
+      return memo[&b] = Ends;
+  }
+  const Instruction *term = b.getTerminator();
+  if (isa<ReturnInst>(term))
+    r = Returns;
+  else if (isa<CondBrInst, UncondBrInst, SwitchInst>(term))
+    for (const BasicBlock *next : successors(&b))
+      r |= paths(*next, memo, depth + 1);
+  else
+    r = Unknown;
+  return memo[&b] = r;
+}
+
+// Every run that takes the edge into exit ends after finitely many steps, so
+// for termination the branch may assume the other edge's condition. Returning
+// from the entry function ends the run too; atexit or signal handlers could
+// then run program code, but registering one takes a function's address,
+// which the caller rules out.
+static bool ends(const BasicBlock &exit, bool entry,
+                 DenseMap<const BasicBlock *, unsigned> &memo) {
+  unsigned r = paths(exit, memo);
+  return r && !(r & Unknown) && (entry || r == Ends);
+}
+
+// Replace each branch with one side that ends the run by an assumption of the
+// other side's condition, tagged as trusted, then drop the blocks only those
+// sides reached. Branches in loops stay, as their ending side may be the exit
+// that bounds the loop (a loop in main followed by return). Every branch is
+// decided before any changes, as the memo holds blocks of all the functions.
+static void assumeExits(ArrayRef<Function *> functions, const Function &entry, MDNode *origin) {
+  DenseMap<const BasicBlock *, unsigned> memo;
+  SmallVector<std::pair<CondBrInst *, unsigned>, 8> rewrites; // branch, kept successor
+  for (Function *f : functions) {
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    for (BasicBlock &b : *f)
+      if (auto *br = dyn_cast<CondBrInst>(b.getTerminator()); br && !li.getLoopFor(&b)) {
+        bool first = ends(*br->getSuccessor(0), f == &entry, memo);
+        if (first != ends(*br->getSuccessor(1), f == &entry, memo))
+          rewrites.push_back({br, first ? 1u : 0u});
+      }
+  }
+  for (auto [br, kept] : rewrites) {
+    IRBuilder<> builder(br);
+    Value *cond = br->getCondition();
+    builder.CreateAssumption(kept ? builder.CreateNot(cond) : cond)
+        ->setMetadata("vereda.verifier.assume", origin);
+    builder.CreateBr(br->getSuccessor(kept))->setDebugLoc(br->getDebugLoc());
+    br->getSuccessor(!kept)->removePredecessor(br->getParent());
+    br->eraseFromParent();
+  }
+  for (Function *f : functions)
+    removeUnreachableBlocks(*f);
+}
+
+// The proof copy may optimize only total integer operations. LLVM's UB
+// reasoning about a load/store, division or poison could otherwise remove an
+// infinite path, even if an inferred assume no longer survives the passes.
+static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
+  if (!f.getReturnType()->isVoidTy() && !f.getReturnType()->isIntegerTy())
+    return false;
+  for (const Argument &arg : f.args())
+    if (!arg.getType()->isIntegerTy())
+      return false;
+  for (const Instruction &inst : instructions(f)) {
+    if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
+      return false;
+    for (const Value *operand : inst.operands())
+      if (!isa<Instruction, Argument, ConstantInt, BasicBlock, Function>(operand))
+        return false;
+    switch (inst.getOpcode()) {
+    case Instruction::PHI: case Instruction::Add: case Instruction::Sub:
+    case Instruction::Mul: case Instruction::And: case Instruction::Or:
+    case Instruction::Xor: case Instruction::Select:
+    case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
+    case Instruction::CondBr: case Instruction::UncondBr: case Instruction::Ret:
+      break;
+    case Instruction::ICmp:
+      if (!inst.getOperand(0)->getType()->isIntegerTy())
+        return false;
+      break;
+    case Instruction::Shl: case Instruction::LShr: case Instruction::AShr: {
+      auto *count = dyn_cast<ConstantInt>(inst.getOperand(1));
+      if (!count || count->getValue().uge(inst.getOperand(0)->getType()->getIntegerBitWidth()))
+        return false;
+      break;
+    }
+    case Instruction::Call: {
+      auto &call = cast<CallInst>(inst);
+      const Function *callee = call.getCalledFunction();
+      bool nondet = callee && callee->isDeclaration() &&
+                    callee->getName().starts_with("__VERIFIER_nondet_") &&
+                    call.arg_empty() && call.getType()->isIntegerTy() &&
+                    !callee->isVarArg() && callee->arg_empty() &&
+                    callee->getFunctionType() == call.getFunctionType() &&
+                    call.getCallingConv() == CallingConv::C &&
+                    callee->getCallingConv() == CallingConv::C &&
+                    !call.hasOperandBundles();
+      bool trusted = call.getIntrinsicID() == Intrinsic::assume &&
+                     call.getMetadata("vereda.verifier.assume") == origin;
+      if (call.isTailCall() || (!trusted && !nondet))
+        return false;
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
+// The walker uses bitvectors rather than LLVM poison promises. Weaken only
+// the copy, preserving debug locations and our unforgeable origin token.
+static void weakenCopy(Function &f, MDNode *origin = nullptr) {
+  f.setAttributes(AttributeList{});
+  for (Instruction &inst : instructions(f)) {
+    inst.dropPoisonGeneratingFlags();
+    if (auto *call = dyn_cast<CallBase>(&inst)) {
+      call->setAttributes(AttributeList{});
+      if (Function *callee = call->getCalledFunction())
+        callee->setAttributes(callee->isIntrinsic()
+                                 ? Intrinsic::getAttributes(f.getContext(), callee->getIntrinsicID(),
+                                                            callee->getFunctionType())
+                                 : AttributeList{});
+    }
+    SmallVector<std::pair<unsigned, MDNode *>, 4> metadata;
+    inst.getAllMetadataOtherThanDebugLoc(metadata);
+    for (auto [kind, node] : metadata)
+      if (!origin || kind != f.getContext().getMDKindID("vereda.verifier.assume") ||
+          node != origin)
+        inst.setMetadata(kind, nullptr);
+  }
+}
+
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   auto *callee = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
   std::string at = " at " + ir::location(c).display();
@@ -78,7 +274,8 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   if (jumps(callee->getName()))
     return note(result.unseen, "non-local jump" + at);
   // SCEV would take the condition as known, which C leaves undefined when false.
-  if (callee->getIntrinsicID() == Intrinsic::assume)
+  if (callee->getIntrinsicID() == Intrinsic::assume &&
+      (!verifierOrigin || c.getMetadata("vereda.verifier.assume") != verifierOrigin))
     return note(result.unbounded, "__builtin_assume" + at);
   if (!callee->isDeclaration()) {
     callees.push_back(callee);
@@ -155,13 +352,15 @@ void Prover::visit(Function &entry) {
     ReversePostOrderTraversal<Function *> rpot(f);
     if (containsIrreducibleCFG<BasicBlock *>(rpot, li))
       note(result.unseen, "irreducible control flow in " + demangle(f->getName()));
-    Loops loops(*f, dt, li, tlii, {}, false);
-    for (Loop *l : li.getLoopsInPreorder())
-      boundInclusive(*l, dt);
-    for (Loop *l : li.getLoopsInPreorder())
-      if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)))
-        note(result.unbounded, "SCEV cannot bound the loop at " +
-                                   ir::location(l->getStartLoc(), f->getName()).display());
+    if (countLoops) {
+      Loops loops(*f, dt, li, tlii, {}, false);
+      for (Loop *l : li.getLoopsInPreorder())
+        boundInclusive(*l, dt);
+      for (Loop *l : li.getLoopsInPreorder())
+        if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)))
+          note(result.unbounded, "SCEV cannot bound the loop at " +
+                                     ir::location(l->getStartLoc(), f->getName()).display());
+    }
     SmallVector<Function *, 8> callees;
     for (Instruction &inst : instructions(*f))
       if (auto *c = dyn_cast<CallBase>(&inst))
@@ -182,7 +381,136 @@ Termination termination(Function &entry) {
   // (.pushsection .init_array), where no global shows them.
   if (!m.getModuleInlineAsm().empty())
     Prover::note(p.result.unseen, "module-level assembly");
+  // Audit the original reachable program before optimizing a proof copy. In
+  // particular an unreachable builtin assume, callback or recursive call must
+  // not disappear and turn a refusal into a proof.
+  Termination original = p.result;
+  p.countLoops = false;
   p.visit(entry);
+  Prover::note(p.result.unbounded, p.result.unseen);
+  if (!p.result.unbounded.empty()) {
+    // Preserve the old counting path's in-place inclusive-bound rewrites even
+    // when the audit prevents a proof-copy result from being trusted.
+    p.visited.clear();
+    p.result = original;
+    p.countLoops = true;
+    p.visit(entry);
+    Prover::note(p.result.unbounded, p.result.unseen);
+    return p.result;
+  }
+
+  // Count loops on the original, rewriting its inclusive bounds in place for
+  // a walk that may follow.
+  auto counted = [&] {
+    p.visited.clear();
+    p.countLoops = true;
+    p.visit(entry);
+    Prover::note(p.result.unbounded, p.result.unseen);
+    return p.result;
+  };
+  bool hasAssumptions = any_of(p.visited, [](const auto &item) {
+    return any_of(instructions(*item.first), [](const Instruction &inst) {
+      auto *call = dyn_cast<CallBase>(&inst);
+      return call && verifierAssume(*call);
+    });
+  });
+  // A branch into a run's end gives an assumption too, unless exit or a
+  // signal may run a handler of the program.
+  if (!hasAssumptions && p.callbacks)
+    return counted();
+  auto copy = CloneModule(m);
+  // Existing declarations must not lend caller-written UB promises to an
+  // intrinsic inserted by our builder or by the optimization passes.
+  for (Function &f : *copy)
+    if (f.isIntrinsic())
+      f.setAttributes(Intrinsic::getAttributes(f.getContext(), f.getIntrinsicID(), f.getFunctionType()));
+  MDNode *origin = MDNode::getDistinct(copy->getContext(), {});
+  Function *main = copy->getFunction(entry.getName());
+  SmallVector<Function *, 16> functions;
+  for (const auto &item : p.visited) {
+    Function *f = copy->getFunction(item.first->getName());
+    functions.push_back(f);
+    weakenCopy(*f);
+    for (auto it = inst_begin(f), end = inst_end(f); it != end;) {
+      Instruction &inst = *it++;
+      auto *call = dyn_cast<CallInst>(&inst);
+      if (!call || !verifierAssume(*call))
+        continue;
+      IRBuilder<> builder(call);
+      auto *assumption = builder.CreateAssumption(builder.CreateICmpNE(
+          call->getArgOperand(0), builder.getInt32(0)));
+      assumption->setMetadata("vereda.verifier.assume", origin);
+      call->eraseFromParent();
+    }
+  }
+  if (!p.callbacks)
+    assumeExits(functions, *main, origin);
+  // Inline loop-free callees left with only total integer operations, such
+  // as assume_abort_if_not, so their assumptions reach the caller's loops.
+  // The audit above rules out recursion.
+  for (bool inlined = true; inlined;) {
+    inlined = false;
+    SmallVector<CallInst *, 8> calls; // inlining splits blocks: collect first
+    for (Function *f : functions)
+      for (Instruction &inst : instructions(*f))
+        if (auto *call = dyn_cast<CallInst>(&inst))
+          if (Function *callee = call->getCalledFunction();
+              callee && !callee->isDeclaration() && totalIntegerSSA(*callee, origin) &&
+              LoopInfo(DominatorTree(*callee)).empty())
+            calls.push_back(call);
+    for (CallInst *call : calls) {
+      InlineFunctionInfo info;
+      inlined |= InlineFunction(*call, info).isSuccess();
+    }
+  }
+  // The functions the copy's entry still reaches.
+  SmallVector<Function *, 16> reached{main};
+  SmallPtrSet<Function *, 16> seen{main};
+  for (size_t i = 0; i < reached.size(); ++i)
+    for (Instruction &inst : instructions(*reached[i]))
+      if (auto *call = dyn_cast<CallInst>(&inst))
+        if (Function *callee = call->getCalledFunction();
+            callee && !callee->isDeclaration() && seen.insert(callee).second)
+          reached.push_back(callee);
+  bool trusted = any_of(reached, [&](Function *f) {
+    return any_of(instructions(*f), [&](const Instruction &inst) {
+      return inst.getMetadata("vereda.verifier.assume") == origin;
+    });
+  });
+  if (!trusted || any_of(reached, [&](Function *f) { return !totalIntegerSSA(*f, origin); }))
+    return counted();
+  {
+    // Simplify the short-circuit condition before SCEV reads assumptions. All
+    // analyses below are constructed afresh on this copy, never on walked IR.
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    PassBuilder pb;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    FunctionPassManager passes;
+    passes.addPass(SimplifyCFGPass());
+    passes.addPass(InstCombinePass());
+    for (Function *f : reached) {
+      passes.run(*f, fam);
+      weakenCopy(*f, origin);
+    }
+  }
+  Termination audited = p.result;
+  p.visited.clear();
+  p.countLoops = true;
+  p.verifierOrigin = origin;
+  p.visit(*main);
+  if (!p.result.unbounded.empty()) {
+    // Keep the existing fallback's inclusive-bound rewrites and diagnostics.
+    p.result = audited;
+    p.verifierOrigin = nullptr;
+    return counted();
+  }
   Prover::note(p.result.unbounded, p.result.unseen);
   return p.result;
 }
