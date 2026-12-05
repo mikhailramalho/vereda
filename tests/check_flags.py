@@ -47,11 +47,13 @@ with tempfile.TemporaryDirectory() as directory:
     source.write_text("int main(void) { return 0; }\n")
     overflow = tmp / "overflow.prp"
     overflow.write_text("CHECK( init(main()), LTL(G ! overflow) )\n")
-    defaults = "assertions, unwinding-assertions, pointer, div-by-zero, vla-size"
+    defaults = "assertions, unwinding-assertions, pointer, pointer-relation, div-by-zero, vla-size"
     for flags, families in (
             ([], defaults),
             (["--no-assertions", "--ub-pointer-check=false", "--vla-size-check=false"],
              "unwinding-assertions, div-by-zero"),
+            (["--ub-pointer-relation-check=false"],
+             "assertions, unwinding-assertions, pointer, div-by-zero, vla-size"),
             (["--ub-shift-check", "--overflow-check", "--ub-uninit-check", "--ub-alignment-check"],
              defaults + ", shift, signed-overflow, unsigned-overflow, alignment, uninit"),
             (["--ub-float-cast-overflow-check", "--ub-count-zero-check"],
@@ -62,11 +64,12 @@ with tempfile.TemporaryDirectory() as directory:
             (["--property", "termination"], "unwinding-assertions"),
             # An error label counts where the walker counts it.
             (["--error-label", "ERROR"],
-             "assertions, error-label ERROR, unwinding-assertions, pointer, div-by-zero, vla-size"),
+             "assertions, error-label ERROR, unwinding-assertions, pointer, pointer-relation, "
+             "div-by-zero, vla-size"),
             (["--error-label", "ERROR", "--property", "unreach-call"],
              "reach-error, error-label ERROR, unwinding-assertions"),
             (["--error-label", "ERROR", "--no-assertions"],
-             "unwinding-assertions, pointer, div-by-zero, vla-size"),
+             "unwinding-assertions, pointer, pointer-relation, div-by-zero, vla-size"),
             (["--error-label", "ERROR", "--property", "termination"], "unwinding-assertions")):
         check(command + [str(source)] + flags, 0, "[INFO] Checks: " + families + "\n")
     ir.write_text("define i32 @main() { ret i32 0 }\n")
@@ -160,7 +163,7 @@ with tempfile.TemporaryDirectory() as directory:
     # and --ub-div-by-zero-check=false leaves its trap out (#446).
     # argc is at least 1: argc - 1 may be zero.
     source.write_text("int main(int argc, char **argv) { return 100 / (argc - 1); }\n")
-    unflagged = "assertions, unwinding-assertions, pointer, vla-size, "
+    unflagged = "assertions, unwinding-assertions, pointer, pointer-relation, vla-size, "
     for sanitizer, status, flags, families in (
             ("integer-divide-by-zero", 1, [], defaults),
             ("integer-divide-by-zero", 0, ["--ub-div-by-zero-check=false"],
@@ -336,7 +339,10 @@ with tempfile.TemporaryDirectory() as directory:
                       " for (unsigned i = 0; i < 1024; ++i) a[i] = i / d; return 0; }\n")
     for property_name in ("unreach-call", "no-overflow"):
         flags = ["--property", property_name]
-        output = check(command + [str(source)] + flags, 0, "Summarised 1 array loop(s)")
+        # No-overflow has no check left here, so it answers without a walk (#870).
+        output = check(command + [str(source)] + flags, 0,
+                       "Summarised 1 array loop(s)" if property_name == "unreach-call"
+                       else "No overflow check is left")
         assert "VERIFICATION SUCCESSFUL" in output, output
         prepared = check(command + [str(source), "--dump-ir-only"] + flags, 0, "define")
         assert "__vereda_check_divisor" not in prepared, prepared

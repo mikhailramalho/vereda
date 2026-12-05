@@ -353,7 +353,8 @@ void Memory::allocateGlobals(const Module &m,
   // pointer to it is an ordinary pointer: stored, compared and called.
   for (const Function &f : m)
     if (f.hasAddressTaken(nullptr, false, true, false, false, /*IgnoreCastedDirectCall=*/true)) {
-      globals[&f] = allocate(t.bv(1, ptrBits), 1, t.boolean(true), exposed(&f), Kind::Static);
+      globals[&f] = allocate(t.bv(1, ptrBits), f.getAlign().valueOrOne().value(),
+                             t.boolean(true), exposed(&f), Kind::Static);
       objects.back().constant = &f;
     }
 }
@@ -667,6 +668,43 @@ Memory::InvalidFree Memory::invalidFree(const State &st, Term p) {
   // nonHeap too.
   r.offset = t.land(t.lnot(t.eq(obj, t.bv(0, ObjBits))), t.lnot(atStart));
   return r;
+}
+
+Memory::InvalidCode Memory::invalidCode(Term p) {
+  Term obj = object(p), no = t.boolean(false);
+  InvalidCode bad{no, no, no};
+  Term offsetBad = t.lnot(t.eq(offset(p), t.bv(0, ptrBits)));
+  for (uint64_t o : candidates(p)) {
+    if (o == 0)
+      continue;
+    Term in = t.eq(obj, t.bv(o, ObjBits));
+    if (o >= objects.size()) {
+      bad.invalid = t.lor(bad.invalid, in);
+      continue;
+    }
+    if (isa_and_nonnull<Function>(objects[o].constant))
+      bad.offset = t.lor(bad.offset, t.land(in, offsetBad));
+    else
+      bad.data = t.lor(bad.data, in);
+  }
+  // A raw address can land in an object allocated since its conversion.
+  // Compare its address where object 0 is selected, without changing the
+  // open-world alternative outside the program's exposed objects.
+  Term raw = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(isNull(p)));
+  if (!t.isFalse(raw)) {
+    for (size_t o = 1; o < objects.size(); ++o) {
+      if (!objects[o].exposed)
+        continue;
+      ensureLayout(o);
+      Term off = t.sub(offset(p), objects[o].base);
+      Term in = t.land(raw, t.land(objects[o].exists, t.ule(off, objects[o].size)));
+      if (isa_and_nonnull<Function>(objects[o].constant))
+        bad.offset = t.lor(bad.offset, t.land(in, t.lnot(t.eq(off, t.bv(0, ptrBits)))));
+      else
+        bad.data = t.lor(bad.data, in);
+    }
+  }
+  return bad;
 }
 
 Term Memory::garbage(Term p) {
@@ -1659,10 +1697,36 @@ void Memory::prepare(State &st, Term p) {
 std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   std::vector<uint64_t> r;
   std::vector<Term> work{p};
+  llvm::SmallVector<Term, 8> arrayWork;
+  unsigned arrays = 0;
   llvm::SmallPtrSet<const void *, 16> seen;
   bool fromMemory = false;
-  while (!work.empty()) {
-    Term e = work.back(), c, x, y;
+  while (!work.empty() || !arrayWork.empty()) {
+    Term e, c, x, y;
+    if (!arrayWork.empty()) {
+      e = arrayWork.pop_back_val();
+      if (!seen.insert(e.id()).second)
+        continue;
+      // Follow the possible values of a provenance read, independent of
+      // its index. Unexplained arrays and budget exhaustion retain a
+      // conservative fallback.
+      if (++arrays > 256) {
+        // Use the same exposed-object fallback as an unexplained array.
+        fromMemory = true;
+      } else if (Term value = t.filledWith(e)) {
+        work.push_back(value);
+      } else if (t.stored(e, x, c, y)) {
+        arrayWork.push_back(x);
+        work.push_back(y);
+      } else if (t.choice(e, c, x, y)) {
+        arrayWork.push_back(x);
+        arrayWork.push_back(y);
+      } else {
+        fromMemory = true;
+      }
+      continue;
+    }
+    e = work.back();
     work.pop_back();
     // A choice of pointers whose sides are not constant keeps its object
     // inside, out of reach of object(): split the pointer first. A pointer
@@ -1685,6 +1749,8 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
         work.push_back(x);
         work.push_back(y);
       }
+    } else if (t.selected(e, x, y)) {
+      arrayWork.push_back(x);
     } else {
       fromMemory = true;
     }
@@ -2408,7 +2474,7 @@ Term Memory::into(Term obj, uint64_t o, bool integers) {
   llvm::DenseMap<const void *, Term> memo;
   std::function<Term(Term)> walk = [&](Term e) {
     Term c, x, y;
-    // As candidates() walks it.
+    // Split choices of whole pointers before projecting their object IDs.
     if (e.width() != ObjBits && !t.choice(e, c, x, y))
       e = object(e);
     if (fromInteger.count(e.id()))

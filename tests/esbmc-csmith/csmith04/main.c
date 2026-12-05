@@ -2971,6 +2971,4 @@ FYI: the random generator makes assumptions about the integer size. See platform
 
 // Imported from ESBMC regression/csmith/csmith04
 // RUN: --ub-div-by-zero-check=false -m32
-// MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict SUCCESSFUL

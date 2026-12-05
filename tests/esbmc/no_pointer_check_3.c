@@ -8,5 +8,5 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/no_pointer_check_3
-// RUN: --force-malloc-success
+// RUN: --ub-pointer-relation-check=false --force-malloc-success
 // EXPECT: ^VERIFICATION SUCCESSFUL$

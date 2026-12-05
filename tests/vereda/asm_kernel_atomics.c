@@ -57,6 +57,25 @@ static void set_bit(unsigned int nr, volatile unsigned long *addr) {
 static void clear_bit(int nr, volatile unsigned long *addr) {
   __asm__ __volatile__(LOCK_PREFIX "btr %1,%0" : BITOP_ADDR(addr) : "Ir"(nr));
 }
+static void change_bit(int nr, volatile unsigned long *addr) {
+  __asm__ __volatile__(LOCK_PREFIX "btc %1,%0" : BITOP_ADDR(addr) : "Ir"(nr));
+}
+static int test_and_change_bit(int nr, volatile unsigned long *addr) {
+  int oldbit;
+  __asm__ __volatile__(LOCK_PREFIX "btc %2,%1\n\tsbb %0,%0"
+                       : "=r"(oldbit), BITOP_ADDR(addr)
+                       : "Ir"(nr)
+                       : "memory");
+  return oldbit;
+}
+static bool test_and_change_bit_c(long nr, volatile unsigned long *addr) { // 4.x
+  bool c;
+  __asm__ __volatile__(LOCK_PREFIX "btc %2, %0; setc %1"
+                       : "+m"(*addr), "=qm"(c)
+                       : "Ir"(nr)
+                       : "memory");
+  return c;
+}
 static int test_and_set_bit(int nr, volatile unsigned long *addr) {
   int oldbit;
   __asm__ __volatile__(LOCK_PREFIX "bts %2,%1\n\tsbb %0,%0"
@@ -101,5 +120,9 @@ int main(void) {
   __VERIFIER_assert(test_and_clear_bit(nr, bits) && !test_and_clear_bit(nr, bits));
   clear_bit(67, bits);
   __VERIFIER_assert(bits[0] == 0 && bits[1] == 0);
+  change_bit(nr, bits);
+  __VERIFIER_assert(bits[nr / 64] == 1UL << (nr % 64) && bits[1 - nr / 64] == 0);
+  __VERIFIER_assert(test_and_change_bit(nr, bits) == -1 && !test_and_change_bit_c(nr, bits));
+  __VERIFIER_assert(test_and_change_bit_c(nr, bits) && bits[0] == 0 && bits[1] == 0);
   return 0;
 }

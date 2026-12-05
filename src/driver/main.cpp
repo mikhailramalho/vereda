@@ -24,9 +24,14 @@
 #include <cstdlib>
 #include <new>
 #include <cerrno>
+#include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <set>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #ifdef VEREDA_MIMALLOC
 #include <mimalloc.h>
@@ -76,8 +81,14 @@ static cl::opt<bool> forceMallocSuccess("force-malloc-success",
                                         cl::desc("malloc never returns null"));
 static cl::opt<bool> ubPointerCheck(
     "ub-pointer-check",
-    cl::desc("Check null dereferences, accesses to freed memory, writes into string literals "
-             "and const objects, and frees (default on; =false disables)"),
+    cl::desc("Check null dereferences and nonnull arguments, accesses to freed memory, "
+             "writes into string literals and const objects, and frees "
+             "(default on; =false disables)"),
+    cl::init(true));
+static cl::opt<bool> ubPointerRelationCheck(
+    "ub-pointer-relation-check",
+    cl::desc("Check that <, <=, > and >= compare pointers into one object, under the pointer "
+             "check (default on; =false disables)"),
     cl::init(true));
 static cl::opt<bool> noAssertions("no-assertions", cl::desc("Do not check user assertions"));
 static cl::opt<std::string> errorLabel("error-label", cl::value_desc("label"),
@@ -236,7 +247,18 @@ static const int ErrorExit = 6;
 
 [[noreturn]] static void outOfMemory() {
   outs().flush();
-  std::fputs("vereda: out of memory\n", stderr);
+  // The new-handler may run with no memory left for std::string or stdio's
+  // buffers, so the report, with the process's own peak, is formatted on the
+  // stack and written to stderr, leaving stdout dumps untouched.
+  char report[96] = "vereda: out of memory\n";
+  char *end = report + std::strlen(report);
+  rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+    end = std::copy_n("[INFO] Peak memory: ", 20, end);
+    end = std::to_chars(end, std::end(report) - 4, usage.ru_maxrss / 1024).ptr; // KB on Linux
+    end = std::copy_n(" MB\n", 4, end);
+  }
+  (void)!::write(STDERR_FILENO, report, end - report);
   std::_Exit(ErrorExit);
 }
 
@@ -255,6 +277,14 @@ static int unknown(const Twine &reason) {
 // usual, so that its leak check still runs, and so does a run whose standard
 // output failed, for outs()'s destructor to report it.
 static int finish(int code) {
+  // Also cover runs that stop before walking. ASan returns through main after
+  // an inner finish(), so emit the total only once. Keep stdout-only dumps
+  // parseable as LLVM IR or SMT-LIB.
+  static bool reported = false;
+  if (!reported && !((dumpIROnly || dumpSMTOnly) && dumpDir.empty())) {
+    info() << "Peak memory: " << vereda::util::peakMemory() << "\n";
+    reported = true;
+  }
   outs().flush();
   errs().flush();
   if (!LLVM_ADDRESS_SANITIZER_BUILD && !outs().has_error()) {
@@ -298,6 +328,8 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("unwinding-assertions");
   if (all && ubPointerCheck)
     on.push_back("pointer");
+  if (all && ubPointerCheck && ubPointerRelationCheck)
+    on.push_back("pointer-relation");
   if (property == Property::ValidFree)
     on.push_back("valid-free");
   if (property == Property::ValidMemSafety)
@@ -648,6 +680,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     auto deref = [&] {
       vereda::checks::Property p = verdict.check->property;
       return p == vereda::checks::Property::NullDereference ||
+             p == vereda::checks::Property::CodeDereference ||
+             p == vereda::checks::Property::InvalidPointer ||
              p == vereda::checks::Property::UseAfterFree ||
              p == vereda::checks::Property::InvalidPointer ||
              p == vereda::checks::Property::MemcpyBounds ||
@@ -673,6 +707,19 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
   outs() << "\n";
   svcomp("TRUE");
   return finish(0);
+}
+
+// Under no-overflow the walker checks only clang's sanitizer traps and
+// handlers, and Rust's overflow panics. LLVM folds away the checks it
+// proves, so with none of them left no bound can fail one (#870).
+static bool hasOverflowChecks(const Module &m) {
+  for (const Function &f : m) {
+    StringRef n = f.getName();
+    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
+                           n.starts_with("_R") || n.starts_with("_ZN")))
+      return true;
+  }
+  return false;
 }
 
 static int run(int argc, char **argv) {
@@ -751,7 +798,9 @@ static int run(int argc, char **argv) {
                        ubUninitCheck && property == Property::All,
                        ubPointerCheck && (property == Property::All ||
                                           property == Property::ValidMemSafety),
-                       errorLabel, unchecked, property == Property::ValidMemSafety);
+                       errorLabel, unchecked, property == Property::ValidMemSafety,
+                       ubPointerCheck && ubPointerRelationCheck && property == Property::All,
+                       multiProperty);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
@@ -794,6 +843,15 @@ static int run(int argc, char **argv) {
     }
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
+  }
+
+  if (property == Property::NoOverflow && !hasOverflowChecks(**module)) {
+    results();
+    outs() << "\nNo overflow check is left after IR preparation\n\n";
+    WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
+    outs() << "\n";
+    svcomp("TRUE");
+    return finish(0);
   }
 
   std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;
@@ -878,10 +936,10 @@ int main(int argc, char **argv) {
   }, nullptr);
 #endif
   try {
-    return run(argc, argv);
+    return finish(run(argc, argv));
   } catch (const std::bad_alloc &) {
     outOfMemory();
   } catch (const vereda::Unsupported &e) { // a solver abort (solver::throwOnAbort)
-    return unknown(e.what());
+    return finish(unknown(e.what()));
   }
 }

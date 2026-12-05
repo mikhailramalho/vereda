@@ -373,6 +373,15 @@ bool Terms::projectedChoice(const Ref &e, Ref &c, Ref &x, Ref &y) {
   return true;
 }
 
+bool Terms::selected(const Ref &e, Ref &a, Ref &i) const {
+  const Node *n = node(e);
+  if (!n || n->op != Op::Select)
+    return false;
+  a = n->a;
+  i = n->b;
+  return true;
+}
+
 bool Terms::stored(const Ref &e, Ref &a, Ref &i, Ref &v) const {
   const Node *n = node(e);
   if (!n || n->op != Op::Store)

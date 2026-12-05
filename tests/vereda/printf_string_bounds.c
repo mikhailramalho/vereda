@@ -27,7 +27,9 @@ int main(void) {
   char *tail = q ? q + 1 : 0;
   if (tail) printf("%s", tail);
   free(q);
-  wchar_t unencodable[1] = {0x100};
-  printf("%ls", unencodable); // C-locale conversion fails before another read.
+  // C-locale conversion fails, but glibc's wcsrtombs scans for the
+  // terminator (wcsnlen) before converting.
+  wchar_t unencodable[2] = {0x100, 0};
+  printf("%ls", unencodable);
   __VERIFIER_assert(counts[1] == 9);
 }
