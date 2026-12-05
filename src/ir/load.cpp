@@ -1669,21 +1669,17 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
   }
 }
 
-// Printing details needed when a register's LLVM width differs from the
-// instruction width. Record modifiers before normalization erases them.
-struct InlineAsmPrinting {
-  SmallVector<std::pair<std::string, std::string>, 2> modifiers;
-};
-
 // The instructions an inline asm runs where it stands, joined by " ; ":
 // without labels, lock prefixes (one thread), or what it puts in other
 // sections, as the kernel does for its bug table, exception table and lock
 // lists. Blanks go but the one after the mnemonic, ${0:q} is $0, and the
 // mnemonics the idioms below use lose their size suffix (incl is inc); bits
 // is the first instruction's operand size as its suffix or a register
-// modifier (${0:k}) gives it, else 0.
-static std::string inlineInstructions(StringRef s, unsigned &bits,
-                                      InlineAsmPrinting *printing = nullptr) {
+// modifier (${0:k}) gives it, else 0. modifiers, when given, gets each
+// operand modifier (operand, letter) the normalization drops.
+static std::string inlineInstructions(
+    StringRef s, unsigned &bits,
+    SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr) {
   static const Regex modifier("\\$\\{([0-9]+):([a-zA-Z]+)\\}");
   std::string out;
   bool away = false;
@@ -1694,7 +1690,7 @@ static std::string inlineInstructions(StringRef s, unsigned &bits,
     SmallVector<StringRef, 4> words;
     SplitString(stmt, words, " \t");
     ArrayRef<StringRef> w(words);
-    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) // labels and prefixes
+    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) // labels and lock prefixes
       w = w.drop_front();
     if (w.empty())
       continue;
@@ -1719,8 +1715,8 @@ static std::string inlineInstructions(StringRef s, unsigned &bits,
           StringRef("bwkq").contains(mod[2][0])) // a register of that size, as a suffix says
         bits = 8 << StringRef("bwkq").find(mod[2][0]);
       while (modifier.match(ops, &mod)) {
-        if (printing)
-          printing->modifiers.emplace_back(mod[1].str(), mod[2].str());
+        if (modifiers)
+          modifiers->emplace_back(mod[1].str(), mod[2].str());
         ops = modifier.sub("$\\1", ops);
       }
       out += (out.empty() ? "" : " ; ") + mn.str() + (ops.empty() ? "" : " " + ops);
@@ -2004,11 +2000,10 @@ static void lowerInlineAsm(Module &m) {
       continue;
     }
     unsigned bits;
-    InlineAsmPrinting printing;
-    std::string code = inlineInstructions(ia->getAsmString(), bits, &printing);
-    bool byteRegister = printing.modifiers.size() == 1 &&
-                        printing.modifiers[0].first == "1" &&
-                        printing.modifiers[0].second == "b";
+    SmallVector<std::pair<std::string, std::string>, 2> modifiers;
+    std::string code = inlineInstructions(ia->getAsmString(), bits, &modifiers);
+    bool byteRegister = modifiers.size() == 1 && modifiers[0].first == "1" &&
+                        modifiers[0].second == "b";
     SmallVector<StringRef, 4> operands;
     SmallVector<std::string, 4> kinds;
     for (StringRef k : split(ia->getConstraintString(), ','))
