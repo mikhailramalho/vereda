@@ -270,6 +270,14 @@ int main() {
   assert(t.isFalse(enc.assuming(t.land(p, q))));
   enc.facts = parent;
   assert(enc.assuming(t.land(p, q)) == q);
+  // A select's index folds as the rest of the term does, so a pointer read
+  // there and used elsewhere stays one term (tdh_sys_config's bases select).
+  {
+    auto bv64 = (*solver)->mkBVSort(64);
+    Term arr = t.symbol("arr", (*solver)->mkArraySort(bv64, bv64));
+    Term i = t.symbol("i", bv64), j = t.symbol("j", bv64), pick = t.ite(p, i, j);
+    assert(enc.assuming(t.eq(t.select(arr, pick), pick)) == t.eq(t.select(arr, i), i));
+  }
   assert(Encoder::join(*left.find(Encoder::key(p)), *right.find(Encoder::key(p)))->equal ==
          t.boolean(true));
   assert(!Encoder::join(*left.find(Encoder::key(q)), *right.find(Encoder::key(q))));

@@ -299,9 +299,9 @@ public:
   // settles there is its constant, an ite whose condition it settles is
   // that side, and a read past a store whose index the read's is never
   // equal to (or always is) reads below it (or the value stored), through
-  // not, and, or, ite, concat, extract and extensions, over at most a
-  // budget of nodes. Equal to e only where known's bounds hold, so it is
-  // never cached here; e itself when nothing folds.
+  // not, and, or, ite, concat, extract, extensions and a select's index,
+  // over at most a budget of nodes. Equal to e only where known's bounds
+  // hold, so it is never cached here; e itself when nothing folds.
   Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {});
   // e where cond holds (or fails, when !holds), as assuming rebuilds it
   // under the bounds narrow finds in cond; e itself inside an assuming walk,

@@ -2933,6 +2933,9 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = sext(p, hi);
     break;
   case Op::Select: { // past the stores at indices b never equals
+    // The index folds too, or a pointer used both here and elsewhere in e
+    // reaches the formula twice, folded and not.
+    b = go(b);
     Ref arr = a, i, v, at;
     while (budget && stored(arr, at, i, v)) {
       --budget;
@@ -2946,7 +2949,7 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         break;
       arr = at;
     }
-    if (r == x && arr != a)
+    if (r == x && (arr != a || b != n->b))
       r = select(arr, b);
     break;
   }
