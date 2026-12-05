@@ -74,6 +74,7 @@ VERDICT = re.compile(r"^VERIFICATION (SUCCESSFUL|FAILED|UNKNOWN)\b", re.MULTILIN
 WALK = re.compile(r"^(?:\[INFO\] )?Walk time: ([\d.]+)s .*peak memory (\d+) MB", re.MULTILINE)
 SOLVE = re.compile(r"^(?:\[(?:INFO|PROGRESS)\] )?Solving time: ([\d.]+)s \(peak memory (\d+) MB",
                    re.MULTILINE)
+PEAK = re.compile(r"^(?:\[INFO\] )?Peak memory: (\d+) MB", re.MULTILINE)
 
 
 def verdicts(out):
@@ -94,7 +95,8 @@ def numbers(out):
     solves = [(float(t), int(m)) for t, m in SOLVE.findall(out)]
     return (sum(t for t, _ in walks) if walks else None,
             sum(t for t, _ in solves) if solves else None,
-            max((m for _, m in walks + solves), default=None))
+            max([m for _, m in walks + solves] + [int(m) for m in PEAK.findall(out)],
+                default=None))
 
 
 def run_name(name, index):

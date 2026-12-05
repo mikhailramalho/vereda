@@ -51,6 +51,7 @@ for esbmc, vereda in (
         ("--uninitialised-vars-check", ["--ub-uninit-check"]),
         ("--no-pointer-check --no-vla-size-check",
          ["--ub-pointer-check=false", "--vla-size-check=false"]),
+        ("--no-pointer-relation-check", ["--ub-pointer-relation-check=false"]),
         ("--no-standard-checks", ["--ub-pointer-check=false", "--ub-div-by-zero-check=false",
                                   "--vla-size-check=false"]),
         ("--overflow-check", ["--ub-signed-overflow-check", "--ub-shift-check",
@@ -137,6 +138,14 @@ for walk_tag, solve_tag in (("", ""), ("", "[PROGRESS] "), ("[INFO] ", "[INFO] "
               f"{solve_tag}Solving time: 0.250s (peak memory 60 MB)\n")
     assert run.numbers(output) == (0.125, 0.25, 60)
 
+# New binaries report memory even when neither walking nor solving ran.
+assert run.numbers("[INFO] Peak memory: 73 MB\n") == (None, None, 73)
+assert run.numbers("Peak memory: 41 MB\n") == (None, None, 41)
+assert run.numbers("no statistics\n") == (None, None, None)
+assert run.numbers("[INFO] Walk time: 0.125s (1 check, 0 symbols, peak memory 20 MB)\n"
+                   "[PROGRESS] Solving time: 0.25s (peak memory 60 MB)\n"
+                   "[INFO] Peak memory: 75 MB\n") == (0.125, 0.25, 75)
+
 # Literal prefiltering must retain the old anchors and Unicode word boundary.
 for prefix in ("", "\n", "prefix ", "prefix\n", "\r"):
     for status in ("SUCCESSFUL", "FAILED", "UNKNOWN", "INVALID"):
@@ -181,7 +190,7 @@ cases = [
 for original, output in cases:
     translated = import_esbmc.as_vereda(original)
     assert re.search(translated, output, re.MULTILINE), (original, translated, output)
-for original in (r"^\*\* 0 of 1 properties failed, 1 unknown$",
+for original in (r"^\*\* 0 of 1 properties failed, 1 unknown$", r"\bassertion str0 <= str1$",
                  r"^\*\* \x1b\[31m1 of 3 properties failed\x1b\[0m, \x1b\[32m1 passed\x1b\[0m$"):
     assert import_esbmc.esbmc_output(original, set()), original
 

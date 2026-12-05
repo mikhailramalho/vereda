@@ -7,7 +7,7 @@ int main()
   int s = 0;
   while (1)
   {
-    if (__ESBMC_same_object(p, b))
+    if (p != a)
     {
       s += *p; // reads b[5] on the seventh iteration
       p++;
@@ -17,7 +17,7 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction/github_7964_leave_entry
-// Needs: __ESBMC_same_object
+// Rewritten without __ESBMC_same_object: p is a until it moves to b.
 // Needs: --k-induction
 // RUN: --k-induction --max-k-step 10
 // MODE: FUTURE

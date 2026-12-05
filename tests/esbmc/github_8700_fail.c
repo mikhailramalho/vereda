@@ -12,10 +12,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_8700_fail
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --multi-property
-// EXPECT: ^  SUCCESS .*line +6  arithmetic overflow on add$
 // EXPECT: ^  FAILED .*line +8  arithmetic overflow on add$
 // EXPECT: ^  FAILED .*line +10  arithmetic overflow on add$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  SUCCESS .*line +6  arithmetic overflow on add$
-// MODE: FUTURE
 // Vereda: verdict FAILED

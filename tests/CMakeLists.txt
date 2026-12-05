@@ -10,6 +10,11 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_test(NAME vereda/fnptr_check_policy
+           COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/fnptr_check_policy.py"
+                   "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+                   "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/fnptr_check_policy PROPERTIES LABELS vereda TIMEOUT 120)
   add_executable(vereda-unsigned-widths unsigned_widths.cpp)
   target_link_libraries(vereda-unsigned-widths PRIVATE libvereda)
   add_test(NAME vereda/unsigned_widths COMMAND vereda-unsigned-widths)
@@ -38,6 +43,10 @@ if(TARGET libvereda)
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/libc_assertions.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/libc_assertions PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/peak_memory
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/peak_memory.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/peak_memory PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/output_readers COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/output_readers.py")
   set_tests_properties(vereda/output_readers PROPERTIES LABELS vereda)
   add_test(NAME vereda/test_configurations COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_configurations.py")
@@ -63,6 +72,10 @@ if(TARGET libvereda)
   add_test(NAME vereda/memory_pointer_context COMMAND vereda-memory-pointer-context)
   set_tests_properties(vereda/memory_pointer_context PROPERTIES LABELS vereda TIMEOUT 60)
 
+  add_executable(vereda-memory-provenance-candidates memory_provenance_candidates.cpp)
+  target_link_libraries(vereda-memory-provenance-candidates PRIVATE libvereda)
+  add_test(NAME vereda/memory_provenance_candidates COMMAND vereda-memory-provenance-candidates)
+  set_tests_properties(vereda/memory_provenance_candidates PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-memory-havoc-provenance memory_havoc_provenance.cpp)
   target_link_libraries(vereda-memory-havoc-provenance PRIVATE libvereda)
   add_test(NAME vereda/memory_havoc_provenance COMMAND vereda-memory-havoc-provenance)
@@ -72,6 +85,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-memory-addresses PRIVATE libvereda)
   add_test(NAME vereda/memory_addresses COMMAND vereda-memory-addresses)
   set_tests_properties(vereda/memory_addresses PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-nonnull-continuation nonnull_continuation.cpp)
+  target_link_libraries(vereda-nonnull-continuation PRIVATE libvereda)
+  add_test(NAME vereda/nonnull_continuation COMMAND vereda-nonnull-continuation)
+  set_tests_properties(vereda/nonnull_continuation PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-loop-transition loop_transition.cpp)
   target_link_libraries(vereda-loop-transition PRIVATE libvereda)
   add_test(NAME vereda/loop_transition COMMAND vereda-loop-transition)
