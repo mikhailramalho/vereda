@@ -539,6 +539,9 @@ private:
   // operand (ir's checkDereferences).
   static constexpr char callInvalidCheck = 0;
   static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
+  static constexpr char printedNullCheck = 0, printedFreedCheck = 0,
+                        printedInvalidCheck = 0, printedBoundsCheck = 0,
+                        printedExpiredCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -3027,7 +3030,8 @@ private:
     if (scanf)
       return scan(c, f, name, tag(), guard, st);
     if (print)
-      printed(c, f, tag(), guard, st, *printInput);
+      printed(c, f, tag(), guard, st, *printInput,
+              accessChecked() && (name == "printf" || name == "fprintf" || name == "dprintf"));
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag()));
     return guard;
@@ -3117,13 +3121,20 @@ private:
   // before it has a known output length (%c and %%), else nondet. A *
   // width or precision takes an argument of its own, and glibc's %m none.
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
-               memory::State &st, memory::State &input) {
+               memory::State &st, memory::State &input, bool strings) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
-    Term reached = t.boolean(true);
+    // reached: no wide conversion before failed. reads: no string read
+    // before was invalid, which stops only the later string checks.
+    Term reached = t.boolean(true), reads = guard;
     SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
+    auto settle = [&] {
+      for (auto [w, string, precision] : wide)
+        reached = t.land(reached, widePrinted(c, w, string, precision, tag, input));
+      wide.clear();
+    };
     std::optional<uint64_t> count = 0;
-    for (size_t i = 0; i < f.size() && arg < c.arg_size(); ++i) {
+    for (size_t i = 0; i < f.size() && arg < c.arg_size() && !t.isFalse(guard); ++i) {
       if (f[i] != '%' || i + 1 == f.size() || f[++i] == '%') {
         if (count)
           ++*count;
@@ -3139,10 +3150,11 @@ private:
         width = width * 10 + (f[i] - '0');
       Term precision;
       if (i < f.size() && f[i] == '.') {
+        precision = t.bv(0, 32);
         ++i;
         if (i < f.size() && f[i] == '*') {
           if (arg < c.arg_size())
-            precision = enc.value(c.getArgOperand(arg));
+            precision = enc.resize(enc.value(c.getArgOperand(arg)), 32, true);
           ++arg;
           ++i;
         } else {
@@ -3163,6 +3175,11 @@ private:
         continue;
       }
       Value *a = c.getArgOperand(arg++);
+      if (strings && (f[i] == 's' || f[i] == 'S') && a->getType()->isPointerTy()) {
+        settle();
+        reads = printedString(c, t.land(reads, reached), enc.value(a), precision,
+                              l == "l" || f[i] == 'S', input);
+      }
       if (f[i] != 'n') {
         // Examined at the next %n, so none after the last.
         if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
@@ -3173,9 +3190,7 @@ private:
           count.reset();
         continue;
       }
-      for (auto [w, string, precision] : wide)
-        reached = t.land(reached, widePrinted(c, w, string, precision, tag, input));
-      wide.clear();
+      settle();
       if (t.isFalse(reached))
         break;
       if (!a->getType()->isPointerTy()) // undefined behaviour, not checked
@@ -3195,6 +3210,100 @@ private:
       st = mem.ite(reached, written, st);
       input = mem.ite(reached, writtenInput, input);
     }
+  }
+
+  // String reads have their own claim keys: a later %n store at the same
+  // call must not merge its diagnostic with the string conversion's check.
+  Term printedReadChecks(const CallBase &c, Term guard, Term p, Type *ty,
+                         const memory::State &st) {
+    Term null = t.land(guard, mem.equal(p, mem.null()));
+    if (!t.isFalse(null))
+      assertion(c, null, "dereference failure: NULL pointer", "", &printedNullCheck,
+                checks::Property::NullDereference);
+    Term freed = t.land(guard, mem.freed(st, p));
+    if (!t.isFalse(freed))
+      assertion(c, freed, "dereference failure: invalidated dynamic object", "",
+                &printedFreedCheck, checks::Property::UseAfterFree);
+    Term invalid = t.land(guard, mem.garbage(p));
+    if (!t.isFalse(invalid))
+      assertion(c, invalid, "dereference failure: invalid pointer", "",
+                &printedInvalidCheck, checks::Property::InvalidPointer);
+    accessChecks(c, guard, p, ty, st, true);
+    bool heap, scalar;
+    std::vector<uint64_t> locals;
+    uint64_t bytes = mem.layout().getTypeStoreSize(ty).getFixedValue();
+    Term outside = mem.outOfBounds(p, bytes, heap, scalar);
+    Term expired = mem.expired(st, p, locals);
+    return t.lor(t.lor(null, freed),
+                 t.lor(invalid, t.land(guard, t.lor(outside, expired))));
+  }
+
+  // The characters printf may read for %s or %ls. A zero precision reads
+  // nothing. Negative dynamic precision is omitted. Return where every read
+  // was valid; widePrinted models where a wide conversion fails.
+  Term printedString(const CallBase &c, Term guard, Term p, Term precision,
+                     bool wide, memory::State &st) {
+    Term active = guard;
+    if (precision)
+      active = t.land(active, enc.assuming(t.lnot(t.eq(precision, t.bv(0, 32)))));
+    if (t.isFalse(active))
+      return guard;
+    unsigned bytes = wide ? 4 : 1, bits = mem.pointerBits();
+    Type *ty = Type::getIntNTy(c.getContext(), bytes * 8);
+    std::optional<uint64_t> limit = mem.maxObjectSize(p);
+    if (limit)
+      *limit /= bytes;
+    if (const APInt *prec = precision ? t.constant(precision) : nullptr;
+        prec && !prec->isNegative()) {
+      uint64_t n = prec->getZExtValue();
+      if (n <= memory::Memory::MaxBytes)
+        limit = limit ? std::min(*limit, n) : n;
+    }
+    Term stopped = t.boolean(false);
+    if (limit && !wide) {
+      // A live in-bounds zero at or after p proves that every byte up to
+      // the first terminator is inside this same object. Re-read candidate
+      // locations so overwritten stores and joins cannot supply stale facts.
+      Term safe = t.boolean(false);
+      for (Term q : mem.zeroCandidates(st, p)) {
+        bool heap, scalar;
+        Term valid = t.land(t.eq(mem.object(p), mem.object(q)),
+                            t.lnot(mem.outOfBounds(q, 1, heap, scalar)));
+        valid = t.land(valid, t.lnot(mem.outOfBounds(p, 1, heap, scalar)));
+        valid = t.land(valid, t.ule(mem.offset(p), mem.offset(q)));
+        valid = t.land(valid, t.eq(mem.load(st, q, ty), t.bv(0, 8)));
+        safe = t.lor(safe, valid);
+      }
+      if (!t.isFalse(safe) &&
+          (t.isTrue(enc.assuming(safe)) || t.entails(active, safe) ||
+           unreachable(t.land(active, t.lnot(safe))))) {
+        Term invalid = printedReadChecks(c, active, p, ty, st);
+        return t.land(guard, t.lnot(invalid));
+      }
+    }
+    for (uint64_t i = 0; i <= limit.value_or(0); ++i) {
+      if (precision) {
+        Term omitted = t.slt(precision, t.bv(0, 32));
+        Term within = t.ugt(enc.resize(precision, 64, true), t.bv(i, 64));
+        active = t.land(active, enc.assuming(t.lor(omitted, within)));
+      }
+      if (t.isFalse(active))
+        return t.land(guard, t.lnot(stopped));
+      Term at = mem.advance(p, t.bv(i * bytes, bits));
+      Term invalid = printedReadChecks(c, active, at, ty, st);
+      stopped = t.lor(stopped, invalid);
+      active = t.land(active, enc.assuming(t.lnot(invalid)));
+      if (t.isFalse(active))
+        return t.land(guard, t.lnot(stopped));
+      Term ch = mem.load(st, at, ty);
+      active = t.land(active, enc.assuming(t.lnot(t.eq(ch, t.bv(0, bytes * 8)))));
+    }
+    if (precision) {
+      Term omitted = t.slt(precision, t.bv(0, 32));
+      Term more = t.ugt(enc.resize(precision, 64, true), t.bv(limit.value_or(0) + 1, 64));
+      active = t.land(active, enc.assuming(t.lor(omitted, more)));
+    }
+    return t.land(guard, t.lnot(stopped));
   }
 
   // The variadic arguments of scanf, fscanf and sscanf for a constant format
@@ -3567,7 +3676,7 @@ private:
   // (Memory::expired), named when it can be only one, and the bytes must
   // fit in p's object (Memory::outOfBounds), named by the object's kind.
   void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
-                    const memory::State &st) {
+                    const memory::State &st, bool stringRead = false) {
     if (!accessChecked())
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
@@ -3577,7 +3686,7 @@ private:
       std::string comment = "dereference failure: accessed expired variable pointer";
       if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
         comment += " `" + name->name + "'";
-      assertion(at, expired, std::move(comment), "", &expiredCheck,
+      assertion(at, expired, std::move(comment), "", stringRead ? &printedExpiredCheck : &expiredCheck,
                 checks::Property::ExpiredPointer);
     }
     bool heap, scalar;
@@ -3592,7 +3701,7 @@ private:
                              : "dereference failure: Access to object out of bounds")
                      : (heap ? "dereference failure: array bounds violated: heap object"
                              : "dereference failure: array bounds violated"),
-              "", &boundsCheck,
+              "", stringRead ? &printedBoundsCheck : &boundsCheck,
               scalar ? (heap ? checks::Property::HeapObjectBounds : checks::Property::ObjectBounds)
                      : (heap ? checks::Property::HeapArrayBounds : checks::Property::ArrayBounds));
   }

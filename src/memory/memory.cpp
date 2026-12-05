@@ -126,6 +126,87 @@ Term Memory::size(Term obj) {
   return t.select(sizes, obj);
 }
 
+std::optional<uint64_t> Memory::maxObjectSize(Term p) {
+  Term condition, yes, no;
+  while (t.choice(p, condition, yes, no)) {
+    int chosen = side(condition);
+    if (chosen < 0)
+      break;
+    p = chosen ? yes : no;
+  }
+  uint64_t bound = 0;
+  bool read = false;
+  std::vector<uint64_t> ids = candidates(p, true, &read);
+  if (read)
+    return std::nullopt;
+  for (uint64_t id : ids) {
+    if (id >= objects.size())
+      return std::nullopt;
+    if (id == 0) {
+      Term foreign = t.land(t.eq(object(p), t.bv(0, ObjBits)),
+                            t.lnot(t.eq(offset(p), t.bv(0, ptrBits))));
+      if (!t.isFalse(foreign) && (!context || !t.entails(context, t.lnot(foreign))))
+        return std::nullopt;
+    }
+    if (const APInt *size = t.constant(objects[id].size)) {
+      if (size->ugt(MaxBytes))
+        return std::nullopt;
+      bound = std::max(bound, size->getLimitedValue());
+    } else if (auto range = known ? t.range(objects[id].size, known) : t.range(objects[id].size)) {
+      // Native byte operations have a bounded expansion for symbolic sizes.
+      if (range->hi > MaxBytes)
+        return std::nullopt;
+      bound = std::max(bound, range->hi);
+    } else
+      return std::nullopt;
+  }
+  return bound == UINT64_MAX ? std::nullopt : std::optional(bound);
+}
+
+std::vector<Term> Memory::zeroCandidates(const State &st, Term p) {
+  std::vector<Term> result;
+  bool read = false;
+  std::vector<uint64_t> ids = candidates(p, true, &read);
+  unsigned budget = 32;
+  for (uint64_t o : ids) {
+    if (!budget || result.size() >= 32)
+      break;
+    if (!o || o >= objects.size() || fieldStorage.count(o) || shifts.lookup(o))
+      continue;
+    Term obj = t.bv(o, ObjBits);
+    result.push_back(ptr(obj, offset(p)));
+    if (result.size() < 32)
+      result.push_back(ptr(obj, t.sub(objects[o].size, t.bv(1, ptrBits))));
+    if (st.known.objectSize(o) <= 32)
+      st.known.forObject(o, [&](Key k, const State::Cell &c) {
+        if (const APInt *v = t.constant(c.data);
+            v && v->isZero() && result.size() < 32)
+          result.push_back(ptr(obj, t.bv(k.second, ptrBits)));
+      });
+    const State::Cell *cell = st.separate.find({o, 0});
+    SmallVector<Term, 16> work{cell ? cell->data : st.data};
+    SmallPtrSet<const void *, 32> seen;
+    while (!work.empty() && budget && result.size() < 32) {
+      Term e = work.pop_back_val(), array, at, value, c, yes, no;
+      if (!seen.insert(e.id()).second)
+        continue;
+      --budget;
+      if (t.stored(e, array, at, value)) {
+        if (const APInt *v = t.constant(value);
+            v && v->isZero() && at.width() >= ptrBits) {
+          Term off = at.width() == ptrBits ? at : t.extract(at, ptrBits - 1, 0);
+          result.push_back(ptr(obj, off));
+        }
+        work.push_back(array);
+      } else if (t.choice(e, c, yes, no)) {
+        work.push_back(yes);
+        work.push_back(no);
+      }
+    }
+  }
+  return result;
+}
+
 Term Memory::fits(Term size) {
   // Several objects near PTRDIFF_MAX on one path cannot all be
   // laid out, which ends that path; a real allocator would return null.
