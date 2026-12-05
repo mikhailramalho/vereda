@@ -1911,14 +1911,30 @@ static void lowerInlineAsm(Module &m) {
       b.CreateStore(c->getArgOperand(0), c->getArgOperand(1), /*isVolatile=*/true);
       r = PoisonValue::get(ty);
     } else if (code == "cmpxchg $2,$1" && shape == "=v,=*m,v,0,*m" &&
-               StringRef(ops).starts_with("={ax},") && ty == c->getParamElementType(0) &&
-               ty->isIntegerTy() && sized(ty) && c->getArgOperand(1)->getType() == ty &&
-               c->getArgOperand(2)->getType() == ty) {
-      auto order = AtomicOrdering::SequentiallyConsistent;
-      r = b.CreateExtractValue(b.CreateAtomicCmpXchg(c->getArgOperand(0), c->getArgOperand(2),
-                                                     c->getArgOperand(1), MaybeAlign(), order,
-                                                     order),
-                               0);
+               StringRef(ops).starts_with("={ax},") &&
+               c->getArgOperand(1)->getType() == ty && c->getArgOperand(2)->getType() == ty) {
+      Type *memoryTy = c->getParamElementType(0);
+      bool integer = ty->isIntegerTy() && memoryTy == ty && sized(ty);
+      bool pointer = false;
+      Type *addressTy = c->getArgOperand(0)->getType();
+      if (ty->isPointerTy() && ty->getPointerAddressSpace() == 0 &&
+          addressTy->isPointerTy() && addressTy->getPointerAddressSpace() == 0) {
+        unsigned width = m.getDataLayout().getPointerTypeSizeInBits(ty);
+        // CIL describes the pointer slot as an integer word. Keep the values
+        // pointer-typed so cmpxchg preserves their provenance and old value.
+        // Keep operand spellings unmodified: modifiers can change a register
+        // width or the way the memory operand is printed.
+        pointer = bits == width && ops == "={ax},=*m,r,0,*m" && memoryTy &&
+                  (memoryTy == ty || memoryTy->isIntegerTy(width)) &&
+                  !ia->getAsmString().contains("${");
+      }
+      if (integer || pointer) {
+        auto order = AtomicOrdering::SequentiallyConsistent;
+        r = b.CreateExtractValue(b.CreateAtomicCmpXchg(c->getArgOperand(0), c->getArgOperand(2),
+                                                       c->getArgOperand(1), MaybeAlign(), order,
+                                                       order),
+                                 0);
+      }
     } else if (code == "mov $1,$0" && shape == "=v,*m" && c->getParamElementType(0)) {
       b.CreateLoad(c->getParamElementType(0), c->getArgOperand(0), /*isVolatile=*/true);
       c->setCalledOperand(InlineAsm::get(ia->getFunctionType(), ia->getAsmString(), ops,
