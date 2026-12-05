@@ -26,14 +26,12 @@ def parsed(last):
         if duration == "defer":
             lines.append("[INFO] Deferring unwinding-only solve until bound 10")
             continue
-        if duration != "skip":
-            lines.append("[PROGRESS] Solving with Bitwuzla")
-            if duration == "partial":
-                lines += ["[INFO] Solving time: 0.", "VERIFICATION UNKNOWN"]
-                continue
-            if duration is not None:
-                lines.append(f"[INFO] Solving time: {duration:.3f}s (peak memory 30 MB)")
+        lines.append("[PROGRESS] Solving with Bitwuzla")
+        if duration == "partial":
+            lines += ["[INFO] Solving time: 0.", "VERIFICATION UNKNOWN"]
+            continue
         if duration is not None:
+            lines.append(f"[INFO] Solving time: {duration:.3f}s (peak memory 30 MB)")
             lines.append(f"[INFO] Bound {k} too small: unwinding assertion")
     with tempfile.TemporaryDirectory() as directory:
         archive = str(Path(directory) / "logs.zip")
@@ -51,13 +49,11 @@ pending = parsed(None)
 not_started = parsed("not-started")
 partial = parsed("partial")
 completed_zero = parsed(0.0)
-skipped_query = parsed("skip")
 deferred_query = parsed("defer")
 assert pending.solve_exp is None, pending
 assert not_started.solve_exp is None, not_started
 assert partial.solve_exp is None, partial
 assert completed_zero.solve_exp is not None, completed_zero
-assert skipped_query.solve_exp == completed_zero.solve_exp
 assert deferred_query.solve_exp == completed_zero.solve_exp
 assert pending.walk_exp == completed_zero.walk_exp
 assert pending.steps == completed_zero.steps == 5

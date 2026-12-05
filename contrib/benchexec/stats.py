@@ -111,8 +111,6 @@ def parse(item):
             elif line.startswith("[PROGRESS] Solving with "):
                 cut = "solve"
                 solve_started = True
-                if solves:
-                    solves[-1] = None
             elif line.startswith("[INFO] Walk time: "):
                 m = WALK.match(line)
                 stage = "walk"
@@ -131,8 +129,7 @@ def parse(item):
                 m = SOLVE.match(line)
                 if solves and m:  # a run stopped mid-write leaves a cut line
                     solves[-1] = float(m[1])
-            elif (line.startswith(f"[INFO] Bound {k} too small:") or
-                  line.startswith("[INFO] Deferring unwinding-only solve until bound ")):
+            elif line.startswith("[INFO] Deferring unwinding-only solve until bound "):
                 if solves and solves[-1] is None and not solve_started:
                     solves[-1] = 0.0
             elif line.startswith("[WARNING] no body for function "):

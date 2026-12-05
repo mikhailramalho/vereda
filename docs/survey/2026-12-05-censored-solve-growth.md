@@ -23,7 +23,10 @@ fitting stops at the first unknown duration. No fitting threshold changes.
 | Combinations | 96 | 64 | 37 | 34 |
 
 The complete archive replay verifies that every other parsed statistics
-field is unchanged. The regression fails on main and covers interrupted,
+field is unchanged. Growth classes also change in about 15 other sets:
+Floats constant fits fall from 324 to 166, and some surviving fits become
+steeper when a fictitious zero is removed. The three sets above are examples,
+not the full impact. The regression fails on main and covers interrupted,
 not-yet-started and partial timings, measured zero, deferred queries and
 retaining a valid completed prefix. The three reader/configuration tests
 pass, including the new unit without optional Python packages.
