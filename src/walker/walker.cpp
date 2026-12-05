@@ -2648,6 +2648,26 @@ private:
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
+    // An element count whose byte extent cannot fit any addressable object.
+    // This is an access bound, not unsigned arithmetic overflow. Like the
+    // bulk-memory length checks, recording it does not restrict later paths.
+    if (name == "__vereda_check_memory_extent") {
+      auto *kind = c.arg_size() == 2 ? dyn_cast<ConstantInt>(c.getArgOperand(1)) : nullptr;
+      if (!kind || kind->getValue().ugt(1))
+        throw Unsupported("invalid memory extent check selector");
+      if (accessChecked()) {
+        Term fits = enc.isTrue(c.getArgOperand(0));
+        bool padding = kind->isOne();
+        Term violated = t.land(guard, t.lnot(fits));
+        if (!t.isFalse(violated))
+          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+                    padding ? "dereference failure: memset length exceeds object bounds"
+                            : "dereference failure: memcpy length exceeds object bounds",
+                    "", nullptr, padding ? checks::Property::MemsetBounds
+                                         : checks::Property::MemcpyBounds);
+      }
+      return guard;
+    }
     // A load whose value was unused (ir's checkUnusedLoads): its checks,
     // for the number of bytes the second argument says.
     if (name == "__vereda_check_access") {

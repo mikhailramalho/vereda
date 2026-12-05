@@ -19,6 +19,8 @@ int __VERIFIER_nondet_int(void);
 unsigned long __VERIFIER_nondet_ulong(void);
 // Gives the whole object p points into nondet contents (the walker does).
 void __vereda_havoc(void *p);
+// Checks an access extent before converting an element count to bytes.
+void __vereda_check_memory_extent(int fits, int padding);
 
 size_t strlen(const char *s) {
   size_t n = 0;
@@ -229,6 +231,7 @@ wchar_t *wcscpy(wchar_t *dst, const wchar_t *src) {
 
 // POSIX wcpncpy: wcsncpy returning the end of the copied prefix.
 wchar_t *wcpncpy(wchar_t *dst, const wchar_t *src, size_t n) {
+  __vereda_check_memory_extent(n <= SIZE_MAX / sizeof(wchar_t), 1);
   size_t i = 0;
   for (; i < n && src[i]; ++i)
     dst[i] = src[i];
@@ -275,10 +278,12 @@ int wmemcmp(const wchar_t *a, const wchar_t *b, size_t n) {
 }
 
 wchar_t *wmemcpy(wchar_t *d, const wchar_t *s, size_t n) {
+  __vereda_check_memory_extent(n <= SIZE_MAX / sizeof(wchar_t), 0);
   return (wchar_t *)memcpy(d, s, n * sizeof(wchar_t));
 }
 
 wchar_t *wmemmove(wchar_t *d, const wchar_t *s, size_t n) {
+  __vereda_check_memory_extent(n <= SIZE_MAX / sizeof(wchar_t), 0);
   return (wchar_t *)memmove(d, s, n * sizeof(wchar_t));
 }
 
