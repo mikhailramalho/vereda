@@ -187,6 +187,13 @@ public:
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
+  // The byte at p, in a new object at a symbolic offset, is 0 in st's
+  // arrays: a constraint on them, not a store, which would sit in front of
+  // every later read of the shared arrays. A read of that object at an
+  // index j through the shared arrays also gets the fact j == p -> 0 at j in
+  // those arrays, so that the solver need not find which reads alias p
+  // (#863: a bounds check in strcmp on argv proves its index below the NUL).
+  void terminate(State &st, encode::Term p);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.
   void markGarbage(State &st, encode::Term p);
@@ -477,6 +484,10 @@ private:
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
   llvm::DenseMap<uint64_t, State::Cell> owned; // object id -> its initial arrays
+  // Object id -> the offset terminate() made 0 and the arrays it held then.
+  llvm::DenseMap<uint64_t, std::pair<encode::Term, encode::Term>> terminators;
+  // Adds terminate()'s fact for a read at at, a pointer that may be into o.
+  void terminated(uint64_t o, encode::Term at);
   // Object id -> log2 of its element's bytes, for an object of elements.
   llvm::DenseMap<uint64_t, unsigned> shifts;
   struct FieldStorage {

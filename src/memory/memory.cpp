@@ -239,6 +239,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   for (size_t id = mark.objects; id < objects.size(); ++id) {
     baseToObj.erase(objects[id].base.id());
     owned.erase(id);
+    terminators.erase(id);
     shifts.erase(id);
     fieldStorage.erase(id);
     fieldOwners.erase(id);
@@ -1533,6 +1534,23 @@ void Memory::storeArrays(State &st, uint64_t object, Term at, const State::Cell 
   st.prov = t.store(st.prov, at, c.prov);
 }
 
+void Memory::terminate(State &st, Term p) {
+  uint64_t o = t.constant(object(p))->getZExtValue();
+  Term data = st.data;
+  t.addConstraint(t.eq(t.select(data, p), t.bv(0, 8)));
+  terminators[o] = {offset(p), data};
+}
+
+void Memory::terminated(uint64_t o, Term at) {
+  auto it = terminators.find(o);
+  if (it == terminators.end())
+    return;
+  auto [last, data] = it->second;
+  Term hit = t.land(t.eq(object(at), t.bv(o, ObjBits)), t.eq(offset(at), last));
+  if (!t.isFalse(hit))
+    t.addConstraint(t.implies(hit, t.eq(t.select(data, at), t.bv(0, 8))));
+}
+
 State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance) {
   Term mapped = fieldPointer(at);
   if (mapped != at)
@@ -1541,6 +1559,7 @@ State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance) {
   if (const APInt *obj = t.constant(objTerm)) {
     if (const State::Cell *own = st.separate.find({obj->getZExtValue(), 0}))
       return readOwn(obj->getZExtValue(), *own, at, withProvenance);
+    terminated(obj->getZExtValue(), at);
     return {t.select(st.data, at), withProvenance ? t.select(st.prov, at) : Term()};
   }
   std::vector<uint64_t> objs = candidates(at);
@@ -1553,8 +1572,11 @@ State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance) {
       allSeparate = false;
   }
   State::Cell r;
-  if (!allSeparate)
+  if (!allSeparate) {
+    for (uint64_t o : objs)
+      terminated(o, at);
     r = {t.select(st.data, at), withProvenance ? t.select(st.prov, at) : Term()};
+  }
   for (const auto &[o, own] : sep) {
     Term is = t.eq(objTerm, t.bv(o, ObjBits));
     if (t.isFalse(is))

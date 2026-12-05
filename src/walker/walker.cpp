@@ -572,9 +572,8 @@ private:
     // length of 1 to MaxArgBytes bytes, the last 0, as ESBMC models it
     // (with 256 bytes at most), so a read past the NUL is out of its bounds
     // (#863). The length's range lets a read at offset 0 settle its check.
-    // The NUL is a fact about the initial bytes, not a store, which would
-    // put a store at a symbolic offset in front of every later read and
-    // slowed esbmc-unix2/27_exStbFb further.
+    // Memory::terminate makes the NUL a fact about the initial bytes, which
+    // each later read of the string also gets at its own offset.
     for (unsigned i = 0; i <= MaxArgs; ++i) {
       Term at = mem.advance(array, t.bv(i * bytes, bits));
       Term last = enc.fresh(sizeTy, a->getName().str() + ".last");
@@ -582,7 +581,7 @@ private:
       t.bound(last, MaxArgBytes);
       Term len = t.add(last, t.bv(1, bits));
       Term str = mem.allocate(len, 1, t.boolean(true), exposed(a), memory::Memory::Kind::Static);
-      t.addConstraint(t.eq(mem.load(st, mem.advance(str, last), Type::getInt8Ty(ctx)), t.bv(0, 8)));
+      mem.terminate(st, mem.advance(str, last));
       Term index = t.bv(i, w);
       mem.store(st, at,
                 first && i == 0
