@@ -518,7 +518,9 @@ private:
   // them (C17 5.1.2.2.1p2): an object of its own, whose first MaxArgs + 1
   // entries say so; past them the object ends. argc is at least 1, as ESBMC
   // assumes: C allows 0, but programs read argv[0], the program's name,
-  // unchecked. envp, POSIX's third argument, is not null either.
+  // unchecked. envp, POSIX's third argument, is the same with a nondet
+  // count of at least 0, as ESBMC models it: envp[0] is null for an empty
+  // environment.
   static constexpr unsigned MaxArgs = 8;
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
@@ -529,49 +531,63 @@ private:
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
       return;
-    if (f.arg_size() >= 3 && f.getArg(2)->getType()->isPointerTy())
-      t.addConstraint(t.lnot(mem.equal(enc.value(f.getArg(2)), mem.null())));
     Term argc = enc.value(f.getArg(0));
-    unsigned bits = mem.pointerBits(), w = argc.width();
-    uint64_t bytes = f.getParent()->getDataLayout().getPointerSize();
+    unsigned w = argc.width();
     t.addConstraint(t.sle(t.bv(1, w), argc));
-    if (f.getArg(1)->use_empty())
+    strings(st, f.getArg(1), argc, true);
+    if (f.arg_size() >= 3 && f.getArg(2)->getType()->isPointerTy()) {
+      Term envc = enc.fresh(f.getArg(0)->getType(), "envc");
+      t.addConstraint(t.sle(t.bv(0, w), envc));
+      strings(st, f.getArg(2), envc, false);
+    }
+  }
+
+  // Binds a, if used, to an array of count + 1 pointers, the last null,
+  // whose entries below count among the first MaxArgs + 1 point to strings
+  // of their own; with first, argv[0] is always one.
+  void strings(memory::State &st, Argument *a, Term count, bool first) {
+    if (a->use_empty())
       return;
-    // argc + 1 entries, so that its bounds are checked, though only the
+    unsigned bits = mem.pointerBits(), w = count.width();
+    uint64_t bytes = a->getParent()->getDataLayout().getPointerSize();
+    // count + 1 entries, so that its bounds are checked, though only the
     // first MaxArgs + 1 are modelled (#632). The count is capped where
     // the object would no longer fit in a quarter of the address space (on
-    // 32-bit targets only), so as not to bound argc by the largest object.
+    // 32-bit targets only), so as not to bound count by the largest object.
     uint64_t cap = (uint64_t(1) << (bits - 2)) / bytes - 1;
-    Term count = cap < (uint64_t(1) << (w - 1))
-                     ? t.ite(t.slt(argc, t.bv(cap, w)), enc.resize(argc, bits, false),
-                             t.bv(cap, bits))
-                     : enc.resize(argc, bits, false);
-    Term size = t.mul(t.add(count, t.bv(1, bits)), t.bv(bytes, bits));
+    Term n = cap < (uint64_t(1) << (w - 1))
+                 ? t.ite(t.slt(count, t.bv(cap, w)), enc.resize(count, bits, false),
+                         t.bv(cap, bits))
+                 : enc.resize(count, bits, false);
+    Term size = t.mul(t.add(n, t.bv(1, bits)), t.bv(bytes, bits));
     // The runtime's storage, live for the whole program: static, so an entry
     // past the modelled ones is an unknown pointer, not bytes nothing wrote.
-    Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)),
-                             memory::Memory::Kind::Static);
-    enc.bind(f.getArg(1), argv);
-    Type *ptrTy = f.getArg(1)->getType();
-    // Each argument is a string of its own (C17 5.1.2.2.1p2): an object of
-    // MaxArgBytes unknown bytes, the last 0, so that reads through it have
-    // an object to be checked against. A fixed size lets a read at a known
-    // offset settle its bounds check; one with the string's own length made
-    // the solver prove every strlen or strcmp step inside it (#677), at the
-    // price of reads past the NUL but inside the object going unreported.
-    LLVMContext &ctx = f.getContext();
+    Term array =
+        mem.allocate(size, bytes, t.boolean(true), exposed(a), memory::Memory::Kind::Static);
+    enc.bind(a, array);
+    Type *ptrTy = a->getType();
+    LLVMContext &ctx = a->getContext();
+    Type *sizeTy = IntegerType::get(ctx, bits);
+    // Each string is an object of its own (C17 5.1.2.2.1p2) of a nondet
+    // length of 1 to MaxArgBytes bytes, the last 0, as ESBMC models it
+    // (with 256 bytes at most), so a read past the NUL is out of its bounds
+    // (#863). The length's range lets a read at offset 0 settle its check.
+    // Memory::terminate makes the NUL a fact about the initial bytes, which
+    // each later read of the string also gets at its own offset.
     for (unsigned i = 0; i <= MaxArgs; ++i) {
-      Term at = mem.advance(argv, t.bv(i * bytes, bits));
-      Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)),
-                              memory::Memory::Kind::Static);
-      mem.store(st, mem.advance(arg, t.bv(MaxArgBytes - 1, bits)), t.bv(0, 8),
-                Type::getInt8Ty(ctx));
-      // argv[0] is always an argument: argc is at least 1.
+      Term at = mem.advance(array, t.bv(i * bytes, bits));
+      Term last = enc.fresh(sizeTy, a->getName().str() + ".last");
+      t.addConstraint(t.ult(last, t.bv(MaxArgBytes, bits)));
+      t.bound(last, MaxArgBytes);
+      Term len = t.add(last, t.bv(1, bits));
+      Term str = mem.allocate(len, 1, t.boolean(true), exposed(a), memory::Memory::Kind::Static);
+      mem.terminate(st, mem.advance(str, last));
       Term index = t.bv(i, w);
       mem.store(st, at,
-                i == 0 ? arg
-                       : t.ite(t.slt(index, argc), arg,
-                               t.ite(t.eq(index, argc), mem.null(), mem.load(st, at, ptrTy))),
+                first && i == 0
+                    ? str
+                    : t.ite(t.slt(index, count), str,
+                            t.ite(t.eq(index, count), mem.null(), mem.load(st, at, ptrTy))),
                 ptrTy);
     }
   }
