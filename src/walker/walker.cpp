@@ -4,6 +4,7 @@
 #include "analysis/loops.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
+#include "ir/load.h"
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
@@ -2508,6 +2509,9 @@ private:
                 "pclose of a stream popen did not open", "");
       return t.boolean(false);
     }
+    if (name == "__vereda_unsupported_lock")
+      throw Unsupported("invalid or unsupported inline asm LOCK prefix at " +
+                        ir::location(c).display());
     if (name == "__vereda_input_unsupported")
       throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
