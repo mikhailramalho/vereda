@@ -3,6 +3,10 @@
 Issue: #942. Base: `25febe36d7aedef77d4ed599212eefa073e4e3b8`. This change is
 independent of pending #929 and #943.
 
+This entry records the first implementation at `a889a470`. Later cache and
+pointer-guard validation is recorded in
+[the follow-up survey](2026-12-05-lock-marker-cache.md).
+
 The inline-asm normalizer used to erase LOCK before matching a template.
 Consequently LOCK MOV, register INC, BSWAP, fences and no-ops could acquire
 ordinary sequential semantics. A later LOCK SETE was also hidden behind an

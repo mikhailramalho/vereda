@@ -1777,12 +1777,22 @@ static bool invalidLock(CallInst *c, InlineAsm *ia) {
       if (!ref.consume_front("$") || ref.getAsInteger(10, index) || index >= memory.size())
         return nullptr;
       Type *ty = memory[index];
-      if (!ty || !ty->isIntegerTy() ||
-          !is_contained({8u, 16u, 32u, 64u}, ty->getIntegerBitWidth()))
+      unsigned width = 0;
+      if (ty && ty->isIntegerTy())
+        width = ty->getIntegerBitWidth();
+      else if (auto *ptr = dyn_cast_or_null<PointerType>(ty);
+               ptr && is_contained({"xchg", "cmpxchg"}, mn)) {
+        const DataLayout &dl = c->getModule()->getDataLayout();
+        if (!dl.isNonIntegralPointerType(ptr))
+          width = dl.getPointerSizeInBits(ptr->getAddressSpace());
+        if (width != 32 && width != 64)
+          return nullptr;
+      }
+      if (!is_contained({8u, 16u, 32u, 64u}, width))
         return nullptr;
       if (mn.starts_with("bt"))
-        return (!bits || bits == 32 || bits == 64) && ty->getIntegerBitWidth() >= 32 ? ty : nullptr;
-      return !bits || bits == ty->getIntegerBitWidth() ? ty : nullptr;
+        return (!bits || bits == 32 || bits == 64) && width >= 32 ? ty : nullptr;
+      return !bits || bits == width ? ty : nullptr;
     };
     bool legal = false;
     if (is_contained({"inc", "dec"}, mn))
@@ -1799,16 +1809,16 @@ static bool invalidLock(CallInst *c, InlineAsm *ia) {
 
 static constexpr StringLiteral unsupportedLockRegistry = "vereda.unsupported.lock";
 
-bool isUnsupportedLockMarker(const Function &f) {
-  auto *registry = f.getParent()->getNamedMetadata(unsupportedLockRegistry);
+const Function *unsupportedLockMarker(const Module &m) {
+  auto *registry = m.getNamedMetadata(unsupportedLockRegistry);
   if (!registry)
-    return false;
+    return nullptr;
   for (const MDNode *entry : registry->operands())
     if (entry->getNumOperands() == 1)
       if (auto *value = dyn_cast_or_null<ValueAsMetadata>(entry->getOperand(0)))
-        if (value->getValue() == &f)
-          return true;
-  return false;
+        if (auto *f = dyn_cast<Function>(value->getValue()))
+          return f;
+  return nullptr;
 }
 
 // Kernel atomics and bit operations (asm/atomic.h, bitops.h, cmpxchg.h) as
