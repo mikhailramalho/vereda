@@ -1669,6 +1669,14 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
   }
 }
 
+// Printing details needed when a register's LLVM width differs from the
+// instruction width. Record modifiers before normalization erases them.
+struct InlineAsmPrinting {
+  bool byteMove = false;
+  bool locked = false;
+  SmallVector<std::pair<std::string, std::string>, 2> modifiers;
+};
+
 // The instructions an inline asm runs where it stands, joined by " ; ":
 // without labels, lock prefixes (one thread), or what it puts in other
 // sections, as the kernel does for its bug table, exception table and lock
@@ -1676,7 +1684,8 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
 // mnemonics the idioms below use lose their size suffix (incl is inc); bits
 // is the first instruction's operand size as its suffix or a register
 // modifier (${0:k}) gives it, else 0.
-static std::string inlineInstructions(StringRef s, unsigned &bits) {
+static std::string inlineInstructions(StringRef s, unsigned &bits,
+                                      InlineAsmPrinting &printing) {
   static const Regex modifier("\\$\\{([0-9]+):([a-zA-Z]+)\\}");
   std::string out;
   bool away = false;
@@ -1687,8 +1696,11 @@ static std::string inlineInstructions(StringRef s, unsigned &bits) {
     SmallVector<StringRef, 4> words;
     SplitString(stmt, words, " \t");
     ArrayRef<StringRef> w(words);
-    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) // labels and lock prefixes
+    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) { // labels and prefixes
+      if (!away && w[0] == "lock")
+        printing.locked = true;
       w = w.drop_front();
+    }
     if (w.empty())
       continue;
     if (w[0] == ".section" || w[0] == ".pushsection") {
@@ -1696,6 +1708,8 @@ static std::string inlineInstructions(StringRef s, unsigned &bits) {
     } else if (w[0] == ".previous" || w[0] == ".popsection" || w[0] == ".text") {
       away = false;
     } else if (!away) {
+      if (out.empty())
+        printing.byteMove = w[0] == "movb";
       StringRef mn = w[0];
       size_t size = StringRef("bwlq").find(mn.back());
       if (size != StringRef::npos &&
@@ -1711,8 +1725,10 @@ static std::string inlineInstructions(StringRef s, unsigned &bits) {
       if (out.empty() && !bits && modifier.match(ops, &mod) && mod[2].size() == 1 &&
           StringRef("bwkq").contains(mod[2][0])) // a register of that size, as a suffix says
         bits = 8 << StringRef("bwkq").find(mod[2][0]);
-      while (modifier.match(ops))
+      while (modifier.match(ops, &mod)) {
+        printing.modifiers.emplace_back(mod[1].str(), mod[2].str());
         ops = modifier.sub("$\\1", ops);
+      }
       out += (out.empty() ? "" : " ; ") + mn.str() + (ops.empty() ? "" : " " + ops);
     }
   }
@@ -1775,7 +1791,8 @@ static bool noReturn(Instruction *next) {
 // CPU's copy of the variable, which with one CPU is the variable itself;
 // a per-cpu read still gives any value.
 static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, StringRef ops,
-                                unsigned bits) {
+                                unsigned bits, bool byteRegister) {
+  bool perCpuByteMove = code == "mov $1,%gs:$0";
   for (size_t i; (i = code.find("%gs:")) != std::string::npos;)
     code.erase(i, 4);
   const KernelAtomic *k = find_if(
@@ -1787,16 +1804,28 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
   Type *ty = c->getType(), *t = c->getParamElementType(0);
   Type *flagTy = k->flag == 'z' || k->flag == 'c' ? c->getParamElementType(1) : nullptr;
   Value *v = k->value < 0 ? nullptr : c->getArgOperand(k->value);
+  const Triple &triple = c->getModule()->getTargetTriple();
+  unsigned registerBits = triple.isX86() ? (triple.isArch64Bit() ? 64 : 32) : 0;
+  // A 32-bit r constraint may select SI/DI, whose byte names need 64-bit
+  // mode. The q class restricts that mode to its four byte-capable GPRs.
+  bool byteOperand = perCpuByteMove && byteRegister && mn == "mov" && bits == 8 && t &&
+                     t->isIntegerTy(8) && v &&
+                     (v->getType()->isIntegerTy(16) || v->getType()->isIntegerTy(32) ||
+                      v->getType()->isIntegerTy(64)) &&
+                     v->getType()->getIntegerBitWidth() <= registerBits &&
+                     (ops == "=*m,q,*m" || (registerBits == 64 && ops == "=*m,r,*m"));
   if (!t || (flagTy && !flagTy->isIntegerTy(8)) || (k->flag == 's' && !ty->isIntegerTy()) ||
       (k->flag == 'o' && ty != t) ||
       // A constant offset is a register unless it fits "I" (0 to 31), and an
       // immediate one counts modulo the operand size, so only 32 or 64 bits.
       (bit ? !v->getType()->isIntegerTy() || !ops.contains(",Ir,") || (bits && bits < 32)
            : !(t->isIntegerTy() || (mn == "xchg" && t->isPointerTy())) ||
-                 (v && v->getType() != t) ||
+                 (v && v->getType() != t && !byteOperand) ||
                  (bits && bits != c->getDataLayout().getTypeSizeInBits(t))))
     return nullptr;
   IRBuilder<> b(c);
+  if (byteOperand)
+    v = b.CreateTrunc(v, t);
   auto order = AtomicOrdering::SequentiallyConsistent;
   Value *flag = nullptr;
   if (bit) { // the bit at offset v, signed, from the operand's start
@@ -1876,7 +1905,12 @@ static void lowerInlineAsm(Module &m) {
   for (CallInst *c : asms) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
     unsigned bits;
-    std::string code = inlineInstructions(ia->getAsmString(), bits);
+    InlineAsmPrinting printing;
+    std::string code = inlineInstructions(ia->getAsmString(), bits, printing);
+    bool byteRegister = printing.byteMove && !printing.locked &&
+                        printing.modifiers.size() == 1 &&
+                        printing.modifiers[0].first == "1" &&
+                        printing.modifiers[0].second == "b";
     SmallVector<StringRef, 4> operands;
     SmallVector<std::string, 4> kinds;
     for (StringRef k : split(ia->getConstraintString(), ','))
@@ -1937,7 +1971,7 @@ static void lowerInlineAsm(Module &m) {
                                            ia->hasSideEffects(), ia->isAlignStack(),
                                            ia->getDialect(), ia->canThrow()));
     } else {
-      r = lowerKernelAtomic(c, code, shape, ops, bits);
+      r = lowerKernelAtomic(c, code, shape, ops, bits, byteRegister);
     }
     if (!r)
       continue;
