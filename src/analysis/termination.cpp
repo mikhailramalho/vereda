@@ -289,6 +289,28 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
                             ", which may call a function whose address is taken");
 }
 
+// Whether every iteration of l that goes on accesses memory at an address
+// moving by a fixed nonzero step: the access then leaves its object after
+// finitely many iterations, and going on would be an out-of-bounds access,
+// undefined behaviour the proof assumes away. This counts the loops that walk
+// a string to its terminator or an array to a sentinel, whose exit SCEV cannot
+// count (docs/survey/2026-12-05-termination-object-bound.md).
+static bool walksObject(const Loop &l, ScalarEvolution &se, const DominatorTree &dt) {
+  SmallVector<BasicBlock *, 4> latches;
+  l.getLoopLatches(latches);
+  for (BasicBlock *b : l.blocks()) {
+    if (!all_of(latches, [&](BasicBlock *latch) { return dt.dominates(b, latch); }))
+      continue;
+    for (Instruction &inst : *b)
+      if (Value *p = getLoadStorePointerOperand(&inst))
+        if (auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(p));
+            ar && ar->getLoop() == &l && ar->isAffine())
+          if (auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se)); step && !step->isZero())
+            return true;
+  }
+  return false;
+}
+
 // SCEV counts a loop that runs while i <= n only when n's range excludes the
 // maximum, and it takes no range from a guard (#362). Where a guard implies
 // n != max, i <= n is i < n + 1 without a wrap, which SCEV counts; the exit
@@ -357,7 +379,8 @@ void Prover::visit(Function &entry) {
       for (Loop *l : li.getLoopsInPreorder())
         boundInclusive(*l, dt);
       for (Loop *l : li.getLoopsInPreorder())
-        if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)))
+        if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)) &&
+            !walksObject(*l, loops.scev(), dt))
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
     }
