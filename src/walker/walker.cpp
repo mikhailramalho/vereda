@@ -1238,12 +1238,15 @@ private:
     // Keep pure header tests on the existing solver-query schedule. Advancing
     // them can replace an easy SAT unwinding query with a hard UNSAT program
     // query. Stateful tests need their effects before taking an exit instead.
+    // A check marker adds a property, not a program effect: strcmp's header
+    // must not turn stateful just because pointer checks are on.
     for (Instruction &inst : *l->getHeader()) {
       if (isa<PHINode>(inst) || inst.isTerminator())
         continue;
       if (auto *call = dyn_cast<CallBase>(&inst)) {
         Function *callee = call->getCalledFunction();
         if (marksOnly(call) || isa<DbgInfoIntrinsic>(call) ||
+            (callee && callee->getName().starts_with("__vereda_check_")) ||
             (callee && (callee->getIntrinsicID() == Intrinsic::assume ||
                         callee->getIntrinsicID() == Intrinsic::prefetch)))
           continue;
