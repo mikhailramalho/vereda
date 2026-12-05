@@ -44,11 +44,12 @@ The four gains (counting-bits-set, functions_1-1, functions_1-2,
 diamond_1-1) all expect TRUE; no task expected FALSE became TRUE.
 
 The gain is small because the integer-only check rejects most guarded
-programs. In a sample of 118 guarded tasks that expect TRUE and stay
-UNKNOWN (recursive ones left out), 88 failed that check, almost all for
-memory: uthash, alloca, malloc and array tasks with stores, allocas and
-address arithmetic. 29 kept no assumption after the rewrite (not broken down
-further), and one copy was still unbounded. The plain integer programs with guards were mostly proved
-already. Taking loads and stores into the proof copy would need the copy
-to stay free of LLVM's reasoning from undefined behaviour, which is what
-the check guards against.
+programs. A sample of 118 tasks that expect TRUE and stay UNKNOWN (recursive
+ones left out, picked by a text match that also caught `abort` declarations
+from <stdlib.h>) splits into 88 where the rewrite did make an assumption and
+the check then rejected the function, almost all for memory (uthash, alloca,
+malloc and array tasks with stores, allocas and address arithmetic), 29 with
+no guard the rewrite could use, and one copy that was still unbounded. The
+plain integer programs with guards were mostly proved already. Taking loads
+and stores into the proof copy would need the copy to stay free of LLVM's
+reasoning from undefined behaviour, which is what the check guards against.
