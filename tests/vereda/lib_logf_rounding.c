@@ -3,8 +3,6 @@
 // RUN: -m32 --unwind 9
 // RUN: -m64 --unwind 9
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: KNOWNBUG
-// Linked libm models still round to nearest after fesetround (#920).
 #include <fenv.h>
 extern float logf(float);
 extern void __VERIFIER_assert(int);

@@ -100,10 +100,14 @@ struct Return {
 struct Frame {
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
+  SmallVector<std::pair<Term, Term>, 4> leakLocals; // object and live-scope guard
+  DenseMap<ir::DebugRootVariable, Term> namedRoots;
+  DenseSet<ir::DebugRootVariable> coarseRoots;
   DenseMap<const BasicBlock *, SmallVector<Arrival, 2>> arrivals;
   SmallVector<Return, 2> returns;
   // The iteration being walked of each loop being unrolled.
   DenseMap<const Loop *, unsigned> iteration;
+  DenseMap<const Loop *, bool> cutAfterHeader; // whether this header owns its checkpoint
 };
 
 // A conversion of a scanf format (C17 7.21.6.2), as glibc reads it: S and
@@ -180,6 +184,7 @@ struct PendingCall {
   memory::State st;
   CallState context;
   SmallVector<Term, 4> locals;
+  SmallVector<Term, 4> leakLocals;
 };
 
 // A pointer the counterexample names (witness/counterexample.cpp).
@@ -204,6 +209,12 @@ public:
     // see half written.
     const Function *create = m.getFunction("pthread_create");
     threads = create && !create->use_empty();
+    // Only exit keeps active frames as leak roots. Returning from main drops
+    // them, so programs without an exit call need no per-frame root tracking.
+    if (opts.property == Property::ValidMemSafety)
+      for (StringRef name : {"exit", "_Exit"})
+        if (const Function *f = m.getFunction(name); f && !f->use_empty())
+          trackExitRoots = true;
   }
 
   void entry(Function &f) {
@@ -397,6 +408,8 @@ private:
         curStop = nullptr;
         frame = Frame();
         frame.locals = std::move(pc.locals);
+        for (Term p : pc.leakLocals)
+          frame.leakLocals.push_back({p, t.boolean(true)});
         frame.arrivals[&pc.callee->getEntryBlock()].push_back(
             {pc.guard, {}, std::move(pc.st), enc.facts});
         stack.push_back(pc.callee);
@@ -1098,6 +1111,40 @@ private:
   // reverse post-order with each inner loop collapsed to its header.
   // With after, finish the region following an already-walked inner loop.
   void region(Frame &frame, FunctionInfo &fi, Loop *l, BasicBlock *after = nullptr) {
+    if (l && after == l->getHeader()) {
+      auto cut = frame.cutAfterHeader.find(l);
+      if (cut != frame.cutAfterHeader.end()) {
+        bool ownsCheckpoint = cut->second;
+        if (ownsCheckpoint)
+          enc.markHeaderEvaluated();
+        frame.cutAfterHeader.erase(cut);
+        frame.iteration.erase(l);
+        auto in = frame.arrivals.find(testedBody(l));
+        if (in != frame.arrivals.end()) {
+          Term reached = anyGuard(in->second);
+          if (!t.isFalse(reached)) {
+            unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
+            boundUnwinding(fi, l);
+          }
+          frame.arrivals.erase(in);
+        }
+        // A header that exits leaves no truncated prefix to resume. Keep
+        // its live effects, but let later loops save their own checkpoint.
+        // An earlier/outer stop belongs to somebody else and must remain;
+        // a callee cut during this header still needs this prefix too. Any
+        // open unwind claim conservatively keeps it without another query.
+        // Active recursive binding marks refer to the checkpoint's journals,
+        // so those journals must live until the recursive frames return.
+        if (ownsCheckpoint && enc.canDiscardCheckpoint() &&
+            none_of(checks, [&](const checks::Check &check) {
+              return check.isUnwinding() && !t.isFalse(check.violated);
+            })) {
+          enc.discardCheckpoint();
+          stopped.reset();
+        }
+        return;
+      }
+    }
     auto it = fi.regionBlocks.find(l);
     if (it == fi.regionBlocks.end())
       return;
@@ -1222,6 +1269,51 @@ private:
     return be;
   }
 
+  // Keep the SCEV maximum on either form of the loop cut, so incremental
+  // scheduling can grow exponentially rather than trying every bound.
+  void boundUnwinding(FunctionInfo &fi, Loop *l) {
+    if (auto c = claims.find({l, nullptr}); c != claims.end())
+      if (auto *n = dyn_cast<SCEVConstant>(
+              loopsFor(fi, *l->getHeader()->getParent()).scev().getConstantMaxBackedgeTakenCount(l)))
+        checks[c->second].unwindsAt = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
+  }
+
+  // An exiting header with a distinct in-loop successor. The incremental
+  // cut can move to that edge after executing the whole header, including
+  // any body prefix before its exit branch. A self-loop has no separate
+  // continuation to cut without executing the next header again.
+  static BasicBlock *testedBody(Loop *l) {
+    auto *br = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
+    if (!br || l->contains(br->getSuccessor(0)) == l->contains(br->getSuccessor(1)))
+      return nullptr;
+    BasicBlock *body = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 0 : 1);
+    if (body == l->getHeader())
+      return nullptr;
+    // Keep pure header tests on the existing solver-query schedule. Advancing
+    // them can replace an easy SAT unwinding query with a hard UNSAT program
+    // query. Stateful tests need their effects before taking an exit instead.
+    // A check marker adds a property, not a program effect: strcmp's header
+    // must not turn stateful just because pointer checks are on.
+    for (Instruction &inst : *l->getHeader()) {
+      if (isa<PHINode>(inst) || inst.isTerminator())
+        continue;
+      if (auto *call = dyn_cast<CallBase>(&inst)) {
+        Function *callee = call->getCalledFunction();
+        if (marksOnly(call) || isa<DbgInfoIntrinsic>(call) ||
+            (callee && callee->getName().starts_with("__vereda_check_")) ||
+            (callee && (callee->getIntrinsicID() == Intrinsic::assume ||
+                        callee->getIntrinsicID() == Intrinsic::prefetch)))
+          continue;
+      }
+      if (inst.mayHaveSideEffects())
+        return body;
+      for (User *u : inst.users())
+        if (auto *phi = dyn_cast<PHINode>(u); phi && l->contains(phi->getParent()))
+          return body;
+    }
+    return nullptr;
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (header == iterated) {
@@ -1284,6 +1376,24 @@ private:
         if (unwind && i >= unwind) {
           if (iterateRest(frame, fi, l, i))
             return;
+          if (incremental && testedBody(l)) {
+            // Save the state before the header: a deeper bound replays it
+            // from the same memory and bindings. At this bound its exit paths
+            // and effects remain, but region() cuts its in-loop successor.
+            // The marker stays in the frame across a suspended header call.
+            bool checkpointed = canCheckpoint(reached);
+            if (checkpointed)
+              checkpoint(frame, l, i);
+            else if (!stopped && !t.isFalse(reached))
+              truncatedInner = true;
+            frame.iteration[l] = i;
+            frame.cutAfterHeader[l] = checkpointed;
+            block(frame, *header);
+            if (pendingCall || (stopped && stopped->immediate))
+              return;
+            region(frame, fi, l, header);
+            return;
+          }
           size_t beforeChecks = checks.size(), beforeTrace = trace.size();
           bool checkpointable = canCheckpoint(reached);
           bool immediateCheckpoint = checkpointable && stack.size() == 1 &&
@@ -1301,10 +1411,7 @@ private:
           // Even when the loop has symbolic early exits, a constant SCEV max
           // backedge-taken count bounds how far incremental BMC needs to grow
           // k, allowing exponential doubling instead of stepping linearly.
-          if (auto c = claims.find({l, nullptr}); c != claims.end())
-            if (auto *n = dyn_cast<SCEVConstant>(
-                    loopsFor(fi, *header->getParent()).scev().getConstantMaxBackedgeTakenCount(l)))
-              checks[c->second].unwindsAt = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
+          boundUnwinding(fi, l);
           // Fast path: nothing after this prefix is reachable yet.
           if (immediateCheckpoint && checks.size() == beforeChecks + 1) {
             Stopped cp;
@@ -2110,11 +2217,14 @@ private:
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
-      for (const DbgRecord &rec : inst.getDbgRecordRange())
+      for (const DbgRecord &rec : inst.getDbgRecordRange()) {
+        if (trackExitRoots)
+          updateNamedRoot(frame, rec, guard);
         if (const CachedDbgAssign *a = cachedDbgAssign(rec))
           if (Term v = traceValue(a->value))
             trace.add(Step::Assignment, guard, a->locId, a->textId, v, a->isUnsigned, 0, nullptr,
                       {}, a->isFloat, a->isPointer, a->artificial, a->type);
+      }
       if (isa<PHINode>(inst))
         continue;
       if (inst.isTerminator())
@@ -2271,7 +2381,7 @@ private:
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                std::move(returned), enc.facts});
       if (stack.size() == 1) // the entry function's return ends the program
-        leaks(term, guard, st);
+        leaks(frame, term, guard, st);
     } else if (isa<UnreachableInst>(term)) {
       // Clang ends a block with unreachable after a call that never returns:
       // the path ends there. Anywhere else it is __builtin_unreachable,
@@ -2385,6 +2495,13 @@ private:
         return guard;
       if (name.starts_with("llvm.lifetime")) {
         auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+        if (a && trackExitRoots) {
+          Term p = enc.value(a);
+          bool start = name.starts_with("llvm.lifetime.start");
+          for (auto &[local, live] : frame.leakLocals)
+            live = t.ite(t.land(guard, t.eq(mem.object(p), mem.object(local))),
+                         t.boolean(start), live);
+        }
         if (!accessChecked() || !a || !mortal(*a))
           return guard;
         bool start = name.starts_with("llvm.lifetime.start");
@@ -2560,6 +2677,9 @@ private:
                 "pclose of a stream popen did not open", "");
       return t.boolean(false);
     }
+    if (name == "__vereda_unsupported_lock")
+      throw Unsupported("invalid or unsupported inline asm LOCK prefix at " +
+                        ir::location(c).display());
     if (name == "__vereda_input_unsupported")
       throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
@@ -2843,7 +2963,7 @@ private:
       // A failed assert ends the program, which valid-memcleanup checks as
       // ESBMC does.
       if (isAssertFail(name, c.arg_size()))
-        leaks(c, guard, st, true);
+        leaks(frame, c, guard, st, true);
       // Under --multi-property the path goes on past the failure, as ESBMC's does.
       return opts.multiProperty ? guard : t.boolean(false);
     }
@@ -2868,6 +2988,11 @@ private:
                               c.getType()->getIntegerBitWidth(), false));
       return guard;
     }
+    if (name == "__vereda_c_locale") { // for buffered wide output conversions
+      unsigned bits = c.getType()->getIntegerBitWidth();
+      enc.bind(&c, t.ite(cLocale(*c.getModule(), st), t.bv(1, bits), t.bv(0, bits)));
+      return guard;
+    }
     if (name == "__vereda_uninitialised") // keeps LLVM from folding reads of the local
       return guard;
     if (name == "__vereda_library_held") { // for the stdio models: an open stream
@@ -2882,7 +3007,7 @@ private:
     // abort ends the program too, and valid-memcleanup checks it as SV-COMP
     // and ESBMC do.
     if (name == "abort" || name == "exit" || name == "_Exit") {
-      leaks(c, guard, st, name == "abort");
+      leaks(frame, c, guard, st, name == "abort");
       return t.boolean(false);
     }
     // A struct result stays unsupported: the bodyless functions returning
@@ -2963,17 +3088,23 @@ private:
     return guard;
   }
 
+  // The same locale state serves bodyless and buffered output models.
+  Term cLocale(const Module &m, memory::State &st) {
+    Term known = t.boolean(!localeUnknown);
+    if (const GlobalVariable *g = m.getNamedGlobal("__vereda_c_ctype"))
+      known = t.land(known, t.lnot(t.eq(mem.load(st, mem.global(g), g->getValueType()),
+                                      t.bv(0, 32))));
+    return known;
+  }
+
   // Whether a wide conversion can reach the next printf conversion. Known
   // C-locale characters are exact; unresolved input, precision or suffixes
   // keep both outcomes. This models only output failure, not string bounds.
   Term widePrinted(CallBase &c, Value *a, bool string, Term precision,
                    const std::string &tag, memory::State &st) {
     auto unknown = [&] { return enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".wide_ok"); };
-    Term cLocale = t.boolean(!localeUnknown);
-    if (const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_c_ctype"))
-      cLocale = t.land(cLocale, t.lnot(t.eq(mem.load(st, mem.global(g), g->getValueType()),
-                                            t.bv(0, 32))));
-    // A C-locale wchar outside ASCII must fail. A locale change may permit
+    Term cLocale = this->cLocale(*c.getModule(), st);
+    // A C-locale wchar outside ASCII and the tag block must fail. A locale may permit
     // it, but can also have failed or selected an incompatible encoding.
     auto nonAscii = [&] {
       return t.isTrue(cLocale) ? t.boolean(false) : t.land(t.lnot(cLocale), unknown());
@@ -3235,6 +3366,7 @@ private:
       passed.push_back(shadows.lookup(arg));
     SmallVector<Term, 4> locals;
     const DataLayout &dl = mem.layout();
+    SmallVector<Term, 4> leakLocals;
     for (Argument &arg : callee.args()) {
       unsigned i = arg.getArgNo();
       Term val = actuals[i];
@@ -3250,6 +3382,8 @@ private:
         mem.copy(st, copy, val, size);
         if (accessChecked() && provenanceCaptured(&arg))
           locals.push_back(copy);
+        if (trackExitRoots)
+          leakLocals.push_back(copy);
         val = copy;
       }
       enc.bind(&arg, val);
@@ -3267,7 +3401,8 @@ private:
     context.mem = st;
     if (t.isFalse(guard))
       return leave(Frame(), context, st);
-    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context), std::move(locals)};
+    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context), std::move(locals),
+                              std::move(leakLocals)};
     return {};
   }
 
@@ -3581,13 +3716,13 @@ private:
   // the frames' locals and registers do too. An abnormal end (abort, a failed
   // assert) counts only for valid-memcleanup, as ESBMC's SV-COMP wrapper
   // passes --no-abnormal-memory-leak for valid-memsafety.
-  void leaks(const Instruction &inst, Term guard, const memory::State &st,
+  void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     Term lost;
     if (opts.property == Property::ValidMemCleanup)
       lost = mem.leaked(st);
     else if (opts.property == Property::ValidMemSafety && !abnormal)
-      lost = untracked(inst, st);
+      lost = untracked(frame, inst, st);
     else
       return;
     Term violated = t.land(guard, lost);
@@ -3598,24 +3733,37 @@ private:
               checks::Property::MemoryLeak);
   }
 
-  // Memory::untracked where the program ends at inst. At a call (exit), the
-  // pointers the active frames hold in registers are roots, as ESBMC's
-  // source-level locals are: the values bound to their arguments and
-  // instructions that a source variable names (a debug record) or that the
-  // frame still uses after where it stopped, at inst or at its call to the
-  // next frame. A temporary used no more holds nothing (#764). A frame of a
-  // function entered twice (recursion) has its values elsewhere, and a
-  // value with pointers inside an aggregate is not read: then nothing is
-  // checked.
-  Term untracked(const Instruction &inst, const memory::State &st) {
+  // At exit, only active frames contribute stack contents and register roots.
+  // Whole-pointer debug updates retain each source variable's current value;
+  // unsupported debug records use the conservative function-wide fallback.
+  // SSA values used after the suspended instruction remain roots independently.
+  // Main's return has no active-frame roots. Recursive frames or pointer-valued
+  // aggregates that cannot be recovered conservatively suppress the check.
+  Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st) {
     if (!isa<CallBase>(inst))
-      return mem.untracked(st, false, {});
+      return mem.untracked(st, {}, {});
     std::vector<Term> roots;
+    SmallVector<Term, 8> stackRoots;
+    auto addLocals = [&](const Frame &f) {
+      for (auto [p, live] : f.leakLocals)
+        stackRoots.push_back(t.ite(live, p, mem.null()));
+    };
+    addLocals(frame);
+    for (const Caller &caller : callStack)
+      addLocals(caller.frame);
+    for (const VarArgs &va : varArgs) {
+      stackRoots.push_back(va.stack);
+      if (va.regs)
+        stackRoots.push_back(va.regs);
+    }
     SmallPtrSet<const Function *, 8> seen;
     for (size_t k = 0; k < stack.size(); ++k) {
       const Function *f = stack[k];
       if (!seen.insert(f).second)
         return t.boolean(false);
+      const Frame &active = k + 1 == stack.size() ? frame : callStack[k].frame;
+      for (const auto &[variable, p] : active.namedRoots)
+        roots.push_back(p);
       // Where f stopped, and the blocks reachable from there.
       SmallVector<const Instruction *, 2> at;
       if (k + 1 == stack.size())
@@ -3645,10 +3793,13 @@ private:
         });
       };
       SmallPtrSet<const Value *, 16> named;
+      const auto &precise = preciseRootVariables(*f);
       for (const Instruction &i : instructions(*f))
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
-          for (Value *v : d.location_ops())
-            named.insert(v);
+          if (auto r = ir::debugRootRecord(d);
+              r && (!precise.lookup(r->variable) || active.coarseRoots.contains(r->variable)))
+            for (Value *v : d.location_ops())
+              named.insert(v);
       auto add = [&](const Value &v) {
         if (!v.getType()->isPointerTy())
           return !hasPointer(v.getType());
@@ -3663,7 +3814,38 @@ private:
         if (!add(i))
           return t.boolean(false);
     }
-    return mem.untracked(st, true, roots);
+    return mem.untracked(st, roots, stackRoots);
+  }
+
+  const DenseMap<ir::DebugRootVariable, bool> &preciseRootVariables(const Function &f) {
+    auto [it, inserted] = rootVariables.try_emplace(&f);
+    if (inserted) {
+      const DominatorTree &dt = info(*const_cast<Function *>(&f)).dt;
+      for (const Instruction &i : instructions(f))
+        for (const DbgRecord &d : i.getDbgRecordRange())
+          if (auto r = ir::debugRootRecord(d)) {
+            bool &precise = it->second.try_emplace(r->variable, true).first->second;
+            precise &= r->value != nullptr;
+            // A non-dominating debug value may still have a binding from an
+            // earlier loop iteration. It cannot retire a current root.
+            if (auto *def = dyn_cast_or_null<Instruction>(r->value))
+              precise &= def != &i && dt.dominates(def, &i);
+          }
+    }
+    return it->second;
+  }
+
+  void updateNamedRoot(Frame &frame, const DbgRecord &d, Term guard) {
+    auto r = ir::debugRootRecord(d);
+    if (!r || !r->value || !preciseRootVariables(*d.getFunction()).lookup(r->variable))
+      return;
+    Term p = traceValue(r->value);
+    if (!p) {
+      frame.coarseRoots.insert(r->variable);
+      return;
+    }
+    Term &held = frame.namedRoots[r->variable];
+    held = t.ite(guard, p, held ? held : mem.null());
   }
 
   static bool hasPointer(Type *ty) {
@@ -3772,6 +3954,8 @@ private:
     if (opts.uninitCheck)
       mem.markUninitialised(st, p);
     enc.bind(&a, p);
+    if (trackExitRoots)
+      frame.leakLocals.push_back({p, t.boolean(true)});
     if (accessChecked() && mortal(a))
       frame.locals.push_back(p);
   }
@@ -4354,6 +4538,7 @@ private:
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
+  bool trackExitRoots = false;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
   DenseMap<const Value *, unsigned> owns;       // ownsArrays, per alloca and global
   DenseMap<const AllocaInst *, bool> mortals;   // mortal, per alloca
@@ -4369,6 +4554,7 @@ private:
   DenseMap<const Value *, std::optional<NamedObject>> namedObjects;
   DenseMap<std::pair<const DILocation *, const Function *>, uint32_t> locIds;
   DenseMap<const DbgRecord *, std::optional<CachedDbgAssign>> dbgAssigns;
+  DenseMap<const Function *, DenseMap<ir::DebugRootVariable, bool>> rootVariables;
   DenseMap<const CondBrInst *, std::optional<CachedBranchSite>> branchSites;
   DenseMap<const CallBase *, CachedNondetSite> nondetSites;
   SmallVector<Function *, 8> stack;

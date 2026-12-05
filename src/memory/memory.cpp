@@ -732,7 +732,8 @@ Term Memory::leaked(const State &st) {
   return any;
 }
 
-Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) {
+Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
+                       llvm::ArrayRef<Term> stackRoots) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
     to = pointers(st, true, true);
@@ -743,7 +744,7 @@ Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) 
     return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
   };
   // Where something off the heap (a static object, a local when stack is
-  // set, a root) points to each heap object, and which heap objects may.
+  // active, a root) points to each heap object, and which heap objects may.
   llvm::DenseMap<uint64_t, Term> rooted;
   llvm::DenseMap<uint64_t, llvm::SmallVector<std::pair<uint64_t, Term>, 2>> from;
   auto heap = [&](uint64_t x) { return x < objects.size() && objects[x].kind == Kind::Heap; };
@@ -754,12 +755,19 @@ Term Memory::untracked(const State &st, bool stack, llvm::ArrayRef<Term> roots) 
   };
   for (const auto &[o, xs] : to) {
     Kind kind = o < objects.size() ? objects[o].kind : Kind::Static;
-    if (kind == Kind::Stack && !stack)
-      continue;
+    Term active;
+    if (kind == Kind::Stack) {
+      active = t.boolean(false);
+      for (Term p : stackRoots)
+        active = t.lor(active, t.eq(object(p), t.bv(o, ObjBits)));
+      active = t.land(active, live(o));
+      if (t.isFalse(active))
+        continue;
+    }
     for (const auto &[x, cond] : xs)
       if (x != o && heap(x)) {
         if (kind != Kind::Heap)
-          root(x, cond);
+          root(x, active ? t.land(active, cond) : cond);
         else if (objects[o].libraryHeld)
           root(x, t.land(live(o), cond));
         else

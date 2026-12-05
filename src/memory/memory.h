@@ -318,12 +318,14 @@ public:
   encode::Term leaked(const State &st);
   // Where some live heap object is no longer tracked (valid-memtrack): no
   // pointer to it is held by a static object, another live heap object, a
-  // local when stack is set, or roots (the pointers in registers). The
+  // local in stackRoots, or roots (the pointers in registers). A conditional
+  // stack root is its pointer where live and null elsewhere. The
   // pointers pointers() finds over-approximate those memory holds, so this
   // under-approximates the objects lost: one held only by other lost objects
   // (a cycle, or a list behind a lost head) is not counted. False where
   // pointers() cannot tell what memory holds.
-  encode::Term untracked(const State &st, bool stack, llvm::ArrayRef<encode::Term> roots);
+  encode::Term untracked(const State &st, llvm::ArrayRef<encode::Term> roots,
+                        llvm::ArrayRef<encode::Term> stackRoots);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets

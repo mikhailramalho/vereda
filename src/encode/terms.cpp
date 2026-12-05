@@ -2309,6 +2309,9 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
       const Range &x = a->stride ? *a : *b;
       U k = a->stride ? b->lo : a->lo;
       r = make(x.lo * k, x.hi * k, x.stride * k);
+    } else if (n.op == Op::Mul) {
+      // Full-width products fit U; make rejects any target-width wrap.
+      r = make(U(a->lo) * b->lo, U(a->hi) * b->hi, 1);
     } else if (n.op == Op::Concat) {
       unsigned low = n.b.width();
       r = make((U(a->lo) << low) + b->lo, (U(a->hi) << low) + b->hi,
