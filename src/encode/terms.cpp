@@ -1719,19 +1719,15 @@ int Terms::settles(const Ref &g, const Ref &c) const {
     const Node *part = node(tail);
     bool isAnd = part && part->op == Op::And;
     const Ref &lit = isAnd ? part->b : tail;
-    if (lit == c) return 1;
     const Node *nl = node(lit);
-    if ((nc && nc->op == Op::Not && nc->a == lit) ||
-        (nl && nl->op == Op::Not && nl->a == c))
-      return -1;
-    for (unsigned j = 0; j < 2; ++j) {
-      if (found[j]) continue;
-      if (lit == targets[j])
-        found[j] = 1;
-      else if ((targetNodes[j] && targetNodes[j]->op == Op::Not && targetNodes[j]->a == lit) ||
-               (nl && nl->op == Op::Not && nl->a == targets[j]))
-        found[j] = -1;
-    }
+    auto match = [&](const Ref &target, const Node *nt) {
+      if (lit == target) return 1;
+      return ((nt && nt->op == Op::Not && nt->a == lit) ||
+              (nl && nl->op == Op::Not && nl->a == target)) ? -1 : 0;
+    };
+    if (int whole = match(c, nc)) return whole;
+    for (unsigned j = 0; j < 2; ++j)
+      if (!found[j]) found[j] = match(targets[j], targetNodes[j]);
     if (!isAnd) break;
     tail = part->a;
   }
