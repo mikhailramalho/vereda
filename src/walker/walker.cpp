@@ -99,6 +99,9 @@ struct Return {
 
 struct Frame {
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
+  SmallVector<std::pair<Term, Term>, 4> leakLocals; // object and live-scope guard
+  DenseMap<ir::DebugRootVariable, Term> namedRoots;
+  DenseSet<ir::DebugRootVariable> coarseRoots;
   DenseMap<const BasicBlock *, SmallVector<Arrival, 2>> arrivals;
   SmallVector<Return, 2> returns;
   // The iteration being walked of each loop being unrolled.
@@ -179,6 +182,7 @@ struct PendingCall {
   memory::State st;
   CallState context;
   SmallVector<Term, 4> locals;
+  SmallVector<Term, 4> leakLocals;
 };
 
 // A pointer the counterexample names (witness/counterexample.cpp).
@@ -396,6 +400,8 @@ private:
         curStop = nullptr;
         frame = Frame();
         frame.locals = std::move(pc.locals);
+        for (Term p : pc.leakLocals)
+          frame.leakLocals.push_back({p, t.boolean(true)});
         frame.arrivals[&pc.callee->getEntryBlock()].push_back(
             {pc.guard, {}, std::move(pc.st), enc.facts});
         stack.push_back(pc.callee);
@@ -2018,11 +2024,14 @@ private:
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
-      for (const DbgRecord &rec : inst.getDbgRecordRange())
+      for (const DbgRecord &rec : inst.getDbgRecordRange()) {
+        if (opts.property == Property::ValidMemSafety)
+          updateNamedRoot(frame, rec, guard);
         if (const CachedDbgAssign *a = cachedDbgAssign(rec))
           if (Term v = traceValue(a->value))
             trace.add(Step::Assignment, guard, a->locId, a->textId, v, a->isUnsigned, 0, nullptr,
                       {}, a->isFloat, a->isPointer, a->artificial, a->type);
+      }
       if (isa<PHINode>(inst))
         continue;
       if (inst.isTerminator())
@@ -2179,7 +2188,7 @@ private:
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                std::move(returned), enc.facts});
       if (stack.size() == 1) // the entry function's return ends the program
-        leaks(term, guard, st);
+        leaks(frame, term, guard, st);
     } else if (isa<UnreachableInst>(term)) {
       // Clang ends a block with unreachable after a call that never returns:
       // the path ends there. Anywhere else it is __builtin_unreachable,
@@ -2293,6 +2302,13 @@ private:
         return guard;
       if (name.starts_with("llvm.lifetime")) {
         auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+        if (a && opts.property == Property::ValidMemSafety) {
+          Term p = enc.value(a);
+          bool start = name.starts_with("llvm.lifetime.start");
+          for (auto &[local, live] : frame.leakLocals)
+            live = t.ite(t.land(guard, t.eq(mem.object(p), mem.object(local))),
+                         t.boolean(start), live);
+        }
         if (!accessChecked() || !a || !mortal(*a))
           return guard;
         bool start = name.starts_with("llvm.lifetime.start");
@@ -2713,7 +2729,7 @@ private:
       // A failed assert ends the program, which valid-memcleanup checks as
       // ESBMC does.
       if (isAssertFail(name, c.arg_size()))
-        leaks(c, guard, st, true);
+        leaks(frame, c, guard, st, true);
       // Under --multi-property the path goes on past the failure, as ESBMC's does.
       return opts.multiProperty ? guard : t.boolean(false);
     }
@@ -2752,7 +2768,7 @@ private:
     // abort ends the program too, and valid-memcleanup checks it as SV-COMP
     // and ESBMC do.
     if (name == "abort" || name == "exit" || name == "_Exit") {
-      leaks(c, guard, st, name == "abort");
+      leaks(frame, c, guard, st, name == "abort");
       return t.boolean(false);
     }
     // A struct result stays unsupported: the bodyless functions returning
@@ -3105,6 +3121,7 @@ private:
       passed.push_back(shadows.lookup(arg));
     SmallVector<Term, 4> locals;
     const DataLayout &dl = mem.layout();
+    SmallVector<Term, 4> leakLocals;
     for (Argument &arg : callee.args()) {
       unsigned i = arg.getArgNo();
       Term val = actuals[i];
@@ -3120,6 +3137,8 @@ private:
         mem.copy(st, copy, val, size);
         if (accessChecked() && provenanceCaptured(&arg))
           locals.push_back(copy);
+        if (opts.property == Property::ValidMemSafety)
+          leakLocals.push_back(copy);
         val = copy;
       }
       enc.bind(&arg, val);
@@ -3137,7 +3156,8 @@ private:
     context.mem = st;
     if (t.isFalse(guard))
       return leave(Frame(), context, st);
-    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context), std::move(locals)};
+    pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context), std::move(locals),
+                              std::move(leakLocals)};
     return {};
   }
 
@@ -3451,13 +3471,13 @@ private:
   // the frames' locals and registers do too. An abnormal end (abort, a failed
   // assert) counts only for valid-memcleanup, as ESBMC's SV-COMP wrapper
   // passes --no-abnormal-memory-leak for valid-memsafety.
-  void leaks(const Instruction &inst, Term guard, const memory::State &st,
+  void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     Term lost;
     if (opts.property == Property::ValidMemCleanup)
       lost = mem.leaked(st);
     else if (opts.property == Property::ValidMemSafety && !abnormal)
-      lost = untracked(inst, st);
+      lost = untracked(frame, inst, st);
     else
       return;
     Term violated = t.land(guard, lost);
@@ -3477,15 +3497,31 @@ private:
   // function entered twice (recursion) has its values elsewhere, and a
   // value with pointers inside an aggregate is not read: then nothing is
   // checked.
-  Term untracked(const Instruction &inst, const memory::State &st) {
+  Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st) {
     if (!isa<CallBase>(inst))
-      return mem.untracked(st, false, {});
+      return mem.untracked(st, {}, {});
     std::vector<Term> roots;
+    SmallVector<Term, 8> stackRoots;
+    auto addLocals = [&](const Frame &f) {
+      for (auto [p, live] : f.leakLocals)
+        stackRoots.push_back(t.ite(live, p, mem.null()));
+    };
+    addLocals(frame);
+    for (const Caller &caller : callStack)
+      addLocals(caller.frame);
+    for (const VarArgs &va : varArgs) {
+      stackRoots.push_back(va.stack);
+      if (va.regs)
+        stackRoots.push_back(va.regs);
+    }
     SmallPtrSet<const Function *, 8> seen;
     for (size_t k = 0; k < stack.size(); ++k) {
       const Function *f = stack[k];
       if (!seen.insert(f).second)
         return t.boolean(false);
+      const Frame &active = k + 1 == stack.size() ? frame : callStack[k].frame;
+      for (const auto &[variable, p] : active.namedRoots)
+        roots.push_back(p);
       // Where f stopped, and the blocks reachable from there.
       SmallVector<const Instruction *, 2> at;
       if (k + 1 == stack.size())
@@ -3515,10 +3551,13 @@ private:
         });
       };
       SmallPtrSet<const Value *, 16> named;
+      const auto &precise = preciseRootVariables(*f);
       for (const Instruction &i : instructions(*f))
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
-          for (Value *v : d.location_ops())
-            named.insert(v);
+          if (auto r = ir::debugRootRecord(d);
+              r && (!precise.lookup(r->variable) || active.coarseRoots.contains(r->variable)))
+            for (Value *v : d.location_ops())
+              named.insert(v);
       auto add = [&](const Value &v) {
         if (!v.getType()->isPointerTy())
           return !hasPointer(v.getType());
@@ -3533,7 +3572,38 @@ private:
         if (!add(i))
           return t.boolean(false);
     }
-    return mem.untracked(st, true, roots);
+    return mem.untracked(st, roots, stackRoots);
+  }
+
+  const DenseMap<ir::DebugRootVariable, bool> &preciseRootVariables(const Function &f) {
+    auto [it, inserted] = rootVariables.try_emplace(&f);
+    if (inserted) {
+      const DominatorTree &dt = info(*const_cast<Function *>(&f)).dt;
+      for (const Instruction &i : instructions(f))
+        for (const DbgRecord &d : i.getDbgRecordRange())
+          if (auto r = ir::debugRootRecord(d)) {
+            bool &precise = it->second.try_emplace(r->variable, true).first->second;
+            precise &= r->value != nullptr;
+            // A non-dominating debug value may still have a binding from an
+            // earlier loop iteration. It cannot retire a current root.
+            if (auto *def = dyn_cast_or_null<Instruction>(r->value))
+              precise &= def != &i && dt.dominates(def, &i);
+          }
+    }
+    return it->second;
+  }
+
+  void updateNamedRoot(Frame &frame, const DbgRecord &d, Term guard) {
+    auto r = ir::debugRootRecord(d);
+    if (!r || !r->value || !preciseRootVariables(*d.getFunction()).lookup(r->variable))
+      return;
+    Term p = traceValue(r->value);
+    if (!p) {
+      frame.coarseRoots.insert(r->variable);
+      return;
+    }
+    Term &held = frame.namedRoots[r->variable];
+    held = t.ite(guard, p, held ? held : mem.null());
   }
 
   static bool hasPointer(Type *ty) {
@@ -3642,6 +3712,8 @@ private:
     if (opts.uninitCheck)
       mem.markUninitialised(st, p);
     enc.bind(&a, p);
+    if (opts.property == Property::ValidMemSafety)
+      frame.leakLocals.push_back({p, t.boolean(true)});
     if (accessChecked() && mortal(a))
       frame.locals.push_back(p);
   }
@@ -4239,6 +4311,7 @@ private:
   DenseMap<const Value *, std::optional<NamedObject>> namedObjects;
   DenseMap<std::pair<const DILocation *, const Function *>, uint32_t> locIds;
   DenseMap<const DbgRecord *, std::optional<CachedDbgAssign>> dbgAssigns;
+  DenseMap<const Function *, DenseMap<ir::DebugRootVariable, bool>> rootVariables;
   DenseMap<const CondBrInst *, std::optional<CachedBranchSite>> branchSites;
   DenseMap<const CallBase *, CachedNondetSite> nondetSites;
   SmallVector<Function *, 8> stack;
