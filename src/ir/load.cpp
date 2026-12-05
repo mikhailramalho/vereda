@@ -1719,6 +1719,98 @@ static std::string inlineInstructions(StringRef s, unsigned &bits) {
   return out;
 }
 
+// LOCK applies to the next instruction in the text section, including when
+// labels or metadata sections separate the prefix from that instruction.
+// Check the memory operand itself; a memory clobber cannot legalize LOCK.
+static bool invalidLock(CallInst *c, InlineAsm *ia) {
+  SmallVector<Type *, 8> memory;
+  unsigned arg = 0;
+  for (const auto &constraint : ia->ParseConstraints()) {
+    if (constraint.Type == InlineAsm::isClobber)
+      continue;
+    bool indirect = constraint.isIndirect;
+    memory.push_back(indirect ? c->getParamElementType(arg) : nullptr);
+    if (indirect || constraint.Type == InlineAsm::isInput)
+      ++arg;
+  }
+  bool away = false, pending = false;
+  SmallVector<StringRef, 8> statements;
+  SplitString(ia->getAsmString(), statements, "\n;");
+  for (StringRef statement : statements) {
+    SmallVector<StringRef, 8> words;
+    SplitString(statement, words, " \t");
+    ArrayRef<StringRef> w(words);
+    while (!w.empty() && w.front().ends_with(":"))
+      w = w.drop_front();
+    if (w.empty())
+      continue;
+    if (w.front() == ".section" || w.front() == ".pushsection") {
+      away = true;
+      continue;
+    }
+    if (w.front() == ".previous" || w.front() == ".popsection" || w.front() == ".text") {
+      away = false;
+      continue;
+    }
+    if (away)
+      continue;
+    while (!w.empty() && (w.front() == "lock" || w.front().ends_with(":"))) {
+      if (w.front() == "lock") {
+        if (pending)
+          return true;
+        pending = true;
+      }
+      w = w.drop_front();
+    }
+    if (w.empty() || !pending)
+      continue;
+    pending = false;
+    unsigned bits;
+    std::string normalized = inlineInstructions(join(w, " "), bits);
+    StringRef code(normalized);
+    auto [mn, operands] = code.split(' ');
+    SmallVector<StringRef, 3> refs;
+    operands.split(refs, ',');
+    auto mem = [&](StringRef ref) -> Type * {
+      ref.consume_front("%gs:");
+      unsigned index;
+      if (!ref.consume_front("$") || ref.getAsInteger(10, index) || index >= memory.size())
+        return nullptr;
+      Type *ty = memory[index];
+      if (!ty || !ty->isIntegerTy() ||
+          !is_contained({8u, 16u, 32u, 64u}, ty->getIntegerBitWidth()))
+        return nullptr;
+      if (mn.starts_with("bt"))
+        return (!bits || bits == 32 || bits == 64) && ty->getIntegerBitWidth() >= 32 ? ty : nullptr;
+      return !bits || bits == ty->getIntegerBitWidth() ? ty : nullptr;
+    };
+    bool legal = false;
+    if (is_contained({"inc", "dec"}, mn))
+      legal = refs.size() == 1 && mem(refs[0]);
+    else if (is_contained({"add", "sub", "xadd", "cmpxchg", "bts", "btr", "btc"}, mn))
+      legal = refs.size() == 2 && !mem(refs[0]) && mem(refs[1]);
+    else if (mn == "xchg")
+      legal = refs.size() == 2 && bool(mem(refs[0])) != bool(mem(refs[1]));
+    if (!legal)
+      return true;
+  }
+  return pending;
+}
+
+static constexpr StringLiteral unsupportedLockRegistry = "vereda.unsupported.lock";
+
+bool isUnsupportedLockMarker(const Function &f) {
+  auto *registry = f.getParent()->getNamedMetadata(unsupportedLockRegistry);
+  if (!registry)
+    return false;
+  for (const MDNode *entry : registry->operands())
+    if (entry->getNumOperands() == 1)
+      if (auto *value = dyn_cast_or_null<ValueAsMetadata>(entry->getOperand(0)))
+        if (value->getValue() == &f)
+          return true;
+  return false;
+}
+
 // Kernel atomics and bit operations (asm/atomic.h, bitops.h, cmpxchg.h) as
 // written there, with each operand's constraint as "=v" (a register output),
 // "v" (a register or constant input), "=*m" and "*m" (memory), or a digit
@@ -1865,6 +1957,10 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
 // the kernel may patch in at boot, or in Intel syntax is none of these. The walker handles
 // the rest.
 static void lowerInlineAsm(Module &m) {
+  // Input metadata never grants ownership of an arbitrary user function.
+  if (auto *registry = m.getNamedMetadata(unsupportedLockRegistry))
+    m.eraseNamedMetadata(registry);
+  Function *unsupportedLock = nullptr;
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> asms;
   for (Function &f : m)
@@ -1875,6 +1971,18 @@ static void lowerInlineAsm(Module &m) {
           asms.push_back(c);
   for (CallInst *c : asms) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
+    if (invalidLock(c, ia)) {
+      if (!unsupportedLock) {
+        unsupportedLock = Function::Create(FunctionType::get(Type::getVoidTy(m.getContext()), false),
+                                           GlobalValue::ExternalLinkage,
+                                           "__vereda_unsupported_lock", m);
+        m.getOrInsertNamedMetadata(unsupportedLockRegistry)
+            ->addOperand(MDNode::get(m.getContext(), ValueAsMetadata::get(unsupportedLock)));
+      }
+      auto *marker = IRBuilder<>(c).CreateCall(unsupportedLock);
+      marker->setDebugLoc(c->getDebugLoc());
+      continue;
+    }
     unsigned bits;
     std::string code = inlineInstructions(ia->getAsmString(), bits);
     SmallVector<StringRef, 4> operands;
