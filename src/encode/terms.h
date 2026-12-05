@@ -416,6 +416,9 @@ private:
   // Whether c (1) or its negation (-1) is a conjunct of g, found going up
   // g's left spine of ands for a bounded number of steps; 0 when neither is.
   int conjunct(const Ref &g, const Ref &c) const;
+  // conjunct, also settling a c of a and b, or its negation, by its two
+  // operands: a folded branch condition need not be a single literal.
+  int settles(const Ref &g, const Ref &c) const;
   // Whether c is not x or x is not c (nx is x's node).
 bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // f pushed through an ite with constant branches, so that it folds on

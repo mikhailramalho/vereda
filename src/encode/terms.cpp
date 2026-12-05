@@ -1576,9 +1576,15 @@ Ref Terms::land(const Ref &a, const Ref &b) {
       if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
       if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
+    // A join's guard: an arm c contradicts drops out, (x or y) and c being
+    // y and c, so the guard is again the arm's spine the folds look up.
+    if (na && na->op == Op::Or) {
+      if (settles(na->a, rhs) < 0) { lhs = na->b; continue; }
+      if (settles(na->b, rhs) < 0) { lhs = na->a; continue; }
+    }
     // A condition the guard already has: g and c is g, and g and not c is
     // false, which prunes the edge while it is walked.
-    if (int k = conjunct(lhs, rhs))
+    if (int k = settles(lhs, rhs))
       return k > 0 ? lhs : boolean(false);
     return make({Op::And, lhs, rhs});
   }
@@ -1692,6 +1698,23 @@ int Terms::conjunct(const Ref &g, const Ref &c) const {
     e = n->a.id();
   }
   return 0;
+}
+
+int Terms::settles(const Ref &g, const Ref &c) const {
+  if (int k = conjunct(g, c))
+    return k;
+  const Node *n = node(c);
+  int sign = 1;
+  if (n && n->op == Op::Not) {
+    n = node(n->a);
+    sign = -1;
+  }
+  if (!n || n->op != Op::And)
+    return 0;
+  int ka = conjunct(g, n->a), kb = conjunct(g, n->b);
+  if (ka < 0 || kb < 0)
+    return -sign;
+  return ka > 0 && kb > 0 ? sign : 0;
 }
 
 Ref Terms::lxor(const Ref &a, const Ref &b) {
