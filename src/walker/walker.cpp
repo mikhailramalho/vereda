@@ -4,7 +4,6 @@
 #include "analysis/loops.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
-#include "ir/load.h"
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
