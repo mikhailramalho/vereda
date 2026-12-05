@@ -49,7 +49,10 @@ loop:
                   ["--k-step=0"], ["--incremental-bmc", "--unwind=1"],
                   ["--no-incremental-bmc"], ["--data-race-check"]):
         run(source, *common, *flags, code=6)
-    run(source, *common, "--witness=" + str(root / "witness.yml"))
+    witness = root / "witness.yml"
+    run(source, *common, "--witness=" + str(witness), code=0, proved=True)
+    assert not witness.exists(), "TRUE must not write a violation witness"
+    run(source, *common, "--witness=-", code=0, proved=True)
     for flags, name in ((["--dump-ir-only"], "ir.ll"),
                         (["--dump-ir-too"], "ir.ll"),
                         (["--dump-smt-only"], "formula.smt2"),

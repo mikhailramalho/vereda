@@ -40,11 +40,15 @@ explicit stride guard documents an invariant, not a reachable benchmark
 correction. Tests also allow unusual preferred alignment that retains byte
 stride.
 
-The driver validates options before the shortcut. Dump, witness and explicit
-uninitialized-check requests retain the ordinary output path. Solver
+The driver validates options before the shortcut. Dump and explicit
+uninitialized-check requests retain the ordinary output path. A witness request
+does not disable a TRUE proof: successful verification writes no violation
+witness. The boundary regression checks both a file path and standard output.
+Solver
 availability uses the factory's CAMADA_HAVE feature macros without constructing
 a solver, preserving unavailable-backend errors. Existing
-termination/no-overflow shortcuts are unchanged.
+termination/no-overflow shortcuts use the same successful-result printer.
+The library-name table is constructed once per proof, rather than per call.
 
 ## Original revision and corrected premise
 

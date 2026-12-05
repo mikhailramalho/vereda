@@ -270,6 +270,12 @@ static int unknown(const Twine &reason) {
   return 2;
 }
 
+static void successful() {
+  WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
+  outs() << "\n";
+  svcomp("TRUE");
+}
+
 // Ends the run with code once its output is written, without freeing the
 // solver, the terms or the module: that took about 2 s after a large walk,
 // for memory the process is about to give back
@@ -704,9 +710,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                                   : "FALSE_OVERFLOW");
     return finish(1);
   }
-  WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
-  outs() << "\n";
-  svcomp("TRUE");
+  successful();
   return finish(0);
 }
 
@@ -837,9 +841,7 @@ static int run(int argc, char **argv) {
     if (unbounded.empty()) {
       results();
       outs() << "\nSCEV bounds every loop and no function recurses\n\n";
-      WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
-      outs() << "\n";
-      svcomp("TRUE");
+      successful();
       return finish(0);
     }
     // The walk may still unwind every loop within its bound.
@@ -849,9 +851,7 @@ static int run(int argc, char **argv) {
   if (property == Property::NoOverflow && !hasOverflowChecks(**module)) {
     results();
     outs() << "\nNo overflow check is left after IR preparation\n\n";
-    WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
-    outs() << "\n";
-    svcomp("TRUE");
+    successful();
     return finish(0);
   }
 
@@ -868,19 +868,18 @@ static int run(int argc, char **argv) {
   // Explicit global or per-loop bounds select plain BMC by default.
   if (!incrementalBMC.getNumOccurrences())
     incrementalBMC = !noIncrementalBMC && !unwind.getNumOccurrences() && loopBounds.empty();
-  // Diagnostic and witness requests use the walk's existing output path.
+  // Diagnostic dumps use the walk's existing output path. A TRUE result
+  // writes no violation witness, so requesting one does not disable proof.
   // Validate bound options before invoking this property-specific shortcut.
   auto memoryProof = [&] {
     if ((property != Property::ValidMemSafety && property != Property::ValidMemCleanup) ||
         dumpIRToo || dumpSMTOnly || dumpSMTToo || !dumpDir.empty() ||
-        !witnessFile.empty() || ubUninitCheck || !vereda::solver::available(solverKind) ||
+        ubUninitCheck || !vereda::solver::available(solverKind) ||
         !vereda::analysis::provesMemorySafety(*fn))
       return false;
     results();
     outs() << "\nMemory safety follows from unescaped fixed stack objects\n\n";
-    WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
-    outs() << "\n";
-    svcomp("TRUE");
+    successful();
     return true;
   };
   if (!incrementalBMC) {

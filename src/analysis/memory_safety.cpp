@@ -35,7 +35,7 @@ uint64_t extent(const AllocaInst &a, const DataLayout &dl) {
       a.getParent() != &a.getFunction()->getEntryBlock())
     return 0;
   unsigned bits = dl.getPointerSizeInBits();
-  if ((bits != 32 && bits != 64) || dl.isNonIntegralPointerType(a.getType()))
+  if (bits != 32 && bits != 64)
     return 0;
   Type *t = a.getAllocatedType();
   uint64_t bytes = 0;
@@ -60,7 +60,8 @@ bool access(Value *base, Type *value, Align alignment, Function &fn,
          alignment <= a->getAlign();
 }
 
-bool call(CallBase &c, const DataLayout &dl, SmallVectorImpl<Function *> &todo) {
+bool call(CallBase &c, const DataLayout &dl, const TargetLibraryInfoImpl &tli,
+          SmallVectorImpl<Function *> &todo) {
   auto *f = c.getCalledFunction();
   if (!isa<CallInst>(c) || !f || c.hasOperandBundles() ||
       c.getFunctionType() != f->getFunctionType() ||
@@ -96,7 +97,6 @@ bool call(CallBase &c, const DataLayout &dl, SmallVectorImpl<Function *> &todo) 
     return !c.mayReadOrWriteMemory() && !c.mayHaveSideEffects();
   // Some library names have walker semantics even when given a body. Do not
   // turn a redefinition of free, for example, into an ordinary scalar call.
-  TargetLibraryInfoImpl tli(c.getModule()->getTargetTriple());
   LibFunc lib;
   if (tli.getLibFunc(name, lib) || f->isDeclaration())
     return false;
@@ -111,6 +111,7 @@ bool provesMemorySafety(Function &entry) {
       m.getNamedGlobal("llvm.global_ctors") || m.getNamedGlobal("llvm.global_dtors"))
     return false;
   const DataLayout &dl = m.getDataLayout();
+  const TargetLibraryInfoImpl tli(m.getTargetTriple());
   SmallVector<Function *> todo{&entry};
   SmallPtrSet<Function *, 16> seen;
   while (!todo.empty()) {
@@ -132,7 +133,7 @@ bool provesMemorySafety(Function &entry) {
                                    s->getAlign(), f, dl))
           return false;
       } else if (auto *c = dyn_cast<CallBase>(&i)) {
-        if (!call(*c, dl, todo))
+        if (!call(*c, dl, tli, todo))
           return false;
       } else {
         // Only ordinary scalar computation and explicit CFG edges. This also
