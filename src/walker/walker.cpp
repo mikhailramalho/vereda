@@ -107,6 +107,7 @@ struct Frame {
   SmallVector<Return, 2> returns;
   // The iteration being walked of each loop being unrolled.
   DenseMap<const Loop *, unsigned> iteration;
+  DenseMap<const Loop *, bool> cutAfterHeader; // whether this header owns its checkpoint
 };
 
 // A conversion of a scanf format (C17 7.21.6.2), as glibc reads it: S and
@@ -1110,6 +1111,40 @@ private:
   // reverse post-order with each inner loop collapsed to its header.
   // With after, finish the region following an already-walked inner loop.
   void region(Frame &frame, FunctionInfo &fi, Loop *l, BasicBlock *after = nullptr) {
+    if (l && after == l->getHeader()) {
+      auto cut = frame.cutAfterHeader.find(l);
+      if (cut != frame.cutAfterHeader.end()) {
+        bool ownsCheckpoint = cut->second;
+        if (ownsCheckpoint)
+          enc.markHeaderEvaluated();
+        frame.cutAfterHeader.erase(cut);
+        frame.iteration.erase(l);
+        auto in = frame.arrivals.find(testedBody(l));
+        if (in != frame.arrivals.end()) {
+          Term reached = anyGuard(in->second);
+          if (!t.isFalse(reached)) {
+            unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
+            boundUnwinding(fi, l);
+          }
+          frame.arrivals.erase(in);
+        }
+        // A header that exits leaves no truncated prefix to resume. Keep
+        // its live effects, but let later loops save their own checkpoint.
+        // An earlier/outer stop belongs to somebody else and must remain;
+        // a callee cut during this header still needs this prefix too. Any
+        // open unwind claim conservatively keeps it without another query.
+        // Active recursive binding marks refer to the checkpoint's journals,
+        // so those journals must live until the recursive frames return.
+        if (ownsCheckpoint && enc.canDiscardCheckpoint() &&
+            none_of(checks, [&](const checks::Check &check) {
+              return check.isUnwinding() && !t.isFalse(check.violated);
+            })) {
+          enc.discardCheckpoint();
+          stopped.reset();
+        }
+        return;
+      }
+    }
     auto it = fi.regionBlocks.find(l);
     if (it == fi.regionBlocks.end())
       return;
@@ -1234,6 +1269,51 @@ private:
     return be;
   }
 
+  // Keep the SCEV maximum on either form of the loop cut, so incremental
+  // scheduling can grow exponentially rather than trying every bound.
+  void boundUnwinding(FunctionInfo &fi, Loop *l) {
+    if (auto c = claims.find({l, nullptr}); c != claims.end())
+      if (auto *n = dyn_cast<SCEVConstant>(
+              loopsFor(fi, *l->getHeader()->getParent()).scev().getConstantMaxBackedgeTakenCount(l)))
+        checks[c->second].unwindsAt = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
+  }
+
+  // An exiting header with a distinct in-loop successor. The incremental
+  // cut can move to that edge after executing the whole header, including
+  // any body prefix before its exit branch. A self-loop has no separate
+  // continuation to cut without executing the next header again.
+  static BasicBlock *testedBody(Loop *l) {
+    auto *br = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
+    if (!br || l->contains(br->getSuccessor(0)) == l->contains(br->getSuccessor(1)))
+      return nullptr;
+    BasicBlock *body = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 0 : 1);
+    if (body == l->getHeader())
+      return nullptr;
+    // Keep pure header tests on the existing solver-query schedule. Advancing
+    // them can replace an easy SAT unwinding query with a hard UNSAT program
+    // query. Stateful tests need their effects before taking an exit instead.
+    // A check marker adds a property, not a program effect: strcmp's header
+    // must not turn stateful just because pointer checks are on.
+    for (Instruction &inst : *l->getHeader()) {
+      if (isa<PHINode>(inst) || inst.isTerminator())
+        continue;
+      if (auto *call = dyn_cast<CallBase>(&inst)) {
+        Function *callee = call->getCalledFunction();
+        if (marksOnly(call) || isa<DbgInfoIntrinsic>(call) ||
+            (callee && callee->getName().starts_with("__vereda_check_")) ||
+            (callee && (callee->getIntrinsicID() == Intrinsic::assume ||
+                        callee->getIntrinsicID() == Intrinsic::prefetch)))
+          continue;
+      }
+      if (inst.mayHaveSideEffects())
+        return body;
+      for (User *u : inst.users())
+        if (auto *phi = dyn_cast<PHINode>(u); phi && l->contains(phi->getParent()))
+          return body;
+    }
+    return nullptr;
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (header == iterated) {
@@ -1296,6 +1376,24 @@ private:
         if (unwind && i >= unwind) {
           if (iterateRest(frame, fi, l, i))
             return;
+          if (incremental && testedBody(l)) {
+            // Save the state before the header: a deeper bound replays it
+            // from the same memory and bindings. At this bound its exit paths
+            // and effects remain, but region() cuts its in-loop successor.
+            // The marker stays in the frame across a suspended header call.
+            bool checkpointed = canCheckpoint(reached);
+            if (checkpointed)
+              checkpoint(frame, l, i);
+            else if (!stopped && !t.isFalse(reached))
+              truncatedInner = true;
+            frame.iteration[l] = i;
+            frame.cutAfterHeader[l] = checkpointed;
+            block(frame, *header);
+            if (pendingCall || (stopped && stopped->immediate))
+              return;
+            region(frame, fi, l, header);
+            return;
+          }
           size_t beforeChecks = checks.size(), beforeTrace = trace.size();
           bool checkpointable = canCheckpoint(reached);
           bool immediateCheckpoint = checkpointable && stack.size() == 1 &&
@@ -1313,10 +1411,7 @@ private:
           // Even when the loop has symbolic early exits, a constant SCEV max
           // backedge-taken count bounds how far incremental BMC needs to grow
           // k, allowing exponential doubling instead of stepping linearly.
-          if (auto c = claims.find({l, nullptr}); c != claims.end())
-            if (auto *n = dyn_cast<SCEVConstant>(
-                    loopsFor(fi, *header->getParent()).scev().getConstantMaxBackedgeTakenCount(l)))
-              checks[c->second].unwindsAt = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
+          boundUnwinding(fi, l);
           // Fast path: nothing after this prefix is reachable yet.
           if (immediateCheckpoint && checks.size() == beforeChecks + 1) {
             Stopped cp;

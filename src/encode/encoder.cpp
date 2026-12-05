@@ -117,7 +117,10 @@ SMTSortRef Encoder::sort(Type *ty) {
 }
 
 Term Encoder::fresh(Type *ty, const std::string &name) {
-  std::string id = name + "#" + std::to_string(freshCount++);
+  // A replayed header gets the numbers its first walk did, so it builds the
+  // same terms; anything else gets a new one, never an abandoned suffix's.
+  unsigned n = replayNext < replayEnd ? replayNext++ : freshCount++;
+  std::string id = name + "#" + std::to_string(n);
   // A pointer from outside the program is an address converted to one, so
   // it points to no object the program kept to itself (memory.h, #137).
   if (ty->isPointerTy())
