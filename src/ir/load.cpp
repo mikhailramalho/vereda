@@ -1807,20 +1807,6 @@ static bool invalidLock(CallInst *c, InlineAsm *ia) {
   return pending;
 }
 
-static constexpr StringLiteral unsupportedLockRegistry = "vereda.unsupported.lock";
-
-const Function *unsupportedLockMarker(const Module &m) {
-  auto *registry = m.getNamedMetadata(unsupportedLockRegistry);
-  if (!registry)
-    return nullptr;
-  for (const MDNode *entry : registry->operands())
-    if (entry->getNumOperands() == 1)
-      if (auto *value = dyn_cast_or_null<ValueAsMetadata>(entry->getOperand(0)))
-        if (auto *f = dyn_cast<Function>(value->getValue()))
-          return f;
-  return nullptr;
-}
-
 // Kernel atomics and bit operations (asm/atomic.h, bitops.h, cmpxchg.h) as
 // written there, with each operand's constraint as "=v" (a register output),
 // "v" (a register or constant input), "=*m" and "*m" (memory), or a digit
@@ -1980,10 +1966,6 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
 // the kernel may patch in at boot, or in Intel syntax is none of these. The walker handles
 // the rest.
 static void lowerInlineAsm(Module &m) {
-  // Input metadata never grants ownership of an arbitrary user function.
-  if (auto *registry = m.getNamedMetadata(unsupportedLockRegistry))
-    m.eraseNamedMetadata(registry);
-  Function *unsupportedLock = nullptr;
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> asms;
   for (Function &f : m)
@@ -1995,14 +1977,9 @@ static void lowerInlineAsm(Module &m) {
   for (CallInst *c : asms) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
     if (invalidLock(c, ia)) {
-      if (!unsupportedLock) {
-        unsupportedLock = Function::Create(FunctionType::get(Type::getVoidTy(m.getContext()), false),
-                                           GlobalValue::ExternalLinkage,
-                                           "__vereda_unsupported_lock", m);
-        m.getOrInsertNamedMetadata(unsupportedLockRegistry)
-            ->addOperand(MDNode::get(m.getContext(), ValueAsMetadata::get(unsupportedLock)));
-      }
-      auto *marker = IRBuilder<>(c).CreateCall(unsupportedLock);
+      auto unsupported = m.getOrInsertFunction(
+          "__vereda_unsupported_lock", FunctionType::get(Type::getVoidTy(m.getContext()), false));
+      auto *marker = IRBuilder<>(c).CreateCall(unsupported);
       marker->setDebugLoc(c->getDebugLoc());
       continue;
     }

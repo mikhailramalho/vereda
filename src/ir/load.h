@@ -48,9 +48,6 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    bool pointerRelationCheck = false,
                                                    bool multiProperty = false);
 
-// The loader-owned unsupported LOCK marker, or null after it was pruned.
-const llvm::Function *unsupportedLockMarker(const llvm::Module &m);
-
 // Whether the loader runs code g names, outside the entry's calls: a
 // constructor or destructor list, a global placed in one of their sections,
 // or an ifunc, whose resolver runs.

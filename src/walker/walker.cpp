@@ -200,8 +200,7 @@ public:
   Walk(const Module &m, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
        checks::Checks &checks, Trace &trace, bool incremental = false)
       : opts(opts), enc(enc), mem(mem), t(enc.terms()), s(enc.solver()), checks(checks),
-        trace(trace), tlii(m.getTargetTriple()), incremental(incremental),
-        unsupportedLock(ir::unsupportedLockMarker(m)) {
+        trace(trace), tlii(m.getTargetTriple()), incremental(incremental) {
     // A summary writes the whole array at once, which another thread could
     // see half written.
     const Function *create = m.getFunction("pthread_create");
@@ -2510,8 +2509,9 @@ private:
                 "pclose of a stream popen did not open", "");
       return t.boolean(false);
     }
-    if (callee == unsupportedLock)
-      throw Unsupported("invalid or unsupported inline asm LOCK prefix");
+    if (name == "__vereda_unsupported_lock")
+      throw Unsupported("invalid or unsupported inline asm LOCK prefix at " +
+                        ir::location(c).display());
     if (name == "__vereda_input_unsupported")
       throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
@@ -4274,7 +4274,6 @@ private:
   Trace &trace;
   TargetLibraryInfoImpl tlii;
   bool incremental;
-  const Function *unsupportedLock;
   struct Stopped {
     Frame frame;
     Loop *loop = nullptr;
