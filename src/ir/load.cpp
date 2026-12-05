@@ -1776,7 +1776,7 @@ static bool noReturn(Instruction *next) {
 // a per-cpu read still gives any value.
 static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, StringRef ops,
                                 unsigned bits) {
-  bool perCpu = code.find("%gs:") != std::string::npos;
+  bool perCpu = code == "mov $1,%gs:$0";
   for (size_t i; (i = code.find("%gs:")) != std::string::npos;)
     code.erase(i, 4);
   const KernelAtomic *k = find_if(
