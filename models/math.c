@@ -993,6 +993,12 @@ float expm1f(float x) {
   return r >= -1 ? r : -1;
 }
 
+// Keep caller-mode conversion separate from nearest-rounded approximations.
+static __attribute__((noinline)) float logf_result(double value) {
+#pragma STDC FENV_ACCESS ON
+  return value;
+}
+
 float logf(float x) {
   if (x != x)
     return x + x;
@@ -1002,7 +1008,7 @@ float logf(float x) {
     return -__builtin_inff();
   if (x == __builtin_inff())
     return x;
-  return log_d(x);
+  return logf_result(log_d(x));
 }
 
 float log1pf(float x) {
