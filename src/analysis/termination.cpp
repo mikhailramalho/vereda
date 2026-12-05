@@ -29,7 +29,7 @@ struct Prover {
   DenseMap<const Function *, bool> visited{}; // false while on the call stack
   Termination result{};
   bool countLoops = true;
-  bool verifierAssumptions = false;
+  MDNode *verifierOrigin = nullptr;
 
   void visit(Function &entry);
   static void boundInclusive(Loop &l, const DominatorTree &dt);
@@ -86,6 +86,82 @@ static bool verifierAssume(const CallBase &call) {
          !call.hasOperandBundles();
 }
 
+// The proof copy may optimize only total integer operations. LLVM's UB
+// reasoning about a load/store, division or poison could otherwise remove an
+// infinite path, even if an inferred assume no longer survives the passes.
+static bool totalIntegerSSA(const Function &f) {
+  if (!f.getReturnType()->isVoidTy() && !f.getReturnType()->isIntegerTy())
+    return false;
+  for (const Argument &arg : f.args())
+    if (!arg.getType()->isIntegerTy())
+      return false;
+  for (const Instruction &inst : instructions(f)) {
+    if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
+      return false;
+    for (const Value *operand : inst.operands())
+      if (!isa<Instruction, Argument, ConstantInt, BasicBlock, Function>(operand))
+        return false;
+    switch (inst.getOpcode()) {
+    case Instruction::PHI: case Instruction::Add: case Instruction::Sub:
+    case Instruction::Mul: case Instruction::And: case Instruction::Or:
+    case Instruction::Xor: case Instruction::Select:
+    case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
+    case Instruction::CondBr: case Instruction::UncondBr: case Instruction::Ret:
+      break;
+    case Instruction::ICmp:
+      if (!inst.getOperand(0)->getType()->isIntegerTy())
+        return false;
+      break;
+    case Instruction::Shl: case Instruction::LShr: case Instruction::AShr: {
+      auto *count = dyn_cast<ConstantInt>(inst.getOperand(1));
+      if (!count || count->getValue().uge(inst.getOperand(0)->getType()->getIntegerBitWidth()))
+        return false;
+      break;
+    }
+    case Instruction::Call: {
+      auto &call = cast<CallInst>(inst);
+      const Function *callee = call.getCalledFunction();
+      bool nondet = callee && callee->isDeclaration() &&
+                    callee->getName().starts_with("__VERIFIER_nondet_") &&
+                    call.arg_empty() && call.getType()->isIntegerTy() &&
+                    !callee->isVarArg() && callee->arg_empty() &&
+                    callee->getFunctionType() == call.getFunctionType() &&
+                    call.getCallingConv() == CallingConv::C &&
+                    callee->getCallingConv() == CallingConv::C &&
+                    !call.hasOperandBundles();
+      if (call.isTailCall() || (!verifierAssume(call) && !nondet))
+        return false;
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
+// The walker uses bitvectors rather than LLVM poison promises. Weaken only
+// the copy, preserving debug locations and our unforgeable origin token.
+static void weakenCopy(Function &f, MDNode *origin = nullptr) {
+  f.setAttributes(AttributeList{});
+  for (Instruction &inst : instructions(f)) {
+    inst.dropPoisonGeneratingFlags();
+    if (auto *call = dyn_cast<CallBase>(&inst)) {
+      call->setAttributes(AttributeList{});
+      if (Function *callee = call->getCalledFunction())
+        callee->setAttributes(callee->isIntrinsic()
+                                 ? Intrinsic::getAttributes(f.getContext(), callee->getIntrinsicID())
+                                 : AttributeList{});
+    }
+    SmallVector<std::pair<unsigned, MDNode *>, 4> metadata;
+    inst.getAllMetadataOtherThanDebugLoc(metadata);
+    for (auto [kind, node] : metadata)
+      if (!origin || kind != f.getContext().getMDKindID("vereda.verifier.assume") ||
+          node != origin)
+        inst.setMetadata(kind, nullptr);
+  }
+}
+
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   auto *callee = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
   std::string at = " at " + ir::location(c).display();
@@ -95,12 +171,11 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   // The walker refuses both, so it cannot vouch for them either.
   if (isa<InvokeInst>(c) || (!c.getCalledFunction() && !callee->isDeclaration()))
     return note(result.unseen, "invoke or call with a mismatched signature" + at);
-  if (callee->getName() == "__VERIFIER_assume" && !verifierAssume(c))
-    return note(result.unseen, "unsupported verifier assumption" + at);
   if (jumps(callee->getName()))
     return note(result.unseen, "non-local jump" + at);
   // SCEV would take the condition as known, which C leaves undefined when false.
-  if (callee->getIntrinsicID() == Intrinsic::assume && !verifierAssumptions)
+  if (callee->getIntrinsicID() == Intrinsic::assume &&
+      (!verifierOrigin || c.getMetadata("vereda.verifier.assume") != verifierOrigin))
     return note(result.unbounded, "__builtin_assume" + at);
   if (!callee->isDeclaration()) {
     callees.push_back(callee);
@@ -230,7 +305,9 @@ Termination termination(Function &entry) {
       return call && verifierAssume(*call);
     });
   });
-  if (!hasAssumptions) {
+  if (!hasAssumptions || any_of(p.visited, [](const auto &item) {
+        return !totalIntegerSSA(*item.first);
+      })) {
     p.visited.clear();
     p.countLoops = true;
     p.visit(entry);
@@ -238,16 +315,24 @@ Termination termination(Function &entry) {
     return p.result;
   }
   auto copy = CloneModule(m);
+  // Existing declarations must not lend caller-written UB promises to an
+  // intrinsic inserted by our builder or by the optimization passes.
+  for (Function &f : *copy)
+    if (f.isIntrinsic())
+      f.setAttributes(Intrinsic::getAttributes(f.getContext(), f.getIntrinsicID()));
+  MDNode *origin = MDNode::getDistinct(copy->getContext(), {});
   for (const auto &item : p.visited) {
     Function *f = copy->getFunction(item.first->getName());
+    weakenCopy(*f);
     for (auto it = inst_begin(f), end = inst_end(f); it != end;) {
       Instruction &inst = *it++;
       auto *call = dyn_cast<CallInst>(&inst);
       if (!call || !verifierAssume(*call))
         continue;
       IRBuilder<> builder(call);
-      builder.CreateAssumption(builder.CreateICmpNE(
+      auto *assumption = builder.CreateAssumption(builder.CreateICmpNE(
           call->getArgOperand(0), builder.getInt32(0)));
+      assumption->setMetadata("vereda.verifier.assume", origin);
       call->eraseFromParent();
     }
   }
@@ -267,19 +352,21 @@ Termination termination(Function &entry) {
     FunctionPassManager passes;
     passes.addPass(SimplifyCFGPass());
     passes.addPass(InstCombinePass());
-    for (Function &f : *copy)
-      if (!f.isDeclaration())
-        passes.run(f, fam);
+    for (const auto &item : p.visited) {
+      Function *f = copy->getFunction(item.first->getName());
+      passes.run(*f, fam);
+      weakenCopy(*f, origin);
+    }
   }
   p.visited.clear();
   p.countLoops = true;
-  p.verifierAssumptions = true;
+  p.verifierOrigin = origin;
   p.visit(*copy->getFunction(entry.getName()));
   if (!p.result.unbounded.empty()) {
     // Keep the existing fallback's inclusive-bound rewrites and diagnostics.
     p.visited.clear();
     p.result = {};
-    p.verifierAssumptions = false;
+    p.verifierOrigin = nullptr;
     p.visit(entry);
   }
   Prover::note(p.result.unbounded, p.result.unseen);

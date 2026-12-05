@@ -12,6 +12,8 @@
 #include <string>
 
 static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
+  static unsigned index = 0;
+  ++index;
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic error;
   auto module = llvm::parseAssemblyString(ir, error, ctx);
@@ -22,6 +24,8 @@ static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
   auto result = vereda::analysis::termination(*module->getFunction("main"));
   module->print(b, nullptr);
   assert(before == after);
+  if (result.unbounded.empty() != proven)
+    llvm::errs() << "case " << index << ": " << result.unbounded << "\n";
   assert(result.unbounded.empty() == proven);
   assert(result.unseen.empty() == !unseen);
 }
@@ -31,10 +35,11 @@ int main() {
     declare void @__VERIFIER_assume(i32)
     declare void @llvm.assume(i1)
     define void @main() {
-      call void @llvm.assume(i1 false)
+      call void @llvm.assume(i1 false), !vereda.verifier.assume !0
       call void @__VERIFIER_assume(i32 0)
       ret void
-    })",
+    }
+    !0 = distinct !{})",
         false);
   check(R"(
     declare void @__VERIFIER_assume(i32)
@@ -59,15 +64,13 @@ int main() {
     define void @main() {
       call void @__VERIFIER_assume(i32 0) ["deopt"(i32 7)]
       ret void
-    })",
-        false, true);
+    })", true);
   check(R"(
     declare void @__VERIFIER_assume(i64)
     define void @main() {
       call void @__VERIFIER_assume(i64 0)
       ret void
-    })",
-        false, true);
+    })", true);
   check(R"(
     declare void @__VERIFIER_assume(i32)
     define void @main(ptr %callee) {
@@ -96,6 +99,80 @@ int main() {
       ret void
     })",
         true);
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    define void @main(i32 %n) {
+    entry:
+      %small = icmp ule i32 %n, 100
+      %arg = zext i1 %small to i32
+      call void @__VERIFIER_assume(i32 %arg)
+      %odd = and i32 %n, 1
+      %c = icmp ne i32 %odd, 0
+      br i1 %c, label %bad, label %pre
+    bad:
+      store i32 0, ptr null
+      br label %pre
+    pre:
+      br label %loop
+    loop:
+      %i = phi i32 [0, %pre], [%next, %loop]
+      %next = add i32 %i, 2
+      %more = icmp ne i32 %next, %n
+      br i1 %more, label %loop, label %exit
+    exit:
+      ret void
+    })", false);
+  for (llvm::StringRef value : {"poison", "undef"}) {
+    std::string ir = R"(
+      declare void @__VERIFIER_assume(i32)
+      define void @main(i32 %n) {
+      entry:
+        call void @__VERIFIER_assume(i32 )" + value.str() + R"()
+        br label %loop
+      loop:
+        %i = phi i32 [0, %entry], [%next, %loop]
+        %next = add i32 %i, 2
+        %more = icmp ne i32 %next, %n
+        br i1 %more, label %loop, label %exit
+      exit:
+        ret void
+      })";
+    check(ir, false);
+  }
+  check(R"(
+    declare void @__VERIFIER_assume(i32)
+    define void @main(i32 %n) {
+    entry:
+      %bad = shl i32 1, 32
+      call void @__VERIFIER_assume(i32 %bad)
+      br label %loop
+    loop:
+      %i = phi i32 [0, %entry], [%next, %loop]
+      %next = add i32 %i, 2
+      %more = icmp ne i32 %next, %n
+      br i1 %more, label %loop, label %exit
+    exit:
+      ret void
+    })", false);
+
+  check(R"(
+    declare void @llvm.assume(i1) noreturn
+    declare void @__VERIFIER_assume(i32)
+    define void @main(i32 %n) {
+    entry:
+      %small = icmp ule i32 %n, 100
+      %arg = zext i1 %small to i32
+      call void @__VERIFIER_assume(i32 %arg)
+      br label %loop
+    loop:
+      %i = phi i32 [0, %entry], [%next, %loop]
+      %next = add i32 %i, 2
+      %more = icmp ne i32 %next, %n
+      br i1 %more, label %loop, label %exit
+    exit:
+      ret void
+    })", false);
+
   // Refusal does not skip the original walk's guarded <= to < rewrite.
   {
     llvm::LLVMContext ctx;
