@@ -150,7 +150,8 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
       call->setAttributes(AttributeList{});
       if (Function *callee = call->getCalledFunction())
         callee->setAttributes(callee->isIntrinsic()
-                                 ? Intrinsic::getAttributes(f.getContext(), callee->getIntrinsicID())
+                                 ? Intrinsic::getAttributes(f.getContext(), callee->getIntrinsicID(),
+                                                            callee->getFunctionType())
                                  : AttributeList{});
     }
     SmallVector<std::pair<unsigned, MDNode *>, 4> metadata;
@@ -319,7 +320,7 @@ Termination termination(Function &entry) {
   // intrinsic inserted by our builder or by the optimization passes.
   for (Function &f : *copy)
     if (f.isIntrinsic())
-      f.setAttributes(Intrinsic::getAttributes(f.getContext(), f.getIntrinsicID()));
+      f.setAttributes(Intrinsic::getAttributes(f.getContext(), f.getIntrinsicID(), f.getFunctionType()));
   MDNode *origin = MDNode::getDistinct(copy->getContext(), {});
   for (const auto &item : p.visited) {
     Function *f = copy->getFunction(item.first->getName());

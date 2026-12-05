@@ -41,3 +41,8 @@ They do not validate this revised proof gate or change its correctness
 requirements. Remaining timing attribution is tracked by #894.
 
 Follow-up issues: #894.
+
+CI exposed an LLVM API mismatch in the canonical-attribute calls:
+Intrinsic::getAttributes requires the function type as its third argument.
+Both call sites now pass that type explicitly. The restored SDK rebuild
+and focused termination checks validate this compilation correction.
