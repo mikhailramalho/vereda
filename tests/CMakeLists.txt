@@ -10,6 +10,14 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_test(NAME vereda/static_memory_safety
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/static_memory_safety.py"
+            $<TARGET_FILE:vereda>)
+  set_tests_properties(vereda/static_memory_safety PROPERTIES LABELS vereda TIMEOUT 120)
+  add_executable(vereda-memory-safety memory_safety.cpp)
+  target_link_libraries(vereda-memory-safety PRIVATE libvereda)
+  add_test(NAME vereda/memory_safety COMMAND vereda-memory-safety)
+  set_tests_properties(vereda/memory_safety PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/fnptr_check_policy
            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/fnptr_check_policy.py"
                    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>

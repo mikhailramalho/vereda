@@ -9,6 +9,9 @@
 
 namespace vereda::solver {
 
+// Whether this build provides the requested backend, without creating it.
+bool available(camada::SolverKind kind);
+
 // Bitwuzla, Z3 or CVC5, subject to what camada was built with. With
 // incremental set, Bitwuzla uses bv-cnf-scope=permanent for assumption reuse.
 llvm::Expected<camada::SMTSolverRef> create(camada::SolverKind kind, bool incremental = false);
