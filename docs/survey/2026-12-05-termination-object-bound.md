@@ -37,3 +37,5 @@ All 104 gains expect TRUE (termination-15 30, array-memsafety 21,
 termination-memory-alloca 20, termination-dietlibc 16,
 termination-crafted-lit 6, loops 5, others 6). No task expected FALSE became
 TRUE.
+
+Follow-up issues: #965, #966.
