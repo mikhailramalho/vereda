@@ -2738,6 +2738,11 @@ private:
                               c.getType()->getIntegerBitWidth(), false));
       return guard;
     }
+    if (name == "__vereda_c_locale") { // for buffered wide output conversions
+      unsigned bits = c.getType()->getIntegerBitWidth();
+      enc.bind(&c, t.ite(cLocale(*c.getModule(), st), t.bv(1, bits), t.bv(0, bits)));
+      return guard;
+    }
     if (name == "__vereda_uninitialised") // keeps LLVM from folding reads of the local
       return guard;
     if (name == "__vereda_library_held") { // for the stdio models: an open stream
@@ -2833,17 +2838,23 @@ private:
     return guard;
   }
 
+  // The same locale state serves bodyless and buffered output models.
+  Term cLocale(const Module &m, memory::State &st) {
+    Term known = t.boolean(!localeUnknown);
+    if (const GlobalVariable *g = m.getNamedGlobal("__vereda_c_ctype"))
+      known = t.land(known, t.lnot(t.eq(mem.load(st, mem.global(g), g->getValueType()),
+                                      t.bv(0, 32))));
+    return known;
+  }
+
   // Whether a wide conversion can reach the next printf conversion. Known
   // C-locale characters are exact; unresolved input, precision or suffixes
   // keep both outcomes. This models only output failure, not string bounds.
   Term widePrinted(CallBase &c, Value *a, bool string, Term precision,
                    const std::string &tag, memory::State &st) {
     auto unknown = [&] { return enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".wide_ok"); };
-    Term cLocale = t.boolean(!localeUnknown);
-    if (const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_c_ctype"))
-      cLocale = t.land(cLocale, t.lnot(t.eq(mem.load(st, mem.global(g), g->getValueType()),
-                                            t.bv(0, 32))));
-    // A C-locale wchar outside ASCII must fail. A locale change may permit
+    Term cLocale = this->cLocale(*c.getModule(), st);
+    // A C-locale wchar outside ASCII and the tag block must fail. A locale may permit
     // it, but can also have failed or selected an incompatible encoding.
     auto nonAscii = [&] {
       return t.isTrue(cLocale) ? t.boolean(false) : t.land(t.lnot(cLocale), unknown());
