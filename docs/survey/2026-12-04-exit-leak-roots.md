@@ -56,6 +56,12 @@ invocation-specific future-use roots is tracked separately in #931.
 
 ## Validation
 
+Review revision: per-frame stack and named-root tracking is now enabled only
+when valid-memsafety is selected and the prepared module may call exit or
+_Exit. Main's return never uses those roots. The redundant direct-API
+exit_roots unit has been removed; the source and IR regressions below remain.
+The active-stack fixture's comment describes its actual pointer-check mode.
+
 The focused set has 71 passing CTest configurations, including 35 new
 source/IR configurations and one unit test with 13 direct walker API
 cases. It covers exit versus return in both data models, repeated and

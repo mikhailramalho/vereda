@@ -208,6 +208,12 @@ public:
     // see half written.
     const Function *create = m.getFunction("pthread_create");
     threads = create && !create->use_empty();
+    // Only exit keeps active frames as leak roots. Returning from main drops
+    // them, so programs without an exit call need no per-frame root tracking.
+    if (opts.property == Property::ValidMemSafety)
+      for (StringRef name : {"exit", "_Exit"})
+        if (const Function *f = m.getFunction(name); f && !f->use_empty())
+          trackExitRoots = true;
   }
 
   void entry(Function &f) {
@@ -2065,7 +2071,7 @@ private:
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
       for (const DbgRecord &rec : inst.getDbgRecordRange()) {
-        if (opts.property == Property::ValidMemSafety)
+        if (trackExitRoots)
           updateNamedRoot(frame, rec, guard);
         if (const CachedDbgAssign *a = cachedDbgAssign(rec))
           if (Term v = traceValue(a->value))
@@ -2342,7 +2348,7 @@ private:
         return guard;
       if (name.starts_with("llvm.lifetime")) {
         auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
-        if (a && opts.property == Property::ValidMemSafety) {
+        if (a && trackExitRoots) {
           Term p = enc.value(a);
           bool start = name.starts_with("llvm.lifetime.start");
           for (auto &[local, live] : frame.leakLocals)
@@ -3215,7 +3221,7 @@ private:
         mem.copy(st, copy, val, size);
         if (accessChecked() && provenanceCaptured(&arg))
           locals.push_back(copy);
-        if (opts.property == Property::ValidMemSafety)
+        if (trackExitRoots)
           leakLocals.push_back(copy);
         val = copy;
       }
@@ -3566,15 +3572,12 @@ private:
               checks::Property::MemoryLeak);
   }
 
-  // Memory::untracked where the program ends at inst. At a call (exit), the
-  // pointers the active frames hold in registers are roots, as ESBMC's
-  // source-level locals are: the values bound to their arguments and
-  // instructions that a source variable names (a debug record) or that the
-  // frame still uses after where it stopped, at inst or at its call to the
-  // next frame. A temporary used no more holds nothing (#764). A frame of a
-  // function entered twice (recursion) has its values elsewhere, and a
-  // value with pointers inside an aggregate is not read: then nothing is
-  // checked.
+  // At exit, only active frames contribute stack contents and register roots.
+  // Whole-pointer debug updates retain each source variable's current value;
+  // unsupported debug records use the conservative function-wide fallback.
+  // SSA values used after the suspended instruction remain roots independently.
+  // Main's return has no active-frame roots. Recursive frames or pointer-valued
+  // aggregates that cannot be recovered conservatively suppress the check.
   Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st) {
     if (!isa<CallBase>(inst))
       return mem.untracked(st, {}, {});
@@ -3790,7 +3793,7 @@ private:
     if (opts.uninitCheck)
       mem.markUninitialised(st, p);
     enc.bind(&a, p);
-    if (opts.property == Property::ValidMemSafety)
+    if (trackExitRoots)
       frame.leakLocals.push_back({p, t.boolean(true)});
     if (accessChecked() && mortal(a))
       frame.locals.push_back(p);
@@ -4374,6 +4377,7 @@ private:
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
+  bool trackExitRoots = false;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
   DenseMap<const Value *, unsigned> owns;       // ownsArrays, per alloca and global
   DenseMap<const AllocaInst *, bool> mortals;   // mortal, per alloca
