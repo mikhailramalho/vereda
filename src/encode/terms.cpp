@@ -1576,9 +1576,15 @@ Ref Terms::land(const Ref &a, const Ref &b) {
       if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
       if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
+    // A join's guard: an arm c contradicts drops out, (x or y) and c being
+    // y and c, so the guard is again the arm's spine the folds look up.
+    if (na && na->op == Op::Or) {
+      if (settles(na->a, rhs) < 0) { lhs = na->b; continue; }
+      if (settles(na->b, rhs) < 0) { lhs = na->a; continue; }
+    }
     // A condition the guard already has: g and c is g, and g and not c is
     // false, which prunes the edge while it is walked.
-    if (int k = conjunct(lhs, rhs))
+    if (int k = settles(lhs, rhs))
       return k > 0 ? lhs : boolean(false);
     return make({Op::And, lhs, rhs});
   }
@@ -1692,6 +1698,23 @@ int Terms::conjunct(const Ref &g, const Ref &c) const {
     e = n->a.id();
   }
   return 0;
+}
+
+int Terms::settles(const Ref &g, const Ref &c) const {
+  if (int k = conjunct(g, c))
+    return k;
+  const Node *n = node(c);
+  int sign = 1;
+  if (n && n->op == Op::Not) {
+    n = node(n->a);
+    sign = -1;
+  }
+  if (!n || n->op != Op::And)
+    return 0;
+  int ka = conjunct(g, n->a), kb = conjunct(g, n->b);
+  if (ka < 0 || kb < 0)
+    return -sign;
+  return ka > 0 && kb > 0 ? sign : 0;
 }
 
 Ref Terms::lxor(const Ref &a, const Ref &b) {
@@ -2611,6 +2634,14 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   case Op::UAddO:
   case Op::USubO:
   case Op::UMulO: { // no overflow when the result's extremes fit
+    // Unsigned borrow is exactly a < b. Reuse the current path's Boolean
+    // facts without resetting this decision's shared work budget.
+    if (n->op == Op::USubO && truth) {
+      if (int d = decided(ult(n->a, n->b), known, truth, depth + 1); d >= 0)
+        return d;
+      if (int d = decided(ule(n->b, n->a), known, truth, depth + 1); d >= 0)
+        return !d;
+    }
     using U = unsigned __int128;
     std::optional<Range> x = rangeOf(n->a, known), y = x ? rangeOf(n->b, known) : std::nullopt;
     if (!x || !y)
@@ -2933,6 +2964,9 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = sext(p, hi);
     break;
   case Op::Select: { // past the stores at indices b never equals
+    // The index folds too, or a pointer used both here and elsewhere in e
+    // reaches the formula twice, folded and not.
+    b = go(b);
     Ref arr = a, i, v, at;
     while (budget && stored(arr, at, i, v)) {
       --budget;
@@ -2946,7 +2980,7 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         break;
       arr = at;
     }
-    if (r == x && arr != a)
+    if (r == x && (arr != a || b != n->b))
       r = select(arr, b);
     break;
   }

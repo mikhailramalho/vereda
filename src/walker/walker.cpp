@@ -98,6 +98,7 @@ struct Return {
 };
 
 struct Frame {
+  Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
   DenseMap<const BasicBlock *, SmallVector<Arrival, 2>> arrivals;
   SmallVector<Return, 2> returns;
@@ -638,11 +639,44 @@ private:
   }
 
   bool provenanceCaptured(const Value *v) {
+    struct Tracker : CaptureTracker {
+      bool capturedProvenance = false;
+      SmallVector<const Value *, 8> work;
+      SmallPtrSet<const Use *, 32> seen;
+      void tooManyUses() override { capturedProvenance = true; }
+      bool shouldExplore(const Use *u) override {
+        if (capturedProvenance || !seen.insert(u).second)
+          return false;
+        if (seen.size() > MaxCaptureUses) {
+          tooManyUses();
+          return false;
+        }
+        return true;
+      }
+      Action captured(const Use *u, UseCaptureInfo ci) override {
+        if (capturedProvenance)
+          return Stop;
+        auto *ce = dyn_cast<ConstantExpr>(u->getUser());
+        if (ce && ce->getType()->isPointerTy() &&
+            (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
+             ce->getOpcode() == Instruction::AddrSpaceCast)) {
+          // LLVM conservatively captures constant expressions. As in exposed,
+          // follow pointer-preserving expressions to their actual uses instead.
+          work.push_back(ce);
+          return ContinueIgnoringReturn;
+        }
+        capturedProvenance = capturesAnyProvenance(ci.UseCC);
+        return capturedProvenance ? Stop : Continue;
+      }
+    };
     auto [it, inserted] = capturedProvenance.try_emplace(v, true);
-    if (inserted)
-      it->second = capturesAnything(
-          PointerMayBeCaptured(v, CaptureComponents::Provenance, capturesAnything, MaxCaptureUses)
-              .WithRet);
+    if (inserted) {
+      Tracker tracker;
+      tracker.work.push_back(v);
+      while (!tracker.work.empty() && !tracker.capturedProvenance)
+        PointerMayBeCaptured(tracker.work.pop_back_val(), &tracker, MaxCaptureUses);
+      it->second = tracker.capturedProvenance;
+    }
     return it->second;
   }
 
@@ -655,7 +689,13 @@ private:
   // elements (elementBits), or 0 for none.
   unsigned ownsArrays(const Value *v, const DataLayout &dl) {
     auto [it, inserted] = owns.try_emplace(v, 0);
-    if (!inserted || provenanceCaptured(v))
+    if (!inserted)
+      return it->second;
+    // Keep storage eligibility stable: more precise capture tracking for
+    // holdsNoPointers does not by itself make private arrays profitable.
+    if (capturesAnything(
+            PointerMayBeCaptured(v, CaptureComponents::Provenance, capturesAnything, MaxCaptureUses)
+                .WithRet))
       return it->second;
     SmallVector<const Value *, 8> work{v};
     SmallPtrSet<const Value *, 8> seen;
@@ -2315,6 +2355,24 @@ private:
       if (name == "llvm.trap") // __builtin_trap: an abnormal end, not an error, as in ESBMC
         return t.boolean(false);
       switch (callee->getIntrinsicID()) {
+      case Intrinsic::returnaddress: {
+        auto *level = dyn_cast<ConstantInt>(c.getArgOperand(0));
+        if (!level)
+          throw Unsupported("llvm.returnaddress with a nonconstant depth");
+        // LLVM permits zero when the address cannot be identified and calls
+        // nonzero depths unreliable. Keep only level zero stable in this
+        // activation; higher depths conservatively get a fresh value.
+        auto fresh = [&] {
+          return enc.fresh(IntegerType::get(c.getContext(), mem.pointerBits()), tag());
+        };
+        if (level->isZero() && !frame.returnAddress)
+          frame.returnAddress = fresh();
+        Term address = level->isZero() ? frame.returnAddress : fresh();
+        // Use the ordinary outside-address abstraction: exposed data aliases
+        // remain possible, with no code-layout or nonnull assumption.
+        enc.bind(&c, mem.fromAddress(address));
+        return guard;
+      }
       case Intrinsic::vastart: vaStart(c, st); return guard;
       case Intrinsic::vacopy: // a va_list holds no pointer into itself
         mem.copy(st, enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1)),
@@ -2647,6 +2705,26 @@ private:
         return guard;
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
+    }
+    // An element count whose byte extent cannot fit any addressable object.
+    // This is an access bound, not unsigned arithmetic overflow. Like the
+    // bulk-memory length checks, recording it does not restrict later paths.
+    if (name == "__vereda_check_memory_extent") {
+      auto *kind = c.arg_size() == 2 ? dyn_cast<ConstantInt>(c.getArgOperand(1)) : nullptr;
+      if (!kind || kind->getValue().ugt(1))
+        throw Unsupported("invalid memory extent check selector");
+      if (accessChecked()) {
+        Term fits = enc.isTrue(c.getArgOperand(0));
+        bool padding = kind->isOne();
+        Term violated = t.land(guard, t.lnot(fits));
+        if (!t.isFalse(violated))
+          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+                    padding ? "dereference failure: memset length exceeds object bounds"
+                            : "dereference failure: memcpy length exceeds object bounds",
+                    "", nullptr, padding ? checks::Property::MemsetBounds
+                                         : checks::Property::MemcpyBounds);
+      }
+      return guard;
     }
     // A load whose value was unused (ir's checkUnusedLoads): its checks,
     // for the number of bytes the second argument says.

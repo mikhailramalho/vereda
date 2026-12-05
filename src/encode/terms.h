@@ -299,9 +299,9 @@ public:
   // settles there is its constant, an ite whose condition it settles is
   // that side, and a read past a store whose index the read's is never
   // equal to (or always is) reads below it (or the value stored), through
-  // not, and, or, ite, concat, extract and extensions, over at most a
-  // budget of nodes. Equal to e only where known's bounds hold, so it is
-  // never cached here; e itself when nothing folds.
+  // not, and, or, ite, concat, extract, extensions and a select's index,
+  // over at most a budget of nodes. Equal to e only where known's bounds
+  // hold, so it is never cached here; e itself when nothing folds.
   Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {});
   // e where cond holds (or fails, when !holds), as assuming rebuilds it
   // under the bounds narrow finds in cond; e itself inside an assuming walk,
@@ -416,6 +416,9 @@ private:
   // Whether c (1) or its negation (-1) is a conjunct of g, found going up
   // g's left spine of ands for a bounded number of steps; 0 when neither is.
   int conjunct(const Ref &g, const Ref &c) const;
+  // conjunct, also settling a c of a and b, or its negation, by its two
+  // operands: a folded branch condition need not be a single literal.
+  int settles(const Ref &g, const Ref &c) const;
   // Whether c is not x or x is not c (nx is x's node).
 bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // f pushed through an ite with constant branches, so that it folds on
