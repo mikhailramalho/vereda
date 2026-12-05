@@ -1776,6 +1776,7 @@ static bool noReturn(Instruction *next) {
 // a per-cpu read still gives any value.
 static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, StringRef ops,
                                 unsigned bits) {
+  bool perCpu = code == "mov $1,%gs:$0";
   for (size_t i; (i = code.find("%gs:")) != std::string::npos;)
     code.erase(i, 4);
   const KernelAtomic *k = find_if(
@@ -1787,16 +1788,28 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
   Type *ty = c->getType(), *t = c->getParamElementType(0);
   Type *flagTy = k->flag == 'z' || k->flag == 'c' ? c->getParamElementType(1) : nullptr;
   Value *v = k->value < 0 ? nullptr : c->getArgOperand(k->value);
+  // CIL promotes the bool constants to i32. With "qi" a fitting constant
+  // is an immediate byte; a wide register without a byte modifier is not.
+  auto *immediate = dyn_cast_or_null<ConstantInt>(v);
+  StringRef original = cast<InlineAsm>(c->getCalledOperand())->getAsmString().ltrim();
+  bool byteOpcode = original.starts_with("movb ") || original.starts_with("movb\t");
+  bool truncate = perCpu && byteOpcode && mn == "mov" && bits == 8 && t &&
+                  t->isIntegerTy(8) &&
+                  ops == "=*m,qi,*m" && immediate && immediate->getBitWidth() == 32 &&
+                  (immediate->getValue().isIntN(8) ||
+                   immediate->getValue().isSignedIntN(8));
   if (!t || (flagTy && !flagTy->isIntegerTy(8)) || (k->flag == 's' && !ty->isIntegerTy()) ||
       (k->flag == 'o' && ty != t) ||
       // A constant offset is a register unless it fits "I" (0 to 31), and an
       // immediate one counts modulo the operand size, so only 32 or 64 bits.
       (bit ? !v->getType()->isIntegerTy() || !ops.contains(",Ir,") || (bits && bits < 32)
            : !(t->isIntegerTy() || (mn == "xchg" && t->isPointerTy())) ||
-                 (v && v->getType() != t) ||
+                 (v && v->getType() != t && !truncate) ||
                  (bits && bits != c->getDataLayout().getTypeSizeInBits(t))))
     return nullptr;
   IRBuilder<> b(c);
+  if (truncate)
+    v = b.CreateTrunc(v, t);
   auto order = AtomicOrdering::SequentiallyConsistent;
   Value *flag = nullptr;
   if (bit) { // the bit at offset v, signed, from the operand's start
@@ -1911,14 +1924,30 @@ static void lowerInlineAsm(Module &m) {
       b.CreateStore(c->getArgOperand(0), c->getArgOperand(1), /*isVolatile=*/true);
       r = PoisonValue::get(ty);
     } else if (code == "cmpxchg $2,$1" && shape == "=v,=*m,v,0,*m" &&
-               StringRef(ops).starts_with("={ax},") && ty == c->getParamElementType(0) &&
-               ty->isIntegerTy() && sized(ty) && c->getArgOperand(1)->getType() == ty &&
-               c->getArgOperand(2)->getType() == ty) {
-      auto order = AtomicOrdering::SequentiallyConsistent;
-      r = b.CreateExtractValue(b.CreateAtomicCmpXchg(c->getArgOperand(0), c->getArgOperand(2),
-                                                     c->getArgOperand(1), MaybeAlign(), order,
-                                                     order),
-                               0);
+               StringRef(ops).starts_with("={ax},") &&
+               c->getArgOperand(1)->getType() == ty && c->getArgOperand(2)->getType() == ty) {
+      Type *memoryTy = c->getParamElementType(0);
+      bool integer = ty->isIntegerTy() && memoryTy == ty && sized(ty);
+      bool pointer = false;
+      Type *addressTy = c->getArgOperand(0)->getType();
+      if (ty->isPointerTy() && ty->getPointerAddressSpace() == 0 &&
+          addressTy->isPointerTy() && addressTy->getPointerAddressSpace() == 0) {
+        unsigned width = m.getDataLayout().getPointerTypeSizeInBits(ty);
+        // CIL describes the pointer slot as an integer word. Keep the values
+        // pointer-typed so cmpxchg preserves their provenance and old value.
+        // Keep operand spellings unmodified: modifiers can change a register
+        // width or the way the memory operand is printed.
+        pointer = bits == width && ops == "={ax},=*m,r,0,*m" && memoryTy &&
+                  (memoryTy == ty || memoryTy->isIntegerTy(width)) &&
+                  !ia->getAsmString().contains("${");
+      }
+      if (integer || pointer) {
+        auto order = AtomicOrdering::SequentiallyConsistent;
+        r = b.CreateExtractValue(b.CreateAtomicCmpXchg(c->getArgOperand(0), c->getArgOperand(2),
+                                                       c->getArgOperand(1), MaybeAlign(), order,
+                                                       order),
+                                 0);
+      }
     } else if (code == "mov $1,$0" && shape == "=v,*m" && c->getParamElementType(0)) {
       b.CreateLoad(c->getParamElementType(0), c->getArgOperand(0), /*isVolatile=*/true);
       c->setCalledOperand(InlineAsm::get(ia->getFunctionType(), ia->getAsmString(), ops,
