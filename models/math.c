@@ -1040,6 +1040,13 @@ static double logfLogc(unsigned i) {
                : (i & 1 ? -0x1.2bef0a7c06ddbp-2 : -0x1.57bf7808caadep-2);
 }
 
+// Keep approximation arithmetic nearest-rounded; only the result conversion
+// follows the caller's rounding mode. Isolate the constrained conversion.
+static __attribute__((noinline)) float logf_result(double value) {
+#pragma STDC FENV_ACCESS ON
+  return value;
+}
+
 float logf(float x) {
   if (x != x)
     return x + x;
@@ -1067,7 +1074,7 @@ float logf(float x) {
   double r2 = r * r;
   double y = 0x1.5575b0be00b6ap-2 * r - 0x1.ffffef20a4123p-2;
   y = -0x1.00ea348b88334p-2 * r2 + y;
-  return y * r2 + (y0 + r);
+  return logf_result(y * r2 + (y0 + r));
 }
 
 float log1pf(float x) {

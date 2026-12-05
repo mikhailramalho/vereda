@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory() as directory:
         peaks = re.findall(r"^\[INFO\] Peak memory: (\d+) MB$", output, re.M)
         assert len(peaks) == 1 and int(peaks[0]) > 0, output
         assert run.numbers(output)[2] == int(peaks[0]), output
+        assert len(re.findall(r"^\[INFO\] Total time: \d+\.\d{3}s$", output, re.M)) == 1, output
         if flags:
             assert "Walk time:" not in output and "Solving time:" not in output, output
         if verdict:
@@ -37,6 +38,7 @@ with tempfile.TemporaryDirectory() as directory:
                                 stderr=subprocess.PIPE, timeout=30)
         assert result.returncode == 0, result.stderr
         assert "Peak memory:" not in result.stdout, result.stdout
+        assert "Total time:" not in result.stdout, result.stdout
         if flag == "--dump-ir-only":
             parsed = subprocess.run([clang, "-x", "ir", "-c", "-o",
                                      str(Path(directory) / "main.o"), "-"],
