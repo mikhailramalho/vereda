@@ -98,6 +98,7 @@ struct Return {
 };
 
 struct Frame {
+  Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
   DenseMap<const BasicBlock *, SmallVector<Arrival, 2>> arrivals;
   SmallVector<Return, 2> returns;
@@ -2315,6 +2316,24 @@ private:
       if (name == "llvm.trap") // __builtin_trap: an abnormal end, not an error, as in ESBMC
         return t.boolean(false);
       switch (callee->getIntrinsicID()) {
+      case Intrinsic::returnaddress: {
+        auto *level = dyn_cast<ConstantInt>(c.getArgOperand(0));
+        if (!level)
+          throw Unsupported("llvm.returnaddress with a nonconstant depth");
+        // LLVM permits zero when the address cannot be identified and calls
+        // nonzero depths unreliable. Keep only level zero stable in this
+        // activation; higher depths conservatively get a fresh value.
+        auto fresh = [&] {
+          return enc.fresh(IntegerType::get(c.getContext(), mem.pointerBits()), tag());
+        };
+        if (level->isZero() && !frame.returnAddress)
+          frame.returnAddress = fresh();
+        Term address = level->isZero() ? frame.returnAddress : fresh();
+        // Use the ordinary outside-address abstraction: exposed data aliases
+        // remain possible, with no code-layout or nonnull assumption.
+        enc.bind(&c, mem.fromAddress(address));
+        return guard;
+      }
       case Intrinsic::vastart: vaStart(c, st); return guard;
       case Intrinsic::vacopy: // a va_list holds no pointer into itself
         mem.copy(st, enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1)),
