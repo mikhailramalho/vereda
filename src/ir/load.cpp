@@ -1685,7 +1685,7 @@ struct InlineAsmPrinting {
 // is the first instruction's operand size as its suffix or a register
 // modifier (${0:k}) gives it, else 0.
 static std::string inlineInstructions(StringRef s, unsigned &bits,
-                                      InlineAsmPrinting &printing) {
+                                      InlineAsmPrinting *printing = nullptr) {
   static const Regex modifier("\\$\\{([0-9]+):([a-zA-Z]+)\\}");
   std::string out;
   bool away = false;
@@ -1697,8 +1697,8 @@ static std::string inlineInstructions(StringRef s, unsigned &bits,
     SplitString(stmt, words, " \t");
     ArrayRef<StringRef> w(words);
     while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) { // labels and prefixes
-      if (!away && w[0] == "lock")
-        printing.locked = true;
+      if (printing && !away && w[0] == "lock")
+        printing->locked = true;
       w = w.drop_front();
     }
     if (w.empty())
@@ -1708,8 +1708,8 @@ static std::string inlineInstructions(StringRef s, unsigned &bits,
     } else if (w[0] == ".previous" || w[0] == ".popsection" || w[0] == ".text") {
       away = false;
     } else if (!away) {
-      if (out.empty())
-        printing.byteMove = w[0] == "movb";
+      if (printing && out.empty())
+        printing->byteMove = w[0] == "movb";
       StringRef mn = w[0];
       size_t size = StringRef("bwlq").find(mn.back());
       if (size != StringRef::npos &&
@@ -1726,7 +1726,8 @@ static std::string inlineInstructions(StringRef s, unsigned &bits,
           StringRef("bwkq").contains(mod[2][0])) // a register of that size, as a suffix says
         bits = 8 << StringRef("bwkq").find(mod[2][0]);
       while (modifier.match(ops, &mod)) {
-        printing.modifiers.emplace_back(mod[1].str(), mod[2].str());
+        if (printing)
+          printing->modifiers.emplace_back(mod[1].str(), mod[2].str());
         ops = modifier.sub("$\\1", ops);
       }
       out += (out.empty() ? "" : " ; ") + mn.str() + (ops.empty() ? "" : " " + ops);
@@ -1906,7 +1907,7 @@ static void lowerInlineAsm(Module &m) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
     unsigned bits;
     InlineAsmPrinting printing;
-    std::string code = inlineInstructions(ia->getAsmString(), bits, printing);
+    std::string code = inlineInstructions(ia->getAsmString(), bits, &printing);
     bool byteRegister = printing.byteMove && !printing.locked &&
                         printing.modifiers.size() == 1 &&
                         printing.modifiers[0].first == "1" &&
