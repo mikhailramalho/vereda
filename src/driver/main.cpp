@@ -276,6 +276,9 @@ static void successful() {
   svcomp("TRUE");
 }
 
+// Started before main, so the total covers the whole run.
+static const vereda::util::Stopwatch runTime;
+
 // Ends the run with code once its output is written, without freeing the
 // solver, the terms or the module: that took about 2 s after a large walk,
 // for memory the process is about to give back
@@ -285,10 +288,11 @@ static void successful() {
 // output failed, for outs()'s destructor to report it.
 static int finish(int code) {
   // Also cover runs that stop before walking. ASan returns through main after
-  // an inner finish(), so emit the total only once. Keep stdout-only dumps
+  // an inner finish(), so emit the totals only once. Keep stdout-only dumps
   // parseable as LLVM IR or SMT-LIB.
   static bool reported = false;
   if (!reported && !((dumpIROnly || dumpSMTOnly) && dumpDir.empty())) {
+    info() << "Total time: " << runTime.elapsed() << "\n";
     info() << "Peak memory: " << vereda::util::peakMemory() << "\n";
     reported = true;
   }
