@@ -1,5 +1,6 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
+#include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -867,6 +868,21 @@ static int run(int argc, char **argv) {
   // Explicit global or per-loop bounds select plain BMC by default.
   if (!incrementalBMC.getNumOccurrences())
     incrementalBMC = !noIncrementalBMC && !unwind.getNumOccurrences() && loopBounds.empty();
+  // Diagnostic and witness requests use the walk's existing output path.
+  // Validate bound options before invoking this property-specific shortcut.
+  auto memoryProof = [&] {
+    if ((property != Property::ValidMemSafety && property != Property::ValidMemCleanup) ||
+        dumpIRToo || dumpSMTOnly || dumpSMTToo || !dumpDir.empty() ||
+        !witnessFile.empty() || ubUninitCheck || !vereda::solver::available(solverKind) ||
+        !vereda::analysis::provesMemorySafety(*fn))
+      return false;
+    results();
+    outs() << "\nMemory safety follows from unescaped fixed stack objects\n\n";
+    WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
+    outs() << "\n";
+    svcomp("TRUE");
+    return true;
+  };
   if (!incrementalBMC) {
     cl::Option *boundFlags[] = {&maxKStep, &unlimitedKSteps, &kStep};
     for (cl::Option *o : boundFlags)
@@ -875,6 +891,8 @@ static int run(int argc, char **argv) {
                << " needs incremental BMC, which --no-incremental-bmc and --unwind turn off\n";
         return ErrorExit;
       }
+    if (memoryProof())
+      return finish(0);
     return bmc(*fn, unwind, witnessInfoPtr, &*module);
   }
   if (!kStep) {
@@ -885,6 +903,8 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
   }
+  if (memoryProof())
+    return finish(0);
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
   if (dumpSMTOnly && unlimitedKSteps)
