@@ -1672,7 +1672,6 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
 // Printing details needed when a register's LLVM width differs from the
 // instruction width. Record modifiers before normalization erases them.
 struct InlineAsmPrinting {
-  bool locked = false;
   SmallVector<std::pair<std::string, std::string>, 2> modifiers;
 };
 
@@ -1695,11 +1694,8 @@ static std::string inlineInstructions(StringRef s, unsigned &bits,
     SmallVector<StringRef, 4> words;
     SplitString(stmt, words, " \t");
     ArrayRef<StringRef> w(words);
-    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) { // labels and prefixes
-      if (printing && !away && w[0] == "lock")
-        printing->locked = true;
+    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) // labels and prefixes
       w = w.drop_front();
-    }
     if (w.empty())
       continue;
     if (w[0] == ".section" || w[0] == ".pushsection") {
@@ -2010,8 +2006,7 @@ static void lowerInlineAsm(Module &m) {
     unsigned bits;
     InlineAsmPrinting printing;
     std::string code = inlineInstructions(ia->getAsmString(), bits, &printing);
-    bool byteRegister = !printing.locked &&
-                        printing.modifiers.size() == 1 &&
+    bool byteRegister = printing.modifiers.size() == 1 &&
                         printing.modifiers[0].first == "1" &&
                         printing.modifiers[0].second == "b";
     SmallVector<StringRef, 4> operands;
