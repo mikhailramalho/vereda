@@ -28,6 +28,7 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci  # noqa: E402 pylint: disable=wrong-import-position
 
+SOLVE = re.compile(r"\[INFO\] Solving time: ([\d.]+)s ")
 WALK = re.compile(r"\[INFO\] Walk time: ([\d.]+)s \((\d+) checks?, (\d+) symbols?")
 # Cumulative time a run must reach before its growth is fitted, and the
 # fewest steps past it: smaller times are the log's millisecond rounding.
@@ -118,8 +119,9 @@ def parse(item):
                 solved = True
                 stage = "solve"
                 cut = None
-                if solves:
-                    solves[-1] = float(line[21:line.index("s ")])
+                m = SOLVE.match(line)
+                if solves and m:  # a run stopped mid-write leaves a cut line
+                    solves[-1] = float(m[1])
             elif line.startswith("[WARNING] no body for function "):
                 # LLVM's .N suffix tells apart copies of one name.
                 bodyless.add(re.sub(r"\.\d+$", "", line[31:].strip()))

@@ -1719,6 +1719,94 @@ static std::string inlineInstructions(StringRef s, unsigned &bits) {
   return out;
 }
 
+// LOCK applies to the next instruction in the text section, including when
+// labels or metadata sections separate the prefix from that instruction.
+// Check the memory operand itself; a memory clobber cannot legalize LOCK.
+static bool invalidLock(CallInst *c, InlineAsm *ia) {
+  SmallVector<Type *, 8> memory;
+  unsigned arg = 0;
+  for (const auto &constraint : ia->ParseConstraints()) {
+    if (constraint.Type == InlineAsm::isClobber)
+      continue;
+    bool indirect = constraint.isIndirect;
+    memory.push_back(indirect ? c->getParamElementType(arg) : nullptr);
+    if (indirect || constraint.Type == InlineAsm::isInput)
+      ++arg;
+  }
+  bool away = false, pending = false;
+  SmallVector<StringRef, 8> statements;
+  SplitString(ia->getAsmString(), statements, "\n;");
+  for (StringRef statement : statements) {
+    SmallVector<StringRef, 8> words;
+    SplitString(statement, words, " \t");
+    ArrayRef<StringRef> w(words);
+    while (!w.empty() && w.front().ends_with(":"))
+      w = w.drop_front();
+    if (w.empty())
+      continue;
+    if (w.front() == ".section" || w.front() == ".pushsection") {
+      away = true;
+      continue;
+    }
+    if (w.front() == ".previous" || w.front() == ".popsection" || w.front() == ".text") {
+      away = false;
+      continue;
+    }
+    if (away)
+      continue;
+    while (!w.empty() && (w.front() == "lock" || w.front().ends_with(":"))) {
+      if (w.front() == "lock") {
+        if (pending)
+          return true;
+        pending = true;
+      }
+      w = w.drop_front();
+    }
+    if (w.empty() || !pending)
+      continue;
+    pending = false;
+    unsigned bits;
+    std::string normalized = inlineInstructions(join(w, " "), bits);
+    StringRef code(normalized);
+    auto [mn, operands] = code.split(' ');
+    SmallVector<StringRef, 3> refs;
+    operands.split(refs, ',');
+    auto mem = [&](StringRef ref) -> Type * {
+      ref.consume_front("%gs:");
+      unsigned index;
+      if (!ref.consume_front("$") || ref.getAsInteger(10, index) || index >= memory.size())
+        return nullptr;
+      Type *ty = memory[index];
+      unsigned width = 0;
+      if (ty && ty->isIntegerTy())
+        width = ty->getIntegerBitWidth();
+      else if (auto *ptr = dyn_cast_or_null<PointerType>(ty);
+               ptr && is_contained({"xchg", "cmpxchg"}, mn)) {
+        const DataLayout &dl = c->getModule()->getDataLayout();
+        if (!dl.isNonIntegralPointerType(ptr))
+          width = dl.getPointerSizeInBits(ptr->getAddressSpace());
+        if (width != 32 && width != 64)
+          return nullptr;
+      }
+      if (!is_contained({8u, 16u, 32u, 64u}, width))
+        return nullptr;
+      if (mn.starts_with("bt"))
+        return (!bits || bits == 32 || bits == 64) && width >= 32 ? ty : nullptr;
+      return !bits || bits == width ? ty : nullptr;
+    };
+    bool legal = false;
+    if (is_contained({"inc", "dec"}, mn))
+      legal = refs.size() == 1 && mem(refs[0]);
+    else if (is_contained({"add", "sub", "xadd", "cmpxchg", "bts", "btr", "btc"}, mn))
+      legal = refs.size() == 2 && !mem(refs[0]) && mem(refs[1]);
+    else if (mn == "xchg")
+      legal = refs.size() == 2 && bool(mem(refs[0])) != bool(mem(refs[1]));
+    if (!legal)
+      return true;
+  }
+  return pending;
+}
+
 // Kernel atomics and bit operations (asm/atomic.h, bitops.h, cmpxchg.h) as
 // written there, with each operand's constraint as "=v" (a register output),
 // "v" (a register or constant input), "=*m" and "*m" (memory), or a digit
@@ -1888,6 +1976,13 @@ static void lowerInlineAsm(Module &m) {
           asms.push_back(c);
   for (CallInst *c : asms) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
+    if (invalidLock(c, ia)) {
+      auto unsupported = m.getOrInsertFunction(
+          "__vereda_unsupported_lock", FunctionType::get(Type::getVoidTy(m.getContext()), false));
+      auto *marker = IRBuilder<>(c).CreateCall(unsupported);
+      marker->setDebugLoc(c->getDebugLoc());
+      continue;
+    }
     unsigned bits;
     std::string code = inlineInstructions(ia->getAsmString(), bits);
     SmallVector<StringRef, 4> operands;
