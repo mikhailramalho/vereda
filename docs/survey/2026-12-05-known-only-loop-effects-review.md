@@ -61,28 +61,72 @@ extended private-callee capture proof and escaping-local rejection, atomic
 copy rejection, copied-initialization rejection and pointer-content
 fallback.
 
-## Completed validation and environment blocker
+## Validation after restoring the toolchain
 
-Both Release builds completed with GCC 15.2, LLVM 23.1.6, camada 0.27 and
-mimalloc 3.7.0 on CPUs 10-19. The final focused group passes all 17 tests,
-including the original Int-only memory/root negatives, both ABI versions
-of the full TRUE regression and the live deep-call test.
+The original focused group passed all 17 tests, including the Int-only
+memory/root negatives, both ABI versions of the full TRUE regression and
+the live deep-call test. The worktree move temporarily removed the LLVM
+prefix; that setup failure did not supply any verification evidence.
 
-Broad validation is not complete. Before the probe builds and broad C
-suite could run, the LLVM 23 symlink and release prefix used by both builds
-disappeared. The diagnostic probe's first unversioned CMake lookup fell
-back to LLVM 21 and failed to compile; no probe result from it is accepted.
-The corrected probe configuration explicitly requires LLVM 23 and fails
-while that installation is absent. The completed product builds and
-focused evidence are preserved. Parent notification also failed twice
-because its local MCP HTTP service was unreachable; a replacement toolchain
-path or restoration was requested.
+After restoration, a fresh rebuild passes the full own suite: 2070 tests
+pass and three existing tests skip, with no failures in 103.28 seconds.
+All 79 active imported loop tests pass. Seven actual corpus transition
+probes construct the expected head transitions using the rebuilt library;
+exact-main probe results are retained alongside them.
 
-Pending checks are the full own suite, active imported loop cases, seven
-actual transition probes, bounded before/after controls for the six
-known-only allocation/lifetime tasks, and a clean paired historical 18
-against integrated main. No new performance or corpus-answer claim is
-made while these checks are pending.
+Six known-only allocation/lifetime tasks were also compared at unwind 3.
+Four pairs report UNKNOWN on both binaries. Two driver pairs exceed the
+30-second wall limit on both sides and remain censored. The first harness
+incorrectly required every run to complete with exit 0 or 2; its assertion
+failure is retained, and normalized paired outcomes are recorded separately.
+No answer or resource claim is inferred from the censored pairs.
+
+The clean paired historical 18 against integrated main completes all 36
+runs, with matching verdicts (ten FAILED and eight SUCCESSFUL per binary),
+no errors or cutoffs, and no repository-margin flags. Aggregate CPU is
+1273.57 seconds on main and 1272.86 seconds on head; this is descriptive,
+not a speedup claim. The largest CPU increase is case 2, 4.09 percent.
+The largest RSS increase is case 18, 26.18 MiB or 5.25 percent. No extra
+reverse matrix was needed for these observations.
+
+Inputs come from /home/mgadelha/tools/sv-benchmarks; all 18 source blobs
+match the historical f3feef51 revision. Actual affinity files verify the
+recorded cores 30-32 for both variants. Product source, verifier and model
+hashes remain unchanged after timing. The original 379-task results remain
+historical and are not reused as a current-main comparison.
+
+The table uses the frozen manifest's IDs. Full source names, exact flags,
+wall times, per-run affinity and raw output are retained under
+build/validation916-review/historical18. CPU is seconds; RSS is MiB.
+
+| ID | Main CPU | Head CPU | Main RSS | Head RSS |
+|---|---:|---:|---:|---:|
+| 1 | 99.88 | 99.03 | 776.98 | 775.45 |
+| 2 | 86.45 | 89.99 | 777.05 | 772.70 |
+| 3 | 100.44 | 99.30 | 770.70 | 762.99 |
+| 4 | 91.93 | 91.45 | 802.39 | 800.09 |
+| 5 | 104.74 | 104.30 | 288.92 | 294.73 |
+| 6 | 102.85 | 100.99 | 309.81 | 305.24 |
+| 7 | 99.89 | 98.85 | 236.11 | 236.63 |
+| 8 | 100.07 | 101.46 | 878.17 | 885.19 |
+| 9 | 1.32 | 1.33 | 138.24 | 138.29 |
+| 10 | 0.85 | 0.87 | 127.10 | 127.68 |
+| 11 | 113.49 | 112.58 | 269.34 | 256.67 |
+| 12 | 7.34 | 7.39 | 167.64 | 165.46 |
+| 13 | 100.60 | 100.50 | 681.04 | 690.12 |
+| 14 | 8.82 | 8.82 | 172.76 | 164.12 |
+| 15 | 82.10 | 81.84 | 325.38 | 326.04 |
+| 16 | 8.13 | 8.05 | 131.79 | 131.11 |
+| 17 | 72.50 | 72.39 | 734.77 | 740.72 |
+| 18 | 92.17 | 93.72 | 498.27 | 524.45 |
+
+An unpublished combination with #944 builds and passes seven targeted
+tests, including both new test registrations, the static-proof driver
+boundary checks, the live deep-call test and both local-array CLI runs.
+The only text conflict is tests/CMakeLists.txt; retaining both independent
+registration blocks resolves it. The resolved file and hash are retained
+in build/validation916-review/integration944-resolution. Neither PR is
+stacked on the other.
 
 The six historical census task IDs are 689, 997, 1138, 1139, 2310 and
 2424. Original fixture revision is
