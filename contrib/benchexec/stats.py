@@ -87,10 +87,7 @@ def parse(item):
     logs, member, cat, task, info = item
     if logs not in ZIPS:
         ZIPS[logs] = zipfile.ZipFile(logs)  # pylint: disable=consider-using-with
-    # The last of a walk, a solve and the verdict the log shows: the driver
-    # flushes its output only after each walk, and a limit's SIGKILL loses
-    # the rest, so a run that ends after a walk was solving that bound or
-    # walking the next.
+    # stage: the last of a walk, a solve and the verdict the log shows.
     # cut: the walk or solve the log shows starting but not ending, the step
     # a limit stopped; the driver flushes each progress line since #871.
     k, stage, solved, prep, symbols, cut = 0, "none", False, 0.0, 0, None
@@ -162,11 +159,10 @@ def report(stats, top):  # pylint: disable=too-many-locals
     sets = per_set(stats)
     print("### Where runs without a verdict stopped\n")
     print("Runs that timed out, ran out of memory, crashed or failed, by the last walk or "
-          "solve their log shows. The driver flushes its output after each walk only, so a "
-          "run that ends after a walk was solving that bound or walking the next. Never "
-          "solved: no solve shows, so none finished or only the first before the walk the "
-          "limit stopped. Unfinished: CPU time not in a shown step (median), mostly the "
-          "step the limit stopped.\n")
+          "solve they finished. No walk: the limit stopped the first walk, or the front end "
+          "or IR preparation before it. Never solved: no solve finished. "
+          "Unfinished: CPU time not in a finished step (median), mostly the step the "
+          "limit stopped.\n")
     print("| Set | Runs | No walk | After a walk | After a solve | Never solved | Unfinished |")
     print("|---|---|---|---|---|---|---|")
     for name, group in sets:
