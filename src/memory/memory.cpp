@@ -3217,6 +3217,20 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
   writeBytes(st, dst, readBytes(st, src, n));
 }
 
+bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term src) {
+  if ((src && dst == src) || (bound && *bound <= MaxBytes))
+    return true;
+  if (src) {
+    auto from = candidates(src);
+    if (any_of(from, [&](uint64_t o) { return fieldStorage.count(o); }))
+      return false;
+  }
+  auto to = candidates(dst);
+  return !to.empty() && none_of(to, [&](uint64_t o) {
+    return fieldStorage.count(o) || shifts.count(o);
+  });
+}
+
 void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t> bound) {
   if (trackInit)
     initRange(st, p, len, t.boolean(true));

@@ -2709,6 +2709,13 @@ private:
                     checks::Property::ArrayBounds);
       }
       std::optional<uint64_t> n = single(len, guard);
+      std::optional<uint64_t> bound;
+      if (!n || (input && *n > memory::Memory::MaxBytes)) {
+        Term extent = enc.resize(len, mem.pointerBits(), false);
+        bound = rangeBound(extent, guard, {p});
+        if (!n && !mem.supportsSymbolicWrite(p, bound))
+          n = single(len, guard, true);
+      }
       if (t.isFalse(guard))
         return guard;
       if (n && (!input || *n <= memory::Memory::MaxBytes)) {
@@ -2719,7 +2726,7 @@ private:
         len = enc.resize(len, mem.pointerBits(), false);
         if (!input)
           writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), p);
-        mem.havoc(st, p, len, rangeBound(len, guard, {p}));
+        mem.havoc(st, p, len, bound);
       }
       return guard;
     }
@@ -3298,7 +3305,7 @@ private:
       // byte, the string's null.
       storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
       if (!n && (cv.conv == 's' || cv.conv == '['))
-        n = single(t.sub(mem.size(mem.object(p)), mem.offset(p)), guard);
+        n = single(t.sub(mem.size(mem.object(p)), mem.offset(p)), guard, true);
       if (t.isFalse(guard))
         return guard;
       memory::State written = st;
@@ -3879,12 +3886,14 @@ private:
     checks.push_back({property, loc, std::move(comment), std::move(expr), index, violated});
   }
 
-  // The one value v takes where guard holds (0 if it holds nowhere), which
-  // the solver checks unless folding terms as they are built, the path's
-  // bounds or a guard already found infeasible settle it. None when v may
-  // take several. A uniqueness proof also holds on an infeasible path,
-  // so that case checks feasibility before returning the candidate.
-  std::optional<uint64_t> single(Term v, Term &guard) {
+  // The one value v takes where guard holds (0 if it holds nowhere), when
+  // folding, the path's bounds or a guard already found infeasible settle
+  // it. With ask, the solver checks it otherwise; callers ask only where a
+  // symbolic v has no encoding, since on large paths the query can cost
+  // more than the whole solve (#949). None when v may take several. A
+  // uniqueness proof also holds on an infeasible path, so that case checks
+  // feasibility before returning the candidate.
+  std::optional<uint64_t> single(Term v, Term &guard, bool ask = false) {
     if (const APInt *c = t.constant(v))
       return c->getLimitedValue();
     if (unsatGuards.contains(guard.id())) {
@@ -3894,6 +3903,8 @@ private:
     auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
     if (std::optional<encode::Terms::Range> r = t.range(v, known); r && r->lo == r->hi)
       return r->lo;
+    if (!ask)
+      return std::nullopt;
     // Symbolic memory-size queries can train the final solve (#452).
     t.preserveQueryState();
     constexpr uint64_t candidate = 0;
@@ -3933,7 +3944,7 @@ private:
   uint64_t constantSize(const Value *v, Term &guard, StringRef what) {
     if (auto *ci = dyn_cast<ConstantInt>(v))
       return ci->getLimitedValue();
-    std::optional<uint64_t> n = single(enc.value(v), guard);
+    std::optional<uint64_t> n = single(enc.value(v), guard, true);
     if (!n)
       throw Unsupported(what.str() + " with a symbolic size");
     return *n;
@@ -4327,6 +4338,13 @@ private:
                     "dereference failure: memset length exceeds object bounds",
                     checks::Property::MemsetBounds);
       std::optional<uint64_t> n = single(len, guard);
+      std::optional<uint64_t> bound;
+      if (!n) {
+        Term extent = enc.resize(len, mem.pointerBits(), false);
+        bound = rangeBound(extent, guard, {dst});
+        if (!mem.supportsSymbolicWrite(dst, bound, copy ? v : Term()))
+          n = single(len, guard, true);
+      }
       if (t.isFalse(guard))
         return true;
       if (n) {
@@ -4341,7 +4359,6 @@ private:
         // dst's object has left where the solver shows len stays within it.
         len = enc.resize(len, mem.pointerBits(), false);
         writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), dst);
-        std::optional<uint64_t> bound = rangeBound(len, guard, {dst});
         if (copy)
           mem.copy(st, dst, v, len, bound);
         else
