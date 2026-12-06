@@ -26,10 +26,12 @@ namespace {
 // identical: checking this before formatting avoids string allocations on
 // unchanged values at merge points and loop headers.
 struct LastValue {
-  enum Kind : uint8_t { Unset, Unknown, Bool, Int64, UInt64, Wide, Float, Pointer } kind = Unset;
+  enum Kind : uint8_t { Unset, Unknown, Bool, Int64, UInt64, Wide, Float, Pointer,
+                        HeapPointer } kind = Unset;
   const void *termId = nullptr;
   bool isUnsigned = false;
   uint64_t val = 0;
+  uint32_t frame = 0;
   std::string wide; // the bits when kind is Wide (binary) or Float (hex), else
                     // the C expression when Pointer
 };
@@ -136,6 +138,13 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   // own debug record; print a variable only when its value changes.
   // This also hides a source assignment of the same value.
   StringMap<LastValue> last;
+  struct Holder {
+    APInt value;
+    const DIType *target;
+    const ir::SourceLoc *loc;
+  };
+  StringMap<Holder> holders;
+  uint32_t holderFrame = 0;
   // The last value of each variable, by function, for the length of a VLA
   // dimension the debug info names by its variable (__vla_expr1).
   StringMap<uint64_t> lengths;
@@ -150,6 +159,12 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     if (step.kind == walker::Step::Check)
       break;
     const ir::SourceLoc &loc = trace.loc(step);
+    // A callee's locals cannot name a pointer in its caller, nor can a prior
+    // invocation's locals name one in a later invocation of the same function.
+    if (holderFrame != step.frame) {
+      holders.clear();
+      holderFrame = step.frame;
+    }
     if (step.kind == walker::Step::Assumption) {
       os << "\nAssumption:\n  ";
       writeLoc(loc);
@@ -218,8 +233,38 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     keyBuf.append("::");
     keyBuf.append(text);
     LastValue &prev = last[keyBuf];
+    // Record bindings even when the assignment itself has no printable value.
+    // A newly allocated object first acquires its name in this way. Remove the
+    // old binding before searching, so a reassignment never prints p = p.
+    bool heapLocal = trace.heapAliases && step.frame && step.pointerLocal &&
+                     step.isPointer && !step.type && !step.isArtificial;
+    std::optional<std::string> holder;
+    const APInt *pointerValue = nullptr;
+    if (heapLocal) {
+      holders.erase(text);
+      pointerValue = model.value(step.value);
+      if (pointerValue && pointerValue->getBitWidth() > trace.pointerBits) {
+        unsigned bits = trace.pointerBits;
+        uint64_t object = pointerValue->extractBitsAsZExtValue(
+            pointerValue->getBitWidth() - bits, bits);
+        uint64_t offset = pointerValue->extractBitsAsZExtValue(bits, 0);
+        if (trace.isHeapObject(object) && !offset) {
+          const DIType *target = ir::pointee(valueType);
+          for (const auto &entry : holders) {
+            const Holder &h = entry.second;
+            const ir::SourceLoc &at = *h.loc;
+            if (h.value == *pointerValue && h.target == target &&
+                at.file == loc.file && at.line < loc.line &&
+                (!holder || entry.first() < *holder))
+              holder = entry.first().str();
+          }
+          holders.try_emplace(text, Holder{*pointerValue, target, &loc});
+        }
+      }
+    }
     if (prev.kind != LastValue::Unset && prev.termId == step.value.id() &&
-        prev.isUnsigned == isUnsigned)
+        prev.isUnsigned == isUnsigned &&
+        (prev.kind != LastValue::HeapPointer || prev.frame == step.frame))
       continue;
 
     const APInt *v = model.value(step.value);
@@ -237,10 +282,19 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     } else if (step.isPointer) {
       std::optional<std::string> expr =
           pointerExpr(trace, *v, ir::pointee(valueType), loc.function);
-      if (!expr) // no C expression names it here
+      if (!expr && holder) {
+        kind = LastValue::HeapPointer;
+        val = v->extractBitsAsZExtValue(v->getBitWidth() - trace.pointerBits,
+                                      trace.pointerBits);
+        wideBits = std::move(*holder);
+      } else if (!expr) { // no C expression names it here
+        if (prev.kind == LastValue::HeapPointer)
+          prev = LastValue{};
         continue;
-      kind = LastValue::Pointer;
-      wideBits = std::move(*expr);
+      } else {
+        kind = LastValue::Pointer;
+        wideBits = std::move(*expr);
+      }
     } else if (step.value.isBool()) {
       kind = LastValue::Bool;
       val = v->isOne();
@@ -263,8 +317,11 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       val = static_cast<uint64_t>(v->getSExtValue());
     }
 
-    bool wide = kind == LastValue::Wide || kind == LastValue::Float || kind == LastValue::Pointer;
-    bool same = prev.kind == kind && (wide ? prev.wide == wideBits : prev.val == val);
+    bool wide = kind == LastValue::Wide || kind == LastValue::Float ||
+                kind == LastValue::Pointer || kind == LastValue::HeapPointer;
+    bool same = prev.kind == kind && (wide ? prev.wide == wideBits : prev.val == val) &&
+                (kind != LastValue::HeapPointer ||
+                 (prev.frame == step.frame && prev.val == val));
     if (same) {
       prev.termId = step.value.id();
       prev.isUnsigned = isUnsigned;
@@ -274,6 +331,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     prev.termId = step.value.id();
     prev.isUnsigned = isUnsigned;
     prev.val = val;
+    prev.frame = step.frame;
     if (wide)
       prev.wide = std::move(wideBits);
     else
@@ -299,6 +357,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       os << text << " = 0b" << prev.wide;
       break;
     case LastValue::Pointer:
+    case LastValue::HeapPointer:
       os << text << " = " << prev.wide << ";";
       break;
     case LastValue::UInt64:

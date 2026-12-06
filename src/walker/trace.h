@@ -25,12 +25,14 @@ struct Step {
   bool isPointer = false; // an object id above an offset (Trace::pointerBits)
   bool isArtificial = false; // a variable the compiler made (a VLA's length):
                              // its value sizes a VLA's indices, but it is no state
+  bool pointerLocal = false; // a whole SSA local whose debug updates can be followed
   // Interned indices into Trace's location and string tables: a long unrolled
   // loop repeats the same few source locations and variable names hundreds of
   // thousands of times.
   uint32_t loc = 0;
   uint32_t text = 0;
   uint32_t check = 0; // for Check, the index of the claim in the checks
+  uint32_t frame = 0; // the invocation owning a pointer local; zero is unknown
   // Path condition at the step; for Check, the violation; for Branch, the
   // path condition with the branch taken.
   encode::Term guard;
@@ -76,9 +78,11 @@ public:
            encode::Term value = {}, bool isUnsigned = false, unsigned check = 0,
            const llvm::DIType *type = nullptr, encode::Term offset = {}, bool isFloat = false,
            bool isPointer = false, bool isArtificial = false,
-           const llvm::DIType *valueType = nullptr, uint64_t size = 0) {
-    steps.push_back({kind, isUnsigned, isFloat, isPointer, isArtificial, locId, textId, check, guard,
-                     value, type, offset, valueType, size});
+           const llvm::DIType *valueType = nullptr, uint64_t size = 0,
+           uint32_t frame = 0, bool pointerLocal = false) {
+    steps.push_back({kind, isUnsigned, isFloat, isPointer, isArtificial, pointerLocal,
+                     locId, textId, check, frame, guard, value, type, offset,
+                     valueType, size});
   }
 
   void add(Step::Kind kind, encode::Term guard, const ir::SourceLoc &loc, llvm::StringRef text,
@@ -95,6 +99,22 @@ public:
     auto it = names.find(object);
     return it == names.end() ? nullptr : &it->second;
   }
+  // Object IDs retain their allocation kind even when no source name names them.
+  void heapObjects(size_t from, size_t to) {
+    if (heaps.size() < to)
+      heaps.resize(to);
+    for (size_t id = from; id < to; ++id)
+      heaps[id] = true;
+  }
+  bool isHeapObject(uint64_t object) const {
+    return object < heaps.size() && heaps[object];
+  }
+  // Unavailable bindings or uncertain heap lifetimes disable holder names.
+  bool heapAliases = true;
+  uint32_t nextInvocation() {
+    // The trace outlives resumptions and never reuses a discarded suffix's IDs.
+    return invocations == UINT32_MAX ? 0 : ++invocations;
+  }
   // The width of a pointer's offset; its object id is the bits above.
   unsigned pointerBits = 64;
 
@@ -108,6 +128,8 @@ public:
   void truncateObjects(size_t from, size_t to) {
     for (size_t id = from; id < to; ++id)
       names.erase(id);
+    if (heaps.size() > from)
+      heaps.resize(from);
   }
   bool empty() const { return steps.empty(); }
   // Drop the deduplication tables used only while adding steps.
@@ -135,6 +157,8 @@ private:
   std::vector<std::string> texts;
   llvm::StringMap<uint32_t> textIds;
   std::unordered_map<uint64_t, ObjectName> names;
+  std::vector<bool> heaps;
+  uint32_t invocations = 0;
 };
 
 } // namespace vereda::walker
