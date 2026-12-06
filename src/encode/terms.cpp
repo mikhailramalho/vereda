@@ -2747,6 +2747,27 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     // zext(x) <= 9 is x <= 9, and sext(x) >= -3 is x >= -3 as signed numbers;
     // zext(x) != 5 is x != 5, and sext(x) != -3 is x != -3.
     const Node *x = node(e);
+    // A wrapping signed abs has nonnegative values only after INT_MIN is
+    // excluded. Its upper bound then bounds either sign of the same operand.
+    if (x && x->op == Op::Ite && e.isBV() && w <= 64) {
+      const Node *cmp = node(x->a), *neg = node(x->b);
+      const Ref &a = x->c;
+      auto zero = [&](const Ref &v) {
+        const APInt *c = constant(v);
+        return c && c->getBitWidth() == w && c->isZero();
+      };
+      if (a.isBV() && a.width() == w && x->b.width() == w &&
+          cmp && cmp->op == Op::Slt && cmp->a == a && zero(cmp->b) &&
+          neg && neg->op == Op::Sub && zero(neg->a) && neg->b == a) {
+        Bounds ba = now(a), na = ba;
+        if (ba.slo > smin(w) && b.shi >= 0) {
+          na.slo = std::max(ba.slo, -b.shi);
+          na.shi = std::min(ba.shi, b.shi);
+          update(a, ba, na);
+        }
+        return;
+      }
+    }
     if (!x || (x->op != Op::ZExt && x->op != Op::SExt))
       return;
     Ref a = x->a;
