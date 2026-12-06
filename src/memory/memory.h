@@ -326,11 +326,18 @@ public:
   // pointers() cannot tell what memory holds.
   encode::Term untracked(const State &st, llvm::ArrayRef<encode::Term> roots,
                         llvm::ArrayRef<encode::Term> stackRoots);
-  // A union of mutually exclusive terminal states. Each predicate includes
-  // its arrival's guard, captured before that frame's values change.
+  // A union of mutually exclusive terminal states. Entries keep a closed
+  // union and one open run of equal predicates over consecutive arrivals.
+  // Prefix guards and run endpoints are copied with the graph at a checkpoint.
   struct LeakGraph {
-    llvm::DenseMap<uint64_t, encode::Term> live, rooted, lost;
-    llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>> from;
+    uint64_t arrivals = 0;
+    encode::Term prefix;
+    struct Entry {
+      encode::Term finished, predicate, before, after;
+      uint64_t last = 0;
+    };
+    llvm::DenseMap<uint64_t, Entry> live, rooted, lost;
+    llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Entry>> from;
   };
   bool trackLeaks(LeakGraph &graph, encode::Term guard, const State &st,
                   llvm::ArrayRef<encode::Term> roots,
