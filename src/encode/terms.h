@@ -311,8 +311,10 @@ public:
   // read: the index of a summarised loop's iteration, whose terms count only
   // under its guard. A new bound may give bounds where narrow found none.
   void bound(const Ref &x, uint64_t limit) {
-    if (bounds.try_emplace(x.id(), x, limit).second)
+    if (bounds.try_emplace(x.id(), x, limit).second) {
       noBounds.clear();
+      givenBounds.clear();
+    }
   }
   // Two sufficient clauses whose disjunction is cond == holds. Only small
   // Boolean connectives are split; forced single-arm choices stay opaque.
@@ -349,6 +351,10 @@ private:
   // again (uthash at bound 200: 3.76 million requests, 1,206 conditions, none
   // with bounds).
   llvm::DenseSet<std::pair<const void *, unsigned>> noBounds;
+  // Nonempty bounds narrow derives from a condition and polarity. Like
+  // noBounds, these depend on global bounds, but not on the value given.
+  llvm::DenseMap<std::pair<const void *, unsigned>,
+                 llvm::SmallDenseMap<const void *, Bounds, 4>> givenBounds;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that

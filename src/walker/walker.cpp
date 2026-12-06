@@ -1115,8 +1115,6 @@ private:
       auto cut = frame.cutAfterHeader.find(l);
       if (cut != frame.cutAfterHeader.end()) {
         bool ownsCheckpoint = cut->second;
-        if (ownsCheckpoint)
-          enc.markHeaderEvaluated();
         frame.cutAfterHeader.erase(cut);
         frame.iteration.erase(l);
         auto in = frame.arrivals.find(testedBody(l));
@@ -1682,7 +1680,7 @@ private:
       if (containsPointer(phi.getType()))
         throw Unsupported("a loop transition with a pointer phi");
     analysis::LoopWrites writes = analysis::loopWrites(*l);
-    bool extended = !writes.pointerRoots.empty();
+    bool extended = writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -2182,6 +2180,35 @@ private:
     return exitsWithoutMemory(*br->getSuccessor(eq ? 0 : 1));
   }
 
+  // On each incoming path the PHI has that path's value, whose range is
+  // bounded by its edge facts. The union therefore lies in this hull on
+  // every path reaching the block. Facts refine local simplification only;
+  // they must not be asserted without the block's guard.
+  void learnPhiRange(ArrayRef<Arrival> arrivals, unsigned p, Term result) {
+    // With one arrival its facts and value already survive unchanged.
+    if (arrivals.size() == 1 || !result.isBV() || t.constant(result))
+      return;
+    std::optional<encode::Terms::Range> hull;
+    for (const Arrival &a : arrivals) {
+      auto range = t.range(a.phiValues[p], [&](const Term &x) {
+        return encode::Encoder::known(a.facts, x);
+      });
+      if (!range)
+        return;
+      if (!hull)
+        hull = range;
+      else {
+        hull->lo = std::min(hull->lo, range->lo);
+        hull->hi = std::max(hull->hi, range->hi);
+      }
+    }
+    // range() supports at most 64 bits. A full-width interval adds no fact.
+    if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
+      return;
+    enc.learn(t.land(t.ule(t.bv(hull->lo, result.width()), result),
+                     t.ule(result, t.bv(hull->hi, result.width()))), enc.facts);
+  }
+
   void block(Frame &frame, BasicBlock &bb) {
     auto it = frame.arrivals.find(&bb);
     if (it == frame.arrivals.end() || it->second.empty()) // no edge into bb was taken in this pass
@@ -2208,6 +2235,8 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      // common() cannot transfer bounds between differently named values.
+      learnPhiRange(arrivals, p, r);
       ++p;
     }
 
@@ -2922,11 +2951,14 @@ private:
       Term p = enc.value(c.getArgOperand(0)), length = enc.value(c.getArgOperand(2));
       unsigned kind = cast<ConstantInt>(c.getArgOperand(3))->getZExtValue();
       Term touched = t.lnot(t.eq(length, t.bv(0, length.width())));
-      // A pointer the path already found not null (a branch on it, a nonnull
-      // argument check or an earlier dereference) leaves no null check: a
-      // model rereading its argument would otherwise add one per read.
+      // The null check stays even where the path's facts already rule null
+      // out: its negation in the guard is what lets Memory::side send a
+      // later store through an ite(c, p, null) pointer to p alone. Without
+      // it the store also lands in object 0, which havocCall's reach then
+      // takes as outside memory holding pointers, so a bodyless call
+      // clobbers every exposed object (#962).
       Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne()
-                      ? t.land(touched, enc.assuming(mem.equal(p, mem.null())))
+                      ? t.land(touched, mem.equal(p, mem.null()))
                       : t.boolean(false);
       Term freed = t.land(touched, mem.freed(st, p));
       Term invalid = t.land(touched, mem.garbage(p));
