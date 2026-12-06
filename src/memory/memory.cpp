@@ -732,13 +732,13 @@ Term Memory::leaked(const State &st) {
   return any;
 }
 
-Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
-                       llvm::ArrayRef<Term> stackRoots) {
+bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
+                         llvm::ArrayRef<Term> roots, llvm::ArrayRef<Term> stackRoots) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
     to = pointers(st, true, true);
   } catch (const Unsupported &) {
-    return t.boolean(false);
+    return false;
   }
   auto live = [&](uint64_t o) {
     return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
@@ -778,6 +778,43 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
     for (uint64_t x : candidates(r))
       if (heap(x))
         root(x, t.eq(object(r), t.bv(x, ObjBits)));
+  auto add = [&](Term &into, Term value) {
+    Term where = t.land(guard, value);
+    into = into ? t.lor(into, where) : where;
+  };
+  for (uint64_t o = 1; o < objects.size(); ++o)
+    if (heap(o)) {
+      Term alive = live(o);
+      add(graph.live[o], alive);
+      if (!objects[o].libraryHeld)
+        add(graph.lost[o], alive);
+    }
+  for (const auto &[x, where] : rooted)
+    add(graph.rooted[x], where);
+  for (const auto &[x, ys] : from)
+    for (const auto &[y, where] : ys)
+      add(graph.from[x][y], where);
+  return true;
+}
+
+Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
+                       llvm::ArrayRef<Term> stackRoots) {
+  LeakGraph graph;
+  if (!trackLeaks(graph, t.boolean(true), st, roots, stackRoots))
+    return t.boolean(false);
+  return untracked(graph, true);
+}
+
+Term Memory::untracked(const LeakGraph &graph, bool assertConstraints) {
+  const auto &from = graph.from;
+  auto live = [&](uint64_t o) { return graph.live.lookup(o); };
+  Term constraints = t.boolean(true);
+  auto constrain = [&](Term c) {
+    if (assertConstraints)
+      t.addConstraint(c);
+    else
+      constraints = t.land(constraints, c);
+  };
   // Where each heap object is reachable from a root: with heap objects
   // pointing to others, the least fixpoint, so that a cycle or a chain of
   // lost objects is lost too (#764). A fresh reach and rank per object
@@ -787,7 +824,7 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
   // hold exactly for the objects a chain from a root reaches.
   llvm::DenseMap<uint64_t, Term> reach;
   auto rootedAt = [&](uint64_t x) {
-    Term r = rooted.lookup(x);
+    Term r = graph.rooted.lookup(x);
     return r ? r : t.boolean(false);
   };
   if (!from.empty()) {
@@ -813,17 +850,16 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
         some = t.lor(some, step);
         lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
       }
-      t.addConstraint(t.implies(some, reach[x]));
-      t.addConstraint(t.implies(reach[x], lower));
+      constrain(t.implies(some, reach[x]));
+      constrain(t.implies(reach[x], lower));
     }
   }
   Term any = t.boolean(false);
-  for (uint64_t o = 1; o < objects.size(); ++o)
-    if (objects[o].kind == Kind::Heap && !objects[o].libraryHeld) {
-      Term where = reach.lookup(o);
-      any = t.lor(any, t.land(live(o), t.lnot(where ? where : rootedAt(o))));
-    }
-  return any;
+  for (const auto &[o, alive] : graph.lost) {
+    Term where = reach.lookup(o);
+    any = t.lor(any, t.land(alive, t.lnot(where ? where : rootedAt(o))));
+  }
+  return t.land(constraints, any);
 }
 
 Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {

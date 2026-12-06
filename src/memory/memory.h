@@ -326,6 +326,19 @@ public:
   // pointers() cannot tell what memory holds.
   encode::Term untracked(const State &st, llvm::ArrayRef<encode::Term> roots,
                         llvm::ArrayRef<encode::Term> stackRoots);
+  // A union of mutually exclusive terminal states. Each predicate includes
+  // its arrival's guard, captured before that frame's values change.
+  struct LeakGraph {
+    llvm::DenseMap<uint64_t, encode::Term> live, rooted, lost;
+    llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>> from;
+  };
+  bool trackLeaks(LeakGraph &graph, encode::Term guard, const State &st,
+                  llvm::ArrayRef<encode::Term> roots,
+                  llvm::ArrayRef<encode::Term> stackRoots);
+  // Includes the graph equations in the query, so replacing it at a deeper
+  // bound leaves no old graph constraints in the incremental solver.
+  // assertConstraints adds them to the solver instead, for an immediate check.
+  encode::Term untracked(const LeakGraph &graph, bool assertConstraints = false);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets
