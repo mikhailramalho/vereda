@@ -249,6 +249,16 @@ public:
     function(f, t.boolean(true), st);
   }
 
+  // The arrivals already captured their roots and graph predicates. Build
+  // one fixpoint after the walk, and replace it when the bound advances.
+  void finishLeaks() {
+    if (leakGuards.empty())
+      return;
+    Term lost = mem.untracked(exitGraph);
+    for (const auto &[index, guard] : leakGuards)
+      checks[index].violated = t.lor(checks[index].violated, t.land(guard, lost));
+  }
+
   // The number of loops summarised, as ESBMC prints it.
   void report() const {
     if (!summarised.empty())
@@ -280,6 +290,8 @@ public:
     }
     Stopped saved = std::move(*stopped);
     stopped.reset();
+    exitGraph = std::move(saved.exitGraph);
+    leakGuards = std::move(saved.leakGuards);
     checks.resize(saved.checks);
     for (size_t j = 0; j < saved.checks; ++j)
       checks[j].violated = saved.violated[j];
@@ -336,6 +348,8 @@ private:
   void checkpoint(const Frame &frame, Loop *l, unsigned iteration,
                   CallBase *call = nullptr, Term guard = {}, const memory::State &st = {}) {
     Stopped cp;
+    cp.exitGraph = exitGraph;
+    cp.leakGuards = leakGuards;
     cp.frame = frame;
     cp.loop = l;
     cp.iteration = iteration;
@@ -3765,15 +3779,26 @@ private:
     if (opts.property == Property::ValidMemCleanup)
       lost = mem.leaked(st);
     else if (opts.property == Property::ValidMemSafety && !abnormal)
-      lost = untracked(frame, inst, st);
+      lost = untracked(frame, inst, st, guard, !iterating && !summary ? &exitGraph : nullptr);
     else
       return;
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
+    bool deferred = opts.property == Property::ValidMemSafety && !iterating && !summary;
+    auto previous = claims.find({&at, &leakCheck});
+    unsigned index = previous == claims.end() ? checks.size() : previous->second;
+    Term was = index < checks.size() ? checks[index].violated : t.boolean(false);
     assertion(at, violated, "dereference failure: forgotten memory", "", &leakCheck,
               checks::Property::MemoryLeak);
+    if (deferred) {
+      // The trace keeps this arrival's guard. The claim gets the shared
+      // graph only after the walk, without changing any immediate checks.
+      checks[index].violated = was;
+      Term &where = leakGuards[index];
+      where = where ? t.lor(where, guard) : guard;
+    }
   }
 
   // At exit, only active frames contribute stack contents and register roots.
@@ -3782,9 +3807,15 @@ private:
   // SSA values used after the suspended instruction remain roots independently.
   // Main's return has no active-frame roots. Recursive frames or pointer-valued
   // aggregates that cannot be recovered conservatively suppress the check.
-  Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st) {
+  Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st,
+                 Term guard, memory::Memory::LeakGraph *graph) {
+    auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
+      if (!graph)
+        return mem.untracked(st, roots, stackRoots);
+      return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
+    };
     if (!isa<CallBase>(inst))
-      return mem.untracked(st, {}, {});
+      return capture({}, {});
     std::vector<Term> roots;
     SmallVector<Term, 8> stackRoots;
     auto addLocals = [&](const Frame &f) {
@@ -3857,7 +3888,7 @@ private:
         if (!add(i))
           return t.boolean(false);
     }
-    return mem.untracked(st, roots, stackRoots);
+    return capture(roots, stackRoots);
   }
 
   const DenseMap<ir::DebugRootVariable, bool> &preciseRootVariables(const Function &f) {
@@ -4605,7 +4636,11 @@ private:
   Trace &trace;
   TargetLibraryInfoImpl tlii;
   bool incremental;
+  memory::Memory::LeakGraph exitGraph;
+  DenseMap<unsigned, Term> leakGuards;
   struct Stopped {
+    memory::Memory::LeakGraph exitGraph;
+    DenseMap<unsigned, Term> leakGuards;
     Frame frame;
     Loop *loop = nullptr;
     unsigned iteration = 0;
@@ -4726,6 +4761,7 @@ bool Incremental::resumable() const { return impl->walk.resumable(); }
 Error Incremental::advance(unsigned bound) {
   try {
     impl->walk.advance(impl->entry, bound);
+    impl->walk.finishLeaks();
     impl->walk.report();
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
@@ -4738,6 +4774,7 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
   try {
     Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
     w.entry(entry);
+    w.finishLeaks();
     w.report();
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
@@ -4752,6 +4789,7 @@ Error transitions(Function &entry, const BasicBlock &header, const Options &opts
     Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
     w.iterate(header, out);
     w.entry(entry);
+    w.finishLeaks();
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }
