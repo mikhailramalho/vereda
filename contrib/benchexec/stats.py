@@ -70,6 +70,8 @@ def exponent(ks, times):
     there are too few steps past FIT_FROM to tell."""
     xs, ys, total = [], [], 0.0
     for k, t in zip(ks, times):
+        if t is None:  # an unfinished phase has no cumulative duration
+            break
         total += t
         if total >= FIT_FROM and k > 0:
             xs.append(math.log(k))
@@ -94,6 +96,7 @@ def parse(item):
     # cut: the walk or solve the log shows starting but not ending, the step
     # a limit stopped; the driver flushes each progress line since #871.
     k, stage, solved, prep, symbols, cut = 0, "none", False, 0.0, 0, None
+    solve_started = False
     ks, walks, solves, bodyless = [], [], [], set()
     try:
         f = io.TextIOWrapper(ZIPS[logs].open(member), errors="replace")
@@ -107,31 +110,41 @@ def parse(item):
                 cut = "walk"
             elif line.startswith("[PROGRESS] Solving with "):
                 cut = "solve"
+                solve_started = True
             elif line.startswith("[INFO] Walk time: "):
                 m = WALK.match(line)
                 stage = "walk"
                 ks.append(k)
                 walks.append(float(m[1]))
-                solves.append(0.0)
+                # A missing timing is not a measured zero or a skipped query.
+                solves.append(None)
+                solve_started = False
                 symbols = int(m[3])
                 cut = None
             elif line.startswith("[INFO] Solving time: "):
                 solved = True
+                solve_started = True
                 stage = "solve"
                 cut = None
                 m = SOLVE.match(line)
                 if solves and m:  # a run stopped mid-write leaves a cut line
                     solves[-1] = float(m[1])
+            elif line.startswith("[INFO] Deferring unwinding-only solve until bound "):
+                if solves and solves[-1] is None and not solve_started:
+                    solves[-1] = 0.0
             elif line.startswith("[WARNING] no body for function "):
                 # LLVM's .N suffix tells apart copies of one name.
                 bodyless.add(re.sub(r"\.\d+$", "", line[31:].strip()))
             elif line.startswith("[INFO] IR preparation time: "):
                 prep = float(line[28:].strip().rstrip("s"))
             elif line.startswith("VERIFICATION "):
+                if solves and solves[-1] is None and not solve_started:
+                    solves[-1] = 0.0
                 stage = "verdict"
                 cut = None
     return Stats(cat, task, ci.kind(info), info.cputime, k, stage, solved, len(ks), prep,
-                 sum(walks), sum(solves), symbols, exponent(ks, walks), exponent(ks, solves),
+                 sum(walks), sum(t for t in solves if t is not None), symbols,
+                 exponent(ks, walks), exponent(ks, solves),
                  tuple(sorted(bodyless)), cut)
 
 
