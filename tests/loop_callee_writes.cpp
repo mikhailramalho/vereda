@@ -1,0 +1,195 @@
+// Callee destinations resolve through every actual edge without using a
+// foreign frame's SSA bindings; newly mapped known roots retain strictness.
+#undef NDEBUG
+#include "analysis/writes.h"
+#include "util/unsupported.h"
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/raw_ostream.h>
+#include <cassert>
+#include <functional>
+#include <string>
+
+using namespace llvm;
+using vereda::analysis::LoopWrites;
+
+static void inspect(const std::string &definitions, const std::string &body,
+                    std::function<void(const LoopWrites &, Function &, Module &)> check,
+                    const std::string &signature = "ptr %p, ptr %q",
+                    const std::string &entry = "") {
+  LLVMContext ctx;
+  SMDiagnostic diagnostic;
+  auto m = parseAssemblyString(R"(
+target datalayout = "e-p:64:64-p1:64:64"
+@g = global i32 0
+)" + definitions + "\ndefine void @owner(" + signature + ") {\nentry:\n" + entry + R"(
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %loop.more = icmp ult i32 %i, 3
+  br i1 %loop.more, label %body, label %exit
+body:
+)" + body + R"(
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+)", diagnostic, ctx);
+  if (!m) diagnostic.print("loop_callee_writes", errs());
+  assert(m && !verifyModule(*m, &errs()));
+  Function &owner = *m->getFunction("owner");
+  DominatorTree dt(owner);
+  LoopInfo li(dt);
+  assert(!li.empty());
+  auto writes = vereda::analysis::loopWrites(**li.begin());
+  check(writes, owner, *m);
+}
+
+static void rejects(const std::string &defs, const std::string &body,
+                    StringRef reason, const std::string &signature = "ptr %p, ptr %q") {
+  bool rejected = false;
+  try { inspect(defs, body, [](auto &, auto &, auto &) {}, signature); }
+  catch (const vereda::Unsupported &e) { rejected = StringRef(e.what()).contains(reason); }
+  assert(rejected);
+}
+
+static const std::string Step = R"(
+define void @step(ptr captures(none) %p) {
+  store i32 1, ptr %p
+  ret void
+}
+)";
+
+int main() {
+  inspect(Step, "call void @step(ptr %p)\ncall void @step(ptr %q)",
+          [](auto &w, auto &f, auto &) {
+    assert(w.usesMappedRoots && w.scalarOnly && w.objects.empty());
+    assert(w.pointerRoots.size() == 2 && w.pointerRoots.contains(f.getArg(0)) &&
+           w.pointerRoots.contains(f.getArg(1)));
+  });
+  inspect(R"(define void @two(ptr %p, ptr %q) {
+    store i32 1, ptr %p
+    store i32 2, ptr %q
+    ret void
+  })", "call void @two(ptr %p, ptr %p)", [](auto &w, auto &f, auto &) {
+    assert(w.usesMappedRoots && w.pointerRoots.size() == 1 &&
+           w.pointerRoots.contains(f.getArg(0)));
+  });
+  inspect(Step + R"(define void @forward(ptr %p) {
+    call void @step(ptr %p)
+    ret void
+  })", R"(%choose = icmp eq ptr %p, %q
+    %selected = select i1 %choose, ptr %p, ptr %q
+    call void @forward(ptr %selected))", [](auto &w, auto &f, auto &) {
+    assert(w.usesMappedRoots && w.pointerRoots.size() == 2 &&
+           w.pointerRoots.contains(f.getArg(0)) && w.pointerRoots.contains(f.getArg(1)));
+  });
+  inspect(Step, "call void @step(ptr @g)\ncall void @step(ptr %local)",
+          [](auto &w, auto &, auto &m) {
+    assert(w.usesMappedRoots && w.pointerRoots.empty() && w.objects.size() == 2 &&
+           w.objects.contains(m.getNamedGlobal("g")));
+  }, "ptr %p, ptr %q", "%local = alloca i32\n");
+  rejects(Step + "declare ptr @malloc(i64)",
+          "call void @step(ptr @g)\n%x = call ptr @malloc(i64 4)", "allocation or lifetime");
+  inspect(R"(define void @copy(ptr %p, i32 %v) {
+    store i32 %v, ptr %p
+    ret void
+  })", "call void @copy(ptr @g, i32 1)", [](auto &w, auto &, auto &) {
+    assert(w.usesMappedRoots && w.pointerRoots.empty() && w.mayCopyInitialisation);
+  });
+  inspect(Step + R"(define void @private(ptr %p) {
+    %local = alloca i32
+    %c = icmp eq ptr %p, null
+    %dst = select i1 %c, ptr %local, ptr %p
+    call void @step(ptr %dst)
+    ret void
+  })", "call void @private(ptr %p)", [](auto &w, auto &f, auto &) {
+    assert(w.usesMappedRoots && w.pointerRoots.size() == 1 &&
+           w.pointerRoots.contains(f.getArg(0)));
+  });
+  rejects(Step + R"(define ptr @captured() {
+    %local = alloca i32
+    call void @step(ptr %local)
+    ret ptr %local
+  })", "%ignored = call ptr @captured()", "allocation in its body");
+  rejects(Step + R"(define void @loaded(ptr %slot) {
+    %v = load ptr, ptr %slot
+    call void @step(ptr %v)
+    ret void
+  })", "call void @loaded(ptr %p)", "foreign instruction");
+  rejects(Step + R"(define void @frozen(ptr %slot) {
+    %loaded = load ptr, ptr %slot
+    %v = freeze ptr %loaded
+    call void @step(ptr %v)
+    ret void
+  })", "call void @frozen(ptr %p)", "foreign instruction");
+  const std::string Identity = "define ptr @identity(ptr %p) { ret ptr %p }\n";
+  rejects(Step + Identity + R"(define void @returned(ptr %p) {
+    %v = call ptr @identity(ptr %p)
+    call void @step(ptr %v)
+    ret void
+  })", "call void @returned(ptr %p)", "foreign instruction");
+  rejects(Step + R"(define void @merged(ptr %p, ptr %q) {
+    %c = icmp eq ptr %p, null
+    br i1 %c, label %left, label %right
+  left:
+    br label %join
+  right:
+    br label %join
+  join:
+    %v = phi ptr [%p, %left], [%q, %right]
+    call void @step(ptr %v)
+    ret void
+  })", "call void @merged(ptr %p, ptr %q)", "foreign instruction");
+  inspect(Identity + R"(define void @first(ptr %p, ptr %unused) {
+    store i32 1, ptr %p
+    ret void
+  }
+  define void @unused(ptr %p) {
+    %v = call ptr @identity(ptr %p)
+    call void @first(ptr %p, ptr %v)
+    ret void
+  })", "call void @unused(ptr %p)", [](auto &w, auto &f, auto &) {
+    assert(w.pointerRoots.size() == 1 && w.pointerRoots.contains(f.getArg(0)));
+  });
+  inspect(Step, R"(%c = icmp eq ptr %p, %q
+    %v = select i1 %c, ptr %p, ptr null
+    call void @step(ptr %v))", [](auto &w, auto &f, auto &) {
+    assert(w.usesMappedRoots && w.pointerRoots.size() == 2 &&
+           w.pointerRoots.contains(f.getArg(0)));
+    bool null = false;
+    for (auto *v : w.pointerRoots) null |= isa<ConstantPointerNull>(v);
+    assert(null);
+  });
+  rejects(R"(define void @space(ptr addrspace(1) %p) {
+    store i32 1, ptr addrspace(1) %p
+    ret void
+  })", "call void @space(ptr addrspace(1) %p)", "non-default address space",
+          "ptr addrspace(1) %p, ptr %q");
+  rejects(Step, R"(%a = addrspacecast ptr %p to ptr addrspace(1)
+    %b = addrspacecast ptr addrspace(1) %a to ptr
+    call void @step(ptr %b))", "non-default address space");
+  rejects(R"(define void @recursive(ptr %p) {
+    store i32 1, ptr %p
+    call void @recursive(ptr %p)
+    ret void
+  })", "call void @recursive(ptr %p)", "recursive calls");
+  rejects(R"(define void @a(ptr %p) {
+    store i32 1, ptr %p
+    call void @b(ptr %p)
+    ret void
+  }
+  define void @b(ptr %p) { call void @a(ptr %p) ret void })",
+          "call void @a(ptr %p)", "recursive calls");
+  rejects(R"(define void @reenter(ptr %p) {
+    store i32 1, ptr %p
+    call void @owner(ptr %p, ptr %p)
+    ret void
+  })", "call void @reenter(ptr %p)", "recursive calls");
+}

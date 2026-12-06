@@ -18,7 +18,7 @@
 #include <vector>
 
 int main() {
-  // 1. Deep call chain (20,000 functions) in termination() and writtenObjects().
+  // 1. Deep call chain (100,000 functions) in termination() and loopWrites().
   {
     llvm::LLVMContext ctx;
     llvm::Module mod("deep_calls", ctx);
@@ -76,8 +76,73 @@ int main() {
     llvm::DominatorTree dt(*mainFn);
     llvm::LoopInfo li(dt);
     assert(!li.empty());
-    auto written = vereda::analysis::writtenObjects(**li.begin());
-    assert(written.contains(g));
+    auto written = vereda::analysis::loopWrites(**li.begin());
+    assert(written.objects.contains(g));
+    assert(written.pointerRoots.empty());
+
+    // Also exercise the extended policy and its iterative recursion check
+    // over the same deep call graph. The pointer is obtained before the loop;
+    // this analysis records it for the walker's later runtime validation.
+    auto *rootFn = llvm::Function::Create(
+        llvm::FunctionType::get(llvm::PointerType::get(ctx, 0), false),
+        llvm::Function::ExternalLinkage, "root", mod);
+    llvm::IRBuilder<> before(entry->getTerminator());
+    auto *root = before.CreateCall(rootFn);
+    llvm::IRBuilder<> body(loopBB->getTerminator());
+    body.CreateStore(llvm::ConstantInt::get(i32, 2), root);
+    auto extended = vereda::analysis::loopWrites(**li.begin());
+    assert(extended.objects.contains(g));
+    assert(extended.pointerRoots.contains(root));
+    assert(extended.scalarOnly);
+  }
+
+  // A deep formal-forwarding chain must preserve both call-site actuals
+  // without recursive C++ traversal or enumerating invocation contexts.
+  {
+    llvm::LLVMContext ctx;
+    llvm::Module mod("deep_formals", ctx);
+    mod.setDataLayout("e-p:64:64");
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *voidTy = llvm::Type::getVoidTy(ctx);
+    auto *i32 = llvm::Type::getInt32Ty(ctx);
+    auto *type = llvm::FunctionType::get(voidTy, {ptr}, false);
+    constexpr unsigned Depth = 100000;
+    std::vector<llvm::Function *> fns;
+    fns.reserve(Depth);
+    for (unsigned i = 0; i < Depth; ++i)
+      fns.push_back(llvm::Function::Create(
+          type, llvm::Function::InternalLinkage, "forward" + std::to_string(i), mod));
+    for (unsigned i = 0; i < Depth; ++i) {
+      llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fns[i]));
+      if (i + 1 < Depth)
+        b.CreateCall(fns[i + 1], {fns[i]->getArg(0)});
+      else
+        b.CreateStore(llvm::ConstantInt::get(i32, 1), fns[i]->getArg(0));
+      b.CreateRetVoid();
+    }
+    auto *owner = llvm::Function::Create(llvm::FunctionType::get(voidTy, {ptr, ptr}, false),
+                                        llvm::Function::ExternalLinkage, "owner", mod);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", owner);
+    auto *loop = llvm::BasicBlock::Create(ctx, "loop", owner);
+    auto *exit = llvm::BasicBlock::Create(ctx, "exit", owner);
+    llvm::IRBuilder<> b(entry);
+    b.CreateBr(loop);
+    b.SetInsertPoint(loop);
+    auto *i = b.CreatePHI(i32, 2, "i");
+    i->addIncoming(llvm::ConstantInt::get(i32, 0), entry);
+    b.CreateCall(fns.front(), {owner->getArg(0)});
+    b.CreateCall(fns.front(), {owner->getArg(1)});
+    auto *next = b.CreateAdd(i, llvm::ConstantInt::get(i32, 1));
+    i->addIncoming(next, loop);
+    b.CreateCondBr(b.CreateICmpULT(next, llvm::ConstantInt::get(i32, 4)), loop, exit);
+    b.SetInsertPoint(exit);
+    b.CreateRetVoid();
+    llvm::DominatorTree dt(*owner);
+    llvm::LoopInfo li(dt);
+    auto writes = vereda::analysis::loopWrites(**li.begin());
+    assert(writes.usesMappedRoots && writes.objects.empty() && writes.scalarOnly);
+    assert(writes.pointerRoots.size() == 2 && writes.pointerRoots.contains(owner->getArg(0)) &&
+           writes.pointerRoots.contains(owner->getArg(1)));
   }
 
   // 2. Deep DIDerivedType chain (20,000 pointer layers) in ir::sameType().

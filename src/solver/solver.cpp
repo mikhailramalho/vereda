@@ -45,6 +45,23 @@ void throwOnAbort() {
 void throwOnAbort() {}
 #endif
 
+bool available(camada::SolverKind kind) {
+  switch (kind) {
+#if CAMADA_HAVE_BITWUZLA
+  case camada::SolverKind::Bitwuzla:
+#endif
+#if CAMADA_HAVE_Z3
+  case camada::SolverKind::Z3:
+#endif
+#if CAMADA_HAVE_CVC5
+  case camada::SolverKind::CVC5:
+#endif
+    return true;
+  default:
+    return false;
+  }
+}
+
 Expected<camada::SMTSolverRef> create(camada::SolverKind kind, bool incremental) {
   switch (kind) {
 #if CAMADA_HAVE_BITWUZLA

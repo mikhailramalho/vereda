@@ -873,17 +873,6 @@ static double log_tail(double f, int k, double c) {
   return s * (hfsq + R) + (dk * ln2_lo + c) - hfsq + f + dk * ln2_hi;
 }
 
-// log(u) for a positive, finite, normal u, which is exact, so without
-// log1p's correction term.
-static double log_d(double u) {
-  union dbits v = {u};
-  unsigned hu = (unsigned)(v.i >> 32) + (0x3ff00000 - 0x3fe6a09e);
-  int k = (int)(hu >> 20) - 0x3ff;
-  hu = (hu & 0x000fffff) + 0x3fe6a09e;
-  v.i = (unsigned long long)hu << 32 | (v.i & 0xffffffff);
-  return log_tail(v.f - 1, k, 0);
-}
-
 // log(1 + x) for a finite x > -1; c corrects for the rounding of 1 + x.
 static double log1p_d(double x) {
   union dbits u = {x};
@@ -944,7 +933,7 @@ static double erf_d(double a) {
 
 // expf, expm1f, logf, log1pf, tanhf, atanhf and erff (C17 7.12.6.1,
 // 7.12.6.3, 7.12.6.7, 7.12.6.9, 7.12.5.6, 7.12.5.3, 7.12.8.1; F.10): the
-// special values of Annex F first, then the double helpers. A final
+// special values of Annex F first, then the double kernels. A final
 // comparison keeps a bounded result inside its range (where it is anyway),
 // which lets the solver prove such bounds without the polynomials; the odd
 // ones take their sign from the argument at the end.
@@ -993,6 +982,71 @@ float expm1f(float x) {
   return r >= -1 ? r : -1;
 }
 
+// Adapted from Arm optimized-routines math/logf.c and math/logf_data.c,
+// commit 04884bd04eac4b251da4026900010ea7d8850edc (MIT):
+// https://github.com/ARM-software/optimized-routines/tree/
+// 04884bd04eac4b251da4026900010ea7d8850edc/math
+// Copyright (c) 2017-2018, Arm Limited.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+//
+// logf uses Arm's 16-interval reduction and fourth-degree polynomial,
+// as glibc does: x = 2^k z, r = z/c - 1, then log1p(r) + log(c) + k*ln2.
+// The interval reciprocals and coefficients are glibc's logf data; the
+// polynomial arithmetic is double, without contraction, rounded to float.
+// Balanced constant choices keep the lookup out of the byte-array memory
+// encoding while retaining the same 16 interval values and arithmetic.
+static double logfInvc(unsigned i) {
+  if (i & 8) {
+    if (i & 4)
+      return i & 2 ? (i & 1 ? 0x1.767dcf5534862p-1 : 0x1.886e6037841edp-1)
+                   : (i & 1 ? 0x1.9c2d163a1aa2dp-1 : 0x1.b2036576afce6p-1);
+    return i & 2 ? (i & 1 ? 0x1.ca4b31f026aap-1 : 0x1.e608cfd9a47acp-1)
+                 : (i & 1 ? 0x1p+0 : 0x1.0953f419900a7p+0);
+  }
+  if (i & 4)
+    return i & 2 ? (i & 1 ? 0x1.12358f08ae5bap+0 : 0x1.1bb4a4a1a343fp+0)
+                 : (i & 1 ? 0x1.25e227b0b8eap+0 : 0x1.30d190c8864a5p+0);
+  return i & 2 ? (i & 1 ? 0x1.3c995b0b80385p+0 : 0x1.49539f0f010bp+0)
+               : (i & 1 ? 0x1.571ed4aaf883dp+0 : 0x1.661ec79f8f3bep+0);
+}
+
+static double logfLogc(unsigned i) {
+  if (i & 8) {
+    if (i & 4)
+      return i & 2 ? (i & 1 ? 0x1.4043057b6ee09p-2 : 0x1.1058bc8a07ee1p-2)
+                   : (i & 1 ? 0x1.bc2860d22477p-3 : 0x1.526e57720db08p-3);
+    return i & 2 ? (i & 1 ? 0x1.c5e53aa362eb4p-4 : 0x1.aa5aa5df25984p-5)
+                 : (i & 1 ? 0x0p+0 : -0x1.252f438e10c1ep-5);
+  }
+  if (i & 4)
+    return i & 2 ? (i & 1 ? -0x1.1973c5a611cccp-4 : -0x1.a4e76ce8c0e5ep-4)
+                 : (i & 1 ? -0x1.1aa2bc79c81p-3 : -0x1.6574f0ac07758p-3);
+  return i & 2 ? (i & 1 ? -0x1.b31d8a68224e9p-3 : -0x1.01eae7f513a67p-2)
+               : (i & 1 ? -0x1.2bef0a7c06ddbp-2 : -0x1.57bf7808caadep-2);
+}
+
+// Keep approximation arithmetic nearest-rounded; only the result conversion
+// follows the caller's rounding mode. Isolate the constrained conversion.
+static __attribute__((noinline)) float logf_result(double value) {
+#pragma STDC FENV_ACCESS ON
+  return value;
+}
+
 float logf(float x) {
   if (x != x)
     return x + x;
@@ -1002,7 +1056,25 @@ float logf(float x) {
     return -__builtin_inff();
   if (x == __builtin_inff())
     return x;
-  return log_d(x);
+  if (x == 1)
+    return 0;
+  union fbits input = {x};
+  // Adjusted exponents can have NaN-shaped bits; keep them out of FP PHIs.
+  unsigned ix = input.i;
+  if (ix < 0x00800000) {
+    union fbits normal = {x * 0x1p23f};
+    ix = normal.i - (23U << 23);
+  }
+  unsigned t = ix - 0x3f330000U;
+  unsigned i = (t >> 19) & 15;
+  int k = (int)t >> 23;
+  union fbits v = {.i = ix - (t & (0x1ffU << 23))};
+  double r = (double)v.f * logfInvc(i) - 1;
+  double y0 = logfLogc(i) + k * 0x1.62e42fefa39efp-1;
+  double r2 = r * r;
+  double y = 0x1.5575b0be00b6ap-2 * r - 0x1.ffffef20a4123p-2;
+  y = -0x1.00ea348b88334p-2 * r2 + y;
+  return logf_result(y * r2 + (y0 + r));
 }
 
 float log1pf(float x) {

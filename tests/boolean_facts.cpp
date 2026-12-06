@@ -6,6 +6,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <cassert>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using vereda::encode::Encoder;
@@ -270,6 +271,14 @@ int main() {
   assert(t.isFalse(enc.assuming(t.land(p, q))));
   enc.facts = parent;
   assert(enc.assuming(t.land(p, q)) == q);
+  // A select's index folds as the rest of the term does, so a pointer read
+  // there and used elsewhere stays one term (tdh_sys_config's bases select).
+  {
+    auto bv64 = (*solver)->mkBVSort(64);
+    Term arr = t.symbol("arr", (*solver)->mkArraySort(bv64, bv64));
+    Term i = t.symbol("i", bv64), j = t.symbol("j", bv64), pick = t.ite(p, i, j);
+    assert(enc.assuming(t.eq(t.select(arr, pick), pick)) == t.eq(t.select(arr, i), i));
+  }
   assert(Encoder::join(*left.find(Encoder::key(p)), *right.find(Encoder::key(p)))->equal ==
          t.boolean(true));
   assert(!Encoder::join(*left.find(Encoder::key(q)), *right.find(Encoder::key(q))));
@@ -335,4 +344,33 @@ int main() {
   Term shared = t.lor(s, t.land(g, p));
   Term nonComp = t.lor(shared, t.land(g, q));
   assert(t.substitute(nonComp, shared, r) == t.lor(r, t.land(g, q)));
+  // A call that returns null when p and an object when not p and q, then
+  // a branch on the result not being null, folded under the path's facts
+  // to not p and q: the guard settles that compound condition by its
+  // operands, and the arm it contradicts drops out, leaving the guard of
+  // the object's return, whose spine later folds look up (#792).
+  Term object = t.land(t.land(g, t.lnot(p)), q);
+  Term returned = t.lor(t.land(g, p), object);
+  assert(t.land(returned, t.land(t.lnot(p), q)) == object);
+  assert(t.land(returned, t.lnot(t.land(t.lnot(p), q))) == t.land(g, p));
+  assert(t.land(object, t.land(p, r)) == t.boolean(false));
+  // Compound facts at different depths share one bounded lookup without
+  // inventing the missing child or changing negated-condition handling.
+  Term deep = p;
+  for (unsigned i = 0; i < 40; ++i)
+    deep = t.land(deep, t.symbol("deep." + std::to_string(i), boolean));
+  deep = t.land(deep, q);
+  Term compound = t.land(p, q);
+  assert(t.land(deep, compound) == deep);
+  assert(t.isFalse(t.land(deep, t.lnot(compound))));
+  assert(t.isFalse(t.land(deep, t.land(t.lnot(p), r))));
+  assert(t.land(deep, t.lnot(t.land(t.lnot(p), r))) == deep);
+  Term unsettled = t.land(deep, t.land(p, r));
+  assert(unsettled != deep && !t.isFalse(unsettled));
+  // A fact past the original lookup bound remains unavailable.
+  Term beyond = p;
+  for (unsigned i = 0; i < 80; ++i)
+    beyond = t.land(beyond, t.symbol("beyond." + std::to_string(i), boolean));
+  beyond = t.land(beyond, q);
+  assert(t.land(beyond, compound) != beyond);
 }
