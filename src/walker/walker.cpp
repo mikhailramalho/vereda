@@ -75,6 +75,7 @@ struct FunctionInfo {
   DenseMap<const Loop *, bool> endlessLoop;
   DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
   DenseMap<std::pair<const Loop *, unsigned>, std::pair<uint64_t, uint64_t>> boundedLoop;
+  std::optional<DenseSet<const DILocalVariable *>> pointerHolders;
 };
 
 // One way into a block: the edge's guard and the values its phis take on it,
@@ -98,6 +99,7 @@ struct Return {
 };
 
 struct Frame {
+  uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
   SmallVector<std::pair<Term, Term>, 4> leakLocals; // object and live-scope guard
@@ -247,6 +249,16 @@ public:
     function(f, t.boolean(true), st);
   }
 
+  // The arrivals already captured their roots and graph predicates. Build
+  // one fixpoint after the walk, and replace it when the bound advances.
+  void finishLeaks() {
+    if (leakGuards.empty())
+      return;
+    Term lost = mem.untracked(exitGraph);
+    for (const auto &[index, guard] : leakGuards)
+      checks[index].violated = t.lor(checks[index].violated, t.land(guard, lost));
+  }
+
   // The number of loops summarised, as ESBMC prints it.
   void report() const {
     if (!summarised.empty())
@@ -278,6 +290,8 @@ public:
     }
     Stopped saved = std::move(*stopped);
     stopped.reset();
+    exitGraph = std::move(saved.exitGraph);
+    leakGuards = std::move(saved.leakGuards);
     checks.resize(saved.checks);
     for (size_t j = 0; j < saved.checks; ++j)
       checks[j].violated = saved.violated[j];
@@ -334,6 +348,8 @@ private:
   void checkpoint(const Frame &frame, Loop *l, unsigned iteration,
                   CallBase *call = nullptr, Term guard = {}, const memory::State &st = {}) {
     Stopped cp;
+    cp.exitGraph = exitGraph;
+    cp.leakGuards = leakGuards;
     cp.frame = frame;
     cp.loop = l;
     cp.iteration = iteration;
@@ -407,6 +423,7 @@ private:
         callStack.push_back({std::move(frame), std::move(pc.context), curStop});
         curStop = nullptr;
         frame = Frame();
+        frame.traceInvocation = trace.nextInvocation();
         frame.locals = std::move(pc.locals);
         for (Term p : pc.leakLocals)
           frame.leakLocals.push_back({p, t.boolean(true)});
@@ -1114,6 +1131,7 @@ private:
     if (t.isFalse(guard))
       return Frame();
     Frame frame;
+    frame.traceInvocation = trace.nextInvocation();
     frame.arrivals[&f.getEntryBlock()].push_back({guard, {}, st, enc.facts});
     size_t baseDepth = callStack.size();
     stack.push_back(&f);
@@ -2265,10 +2283,14 @@ private:
       for (const DbgRecord &rec : inst.getDbgRecordRange()) {
         if (trackExitRoots)
           updateNamedRoot(frame, rec, guard);
-        if (const CachedDbgAssign *a = cachedDbgAssign(rec))
+        if (const CachedDbgAssign *a = cachedDbgAssign(rec)) {
           if (Term v = traceValue(a->value))
             trace.add(Step::Assignment, guard, a->locId, a->textId, v, a->isUnsigned, 0, nullptr,
-                      {}, a->isFloat, a->isPointer, a->artificial, a->type);
+                      {}, a->isFloat, a->isPointer, a->artificial, a->type, 0,
+                      frame.traceInvocation, a->pointerLocal);
+          else if (a->pointerLocal)
+            trace.heapAliases = false;
+        }
       }
       if (isa<PHINode>(inst))
         continue;
@@ -3080,6 +3102,9 @@ private:
     // condition-variable calls write only the lock or condition they get,
     // which the program does not read, so they write nothing here and keep
     // the rest of an object holding one.
+    // Its implementation may also release a passed pointer. A source holder
+    // cannot safely name a freed allocation; omit heap aliases for this trace.
+    trace.heapAliases = false;
     unsigned params = c.getFunctionType()->getNumParams(), end = c.arg_size();
     StringRef f;
     bool format = c.getFunctionType()->isVarArg() && params &&
@@ -3770,15 +3795,26 @@ private:
     if (opts.property == Property::ValidMemCleanup)
       lost = mem.leaked(st);
     else if (opts.property == Property::ValidMemSafety && !abnormal)
-      lost = untracked(frame, inst, st);
+      lost = untracked(frame, inst, st, guard, !iterating && !summary ? &exitGraph : nullptr);
     else
       return;
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
+    bool deferred = opts.property == Property::ValidMemSafety && !iterating && !summary;
+    auto previous = claims.find({&at, &leakCheck});
+    unsigned index = previous == claims.end() ? checks.size() : previous->second;
+    Term was = index < checks.size() ? checks[index].violated : t.boolean(false);
     assertion(at, violated, "dereference failure: forgotten memory", "", &leakCheck,
               checks::Property::MemoryLeak);
+    if (deferred) {
+      // The trace keeps this arrival's guard. The claim gets the shared
+      // graph only after the walk, without changing any immediate checks.
+      checks[index].violated = was;
+      Term &where = leakGuards[index];
+      where = where ? t.lor(where, guard) : guard;
+    }
   }
 
   // At exit, only active frames contribute stack contents and register roots.
@@ -3787,9 +3823,15 @@ private:
   // SSA values used after the suspended instruction remain roots independently.
   // Main's return has no active-frame roots. Recursive frames or pointer-valued
   // aggregates that cannot be recovered conservatively suppress the check.
-  Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st) {
+  Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st,
+                 Term guard, memory::Memory::LeakGraph *graph) {
+    auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
+      if (!graph)
+        return mem.untracked(st, roots, stackRoots);
+      return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
+    };
     if (!isa<CallBase>(inst))
-      return mem.untracked(st, {}, {});
+      return capture({}, {});
     std::vector<Term> roots;
     SmallVector<Term, 8> stackRoots;
     auto addLocals = [&](const Frame &f) {
@@ -3862,7 +3904,7 @@ private:
         if (!add(i))
           return t.boolean(false);
     }
-    return mem.untracked(st, roots, stackRoots);
+    return capture(roots, stackRoots);
   }
 
   const DenseMap<ir::DebugRootVariable, bool> &preciseRootVariables(const Function &f) {
@@ -4184,6 +4226,7 @@ private:
     bool isPointer;
     bool artificial;
     const DIType *type;
+    bool pointerLocal;
   };
 
   struct CachedBranchSite {
@@ -4208,14 +4251,63 @@ private:
     return internLoc(inst.getDebugLoc(), inst.getFunction());
   }
 
+  // If any update cannot be followed, never register that variable as a holder.
+  // Dominance excludes the out-of-region debug uses left behind by LCSSA.
+  bool pointerHolder(const DbgVariableRecord &rec) {
+    Function &f = *const_cast<Function *>(rec.getFunction());
+    FunctionInfo &fi = info(f);
+    if (!fi.pointerHolders) {
+      fi.pointerHolders.emplace();
+      DenseMap<const DILocalVariable *, bool> reliable;
+      StringMap<const DILocalVariable *> names;
+      StringMap<bool> ambiguous;
+      // Global-to-SSA promotion gives a global a synthetic DILocalVariable.
+      // Its spelling is still global; this slice follows actual locals only.
+      for (const DICompileUnit *cu : f.getParent()->debug_compile_units())
+        for (const DIGlobalVariableExpression *g : cu->getGlobalVariables())
+          ambiguous[g->getVariable()->getName()] = true;
+      for (Instruction &i : instructions(f)) {
+        if (auto *a = dyn_cast<AllocaInst>(&i))
+          if (const DILocalVariable *var = ir::declaredVariable(*a)) {
+            reliable[var] = false;
+            ambiguous[var->getName()] = true;
+          }
+        for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange())) {
+          const DILocalVariable *var = d.getVariable();
+          auto [name, fresh] = names.try_emplace(var->getName(), var);
+          if (!fresh && name->second != var)
+            ambiguous[var->getName()] = true;
+          bool good = false;
+          if (std::optional<ir::DbgAssign> a = ir::dbgAssign(d);
+              a && ir::debugPointerLocal(d, *a, mem.pointerBits())) {
+            if (auto *v = dyn_cast<Instruction>(a->value))
+              good = v != &i && v->getFunction() == &f && fi.dt.dominates(v, &i);
+            else if (auto *v = dyn_cast<Argument>(a->value))
+              good = v->getParent() == &f;
+            else
+              good = isa<ConstantPointerNull>(a->value);
+          }
+          auto [it, inserted] = reliable.try_emplace(var, true);
+          it->second &= good;
+        }
+      }
+      for (auto [var, good] : reliable)
+        if (good && !ambiguous.lookup(var->getName()))
+          fi.pointerHolders->insert(var);
+    }
+    return fi.pointerHolders->contains(rec.getVariable());
+  }
+
   const CachedDbgAssign *cachedDbgAssign(const DbgRecord &rec) {
     auto [it, inserted] = dbgAssigns.try_emplace(&rec);
     if (inserted) {
       if (std::optional<ir::DbgAssign> a = ir::dbgAssign(rec)) {
         Type *ty = a->value->getType();
+        bool local = ir::debugPointerLocal(rec, *a, mem.pointerBits()) &&
+                     pointerHolder(cast<DbgVariableRecord>(rec));
         it->second = CachedDbgAssign{trace.internLoc(a->loc), trace.internText(a->name),
                                      a->value, a->isUnsigned, ty->isFloatingPointTy(),
-                                     ty->isPointerTy(), a->artificial, a->type};
+                                     ty->isPointerTy(), a->artificial, a->type, local};
       }
     }
     return it->second ? &*it->second : nullptr;
@@ -4480,6 +4572,10 @@ private:
   // valid, so a later free does not report the same object again; a free
   // whose checks do not count still releases, but prunes nothing.
   Term free(CallBase &c, Term guard, memory::State &st, bool release) {
+    // No allocation-lifetime events are needed by the text trace: conservatively
+    // omit all holder names if any visited path releases an object.
+    if (release)
+      trace.heapAliases = false;
     Term p = enc.value(c.getArgOperand(0));
     if (opts.pointerCheck && (opts.property == Property::All || opts.property == Property::ValidFree ||
                               opts.property == Property::ValidMemSafety)) {
@@ -4527,7 +4623,9 @@ private:
     ok = t.land(ok, mem.fits(size));
     if (!opts.forceMallocSuccess && !failureExits(c))
       ok = t.land(ok, enc.fresh(Type::getInt1Ty(c.getContext()), "malloc_succeeds"));
+    size_t firstObject = mem.objectCount();
     Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap, &st);
+    trace.heapObjects(firstObject, mem.objectCount());
     if (isCalloc) {
       // A size that is not constant gets a constant array of zeros, whatever
       // it is on the path. A product beyond the largest object makes ok
@@ -4554,7 +4652,11 @@ private:
   Trace &trace;
   TargetLibraryInfoImpl tlii;
   bool incremental;
+  memory::Memory::LeakGraph exitGraph;
+  DenseMap<unsigned, Term> leakGuards;
   struct Stopped {
+    memory::Memory::LeakGraph exitGraph;
+    DenseMap<unsigned, Term> leakGuards;
     Frame frame;
     Loop *loop = nullptr;
     unsigned iteration = 0;
@@ -4675,6 +4777,7 @@ bool Incremental::resumable() const { return impl->walk.resumable(); }
 Error Incremental::advance(unsigned bound) {
   try {
     impl->walk.advance(impl->entry, bound);
+    impl->walk.finishLeaks();
     impl->walk.report();
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
@@ -4687,6 +4790,7 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
   try {
     Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
     w.entry(entry);
+    w.finishLeaks();
     w.report();
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
@@ -4701,6 +4805,7 @@ Error transitions(Function &entry, const BasicBlock &header, const Options &opts
     Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
     w.iterate(header, out);
     w.entry(entry);
+    w.finishLeaks();
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }

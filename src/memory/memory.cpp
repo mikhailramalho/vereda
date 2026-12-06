@@ -737,14 +737,24 @@ Term Memory::leaked(const State &st) {
   return any;
 }
 
-Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
-                       llvm::ArrayRef<Term> stackRoots) {
+bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
+                         llvm::ArrayRef<Term> roots, llvm::ArrayRef<Term> stackRoots) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
     to = pointers(st, true, true);
   } catch (const Unsupported &) {
-    return t.boolean(false);
+    return false;
   }
+  // Only the copy captured by this exit is simplified. The stored root
+  // keeps its history for paths on which this exit does not occur.
+  auto captured = [&](Term p) {
+    auto truth = [&](Term c) {
+      if (t.entails(guard, c))
+        return 1;
+      return t.entails(guard, t.lnot(c)) ? 0 : -1;
+    };
+    return t.assuming(p, {}, 256, truth);
+  };
   auto live = [&](uint64_t o) {
     return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
   };
@@ -764,7 +774,7 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
     if (kind == Kind::Stack) {
       active = t.boolean(false);
       for (Term p : stackRoots)
-        active = t.lor(active, t.eq(object(p), t.bv(o, ObjBits)));
+        active = t.lor(active, t.eq(object(captured(p)), t.bv(o, ObjBits)));
       active = t.land(active, live(o));
       if (t.isFalse(active))
         continue;
@@ -779,10 +789,80 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
           from[x].push_back({o, cond});
       }
   }
-  for (const Term &r : roots)
+  for (Term r : roots) {
+    r = captured(r);
     for (uint64_t x : candidates(r))
       if (heap(x))
         root(x, t.eq(object(r), t.bv(x, ObjBits)));
+  }
+  Term before = graph.prefix ? graph.prefix : t.boolean(false);
+  graph.prefix = t.lor(before, guard);
+  ++graph.arrivals;
+  // Disjoint exit guards make an interval's OR equal to its last prefix
+  // minus the prefix before its first arrival. A gap or changed predicate
+  // closes the run; its earlier arrivals remain in finished. For one arrival,
+  // keep its guard directly: subtracting prefixes obscures that guard to the
+  // solver without sharing anything. Extending the run enables prefix sharing.
+  auto add = [&](LeakGraph::Entry &into, Term value) {
+    if (into.predicate == value && into.last + 1 == graph.arrivals) {
+      into.after = graph.prefix;
+      into.singleGuard = {};
+    } else {
+      if (into.predicate) {
+        Term where = into.singleGuard ? into.singleGuard
+                                      : t.land(into.after, t.lnot(into.before));
+        Term run = t.land(where, into.predicate);
+        into.finished = into.finished ? t.lor(into.finished, run) : run;
+      }
+      into.singleGuard = guard;
+      into.predicate = value;
+      into.before = before;
+      into.after = graph.prefix;
+    }
+    into.last = graph.arrivals;
+  };
+  for (uint64_t o = 1; o < objects.size(); ++o)
+    if (heap(o)) {
+      Term alive = live(o);
+      add(graph.live[o], alive);
+      if (!objects[o].libraryHeld)
+        add(graph.lost[o], alive);
+    }
+  for (const auto &[x, where] : rooted)
+    add(graph.rooted[x], where);
+  // Fold only this arrival's edge predicate under its guard, just as for
+  // roots. Other exits keep their captured predicates and memory states.
+  for (const auto &[x, ys] : from)
+    for (const auto &[y, where] : ys)
+      add(graph.from[x][y], captured(where));
+  return true;
+}
+
+Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
+                       llvm::ArrayRef<Term> stackRoots) {
+  LeakGraph graph;
+  if (!trackLeaks(graph, t.boolean(true), st, roots, stackRoots))
+    return t.boolean(false);
+  return untracked(graph, true);
+}
+
+Term Memory::untracked(const LeakGraph &graph, bool assertConstraints) {
+  const auto &from = graph.from;
+  auto predicate = [&](const LeakGraph::Entry &run) {
+    if (!run.predicate)
+      return t.boolean(false);
+    Term where = run.singleGuard ? run.singleGuard : t.land(run.after, t.lnot(run.before));
+    Term open = t.land(where, run.predicate);
+    return run.finished ? t.lor(run.finished, open) : open;
+  };
+  auto live = [&](uint64_t o) { return predicate(graph.live.lookup(o)); };
+  Term constraints = t.boolean(true);
+  auto constrain = [&](Term c) {
+    if (assertConstraints)
+      t.addConstraint(c);
+    else
+      constraints = t.land(constraints, c);
+  };
   // Where each heap object is reachable from a root: with heap objects
   // pointing to others, the least fixpoint, so that a cycle or a chain of
   // lost objects is lost too (#764). A fresh reach and rank per object
@@ -792,8 +872,7 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
   // hold exactly for the objects a chain from a root reaches.
   llvm::DenseMap<uint64_t, Term> reach;
   auto rootedAt = [&](uint64_t x) {
-    Term r = rooted.lookup(x);
-    return r ? r : t.boolean(false);
+    return predicate(graph.rooted.lookup(x));
   };
   if (!from.empty()) {
     llvm::SmallVector<uint64_t, 16> nodes;
@@ -814,21 +893,20 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
     for (uint64_t x : nodes) {
       Term some = rootedAt(x), lower = some;
       for (const auto &[y, cond] : from.lookup(x)) {
-        Term step = t.land(reach[y], t.land(live(y), cond));
+        Term step = t.land(reach[y], t.land(live(y), predicate(cond)));
         some = t.lor(some, step);
         lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
       }
-      t.addConstraint(t.implies(some, reach[x]));
-      t.addConstraint(t.implies(reach[x], lower));
+      constrain(t.implies(some, reach[x]));
+      constrain(t.implies(reach[x], lower));
     }
   }
   Term any = t.boolean(false);
-  for (uint64_t o = 1; o < objects.size(); ++o)
-    if (objects[o].kind == Kind::Heap && !objects[o].libraryHeld) {
-      Term where = reach.lookup(o);
-      any = t.lor(any, t.land(live(o), t.lnot(where ? where : rootedAt(o))));
-    }
-  return any;
+  for (const auto &[o, alive] : graph.lost) {
+    Term where = reach.lookup(o);
+    any = t.lor(any, t.land(predicate(alive), t.lnot(where ? where : rootedAt(o))));
+  }
+  return t.land(constraints, any);
 }
 
 Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
