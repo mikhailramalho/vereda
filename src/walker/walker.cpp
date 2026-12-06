@@ -2973,14 +2973,10 @@ private:
       Term p = enc.value(c.getArgOperand(0)), length = enc.value(c.getArgOperand(2));
       unsigned kind = cast<ConstantInt>(c.getArgOperand(3))->getZExtValue();
       Term touched = t.lnot(t.eq(length, t.bv(0, length.width())));
-      // The null check stays even where the path's facts already rule null
-      // out: its negation in the guard is what lets Memory::side send a
-      // later store through an ite(c, p, null) pointer to p alone. Without
-      // it the store also lands in object 0, which havocCall's reach then
-      // takes as outside memory holding pointers, so a bodyless call
-      // clobbers every exposed object (#962).
+      // Path facts discharge repeated null tests. Memory::side consults the
+      // same facts when selecting the live arm of a nullable pointer.
       Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne()
-                      ? t.land(touched, mem.equal(p, mem.null()))
+                      ? t.land(touched, enc.assuming(mem.equal(p, mem.null())))
                       : t.boolean(false);
       Term freed = t.land(touched, mem.freed(st, p));
       Term invalid = t.land(touched, mem.garbage(p));

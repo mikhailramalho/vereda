@@ -56,8 +56,15 @@ public:
       : t(t), s(t.solver()), mem(mem),
         fpEncoding(fp2bv ? camada::FPEncoding::BV : camada::FPEncoding::Native) {
     mem.known = [this](const Term &x) { return known(facts, x); };
+    mem.decideCondition = [this](const Term &c) {
+      Term v = assuming(c);
+      return this->t.isTrue(v) ? 1 : this->t.isFalse(v) ? 0 : -1;
+    };
   }
-  ~Encoder() { mem.known = {}; }
+  ~Encoder() {
+    mem.known = {};
+    mem.decideCondition = {};
+  }
   camada::SMTSolver &solver() { return s; }
   Terms &terms() { return t; }
   unsigned symbolCount() const { return freshCount; }

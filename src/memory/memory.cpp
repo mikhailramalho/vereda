@@ -1775,12 +1775,16 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   return r;
 }
 
-int Memory::side(const Term &c) {
-  if (!context)
-    return -1;
-  if (t.entails(context, c))
-    return 1;
-  return t.entails(context, t.lnot(c)) ? 0 : -1;
+int Memory::side(const Term &c, bool writing) {
+  if (context) {
+    if (t.entails(context, c))
+      return 1;
+    if (t.entails(context, t.lnot(c)))
+      return 0;
+  }
+  // Facts select an effect's destination, without specializing the pointer
+  // values returned by loads and address conversions to the current path.
+  return writing && decideCondition ? decideCondition(c) : -1;
 }
 
 State::Cell Memory::readByte(const State &st, Term at, bool withProvenance) {
@@ -1802,7 +1806,7 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c) {
   at = fieldPointer(at);
   Term cond, x, y;
   if (t.split(at, cond, x, y)) { // each side keeps its old byte unless chosen
-    if (int pick = side(cond); pick >= 0) {
+    if (int pick = side(cond, /*writing=*/true); pick >= 0) {
       writeByte(st, pick ? x : y, c);
       return;
     }
