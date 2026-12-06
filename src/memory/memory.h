@@ -258,6 +258,26 @@ public:
   // The same for the len bytes at p, len a pointer-width term, as set
   // writes them (#760).
   void havoc(State &st, encode::Term p, encode::Term len, std::optional<uint64_t> bound);
+  struct LoopScalarObject {
+    encode::Term pointer; // start of one complete possible destination
+    bool garbage;        // some byte may retain GarbageProvenance
+    std::vector<encode::Term> initialised; // old bits, when tracking init
+  };
+  // A read-only plan for every object invariant roots may name under guard.
+  // The guard must exclude object 0, even a null base: varying GEP offsets
+  // from it could write nonzero addresses in the modeled outside memory.
+  // Reject unexplained/integer-derived targets, constants, and provenance
+  // other than integers or garbage. Traversals have no destination budget.
+  // With init tracking, snapshot every byte before any havoc; unknown sizes
+  // or sizes above MaxBytes retain the existing unsupported fallback.
+  // The caller must prove root invariance and scalar-only writes, excluding
+  // lifetime/allocation effects and initialisation-copy resets. Plain havoc
+  // may use an integer-only plan; garbage must be preserved or rejected.
+  // Restore old-or-fresh init bits after havoc, which otherwise marks every
+  // byte initialised, including bytes no iteration need have written.
+  // This changes no contents, provenance, initialisation, size or liveness.
+  std::vector<LoopScalarObject> loopScalarObjects(
+      const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard);
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is
@@ -305,12 +325,14 @@ public:
   encode::Term leaked(const State &st);
   // Where some live heap object is no longer tracked (valid-memtrack): no
   // pointer to it is held by a static object, another live heap object, a
-  // local when stack is set, or roots (the pointers in registers). The
+  // local in stackRoots, or roots (the pointers in registers). A conditional
+  // stack root is its pointer where live and null elsewhere. The
   // pointers pointers() finds over-approximate those memory holds, so this
   // under-approximates the objects lost: one held only by other lost objects
   // (a cycle, or a list behind a lost head) is not counted. False where
   // pointers() cannot tell what memory holds.
-  encode::Term untracked(const State &st, bool stack, llvm::ArrayRef<encode::Term> roots);
+  encode::Term untracked(const State &st, llvm::ArrayRef<encode::Term> roots,
+                        llvm::ArrayRef<encode::Term> stackRoots);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets
@@ -340,6 +362,7 @@ public:
   static constexpr unsigned MaxReachCondition = 16;
 
 private:
+  friend struct MemoryNullMemoTest;
   encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
   encode::Term fromAddress(encode::Term a, unsigned &budget,
                            llvm::DenseMap<const void *, encode::Term> &memo);
@@ -357,6 +380,7 @@ private:
   // outside the program hold the pointers stored, and so point to every
   // object they may point to (#774).
   encode::Term nonNull(encode::Term p);
+  encode::Term isNull(encode::Term p, llvm::DenseMap<const void *, encode::Term> &memo);
   encode::Term isNullMemo(encode::Term p, llvm::DenseMap<const void *, encode::Term> &memo);
   encode::Term alignedMemo(encode::Term p, uint64_t align,
                            llvm::DenseMap<const void *, encode::Term> &memo);

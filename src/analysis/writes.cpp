@@ -3,10 +3,13 @@
 #include "util/unsupported.h"
 
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
 
 using namespace llvm;
 
@@ -33,20 +36,64 @@ bool writesNothing(StringRef name, unsigned args) {
          name.starts_with("llvm.stacksave") || name.starts_with("llvm.stackrestore");
 }
 
+bool copiedInitialisation(const Value *root) {
+  SmallVector<const Value *, 8> work{root};
+  SmallPtrSet<const Value *, 16> seen;
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    if (isa<LoadInst, Argument, CallBase>(v))
+      return true;
+    if (isa<PHINode, SelectInst, CastInst, FreezeInst>(v))
+      for (const Value *op : cast<Instruction>(v)->operands())
+        if (!isa<BasicBlock>(op))
+          work.push_back(op);
+  }
+  return false;
+}
+
 struct Writes {
   const Loop &l;
-  SmallSetVector<const Value *, 4> objects;
+  LoopWrites result;
+  std::string extendedError;
+  SmallVector<const AllocaInst *, 4> calleeLocals;
+  DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
+  SmallVector<const CallBase *, 8> callSites;
+  SmallSetVector<const Argument *, 4> formals;
   SmallPtrSet<const Function *, 8> walked;
   SmallVector<const Function *, 8> pending;
 
-  void instruction(const Instruction &inst) {
+  explicit Writes(const Loop &loop) : l(loop) {}
+
+  void rejectExtended(std::string error) {
+    if (extendedError.empty())
+      extendedError = std::move(error);
+  }
+
+  void instruction(const Instruction &inst, bool inCallee = false) {
+    if (auto *a = dyn_cast<AllocaInst>(&inst)) {
+      if (!inCallee || !a->isStaticAlloca())
+        rejectExtended("a loop transition with an allocation in its body");
+      else
+        calleeLocals.push_back(a);
+    }
     SmallVector<const Value *, 2> targets;
-    if (auto *s = dyn_cast<StoreInst>(&inst))
+    if (auto *s = dyn_cast<StoreInst>(&inst)) {
+      result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
+                           s->getValueOperand()->getType()->isFloatingPointTy();
+      result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
-    else if (auto *a = dyn_cast<AtomicRMWInst>(&inst))
+    }
+    else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
+      result.scalarOnly &= a->getValOperand()->getType()->isIntegerTy() ||
+                           a->getValOperand()->getType()->isFloatingPointTy();
       targets.push_back(a->getPointerOperand());
-    else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst))
+    }
+    else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst)) {
+      result.scalarOnly &= x->getNewValOperand()->getType()->isIntegerTy();
       targets.push_back(x->getPointerOperand());
+    }
     else if (auto *c = dyn_cast<CallBase>(&inst))
       call(*c, targets);
     else if (inst.mayWriteToMemory())
@@ -57,10 +104,19 @@ struct Writes {
       for (const Value *o : under) {
         auto *a = dyn_cast<AllocaInst>(o);
         if (isa<GlobalVariable>(o) || (a && a->getFunction() == l.getHeader()->getParent() &&
-                                       !l.contains(a)))
-          objects.insert(o);
-        else if (!a)
-          throw Unsupported("a loop transition writing through a pointer it cannot place");
+                                     !l.contains(a)))
+          result.objects.insert(o);
+        else if (!a) {
+          if (inCallee) {
+            if (auto *arg = dyn_cast<Argument>(o)) {
+              result.usesMappedRoots = true;
+              formals.insert(arg);
+              continue;
+            }
+            rejectExtended("a loop transition writing through a foreign callee pointer");
+          }
+          result.pointerRoots.insert(o);
+        }
       }
     }
   }
@@ -69,40 +125,212 @@ struct Writes {
     auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
     if (!f)
       throw Unsupported("a loop transition over an indirect call");
+    if (!isa<CallInst>(c) || c.hasOperandBundles() ||
+        (c.getCalledFunction() != f && !f->isDeclaration()))
+      rejectExtended("a loop transition over an indirect or exceptional call");
+    StringRef name = f->getName();
+    if (name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
+        name == "__vereda_library_held" || name.starts_with("llvm.lifetime") ||
+        name.starts_with("llvm.stacksave") || name.starts_with("llvm.stackrestore"))
+      rejectExtended("a loop transition with allocation or lifetime effects");
+    for (unsigned i = 0; i < c.arg_size(); ++i)
+      if (c.paramHasAttr(i, Attribute::ByVal) || c.paramHasAttr(i, Attribute::InAlloca) ||
+          c.paramHasAttr(i, Attribute::Preallocated))
+        rejectExtended("a loop transition with an implicit argument allocation");
     if (!f->isDeclaration()) {
+      calls[c.getFunction()].push_back(f);
+      callSites.push_back(&c);
       if (walked.insert(f).second)
         pending.push_back(f);
       return;
     }
-    StringRef name = f->getName();
-    if (c.onlyReadsMemory() || writesNothing(name, c.arg_size()))
+    if (writesNothing(name, c.arg_size()))
       return;
+    if (c.onlyReadsMemory()) {
+      if (!f->isIntrinsic() || c.mayHaveSideEffects())
+        rejectExtended("a loop transition over a call to " + name.str());
+      return;
+    }
     if (isa<AnyMemIntrinsic>(c) || name == "memset" || name == "memcpy" || name == "memmove" ||
         name == "__VERIFIER_nondet_memory") {
+      bool copy = isa<AnyMemTransferInst>(c) || name == "memcpy" || name == "memmove";
+      result.scalarOnly &= !copy;
+      result.mayCopyInitialisation |= copy;
       targets.push_back(c.getArgOperand(0));
       return;
     }
     if (!f->isIntrinsic())
       throw Unsupported("a loop transition over a call to " + name.str());
+    rejectExtended("a loop transition over a call to " + name.str());
     for (unsigned i = 0; i < c.arg_size(); ++i)
       if (c.getArgOperand(i)->getType()->isPointerTy() && !c.onlyReadsMemory(i))
         targets.push_back(c.getArgOperand(i));
   }
+
+  // Lift formal destinations to the complete union of call-site actuals.
+  // Only the loop's frame may supply SSA bindings to the walker. Acyclic
+  // call graphs permit memoizing each formal without enumerating paths.
+  void mapFormals() {
+    DenseMap<const Function *, SmallVector<const CallBase *, 4>> callers;
+    for (const CallBase *c : callSites)
+      callers[c->getCalledFunction()].push_back(c);
+    const Function *owner = l.getHeader()->getParent();
+    using Roots = SmallSetVector<const Value *, 4>;
+    DenseMap<const Argument *, Roots> mapped;
+    struct Frame {
+      const Argument *arg;
+      SmallVector<const Value *, 4> dependencies;
+      size_t next = 0;
+      Roots roots;
+    };
+    SmallPtrSet<const Value *, 16> checkedActuals;
+    auto checkActual = [&](const Value *actual) {
+      SmallVector<const Value *, 8> work{actual};
+      while (!work.empty()) {
+        const Value *v = work.pop_back_val();
+        if (!checkedActuals.insert(v).second)
+          continue;
+        if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())
+          throw Unsupported("a loop transition mapping a non-default address space");
+        if (auto *i = dyn_cast<Instruction>(v);
+            i && i->getFunction() != owner && isa<LoadInst, CallBase, PHINode, FreezeInst>(i))
+          throw Unsupported("a loop transition mapping a foreign instruction root");
+        if (auto *g = dyn_cast<GEPOperator>(v))
+          work.push_back(g->getPointerOperand());
+        else if (auto *s = dyn_cast<SelectInst>(v)) {
+          work.push_back(s->getTrueValue());
+          work.push_back(s->getFalseValue());
+        } else if (auto *c = dyn_cast<Operator>(v);
+                   c && (c->getOpcode() == Instruction::BitCast ||
+                         c->getOpcode() == Instruction::AddrSpaceCast))
+          work.push_back(c->getOperand(0));
+      }
+    };
+    auto frame = [&](const Argument *a) {
+      Frame f{a};
+      auto *type = dyn_cast<PointerType>(a->getType());
+      if (!type || type->getAddressSpace())
+        throw Unsupported("a loop transition mapping a non-default address space");
+      auto found = callers.find(a->getParent());
+      if (found == callers.end())
+        throw Unsupported("a loop transition with an unmapped callee argument");
+      for (const CallBase *call : found->second) {
+        if (a->getArgNo() >= call->arg_size() ||
+            call->getArgOperand(a->getArgNo())->getType() != a->getType())
+          throw Unsupported("a loop transition with incompatible callee arguments");
+        const Value *actual = call->getArgOperand(a->getArgNo());
+        checkActual(actual);
+        SmallVector<const Value *, 4> roots;
+        getUnderlyingObjects(actual, roots);
+        if (roots.empty())
+          throw Unsupported("a loop transition mapping an unexplained pointer root");
+        f.dependencies.append(roots);
+      }
+      return f;
+    };
+    for (const Argument *root : formals) {
+      if (!mapped.contains(root)) {
+        SmallVector<Frame, 8> work;
+        work.push_back(frame(root));
+        while (!work.empty()) {
+          Frame &f = work.back();
+          if (f.next == f.dependencies.size()) {
+            mapped.try_emplace(f.arg, std::move(f.roots));
+            work.pop_back();
+            continue;
+          }
+          const Value *v = f.dependencies[f.next];
+          auto *type = dyn_cast<PointerType>(v->getType());
+          if (!type || type->getAddressSpace())
+            throw Unsupported("a loop transition mapping a non-default address space");
+          if (auto *a = dyn_cast<Argument>(v); a && a->getParent() != owner) {
+            auto found = mapped.find(a);
+            if (found == mapped.end()) {
+              work.push_back(frame(a));
+              continue;
+            }
+            f.roots.insert(found->second.begin(), found->second.end());
+          } else {
+            if (auto *i = dyn_cast<Instruction>(v);
+                i && !isa<AllocaInst>(i) && i->getFunction() != owner)
+              throw Unsupported("a loop transition mapping a foreign instruction root");
+            f.roots.insert(v);
+          }
+          ++f.next;
+        }
+      }
+      for (const Value *v : mapped.find(root)->second) {
+        if (auto *a = dyn_cast<AllocaInst>(v)) {
+          if (a->getFunction() == owner && !l.contains(a))
+            result.objects.insert(a);
+          // Other allocas are private callee storage, validated before this
+          // closure. They are created after the pre-state, unlike other arms.
+        } else if (isa<GlobalVariable>(v))
+          result.objects.insert(v);
+        else
+          result.pointerRoots.insert(v);
+      }
+    }
+  }
+
+  void rejectRecursion() {
+    DenseMap<const Function *, unsigned> colour;
+    for (const auto &entry : calls) {
+      if (colour.lookup(entry.first))
+        continue;
+      SmallVector<std::pair<const Function *, size_t>, 8> work{{entry.first, 0}};
+      colour[entry.first] = 1;
+      while (!work.empty()) {
+        auto &[f, next] = work.back();
+        auto found = calls.find(f);
+        if (found == calls.end() || next == found->second.size()) {
+          colour[f] = 2;
+          work.pop_back();
+          continue;
+        }
+        const Function *callee = found->second[next++];
+        if (colour.lookup(callee) == 1)
+          throw Unsupported("a loop transition through recursive calls");
+        if (!colour.lookup(callee)) {
+          colour[callee] = 1;
+          work.push_back({callee, 0});
+        }
+      }
+    }
+  }
 };
 
-} // namespace
-
-SmallSetVector<const Value *, 4> writtenObjects(const Loop &l) {
-  Writes w{l, {}, {}, {}};
+LoopWrites scan(const Loop &l) {
+  Writes w(l);
   for (const BasicBlock *bb : l.blocks())
     for (const Instruction &inst : *bb)
       w.instruction(inst);
   while (!w.pending.empty()) {
     const Function *f = w.pending.pop_back_val();
     for (const Instruction &inst : instructions(*f))
-      w.instruction(inst);
+      w.instruction(inst, true);
   }
-  return std::move(w.objects);
+  if (w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
+    if (!w.extendedError.empty())
+      throw Unsupported(w.extendedError);
+    w.rejectRecursion();
+    // A private callee local is born after the pre-state and expires on
+    // return. Only extended loops need this capture proof; known-only loops
+    // keep their existing local handling without extra capture queries.
+    for (const AllocaInst *a : w.calleeLocals)
+      if (capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
+                                                capturesAnything).WithRet))
+        throw Unsupported("a loop transition with an allocation in its body");
+    if (w.result.usesMappedRoots)
+      w.mapFormals();
+  }
+  return std::move(w.result);
+}
+
+} // namespace
+
+LoopWrites loopWrites(const Loop &l) {
+  return scan(l);
 }
 
 } // namespace vereda::analysis

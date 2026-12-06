@@ -1061,7 +1061,7 @@ def mark(tests, runner):
                                     env={**os.environ, "REGRESS_REMARK": "1"})
 
     flipped = 0
-    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+    with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
         for test, proc in pool.map(check, tests):
             lines = proc.stdout.splitlines()
             now = next((l[len("verdict: "):] for l in reversed(lines)
