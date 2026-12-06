@@ -80,7 +80,7 @@ void Memory::ensureLayout(uint64_t id) {
                                  t.bv(0, ptrBits)));
   t.addConstraint(layout);
   end = t.add(o.base, o.size);
-  if (bases && o.exposed)
+  if (bases)
     t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), o.base));
 }
 
@@ -104,7 +104,10 @@ Term Memory::base(Term obj) {
         ensureLayout(id);
     bases = t.symbol("bases", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
     for (unsigned id = 0; id < objects.size(); ++id)
-      if (id == 0 || objects[id].exposed)
+      // Stored private pointers can also have a symbolic provenance ID.
+      // Bind their already materialized address without laying out other
+      // private objects merely because the base array is needed.
+      if (id == 0 || objects[id].laidOut)
         t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), objects[id].base));
     if (trackGarbage)
       t.addConstraint(t.eq(t.select(bases, garbage), objects[0].base));
@@ -200,7 +203,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     if (align > 1)
       layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)), t.bv(0, ptrBits)));
     t.addConstraint(unconditional ? layout : t.implies(exists, layout));
-    if (bases && exposed)
+    if (bases)
       t.addConstraint(t.eq(t.select(bases, obj), b));
     objects.push_back({b, size, exists, align, exposed, true, kind});
     llvm::sort(at);
@@ -225,7 +228,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)),
                                        t.bv(0, ptrBits)));
   t.addConstraint(unconditional ? layout : t.implies(exists, layout));
-  if (bases && exposed)
+  if (bases)
     t.addConstraint(t.eq(t.select(bases, obj), b));
   objects.push_back({b, size, exists, align, exposed, true, kind});
   end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space

@@ -79,5 +79,135 @@ int main() {
       guard = t.land(guard, c);
     }
     check(deep, guard);
+    // Conditional stores retain their old bytes, private pointer
+    // provenance and snapshots across unrelated writes and later joins.
+    auto *i32 = llvm::Type::getInt32Ty(ctx);
+    Term target = mem.allocate(t.bv(32, bits), 8, t.boolean(true), false);
+    mem.own(st, target);
+    mem.store(st, target, t.bv(13, 32), i32);
+    Term dst = mem.allocate(t.bv(32, bits), 8, t.boolean(true), false);
+    Term other = mem.allocate(t.bv(32, bits), 8, t.boolean(true));
+    Term tail = mem.advance(dst, t.bv(24, bits));
+    mem.store(st, tail, t.bv(37, 32), i32);
+    mem.store(st, other, t.bv(51, 32), i32);
+    auto before = st;
+    Term at = t.ite(g, mem.advance(dst, t.bv(4, bits)),
+                        mem.advance(mem.null(), t.bv(4, bits)));
+    mem.store(st, at, target, ptr);
+    auto after = st;
+    mem.store(st, other, t.bv(63, 32), i32);
+    unsigned batchCase = 0;
+    auto equal = [&](Term actual, Term expected) {
+      ++batchCase;
+      assert((*solver)->checkSatAssuming({}) == camada::CheckResult::SAT);
+      auto result = (*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(actual, expected)))});
+      if (result != camada::CheckResult::UNSAT)
+        std::fprintf(stderr, "Conditional store case %u width %u failed\n", batchCase, bits);
+      assert(result == camada::CheckResult::UNSAT);
+    };
+    Term loaded = mem.load(st, at, ptr);
+    equal(loaded, target);
+    equal(mem.load(st, loaded, i32), t.bv(13, 32));
+    mem.store(st, target, t.bv(19, 32), i32);
+    equal(mem.load(st, loaded, i32), t.bv(19, 32));
+    equal(mem.load(after, mem.load(after, at, ptr), i32), t.bv(13, 32));
+    equal(mem.load(before, other, i32), t.bv(51, 32));
+    equal(mem.load(st, other, i32), t.bv(63, 32));
+    auto joined = mem.ite(h, st, before);
+    equal(mem.load(joined, tail, i32), t.bv(37, 32));
+    // An owned object's earlier snapshot still uses shared storage. The
+    // conditional write must respect that snapshot's index representation.
+    Term late = mem.allocate(t.bv(32, bits), 8, t.boolean(true), false);
+    auto unowned = st;
+    mem.own(st, late);
+    Term lateAt = t.ite(h, mem.advance(late, t.bv(4, bits)),
+                            mem.advance(other, t.bv(4, bits)));
+    mem.store(unowned, lateAt, t.bv(71, 32), i32);
+    equal(mem.load(unowned, lateAt, i32), t.bv(71, 32));
+    // Conditional allocations materialize their layout immediately, even
+    // when private and allocated after the base array was created.
+    Term eager = mem.allocate(t.bv(32, bits), 8, h, false);
+    mem.own(st, eager);
+    mem.store(st, eager, t.bv(83, 32), i32);
+    mem.store(st, at, eager, ptr);
+    Term eagerLoaded = mem.load(st, at, ptr);
+    equal(eagerLoaded, eager);
+    equal(mem.load(st, eagerLoaded, i32), t.bv(83, 32));
+    Term overlapping = t.ite(g, mem.advance(dst, t.bv(4, bits)),
+                                mem.advance(dst, t.bv(6, bits)));
+    mem.store(st, overlapping, t.bv(0xdeadbeef, 32), i32);
+    equal(mem.load(st, overlapping, i32), t.bv(0xdeadbeef, 32));
+    // The inactive stack destination is not a root at program exit. A
+    // pointer written there must not make the heap allocation reachable
+    // through the static destination on the opposite side of the choice.
+    auto reachSolver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(reachSolver);
+    Terms rt(**reachSolver);
+    Term rg = rt.symbol("reach-choice", (*reachSolver)->mkBoolSort());
+    auto sameReach = [&](Term actual, Term expected) {
+      assert((*reachSolver)->checkSatAssuming({}) == camada::CheckResult::SAT);
+      assert((*reachSolver)->checkSatAssuming({rt.solverTerm(rt.lnot(rt.eq(actual, expected)))}) ==
+             camada::CheckResult::UNSAT);
+    };
+    Memory reach(rt, dl);
+    auto rs = reach.initial();
+    Term staticSlot = reach.allocate(rt.bv(16, bits), 8, rt.boolean(true), true,
+                                    Memory::Kind::Static);
+    Term stackSlot = reach.allocate(rt.bv(16, bits), 8, rt.boolean(true), true,
+                                   Memory::Kind::Stack);
+    Term heap = reach.allocate(rt.bv(16, bits), 8, rt.boolean(true), true,
+                              Memory::Kind::Heap);
+    Term unknownOffset = rt.symbol("reach-offset", (*reachSolver)->mkBVSort(bits));
+    reach.store(rs, staticSlot, heap, ptr);
+    reach.load(rs, reach.advance(staticSlot, unknownOffset), llvm::Type::getInt8Ty(ctx));
+    // This old shared pointer is overwritten before the conditional store.
+    // It must remain overwritten when later reads flush the byte cache.
+    reach.store(rs, staticSlot, reach.null(), ptr);
+    reach.store(rs, stackSlot, reach.null(), ptr);
+    Term staticNext = reach.advance(staticSlot, rt.bv(8, bits));
+    Term stackNext = reach.advance(stackSlot, rt.bv(8, bits));
+    reach.store(rs, rt.ite(rg, staticNext, stackNext), heap, ptr);
+    auto lost = [&]() {
+      Memory::LeakGraph graph;
+      assert(reach.trackLeaks(graph, rt.boolean(true), rs, {}, {}));
+      return reach.untracked(graph);
+    };
+    sameReach(lost(), rt.lnot(rg));
+    reach.load(rs, reach.advance(staticSlot, unknownOffset), llvm::Type::getInt8Ty(ctx));
+    sameReach(lost(), rt.lnot(rg));
+    reach.store(rs, staticNext, reach.null(), ptr);
+    sameReach(lost(), rt.boolean(true));
+
+    // A private address observed before the base array is created, and
+    // private allocations materialized after it, obey the same lookup.
+    auto baseSolver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(baseSolver);
+    Terms bt(**baseSolver);
+    Memory baseMemory(bt, dl);
+    Term early = baseMemory.allocate(bt.bv(16, bits), 8, bt.boolean(true), false);
+    Term earlyAddress = baseMemory.address(early);
+    Term dynamicId = bt.symbol("private-base-id",
+                               (*baseSolver)->mkBVSort(baseMemory.object(early).width()));
+    Term lookup = baseMemory.address(baseMemory.ptr(dynamicId, bt.bv(0, bits)));
+    auto sameBase = [&](Term p, Term address) {
+      assert((*baseSolver)->checkSatAssuming({}) == camada::CheckResult::SAT);
+      assert((*baseSolver)->checkSatAssuming({
+                 bt.solverTerm(bt.eq(dynamicId, baseMemory.object(p))),
+                 bt.solverTerm(bt.lnot(bt.eq(lookup, address)))}) ==
+             camada::CheckResult::UNSAT);
+    };
+    sameBase(early, earlyAddress);
+    Term exists = bt.symbol("private-late-exists", (*baseSolver)->mkBoolSort());
+    Term conditional = baseMemory.allocate(bt.bv(16, bits), 8, exists, false);
+    sameBase(conditional, baseMemory.address(conditional));
+    Term deferred = baseMemory.allocate(bt.bv(16, bits), 8, bt.boolean(true), false);
+    sameBase(deferred, baseMemory.address(deferred));
+    auto objectMark = baseMemory.markObjects();
+    uint64_t epoch = bt.constraintsEpoch();
+    baseMemory.allocate(bt.bv(16, bits), 8, bt.boolean(true), false);
+    assert(bt.constraintsEpoch() == epoch); // an unobserved private address stays deferred
+    baseMemory.rollbackObjects(objectMark);
+    Term replacement = baseMemory.allocate(bt.bv(16, bits), 8, bt.boolean(true), false);
+    sameBase(replacement, baseMemory.address(replacement));
   }
 }
