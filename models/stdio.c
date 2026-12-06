@@ -314,8 +314,7 @@ char *tempnam(const char *dir, const char *pfx) {
 
 // C17 7.21.5.2: fflush returns 0 or EOF. It writes nothing the program sees
 // but the buffer of an fmemopen or open_memstream stream, which the shared
-// stream havoc writes. The unlocked entry uses the same model;
-// making the two entry points call each other would recurse.
+// stream havoc writes. The unlocked entry calls this same model.
 // fflush(NULL) flushes the memstream too (glibc flushes all streams).
 int fflush(FILE *s) {
   if (memstream && (!s || s == memstream))
@@ -413,8 +412,7 @@ size_t __fpending(FILE *s) {
 }
 
 // Seeks leave descriptor offsets abstract. In particular, do not assume a
-// successful lseek offset is nonnegative for every kind of device. A FILE
-// seek can flush an output buffer, so it shares fflush's buffer effect.
+// successful lseek offset is nonnegative for every kind of device.
 off_t lseek(int fd, off_t offset, int whence) {
   (void)offset;
   (void)whence;
@@ -438,6 +436,8 @@ __off64_t lseek64(int fd, __off64_t offset, int whence) {
   return __VERIFIER_nondet_longlong();
 }
 
+// A FILE seek may flush its output buffer. Preserve reachable buffer
+// writes with the narrow stream hook rather than the fflush fallback.
 int fseeko(FILE *s, off_t offset, int whence) {
   (void)offset;
   (void)whence;

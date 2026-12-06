@@ -5,6 +5,7 @@
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/load.h"
+#include "util/unsupported.h"
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/Dominators.h>
@@ -18,6 +19,36 @@
 #include <vector>
 
 int main() {
+  // A stream hook may change reachable buffers, not just the FILE object.
+  // Until summaries cover that closure, reject it rather than losing writes.
+  {
+    llvm::LLVMContext ctx;
+    llvm::Module mod("stream_hook", ctx);
+    auto *voidTy = llvm::Type::getVoidTy(ctx);
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *hook = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {ptr}, false),
+        llvm::Function::ExternalLinkage, "__vereda_havoc_stream", mod);
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(voidTy, {ptr}, false),
+                                    llvm::Function::ExternalLinkage, "main", mod);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto *body = llvm::BasicBlock::Create(ctx, "loop", fn);
+    llvm::IRBuilder<> b(entry);
+    b.CreateBr(body);
+    b.SetInsertPoint(body);
+    b.CreateCall(hook, {fn->getArg(0)});
+    b.CreateBr(body);
+    llvm::DominatorTree dt(*fn);
+    llvm::LoopInfo li(dt);
+    assert(!li.empty());
+    bool rejected = false;
+    try { (void)vereda::analysis::loopWrites(**li.begin()); }
+    catch (const vereda::Unsupported &e) {
+      rejected = llvm::StringRef(e.what()).contains("__vereda_havoc_stream");
+    }
+    assert(rejected);
+  }
+
   // 1. Deep call chain (100,000 functions) in termination() and loopWrites().
   {
     llvm::LLVMContext ctx;

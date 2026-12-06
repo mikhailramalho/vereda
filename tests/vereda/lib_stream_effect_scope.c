@@ -34,12 +34,14 @@ int main(void) {
   (void)fseeko(s, 0, SEEK_SET);
 #elif OP == 3
   (void)fseeko64(s, 0, SEEK_SET);
+// OP 4 and 5 are exercised by the including lib_flush_wide_effects.c.
 #elif OP == 4
   (void)fflush(s);
 #else
   (void)fflush_unlocked(s);
 #endif
   assert(optind == 71);
+  // In the C locale, 0x100 fails conversion before %n, preserving count.
   wchar_t wide[] = {0x100, 0};
   int count = 17;
   (void)printf("%ls%n", wide, &count);

@@ -14,10 +14,15 @@ int main(void) {
     return 0;
   fputs("hi", s);
   bytes[0] = 'X';
-#ifdef FLUSH_ALL
-  fflush_unlocked(NULL);
+#ifdef LOCKED
+#define flush fflush
 #else
-  fflush_unlocked(s);
+#define flush fflush_unlocked
+#endif
+#ifdef FLUSH_ALL
+  flush(NULL);
+#else
+  flush(s);
 #endif
   assert(bytes[0] == 'X');
   fclose(s);
