@@ -33,6 +33,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/FloatingPointMode.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instruction.h>
 #include <llvm/IR/Operator.h>
@@ -194,6 +195,7 @@ public:
     assert(!checkpointActive);
     checkpointActive = true;
     prefixCursor = undoLog.size();
+    checkpointNext = freshNext;
     return CheckpointMark{logDepth};
   }
   void restoreCheckpoint(CheckpointMark m) {
@@ -208,7 +210,11 @@ public:
     suffixLog.clear();
     checkpointActive = false;
     logDepth = m.logDepth;
+    freshNext = checkpointNext;
   }
+  // Active recursive binding marks refer to the checkpoint's journals.
+  // Retiring it while keeping live bindings is safe only after they return.
+  bool canDiscardCheckpoint() const { return checkpointActive && logDepth == 0; }
   void discardCheckpoint() {
     assert(checkpointActive);
     checkpointActive = false;
@@ -378,7 +384,10 @@ private:
   // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id.
   Facts assumedFacts;
   llvm::DenseMap<const void *, Term> assumedCache;
+  // The symbols fresh() made; per name, the next number it gives, the
+  // numbers at the active checkpoint, and how many it has made.
   unsigned freshCount = 0;
+  llvm::StringMap<unsigned> freshNext, checkpointNext, freshMade;
 };
 
 std::string describe(const llvm::Value *v);

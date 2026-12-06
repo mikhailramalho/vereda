@@ -97,6 +97,30 @@ struct DbgAssign {
   bool artificial; // a variable the compiler made, such as a VLA's length
 };
 
+// Identity and a whole pointer value for source-variable leak roots. Anything
+// the record cannot describe exactly leaves value null, retaining the caller's
+// conservative roots for this variable instead of retiring an older value.
+using DebugRootVariable = std::pair<const llvm::DILocalVariable *, const llvm::DILocation *>;
+struct DebugRootRecord {
+  DebugRootVariable variable;
+  const llvm::Value *value = nullptr;
+};
+
+inline std::optional<DebugRootRecord> debugRootRecord(const llvm::DbgRecord &rec) {
+  auto *d = llvm::dyn_cast<llvm::DbgVariableRecord>(&rec);
+  if (!d)
+    return std::nullopt;
+  DebugRootRecord root{
+      {d->getVariable(), d->getDebugLoc() ? d->getDebugLoc()->getInlinedAt() : nullptr}};
+  if (d->isDbgValue() && !d->hasArgList() && d->getNumVariableLocationOps() == 1 &&
+      !d->getExpression()->getNumElements()) {
+    const llvm::Value *v = d->getVariableLocationOp(0);
+    if (v && v->getType()->isPointerTy() && !llvm::isa<llvm::UndefValue>(v))
+      root.value = v;
+  }
+  return root;
+}
+
 inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
   auto *dvr = llvm::dyn_cast<llvm::DbgVariableRecord>(&rec);
   if (!dvr || !dvr->isDbgValue() || dvr->hasArgList() || dvr->getNumVariableLocationOps() != 1)

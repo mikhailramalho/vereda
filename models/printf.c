@@ -9,6 +9,7 @@
 // bytes glibc writes in the C locale. A floating conversion writes nondet
 // bytes, none of them NUL, as many as the field can take: at least one and
 // at most its width or the longest text the conversion can give.
+#include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -18,6 +19,9 @@
 void *malloc(size_t);
 char __VERIFIER_nondet_char(void);
 unsigned __VERIFIER_nondet_uint(void);
+int __VERIFIER_nondet_int(void);
+unsigned long __VERIFIER_nondet_ulong(void);
+int __vereda_c_locale(void);
 void __VERIFIER_assume(int);
 size_t __vereda_object_size(const void *p);
 
@@ -59,9 +63,94 @@ static size_t string(char *s, size_t cap, size_t len, const void *p, int wide, i
 #undef AT
 }
 
+// C-locale conversion is exact, including glibc's zero-byte Unicode tags.
+// Other locales retain both failure and a complete multibyte character.
+static int wide_length(wint_t ch, int c_locale) {
+  if (ch <= 127)
+    return 1;
+  if (c_locale)
+    return ch >= 0xe0000 && ch <= 0xe007f ? 0 : -1;
+  int n = __VERIFIER_nondet_int();
+  __VERIFIER_assume(n >= -1 && n <= MB_LEN_MAX);
+  return n;
+}
+
+static size_t wide_bytes(char *s, size_t cap, size_t len, wint_t ch, int n,
+                         int c_locale) {
+  if (ch <= 127 || c_locale) {
+    if (n)
+      PUT((char)ch);
+  } else {
+    for (int i = 0; i < n; ++i) {
+      char c = __VERIFIER_nondet_char();
+      if (!c)
+        c = 1;
+      PUT(c);
+    }
+  }
+  return len;
+}
+
+static size_t wide_string(char *s, size_t cap, size_t len, const wchar_t *p,
+                          int prec, int width, int left, int *failed) {
+  int c_locale = __vereda_c_locale();
+  size_t room = __vereda_object_size(p) / sizeof(wchar_t), count = 0, total = 0;
+  while ((prec < 0 || total < (unsigned)prec) && p[count] && count < room) {
+    int n = wide_length(p[count], c_locale);
+    if (n < 0) {
+      errno = EILSEQ;
+      *failed = 1;
+      break;
+    }
+    if (prec >= 0 && (unsigned)n > (unsigned)prec - total)
+      break;
+    total += n;
+    ++count;
+  }
+  // glibc 2.42 measures right-justified strings before emitting them. With
+  // a precision, that first pass detects errors before any padding/text.
+  if (*failed && width > 0 && !left && prec >= 0)
+    return len;
+  if (!left) {
+    if (*failed) {
+      if (width > 0) {
+        PAD(' ', width);
+        PUT(' ');
+      }
+    } else {
+      PAD(' ', width - (int)total);
+    }
+  }
+  size_t emit = total;
+  if (*failed) {
+    // glibc emits whole pieces before an encoding error. In the C locale
+    // each non-tag byte is one character; other encodings may fill less
+    // than 256 bytes in a piece, so retain any complete-character prefix.
+    if (c_locale)
+      emit -= emit % 256;
+    else {
+      emit = __VERIFIER_nondet_ulong();
+      if (emit > total)
+        emit = total;
+    }
+  }
+  size_t written = 0;
+  for (size_t i = 0; i < count && written < emit; ++i) {
+    int n = wide_length(p[i], c_locale);
+    __VERIFIER_assume(n >= 0 && (unsigned)n <= emit - written);
+    len = wide_bytes(s, cap, len, p[i], n, c_locale);
+    written += n;
+  }
+  __VERIFIER_assume(written == emit);
+  if (left && !*failed)
+    PAD(' ', width - (int)total);
+  return len;
+}
+
 // Writes the text of f and ap to s, at most cap bytes of it, and returns its
-// whole length.
-static size_t format(char *s, size_t cap, const char *f, va_list ap) {
+// whole length. A null failed pointer keeps the allocating wrappers on
+// their previous conversion path until their allocation ordering is modeled.
+static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed) {
   size_t len = 0;
   for (; *f; ++f) {
     if (*f != '%') {
@@ -135,14 +224,36 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap) {
     if (conv == '%') {
       PUT('%');
     } else if (conv == 'c') {
-      char c = va_arg(ap, int); // wint_t for %lc, the same in the C locale
-      if (!left)
-        PAD(' ', width - 1);
-      PUT(c);
-      if (left)
-        PAD(' ', width - 1);
+      if (size == 'l' && failed) {
+        wint_t ch = va_arg(ap, wint_t);
+        int c_locale = __vereda_c_locale();
+        int n = wide_length(ch, c_locale);
+        if (n < 0) {
+          errno = EILSEQ;
+          *failed = 1;
+          break;
+        }
+        if (!left)
+          PAD(' ', width - n);
+        len = wide_bytes(s, cap, len, ch, n, c_locale);
+        if (left)
+          PAD(' ', width - n);
+      } else {
+        char c = va_arg(ap, int);
+        if (!left)
+          PAD(' ', width - 1);
+        PUT(c);
+        if (left)
+          PAD(' ', width - 1);
+      }
     } else if (conv == 's' && p) {
-      len = string(s, cap, len, p, size == 'l', prec, width, left);
+      if (size == 'l' && failed) {
+        len = wide_string(s, cap, len, p, prec, width, left, failed);
+        if (*failed)
+          break;
+      } else {
+        len = string(s, cap, len, p, size == 'l', prec, width, left);
+      }
     } else if (conv == 's' || (conv == 'p' && !p)) { // glibc's text for null
       len = string(s, cap, len, conv == 'p' ? "(nil)" : prec < 0 || prec >= 6 ? "(null)" : "",
                    0, conv == 'p' ? -1 : prec, width, left);
@@ -272,10 +383,11 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap) {
 static int result(size_t len) { return len > INT_MAX ? -1 : (int)len; }
 
 int vsnprintf(char *s, size_t n, const char *f, va_list ap) {
-  size_t len = format(s, n ? n - 1 : 0, f, ap);
+  int failed = 0;
+  size_t len = format(s, n ? n - 1 : 0, f, ap, &failed);
   if (n)
     s[len < n - 1 ? len : n - 1] = 0;
-  return result(len);
+  return failed ? -1 : result(len);
 }
 
 int vsprintf(char *s, const char *f, va_list ap) { return vsnprintf(s, SIZE_MAX, f, ap); }
@@ -286,12 +398,12 @@ int vsprintf(char *s, const char *f, va_list ap) { return vsnprintf(s, SIZE_MAX,
 int vasprintf(char **p, const char *f, va_list ap) {
   va_list aq;
   va_copy(aq, ap);
-  size_t len = format(NULL, 0, f, aq);
+  size_t len = format(NULL, 0, f, aq, NULL);
   va_end(aq);
   char *s = malloc(len + 1);
   if (!s)
     return -1;
-  __VERIFIER_assume(format(s, len, f, ap) == len);
+  __VERIFIER_assume(format(s, len, f, ap, NULL) == len);
   s[len] = 0;
   *p = s;
   return result(len);

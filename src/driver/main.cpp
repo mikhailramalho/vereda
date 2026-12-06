@@ -1,5 +1,6 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
+#include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -269,6 +270,15 @@ static int unknown(const Twine &reason) {
   return 2;
 }
 
+static void successful() {
+  WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
+  outs() << "\n";
+  svcomp("TRUE");
+}
+
+// Started before main, so the total covers the whole run.
+static const vereda::util::Stopwatch runTime;
+
 // Ends the run with code once its output is written, without freeing the
 // solver, the terms or the module: that took about 2 s after a large walk,
 // for memory the process is about to give back
@@ -278,10 +288,11 @@ static int unknown(const Twine &reason) {
 // output failed, for outs()'s destructor to report it.
 static int finish(int code) {
   // Also cover runs that stop before walking. ASan returns through main after
-  // an inner finish(), so emit the total only once. Keep stdout-only dumps
+  // an inner finish(), so emit the totals only once. Keep stdout-only dumps
   // parseable as LLVM IR or SMT-LIB.
   static bool reported = false;
   if (!reported && !((dumpIROnly || dumpSMTOnly) && dumpDir.empty())) {
+    info() << "Total time: " << runTime.elapsed() << "\n";
     info() << "Peak memory: " << vereda::util::peakMemory() << "\n";
     reported = true;
   }
@@ -703,9 +714,7 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                                   : "FALSE_OVERFLOW");
     return finish(1);
   }
-  WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
-  outs() << "\n";
-  svcomp("TRUE");
+  successful();
   return finish(0);
 }
 
@@ -836,9 +845,7 @@ static int run(int argc, char **argv) {
     if (unbounded.empty()) {
       results();
       outs() << "\nSCEV bounds every loop and no function recurses\n\n";
-      WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
-      outs() << "\n";
-      svcomp("TRUE");
+      successful();
       return finish(0);
     }
     // The walk may still unwind every loop within its bound.
@@ -848,9 +855,7 @@ static int run(int argc, char **argv) {
   if (property == Property::NoOverflow && !hasOverflowChecks(**module)) {
     results();
     outs() << "\nNo overflow check is left after IR preparation\n\n";
-    WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
-    outs() << "\n";
-    svcomp("TRUE");
+    successful();
     return finish(0);
   }
 
@@ -867,6 +872,20 @@ static int run(int argc, char **argv) {
   // Explicit global or per-loop bounds select plain BMC by default.
   if (!incrementalBMC.getNumOccurrences())
     incrementalBMC = !noIncrementalBMC && !unwind.getNumOccurrences() && loopBounds.empty();
+  // Diagnostic dumps use the walk's existing output path. A TRUE result
+  // writes no violation witness, so requesting one does not disable proof.
+  // Validate bound options before invoking this property-specific shortcut.
+  auto memoryProof = [&] {
+    if ((property != Property::ValidMemSafety && property != Property::ValidMemCleanup) ||
+        dumpIRToo || dumpSMTOnly || dumpSMTToo || !dumpDir.empty() ||
+        ubUninitCheck || !vereda::solver::available(solverKind) ||
+        !vereda::analysis::provesMemorySafety(*fn))
+      return false;
+    results();
+    outs() << "\nMemory safety follows from unescaped fixed stack objects\n\n";
+    successful();
+    return true;
+  };
   if (!incrementalBMC) {
     cl::Option *boundFlags[] = {&maxKStep, &unlimitedKSteps, &kStep};
     for (cl::Option *o : boundFlags)
@@ -875,6 +894,8 @@ static int run(int argc, char **argv) {
                << " needs incremental BMC, which --no-incremental-bmc and --unwind turn off\n";
         return ErrorExit;
       }
+    if (memoryProof())
+      return finish(0);
     return bmc(*fn, unwind, witnessInfoPtr, &*module);
   }
   if (!kStep) {
@@ -885,6 +906,8 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
   }
+  if (memoryProof())
+    return finish(0);
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
   if (dumpSMTOnly && unlimitedKSteps)
