@@ -60,3 +60,28 @@ loop:
         dump = root / name.replace(".", "_") / flags[0][2:]
         run(source, *common, *flags, "--dump-dir=" + str(dump))
         assert list(dump.glob("*.ll" if name == "ir.ll" else "*.smt2")), flags
+
+    # The old zero-offset proof falls back and cannot discharge this
+    # nondeterministic loop at bound one. Its scalar accesses always fit.
+    for bits in (32, 64):
+        source.write_text('''target datalayout = "e-p:BITS:BITS"
+declare i32 @__VERIFIER_nondet_int()
+define i32 @main() {
+entry:
+  %a = alloca [16 x i8], align 8
+  %p = getelementptr i8, ptr %a, i64 4
+  store volatile i32 0, ptr %p, align 4
+  br label %loop
+loop:
+  %v = load volatile i32, ptr %p, align 4
+  %next = add i32 %v, 1
+  store volatile i32 %next, ptr %p, align 4
+  %choice = call i32 @__VERIFIER_nondet_int()
+  %again = icmp ne i32 %choice, 0
+  br i1 %again, label %loop, label %exit
+exit:
+  ret i32 0
+}
+'''.replace("BITS", str(bits)))
+        for prop in ("valid-memsafety", "valid-memcleanup"):
+            run(source, "--property=" + prop, "--max-k-step=1", code=0, proved=True)

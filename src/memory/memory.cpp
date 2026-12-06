@@ -358,12 +358,16 @@ Term Memory::isNullMemo(Term root, DenseMap<const void *, Term> &memo) {
 }
 
 Term Memory::isNull(Term p) {
+  DenseMap<const void *, Term> memo;
+  return isNull(p, memo);
+}
+
+Term Memory::isNull(Term p, DenseMap<const void *, Term> &memo) {
   if (!nullEq.empty()) {
     if (auto it = nullEq.find(p.id()); it != nullEq.end())
       return it->second.second;
     Term c, x, y;
     if (t.choice(p, c, x, y)) {
-      DenseMap<const void *, Term> memo;
       if (Term r = isNullMemo(p, memo))
         return r;
     }
@@ -1875,7 +1879,10 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
 // sides it keeps, then again once they are done.
 Term Memory::nonNull(Term root) {
   enum Step { New, Both, OnlyX, OnlyY };
-  DenseMap<const void *, Term> memo;
+  // Null identities are stable during this traversal. Keep empty results in
+  // the memo too: an absent special identity is distinct from Boolean false.
+  // The next access needs a fresh memo because loads may install nullEq entries.
+  DenseMap<const void *, Term> memo, nullMemo;
   SmallVector<std::pair<Term, Step>, 16> work{{root, New}};
   while (!work.empty()) {
     auto [p, step] = work.pop_back_val();
@@ -1887,7 +1894,7 @@ Term Memory::nonNull(Term root) {
       continue;
     }
     if (step == New) {
-      step = t.isTrue(isNull(y)) ? OnlyX : t.isTrue(isNull(x)) ? OnlyY : Both;
+      step = t.isTrue(isNull(y, nullMemo)) ? OnlyX : t.isTrue(isNull(x, nullMemo)) ? OnlyY : Both;
       work.push_back({p, step});
       if (step != OnlyX)
         work.push_back({y, New});

@@ -48,10 +48,17 @@ int main() {
   assert(rejects({mem.fromAddress(address)}));
 
   // A bad later root must leave even the earlier candidate untouched.
+  mem.store(st, p, t.bv(0, 32), llvm::Type::getInt32Ty(ctx));
+  mem.markUninitialised(st, p);
   mem.store(st, q, p, llvm::PointerType::get(ctx, 0));
   auto snapshot = st;
   assert(rejects({p, q}));
-  assert(st.data == snapshot.data && st.prov == snapshot.prov && st.dead == snapshot.dead);
+  assert(st.data == snapshot.data && st.prov == snapshot.prov && st.dead == snapshot.dead &&
+         st.init == snapshot.init);
+  auto afterRejected = st;
+  Term unchanged = t.eq(mem.load(afterRejected, p, llvm::Type::getInt32Ty(ctx)), t.bv(0, 32));
+  assert(s.checkSatAssuming({t.solverTerm(t.lnot(unchanged))}) == camada::CheckResult::UNSAT);
+  assert(t.isFalse(mem.isInitialised(afterRejected, p, 4)));
   assert(mem.load(st, q, llvm::PointerType::get(ctx, 0)) == p);
   assert(plan({p}).size() == 1); // an unrelated pointer cell is not p's
 

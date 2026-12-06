@@ -754,7 +754,155 @@ exit:
   assert(r.error.find("may hold pointers") != std::string::npos);
 }
 
+// Map each callee formal through all actuals, including a repeated helper
+// and repeated invocations of the loop function with different bindings.
+void mappedCallees() {
+  Run r(R"(
+@a = global [2 x i32] zeroinitializer
+@b = global [2 x i32] zeroinitializer
+@g = global i32 17
+define void @step(ptr %p, ptr %q) {
+  store i32 1, ptr %p
+  store i32 2, ptr %q
+  ret void
+}
+define void @forward(ptr %p, ptr %q) {
+  call void @step(ptr %p, ptr %q)
+  ret void
+}
+define void @fill(ptr %p, ptr %q) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%next, %body]
+  %c = icmp ult i64 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @forward(ptr %p, ptr %q)
+  call void @step(ptr %q, ptr %p)
+  %next = add i64 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+define i32 @main() {
+  call void @fill(ptr @a, ptr @a)
+  call void @fill(ptr @a, ptr @b)
+  ret i32 0
+}
+)", "loop", 0, false, "fill");
+  assert(r.error.empty() && r.out.size() == 2);
+  for (unsigned i = 0; i < r.out.size(); ++i) {
+    auto &tr = r.out[i];
+    assert(r.sat(r.t->land(tr.next, r.t->eq(r.element(tr.preMem, "a", r.t->bv(1, 64)),
+                                         r.t->bv(29, 32)))));
+    Term b = r.element(tr.preMem, "b", r.t->bv(1, 64));
+    if (i == 0) assert(r.valid(r.t->eq(b, r.t->bv(0, 32))));
+    else assert(r.sat(r.t->land(tr.next, r.t->eq(b, r.t->bv(31, 32)))));
+    assert(r.valid(r.t->implies(tr.next,
+        r.t->eq(r.element(tr.postMem, "a", r.t->bv(0, 64)), r.t->bv(2, 32)))));
+    Term g = r.mem->load(tr.postMem, r.mem->global(r.m->getNamedGlobal("g")),
+                        llvm::Type::getInt32Ty(r.ctx));
+    assert(r.valid(r.t->implies(tr.next, r.t->eq(g, r.t->bv(17, 32)))));
+  }
+}
+
+void mappedNullable() {
+  for (bool guarded : {false, true}) {
+    std::string text = R"(
+declare ptr @calloc(i64, i64)
+define void @step(ptr %p) { store i32 0, ptr %p ret void }
+define void @fill(ptr %p) {
+entry:
+)";
+    text += guarded ? "  %ok = icmp ne ptr %p, null\n  br i1 %ok, label %loop, label %exit\n"
+                    : "  br label %loop\n";
+    Run r(text + R"(
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @step(ptr %p)
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+define i32 @main() {
+  %p = call ptr @calloc(i64 2, i64 4)
+  call void @fill(ptr %p)
+  ret i32 0
+}
+)", "loop", 0, false, "fill");
+    if (guarded) assert(r.error.empty() && r.out.size() == 1 && r.sat(r.out[0].next));
+    else assert(r.error.find("may be null") != std::string::npos && r.out.empty());
+  }
+}
+
+// Mapping a formal to a known global does not select the legacy mode.
+void mappedKnownInitialisation() {
+  Run r(R"(
+@a = global i32 0
+define void @copy(ptr %p, i32 %v) { store i32 %v, ptr %p ret void }
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @copy(ptr @a, i32 1)
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop", 0, true);
+  assert(r.error.find("may copy uninitialised bytes") != std::string::npos && r.out.empty());
+}
+
+void mappedConstantActuals() {
+  for (const char *actual : {"null", "undef",
+       "inttoptr (i64 4096 to ptr)",
+       "getelementptr ([2 x i32], ptr @a, i64 0, i64 1)"}) {
+    std::string text = R"(
+@a = global [2 x i32] zeroinitializer
+@g = global i32 17
+define void @step(ptr %p) { store i32 1, ptr %p ret void }
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @step(ptr )";
+    text += actual;
+    Run r(text + R"()
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop");
+    if (llvm::StringRef(actual).starts_with("getelementptr")) {
+      assert(r.error.empty() && r.out.size() == 1);
+      auto &tr = r.out[0];
+      Term g = r.mem->load(tr.preMem, r.mem->global(r.m->getNamedGlobal("g")),
+                           llvm::Type::getInt32Ty(r.ctx));
+      assert(r.valid(r.t->eq(g, r.t->bv(17, 32))));
+    } else assert(!r.error.empty() && r.out.empty());
+  }
+}
+
 int main() {
+  mappedConstantActuals();
+  mappedCallees();
+  mappedNullable();
+  mappedKnownInitialisation();
   scalars();
   array();
   call();

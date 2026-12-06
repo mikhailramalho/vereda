@@ -3,10 +3,14 @@
 
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Alignment.h>
+#include <optional>
 
 using namespace llvm;
 
@@ -50,14 +54,61 @@ uint64_t extent(const AllocaInst &a, const DataLayout &dl) {
   return bytes && bytes <= ((uint64_t(1) << (bits - 1)) - 1) ? bytes : 0;
 }
 
-bool access(Value *base, Type *value, Align alignment, Function &fn,
-            const DataLayout &dl) {
-  auto *a = dyn_cast<AllocaInst>(base);
-  if (!a || a->getFunction() != &fn || !scalar(value))
+struct Location {
+  AllocaInst *root;
+  uint64_t bytes, offset;
+};
+using Locations = DenseMap<Value *, Location>;
+
+// Only fixed byte steps within one private stack object. Check each prefix,
+// independently of LLVM's inbounds flags, before caching its numeric location.
+std::optional<Location> location(Value *pointer, Function &fn,
+                                 const DataLayout &dl, Locations &known) {
+  SmallVector<GetElementPtrInst *, 8> path;
+  Value *base = pointer;
+  while (!known.count(base)) {
+    if (auto *a = dyn_cast<AllocaInst>(base)) {
+      uint64_t bytes = extent(*a, dl);
+      if (a->getFunction() != &fn || !bytes)
+        return std::nullopt;
+      known.try_emplace(a, Location{a, bytes, 0});
+      break;
+    }
+    auto *g = dyn_cast<GetElementPtrInst>(base);
+    unsigned bits = dl.getPointerSizeInBits();
+    if (!g || g->getFunction() != &fn || g->getAddressSpace() ||
+        dl.isNonIntegralPointerType(g->getType()) ||
+        (bits != 32 && bits != 64) || dl.getIndexSizeInBits(0) != bits ||
+        !g->getSourceElementType()->isIntegerTy(8) || g->getNumIndices() != 1 ||
+        dl.getTypeAllocSize(g->getSourceElementType()).getFixedValue() != 1)
+      return std::nullopt;
+    auto *index = dyn_cast<ConstantInt>(g->idx_begin()->get());
+    if (!index || !index->getValue().isSignedIntN(bits))
+      return std::nullopt;
+    path.push_back(g);
+    base = g->getPointerOperand();
+  }
+  Location at = known.find(base)->second;
+  unsigned width = dl.getPointerSizeInBits() + 1;
+  for (GetElementPtrInst *g : reverse(path)) {
+    const APInt &index = cast<ConstantInt>(g->idx_begin()->get())->getValue();
+    bool overflow;
+    APInt offset = APInt(width, at.offset).sadd_ov(index.sextOrTrunc(width), overflow);
+    if (overflow || offset.isNegative() || offset.ugt(APInt(width, at.bytes)))
+      return std::nullopt;
+    at.offset = offset.getZExtValue();
+    known.try_emplace(g, at);
+  }
+  return at;
+}
+
+bool access(Value *pointer, Type *value, Align alignment, Function &fn,
+            const DataLayout &dl, Locations &known) {
+  if (!scalar(value))
     return false;
-  uint64_t bytes = extent(*a, dl);
-  return bytes && dl.getTypeStoreSize(value).getFixedValue() <= bytes &&
-         alignment <= a->getAlign();
+  auto at = location(pointer, fn, dl, known);
+  return at && dl.getTypeStoreSize(value).getFixedValue() <= at->bytes - at->offset &&
+         alignment <= commonAlignment(at->root->getAlign(), at->offset);
 }
 
 bool call(CallBase &c, const DataLayout &dl, const TargetLibraryInfoImpl &tli,
@@ -121,16 +172,21 @@ bool provesMemorySafety(Function &entry) {
     if (f.isDeclaration() || !signature(f.getFunctionType()) || f.hasPersonalityFn() ||
         f.hasPrefixData() || f.hasPrologueData())
       return false;
+    Locations known;
     for (Instruction &i : instructions(f)) {
       if (auto *a = dyn_cast<AllocaInst>(&i)) {
         if (!extent(*a, dl))
           return false;
+      } else if (auto *g = dyn_cast<GetElementPtrInst>(&i)) {
+        if (!location(g, f, dl, known))
+          return false;
       } else if (auto *l = dyn_cast<LoadInst>(&i)) {
-        if (l->isAtomic() || !access(l->getPointerOperand(), l->getType(), l->getAlign(), f, dl))
+        if (l->isAtomic() || !access(l->getPointerOperand(), l->getType(), l->getAlign(), f, dl,
+                                    known))
           return false;
       } else if (auto *s = dyn_cast<StoreInst>(&i)) {
         if (s->isAtomic() || !access(s->getPointerOperand(), s->getValueOperand()->getType(),
-                                   s->getAlign(), f, dl))
+                                   s->getAlign(), f, dl, known))
           return false;
       } else if (auto *c = dyn_cast<CallBase>(&i)) {
         if (!call(*c, dl, tli, todo))

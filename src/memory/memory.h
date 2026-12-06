@@ -368,6 +368,7 @@ public:
   static constexpr unsigned MaxReachCondition = 16;
 
 private:
+  friend struct MemoryNullMemoTest;
   encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
   encode::Term fromAddress(encode::Term a, unsigned &budget,
                            llvm::DenseMap<const void *, encode::Term> &memo);
@@ -385,6 +386,7 @@ private:
   // outside the program hold the pointers stored, and so point to every
   // object they may point to (#774).
   encode::Term nonNull(encode::Term p);
+  encode::Term isNull(encode::Term p, llvm::DenseMap<const void *, encode::Term> &memo);
   encode::Term isNullMemo(encode::Term p, llvm::DenseMap<const void *, encode::Term> &memo);
   encode::Term alignedMemo(encode::Term p, uint64_t align,
                            llvm::DenseMap<const void *, encode::Term> &memo);

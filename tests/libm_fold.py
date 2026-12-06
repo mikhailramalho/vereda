@@ -118,7 +118,7 @@ with tempfile.TemporaryDirectory() as directory:
                 with open(path, 'w') as f:
                     f.write(source)
                 jobs.append((name, case, path))
-    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+    with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
         results = list(pool.map(run, jobs))
 
 failures = [f'{n} {c}: does not fold ({why})' for n, c, why in results

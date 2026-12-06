@@ -109,6 +109,7 @@ camada::SMTExprRef Terms::solverTerm(const Ref &e) {
 void Terms::releaseWalkTables() {
   decltype(literalCache)().swap(literalCache);
   decltype(noBounds)().swap(noBounds);
+  decltype(givenBounds)().swap(givenBounds);
   decltype(entries)().swap(entries);
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
@@ -3032,14 +3033,19 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   auto key = std::make_pair(cond.id(), unsigned(holds));
   if (inAssuming || constant(e) || !e.isBV() || noBounds.contains(key))
     return e;
-  llvm::SmallDenseMap<const void *, Bounds, 4> got;
-  inAssuming = true; // narrow's range queries, too
-  narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
-  inAssuming = false;
-  if (got.empty()) {
-    noBounds.insert(key);
-    return e;
+  auto it = givenBounds.find(key);
+  if (it == givenBounds.end()) {
+    llvm::SmallDenseMap<const void *, Bounds, 4> got;
+    inAssuming = true; // narrow's range queries, too
+    narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
+    inAssuming = false;
+    if (got.empty()) {
+      noBounds.insert(key);
+      return e;
+    }
+    it = givenBounds.try_emplace(key, std::move(got)).first;
   }
+  const auto &got = it->second;
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(it->second);
