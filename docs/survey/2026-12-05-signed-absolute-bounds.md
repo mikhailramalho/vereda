@@ -16,9 +16,28 @@ Focused validation passes, including exhaustive widths 2 through 8,
 strict/non-strict square boundaries at 8, 32 and 64 bits, nonmatching
 shapes, sequential facts and a satisfiable unsafe INT_MIN case.
 The positive regression requires zero checks: it fails on the PR base in
-both widths and both flag/property-file modes. Matching per-bound WALK and
-SOLVE measurements and remaining own/import checks are pending.
-No performance result is claimed from the busy development host.
+both widths and both flag/property-file modes. A matched local O2 screen used both run orders on the same cores, under
+fully concurrent SMT load. Per-bound median SOLVE seconds were:
+
+| Bound | Main | Fix |
+|---|---|---|
+| 3 | 0.168 | 0.002 |
+| 5 | 0.549 | 0.003 |
+| 7 | 0.223 | 0.003 |
+| 9 | 0.495 | 19.332 |
+
+WALK was essentially unchanged, about 0.003-0.015 s per bound. The bound-9
+regression repeats in both orders. No common completed prefix meets the
+existing growth-fit sample/span rules. Capped totals are not compared.
+All 18 historical controls complete with matching verdicts; one local
+CPU increase is 15.1%, under changing background load.
+
+At bounds 3-7 the fix removes the multiplication-overflow query. At 9 it
+returns, and the standalone union SMT matches main byte for byte. This
+union is not a trace of individual solver assumptions. Dumping also adds
+terms and a push/assert/pop scope, so its timings cannot isolate backend
+history. The later regression remains unresolved: keep the PR on hold.
+Full own and active imported correctness checks are pending.
 
 Follow-up issues: #969 retains the broader solver-growth investigation.
 
