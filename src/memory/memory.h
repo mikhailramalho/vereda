@@ -328,12 +328,13 @@ public:
                         llvm::ArrayRef<encode::Term> stackRoots);
   // A union of mutually exclusive terminal states. Entries keep a closed
   // union and one open run of equal predicates over consecutive arrivals.
+  // A singleton keeps its original guard instead of subtracting prefixes.
   // Prefix guards and run endpoints are copied with the graph at a checkpoint.
   struct LeakGraph {
     uint64_t arrivals = 0;
     encode::Term prefix;
     struct Entry {
-      encode::Term finished, predicate, before, after;
+      encode::Term finished, predicate, before, after, singleGuard;
       uint64_t last = 0;
     };
     llvm::DenseMap<uint64_t, Entry> live, rooted, lost;

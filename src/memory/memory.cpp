@@ -799,15 +799,21 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
   ++graph.arrivals;
   // Disjoint exit guards make an interval's OR equal to its last prefix
   // minus the prefix before its first arrival. A gap or changed predicate
-  // closes the run; its earlier arrivals remain in finished.
+  // closes the run; its earlier arrivals remain in finished. For one arrival,
+  // keep its guard directly: subtracting prefixes obscures that guard to the
+  // solver without sharing anything. Extending the run enables prefix sharing.
   auto add = [&](LeakGraph::Entry &into, Term value) {
     if (into.predicate == value && into.last + 1 == graph.arrivals) {
       into.after = graph.prefix;
+      into.singleGuard = {};
     } else {
       if (into.predicate) {
-        Term run = t.land(t.land(into.after, t.lnot(into.before)), into.predicate);
+        Term where = into.singleGuard ? into.singleGuard
+                                      : t.land(into.after, t.lnot(into.before));
+        Term run = t.land(where, into.predicate);
         into.finished = into.finished ? t.lor(into.finished, run) : run;
       }
+      into.singleGuard = guard;
       into.predicate = value;
       into.before = before;
       into.after = graph.prefix;
@@ -842,7 +848,8 @@ Term Memory::untracked(const LeakGraph &graph, bool assertConstraints) {
   auto predicate = [&](const LeakGraph::Entry &run) {
     if (!run.predicate)
       return t.boolean(false);
-    Term open = t.land(t.land(run.after, t.lnot(run.before)), run.predicate);
+    Term where = run.singleGuard ? run.singleGuard : t.land(run.after, t.lnot(run.before));
+    Term open = t.land(where, run.predicate);
     return run.finished ? t.lor(run.finished, open) : open;
   };
   auto live = [&](uint64_t o) { return predicate(graph.live.lookup(o)); };
