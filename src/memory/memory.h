@@ -178,6 +178,10 @@ public:
   // Bounds of the current path, supplied by the encoder; never cached here.
   std::function<std::optional<encode::Terms::Bounds>(const encode::Term &)> known;
 
+  // A store destination condition decided by the current path facts: 1, 0,
+  // or -1 when undecided. Supplied by the encoder and never cached here.
+  std::function<int(const encode::Term &)> decideCondition;
+
   // The guard of the code being walked: an access at ite(c, p, q) whose c
   // or not c it implies goes to one side only.
   void setContext(encode::Term guard) { context = std::move(guard); }
@@ -552,7 +556,8 @@ private:
   encode::Term context;
   bool initialising = false;
   // Which side of a split pointer the context picks: 1, 0, or -1 for both.
-  int side(const encode::Term &c);
+  // Byte stores may also use path facts to exclude an impossible destination.
+  int side(const encode::Term &c, bool writing = false);
   void flushInitObject(State &st, uint64_t o);
   void flushInitFor(State &st, encode::Term p);
   encode::Term readInitByte(State &st, encode::Term p);
