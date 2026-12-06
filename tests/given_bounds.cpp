@@ -1,0 +1,38 @@
+// Contextual bounds must be recomputed after a new global bound.
+#undef NDEBUG
+#include "encode/terms.h"
+#include "solver/solver.h"
+#include <cassert>
+
+using vereda::encode::Term;
+using vereda::encode::Terms;
+
+int main() {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  auto word = (*solver)->mkBVSort(32);
+  // Exercise a nonempty summary, both polarities, and an empty summary.
+  for (unsigned test = 0; test < 3; ++test) {
+    Term x = t.symbol("x" + std::to_string(test), word);
+    Term y = t.symbol("y" + std::to_string(test), word);
+    Term cond = test == 0 ? t.ult(x, y)
+                : test == 1 ? t.ule(y, x) : t.eq(x, y);
+    bool holds = test != 1;
+    Term choice = t.ite(t.ult(x, t.bv(10, 32)), t.bv(1, 32), t.bv(2, 32));
+    assert(t.given(choice, cond, holds) == choice);
+    assert(t.given(choice, cond, holds) == choice);
+    t.bound(y, 5);
+    assert(t.given(choice, cond, holds) == t.bv(1, 32));
+    assert(t.given(choice, cond, holds) == t.bv(1, 32));
+  }
+  // The original prototype's value-only invalidation example.
+  Term x = t.symbol("cache_x", word), y = t.symbol("cache_y", word);
+  Term cond = t.ult(y, t.bv(20, 32));
+  Term choice = t.ite(t.ult(x, t.bv(10, 32)), t.bv(1, 32), t.bv(2, 32));
+  assert(t.given(choice, cond, true) == choice);
+  t.bound(x, 5);
+  assert(t.given(choice, cond, true) == t.bv(1, 32));
+  t.releaseWalkTables();
+  return 0;
+}

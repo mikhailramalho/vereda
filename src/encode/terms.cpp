@@ -109,6 +109,7 @@ camada::SMTExprRef Terms::solverTerm(const Ref &e) {
 void Terms::releaseWalkTables() {
   decltype(literalCache)().swap(literalCache);
   decltype(noBounds)().swap(noBounds);
+  decltype(givenBounds)().swap(givenBounds);
   decltype(entries)().swap(entries);
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
@@ -1576,9 +1577,15 @@ Ref Terms::land(const Ref &a, const Ref &b) {
       if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
       if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
+    // A join's guard: an arm c contradicts drops out, (x or y) and c being
+    // y and c, so the guard is again the arm's spine the folds look up.
+    if (na && na->op == Op::Or) {
+      if (settles(na->a, rhs) < 0) { lhs = na->b; continue; }
+      if (settles(na->b, rhs) < 0) { lhs = na->a; continue; }
+    }
     // A condition the guard already has: g and c is g, and g and not c is
     // false, which prunes the edge while it is walked.
-    if (int k = conjunct(lhs, rhs))
+    if (int k = settles(lhs, rhs))
       return k > 0 ? lhs : boolean(false);
     return make({Op::And, lhs, rhs});
   }
@@ -1692,6 +1699,42 @@ int Terms::conjunct(const Ref &g, const Ref &c) const {
     e = n->a.id();
   }
   return 0;
+}
+
+int Terms::settles(const Ref &g, const Ref &c) const {
+  const Node *nc = node(c), *n = nc;
+  int sign = 1;
+  if (n && n->op == Op::Not) {
+    n = node(n->a);
+    sign = -1;
+  }
+  if (!n || n->op != Op::And)
+    return conjunct(g, c);
+  const Ref targets[] = {n->a, n->b};
+  const Node *targetNodes[] = {node(targets[0]), node(targets[1])};
+  int found[] = {0, 0};
+  Ref tail = g;
+  // Match the condition and both children in the same bounded spine walk.
+  // A whole-condition match still takes priority over either child.
+  for (unsigned i = 0; i < SpineBound; ++i) {
+    const Node *part = node(tail);
+    bool isAnd = part && part->op == Op::And;
+    const Ref &lit = isAnd ? part->b : tail;
+    const Node *nl = node(lit);
+    auto match = [&](const Ref &target, const Node *nt) {
+      if (lit == target) return 1;
+      return ((nt && nt->op == Op::Not && nt->a == lit) ||
+              (nl && nl->op == Op::Not && nl->a == target)) ? -1 : 0;
+    };
+    if (int whole = match(c, nc)) return whole;
+    for (unsigned j = 0; j < 2; ++j)
+      if (!found[j]) found[j] = match(targets[j], targetNodes[j]);
+    if (!isAnd) break;
+    tail = part->a;
+  }
+  if (found[0] < 0 || found[1] < 0)
+    return -sign;
+  return found[0] > 0 && found[1] > 0 ? sign : 0;
 }
 
 Ref Terms::lxor(const Ref &a, const Ref &b) {
@@ -2286,6 +2329,9 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
       const Range &x = a->stride ? *a : *b;
       U k = a->stride ? b->lo : a->lo;
       r = make(x.lo * k, x.hi * k, x.stride * k);
+    } else if (n.op == Op::Mul) {
+      // Full-width products fit U; make rejects any target-width wrap.
+      r = make(U(a->lo) * b->lo, U(a->hi) * b->hi, 1);
     } else if (n.op == Op::Concat) {
       unsigned low = n.b.width();
       r = make((U(a->lo) << low) + b->lo, (U(a->hi) << low) + b->hi,
@@ -2611,6 +2657,14 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   case Op::UAddO:
   case Op::USubO:
   case Op::UMulO: { // no overflow when the result's extremes fit
+    // Unsigned borrow is exactly a < b. Reuse the current path's Boolean
+    // facts without resetting this decision's shared work budget.
+    if (n->op == Op::USubO && truth) {
+      if (int d = decided(ult(n->a, n->b), known, truth, depth + 1); d >= 0)
+        return d;
+      if (int d = decided(ule(n->b, n->a), known, truth, depth + 1); d >= 0)
+        return !d;
+    }
     using U = unsigned __int128;
     std::optional<Range> x = rangeOf(n->a, known), y = x ? rangeOf(n->b, known) : std::nullopt;
     if (!x || !y)
@@ -2653,7 +2707,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       b.ulo = r->lo, b.uhi = r->hi;
     if (auto s = srange(e, known))
       b.slo = s->first, b.shi = s->second;
-    if (std::optional<Bounds> f = known(e))
+    if (std::optional<Bounds> f = known ? known(e) : std::nullopt)
       b.excluded = f->excluded;
     return b;
   };
@@ -2933,6 +2987,9 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
       r = sext(p, hi);
     break;
   case Op::Select: { // past the stores at indices b never equals
+    // The index folds too, or a pointer used both here and elsewhere in e
+    // reaches the formula twice, folded and not.
+    b = go(b);
     Ref arr = a, i, v, at;
     while (budget && stored(arr, at, i, v)) {
       --budget;
@@ -2946,7 +3003,7 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
         break;
       arr = at;
     }
-    if (r == x && arr != a)
+    if (r == x && (arr != a || b != n->b))
       r = select(arr, b);
     break;
   }
@@ -2976,15 +3033,19 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   auto key = std::make_pair(cond.id(), unsigned(holds));
   if (inAssuming || constant(e) || !e.isBV() || noBounds.contains(key))
     return e;
-  llvm::SmallDenseMap<const void *, Bounds, 4> got;
-  auto none = [](const Ref &) -> std::optional<Bounds> { return std::nullopt; };
-  inAssuming = true; // narrow's range queries, too
-  narrow(cond, holds, none, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
-  inAssuming = false;
-  if (got.empty()) {
-    noBounds.insert(key);
-    return e;
+  auto it = givenBounds.find(key);
+  if (it == givenBounds.end()) {
+    llvm::SmallDenseMap<const void *, Bounds, 4> got;
+    inAssuming = true; // narrow's range queries, too
+    narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
+    inAssuming = false;
+    if (got.empty()) {
+      noBounds.insert(key);
+      return e;
+    }
+    it = givenBounds.try_emplace(key, std::move(got)).first;
   }
+  const auto &got = it->second;
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(it->second);
