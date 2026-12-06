@@ -31,6 +31,24 @@ static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
 }
 
 int main() {
+  // The raw memory route consumes only this exact one-bit Boolean algebra,
+  // including commuted operands, without optimizing the function body.
+  for (bool commuteAnd : {false, true})
+    for (bool commuteXor : {false, true}) {
+      std::string a = commuteAnd ? "1, %n" : "%n, 1";
+      std::string x = commuteXor ? "1, %mask" : "%mask, 1";
+      check("declare void @__VERIFIER_assume(i32)\n"
+            "define void @main(i32 %n) {\n"
+            "%cell = alloca i32\n%mask = and i32 " + a + "\n"
+            "%arg = xor i32 " + x + "\n"
+            "call void @__VERIFIER_assume(i32 %arg)\nbr label %loop\n"
+            "loop: %i = phi i32 [0, %0], [%next, %body]\n"
+            "%done = icmp eq i32 %i, %n\n"
+            "br i1 %done, label %exit, label %body\n"
+            "body: store volatile i32 %i, ptr %cell\n"
+            "%next = add i32 %i, 2\nbr label %loop\n"
+            "exit: ret void\n}", true);
+    }
   check(R"(
     declare void @__VERIFIER_assume(i32)
     declare void @llvm.assume(i1)
