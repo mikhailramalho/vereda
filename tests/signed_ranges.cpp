@@ -433,5 +433,104 @@ int main() {
       }
     }
   }
+  // Invert only a wrapping signed abs whose minimum value is excluded.
+  {
+    auto minW = [](unsigned w) { return w == 64 ? INT64_MIN : -(int64_t(1) << (w - 1)); };
+    auto maxW = [](unsigned w) { return w == 64 ? INT64_MAX : (int64_t(1) << (w - 1)) - 1; };
+    auto maskW = [](unsigned w) { return w == 64 ? UINT64_MAX : (uint64_t(1) << w) - 1; };
+    std::vector<std::pair<Term, Terms::Bounds>> facts;
+    auto kn = [&](const Term &v) -> std::optional<Terms::Bounds> {
+      for (auto &[key, bound] : facts) if (key == v) return bound;
+      return std::nullopt;
+    };
+    auto save = [&](const Term &v, const Terms::Bounds &b) {
+      for (auto &[key, bound] : facts) if (key == v) { bound = b; return; }
+      facts.emplace_back(v, b);
+    };
+    auto learn = [&](const Term &c, bool holds = true) { t.narrow(c, holds, kn, save); };
+    for (unsigned w : {1u, 2u, 4u, 8u, 32u, 64u}) {
+      Term x = t.symbol("abs_bounds_" + std::to_string(w), (*solver)->mkBVSort(w));
+      Term zero = t.bv(0, w), ax = t.ite(t.slt(x, zero), t.sub(zero, x), x);
+      facts.clear();
+      learn(t.slt(t.bv(minW(w), w), x));
+      int64_t hi = std::min<int64_t>(maxW(w), 5);
+      learn(t.sle(ax, t.bv(hi, w)));
+      auto b = kn(x); assert(b && b->slo >= -hi && b->shi <= hi);
+      // A stricter subsequent condition must intersect rather than reset facts.
+      if (hi > 1) {
+        learn(t.slt(ax, t.bv(hi, w)));
+        b = kn(x); assert(b && b->slo >= 1 - hi && b->shi <= hi - 1);
+      }
+      facts.clear();
+      learn(t.slt(ax, t.bv(std::max<int64_t>(1, hi), w)));
+      // Without INT_MIN exclusion, abs wraps to a negative value at INT_MIN.
+      b = kn(x); assert(!b || b->slo == minW(w));
+    }
+    for (auto [w, limit] : {std::pair(32u, int64_t(46341)),
+                            std::pair(64u, int64_t(3037000500))}) {
+      Term v = t.symbol("abs_square_limit_" + std::to_string(w), (*solver)->mkBVSort(w));
+      Term z = t.bv(0, w), av = t.ite(t.slt(v, z), t.sub(z, v), v);
+      facts.clear(); learn(t.slt(t.bv(minW(w), w), v));
+      learn(t.slt(av, t.bv(limit, w)));
+      assert(t.decide(t.smulo(v, v), kn) == 0);
+      facts.clear(); learn(t.slt(t.bv(minW(w), w), v));
+      learn(t.sle(av, t.bv(limit, w)));
+      assert(t.decide(t.smulo(v, v), kn) == -1);
+    }
+    Term x = t.symbol("abs_square8", byte), zero = t.bv(0, 8);
+    Term ax = t.ite(t.slt(x, zero), t.sub(zero, x), x);
+    facts.clear(); learn(t.slt(t.bv(-128, 8), x)); learn(t.slt(ax, t.bv(12, 8)));
+    assert(t.decide(t.smulo(x, x), kn) == 0);
+    facts.clear(); learn(t.slt(t.bv(-128, 8), x)); learn(t.sle(ax, t.bv(12, 8)));
+    assert(t.decide(t.smulo(x, x), kn) == -1);
+    facts.clear(); learn(t.slt(ax, t.bv(12, 8)));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(x, t.bv(-128, 8))),
+                                      t.solverTerm(t.slt(ax, t.bv(12, 8))),
+                                      t.solverTerm(t.smulo(x, x))}) ==
+           camada::CheckResult::SAT);
+    // A lower bound on abs does not choose a sign or imply an upper bound.
+    facts.clear(); learn(t.slt(t.bv(-128, 8), x)); auto before = kn(x);
+    learn(t.sle(t.bv(4, 8), ax)); assert(kn(x) == before);
+    // Existing signed, unsigned and excluded facts remain intersected.
+    facts.clear(); save(x, Terms::Bounds{0, 255, -9, 7, {1}});
+    learn(t.sle(ax, t.bv(5, 8))); auto b = kn(x);
+    assert(b && b->slo == -5 && b->shi == 5 && llvm::is_contained(b->excluded, 1));
+    learn(t.sle(ax, t.bv(3, 8))); b = kn(x);
+    assert(b && b->slo == -3 && b->shi == 3 && llvm::is_contained(b->excluded, 1));
+    assert(t.decide(t.smulo(x, x), {}) == -1);
+    Term y = t.symbol("abs_other8", byte);
+    for (Term other : {t.ite(t.slt(y, zero), t.sub(zero, x), x),
+                       t.ite(t.slt(x, zero), t.sub(zero, y), x),
+                       t.ite(t.slt(x, zero), x, t.sub(zero, x)),
+                       t.ite(t.sle(x, zero), t.sub(zero, x), x),
+                       t.ite(t.slt(zero, x), t.sub(zero, x), x),
+                       t.ite(t.slt(x, zero), t.sub(t.bv(1, 8), x), x),
+                       t.ite(t.ult(x, t.bv(128, 8)), t.sub(zero, x), x)}) {
+      facts.clear(); learn(t.slt(t.bv(-128, 8), x)); before = kn(x);
+      learn(t.sle(other, t.bv(5, 8))); assert(kn(x) == before); assert(!kn(y));
+    }
+    // Exhaustively check the inferred domain, including wrapped INT_MIN.
+    for (unsigned w = 2; w <= 8; ++w) {
+      Term v = t.symbol("abs_exhaustive_" + std::to_string(w), (*solver)->mkBVSort(w));
+      Term z = t.bv(0, w), av = t.ite(t.slt(v, z), t.sub(z, v), v);
+      for (bool excludeMin : {false, true})
+        for (bool strict : {false, true})
+          for (bool holds : {false, true})
+            for (int64_t hi = minW(w); hi <= maxW(w); ++hi) {
+              facts.clear();
+              if (excludeMin) learn(t.slt(t.bv(minW(w), w), v));
+              learn(strict ? t.slt(av, t.bv(hi, w)) : t.sle(av, t.bv(hi, w)), holds);
+              auto bound = kn(v);
+              for (int64_t value = minW(w) + excludeMin; value <= maxW(w); ++value) {
+                int64_t absolute = value == minW(w) ? value : value < 0 ? -value : value;
+                if ((strict ? absolute < hi : absolute <= hi) != holds) continue;
+                uint64_t bits = uint64_t(value) & maskW(w);
+                assert(!bound || (bound->slo <= value && value <= bound->shi &&
+                                  bound->ulo <= bits && bits <= bound->uhi &&
+                                  !llvm::is_contained(bound->excluded, bits)));
+              }
+            }
+    }
+  }
   return 0;
 }
