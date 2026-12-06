@@ -1099,6 +1099,12 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
     if (cb && cb->isAllOnes()) return a;
     if (ca && ca->isAllOnes()) return b;
     if (a == b) return a;
+    if (const Node *na = node(a); na && ((na->op == Op::BVNot && na->a == b) ||
+                                         (na->op == Op::BVOr && (na->a == b || na->b == b))))
+      return na->op == Op::BVNot ? bv(0, a.width()) : b;
+    if (const Node *nb = node(b); nb && ((nb->op == Op::BVNot && nb->a == a) ||
+                                         (nb->op == Op::BVOr && (nb->a == a || nb->b == a))))
+      return nb->op == Op::BVNot ? bv(0, a.width()) : a;
     if (regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
       continue;
     // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
@@ -1125,6 +1131,12 @@ Ref Terms::bvor(const Ref &a0, const Ref &b0) {
     if (cb && cb->isZero()) return a;
     if (ca && ca->isZero()) return b;
     if (a == b) return a;
+    if (const Node *na = node(a); na && ((na->op == Op::BVNot && na->a == b) ||
+                                         (na->op == Op::BVAnd && (na->a == b || na->b == b))))
+      return na->op == Op::BVNot ? bv(APInt::getAllOnes(a.width())) : b;
+    if (const Node *nb = node(b); nb && ((nb->op == Op::BVNot && nb->a == a) ||
+                                         (nb->op == Op::BVAnd && (nb->a == a || nb->b == a))))
+      return nb->op == Op::BVNot ? bv(APInt::getAllOnes(a.width())) : a;
     if (!regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
       return makeComm(Op::BVOr, a, b);
   }
@@ -1148,6 +1160,16 @@ Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
         continue;
       }
     if (a == b) return bv(0, a.width());
+    if (const Node *na = node(a); na) {
+      if (na->op == Op::BVNot && na->a == b) return bv(APInt::getAllOnes(a.width()));
+      if (na->op == Op::BVXor && na->a == b) return na->b;
+      if (na->op == Op::BVXor && na->b == b) return na->a;
+    }
+    if (const Node *nb = node(b); nb) {
+      if (nb->op == Op::BVNot && nb->a == a) return bv(APInt::getAllOnes(a.width()));
+      if (nb->op == Op::BVXor && nb->a == a) return nb->b;
+      if (nb->op == Op::BVXor && nb->b == a) return nb->a;
+    }
     if (regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
       continue;
     if (cb && cb->isAllOnes()) return bvnot(a);
@@ -1506,6 +1528,8 @@ Ref Terms::ult(const Ref &a, const Ref &b) {
   // Nothing is below the least value or above the greatest, here and in
   // ule, slt and sle: x >= g with g a global still zero when loaded is true.
   if ((cb && cb->isZero()) || (ca && ca->isAllOnes())) return boolean(false);
+  if (cb && cb->isOne()) return eq(a, bv(0, a.width()));
+  if (ca && (*ca + 1).isAllOnes()) return eq(b, bv(APInt::getAllOnes(b.width())));
   if (int o = order(a, b, false, false); o >= 0) return boolean(o);
   if (Ref r = pushed(Op::Ult, a, b)) return r;
   return make({Op::Ult, a, b});
@@ -1516,6 +1540,7 @@ Ref Terms::ule(const Ref &a, const Ref &b) {
     return r;
   if (a == b) return boolean(true);
   if ((ca && ca->isZero()) || (cb && cb->isAllOnes())) return boolean(true);
+  if ((cb && cb->isZero()) || (ca && ca->isAllOnes())) return eq(a, b);
   if (int o = order(a, b, true, false); o >= 0) return boolean(o);
   if (Ref r = pushed(Op::Ule, a, b)) return r;
   return make({Op::Ule, a, b});
@@ -1526,6 +1551,10 @@ Ref Terms::slt(const Ref &a, const Ref &b) {
     return r;
   if (a == b) return boolean(false);
   if ((cb && cb->isMinSignedValue()) || (ca && ca->isMaxSignedValue())) return boolean(false);
+  if (cb && (*cb - 1).isMinSignedValue())
+    return eq(a, bv(APInt::getSignedMinValue(a.width())));
+  if (ca && (*ca + 1).isMaxSignedValue())
+    return eq(b, bv(APInt::getSignedMaxValue(b.width())));
   if (int o = order(a, b, false, true); o >= 0) return boolean(o);
   if (Ref r = pushed(Op::Slt, a, b)) return r;
   return make({Op::Slt, a, b});
@@ -1536,6 +1565,7 @@ Ref Terms::sle(const Ref &a, const Ref &b) {
     return r;
   if (a == b) return boolean(true);
   if ((ca && ca->isMinSignedValue()) || (cb && cb->isMaxSignedValue())) return boolean(true);
+  if ((cb && cb->isMinSignedValue()) || (ca && ca->isMaxSignedValue())) return eq(a, b);
   if (int o = order(a, b, true, true); o >= 0) return boolean(o);
   if (Ref r = pushed(Op::Sle, a, b)) return r;
   return make({Op::Sle, a, b});
@@ -1583,10 +1613,16 @@ Ref Terms::land(const Ref &a, const Ref &b) {
       if (settles(na->a, rhs) < 0) { lhs = na->b; continue; }
       if (settles(na->b, rhs) < 0) { lhs = na->a; continue; }
     }
+    if (nb && nb->op == Op::Or) {
+      if (settles(nb->a, lhs) < 0) { rhs = nb->b; continue; }
+      if (settles(nb->b, lhs) < 0) { rhs = nb->a; continue; }
+    }
     // A condition the guard already has: g and c is g, and g and not c is
     // false, which prunes the edge while it is walked.
     if (int k = settles(lhs, rhs))
       return k > 0 ? lhs : boolean(false);
+    if (int k = settles(rhs, lhs))
+      return k > 0 ? rhs : boolean(false);
     return make({Op::And, lhs, rhs});
   }
 }
@@ -1796,31 +1832,40 @@ Ref Terms::ite(const Ref &c0, const Ref &a0, const Ref &b0) {
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
+  if ((ca && ca->isZero()) || (cb && cb->isZero())) return boolean(false);
   return makeComm(Op::UAddO, a, b);
 }
 Ref Terms::saddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->sadd_ov(*cb, o), boolean(o)))
+  if ((ca && ca->isZero()) || (cb && cb->isZero())) return boolean(false);
   return makeComm(Op::SAddO, a, b);
 }
 Ref Terms::usubo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->usub_ov(*cb, o), boolean(o)))
+  if ((cb && cb->isZero()) || a == b) return boolean(false);
   return make({Op::USubO, a, b});
 }
 Ref Terms::ssubo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->ssub_ov(*cb, o), boolean(o)))
+  if ((cb && cb->isZero()) || a == b) return boolean(false);
   return make({Op::SSubO, a, b});
 }
 Ref Terms::umulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->umul_ov(*cb, o), boolean(o)))
+  if ((ca && (ca->isZero() || ca->isOne())) || (cb && (cb->isZero() || cb->isOne())))
+    return boolean(false);
   return makeComm(Op::UMulO, a, b);
 }
 Ref Terms::smulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->smul_ov(*cb, o), boolean(o)))
+  if ((ca && (ca->isZero() || (a.width() > 1 && ca->isOne()))) ||
+      (cb && (cb->isZero() || (b.width() > 1 && cb->isOne()))))
+    return boolean(false);
   return makeComm(Op::SMulO, a, b);
 }
 #undef FOLD2
