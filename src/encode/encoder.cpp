@@ -117,9 +117,17 @@ SMTSortRef Encoder::sort(Type *ty) {
 }
 
 Term Encoder::fresh(Type *ty, const std::string &name) {
-  // A replayed header gets the numbers its first walk did, so it builds the
-  // same terms; anything else gets a new one, never an abandoned suffix's.
-  unsigned n = replayNext < replayEnd ? replayNext++ : freshCount++;
+  // Inputs are numbered per name, and restoring a checkpoint rewinds the
+  // numbers, so the walk after it, its replayed header included, gives
+  // each input the name the abandoned walk gave the same one: the retained
+  // solver then reuses what it built for them (#969). A walk stays
+  // resumable only while its suffix asserts no global constraint
+  // (Walk::finalizeStopped), so the abandoned terms constrain no name.
+  unsigned n = freshNext[name]++;
+  if (unsigned &made = freshMade[name]; n == made) {
+    ++made;
+    ++freshCount;
+  }
   std::string id = name + "#" + std::to_string(n);
   // A pointer from outside the program is an address converted to one, so
   // it points to no object the program kept to itself (memory.h, #137).
