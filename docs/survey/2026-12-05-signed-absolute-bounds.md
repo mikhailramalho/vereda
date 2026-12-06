@@ -15,7 +15,9 @@ nothing from an absolute value's lower bound.
 Focused validation passes, including exhaustive widths 2 through 8,
 strict/non-strict square boundaries at 8, 32 and 64 bits, nonmatching
 shapes, sequential facts and a satisfiable unsafe INT_MIN case.
-The 40-case verdict screen, full own suite and imported tests are pending.
+The positive regression requires zero checks: it fails on the PR base in
+both widths and both flag/property-file modes. Matching per-bound WALK and
+SOLVE measurements and remaining own/import checks are pending.
 No performance result is claimed from the busy development host.
 
 Follow-up issues: #969 retains the broader solver-growth investigation.

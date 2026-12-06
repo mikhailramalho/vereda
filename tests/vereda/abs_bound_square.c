@@ -1,5 +1,8 @@
 // RUN: -m64 --ub-signed-overflow-check --property no-overflow --unwind 1
 // RUN: -m32 --ub-signed-overflow-check --property no-overflow --unwind 1
+// RUN: -m64 --property-file %S/properties/no-overflow.prp --unwind 1
+// RUN: -m32 --property-file %S/properties/no-overflow.prp --unwind 1
+// EXPECT: Walk time:.*\(0 checks
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <limits.h>
 #include <stdlib.h>
