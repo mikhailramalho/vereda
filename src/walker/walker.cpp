@@ -3307,7 +3307,8 @@ private:
 
   // The variadic arguments of scanf, fscanf and sscanf for a constant format
   // f (C17 7.21.6.2): each conversion writes the bytes its type takes, a
-  // string up to its width or the end of the object, an unknown conversion
+  // bounded string through its symbolic terminator, an unbounded string
+  // through the end of the object, an unknown conversion
   // the whole object, and the result r says how many were assigned: the
   // first r, or none for EOF. Each write is checked as a store of its size,
   // of a byte for a string of no width or an unknown conversion. A %n is
@@ -3344,9 +3345,31 @@ private:
         n = ptr;
       else if (cv.conv == 'c')
         n = (cv.width ? cv.width : 1) * wide;
-      else if ((cv.conv == 's' || cv.conv == '[') && cv.width) // the characters and a null
-        n = (cv.width + 1) * wide;
       Term p = enc.value(a);
+      if (!cv.alloc && (cv.conv == 's' || cv.conv == '[') && cv.width) {
+        // A successful string conversion assigns a nonempty prefix and a
+        // terminator, leaving the rest of the destination unchanged (C17
+        // 7.21.6.2p12). The count is independent for each conversion; done
+        // still guards every effect, including EOF and partial assignment.
+        unsigned w = mem.pointerBits();
+        if (cv.width >= (w == 32 ? UINT32_MAX : UINT64_MAX) / wide)
+          throw Unsupported("scanf string width exceeds the address space");
+        Term count = enc.fresh(IntegerType::get(c.getContext(), w), tag + "_length");
+        Term range = t.land(t.uge(count, t.bv(1, w)), t.ule(count, t.bv(cv.width, w)));
+        guard = t.land(guard, t.lor(t.lnot(done), range));
+        Term bytes = t.mul(count, t.bv(wide, w));
+        Term touched = t.land(guard, done);
+        storeChecks(c, touched, p, 1, st);
+        lengthCheck(c, touched, t.add(bytes, t.bv(wide, w)), {p},
+                    "dereference failure: array bounds violated by scanf length",
+                    checks::Property::ArrayBounds);
+        memory::State written = st;
+        mem.havoc(written, p, bytes, cv.width * wide);
+        Type *ch = IntegerType::get(c.getContext(), 8 * wide);
+        mem.store(written, mem.advance(p, bytes), t.bv(0, 8 * wide), ch);
+        st = mem.ite(done, written, st);
+        continue;
+      }
       // A string of no width, or an unknown conversion, writes at least a
       // byte, the string's null.
       storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
