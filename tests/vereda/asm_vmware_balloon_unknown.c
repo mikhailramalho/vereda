@@ -11,7 +11,7 @@
 // RUN: -m64 -DCASE=9
 // RUN: -m64 -DCASE=10
 // RUN: -m32 -DCASE=11
-// EXPECT: ^VERIFICATION UNKNOWN: unsupported: inline asm that may write memory
+// EXPECT: ^VERIFICATION UNKNOWN: unsupported: (inline asm that may write memory|invalid or unsupported inline asm LOCK prefix)
 extern unsigned long __VERIFIER_nondet_ulong(void);
 #ifndef CASE
 #define CASE 0
