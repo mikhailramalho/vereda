@@ -55,7 +55,59 @@ define i32 @main() {
     check("define i32 @main() { %a = alloca [" + max + " x i8]\nret i32 0 }", true, bits);
     check("define i32 @main() { %a = alloca [" + over + " x i8]\nret i32 0 }", false, bits);
     check("define i32 @main() { %a = alloca [18446744073709551615 x i8]\nret i32 0 }", false, bits);
+    std::string prefix = "define i32 @main() { %a = alloca [16 x i8], align 8\n";
+    check(prefix + "%p = getelementptr i8, ptr %a, i64 4\n"
+          "store i32 7, ptr %p, align 4\n%v = load i32, ptr %p, align 4\nret i32 %v }",
+          true, bits);
+    // One-past pointers may be formed and brought back, but not accessed.
+    check(prefix + "%p = getelementptr inbounds i8, ptr %a, i64 16\n"
+          "%q = getelementptr inbounds i8, ptr %p, i64 -12\n"
+          "store i32 7, ptr %q, align 4\nret i32 0 }", true, bits);
+    check(prefix + "%p = getelementptr i8, ptr %a, i64 16\nret i32 0 }", true, bits);
+    check(prefix + "%p = getelementptr i8, ptr %a, i64 16\n"
+          "store i8 7, ptr %p, align 1\nret i32 0 }", false, bits);
+    // Checking only the final pointer would incorrectly admit this prefix.
+    check(prefix + "%p = getelementptr inbounds i8, ptr %a, i64 17\n"
+          "%q = getelementptr inbounds i8, ptr %p, i64 -13\n"
+          "store i32 7, ptr %q, align 4\nret i32 0 }", false, bits);
+    check(prefix + "%p = getelementptr i8, ptr %a, i64 -1\nret i32 0 }", false, bits);
+    std::string truncated = bits == 32 ? "4294967300" : "18446744073709551620";
+    check(prefix + "%p = getelementptr i8, ptr %a, i128 " + truncated +
+          "\nstore i32 7, ptr %p, align 4\nret i32 0 }", false, bits);
+    check(prefix + "%p = getelementptr i8, ptr %a, i128 4\n"
+          "store i32 7, ptr %p, align 4\nret i32 0 }", true, bits);
+    check(prefix + "%p = getelementptr i8, ptr %a, i64 14\n"
+          "store i32 7, ptr %p, align 1\nret i32 0 }", false, bits);
+    check(prefix + "%p = getelementptr i8, ptr %a, i64 2\n"
+          "store i32 7, ptr %p, align 4\nret i32 0 }", false, bits);
+    check(prefix + "%p = getelementptr i8, ptr %a, i64 4\n"
+          "store i32 7, ptr %p, align 8\nret i32 0 }", false, bits);
+    check("declare void @llvm.lifetime.end.p0(i64, ptr nocapture)\n" + prefix +
+          "%p = getelementptr i8, ptr %a, i64 4\n"
+          "call void @llvm.lifetime.end.p0(i64 16, ptr %a)\n"
+          "store i32 7, ptr %p, align 4\nret i32 0 }", false, bits);
+    check("declare void @unknown(ptr)\n" + prefix +
+          "%p = getelementptr i8, ptr %a, i64 4\n"
+          "call void @unknown(ptr %p)\nret i32 0 }", false, bits);
+    check("define i32 @main(i64 %i) { %a = alloca [16 x i8], align 8\n"
+          "%p = getelementptr i8, ptr %a, i64 %i\nret i32 0 }", false, bits);
+    check("define i32 @main() { %a = alloca [" + max + " x i8]\n"
+          "%p = getelementptr i8, ptr %a, i64 " + max + "\n"
+          "%q = getelementptr i8, ptr %p, i64 1\nret i32 0 }", false, bits);
   }
+  check("define i32 @main() { %a = alloca [16 x i8], align 8\n"
+        "%p = getelementptr i8, ptr %a, i64 4\n"
+        "store i32 7, ptr %p, align 4\nret i32 0 }", false, 64, ":64:32");
+  // Long chains use iterative traversal and a per-function numeric memo.
+  std::string chain = "define i32 @main() { %a = alloca [4 x i8], align 4\n";
+  std::string previous = "%a";
+  for (unsigned i = 0; i < 10000; ++i) {
+    std::string next = "%p" + std::to_string(i);
+    chain += next + " = getelementptr i8, ptr " + previous + ", i64 " +
+             (i % 2 ? "-1\n" : "1\n");
+    previous = next;
+  }
+  check(chain + "store i32 7, ptr " + previous + ", align 4\nret i32 0 }", true);
   check("declare void @__vereda_uninitialised(ptr byval(i32))\n"
         "define i32 @main() { %a = alloca i8\ncall void @__vereda_uninitialised(ptr byval(i32) %a)\nret i32 0 }", false);
   check("declare void @__vereda_uninitialised(ptr captures(none)) memory(argmem: write)\n"
