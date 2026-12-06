@@ -10,6 +10,14 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_executable(vereda-dead-nondet-locals dead_nondet_locals.cpp)
+  target_link_libraries(vereda-dead-nondet-locals PRIVATE libvereda)
+  add_test(NAME vereda/dead_nondet_locals COMMAND vereda-dead-nondet-locals)
+  set_tests_properties(vereda/dead_nondet_locals PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-loop-scalar-objects loop_scalar_objects.cpp)
+  target_link_libraries(vereda-loop-scalar-objects PRIVATE libvereda)
+  add_test(NAME vereda/loop_scalar_objects COMMAND vereda-loop-scalar-objects)
+  set_tests_properties(vereda/loop_scalar_objects PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/static_memory_safety
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/static_memory_safety.py"
             $<TARGET_FILE:vereda>)
@@ -56,6 +64,9 @@ if(TARGET libvereda)
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/peak_memory PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/output_readers COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/output_readers.py")
+  add_test(NAME vereda/benchexec_growth
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/benchexec_growth.py")
+  set_tests_properties(vereda/benchexec_growth PROPERTIES LABELS vereda TIMEOUT 60)
   set_tests_properties(vereda/output_readers PROPERTIES LABELS vereda)
   add_test(NAME vereda/test_configurations COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_configurations.py")
   set_tests_properties(vereda/test_configurations PROPERTIES LABELS vereda TIMEOUT 30)
