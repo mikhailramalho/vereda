@@ -6,6 +6,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <cassert>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using vereda::encode::Encoder;
@@ -353,4 +354,23 @@ int main() {
   assert(t.land(returned, t.land(t.lnot(p), q)) == object);
   assert(t.land(returned, t.lnot(t.land(t.lnot(p), q))) == t.land(g, p));
   assert(t.land(object, t.land(p, r)) == t.boolean(false));
+  // Compound facts at different depths share one bounded lookup without
+  // inventing the missing child or changing negated-condition handling.
+  Term deep = p;
+  for (unsigned i = 0; i < 40; ++i)
+    deep = t.land(deep, t.symbol("deep." + std::to_string(i), boolean));
+  deep = t.land(deep, q);
+  Term compound = t.land(p, q);
+  assert(t.land(deep, compound) == deep);
+  assert(t.isFalse(t.land(deep, t.lnot(compound))));
+  assert(t.isFalse(t.land(deep, t.land(t.lnot(p), r))));
+  assert(t.land(deep, t.lnot(t.land(t.lnot(p), r))) == deep);
+  Term unsettled = t.land(deep, t.land(p, r));
+  assert(unsettled != deep && !t.isFalse(unsettled));
+  // A fact past the original lookup bound remains unavailable.
+  Term beyond = p;
+  for (unsigned i = 0; i < 80; ++i)
+    beyond = t.land(beyond, t.symbol("beyond." + std::to_string(i), boolean));
+  beyond = t.land(beyond, q);
+  assert(t.land(beyond, compound) != beyond);
 }

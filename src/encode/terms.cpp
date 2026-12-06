@@ -1701,20 +1701,39 @@ int Terms::conjunct(const Ref &g, const Ref &c) const {
 }
 
 int Terms::settles(const Ref &g, const Ref &c) const {
-  if (int k = conjunct(g, c))
-    return k;
-  const Node *n = node(c);
+  const Node *nc = node(c), *n = nc;
   int sign = 1;
   if (n && n->op == Op::Not) {
     n = node(n->a);
     sign = -1;
   }
   if (!n || n->op != Op::And)
-    return 0;
-  int ka = conjunct(g, n->a), kb = conjunct(g, n->b);
-  if (ka < 0 || kb < 0)
+    return conjunct(g, c);
+  const Ref targets[] = {n->a, n->b};
+  const Node *targetNodes[] = {node(targets[0]), node(targets[1])};
+  int found[] = {0, 0};
+  Ref tail = g;
+  // Match the condition and both children in the same bounded spine walk.
+  // A whole-condition match still takes priority over either child.
+  for (unsigned i = 0; i < SpineBound; ++i) {
+    const Node *part = node(tail);
+    bool isAnd = part && part->op == Op::And;
+    const Ref &lit = isAnd ? part->b : tail;
+    const Node *nl = node(lit);
+    auto match = [&](const Ref &target, const Node *nt) {
+      if (lit == target) return 1;
+      return ((nt && nt->op == Op::Not && nt->a == lit) ||
+              (nl && nl->op == Op::Not && nl->a == target)) ? -1 : 0;
+    };
+    if (int whole = match(c, nc)) return whole;
+    for (unsigned j = 0; j < 2; ++j)
+      if (!found[j]) found[j] = match(targets[j], targetNodes[j]);
+    if (!isAnd) break;
+    tail = part->a;
+  }
+  if (found[0] < 0 || found[1] < 0)
     return -sign;
-  return ka > 0 && kb > 0 ? sign : 0;
+  return found[0] > 0 && found[1] > 0 ? sign : 0;
 }
 
 Ref Terms::lxor(const Ref &a, const Ref &b) {
