@@ -1,6 +1,7 @@
 # Check-free abort guard census (#973)
 
 Context: [Actions run 47447603301][action].
+
 [action]: https://github.com/mikhailramalho/vereda/actions/runs/47447603301
 
 One-off tooling inspected prepared IR from main 70bb764f with LLVM 23.1.6
