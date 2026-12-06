@@ -26,9 +26,15 @@ locked/unlocked writes and flushing a pending user buffer, including NULL.
 
 Review controls cover unrelated optind and initial C-locale preservation,
 retained stream-buffer effects, and the wider fflush fallback. All eight
-narrow-effect cases fail the earlier broad-effect implementation. The
-earlier box screen used that superseded implementation; its results are
-not measurements of the corrected models.
+narrow-effect cases fail the earlier broad-effect implementation.
+
+The corrected box screen covers 32 overflow and 173 memory-safety tasks.
+Both revisions give the same 17 completed answers, matching current labels;
+only those pairs contribute CPU totals of 106.95 and 107.04 seconds. The
+other 188 pairs are censored: memory-safety has seven timeout-to-OOM and
+13 OOM-to-timeout changes; overflow has one OOM-to-timeout change. These
+results establish no corpus-answer gain or overall neutral cost. The
+superseded broad-effect screen is excluded.
 
 This is partial support for #971. GNU error callbacks and formatting,
 getopt, translation/locale behavior and stream printf remain open there;
