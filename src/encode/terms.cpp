@@ -2706,7 +2706,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       b.ulo = r->lo, b.uhi = r->hi;
     if (auto s = srange(e, known))
       b.slo = s->first, b.shi = s->second;
-    if (std::optional<Bounds> f = known(e))
+    if (std::optional<Bounds> f = known ? known(e) : std::nullopt)
       b.excluded = f->excluded;
     return b;
   };
@@ -3033,9 +3033,8 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   if (inAssuming || constant(e) || !e.isBV() || noBounds.contains(key))
     return e;
   llvm::SmallDenseMap<const void *, Bounds, 4> got;
-  auto none = [](const Ref &) -> std::optional<Bounds> { return std::nullopt; };
   inAssuming = true; // narrow's range queries, too
-  narrow(cond, holds, none, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
+  narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
   inAssuming = false;
   if (got.empty()) {
     noBounds.insert(key);
