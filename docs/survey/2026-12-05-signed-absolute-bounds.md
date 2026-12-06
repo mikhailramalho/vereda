@@ -16,7 +16,9 @@ Focused validation passes, including exhaustive widths 2 through 8,
 strict/non-strict square boundaries at 8, 32 and 64 bits, nonmatching
 shapes, sequential facts and a satisfiable unsafe INT_MIN case.
 The positive regression requires zero checks: it fails on the PR base in
-both widths and both flag/property-file modes. A matched local O2 screen used both run orders on the same cores, under
+both widths and both flag/property-file modes.
+
+A matched local O2 screen used both run orders on the same cores, under
 fully concurrent SMT load. Per-bound median SOLVE seconds were:
 
 | Bound | Main | Fix |
@@ -37,7 +39,9 @@ returns, and the standalone union SMT matches main byte for byte. This
 union is not a trace of individual solver assumptions. Dumping also adds
 terms and a push/assert/pop scope, so its timings cannot isolate backend
 history. The later regression remains unresolved: keep the PR on hold.
-Full own and active imported correctness checks are pending.
+Correctness validation finishes with 2257 own passes and four existing
+skips, plus 29 active imported passes. No wrong verdict was observed.
+The fix remains draft because its later-step performance regresses.
 
 Follow-up issues: #969 retains the broader solver-growth investigation.
 
