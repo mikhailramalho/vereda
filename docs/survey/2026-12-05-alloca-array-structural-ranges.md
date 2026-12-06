@@ -11,8 +11,14 @@ actual path facts continue to use separate scratch caches.
 
 All six tasks reach the same deliberately bounded UNKNOWN result through
 bound 25. Their 78 incremental SMT files and check/symbol sequences are
-byte-identical to current main. Local timings are diagnostic only; no
-performance-box measurement is claimed while the #977 screen is running.
+byte-identical to current main.
+
+In the requested local concurrent runs, matched completed prefixes through
+bounds 47--49 reduce fitted per-step WALK growth from roughly k^3.6--3.8
+to k^2.5. SOLVE growth is mixed, with no systematic improvement. All 18
+historical verdicts match, but CPU ratios strongly follow run order under
+changing background load; performance neutrality is not established. These
+are local concurrent measurements, not performance-box results.
 
 Six focused units pass. The own suite and corrected-unit rerun have
 2,249 passes and four known skips; the imported sample has 52 passes and
