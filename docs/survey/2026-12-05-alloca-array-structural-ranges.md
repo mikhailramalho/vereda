@@ -16,9 +16,10 @@ byte-identical to current main.
 In the requested local concurrent runs, matched completed prefixes through
 bounds 47--49 reduce fitted per-step WALK growth from roughly k^3.6--3.8
 to k^2.5. SOLVE growth is mixed, with no systematic improvement. All 18
-historical verdicts match, but CPU ratios strongly follow run order under
-changing background load; performance neutrality is not established. These
-are local concurrent measurements, not performance-box results.
+historical verdicts match. Initial timing flags followed changing load;
+BHHB repeats of the eight flagged cases give 32 matching completed verdicts,
+with worst mean CPU/RSS increases of 3.2%/3.9% and no persistent diagnostic
+flag. These are local measurements, not performance-box results.
 
 Six focused units pass. The own suite and corrected-unit rerun have
 2,249 passes and four known skips; the imported sample has 52 passes and
