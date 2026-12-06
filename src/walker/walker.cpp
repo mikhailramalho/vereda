@@ -2180,6 +2180,35 @@ private:
     return exitsWithoutMemory(*br->getSuccessor(eq ? 0 : 1));
   }
 
+  // On each incoming path the PHI has that path's value, whose range is
+  // bounded by its edge facts. The union therefore lies in this hull on
+  // every path reaching the block. Facts refine local simplification only;
+  // they must not be asserted without the block's guard.
+  void learnPhiRange(ArrayRef<Arrival> arrivals, unsigned p, Term result) {
+    // With one arrival its facts and value already survive unchanged.
+    if (arrivals.size() == 1 || !result.isBV() || t.constant(result))
+      return;
+    std::optional<encode::Terms::Range> hull;
+    for (const Arrival &a : arrivals) {
+      auto range = t.range(a.phiValues[p], [&](const Term &x) {
+        return encode::Encoder::known(a.facts, x);
+      });
+      if (!range)
+        return;
+      if (!hull)
+        hull = range;
+      else {
+        hull->lo = std::min(hull->lo, range->lo);
+        hull->hi = std::max(hull->hi, range->hi);
+      }
+    }
+    // range() supports at most 64 bits. A full-width interval adds no fact.
+    if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
+      return;
+    enc.learn(t.land(t.ule(t.bv(hull->lo, result.width()), result),
+                     t.ule(result, t.bv(hull->hi, result.width()))), enc.facts);
+  }
+
   void block(Frame &frame, BasicBlock &bb) {
     auto it = frame.arrivals.find(&bb);
     if (it == frame.arrivals.end() || it->second.empty()) // no edge into bb was taken in this pass
@@ -2206,6 +2235,8 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      // common() cannot transfer bounds between differently named values.
+      learnPhiRange(arrivals, p, r);
       ++p;
     }
 
