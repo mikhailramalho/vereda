@@ -829,9 +829,11 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     }
   for (const auto &[x, where] : rooted)
     add(graph.rooted[x], where);
+  // Fold only this arrival's edge predicate under its guard, just as for
+  // roots. Other exits keep their captured predicates and memory states.
   for (const auto &[x, ys] : from)
     for (const auto &[y, where] : ys)
-      add(graph.from[x][y], where);
+      add(graph.from[x][y], captured(where));
   return true;
 }
 
