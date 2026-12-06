@@ -32,6 +32,8 @@ struct Bitwuzla : camada::BitwuzlaSolver {
   void configureOptions(BitwuzlaOptions *o) override {
     if (incremental)
       bitwuzla_set_option_mode(o, BITWUZLA_OPT_BV_CNF_SCOPE, "permanent");
+    bitwuzla_set_option(o, BITWUZLA_OPT_PP_VARIABLE_SUBST_NORM_DISEQ, 1);
+    bitwuzla_set_option(o, BITWUZLA_OPT_PP_VARIABLE_SUBST_NORM_BV_INEQ, 1);
   }
 };
 } // namespace
