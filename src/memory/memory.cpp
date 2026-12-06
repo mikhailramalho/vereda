@@ -1,5 +1,6 @@
 #include "memory/memory.h"
 #include "memory/table.h"
+#include "ir/debug.h"
 
 #include "util/unsupported.h"
 #include <llvm/ADT/DenseSet.h>
@@ -259,10 +260,13 @@ void Memory::allocateGlobals(const Module &m,
     globals[&g] = allocate(t.bv(size, ptrBits), g.getPointerAlignment(dl).value(),
                            t.boolean(true), exposed(&g), Kind::Static);
     objects.back().scalar = !g.getValueType()->isArrayTy();
+    setRootType(globals[&g], g.getValueType());
     // The program is compiled with debug info, the models without: a
     // global with none that is no string literal is the models' own.
     llvm::SmallVector<llvm::DIGlobalVariableExpression *, 1> vars;
     g.getDebugInfo(vars);
+    if (!vars.empty())
+      setRootType(globals[&g], g.getValueType(), vars.front()->getVariable()->getType());
     objects.back().unchecked = (size == 0 && g.isDeclaration()) ||
                                (vars.empty() && !g.hasGlobalUnnamedAddr() && !g.isDeclaration());
     if (g.isConstant())
@@ -708,6 +712,167 @@ void Memory::setScalar(Term p) {
     objects[id->getZExtValue()].scalar = true;
 }
 
+void Memory::setRootType(Term p, Type *type, const DIType *debugType) {
+  if (auto k = key(p)) {
+    objects[k->first].rootType = type;
+    objects[k->first].rootDebugType = debugType;
+  }
+}
+
+static bool hasRootPointers(Type *ty, const DIType *debug) {
+  if (debug) {
+    debug = ir::stripTypedefs(debug);
+    if (!debug)
+      return false;
+    if (debug->getTag() == dwarf::DW_TAG_pointer_type ||
+        debug->getTag() == dwarf::DW_TAG_reference_type ||
+        debug->getTag() == dwarf::DW_TAG_rvalue_reference_type)
+      return true;
+    if (auto *c = dyn_cast<DICompositeType>(debug)) {
+      if (c->getTag() == dwarf::DW_TAG_array_type)
+        return hasRootPointers(nullptr, c->getBaseType());
+      for (DINode *n : c->getElements())
+        if (auto *d = dyn_cast<DIDerivedType>(n);
+            d && d->getTag() == dwarf::DW_TAG_member &&
+            hasRootPointers(nullptr, d->getBaseType()))
+          return true;
+    }
+    return false;
+  }
+  if (!ty)
+    return false;
+  if (ty->isPointerTy())
+    return true;
+  for (Type *sub : ty->subtypes())
+    if (hasRootPointers(sub, nullptr))
+      return true;
+  return false;
+}
+
+// Visit pointer slots, not pointer representations in character or integer
+// subobjects. Array dimensions are traversed with their actual source strides;
+// a union permits the pointer slots of every member.
+static void pointerSlots(Type *ty, const DIType *debug, const DataLayout &dl,
+                         uint64_t base, uint64_t extent,
+                         const std::function<void(uint64_t)> &visit) {
+  if (!hasRootPointers(ty, debug))
+    return;
+  if (debug) {
+    debug = ir::stripTypedefs(debug);
+    if (!debug)
+      return;
+    if (debug->getTag() == dwarf::DW_TAG_pointer_type ||
+        debug->getTag() == dwarf::DW_TAG_reference_type ||
+        debug->getTag() == dwarf::DW_TAG_rvalue_reference_type) {
+      visit(base);
+      return;
+    }
+    auto *compound = dyn_cast<DICompositeType>(debug);
+    if (!compound)
+      return;
+    if (compound->getTag() == dwarf::DW_TAG_array_type) {
+      const DIType *elem = compound->getBaseType();
+      uint64_t stride = elem ? elem->getSizeInBits() / 8 : 0;
+      if (!stride)
+        return;
+      uint64_t bytes = compound->getSizeInBits() / 8;
+      if (!bytes)
+        bytes = extent;
+      for (uint64_t off = 0; off < bytes; off += stride)
+        pointerSlots(nullptr, elem, dl, base + off, stride, visit);
+    } else {
+      for (DINode *node : compound->getElements())
+        if (auto *field = dyn_cast<DIDerivedType>(node);
+            field && field->getTag() == dwarf::DW_TAG_member)
+          pointerSlots(nullptr, field->getBaseType(), dl,
+                       base + field->getOffsetInBits() / 8,
+                       field->getSizeInBits() / 8, visit);
+    }
+    return;
+  }
+  if (!ty)
+    return;
+  if (ty->isPointerTy()) {
+    visit(base);
+  } else if (auto *array = dyn_cast<ArrayType>(ty)) {
+    uint64_t stride = dl.getTypeAllocSize(array->getElementType());
+    for (uint64_t i = 0; i < array->getNumElements(); ++i)
+      pointerSlots(array->getElementType(), nullptr, dl, base + i * stride, stride, visit);
+  } else if (auto *str = dyn_cast<StructType>(ty)) {
+    const StructLayout *layout = dl.getStructLayout(str);
+    for (unsigned i = 0; i < str->getNumElements(); ++i)
+      pointerSlots(str->getElementType(i), nullptr, dl, base + layout->getElementOffset(i),
+                   dl.getTypeAllocSize(str->getElementType(i)), visit);
+  }
+}
+
+// LLVM packs SSA aggregates without memory padding and encodes pointer fields
+// with provenance. Reconstruct only their memory bytes before applying the
+// declared return layout; an ABI integer holding a pointer then counts too.
+std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debugType) {
+  std::vector<Term> roots;
+  if (!hasRootPointers(type, debugType))
+    return roots;
+  DenseMap<uint64_t, Term> bytes, pointers;
+  std::function<unsigned(Type *)> width = [&](Type *ty) -> unsigned {
+    if (ty->isPointerTy())
+      return ptrBits + ObjBits;
+    if (auto *st = dyn_cast<StructType>(ty)) {
+      unsigned n = 0;
+      for (Type *field : st->elements())
+        n += width(field);
+      return n;
+    }
+    if (auto *array = dyn_cast<ArrayType>(ty))
+      return array->getNumElements() * width(array->getElementType());
+    return ty->getPrimitiveSizeInBits();
+  };
+  std::function<void(Term, Type *, uint64_t)> unpack = [&](Term v, Type *ty, uint64_t off) {
+    if (auto *st = dyn_cast<StructType>(ty)) {
+      unsigned lo = 0;
+      const StructLayout *layout = dl.getStructLayout(st);
+      for (unsigned i = 0; i < st->getNumElements(); ++i) {
+        Type *field = st->getElementType(i);
+        unsigned n = width(field);
+        if (!n)
+          throw Unsupported("memtrack return with an unsupported ABI field");
+        unpack(t.extract(v, lo + n - 1, lo), field, off + layout->getElementOffset(i));
+        lo += n;
+      }
+      return;
+    }
+    if (ty->isPointerTy()) {
+      pointers[off] = v;
+      v = address(v);
+    } else if (!ty->isIntegerTy()) {
+      // No C pointer slot can be recovered from a native FP/vector value.
+      return;
+    } else if (ty->isIntegerTy(1)) {
+      v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
+    }
+    unsigned n = dl.getTypeStoreSize(ty);
+    for (unsigned i = 0; i < n; ++i)
+      bytes[off + i] = t.extract(v, 8 * i + 7, 8 * i);
+  };
+  unpack(value, type, 0);
+  uint64_t extent = dl.getTypeAllocSize(type);
+  pointerSlots(type, debugType, dl, 0, extent, [&](uint64_t off) {
+    if (Term p = pointers.lookup(off)) {
+      roots.push_back(p);
+      return;
+    }
+    Term bits;
+    for (unsigned i = 0; i < ptrBits / 8; ++i) {
+      Term byte = bytes.lookup(off + i);
+      if (!byte)
+        throw Unsupported("memtrack return with an unsupported ABI pointer slot");
+      bits = bits ? t.concat(byte, bits) : byte;
+    }
+    roots.push_back(fromAddress(bits));
+  });
+  return roots;
+}
+
 Term Memory::freed(const State &st, Term p) {
   Term obj = object(p);
   // For each heap candidate, the object is freed if the pointer's object
@@ -743,6 +908,49 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     to = pointers(st, true, true);
   } catch (const Unsupported &) {
     return false;
+  }
+  {
+    // Byte provenance is still needed for heap edges and call havoc. For
+    // declared variables, read only source-level pointer slots from this
+    // snapshot, so memcpy into character storage cannot create a root.
+    State snapshot = st;
+    DenseSet<uint64_t> activeStack;
+    for (Term p : stackRoots)
+      for (uint64_t o : candidates(p, true))
+        activeStack.insert(o);
+    for (uint64_t o = 1; o < objects.size(); ++o) {
+      if (objects[o].kind == Kind::Heap ||
+          (objects[o].kind == Kind::Stack && !activeStack.contains(o)))
+        continue;
+      const Object &obj = objects[o];
+      if (!obj.rootType && !obj.rootDebugType)
+        continue; // ABI-created storage (varargs, argv), without a declared C variable
+      auto &edges = to[o];
+      if (!hasRootPointers(obj.rootType, obj.rootDebugType)) {
+        edges.clear();
+        continue;
+      }
+      const APInt *size = t.constant(obj.size);
+      if (!size)
+        throw Unsupported("memtrack root with a symbolic storage extent");
+      edges.clear();
+      DenseSet<uint64_t> seen;
+      pointerSlots(obj.rootType, obj.rootDebugType, dl, 0, size->getZExtValue(),
+                   [&](uint64_t off) {
+        if (!seen.insert(off).second || off > size->getZExtValue() ||
+            ptrBits / 8 > size->getZExtValue() - off)
+          return;
+        Term p = load(snapshot, ptr(t.bv(o, ObjBits), t.bv(off, ptrBits)),
+                      PointerType::get(obj.rootType->getContext(), 0));
+        for (uint64_t x : candidates(p, true))
+          if (x && x < objects.size()) {
+            Term cond = into(p, x, true);
+            auto [it, inserted] = edges.try_emplace(x, cond);
+            if (!inserted)
+              it->second = t.lor(it->second, cond);
+          }
+      });
+    }
   }
   // Only the copy captured by this exit is simplified. The stored root
   // keeps its history for paths on which this exit does not occur.

@@ -135,6 +135,13 @@ public:
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
                               Kind kind = Kind::Stack, const State *freed = nullptr);
+  // Declared storage layout for memtrack roots; heap edges use the separate
+  // tracked-block rule. Debug types preserve character storage after SROA.
+  void setRootType(encode::Term p, llvm::Type *type,
+                   const llvm::DIType *debugType = nullptr);
+  // Pointer slots of a returned value, including ABI-coerced aggregates.
+  std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
+                                     const llvm::DIType *debugType = nullptr);
   // Set where the program compares pointers converted to integers, the
   // only way it can see two objects share an address.
   bool reuseFreed = false;
@@ -511,6 +518,8 @@ private:
     bool scalar = false, unchecked = false;
     // Kept by the C library (setLibraryHeld).
     bool libraryHeld = false;
+    llvm::Type *rootType = nullptr;
+    const llvm::DIType *rootDebugType = nullptr;
   };
 
   encode::Terms &t;
