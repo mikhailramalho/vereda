@@ -863,7 +863,43 @@ exit:
   assert(r.error.find("may copy uninitialised bytes") != std::string::npos && r.out.empty());
 }
 
+void mappedConstantActuals() {
+  for (const char *actual : {"null", "undef",
+       "inttoptr (i64 4096 to ptr)",
+       "getelementptr ([2 x i32], ptr @a, i64 0, i64 1)"}) {
+    std::string text = R"(
+@a = global [2 x i32] zeroinitializer
+@g = global i32 17
+define void @step(ptr %p) { store i32 1, ptr %p ret void }
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  call void @step(ptr )";
+    text += actual;
+    Run r(text + R"()
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop");
+    if (llvm::StringRef(actual).starts_with("getelementptr")) {
+      assert(r.error.empty() && r.out.size() == 1);
+      auto &tr = r.out[0];
+      Term g = r.mem->load(tr.preMem, r.mem->global(r.m->getNamedGlobal("g")),
+                           llvm::Type::getInt32Ty(r.ctx));
+      assert(r.valid(r.t->eq(g, r.t->bv(17, 32))));
+    } else assert(!r.error.empty() && r.out.empty());
+  }
+}
+
 int main() {
+  mappedConstantActuals();
   mappedCallees();
   mappedNullable();
   mappedKnownInitialisation();
