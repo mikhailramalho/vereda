@@ -139,5 +139,38 @@ int main() {
   auto positive = t.range(ctxProduct, context(2, 7));
   assert(positive && positive->lo == 4 && positive->hi == 49);
   assert(!t.range(ctxProduct));
+  // Empty Known uses structural ranges; actual facts remain query-local.
+  for (unsigned width : {8u, 32u, 64u}) {
+    Term a = symbol(width), b = symbol(width);
+    Term condition = t.ult(a, t.bv(9, width));
+    std::optional<Terms::Bounds> structural, emptyCallback;
+    auto save = [&](std::optional<Terms::Bounds> &out) {
+      return [&, target = &out](const Term &x, const Terms::Bounds &bound) {
+        if (x == a) *target = bound;
+      };
+    };
+    t.narrow(condition, true, {}, save(structural));
+    t.narrow(condition, true,
+             [](const Term &) -> std::optional<Terms::Bounds> {
+               return std::nullopt;
+             }, save(emptyCallback));
+    assert(structural && emptyCallback && *structural == *emptyCallback);
+    Term quotient = t.ite(t.ult(a, t.bv(8, width)), t.bv(0, width),
+                          t.bv(2, width));
+    assert(t.given(quotient, t.eq(a, t.bv(3, width)), true) == t.bv(0, width));
+    assert(t.given(quotient, t.eq(a, t.bv(17, width)), true) == t.bv(2, width));
+    assert(!t.range(a)); // neither branch's bound escaped into the global cache
+    Term less = t.ult(a, b);
+    assert(t.given(quotient, less, true) != t.bv(0, width));
+    t.bound(b, 8); // a later global bound must refresh given's inference
+    assert(t.given(quotient, less, true) == t.bv(0, width));
+    Term negative = t.bv(-llvm::APInt(width, 3));
+    Term signedChoice = t.ite(t.slt(a, t.bv(0, width)), negative, t.bv(0, width));
+    Term reduced = t.given(signedChoice, t.eq(a, negative), true);
+    assert(reduced == negative);
+    auto wrong = s.mkNot(s.mkEqual(t.solverTerm(reduced), t.solverTerm(signedChoice)));
+    assert(s.checkSatAssuming({t.solverTerm(t.eq(a, negative)), wrong}) ==
+           camada::CheckResult::UNSAT);
+  }
   return 0;
 }

@@ -30,6 +30,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PatternMatch.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/IRReader/IRReader.h>
@@ -2133,7 +2134,8 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
   });
 }
 
-static void nondetLocals(Module &m, bool uninitCheck) {
+static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
+  SmallVector<WeakVH, 16> generated;
   DenseMap<Type *, FunctionCallee> nondet;
   Function *opaque = cast<Function>(
       m.getOrInsertFunction("__vereda_uninitialised",
@@ -2201,6 +2203,7 @@ static void nondetLocals(Module &m, bool uninitCheck) {
             }
             Value *at = path.size() == 1 ? a : b.CreateInBoundsGEP(a->getAllocatedType(), a, path);
             CallInst *value = b.CreateCall(fn);
+            generated.emplace_back(value);
             if (variable)
               value->setMetadata(UninitialisedMD, MDNode::get(m.getContext(), {variable}));
             b.CreateStore(value, at);
@@ -2209,6 +2212,7 @@ static void nondetLocals(Module &m, bool uninitCheck) {
       leaves(a->getAllocatedType(), path);
     }
   }
+  return generated;
 }
 
 // Removes the debug records that assign a local its own uninitialised value
@@ -2232,6 +2236,30 @@ static void dropUninitialisedRecords(Module &m) {
                          }) &&
                   md->getOperand(0) == rec.getVariable())
                 rec.eraseFromParent();
+}
+
+// Optimisation can prove a scalar fully initialised after its initial choice
+// was inserted. Only discard our own surviving, unobserved choices: a source
+// definition of the same reserved name may still have effects. Pointer choices
+// can materialise layout constraints, so this cleanup is integer-only.
+static void dropUnusedNondetLocals(ArrayRef<WeakVH> generated) {
+  for (const WeakVH &value : generated) {
+    auto *call = dyn_cast_or_null<CallInst>(static_cast<Value *>(value));
+    if (!call || !call->getType()->isIntegerTy() || !call->use_empty() ||
+        call->getDebugLoc() || call->hasOperandBundles())
+      continue;
+    Function *callee = call->getCalledFunction();
+    if (!callee || !callee->getName().starts_with("__VERIFIER_nondet_uninitialised.") ||
+        !callee->isDeclaration() || callee->isVarArg() ||
+        !callee->arg_empty() || callee->getFunctionType() != call->getFunctionType() ||
+        callee->getCallingConv() != CallingConv::C ||
+        call->getCallingConv() != CallingConv::C || call->doesNotReturn())
+      continue;
+    SmallVector<DbgVariableRecord *, 2> debugUsers;
+    findDbgUsers(call, debugUsers);
+    if (debugUsers.empty())
+      call->eraseFromParent();
+  }
 }
 
 static bool isSetjmp(StringRef n) {
@@ -3184,7 +3212,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     markErrorLabels(*module, errorLabel);
   if (alignmentCheck)
     checkAlignments(*module, compiledByClang(*module));
-  nondetLocals(*module, uninitCheck);
+  auto nondetValues = nondetLocals(*module, uninitCheck);
   lowerLongjmp(*module, derefCheck);
   if (divByZeroCheck)
     checkDivisors(*module);
@@ -3290,6 +3318,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module, "cgscc(function-attrs)"))
     return std::move(e);
   stripUBAssumptions(*module);
+  dropUnusedNondetLocals(nondetValues);
   return module;
 }
 
