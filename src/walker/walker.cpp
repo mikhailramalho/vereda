@@ -1680,7 +1680,7 @@ private:
       if (containsPointer(phi.getType()))
         throw Unsupported("a loop transition with a pointer phi");
     analysis::LoopWrites writes = analysis::loopWrites(*l);
-    bool extended = !writes.pointerRoots.empty();
+    bool extended = writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
