@@ -251,6 +251,26 @@ public:
   // The same for the len bytes at p, len a pointer-width term, as set
   // writes them (#760).
   void havoc(State &st, encode::Term p, encode::Term len, std::optional<uint64_t> bound);
+  struct LoopScalarObject {
+    encode::Term pointer; // start of one complete possible destination
+    bool garbage;        // some byte may retain GarbageProvenance
+    std::vector<encode::Term> initialised; // old bits, when tracking init
+  };
+  // A read-only plan for every object invariant roots may name under guard.
+  // The guard must exclude object 0, even a null base: varying GEP offsets
+  // from it could write nonzero addresses in the modeled outside memory.
+  // Reject unexplained/integer-derived targets, constants, and provenance
+  // other than integers or garbage. Traversals have no destination budget.
+  // With init tracking, snapshot every byte before any havoc; unknown sizes
+  // or sizes above MaxBytes retain the existing unsupported fallback.
+  // The caller must prove root invariance and scalar-only writes, excluding
+  // lifetime/allocation effects and initialisation-copy resets. Plain havoc
+  // may use an integer-only plan; garbage must be preserved or rejected.
+  // Restore old-or-fresh init bits after havoc, which otherwise marks every
+  // byte initialised, including bytes no iteration need have written.
+  // This changes no contents, provenance, initialisation, size or liveness.
+  std::vector<LoopScalarObject> loopScalarObjects(
+      const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard);
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is
