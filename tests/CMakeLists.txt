@@ -10,6 +10,10 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_executable(vereda-dead-nondet-locals dead_nondet_locals.cpp)
+  target_link_libraries(vereda-dead-nondet-locals PRIVATE libvereda)
+  add_test(NAME vereda/dead_nondet_locals COMMAND vereda-dead-nondet-locals)
+  set_tests_properties(vereda/dead_nondet_locals PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-loop-scalar-objects loop_scalar_objects.cpp)
   target_link_libraries(vereda-loop-scalar-objects PRIVATE libvereda)
   add_test(NAME vereda/loop_scalar_objects COMMAND vereda-loop-scalar-objects)
