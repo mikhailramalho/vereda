@@ -23,6 +23,8 @@ char __VERIFIER_nondet_char(void);
 void __vereda_havoc(void *p);
 // A stream operation may also write the user buffer its FILE points to.
 void __vereda_havoc_stream(FILE *s);
+// fflush retains the wider fallback for all streams and external state.
+void __vereda_flush_stream(FILE *s);
 
 // The bytes from p to the end of its object; the walker computes it.
 size_t __vereda_object_size(const void *p);
@@ -319,7 +321,7 @@ int fflush(FILE *s) {
   if (memstream && (!s || s == memstream))
     memstream_sync(s ? s : memstream);
   // NULL still has the external-state effect: it flushes all open streams.
-  __vereda_havoc_stream(s);
+  __vereda_flush_stream(s);
   return __VERIFIER_nondet_int() ? EOF : 0;
 }
 

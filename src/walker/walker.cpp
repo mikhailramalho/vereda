@@ -2952,15 +2952,17 @@ private:
       mem.havoc(st, enc.value(c.getArgOperand(0)));
       return guard;
     }
-    if (name == "__vereda_havoc_stream") { // FILE and its reachable user buffers
-      // Retain the former bodyless fflush_unlocked external-state fallback,
-      // including opaque stream implementations and their unknown effects.
+    if (name == "__vereda_havoc_stream" || name == "__vereda_flush_stream") {
       SmallVector<Term, 8> written{enc.value(c.getArgOperand(0))};
-      for (GlobalVariable *g : externs)
-        written.push_back(enc.value(g));
-      written.push_back(mem.outside());
+      // Only fflush keeps the former bodyless external-state fallback.
+      // Ordinary stream writes and seeks do not change the program's locale.
+      if (name == "__vereda_flush_stream") {
+        for (GlobalVariable *g : externs)
+          written.push_back(enc.value(g));
+        written.push_back(mem.outside());
+        localeUnknown = true;
+      }
       mem.havocCall(st, written, {}, true);
-      localeUnknown = true;
       if (errnoObject)
         mem.havoc(st, enc.value(errnoObject));
       return guard;

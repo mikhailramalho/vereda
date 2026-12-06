@@ -57,6 +57,7 @@ static bool callsNothing(StringRef name) {
                                   "__vereda_check_nonnull", "__vereda_check_deref", "__vereda_check_divisor",
                                   "__vereda_check_float_cast_overflow",
                                   "__vereda_havoc", "__vereda_havoc_stream",
+                                  "__vereda_flush_stream",
                                   "__vereda_object_size", "__vereda_library_held",
                                   "__vereda_c_locale",
                                   "__vereda_uninitialised", "__vereda_longjmp_unmatched",

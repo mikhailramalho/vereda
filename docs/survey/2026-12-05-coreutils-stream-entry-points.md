@@ -11,16 +11,24 @@ and error state remain abstract. Library-created FILE records contain
 initialized abstract bytes rather than uninitialized malloc contents.
 
 Unlocked output shares the locked entry points. Both retain stream-buffer
-effects, including all-stream flushing with NULL. The shared effect keeps
-the former external-memory, errno and locale fallback. Its termination
-classification says it does not call an address-taken program function.
+effects, including all-stream flushing with NULL. Writes and seeks havoc
+only objects reachable from the FILE and errno. Only fflush retains the
+external-memory and unknown-locale fallback. Both effect helpers are
+classified as not calling an address-taken program function.
 `_exit` uses `_Exit`, without invoking atexit handlers.
 
-The own suite has 2,235 passes and four existing skips. The imported
-sample has 15 passes and 15 skips after promoting two fixed cases. All 29
-new configurations pass; 21 expectations fail the exact main baseline.
+The revised own suite has 2,249 passes and four existing skips. The
+imported sample has 17 passes and 22 skips after promoting two fixed
+cases. All 29 original new configurations pass; 21 expectations fail
+the exact main baseline.
 Native LP64 and ILP32 controls preserve query inputs and confirm both
 locked/unlocked writes and flushing a pending user buffer, including NULL.
+
+Review controls cover unrelated optind and initial C-locale preservation,
+retained stream-buffer effects, and the wider fflush fallback. All eight
+narrow-effect cases fail the earlier broad-effect implementation. The
+earlier box screen used that superseded implementation; its results are
+not measurements of the corrected models.
 
 This is partial support for #971. GNU error callbacks and formatting,
 getopt, translation/locale behavior and stream printf remain open there;
