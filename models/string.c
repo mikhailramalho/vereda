@@ -435,12 +435,83 @@ size_t strlcpy(char *dst, const char *src, size_t size) {
   return srclen;
 }
 
+size_t strlcat(char *dst, const char *src, size_t size) {
+  size_t srclen = strlen(src);
+  if (size == 0)
+    return srclen;
+  size_t dstlen = 0;
+  while (dstlen < size && dst[dstlen])
+    ++dstlen;
+  if (dstlen != size) {
+    size_t i = 0;
+    for (; i < size - dstlen - 1 && i < srclen; ++i)
+      dst[dstlen + i] = src[i];
+    dst[dstlen + i] = 0;
+  }
+  return dstlen + srclen;
+}
+
+size_t wcslcpy(wchar_t *dst, const wchar_t *src, size_t size) {
+  size_t srclen = wcslen(src);
+  if (size > 0) {
+    size_t i = 0;
+    for (; i < size - 1 && src[i]; ++i)
+      dst[i] = src[i];
+    dst[i] = 0;
+  }
+  return srclen;
+}
+
+size_t wcslcat(wchar_t *dst, const wchar_t *src, size_t size) {
+  size_t srclen = wcslen(src);
+  if (size == 0)
+    return srclen;
+  size_t dstlen = 0;
+  while (dstlen < size && dst[dstlen])
+    ++dstlen;
+  if (dstlen != size) {
+    size_t i = 0;
+    for (; i < size - dstlen - 1 && i < srclen; ++i)
+      dst[dstlen + i] = src[i];
+    dst[dstlen + i] = 0;
+  }
+  return dstlen + srclen;
+}
+
 // glibc fortified copies abort before writing beyond the supplied bound.
 void abort(void) __attribute__((noreturn));
 void __chk_fail(void) __attribute__((noreturn));
 
 void __chk_fail(void) {
   abort();
+}
+
+size_t __strlcpy_chk(char *dst, const char *src, size_t n,
+                     size_t destlen) {
+  if (destlen < n)
+    __chk_fail();
+  return strlcpy(dst, src, n);
+}
+
+size_t __strlcat_chk(char *dst, const char *src, size_t n,
+                     size_t destlen) {
+  if (destlen < n)
+    __chk_fail();
+  return strlcat(dst, src, n);
+}
+
+size_t __wcslcpy_chk(wchar_t *dst, const wchar_t *src, size_t n,
+                     size_t destlen) {
+  if (destlen < n)
+    __chk_fail();
+  return wcslcpy(dst, src, n);
+}
+
+size_t __wcslcat_chk(wchar_t *dst, const wchar_t *src, size_t n,
+                     size_t destlen) {
+  if (destlen < n)
+    __chk_fail();
+  return wcslcat(dst, src, n);
 }
 
 void *__memset_chk(void *dst, int c, size_t len, size_t destlen) {
