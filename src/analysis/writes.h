@@ -16,6 +16,9 @@ struct LoopWrites {
   // walker must prove they remain current and invariant and place every
   // possible destination before changing the pre-state.
   llvm::SmallSetVector<const llvm::Value *, 4> pointerRoots;
+  // A callee formal was lifted through call-site actuals. Even a union of
+  // known objects or private locals must retain the extended policy.
+  bool usesMappedRoots = false;
   bool scalarOnly = true;
   bool mayCopyInitialisation = false;
 };
@@ -23,7 +26,8 @@ struct LoopWrites {
 // Collect the complete write set before selecting the effect policy. With
 // known objects only, retain the existing local/allocation/lifetime and
 // readonly-call handling. Unplaced roots require runtime validation and
-// reject allocation/lifetime effects, recursion and unmapped callee writes.
+// reject allocation/lifetime effects and recursion. Callee formals map through
+// every direct call site; foreign instruction roots remain unsupported.
 // Unknown writes always reject. Copies are not scalar-only and may reset
 // initialization, as can copied load/argument results.
 LoopWrites loopWrites(const llvm::Loop &l);

@@ -96,6 +96,55 @@ int main() {
     assert(extended.scalarOnly);
   }
 
+  // A deep formal-forwarding chain must preserve both call-site actuals
+  // without recursive C++ traversal or enumerating invocation contexts.
+  {
+    llvm::LLVMContext ctx;
+    llvm::Module mod("deep_formals", ctx);
+    mod.setDataLayout("e-p:64:64");
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *voidTy = llvm::Type::getVoidTy(ctx);
+    auto *i32 = llvm::Type::getInt32Ty(ctx);
+    auto *type = llvm::FunctionType::get(voidTy, {ptr}, false);
+    constexpr unsigned Depth = 100000;
+    std::vector<llvm::Function *> fns;
+    fns.reserve(Depth);
+    for (unsigned i = 0; i < Depth; ++i)
+      fns.push_back(llvm::Function::Create(
+          type, llvm::Function::InternalLinkage, "forward" + std::to_string(i), mod));
+    for (unsigned i = 0; i < Depth; ++i) {
+      llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fns[i]));
+      if (i + 1 < Depth)
+        b.CreateCall(fns[i + 1], {fns[i]->getArg(0)});
+      else
+        b.CreateStore(llvm::ConstantInt::get(i32, 1), fns[i]->getArg(0));
+      b.CreateRetVoid();
+    }
+    auto *owner = llvm::Function::Create(llvm::FunctionType::get(voidTy, {ptr, ptr}, false),
+                                        llvm::Function::ExternalLinkage, "owner", mod);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", owner);
+    auto *loop = llvm::BasicBlock::Create(ctx, "loop", owner);
+    auto *exit = llvm::BasicBlock::Create(ctx, "exit", owner);
+    llvm::IRBuilder<> b(entry);
+    b.CreateBr(loop);
+    b.SetInsertPoint(loop);
+    auto *i = b.CreatePHI(i32, 2, "i");
+    i->addIncoming(llvm::ConstantInt::get(i32, 0), entry);
+    b.CreateCall(fns.front(), {owner->getArg(0)});
+    b.CreateCall(fns.front(), {owner->getArg(1)});
+    auto *next = b.CreateAdd(i, llvm::ConstantInt::get(i32, 1));
+    i->addIncoming(next, loop);
+    b.CreateCondBr(b.CreateICmpULT(next, llvm::ConstantInt::get(i32, 4)), loop, exit);
+    b.SetInsertPoint(exit);
+    b.CreateRetVoid();
+    llvm::DominatorTree dt(*owner);
+    llvm::LoopInfo li(dt);
+    auto writes = vereda::analysis::loopWrites(**li.begin());
+    assert(writes.usesMappedRoots && writes.objects.empty() && writes.scalarOnly);
+    assert(writes.pointerRoots.size() == 2 && writes.pointerRoots.contains(owner->getArg(0)) &&
+           writes.pointerRoots.contains(owner->getArg(1)));
+  }
+
   // 2. Deep DIDerivedType chain (20,000 pointer layers) in ir::sameType().
   //    At -O2 the compiler turns the original tail recursion into a loop, so
   //    this case only exercises stack depth in unoptimised (-O0) builds.
