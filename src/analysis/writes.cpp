@@ -9,6 +9,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
 
 using namespace llvm;
 
@@ -58,6 +59,8 @@ struct Writes {
   std::string extendedError;
   SmallVector<const AllocaInst *, 4> calleeLocals;
   DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
+  SmallVector<const CallBase *, 8> callSites;
+  SmallSetVector<const Argument *, 4> formals;
   SmallPtrSet<const Function *, 8> walked;
   SmallVector<const Function *, 8> pending;
 
@@ -104,8 +107,14 @@ struct Writes {
                                      !l.contains(a)))
           result.objects.insert(o);
         else if (!a) {
-          if (inCallee)
-            rejectExtended("a loop transition writing through an unmapped callee pointer");
+          if (inCallee) {
+            if (auto *arg = dyn_cast<Argument>(o)) {
+              result.usesMappedRoots = true;
+              formals.insert(arg);
+              continue;
+            }
+            rejectExtended("a loop transition writing through a foreign callee pointer");
+          }
           result.pointerRoots.insert(o);
         }
       }
@@ -130,6 +139,7 @@ struct Writes {
         rejectExtended("a loop transition with an implicit argument allocation");
     if (!f->isDeclaration()) {
       calls[c.getFunction()].push_back(f);
+      callSites.push_back(&c);
       if (walked.insert(f).second)
         pending.push_back(f);
       return;
@@ -155,6 +165,112 @@ struct Writes {
     for (unsigned i = 0; i < c.arg_size(); ++i)
       if (c.getArgOperand(i)->getType()->isPointerTy() && !c.onlyReadsMemory(i))
         targets.push_back(c.getArgOperand(i));
+  }
+
+  // Lift formal destinations to the complete union of call-site actuals.
+  // Only the loop's frame may supply SSA bindings to the walker. Acyclic
+  // call graphs permit memoizing each formal without enumerating paths.
+  void mapFormals() {
+    DenseMap<const Function *, SmallVector<const CallBase *, 4>> callers;
+    for (const CallBase *c : callSites)
+      callers[c->getCalledFunction()].push_back(c);
+    const Function *owner = l.getHeader()->getParent();
+    using Roots = SmallSetVector<const Value *, 4>;
+    DenseMap<const Argument *, Roots> mapped;
+    struct Frame {
+      const Argument *arg;
+      SmallVector<const Value *, 4> dependencies;
+      size_t next = 0;
+      Roots roots;
+    };
+    SmallPtrSet<const Value *, 16> checkedActuals;
+    auto checkActual = [&](const Value *actual) {
+      SmallVector<const Value *, 8> work{actual};
+      while (!work.empty()) {
+        const Value *v = work.pop_back_val();
+        if (!checkedActuals.insert(v).second)
+          continue;
+        if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())
+          throw Unsupported("a loop transition mapping a non-default address space");
+        if (auto *i = dyn_cast<Instruction>(v);
+            i && i->getFunction() != owner && isa<LoadInst, CallBase, PHINode, FreezeInst>(i))
+          throw Unsupported("a loop transition mapping a foreign instruction root");
+        if (auto *g = dyn_cast<GEPOperator>(v))
+          work.push_back(g->getPointerOperand());
+        else if (auto *s = dyn_cast<SelectInst>(v)) {
+          work.push_back(s->getTrueValue());
+          work.push_back(s->getFalseValue());
+        } else if (auto *c = dyn_cast<Operator>(v);
+                   c && (c->getOpcode() == Instruction::BitCast ||
+                         c->getOpcode() == Instruction::AddrSpaceCast))
+          work.push_back(c->getOperand(0));
+      }
+    };
+    auto frame = [&](const Argument *a) {
+      Frame f{a};
+      auto *type = dyn_cast<PointerType>(a->getType());
+      if (!type || type->getAddressSpace())
+        throw Unsupported("a loop transition mapping a non-default address space");
+      auto found = callers.find(a->getParent());
+      if (found == callers.end())
+        throw Unsupported("a loop transition with an unmapped callee argument");
+      for (const CallBase *call : found->second) {
+        if (a->getArgNo() >= call->arg_size() ||
+            call->getArgOperand(a->getArgNo())->getType() != a->getType())
+          throw Unsupported("a loop transition with incompatible callee arguments");
+        const Value *actual = call->getArgOperand(a->getArgNo());
+        checkActual(actual);
+        SmallVector<const Value *, 4> roots;
+        getUnderlyingObjects(actual, roots);
+        if (roots.empty())
+          throw Unsupported("a loop transition mapping an unexplained pointer root");
+        f.dependencies.append(roots);
+      }
+      return f;
+    };
+    for (const Argument *root : formals) {
+      if (!mapped.contains(root)) {
+        SmallVector<Frame, 8> work;
+        work.push_back(frame(root));
+        while (!work.empty()) {
+          Frame &f = work.back();
+          if (f.next == f.dependencies.size()) {
+            mapped.try_emplace(f.arg, std::move(f.roots));
+            work.pop_back();
+            continue;
+          }
+          const Value *v = f.dependencies[f.next];
+          auto *type = dyn_cast<PointerType>(v->getType());
+          if (!type || type->getAddressSpace())
+            throw Unsupported("a loop transition mapping a non-default address space");
+          if (auto *a = dyn_cast<Argument>(v); a && a->getParent() != owner) {
+            auto found = mapped.find(a);
+            if (found == mapped.end()) {
+              work.push_back(frame(a));
+              continue;
+            }
+            f.roots.insert(found->second.begin(), found->second.end());
+          } else {
+            if (auto *i = dyn_cast<Instruction>(v);
+                i && !isa<AllocaInst>(i) && i->getFunction() != owner)
+              throw Unsupported("a loop transition mapping a foreign instruction root");
+            f.roots.insert(v);
+          }
+          ++f.next;
+        }
+      }
+      for (const Value *v : mapped.find(root)->second) {
+        if (auto *a = dyn_cast<AllocaInst>(v)) {
+          if (a->getFunction() == owner && !l.contains(a))
+            result.objects.insert(a);
+          // Other allocas are private callee storage, validated before this
+          // closure. They are created after the pre-state, unlike other arms.
+        } else if (isa<GlobalVariable>(v))
+          result.objects.insert(v);
+        else
+          result.pointerRoots.insert(v);
+      }
+    }
   }
 
   void rejectRecursion() {
@@ -194,9 +310,10 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  if (!w.result.pointerRoots.empty()) {
+  if (w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
+    w.rejectRecursion();
     // A private callee local is born after the pre-state and expires on
     // return. Only extended loops need this capture proof; known-only loops
     // keep their existing local handling without extra capture queries.
@@ -204,7 +321,8 @@ LoopWrites scan(const Loop &l) {
       if (capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
                                                 capturesAnything).WithRet))
         throw Unsupported("a loop transition with an allocation in its body");
-    w.rejectRecursion();
+    if (w.result.usesMappedRoots)
+      w.mapFormals();
   }
   return std::move(w.result);
 }

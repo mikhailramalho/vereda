@@ -12,6 +12,7 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
@@ -89,6 +90,18 @@ static bool verifierAssume(const CallBase &call) {
          call.getCallingConv() == CallingConv::C &&
          callee->getCallingConv() == CallingConv::C &&
          !call.hasOperandBundles();
+}
+
+// Clang can encode an i32 Boolean as (V & 1) ^ 1. Its nonzero test is
+// exactly (V & 1) == 0. Keep V opaque and require both constants to be one;
+// verifierAssume already requires a consistently typed i32 argument.
+static Value *verifierCondition(Value *argument, IRBuilder<> &builder) {
+  using namespace PatternMatch;
+  Value *masked, *opaque;
+  if (match(argument, m_c_Xor(m_Value(masked), m_One())) &&
+      match(masked, m_c_And(m_Value(opaque), m_One())))
+    return builder.CreateICmpEQ(masked, builder.getInt32(0));
+  return builder.CreateICmpNE(argument, builder.getInt32(0));
 }
 
 // How the paths from a block go on: some end the run, some return from the
@@ -462,8 +475,8 @@ Termination termination(Function &entry) {
       if (!call || !verifierAssume(*call))
         continue;
       IRBuilder<> builder(call);
-      auto *assumption = builder.CreateAssumption(builder.CreateICmpNE(
-          call->getArgOperand(0), builder.getInt32(0)));
+      auto *assumption = builder.CreateAssumption(
+          verifierCondition(call->getArgOperand(0), builder));
       assumption->setMetadata("vereda.verifier.assume", origin);
       call->eraseFromParent();
     }
@@ -502,8 +515,27 @@ Termination termination(Function &entry) {
       return inst.getMetadata("vereda.verifier.assume") == origin;
     });
   });
-  if (!trusted || any_of(reached, [&](Function *f) { return !totalIntegerSSA(*f, origin); }))
+  if (!trusted)
     return counted();
+  if (any_of(reached, [&](Function *f) { return !totalIntegerSSA(*f, origin); })) {
+    // Ask SCEV without the optimization passes, retaining memory operations
+    // and using only the verified assumptions on this proof copy.
+    bool memory = any_of(reached, [](Function *f) {
+      return any_of(instructions(*f), [](const Instruction &inst) {
+        return isa<AllocaInst, GetElementPtrInst, LoadInst, StoreInst, MemIntrinsic>(inst);
+      });
+    });
+    if (memory) {
+      Prover raw{TargetLibraryInfoImpl(copy->getTargetTriple()), p.callbacks};
+      raw.result = p.result;
+      raw.verifierOrigin = origin;
+      raw.visit(*main);
+      Prover::note(raw.result.unbounded, raw.result.unseen);
+      if (raw.result.unbounded.empty())
+        return raw.result;
+    }
+    return counted();
+  }
   {
     // Simplify the short-circuit condition before SCEV reads assumptions. All
     // analyses below are constructed afresh on this copy, never on walked IR.
