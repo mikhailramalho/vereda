@@ -2,6 +2,7 @@
 #pragma once
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/DebugInfoMetadata.h>
@@ -333,6 +334,30 @@ inline constexpr const char *AccessedAfterEnd = "vereda.accessed-after-end";
 inline const llvm::DIType *pointee(const llvm::DIType *ty) {
   auto *d = llvm::dyn_cast_or_null<llvm::DIDerivedType>(stripTypedefs(ty));
   return d && d->getTag() == llvm::dwarf::DW_TAG_pointer_type ? d->getBaseType() : nullptr;
+}
+
+// Only plain locals at the function's own lexical scope can name a holder.
+// Keep address-based, fragmented, inlined and unknown locations out.
+inline bool debugPointerLocal(const llvm::DbgRecord &rec, const DbgAssign &a,
+                              unsigned pointerBits) {
+  auto *d = llvm::dyn_cast<llvm::DbgVariableRecord>(&rec);
+  if (!d || !d->getFunction()->getSubprogram() || d->getVariable()->getArg() ||
+      d->getVariable()->getScope() != d->getFunction()->getSubprogram() ||
+      d->getExpression()->getNumElements() || !d->getDebugLoc() ||
+      d->getDebugLoc().getInlinedAt() || !a.loc.line || a.loc.file.empty() ||
+      d->getDebugLoc().getScope() != d->getFunction()->getSubprogram() || a.artificial ||
+      (!a.value->getType()->isPointerTy() ||
+       a.value->getType()->getPointerAddressSpace() != 0))
+    return false;
+  llvm::StringRef name = d->getVariable()->getName();
+  if (name.empty() || (!llvm::isAlpha(name.front()) && name.front() != '_') ||
+      llvm::any_of(name, [](char c) { return !llvm::isAlnum(c) && c != '_'; }))
+    return false;
+  const llvm::DIType *target = pointee(a.type);
+  auto *pointer = llvm::dyn_cast_or_null<llvm::DIDerivedType>(stripTypedefs(a.type));
+  return pointer && pointer->getTag() == llvm::dwarf::DW_TAG_pointer_type &&
+         pointer->getSizeInBits() == pointerBits && target &&
+         !llvm::isa<llvm::DISubroutineType>(target);
 }
 
 // Whether a and b, without typedefs and qualifiers, are one C type. Each
