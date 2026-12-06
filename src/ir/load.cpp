@@ -1963,6 +1963,29 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
   return g && g->isDeclaration();
 }
 
+// VMware's legacy balloon GET_TARGET and GUEST_ID exchange only register
+// scalars with the host. START resets ownership, and LOCK/UNLOCK lend pages;
+// they retain the memory clobber until their guest-memory effects are modeled.
+// Match the original GNU-as spelling, not the normalized instruction: prefixes
+// such as LOCK are invalid here even when the assembler emits their bytes.
+static bool vmwareBalloonRegisters(CallInst *c, InlineAsm *ia) {
+  auto *result = dyn_cast<StructType>(c->getType());
+  if (c->getModule()->getTargetTriple().getArch() != Triple::x86_64 ||
+      ia->getDialect() != InlineAsm::AD_ATT || ia->getAsmString() != "inl (%dx)" || !ia->hasSideEffects() ||
+      ia->getConstraintString() !=
+          "={ax},={cx},={dx},={bx},0,1,2,3,~{memory},~{dirflag},~{fpsr},~{flags}" ||
+      !result || result->getNumElements() != 4 || c->arg_size() != 4 ||
+      !all_of(result->elements(), [](Type *t) { return t->isIntegerTy(64); }) ||
+      !all_of(c->args(), [](Value *v) { return v->getType()->isIntegerTy(64); }))
+    return false;
+  auto constant = [&](unsigned n, uint64_t value) {
+    auto *v = dyn_cast<ConstantInt>(c->getArgOperand(n));
+    return v && v->equalsInt(value);
+  };
+  return constant(0, 0x456c6d6f) && constant(2, 0x5670) &&
+         (constant(1, 1) || constant(1, 4));
+}
+
 // Inline asm (issue #19). The idioms of the kernel headers in SV-COMP's LDV
 // tasks that are exact in IR become IR: one that runs nothing inline or only
 // a fence or pause (a compiler barrier, nothing in one thread) goes when it
@@ -2068,6 +2091,11 @@ static void lowerInlineAsm(Module &m) {
       c->setCalledOperand(InlineAsm::get(ia->getFunctionType(), ia->getAsmString(), ops,
                                          ia->hasSideEffects(), ia->isAlignStack(),
                                          ia->getDialect(), ia->canThrow()));
+    } else if (vmwareBalloonRegisters(c, ia)) {
+      c->setCalledOperand(InlineAsm::get(
+          ia->getFunctionType(), ia->getAsmString(),
+          "={ax},={cx},={dx},={bx},0,1,2,3,~{dirflag},~{fpsr},~{flags}",
+          ia->hasSideEffects(), ia->isAlignStack(), ia->getDialect(), ia->canThrow()));
     } else if (!StringRef(shape).contains("*m") && callsOutside(c, code, kinds, operands)) {
       auto *ft = FunctionType::get(b.getVoidTy(), ia->getFunctionType()->params(), false);
       Function *&f = unknown[ft];
