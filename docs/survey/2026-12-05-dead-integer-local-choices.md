@@ -30,8 +30,9 @@ At 41, printed SOLVE totals remain 3-5 ms versus 3 ms; peak RSS is about
 cap, with no resource cutoff. No new termination answer is claimed.
 
 Seven focused loader cases pass, including live/debug-visible choices,
-source/body collisions and pointer/FP retention. Full own-suite and 38
-active relevant imported tests are running; this change is a draft.
+source/body collisions and pointer/FP retention. Own validation has 2250
+passes and four existing skips after two stale symbol expectations were
+corrected and rerun; all 38 active relevant imported tests pass.
 
 Primes' #983 comparison and multiplication's #978 comparison retain their
 high-order growth. This cleanup does not claim to fix either workload.
