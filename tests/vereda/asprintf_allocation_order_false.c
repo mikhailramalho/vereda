@@ -1,5 +1,6 @@
-// RUN: --unwind 320
-// MODE: KNOWNBUG
+// RUN: -m32 --unwind 320
+// RUN: -m64 --unwind 320
+// MODE: CORE
 // EXPECT: ^VERIFICATION FAILED$
 // Native allocation failure while growing the output can precede this %n.
 #define _GNU_SOURCE
