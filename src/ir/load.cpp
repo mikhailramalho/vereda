@@ -43,6 +43,7 @@
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
+#include <llvm/Transforms/Utils/ValueMapper.h>
 
 #include <set>
 
@@ -1260,11 +1261,97 @@ static void checkNonnullArguments(Module &m, bool enabled) {
     }
 }
 
+// Constant expressions carry the same wrap promises as instructions. Build
+// a clean graph from the leaves up before changing any uses: replacing a child
+// directly can constant-fold its users with their old, untrusted flags.
+static void stripConstantUBAssumptions(Module &m) {
+  SmallVector<std::pair<Constant *, bool>, 32> work;
+  SmallPtrSet<Constant *, 32> seen;
+  SmallVector<ConstantExpr *, 16> expressions;
+  auto addOperands = [&](User &u) {
+    for (Value *v : u.operand_values())
+      if (auto *c = dyn_cast_or_null<Constant>(v))
+        work.emplace_back(c, false);
+  };
+  for (GlobalValue &g : m.global_values())
+    addOperands(g);
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      addOperands(i);
+      for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange())) {
+        for (Value *v : d.location_ops())
+          if (auto *c = dyn_cast_or_null<Constant>(v))
+            work.emplace_back(c, false);
+        if (d.isDbgAssign())
+          if (auto *c = dyn_cast_or_null<Constant>(d.getAddress()))
+            work.emplace_back(c, false);
+      }
+    }
+  while (!work.empty()) {
+    auto [c, ready] = work.pop_back_val();
+    if (ready) {
+      if (auto *e = dyn_cast<ConstantExpr>(c))
+        expressions.push_back(e);
+      continue;
+    }
+    if (isa<GlobalValue>(c) || !seen.insert(c).second)
+      continue;
+    work.emplace_back(c, true);
+    addOperands(*c);
+  }
+  ValueToValueMapTy clean;
+  auto remap = [&](Constant *c) -> Constant * {
+    if (isa<GlobalValue>(c) || !c->getNumOperands())
+      return c;
+    auto it = clean.find(c);
+    return it != clean.end() ? cast<Constant>(it->second) : MapValue(c, clean);
+  };
+  bool changed = false;
+  for (ConstantExpr *c : expressions) {
+    SmallVector<Constant *, 8> operands;
+    for (Value *op : c->operand_values())
+      operands.push_back(remap(cast<Constant>(op)));
+    Constant *value;
+    if (auto *gep = dyn_cast<GEPOperator>(c))
+      value = ConstantExpr::getGetElementPtr(gep->getSourceElementType(), operands[0],
+                                            ArrayRef(operands).drop_front(),
+                                            GEPNoWrapFlags::none());
+    else if (Instruction::isBinaryOp(c->getOpcode()))
+      value = ConstantExpr::get(c->getOpcode(), operands[0], operands[1], /*Flags=*/0);
+    else
+      value = c->getWithOperands(operands);
+    clean[c] = value;
+    changed |= value != c;
+  }
+  if (!changed)
+    return;
+  auto remapOperands = [&](User &u) {
+    for (Use &op : u.operands())
+      if (auto *c = dyn_cast<Constant>(op.get()))
+        op.set(remap(c));
+  };
+  for (GlobalValue &g : m.global_values())
+    remapOperands(g);
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      remapOperands(i);
+      for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange())) {
+        for (unsigned n = 0; n < d.getNumVariableLocationOps(); ++n)
+          if (auto *c = dyn_cast_or_null<Constant>(d.getVariableLocationOp(n)))
+            d.replaceVariableLocationOp(n, remap(c));
+        if (d.isDbgAssign())
+          if (auto *c = dyn_cast_or_null<Constant>(d.getAddress()))
+            d.setAddress(remap(c));
+      }
+    }
+}
+
 // Poison-generating flags, attributes and metadata let LLVM assume no
-// undefined behaviour; the walker must not. Strip them before InstCombine
-// (which would fold checks with them) and after (which may infer them back,
-// as inferattrs infers mustprogress).
+// undefined behaviour; the walker must not. Strip them before and between
+// combining passes (which would fold checks with them), and after passes
+// which may infer them back, as inferattrs infers mustprogress.
 static void stripUBAssumptions(Module &m) {
+  stripConstantUBAssumptions(m);
   AttributeMask ubAttrs;
   for (auto k : {Attribute::NoUndef, Attribute::NonNull, Attribute::Dereferenceable,
                  Attribute::DereferenceableOrNull, Attribute::Range, Attribute::OptimizeNone,
@@ -3279,9 +3366,16 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
+  if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)"))
+    return std::move(e);
+  // Each combining pass can infer poison-generating flags again. Do not let
+  // the next pass use them to discard behaviour the walker must check.
+  stripUBAssumptions(*module);
+  if (Error e = runPipeline(*module, "function(bdce)"))
+    return std::move(e);
+  stripUBAssumptions(*module);
   if (Error e = runPipeline(*module,
-                            "function(instcombine<no-verify-fixpoint>,"
-                            "scalarizer<load-store;variable-insert-extract>)"))
+                            "function(scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
   if (sanitizerCondition) {
     for (User *u : make_early_inc_range(sanitizerCondition->users())) {
