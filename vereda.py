@@ -319,6 +319,10 @@ def main():
         incremental = "--incremental-bmc" in names or not off & names
         if incremental and not {"--max-k-step", "--unlimited-k-steps"} & names:
             rest += ["--unlimited-k-steps"] + ([] if "--k-step" in names else ["--k-step", "2"])
+        # SV-COMP wants a violation witness with a FALSE answer. The binary
+        # writes one only for a call to reach_error, so only for unreach-call.
+        if prop == "unreach-call" and "--witness" not in names:
+            rest += ["--witness", "witness.yml"]
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
         # Since clang 22, a trap's location is line 0 of an artificial
