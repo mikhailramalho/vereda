@@ -11,8 +11,5 @@ int main() {
   assert(sn==n*a || sn == 0);
 }
 // Imported from ESBMC regression/k-induction/sum05_bug
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

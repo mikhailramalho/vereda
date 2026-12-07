@@ -46,7 +46,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/goto-coverage/github_2071_2
-// Needs: --branch-coverage --k-induction --base-k-step 2
+// Needs: --branch-coverage --base-k-step 2
 // RUN: --branch-coverage --k-induction --base-k-step 2
 // MODE: FUTURE
 // EXPECT: ^Branches : 12

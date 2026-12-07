@@ -70,6 +70,8 @@ struct Options {
   // A #pragma unroll bounds its loop. Off under --incremental-bmc, whose
   // bound grows from walk to walk and a fixed one would never let it end.
   bool pragmaBounds = true;
+  // Prove the step from an arbitrary header: assume k iterations, check one.
+  unsigned induction = 0;
 };
 
 // Walks entry and everything it calls, binding values in the encoder and
@@ -83,9 +85,9 @@ llvm::Error walk(llvm::Function &entry, const Options &opts, encode::Encoder &en
 // built from the pre-state's symbols, so next with post = f(pre) is the
 // relation.
 struct Transition {
-  // Each header phi a fresh value, in order, and memory as the loop is
-  // entered but with every object the loop may write given nondet contents
-  // (analysis/writes.h).
+  // Header phis in order, with affine recurrences sharing an iteration
+  // number where a finite SCEV bound is evaluable. Written memory is nondet,
+  // except for bytes proved unreached at that iteration (analysis/writes.h).
   std::vector<encode::Term> pre;
   memory::State preMem;
   // Where the iteration takes a back edge, and the phis and memory there.
@@ -100,8 +102,9 @@ struct Transition {
 // Walks entry as walk() does, but each time the walk reaches the loop headed
 // by header, walks one iteration of it as a Transition instead of unrolling
 // it, appends that to out, and goes on after the loop from the iteration's
-// exits, which over-approximate every way out of the loop. A pointer phi at
-// the header, or a write the pre-state cannot havoc, is unsupported.
+// exits, which over-approximate every way out of the loop. A pointer phi
+// without stable known objects, or a write the pre-state cannot havoc, is
+// unsupported.
 llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         const Options &opts, encode::Encoder &enc, memory::Memory &mem,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out);

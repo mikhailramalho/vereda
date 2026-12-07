@@ -9,8 +9,7 @@ int main()
   assert(sn == n * a || sn == 0);
 }
 // Imported from ESBMC regression/k-induction/sum01
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

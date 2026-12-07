@@ -10,7 +10,7 @@ int main()
   } while (x < 5);
 }
 // Imported from ESBMC regression/esbmc/github_10128_fail
-// Needs: --k-induction --bidirectional
+// Needs: --bidirectional
 // RUN: --k-induction --max-k-step 20 --bidirectional
 // MODE: FUTURE
 // EXPECT: ^  five$

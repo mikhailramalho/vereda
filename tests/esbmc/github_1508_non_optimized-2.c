@@ -8,7 +8,6 @@ main() {
   }
 }
 // Imported from ESBMC regression/esbmc/github_1508_non_optimized-2
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

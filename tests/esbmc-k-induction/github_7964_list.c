@@ -14,8 +14,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_7964_list
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

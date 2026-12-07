@@ -12,7 +12,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/goto-coverage/github_6387_15
-// Needs: --assertion-coverage --k-induction --base-k-step 2
+// Needs: --assertion-coverage --base-k-step 2
 // RUN: --multi-property --assertion-coverage --k-induction --base-k-step 2 --max-k-step 4
 // MODE: FUTURE
 // EXPECT: ^Coverage goals: 1 ✓ 1 reached$

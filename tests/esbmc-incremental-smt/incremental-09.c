@@ -1,5 +1,5 @@
-// KNOWNBUG since #7964: the inductive step proved this only by pinning r1 to
-// its loop-entry target; a sound proof needs the loop-head fixpoint.
+// The inductive step havocs r1 and r2 over the objects they can name (#1043),
+// not only their loop-entry targets.
 #include <assert.h>
 int __VERIFIER_nondet_int();
 int main() {
@@ -18,8 +18,5 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/incremental-smt/incremental-09
-// Needs: --k-induction
 // RUN: --k-induction --solver z3 --max-k-step 5
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: KNOWNBUG
-// Vereda: verdict none

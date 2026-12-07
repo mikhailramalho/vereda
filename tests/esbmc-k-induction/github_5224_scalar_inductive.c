@@ -18,7 +18,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_5224_scalar_inductive
-// Needs: --k-induction --max-inductive-step 5
+// Needs: --max-inductive-step 5
 // RUN: --k-induction --max-inductive-step 5
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

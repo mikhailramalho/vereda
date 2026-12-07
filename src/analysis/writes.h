@@ -19,6 +19,9 @@ struct LoopWrites {
   // A callee formal was lifted through call-site actuals. Even a union of
   // known objects or private locals must retain the extended policy.
   bool usesMappedRoots = false;
+  // Complete direct store destinations, when no other write can occur.
+  llvm::SmallVector<const llvm::StoreInst *, 4> stores;
+  bool directStoresOnly = true;
   bool scalarOnly = true;
   bool mayCopyInitialisation = false;
 };

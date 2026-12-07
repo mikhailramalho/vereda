@@ -483,8 +483,5 @@ int main(void)
 }
 }
 // Imported from ESBMC regression/k-induction/token_ring01_bug
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
