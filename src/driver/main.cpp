@@ -882,7 +882,7 @@ static int run(int argc, char **argv) {
         !vereda::analysis::provesMemorySafety(*fn))
       return false;
     results();
-    outs() << "\nMemory safety follows from unescaped fixed stack objects\n\n";
+    outs() << "\nMemory safety follows from fixed stack or local global objects\n\n";
     successful();
     return true;
   };
