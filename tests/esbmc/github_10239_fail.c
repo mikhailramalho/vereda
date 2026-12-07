@@ -16,5 +16,7 @@ int main(int argc, char **argv)
 // EXPECT: ^\s*FAILED\s+\[main\.array-bounds-violated\.\d+\]\s+line +9\s
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^\s*SUCCESS\s+\[main\.null-pointer-dereference\.\d+\]
+// Fails the bounds check at line 9 as ESBMC does (#863); the path fixes argc to 5, so the null
+// checks of argv[3] and argv[4] fold away and print no SUCCESS line.
 // MODE: FUTURE
 // Vereda: verdict FAILED
