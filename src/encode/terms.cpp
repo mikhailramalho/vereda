@@ -1822,14 +1822,11 @@ Ref Terms::choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms) {
     else
       groups[it->second].conds.push_back(cond);
   }
-  unsigned best = 0;
-  for (unsigned g = 1; g < groups.size(); ++g)
-    if (groups[g].conds.size() > groups[best].conds.size())
-      best = g;
-  Ref r = groups[best].value;
-  for (unsigned g = 0; g < groups.size(); ++g) {
-    if (g == best)
-      continue;
+  // Keep the pairwise join's default. Grouping still needs one ite per
+  // other value, but does not introduce the first arm's guard into the
+  // expression: pairwise joins never tested that guard.
+  Ref r = groups[0].value;
+  for (unsigned g = 1; g < groups.size(); ++g) {
     Ref cond = groups[g].conds[0];
     for (size_t k = 1; k < groups[g].conds.size(); ++k)
       cond = lor(cond, groups[g].conds[k]);
