@@ -2292,15 +2292,12 @@ static bool recurrentRegisterInput(Function &f) {
             return false;
           accesses.push_back(st);
         } else if (auto *ii = dyn_cast<IntrinsicInst>(u)) {
-          (ii->getIntrinsicID() == Intrinsic::lifetime_start ? starts : ends)
-              .push_back(ii);
+          (ii->getIntrinsicID() == Intrinsic::lifetime_start ? starts : ends).push_back(ii);
         }
       }
       if (!starts.empty() || !ends.empty())
         for (Instruction *access : accesses) {
-          if (none_of(starts, [&](IntrinsicInst *start) {
-                return dt.dominates(start, access);
-              }))
+          if (none_of(starts, [&](IntrinsicInst *start) { return dt.dominates(start, access); }))
             return false;
           for (IntrinsicInst *end : ends)
             if (isPotentiallyReachable(end, access, nullptr, &dt))
@@ -2339,8 +2336,7 @@ static bool recurrentRegisterInput(Function &f) {
     case Instruction::AShr: {
       // A constant in-range count makes an unflagged shift total.
       auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
-      if (!amount ||
-          amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
+      if (!amount || amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
         return false;
       break;
     }

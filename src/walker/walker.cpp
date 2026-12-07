@@ -104,6 +104,8 @@ struct RecurrentState {
   Term saved;
   SmallVector<Term, 2> phis;
   SmallVector<Term, 8> memory;
+  // The global bytes the loop stores to.
+  SmallVector<Term, 8> addresses;
 };
 
 struct Frame {
@@ -1402,8 +1404,7 @@ private:
       case Instruction::AShr: {
         // A constant in-range count makes an unflagged shift total.
         auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
-        if (!amount ||
-            amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
+        if (!amount || amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
           return false;
         break;
       }
@@ -1456,8 +1457,6 @@ private:
     if (state.lastVisit == iteration)
       return;
     state.lastVisit = iteration;
-    if (!state.saved)
-      state.saved = t.boolean(false);
     SmallVector<Term, 2> phis;
     unsigned p = 0;
     for (PHINode &phi : l->getHeader()->phis()) {
@@ -1465,35 +1464,38 @@ private:
       if (state.phis.size() < p)
         state.phis.push_back(t.bv(0, phi.getType()->getIntegerBitWidth()));
     }
-    // Snapshot every referenced global, including read-only dependencies, not
-    // merely the write set. The audit admits no other surviving memory root.
+    // Between two header visits only the loop body runs, and the audit admits
+    // no calls with effects and only constant global addresses, so a byte no
+    // store in the loop writes keeps its value and initialisation at both
+    // visits, and no admitted operation ends a global's lifetime. Compare only
+    // the stored bytes, collected once per loop.
+    if (!state.saved) {
+      state.saved = t.boolean(false);
+      Function &f = *l->getHeader()->getParent();
+      const DataLayout &dl = f.getParent()->getDataLayout();
+      DenseSet<std::pair<const GlobalVariable *, uint64_t>> seen;
+      for (BasicBlock *bb : l->blocks())
+        for (Instruction &inst : *bb) {
+          auto *st = dyn_cast<StoreInst>(&inst);
+          if (!st)
+            continue;
+          APInt offset(dl.getIndexTypeSizeInBits(st->getPointerOperandType()), 0);
+          auto *g = cast<GlobalVariable>(
+              st->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, offset, true));
+          Term pointer = mem.global(g);
+          uint64_t size = dl.getTypeStoreSize(st->getValueOperand()->getType());
+          for (uint64_t i = offset.getZExtValue(); i < offset.getZExtValue() + size; ++i)
+            if (seen.insert({g, i}).second)
+              state.addresses.push_back(mem.advance(pointer, t.bv(i, mem.pointerBits())));
+        }
+    }
     memory::State snapshot = merged(arrivals, reached);
     SmallVector<Term, 8> bytes;
-    SmallPtrSet<const GlobalVariable *, 8> seen;
-    Function &f = *l->getHeader()->getParent();
-    const DataLayout &dl = f.getParent()->getDataLayout();
-    for (Instruction &inst : instructions(f)) {
-      Value *address = nullptr;
-      if (auto *ld = dyn_cast<LoadInst>(&inst))
-        address = ld->getPointerOperand();
-      if (auto *st = dyn_cast<StoreInst>(&inst))
-        address = st->getPointerOperand();
-      const GlobalVariable *g =
-          address ? ir::recurrentGlobal(address, dl) : nullptr;
-      if (!g || !seen.insert(g).second)
-        continue;
-      Term pointer = mem.global(g);
-      uint64_t size = dl.getTypeAllocSize(g->getValueType());
-      for (uint64_t i = 0; i < size; ++i)
-        bytes.push_back(
-            mem.load(snapshot, mem.advance(pointer, t.bv(i, mem.pointerBits())),
-                     Type::getInt8Ty(f.getContext())));
+    Type *byte = Type::getInt8Ty(l->getHeader()->getContext());
+    for (Term address : state.addresses) {
+      bytes.push_back(mem.load(snapshot, address, byte));
       if (opts.uninitCheck)
-        for (Term bit : mem.initBytes(snapshot, pointer, size))
-          bytes.push_back(bit);
-      // Global objects exist for the entire execution. No admitted operation
-      // changes their lifetime; include the tracked dead bit as well.
-      bytes.push_back(t.select(snapshot.dead, mem.object(pointer)));
+        bytes.push_back(mem.initBytes(snapshot, address, 1)[0]);
     }
     if (state.memory.empty())
       state.memory = bytes;
@@ -1509,9 +1511,8 @@ private:
     static const char recurrentClaim = 0;
     claim(checks::Property::NonTermination, loopLocation(l),
           "repeated loop-header state", "", 0, repeats, {l, &recurrentClaim});
-    Term save = t.land(
-        t.land(reached, t.lnot(state.saved)),
-        enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
+    Term save = t.land(t.land(reached, t.lnot(state.saved)),
+                       enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
     for (unsigned i = 0; i < phis.size(); ++i)
       state.phis[i] = t.ite(save, phis[i], state.phis[i]);
     for (unsigned i = 0; i < bytes.size(); ++i)
