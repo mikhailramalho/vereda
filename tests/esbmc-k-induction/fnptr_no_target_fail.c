@@ -18,9 +18,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/fnptr_no_target_fail
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 4 --ub-pointer-check=false
 // MODE: FUTURE
 // EXPECT: Disabling inductive step
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: verdict FAILED

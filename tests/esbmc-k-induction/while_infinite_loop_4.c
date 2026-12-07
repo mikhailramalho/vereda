@@ -25,8 +25,6 @@ int main() {
 }
 
 // Imported from ESBMC regression/k-induction/while_infinite_loop_4
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

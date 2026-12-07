@@ -9,7 +9,7 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/Interval-analysis-ibex-contractor/11-assert-fail
-// Needs: --interval-analysis --interval-analysis-ibex-contractor --k-induction
+// Needs: --interval-analysis --interval-analysis-ibex-contractor
 // RUN: --interval-analysis --ub-pointer-check=false --interval-analysis-ibex-contractor --k-induction --unlimited-k-steps
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

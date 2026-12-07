@@ -12,8 +12,5 @@ c:
   goto d;
 }
 // Imported from ESBMC regression/k-induction/github_1735_1
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

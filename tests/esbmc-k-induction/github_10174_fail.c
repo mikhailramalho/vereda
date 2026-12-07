@@ -36,8 +36,5 @@ top:
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_10174_fail
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 8
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

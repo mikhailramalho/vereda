@@ -462,8 +462,5 @@ int main(void)
 }
 }
 // Imported from ESBMC regression/k-induction/pc_sfifo_2_BUG
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

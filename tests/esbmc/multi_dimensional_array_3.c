@@ -13,8 +13,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_dimensional_array_3
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

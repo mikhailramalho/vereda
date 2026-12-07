@@ -14,8 +14,5 @@ int main() {
   assert(linear_search(a,SIZE,3));
 }
 // Imported from ESBMC regression/k-induction/linear_search_bug
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

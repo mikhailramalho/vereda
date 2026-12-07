@@ -10,7 +10,7 @@ extern int __VERIFIER_nondet_int(void);
 extern void __assert_fail(const char *, const char *, unsigned, const char *);
 void reach_error(void) { __assert_fail("0", __FILE__, __LINE__, "reach_error"); }
 
-static void descend(int depth, int token) {
+__attribute__((disable_tail_calls)) static void descend(int depth, int token) {
   if (depth == 0) {
     if (token == 7)
       reach_error();
