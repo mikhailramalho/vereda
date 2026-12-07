@@ -41,3 +41,5 @@ slower (0.7 to 1.4 s).
 
 Remaining under #317: pointer phis and selects, partial copies and fills,
 and heap struct arrays.
+
+Follow-up issues: #1058 (the other items stay in #317)
