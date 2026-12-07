@@ -10,8 +10,4 @@ int main()
   __VERIFIER_assert(x == 3); // x
 }
 // Imported from ESBMC regression/esbmc/interval_return_bodiless_call
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

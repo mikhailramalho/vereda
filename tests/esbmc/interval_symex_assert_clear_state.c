@@ -14,8 +14,4 @@ int main()
   __VERIFIER_assert(y == 3); // y still 3
 }
 // Imported from ESBMC regression/esbmc/interval_symex_assert_clear_state
-// Needs: --interval-symex-assert
-// RUN: --interval-symex-assert
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

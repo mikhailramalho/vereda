@@ -11,8 +11,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8096_int_min
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

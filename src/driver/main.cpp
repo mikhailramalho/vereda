@@ -129,7 +129,10 @@ static cl::opt<bool> overflowCheck(
     cl::desc("Both overflow flags; of it and either one's own flag, the later decides"),
     cl::init(true));
 static cl::opt<bool> memoryLeakCheck(
-    "memory-leak-check", cl::desc("Check for memory leaks (not implemented)"));
+    "memory-leak-check", cl::desc("Check for unfreed heap objects at program end"));
+static cl::opt<bool> noReachableMemoryLeak(
+    "no-reachable-memory-leak",
+    cl::desc("With --memory-leak-check, check only unreachable heap objects"));
 static cl::opt<bool> ubDataRaceCheck(
     "ub-data-race-check", cl::desc("Check for data races (not implemented)"));
 static cl::opt<bool> deadlockCheck(
@@ -200,8 +203,8 @@ static cl::opt<Property> property(
                           "a heap object not freed where the program ends: at main's "
                           "return, exit, _Exit, abort or a failed assert"),
                clEnumValN(Property::Termination, "termination",
-                          "every run ends: TRUE when SCEV bounds every loop and nothing "
-                          "recurses, or when the bound unwinds every loop; never FALSE")),
+                          "every run ends: TRUE when loops and recursion are proved finite, "
+                          "or when the bound unwinds every loop; never FALSE")),
     cl::init(Property::All));
 static cl::opt<camada::SolverKind> solverKind(
     "solver", cl::desc("SMT solver"),
@@ -353,6 +356,8 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("valid-memsafety");
   if (property == Property::ValidMemCleanup)
     on.push_back("valid-memcleanup");
+  if (all && memoryLeakCheck)
+    on.push_back(noReachableMemoryLeak ? "memory-leak (unreachable)" : "memory-leak");
   if (all && ubDivByZeroCheck)
     on.push_back("div-by-zero");
   if (all && vlaSizeCheck)
@@ -402,16 +407,26 @@ struct BMCState {
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
-static bool inductiveStep(Function &fn, unsigned k) {
+static bool inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
+                          bool &unavailable) {
+  if (unavailable)
+    return false;
   if (property != Property::All && property != Property::UnreachCall)
     return false;
-  auto created = vereda::solver::create(solverKind, true);
-  if (!created) {
-    consumeError(created.takeError());
-    return false;
-  }
   try {
-    BMCState state(std::move(*created), fn, ubUninitCheck && property == Property::All);
+    if (!retained || !retained->resumable()) {
+      auto created = vereda::solver::create(solverKind, true);
+      if (!created) {
+        consumeError(created.takeError());
+        unavailable = true;
+        return false;
+      }
+      retained = std::make_unique<BMCState>(std::move(*created), fn,
+                                          ubUninitCheck && property == Property::All);
+    }
+    auto &state = *retained;
+    if (state.resumable())
+      info() << "Resuming inductive step at bound " << k << "\n";
     vereda::walker::Options opts;
     opts.unwind = k;
     opts.property = property;
@@ -425,9 +440,13 @@ static bool inductiveStep(Function &fn, unsigned k) {
     opts.uninitCheck = ubUninitCheck && property == Property::All;
     opts.pragmaBounds = false;
     opts.induction = k;
-    if (Error e = vereda::walker::walk(fn, opts, *state.encoder, *state.memory,
-                                      state.checks, state.trace)) {
+    if (!state.walk)
+      state.walk = std::make_unique<vereda::walker::Incremental>(
+          fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
+    if (Error e = state.walk->advance(k)) {
+      unavailable = true;
       info() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
+      retained.reset();
       return false;
     }
     auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
@@ -436,6 +455,8 @@ static bool inductiveStep(Function &fn, unsigned k) {
     info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
     return holds;
   } catch (const vereda::Unsupported &e) {
+    unavailable = true;
+    retained.reset();
     info() << "Inductive step unavailable: " << e.what() << "\n";
     return false;
   }
@@ -512,6 +533,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                      checkUninit,
                                      boundedLimit,
                                      loopBounds};
+    walkOpts.memoryLeakCheck = memoryLeakCheck;
+    walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
@@ -791,8 +814,16 @@ static int run(int argc, char **argv) {
   // With an error stream, a bad option returns false instead of exiting with 1.
   if (!cl::ParseCommandLineOptions(argc, argv, "Vereda: LLVM-IR verifier\n", &errs()))
     return ErrorExit;
-  for (auto [enabled, flag] : {std::pair{bool(memoryLeakCheck), "--memory-leak-check"},
-                              {bool(ubDataRaceCheck), "--ub-data-race-check"},
+  if ((memoryLeakCheck || noReachableMemoryLeak) && property != Property::All) {
+    errs() << "vereda: --memory-leak-check and --no-reachable-memory-leak require "
+              "--property all\n";
+    return ErrorExit;
+  }
+  if (noReachableMemoryLeak && !memoryLeakCheck) {
+    errs() << "vereda: --no-reachable-memory-leak requires --memory-leak-check\n";
+    return ErrorExit;
+  }
+  for (auto [enabled, flag] : {std::pair{bool(ubDataRaceCheck), "--ub-data-race-check"},
                               {bool(deadlockCheck), "--deadlock-check"}}) {
     if (enabled) {
       errs() << "vereda: " << flag << " is not implemented\n";
@@ -862,7 +893,9 @@ static int run(int argc, char **argv) {
                        ubUninitCheck && property == Property::All,
                        ubPointerCheck && (property == Property::All ||
                                           property == Property::ValidMemSafety),
-                       errorLabel, unchecked, property == Property::ValidMemSafety,
+                       errorLabel, unchecked,
+                       property == Property::ValidMemSafety ||
+                           (memoryLeakCheck && noReachableMemoryLeak),
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
                        multiProperty, property == Property::Termination);
   if (!module) {
@@ -914,13 +947,16 @@ static int run(int argc, char **argv) {
       ranked |= proven;
       return proven;
     };
-    auto [unbounded, unseen] = vereda::analysis::termination(*fn, proveLoop);
+    auto [unbounded, unseen, recursiveDescent] =
+        vereda::analysis::termination(*fn, proveLoop);
     if (!unseen.empty())
       return finish(unknown(unseen));
     if (unbounded.empty()) {
       results();
       if (ranked)
         outs() << "\nA linear ranking bounds every continuing iteration of each remaining loop\n\n";
+      else if (recursiveDescent)
+        outs() << "\nArgument descent bounds recursion and every remaining loop is finite\n\n";
       else
         outs() << "\nSCEV bounds every loop and no function recurses\n\n";
       successful();
@@ -1014,7 +1050,8 @@ static int run(int argc, char **argv) {
   // long loop does not wait for a walk of all of it. The largest bound is
   // never skipped.
   unsigned unwindsAt = 0, walked = 0;
-  std::unique_ptr<BMCState> retained;
+  std::unique_ptr<BMCState> retained, retainedStep;
+  bool stepUnavailable = false;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
       continue;
@@ -1024,7 +1061,7 @@ static int run(int argc, char **argv) {
     progress("Checking bound k = " + std::to_string(k));
     if (int r = bmc(*fn, k, witnessInfoPtr, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
-    if (kInduction && inductiveStep(*fn, k)) {
+    if (kInduction && inductiveStep(*fn, k, retainedStep, stepUnavailable)) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       successful();
       return finish(0);

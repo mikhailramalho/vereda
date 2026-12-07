@@ -21,8 +21,4 @@ int main(void)
   __VERIFIER_assert(remainder(5.1, INFINITY) == 5.1);
 }
 // Imported from ESBMC regression/floats-regression/remainder
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

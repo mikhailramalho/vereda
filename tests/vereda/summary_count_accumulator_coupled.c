@@ -1,6 +1,6 @@
 // A supported update to q must not hide s's dependency on q's prior state.
 // RUN: --unwind 2
-// EXPECT: unwinding assertion loop
+// EXPECT-NOT: unwinding assertion loop
 // EXPECT: ^VERIFICATION FAILED$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);

@@ -42,8 +42,8 @@ int main() {
   __VERIFIER_assert(iA != iB); // iA and iB must be equal
 }
 // Imported from ESBMC regression/esbmc-unix/github_538_weaver_false
-// Needs: --context-bound 3 --interval-analysis
-// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --context-bound 3 --incremental-bmc --interval-analysis
+// Needs: --context-bound 3
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --context-bound 3 --incremental-bmc
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

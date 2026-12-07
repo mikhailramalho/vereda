@@ -17,7 +17,7 @@ L:
 }
 // Imported from ESBMC regression/loop-invariants/goto_loop_head_fail
 // Needs: __ESBMC_loop_invariant
-// Needs: --loop-invariant --interval-analysis --interval-analysis-arithmetic
-// RUN: --k-induction --loop-invariant --interval-analysis --interval-analysis-arithmetic --max-k-step 12
+// Needs: --loop-invariant
+// RUN: --k-induction --loop-invariant --max-k-step 12
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

@@ -70,6 +70,9 @@ struct Options {
   // A #pragma unroll bounds its loop. Off under --incremental-bmc, whose
   // bound grows from walk to walk and a fixed one would never let it end.
   bool pragmaBounds = true;
+  // Add leak checking to Property::All; properties otherwise select their checks.
+  bool memoryLeakCheck = false;
+  bool noReachableMemoryLeak = false;
   // Prove the step from an arbitrary header: assume k iterations, check one.
   unsigned induction = 0;
 };
@@ -123,6 +126,8 @@ llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &
 // suffix walked after it between bounds. A walk starts afresh at the next bound
 // when that suffix adds global solver constraints, or when the first cut could
 // not be saved (inside an array loop summary, say).
+// In induction mode the checkpoint precedes the checked iteration, so the
+// next bound replays it as a hypothesis and retains the arbitrary-state prefix.
 class Incremental {
 public:
   Incremental(llvm::Function &entry, const Options &opts, encode::Encoder &enc,

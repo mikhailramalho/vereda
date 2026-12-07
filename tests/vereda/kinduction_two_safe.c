@@ -2,6 +2,7 @@
 // RUN: -m64 --k-induction --max-k-step 4
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Inductive step k = 1 inconclusive
+// EXPECT: Resuming inductive step at bound 2
 // EXPECT: Proved by k-induction at bound 2
 // EXPECT-NOT: VERIFICATION FAILED
 extern unsigned __VERIFIER_nondet_uint(void);

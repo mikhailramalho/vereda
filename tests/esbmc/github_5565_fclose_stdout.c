@@ -12,8 +12,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5565_fclose_stdout
-// Needs: --memory-leak-check --no-reachable-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

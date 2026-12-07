@@ -81,7 +81,7 @@ int main()
   
 }
 // Imported from ESBMC regression/esbmc-unix/github_6831_schedule_count
-// Needs: --context-bound 2 --memory-leak-check
+// Needs: --context-bound 2
 // RUN: --context-bound 2 --force-malloc-success --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

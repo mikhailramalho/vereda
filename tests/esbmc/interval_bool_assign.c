@@ -11,8 +11,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/interval_bool_assign
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

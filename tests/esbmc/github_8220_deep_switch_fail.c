@@ -37,8 +37,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8220_deep_switch_fail
-// Needs: --sv-comp
-// RUN: --sv-comp
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

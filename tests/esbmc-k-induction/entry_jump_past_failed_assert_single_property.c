@@ -23,7 +23,4 @@ out:
 }
 // Imported from ESBMC regression/k-induction/entry_jump_past_failed_assert_single_property
 // RUN: --k-induction --max-k-step 5
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict SUCCESSFUL

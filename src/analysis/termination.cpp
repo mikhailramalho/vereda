@@ -5,6 +5,8 @@
 #include "util/assert.h"
 
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/Analysis/CallGraph.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -14,11 +16,14 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/PatternMatch.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LoopPeel.h>
+#include <llvm/Transforms/Utils/LoopUtils.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
 using namespace llvm;
@@ -202,7 +207,8 @@ static void assumeExits(ArrayRef<Function *> functions, const Function &entry, M
 // The proof copy may optimize only total integer operations. LLVM's UB
 // reasoning about a load/store, division or poison could otherwise remove an
 // infinite path, even if an inferred assume no longer survives the passes.
-static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
+static bool totalIntegerSSA(const Function &f, const MDNode *origin,
+                            const SmallPtrSetImpl<Function *> *recursive = nullptr) {
   if (!f.getReturnType()->isVoidTy() && !f.getReturnType()->isIntegerTy())
     return false;
   for (const Argument &arg : f.args())
@@ -242,9 +248,15 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
                     call.getCallingConv() == CallingConv::C &&
                     callee->getCallingConv() == CallingConv::C &&
                     !call.hasOperandBundles();
-      bool trusted = call.getIntrinsicID() == Intrinsic::assume &&
+      bool trusted = origin && call.getIntrinsicID() == Intrinsic::assume &&
                      call.getMetadata("vereda.verifier.assume") == origin;
-      if (call.isTailCall() || (!trusted && !nondet))
+      bool descent = recursive && callee && recursive->contains(callee) &&
+                     call.getFunctionType() == callee->getFunctionType() &&
+                     call.getCallingConv() == CallingConv::C &&
+                     callee->getCallingConv() == CallingConv::C &&
+                     !call.hasOperandBundles();
+      bool blocks = recursive && verifierAssume(call);
+      if (call.isTailCall() || (!trusted && !nondet && !descent && !blocks))
         return false;
       break;
     }
@@ -339,6 +351,143 @@ static bool promoteProofCells(Function &f) {
   return true;
 }
 
+// Clang repeats index extensions in separate blocks. Compare only address
+// formation and total integer casts, ending at identical SSA values. Loads,
+// calls and distinct phis are deliberately opaque.
+static bool sameCellAddress(Value *a, Value *b) {
+  if (a == b)
+    return true;
+  auto *x = dyn_cast<Instruction>(a);
+  auto *y = dyn_cast<Instruction>(b);
+  if (!x || !y || !x->isSameOperationAs(y) ||
+      !isa<GetElementPtrInst, SExtInst, ZExtInst, TruncInst, BitCastInst>(x))
+    return false;
+  for (unsigned i = 0; i < x->getNumOperands(); ++i)
+    if (!sameCellAddress(x->getOperand(i), y->getOperand(i)))
+      return false;
+  return true;
+}
+
+// Retain the first iteration before forwarding a loop's memory cell through
+// registers. A store dominating every backedge initializes the location for
+// all remaining iterations, even when the first reads were uninitialized.
+// Keep the real stores, so accesses after the loop still see their effects.
+static bool promoteLoopCells(Function &f, bool &copyValid) {
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  // Private-cell mem2reg can create uses of header phis after the loop.
+  // Peeling needs those uses behind exit phis to repair the peeled exits.
+  for (Loop *l : li)
+    formLCSSARecursively(*l, dt, &li, nullptr);
+  for (Instruction &inst : instructions(f))
+    for (Value *operand : inst.operands())
+      if (isa<Constant>(operand) && !isGuaranteedNotToBeUndefOrPoison(operand)) {
+        copyValid = false;
+        return false;
+      }
+  AssumptionCache ac(f);
+  TargetLibraryInfoImpl tlii(f.getParent()->getTargetTriple());
+  TargetLibraryInfo tli(tlii);
+  ScalarEvolution se(f, tli, ac, dt, li);
+  bool changed = false;
+  SmallVector<Loop *, 8> loops = li.getLoopsInPreorder();
+  for (Loop *l : reverse(loops)) {
+    if (!l->isInnermost() || !l->getLoopPreheader() || !canPeel(l))
+      continue;
+    if (!isa<SCEVCouldNotCompute>(se.getSymbolicMaxBackedgeTakenCount(l)))
+      continue;
+    SmallVector<LoadInst *, 8> loads;
+    SmallVector<StoreInst *, 8> stores;
+    Value *pointer = nullptr;
+    Type *type = nullptr;
+    bool valid = true;
+    for (BasicBlock *b : l->blocks())
+      for (Instruction &inst : *b) {
+        Value *p = nullptr;
+        Type *t = nullptr;
+        if (auto *load = dyn_cast<LoadInst>(&inst); load && load->isSimple()) {
+          loads.push_back(load);
+          p = load->getPointerOperand();
+          t = load->getType();
+        } else if (auto *store = dyn_cast<StoreInst>(&inst); store && store->isSimple()) {
+          stores.push_back(store);
+          p = store->getPointerOperand();
+          t = store->getValueOperand()->getType();
+        } else if (auto *call = dyn_cast<CallInst>(&inst)) {
+          Function *callee = call->getCalledFunction();
+          StringRef name = callee ? callee->getName() : StringRef();
+          // These declarations cannot write the program's memory. In
+          // particular, callsNothing is insufficient: it includes free.
+          valid &= callee && callee->isDeclaration() && !call->hasOperandBundles() &&
+                   ((name.starts_with("__VERIFIER_nondet_") && call->arg_empty()) ||
+                    name.starts_with("__vereda_check_") ||
+                    name == "__vereda_uninitialised" ||
+                    call->getIntrinsicID() == Intrinsic::assume);
+        } else if (inst.mayReadOrWriteMemory() || isa<CallBase>(&inst)) {
+          valid = false;
+        }
+        if (!p)
+          continue;
+        // Equal SCEVs are not an alias proof. Accept only the same address
+        // expression, with exactly the same SSA operands and access type.
+        if (pointer && !sameCellAddress(pointer, p))
+          valid = false;
+        if (type && type != t)
+          valid = false;
+        pointer = p;
+        type = t;
+      }
+    if (!valid || loads.empty() || stores.empty())
+      continue;
+    SmallVector<BasicBlock *, 4> latches;
+    l->getLoopLatches(latches);
+    auto initial = find_if(stores, [&](StoreInst *s) {
+      return all_of(latches, [&](BasicBlock *b) { return dt.dominates(s, b->getTerminator()); });
+    });
+    if (initial == stores.end())
+      continue;
+    bool hoisted = false;
+    if (!l->makeLoopInvariant(pointer, hoisted))
+      continue;
+    ValueToValueMapTy map;
+    peelLoop(l, 1, false, &li, &se, dt, &ac, true, map);
+    // Peeling can add undef LCSSA inputs on bypass paths. Never feed
+    // these to mem2reg, which could make a fresh choice invariant.
+    for (Instruction &inst : instructions(f))
+      for (Value *operand : inst.operands())
+        if (isa<Constant>(operand) && !isGuaranteedNotToBeUndefOrPoison(operand)) {
+          copyValid = false;
+          return false;
+        }
+    BasicBlock *preheader = l->getLoopPreheader();
+    // Peeling must leave a definite initializing store on every path into
+    // the residual loop. Check the resulting CFG rather than assuming it.
+    auto *seed = dyn_cast_or_null<StoreInst>(map.lookup(*initial));
+    if (!preheader || !seed || !dt.dominates(seed, preheader->getTerminator()))
+      continue;
+    IRBuilder<> entry(&*f.getEntryBlock().getFirstInsertionPt());
+    AllocaInst *cell = entry.CreateAlloca(type, nullptr, "termination.cell");
+    IRBuilder<> before(preheader->getTerminator());
+    LoadInst *value = before.CreateLoad(type, pointer);
+    value->setAlignment(Align(1)); // Do not strengthen the original access's alignment.
+    before.CreateStore(value, cell);
+    for (LoadInst *load : loads) {
+      IRBuilder<> at(load);
+      Value *value = at.CreateLoad(type, cell);
+      load->replaceAllUsesWith(value);
+      load->eraseFromParent();
+    }
+    for (StoreInst *store : stores) {
+      IRBuilder<> at(store->getNextNode());
+      at.CreateStore(store->getValueOperand(), cell);
+    }
+    PromoteMemToReg({cell}, dt);
+    changed = true;
+    se.forgetAllLoops();
+  }
+  return changed;
+}
+
 // The walker uses bitvectors rather than LLVM poison promises. Weaken only
 // the copy, preserving debug locations and our unforgeable origin token.
 static void weakenCopy(Function &f, MDNode *origin = nullptr) {
@@ -360,6 +509,123 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
           node != origin)
         inst.setMetadata(kind, nullptr);
   }
+}
+
+// Replace pure recursive calls only after proving a finite unsigned argument
+// rank for every recursive component. An unchanged argument is allowed only
+// on edges whose graph is acyclic: every call cycle must decrease the rank.
+// Guarding n - d by n >= d proves descent even with bitvector arithmetic;
+// no source or inferred signed-overflow promise is needed.
+static bool removeDescendingRecursion(Function &entry,
+                                      SmallVectorImpl<Function *> &roots) {
+  Module &m = *entry.getParent();
+  CallGraph graph(m);
+  SmallVector<CallInst *, 16> remove;
+  for (auto it = scc_begin(graph[&entry]); !it.isAtEnd(); ++it) {
+    SmallPtrSet<Function *, 8> component;
+    for (CallGraphNode *node : *it)
+      if (Function *f = node->getFunction(); f && !f->isDeclaration())
+        component.insert(f);
+    SmallVector<CallInst *, 8> edges;
+    for (Function *f : component)
+      for (Instruction &inst : instructions(*f))
+        if (auto *call = dyn_cast<CallInst>(&inst))
+          if (Function *g = call->getCalledFunction(); g && component.contains(g))
+            edges.push_back(call);
+    if (edges.empty())
+      continue;
+    if (any_of(component, [&](Function *f) { return !totalIntegerSSA(*f, nullptr, &component); }))
+      return false;
+    bool ranked = false;
+    unsigned arguments = (*component.begin())->arg_size();
+    for (unsigned index = 0; index < arguments && !ranked; ++index) {
+      Type *type = (*component.begin())->getArg(index)->getType();
+      if (!type->isIntegerTy() || any_of(component, [&](Function *f) {
+            return index >= f->arg_size() || f->getArg(index)->getType() != type;
+          }))
+        continue;
+      DenseMap<Function *, SmallVector<Function *, 4>> neutral;
+      bool valid = true;
+      for (CallInst *call : edges) {
+        Function *f = call->getFunction();
+        Value *parent = f->getArg(index), *child = call->getArgOperand(index);
+        if (child == parent) {
+          neutral[f].push_back(call->getCalledFunction());
+          continue;
+        }
+        auto *sub = dyn_cast<BinaryOperator>(child);
+        ConstantInt *constant = nullptr;
+        if (sub && sub->getOperand(0) == parent &&
+            is_contained({Instruction::Sub, Instruction::Add}, sub->getOpcode()))
+          constant = dyn_cast<ConstantInt>(sub->getOperand(1));
+        if (!constant) {
+          valid = false;
+          break;
+        }
+        APInt delta = constant->getValue();
+        if (sub->getOpcode() == Instruction::Add)
+          delta.negate();
+        if (delta.isZero()) {
+          neutral[f].push_back(call->getCalledFunction());
+          continue;
+        }
+        DominatorTree dt(*f);
+        Constant *bound = ConstantInt::get(type, delta);
+        const DomTreeNode *node = dt.getNode(call->getParent());
+        while (node && isImpliedByDomCondition(ICmpInst::ICMP_UGE, parent, bound,
+                                                node->getBlock()->getTerminator(),
+                                                m.getDataLayout()) != true)
+          node = node->getIDom();
+        if (!node) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid)
+        continue;
+      // Kahn's algorithm on just the non-decreasing edges. Parallel edges
+      // count separately in both the indegrees and the removals.
+      DenseMap<Function *, unsigned> indegree;
+      for (Function *f : component)
+        indegree[f] = 0;
+      for (auto &item : neutral)
+        for (Function *g : item.second)
+          ++indegree[g];
+      SmallVector<Function *, 8> ready;
+      for (auto &item : indegree)
+        if (!item.second)
+          ready.push_back(item.first);
+      unsigned removed = 0;
+      while (!ready.empty()) {
+        Function *f = ready.pop_back_val();
+        ++removed;
+        for (Function *g : neutral.lookup(f))
+          if (!--indegree[g])
+            ready.push_back(g);
+      }
+      ranked = removed == component.size();
+    }
+    if (!ranked)
+      return false;
+    append_range(roots, component);
+    append_range(remove, edges);
+  }
+  if (remove.empty())
+    return false;
+  for (CallInst *call : remove) {
+    if (!call->getType()->isVoidTy()) {
+      std::string name = "__VERIFIER_nondet_termination_i" +
+                         std::to_string(call->getType()->getIntegerBitWidth());
+      // Function::Create gives a fresh declaration even if the source used
+      // this name, so no existing definition or signature supplies behaviour.
+      auto *nondet = Function::Create(FunctionType::get(call->getType(), false),
+                                      GlobalValue::ExternalLinkage, name, m);
+      IRBuilder<> builder(call);
+      call->replaceAllUsesWith(builder.CreateCall(nondet));
+    }
+    call->eraseFromParent();
+  }
+  return true;
 }
 
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
@@ -611,6 +877,36 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
   p.visit(entry);
   Prover::note(p.result.unbounded, p.result.unseen);
   if (!p.result.unbounded.empty()) {
+    if (p.result.unseen.empty() && StringRef(p.result.unbounded).starts_with("recursion through ")) {
+      auto recursive = CloneModule(m);
+      for (Function &f : *recursive)
+        if (!f.isDeclaration()) {
+          weakenCopy(f);
+          bool initialized = all_of(instructions(f), [](const Instruction &inst) {
+            return all_of(inst.operands(), [](const Value *v) {
+              return !isa<Constant>(v) || isGuaranteedNotToBeUndefOrPoison(v);
+            });
+          });
+          if (initialized)
+            promoteProofCells(f);
+        }
+      SmallVector<Function *, 8> roots;
+      if (removeDescendingRecursion(*recursive->getFunction(entry.getName()), roots)) {
+        Termination proof = termination(*recursive->getFunction(entry.getName()));
+        // Dropping recursive edges can disconnect component members from the
+        // entry. Each member must still terminate for arbitrary arguments:
+        // descent bounds call depth, but does not bound loops inside a call.
+        for (Function *root : roots) {
+          Termination member = termination(*root);
+          Prover::note(proof.unbounded, member.unbounded);
+          Prover::note(proof.unseen, member.unseen);
+        }
+        if (proof.unbounded.empty() && proof.unseen.empty()) {
+          proof.recursiveDescent = true;
+          return proof;
+        }
+      }
+    }
     // Preserve the old counting path's in-place inclusive-bound rewrites even
     // when the audit prevents a proof-copy result from being trusted.
     p.visited.clear();
@@ -724,6 +1020,35 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
     Prover::note(raw.result.unbounded, raw.result.unseen);
     if (raw.result.unbounded.empty())
       return raw.result;
+  }
+  if (safeToPromote) {
+    // Leave every existing proof route available if peeling or promotion
+    // cannot establish another proof. Only this additional copy changes.
+    ValueToValueMapTy map;
+    auto loopCopy = CloneModule(*copy, map);
+    MDNode *loopOrigin = MDNode::getDistinct(copy->getContext(), {});
+    bool loopPromoted = false, copyValid = true;
+    for (Function *f : reached) {
+      Function *g = cast<Function>(map.lookup(f));
+      for (Instruction &inst : instructions(*f))
+        if (inst.getMetadata("vereda.verifier.assume") == origin)
+          cast<Instruction>(map.lookup(&inst))->setMetadata("vereda.verifier.assume", loopOrigin);
+      loopPromoted |= promoteLoopCells(*g, copyValid);
+      if (!copyValid)
+        break;
+      weakenCopy(*g, loopOrigin);
+    }
+    if (loopPromoted && copyValid && all_of(reached, [&](Function *f) {
+          return !verifyFunction(*cast<Function>(map.lookup(f)));
+        })) {
+      Prover raw{TargetLibraryInfoImpl(loopCopy->getTargetTriple()), p.callbacks};
+      raw.result = p.result;
+      raw.verifierOrigin = loopOrigin;
+      raw.visit(*cast<Function>(map.lookup(main)));
+      Prover::note(raw.result.unbounded, raw.result.unseen);
+      if (raw.result.unbounded.empty())
+        return raw.result;
+    }
   }
   if (!trusted)
     return counted();

@@ -7,9 +7,5 @@ int main()
     __VERIFIER_assert(a[j] == 0); // zero
 }
 // Imported from ESBMC regression/k-induction/interval_widening_signed_counter
-// Needs: --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
-// RUN: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

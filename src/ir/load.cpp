@@ -2313,6 +2313,19 @@ static bool recurrentRegisterInput(Function &f) {
       if (!inst.getOperand(0)->getType()->isIntegerTy())
         return false;
       break;
+    case Instruction::Shl:
+    case Instruction::LShr:
+    case Instruction::AShr: {
+      // A constant in-range count makes an unflagged shift total.
+      auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
+      if (!amount || amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
+        return false;
+      break;
+    }
+    // Without overflow promises these operations are modulo the integer width.
+    case Instruction::Add:
+    case Instruction::Sub:
+    case Instruction::Mul:
     case Instruction::PHI:
     case Instruction::Select:
     case Instruction::Trunc:

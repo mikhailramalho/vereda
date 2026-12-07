@@ -82,8 +82,15 @@ void Memory::ensureLayout(uint64_t id) {
                                  t.bv(0, ptrBits)));
   t.addConstraint(layout);
   end = t.add(o.base, o.size);
-  if (bases && o.exposed)
-    t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), o.base));
+  if (allBaseRows)
+    pinBase(id);
+}
+
+void Memory::pinBase(uint64_t id) {
+  if (baseRows.insert(id).second) {
+    Term b = id == uint32_t(GarbageProvenance) ? objects[0].base : objects[id].base;
+    t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), b));
+  }
 }
 
 Term Memory::base(Term obj) {
@@ -100,16 +107,44 @@ Term Memory::base(Term obj) {
     ensureLayout(idx);
     return objects[idx].base;
   }
+
+  // Ask for completeness explicitly. candidates()'s ordinary exposed-only
+  // fallback is not a proof that a symbolic ID cannot name a private row.
+  // Unexplained arrays and traversal-budget exhaustion must retain all rows.
+  bool unknown = false;
+  auto ids = candidates(obj, true, &unknown);
+  for (uint64_t id : ids)
+    if (id >= objects.size() && id != uint32_t(IntProvenance) &&
+        id != uint32_t(GarbageProvenance))
+      unknown = true;
   if (!bases) {
+    // Preserve the exposed-object layout policy; only row publication is
+    // targeted here, so finite ID sets do not change address placement.
     for (unsigned id = 1; id < objects.size(); ++id)
       if (objects[id].exposed)
         ensureLayout(id);
     bases = t.symbol("bases", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+  }
+  if (unknown && !allBaseRows) {
+    // An opaque ID may name even a future private allocation. Preserve the
+    // general API's full-table invariant, including later materializations.
+    allBaseRows = true;
     for (unsigned id = 0; id < objects.size(); ++id)
-      if (id == 0 || objects[id].exposed)
-        t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), objects[id].base));
+      if (id == 0 || objects[id].laidOut)
+        pinBase(id);
     if (trackGarbage)
-      t.addConstraint(t.eq(t.select(bases, garbage), objects[0].base));
+      pinBase(uint32_t(GarbageProvenance));
+  }
+  // A complete set names only existing objects. Future allocations and other
+  // materialized private addresses cannot affect this select; publish them
+  // only if a later decode actually names them (or has an opaque ID).
+  for (uint64_t id : ids) {
+    if (id < objects.size()) {
+      ensureLayout(id);
+      pinBase(id);
+    } else if (id == uint32_t(GarbageProvenance)) {
+      pinBase(id);
+    }
   }
   return t.select(bases, obj);
 }
@@ -207,9 +242,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     if (align > 1)
       layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)), t.bv(0, ptrBits)));
     t.addConstraint(unconditional ? layout : t.implies(exists, layout));
-    if (bases && exposed)
-      t.addConstraint(t.eq(t.select(bases, obj), b));
     objects.push_back({b, size, exists, align, exposed, true, kind});
+    if (allBaseRows)
+      pinBase(id);
     llvm::sort(at);
     at.erase(std::unique(at.begin(), at.end()), at.end());
     for (uint64_t r : at)
@@ -232,9 +267,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)),
                                        t.bv(0, ptrBits)));
   t.addConstraint(unconditional ? layout : t.implies(exists, layout));
-  if (bases && exposed)
-    t.addConstraint(t.eq(t.select(bases, obj), b));
   objects.push_back({b, size, exists, align, exposed, true, kind});
+  if (allBaseRows)
+    pinBase(id);
   end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space
   return ptr(obj, t.bv(0, ptrBits));
 }
@@ -246,6 +281,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   // entries. Add any new per-object map to this loop.
   for (size_t id = mark.objects; id < objects.size(); ++id) {
     baseToObj.erase(objects[id].base.id());
+    baseRows.erase(id);
     owned.erase(id);
     shifts.erase(id);
     fieldStorage.erase(id);

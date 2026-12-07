@@ -10,8 +10,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1054
-// Needs: --interval-analysis --interval-analysis-simplify
-// RUN: --interval-analysis --interval-analysis-simplify
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
