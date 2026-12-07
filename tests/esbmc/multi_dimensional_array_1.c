@@ -13,9 +13,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_dimensional_array_1
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \barray size in bytes overflows address space size$
-// Vereda: verdict none
+// Vereda: verdict FAILED

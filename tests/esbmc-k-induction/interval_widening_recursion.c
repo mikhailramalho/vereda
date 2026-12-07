@@ -11,7 +11,7 @@ int main()
   __VERIFIER_assert(sum(5) == 15); // sum
 }
 // Imported from ESBMC regression/k-induction/interval_widening_recursion
-// Needs: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
+// Needs: --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
 // RUN: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

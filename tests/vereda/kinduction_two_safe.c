@@ -1,0 +1,17 @@
+// RUN: -m32 --k-induction --max-k-step 4
+// RUN: -m64 --k-induction --max-k-step 4
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Inductive step k = 1 inconclusive
+// EXPECT: Proved by k-induction at bound 2
+// EXPECT-NOT: VERIFICATION FAILED
+extern unsigned __VERIFIER_nondet_uint(void);
+extern void __VERIFIER_assert(int);
+extern void __VERIFIER_assume(int);
+int main(void) {
+  unsigned x = __VERIFIER_nondet_uint();
+  __VERIFIER_assume(x == 0);
+  while (__VERIFIER_nondet_uint()) {
+    __VERIFIER_assert(x != 3);
+    x = x == 0 ? 1 : x == 1 ? 0 : x == 2 ? 3 : 4;
+  }
+}

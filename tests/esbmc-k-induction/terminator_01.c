@@ -13,8 +13,5 @@ int main()
 }
 
 // Imported from ESBMC regression/k-induction/terminator_01
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

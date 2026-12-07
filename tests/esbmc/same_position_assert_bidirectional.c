@@ -12,7 +12,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/same_position_assert_bidirectional
-// Needs: --k-induction --bidirectional
+// Needs: --bidirectional
 // RUN: --k-induction --max-k-step 8 --bidirectional --z3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

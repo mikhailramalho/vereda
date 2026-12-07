@@ -17,7 +17,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/loop_invariant_witness_jump_to_end_fail
-// Needs: --k-induction --validate-correctness-witness --witness witness.yml
+// Needs: --validate-correctness-witness --witness witness.yml
 // RUN: --k-induction --validate-correctness-witness --witness witness.yml
 // MODE: FUTURE
 // EXPECT: ^  FAILED       \[main.assertion.2\]  line 10  loop invariant inductive step$

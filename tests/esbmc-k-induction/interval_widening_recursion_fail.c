@@ -11,7 +11,7 @@ int main()
   __VERIFIER_assert(sum(5) == 14); // sum
 }
 // Imported from ESBMC regression/k-induction/interval_widening_recursion_fail
-// Needs: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
+// Needs: --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
 // RUN: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

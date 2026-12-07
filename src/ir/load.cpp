@@ -8,6 +8,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CycleAnalysis.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -2251,6 +2252,113 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
   });
 }
 
+// A SAT cycle needs concrete reachability, unlike the overapproximation
+// sufficient for safety. Audit before any operation or promise can be
+// weakened or erased. Only initialized, private integer slots may disappear
+// during promotion; the walker separately audits the resulting registers.
+static bool recurrentRegisterInput(Function &f) {
+  if (f.isDeclaration() || !f.arg_empty())
+    return false;
+  DominatorTree dt(f);
+  for (Instruction &inst : instructions(f)) {
+    if (inst.hasPoisonGeneratingAnnotations())
+      return false;
+    for (Value *v : inst.operands())
+      if (isa<Constant>(v) && !isa<ConstantInt, Function>(v))
+        return false;
+    if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
+        !isa<AllocaInst>(inst))
+      return false;
+    switch (inst.getOpcode()) {
+    case Instruction::Alloca: {
+      auto &a = cast<AllocaInst>(inst);
+      auto *count = dyn_cast<ConstantInt>(a.getArraySize());
+      if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
+          !a.getAllocatedType()->isIntegerTy() || !writtenBeforeRead(&a, dt))
+        return false;
+      SmallVector<Instruction *, 4> accesses;
+      SmallVector<IntrinsicInst *, 2> starts, ends;
+      for (User *u : a.users()) {
+        if (auto *ld = dyn_cast<LoadInst>(u)) {
+          if (ld->getAlign() > a.getAlign())
+            return false;
+          accesses.push_back(ld);
+        } else if (auto *st = dyn_cast<StoreInst>(u)) {
+          if (st->getAlign() > a.getAlign())
+            return false;
+          accesses.push_back(st);
+        } else if (auto *ii = dyn_cast<IntrinsicInst>(u)) {
+          (ii->getIntrinsicID() == Intrinsic::lifetime_start ? starts : ends).push_back(ii);
+        }
+      }
+      if (!starts.empty() || !ends.empty())
+        for (Instruction *access : accesses) {
+          if (none_of(starts, [&](IntrinsicInst *start) { return dt.dominates(start, access); }))
+            return false;
+          for (IntrinsicInst *end : ends)
+            if (isPotentiallyReachable(end, access, nullptr, &dt))
+              return false;
+        }
+      break;
+    }
+    case Instruction::Load:
+      if (!isa<AllocaInst>(cast<LoadInst>(inst).getPointerOperand()))
+        return false;
+      break;
+    case Instruction::Store:
+      if (!isa<AllocaInst>(cast<StoreInst>(inst).getPointerOperand()))
+        return false;
+      break;
+    case Instruction::ICmp:
+      if (!inst.getOperand(0)->getType()->isIntegerTy())
+        return false;
+      break;
+    case Instruction::PHI:
+    case Instruction::Select:
+    case Instruction::Trunc:
+    case Instruction::ZExt:
+    case Instruction::SExt:
+    case Instruction::And:
+    case Instruction::Or:
+    case Instruction::Xor:
+    case Instruction::CondBr:
+    case Instruction::UncondBr:
+    case Instruction::Ret:
+      break;
+    case Instruction::Call: {
+      auto &c = cast<CallInst>(inst);
+      Function *callee = c.getCalledFunction();
+      if (!callee || !callee->isDeclaration() || c.hasOperandBundles())
+        return false;
+      if (c.isLifetimeStartOrEnd()) {
+        if (!isa<AllocaInst>(c.getArgOperand(0)))
+          return false;
+        break;
+      }
+      if (callee->getAttributes().getRetAttrs().hasAttributes())
+        return false;
+      for (unsigned i = 0; i < callee->arg_size(); ++i)
+        if (callee->getAttributes().getParamAttrs(i).hasAttributes())
+          return false;
+      bool nondet = callee->getName().starts_with("__VERIFIER_nondet_") &&
+                    c.arg_empty() && c.getType()->isIntegerTy() &&
+                    c.getType() == callee->getReturnType();
+      bool assume = callee->getName() == "__VERIFIER_assume" && c.arg_size() == 1 &&
+                    c.getType()->isVoidTy() && c.getArgOperand(0)->getType()->isIntegerTy(32) &&
+                    !callee->isVarArg() && callee->arg_size() == 1 &&
+                    callee->getReturnType()->isVoidTy() &&
+                    callee->getFunctionType()->getParamType(0)->isIntegerTy(32);
+      if (!nondet && !assume)
+        return false;
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
 static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
   SmallVector<WeakVH, 16> generated;
   DenseMap<Type *, FunctionCallee> nondet;
@@ -3371,7 +3479,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
                                        const std::set<std::string> &uncheckedSanitizers,
                                        bool memtrack, bool pointerRelationCheck,
-                                       bool multiProperty) {
+                                       bool multiProperty, bool recurrentStates) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -3384,6 +3492,12 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
 
+  // Never trust an input-supplied admission marker.
+  for (Function &f : *module)
+    f.removeFnAttr("vereda.recurrent.registers");
+  if (recurrentStates)
+    if (Function *f = module->getFunction(entry); f && recurrentRegisterInput(*f))
+      f->addFnAttr("vereda.recurrent.registers");
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
   stripUBAssumptions(*module);

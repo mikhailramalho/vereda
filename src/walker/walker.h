@@ -70,6 +70,8 @@ struct Options {
   // A #pragma unroll bounds its loop. Off under --incremental-bmc, whose
   // bound grows from walk to walk and a fixed one would never let it end.
   bool pragmaBounds = true;
+  // Prove the step from an arbitrary header: assume k iterations, check one.
+  unsigned induction = 0;
 };
 
 // Walks entry and everything it calls, binding values in the encoder and
@@ -100,8 +102,9 @@ struct Transition {
 // Walks entry as walk() does, but each time the walk reaches the loop headed
 // by header, walks one iteration of it as a Transition instead of unrolling
 // it, appends that to out, and goes on after the loop from the iteration's
-// exits, which over-approximate every way out of the loop. A pointer phi at
-// the header, or a write the pre-state cannot havoc, is unsupported.
+// exits, which over-approximate every way out of the loop. A pointer phi
+// without stable known objects, or a write the pre-state cannot havoc, is
+// unsupported.
 llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         const Options &opts, encode::Encoder &enc, memory::Memory &mem,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out);
