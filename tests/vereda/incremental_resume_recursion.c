@@ -7,7 +7,7 @@ extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 extern void __VERIFIER_assert(int);
 
-static unsigned sum(unsigned n) {
+__attribute__((disable_tail_calls)) static unsigned sum(unsigned n) {
   if (n == 0)
     return 0;
   return n + sum(n - 1);

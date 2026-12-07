@@ -18,8 +18,5 @@ while_break:;
   return 0;
 }
 // Imported from ESBMC regression/k-induction/entry_cond_after_write_fail
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 12
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

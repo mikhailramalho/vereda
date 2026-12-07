@@ -16,8 +16,5 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction/entry_cond_exit_test_invariant_fail
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 40
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

@@ -24,7 +24,6 @@ main()
 }
 
 // Imported from ESBMC regression/k-induction/matrix
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

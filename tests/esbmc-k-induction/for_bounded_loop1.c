@@ -19,8 +19,5 @@ int main() {
 }
 
 // Imported from ESBMC regression/k-induction/for_bounded_loop1
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

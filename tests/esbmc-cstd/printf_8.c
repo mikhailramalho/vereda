@@ -24,8 +24,5 @@ int main()
 #endif
 }
 // Imported from ESBMC regression/cstd/printf_8
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

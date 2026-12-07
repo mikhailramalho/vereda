@@ -1,5 +1,5 @@
 // Terms::choose and Memory::merge group mutually exclusive arms sharing the
-// same value, picking the largest group as the default else arm, and stay
+// same value, keeping the first value as the default else arm, and stay
 // equivalent to pairwise ite across all arms.
 #undef NDEBUG
 #include "encode/terms.h"
@@ -40,7 +40,7 @@ int main() {
     guards.push_back(t.eq(sel, t.bv(i, 3)));
 
   // Values: 10 appears 5 times (arms 0, 2, 3, 5, 7), 20 appears 2 times (1, 4),
-  // 30 appears once (6). Largest group (10) becomes the default else arm, so
+  // 30 appears once (6). The first value (10) stays the default else arm, so
   // choose() builds only 2 ites instead of 7.
   uint64_t vals[8] = {10, 20, 10, 10, 20, 10, 30, 10};
   llvm::SmallVector<std::pair<Term, Term>, 8> arms;
@@ -54,6 +54,27 @@ int main() {
   Term grouped = t.choose(arms);
   assert(countIte(t, grouped) == 2);
   assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(grouped), t.solverTerm(pairwise)))}) ==
+         camada::CheckResult::UNSAT);
+
+  // The first value need not be the most frequent one. Grouping must
+  // still agree with the original join and need only two choices.
+  uint64_t minority[8] = {30, 20, 10, 10, 20, 10, 10, 10};
+  llvm::SmallVector<std::pair<Term, Term>, 8> minorityArms;
+  Term minorityPairwise = t.bv(minority[0], 8);
+  for (unsigned i = 0; i < 8; ++i) {
+    Term v = t.bv(minority[i], 8);
+    minorityArms.emplace_back(guards[i], v);
+    if (i > 0)
+      minorityPairwise = t.ite(guards[i], v, minorityPairwise);
+  }
+  Term minorityGrouped = t.choose(minorityArms);
+  assert(countIte(t, minorityGrouped) == 2);
+  Term fallback = minorityGrouped, cond, yes, no;
+  while (t.choice(fallback, cond, yes, no))
+    fallback = no;
+  assert(fallback == minorityArms[0].second);
+  assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(minorityGrouped),
+                                            t.solverTerm(minorityPairwise)))}) ==
          camada::CheckResult::UNSAT);
 
   // All equal arms collapse without any ite.

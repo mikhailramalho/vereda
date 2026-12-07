@@ -16,8 +16,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/goto_unwind_local_counter_true
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict none

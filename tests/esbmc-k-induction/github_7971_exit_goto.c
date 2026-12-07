@@ -22,7 +22,7 @@ out:
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_7971_exit_goto
-// Needs: --k-induction --interval-analysis
+// Needs: --interval-analysis
 // RUN: --k-induction --interval-analysis --max-k-step 5
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$
