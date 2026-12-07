@@ -42,3 +42,5 @@ github_223 (68–71 s) and github_199 (10–11 s) show no consistent change
 across the five revisions; nor do github_253, ieee_rem_fmod_sign_fail and
 mem_store_chain_reads. The full-suite times that suggested them carry no
 per-phase times or machine load, so they cannot be attributed.
+
+Follow-up issues: #1059 (solver warming and #1008), #1049 (bzip3)
