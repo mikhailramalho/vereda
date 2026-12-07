@@ -41,6 +41,8 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Scalar/TailRecursionElimination.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
 
@@ -2775,6 +2777,59 @@ static Error runPipeline(Module &m, StringRef pipeline) {
   return Error::success();
 }
 
+// Probe a clone first: partially eliminating a recursive function would
+// mix loop and recursion bounds. Reapply only a complete elimination to the
+// original so its surviving instructions, debug records and weak handles keep
+// their identities. Failed probes leave the original body untouched.
+static void eliminateTailRecursion(Module &m) {
+  auto recursive = [](Function &f) {
+    return any_of(instructions(f), [&](Instruction &i) {
+      auto *call = dyn_cast<CallBase>(&i);
+      return call && call->getCalledFunction() == &f;
+    });
+  };
+  LoopAnalysisManager lam;
+  FunctionAnalysisManager fam;
+  CGSCCAnalysisManager cgam;
+  ModuleAnalysisManager mam;
+  PassBuilder pb;
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  FunctionPassManager passes;
+  passes.addPass(TailCallElimPass());
+  SmallVector<Function *, 16> candidates;
+  for (Function &f : m)
+    if (!f.isDeclaration() && recursive(f))
+      candidates.push_back(&f);
+  for (Function *f : candidates) {
+    ValueToValueMapTy values;
+    Function *probe = CloneFunction(f, values);
+    for (Instruction &i : instructions(probe))
+      if (auto *call = dyn_cast<CallBase>(&i); call && call->getCalledFunction() == f)
+        call->setCalledFunction(probe);
+    passes.run(*probe, fam);
+    bool complete = !recursive(*probe);
+    fam.clear(*probe, probe->getName());
+    probe->eraseFromParent();
+    if (!complete)
+      continue;
+    SmallVector<WeakVH, 16> ordinaryCalls;
+    for (Instruction &i : instructions(*f))
+      if (auto *call = dyn_cast<CallInst>(&i);
+          call && call->getTailCallKind() == CallInst::TCK_None)
+        ordinaryCalls.push_back(call);
+    passes.run(*f, fam);
+    // Newly added tail hints on surviving calls block the termination proof
+    // copy. Preserve pre-existing annotations, without adding these hints.
+    for (WeakVH &handle : ordinaryCalls)
+      if (auto *call = dyn_cast_or_null<CallInst>(handle); call && call->isTailCall())
+        call->setTailCallKind(CallInst::TCK_None);
+  }
+}
+
 // Links the models a module calls without defining, after its passes, so
 // that calls the passes created (bcmp from memcmp) find theirs too. The
 // models went through the same passes when built; calls into them whose
@@ -3309,6 +3364,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // shape its loops too. inferattrs, last, gives C library declarations the
   // attributes that tell the walker which arguments a bodyless call only
   // reads.
+  eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
   if (Error e = runPipeline(*module, "function(loop-simplify,lcssa),inferattrs"))
