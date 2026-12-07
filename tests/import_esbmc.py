@@ -137,11 +137,18 @@ IGNORED_FLAGS |= {
     # interactive choice of thread interleavings, and another encoding of
     # them (schedule recording): none changes the verdict.
     "--smt-model", "--memstats", "--interactive-ileaves", "--schedule",
+    # ESBMC's SV-COMP mode, which Vereda gets from --property-file: it hides
+    # front-end warnings, makes __builtin_unreachable a no-op, takes
+    # witnesses' lines from the physical file, models fopen without malloc
+    # and searches thread schedules its own way.
+    "--sv-comp",
 }
 IGNORED_WITH_VALUE = {
     "--verbosity",
     # ESBMC's own time limit; run.py sets each test's.
     "--timeout",
+    # The bound k-induction starts from, which cannot change a verdict.
+    "--base-k-step",
     "--bitwuzllob-prog", "--bitwuzllob-model-prog", "--neurosym-prog",
     "--neurosym-model-prog",
 }
@@ -788,6 +795,7 @@ ESBMC_ONLY = [
 # Single tests left out, by ESBMC path, with the reason.
 SKIPPED_TESTS = {
     "cbmc/01_cbmc_Pointer24": "increments an uninitialized pointer, which C leaves undefined; ESBMC's answer rests on its object model",
+    "k-induction/github_6094": "checks ESBMC's own error for --base-k-step, a flag Vereda drops",
     "esbmc/github_243": "64-bit CIL Linux driver benchmark run under -m32; OOMs over 4 GiB in CI",
     "esbmc/vasprintf_unbounded_s_no_overflow": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
     "esbmc/vasprintf_unbounded_s_overflow_fail": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",

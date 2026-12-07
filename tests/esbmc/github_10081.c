@@ -9,8 +9,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10081
-// Needs: --sv-comp
-// RUN: --sv-comp --force-malloc-success --ub-pointer-check=false
-// MODE: FUTURE
+// RUN: --force-malloc-success --ub-pointer-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

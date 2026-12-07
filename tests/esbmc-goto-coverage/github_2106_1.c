@@ -86,8 +86,8 @@ expint(int n, long int x)
     return ans;
 }
 // Imported from ESBMC regression/goto-coverage/github_2106_1
-// Needs: --condition-coverage --base-k-step 3 --no-standard-checks
-// RUN: --condition-coverage --k-induction --base-k-step 3 --no-standard-checks --max-k-step 10
+// Needs: --condition-coverage --no-standard-checks
+// RUN: --condition-coverage --k-induction --no-standard-checks --max-k-step 10
 // MODE: FUTURE
 // EXPECT: ^Reached Conditions:  6
 // EXPECT: ^Short Circuited Conditions:  6

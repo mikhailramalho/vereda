@@ -19,8 +19,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10189_thread
-// Needs: --sv-comp --interval-analysis
-// RUN: --sv-comp --k-induction --interval-analysis
+// Needs: --interval-analysis
+// RUN: --k-induction --interval-analysis
 // EXPECT: ^The program can start a thread: verifying its schedules$
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

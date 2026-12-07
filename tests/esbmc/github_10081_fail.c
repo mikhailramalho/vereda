@@ -9,9 +9,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10081_fail
-// Needs: --sv-comp
-// RUN: --sv-comp --ub-pointer-check=false
-// MODE: FUTURE
+// RUN: --ub-pointer-check=false
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^\s+FAILED\s+\[main\.assertion\.1\]\s+line\s+8\s+reach_error$
-// Vereda: verdict none
