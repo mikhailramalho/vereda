@@ -3174,6 +3174,21 @@ static void tagDeclaredAllocas(Module &m) {
           a->setMetadata(DeclaredVariable, MDNode::get(m.getContext(), {d.getVariable()}));
 }
 
+// Preserve byte-copy provenance through SROA and InstCombine. Turning a
+// memcpy into integer loads and stores loses which bytes held a pointer;
+// this matters for the tracked-heap-block rule even in character storage.
+// Hide transfer intrinsics from those passes and restore them afterwards.
+static SmallVector<std::pair<Function *, std::string>, 4> keepMemoryTransfers(Module &m) {
+  SmallVector<std::pair<Function *, std::string>, 4> saved;
+  for (Function &f : m)
+    if (f.getIntrinsicID() == Intrinsic::memcpy || f.getIntrinsicID() == Intrinsic::memmove ||
+        f.getIntrinsicID() == Intrinsic::memcpy_inline) {
+      saved.push_back({&f, f.getName().str()});
+      f.setName("__vereda_keep_" + f.getName());
+    }
+  return saved;
+}
+
 // --error-label: a call to the bodyless __vereda_error_label, a failed
 // check for the walker, at each debug label record named label, as ESBMC's
 // assert(false) at the C label. It goes before the instruction the record
@@ -3308,6 +3323,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (pointerRelationCheck && compiledByClang(*module))
     checkPointerRelations(*module);
   tagDeclaredAllocas(*module);
+  auto transfers = memtrack ? keepMemoryTransfers(*module)
+                           : SmallVector<std::pair<Function *, std::string>, 4>();
   // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
   // as llvm.expect, which the walker does not know.
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
@@ -3346,6 +3363,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     }
     sanitizerCondition->eraseFromParent();
   }
+  for (auto &[f, name] : transfers)
+    f->setName(name);
   keepNullChoices(*module, {});
   keepAddressCompares(*module, false);
   intrinsicsToLibm(*module, modelledNames);

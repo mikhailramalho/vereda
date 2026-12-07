@@ -211,12 +211,8 @@ public:
     // see half written.
     const Function *create = m.getFunction("pthread_create");
     threads = create && !create->use_empty();
-    // Only exit keeps active frames as leak roots. Returning from main drops
-    // them, so programs without an exit call need no per-frame root tracking.
-    if (opts.property == Property::ValidMemSafety)
-      for (StringRef name : {"exit", "_Exit"})
-        if (const Function *f = m.getFunction(name); f && !f->use_empty())
-          trackExitRoots = true;
+    // Function-return checkpoints retain the suspended callers' roots too.
+    trackExitRoots = opts.property == Property::ValidMemSafety;
   }
 
   void entry(Function &f) {
@@ -2432,7 +2428,7 @@ private:
         mem.setLive(returned, p, false);
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                std::move(returned), enc.facts});
-      if (stack.size() == 1) // the entry function's return ends the program
+      if (stack.size() == 1 || opts.property == Property::ValidMemSafety)
         leaks(frame, term, guard, st);
     } else if (isa<UnreachableInst>(term)) {
       // Clang ends a block with unreachable after a call that never returns:
@@ -3463,6 +3459,7 @@ private:
         if (MaybeAlign a = arg.getParamAlign())
           align = std::max(align, a->value());
         Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg));
+        mem.setRootType(copy, byValTy);
         mem.copy(st, copy, val, size);
         if (accessChecked() && provenanceCaptured(&arg))
           locals.push_back(copy);
@@ -3811,18 +3808,20 @@ private:
   // passes --no-abnormal-memory-leak for valid-memsafety.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
+    bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
+    bool defer = !returning && !iterating && !summary;
     Term lost;
     if (opts.property == Property::ValidMemCleanup)
       lost = mem.leaked(st);
     else if (opts.property == Property::ValidMemSafety && !abnormal)
-      lost = untracked(frame, inst, st, guard, !iterating && !summary ? &exitGraph : nullptr);
+      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     else
       return;
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
-    bool deferred = opts.property == Property::ValidMemSafety && !iterating && !summary;
+    bool deferred = opts.property == Property::ValidMemSafety && defer;
     auto previous = claims.find({&at, &leakCheck});
     unsigned index = previous == claims.end() ? checks.size() : previous->second;
     Term was = index < checks.size() ? checks[index].violated : t.boolean(false);
@@ -3850,15 +3849,27 @@ private:
         return mem.untracked(st, roots, stackRoots);
       return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
     };
-    if (!isa<CallBase>(inst))
+    bool returning = isa<ReturnInst>(inst);
+    if (returning && stack.size() == 1)
       return capture({}, {});
     std::vector<Term> roots;
+    if (auto *ret = dyn_cast<ReturnInst>(&inst))
+      if (const Value *v = ret->getReturnValue()) {
+        const DIType *type = nullptr;
+        if (const DISubprogram *sp = ret->getFunction()->getSubprogram()) {
+          auto types = sp->getType()->getTypeArray();
+          if (!types.empty())
+            type = types[0];
+        }
+        append_range(roots, mem.valueRoots(enc.value(v), v->getType(), type));
+      }
     SmallVector<Term, 8> stackRoots;
     auto addLocals = [&](const Frame &f) {
       for (auto [p, live] : f.leakLocals)
         stackRoots.push_back(t.ite(live, p, mem.null()));
     };
-    addLocals(frame);
+    if (!returning)
+      addLocals(frame);
     for (const Caller &caller : callStack)
       addLocals(caller.frame);
     for (const VarArgs &va : varArgs) {
@@ -3867,7 +3878,7 @@ private:
         stackRoots.push_back(va.regs);
     }
     SmallPtrSet<const Function *, 8> seen;
-    for (size_t k = 0; k < stack.size(); ++k) {
+    for (size_t k = 0; k < stack.size() - (returning ? 1 : 0); ++k) {
       const Function *f = stack[k];
       if (!seen.insert(f).second)
         return t.boolean(false);
@@ -3879,9 +3890,7 @@ private:
       if (k + 1 == stack.size())
         at.push_back(&inst);
       else
-        for (const User *u : stack[k + 1]->users())
-          if (auto *c = dyn_cast<CallBase>(u); c && c->getFunction() == f)
-            at.push_back(c);
+        at.push_back(callStack[k].state.call);
       SmallPtrSet<const BasicBlock *, 16> reach;
       SmallVector<const BasicBlock *, 16> work;
       for (const Instruction *i : at)
@@ -3910,11 +3919,21 @@ private:
               r && (!precise.lookup(r->variable) || active.coarseRoots.contains(r->variable)))
             for (Value *v : d.location_ops())
               named.insert(v);
+      // A value not bound yet (such as the result of a call still running)
+      // holds nothing; a struct's roots are its pointer fields.
       auto add = [&](const Value &v) {
-        if (!v.getType()->isPointerTy())
-          return !hasPointer(v.getType());
-        if (Term p = enc.bound(&v); p && (named.count(&v) || usedAfter(v)))
+        Type *ty = v.getType();
+        if (!hasPointer(ty))
+          return true;
+        Term p = enc.bound(&v);
+        if (!p || !(named.count(&v) || usedAfter(v)))
+          return true;
+        if (ty->isPointerTy())
           roots.push_back(p);
+        else if (ty->isStructTy())
+          append_range(roots, mem.valueRoots(p, ty));
+        else
+          return false;
         return true;
       };
       for (const Argument &a : f->args())
@@ -4059,6 +4078,8 @@ private:
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
     Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
+    mem.setRootType(p, a.getAllocatedType(),
+                    ir::declaredVariable(a) ? ir::declaredVariable(a)->getType() : nullptr);
     if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
       mem.setScalar(p);
     if (const DILocalVariable *var = ir::declaredVariable(a))
