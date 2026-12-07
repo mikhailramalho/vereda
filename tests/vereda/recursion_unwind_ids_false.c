@@ -9,7 +9,7 @@
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);
 
-int f(int n) {
+__attribute__((disable_tail_calls)) int f(int n) {
   __VERIFIER_assert(n != 100);
   if (n <= 0)
     return 0;
