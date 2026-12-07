@@ -31,3 +31,6 @@ retained solver raises peak memory on such tasks (eq1: 120 to 245 MiB).
 
 Remaining: invariant strengthening (#35, #36), loops other than one
 unnested entry loop, and reuse when a suffix asserts a global constraint.
+
+Follow-up issues: #1077 (other loop shapes), #1078 (resuming after a global
+constraint).
