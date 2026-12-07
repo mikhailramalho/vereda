@@ -33,6 +33,7 @@ struct Prover {
   Termination result{};
   bool countLoops = true;
   MDNode *verifierOrigin = nullptr;
+  function_ref<bool(Loop &)> proveLoop = {};
 
   void visit(Function &entry);
   static void boundInclusive(Loop &l, const DominatorTree &dt);
@@ -393,7 +394,8 @@ void Prover::visit(Function &entry) {
         boundInclusive(*l, dt);
       for (Loop *l : li.getLoopsInPreorder())
         if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)) &&
-            !walksObject(*l, loops.scev(), dt))
+            !walksObject(*l, loops.scev(), dt) &&
+            !(proveLoop && proveLoop(*l)))
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
     }
@@ -406,7 +408,7 @@ void Prover::visit(Function &entry) {
   }
 }
 
-Termination termination(Function &entry) {
+Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
   Module &m = *entry.getParent();
   Prover p{TargetLibraryInfoImpl(m.getTargetTriple()),
            any_of(m, [](Function &f) { return !f.isDeclaration() && f.hasAddressTaken(); })};
@@ -438,6 +440,7 @@ Termination termination(Function &entry) {
   // Count loops on the original, rewriting its inclusive bounds in place for
   // a walk that may follow.
   auto counted = [&] {
+    p.proveLoop = proveLoop;
     p.visited.clear();
     p.countLoops = true;
     p.visit(entry);

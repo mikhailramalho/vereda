@@ -4,15 +4,15 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <algorithm>
-#include <iterator>
 #include <optional>
 
 using namespace llvm;
 namespace vereda::walker {
 
-bool ranking(Function &entry, const Options &options, encode::Encoder &enc,
+bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
              memory::Memory &mem,
              function_ref<bool(encode::Term)> unsatisfiable) {
+  Function &entry = *target.getHeader()->getParent();
   // In particular, exclude main(argc, argv): the ordinary walker models
   // argc >= 1, whereas C also permits argc == 0. This new proof must not
   // turn that environment convention into a termination invariant.
@@ -21,24 +21,34 @@ bool ranking(Function &entry, const Options &options, encode::Encoder &enc,
       return false;
   DominatorTree dt(entry);
   LoopInfo li(dt);
-  // With another loop, a bounded prefix could omit later entries. With an
-  // outer loop, invariant values could change on reentry. Do not use such a
-  // prefix as an invariant until those loops have their own proofs.
-  if (std::distance(li.begin(), li.end()) != 1 || !(*li.begin())->getSubLoops().empty())
+  // The transition walker truncates an inner loop while recording an
+  // outer iteration. That is not its complete effect, so refuse outer ranks.
+  if (!target.getSubLoops().empty())
     return false;
-  Loop *loop = *li.begin();
-  // Keep this first client independent of memory invariants and callbacks.
-  // The caller has already audited unseen control flow with termination().
-  for (Instruction &inst : instructions(entry)) {
+  Loop *loop = &target;
+  // Total integer SSA with nondet/assume calls, reading nothing else.
+  auto total = [](Instruction &inst) {
+    for (const Value *operand : inst.operands())
+      if (!isa<Instruction, Argument, ConstantInt, BasicBlock, Function>(operand))
+        return false;
     if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
       return false;
     if (auto *call = dyn_cast<CallBase>(&inst)) {
       Function *f = call->getCalledFunction();
-      if (!f || !f->isDeclaration() ||
-          !(f->getName().starts_with("__VERIFIER_nondet_") ||
-            f->getName() == "__VERIFIER_assume" || isa<DbgInfoIntrinsic>(call)))
+      bool builtin = f && f->isDeclaration() && isa<CallInst>(call) &&
+          !call->hasOperandBundles() && !f->isVarArg() &&
+          call->getFunctionType() == f->getFunctionType() &&
+          call->getCallingConv() == CallingConv::C && f->getCallingConv() == CallingConv::C &&
+          ((f->getName().starts_with("__VERIFIER_nondet_") && call->arg_empty() &&
+            call->getType()->isIntegerTy()) ||
+           (f->getName() == "__VERIFIER_assume" && call->arg_size() == 1 &&
+            call->getType()->isVoidTy() && call->getArgOperand(0)->getType()->isIntegerTy(32)));
+      if (!builtin)
         return false;
     }
+    if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+        cmp && !cmp->getOperand(0)->getType()->isIntegerTy())
+      return false;
     // These instructions are total with poison flags stripped. In
     // particular, do not reason past a C/LLVM assumption with UB on failure.
     switch (inst.getOpcode()) {
@@ -52,7 +62,10 @@ bool ranking(Function &entry, const Options &options, encode::Encoder &enc,
     default:
       return false;
     }
-  }
+    return true;
+  };
+  if (!all_of(loop->blocks(), [&](BasicBlock *b) { return all_of(*b, total); }))
+    return false;
   TargetLibraryInfoImpl tli(entry.getParent()->getTargetTriple());
   analysis::Loops loops(entry, dt, li, tli, {}, false);
   std::vector<unsigned> candidates;
@@ -61,7 +74,7 @@ bool ranking(Function &entry, const Options &options, encode::Encoder &enc,
   for (PHINode &phi : loop->getHeader()->phis()) {
     if (phi.getType()->isIntegerTy() && !phi.getType()->isIntegerTy(1)) {
       auto *ar = dyn_cast<SCEVAddRecExpr>(loops.scev().getSCEV(&phi));
-      if (ar && ar->getLoop() == loop && ar->isAffine())
+      if (ar && ar->getLoop()->getHeader() == loop->getHeader() && ar->isAffine())
         candidates.push_back(index);
       else
         otherPhis.push_back(index);
@@ -79,7 +92,14 @@ bool ranking(Function &entry, const Options &options, encode::Encoder &enc,
   opts.unwind = 1;
   opts.showIterations = false;
   opts.summarise = false;
-  if (Error e = transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace, relations)) {
+  // When this is the function's only loop and the whole function is total
+  // integer code, every entry starts from arbitrary arguments, so the facts
+  // its prefix establishes hold on each entry and may support the rank.
+  bool prefix = li.getTopLevelLoops().size() == 1 &&
+                li.getTopLevelLoops().front()->getHeader() == loop->getHeader() &&
+                all_of(instructions(entry), total);
+  if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace, relations)
+                       : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace, relations)) {
     consumeError(std::move(e));
     return false;
   }

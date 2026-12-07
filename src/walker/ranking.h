@@ -2,10 +2,11 @@
 #pragma once
 #include "walker/walker.h"
 #include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/Analysis/LoopInfo.h>
 namespace vereda::walker {
-// A conservative first client: a scalar entry with one non-nested loop and
-// no defined callees. No entry invariant about a changing phi is assumed.
-bool ranking(llvm::Function &entry, const Options &options, encode::Encoder &enc,
+// Proves strict descent from an arbitrary loop header state, without a prefix.
+// Refuses inner loops and bodies outside the total integer instruction subset.
+bool ranking(llvm::Loop &loop, const Options &options, encode::Encoder &enc,
              memory::Memory &mem,
              llvm::function_ref<bool(encode::Term)> unsatisfiable);
 }

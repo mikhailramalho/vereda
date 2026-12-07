@@ -106,6 +106,15 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         const Options &opts, encode::Encoder &enc, memory::Memory &mem,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out);
 
+// A prefix-free transition for a scalar loop without inner loops. Integer
+// inputs defined outside it are fresh roots, including enclosing-loop phis;
+// total scalar SSA identities between those roots are retained. The
+// client must audit the body as total integer SSA with nondet/assume calls;
+// no entry assumptions or effects of a truncated inner loop are used.
+llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &opts,
+    encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
+    Trace &trace, std::vector<Transition> &out);
+
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the
 // suffix walked after it between bounds. A walk starts afresh at the next bound
