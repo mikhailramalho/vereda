@@ -64,3 +64,5 @@ Not handled: Fibonacci-style guards that exclude `n < 1` and `n == 1`
 separately are not combined into `n >= 2`; ranks that increase toward a
 bound or combine arguments; recursion that touches memory or calls helpers
 outside its component.
+
+Follow-up issues: #1054, #1055
