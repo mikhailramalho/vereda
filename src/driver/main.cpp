@@ -1,5 +1,6 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
+#include "analysis/explicit_state.h"
 #include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
@@ -128,7 +129,10 @@ static cl::opt<bool> overflowCheck(
     cl::desc("Both overflow flags; of it and either one's own flag, the later decides"),
     cl::init(true));
 static cl::opt<bool> memoryLeakCheck(
-    "memory-leak-check", cl::desc("Check for memory leaks (not implemented)"));
+    "memory-leak-check", cl::desc("Check for unfreed heap objects at program end"));
+static cl::opt<bool> noReachableMemoryLeak(
+    "no-reachable-memory-leak",
+    cl::desc("With --memory-leak-check, check only unreachable heap objects"));
 static cl::opt<bool> ubDataRaceCheck(
     "ub-data-race-check", cl::desc("Check for data races (not implemented)"));
 static cl::opt<bool> deadlockCheck(
@@ -136,6 +140,9 @@ static cl::opt<bool> deadlockCheck(
 static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
     cl::desc("Check stack allocations above PTRDIFF_MAX (default on; =false disables)"),
+    cl::init(true));
+static cl::opt<bool> explicitStateSearch("explicit-state-search",
+    cl::desc("Prove concrete finite-input reactive loops by exhaustive state search"),
     cl::init(true));
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
 static cl::opt<bool> incrementalBMC(
@@ -349,6 +356,8 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("valid-memsafety");
   if (property == Property::ValidMemCleanup)
     on.push_back("valid-memcleanup");
+  if (all && memoryLeakCheck)
+    on.push_back(noReachableMemoryLeak ? "memory-leak (unreachable)" : "memory-leak");
   if (all && ubDivByZeroCheck)
     on.push_back("div-by-zero");
   if (all && vlaSizeCheck)
@@ -508,6 +517,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                      checkUninit,
                                      boundedLimit,
                                      loopBounds};
+    walkOpts.memoryLeakCheck = memoryLeakCheck;
+    walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
@@ -645,7 +656,10 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     model.assumeTrue(c.violated);
     vereda::witness::printCounterexample(model, trace, checks, idx, outs(),
                                            showLibraryStates);
-    if (witnessInfo && !witnessWritten) {
+    if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
+      errs() << "vereda: no witness: non-termination needs a lasso witness\n";
+    if (witnessInfo && !witnessWritten &&
+        c.property != vereda::checks::Property::NonTermination) {
       outs().flush(); // the file may be standard output too
       Error err = vereda::witness::violationWitness(
           model, trace, checks, idx, *witnessInfo, entry,
@@ -749,7 +763,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
              p == vereda::checks::Property::HeapObjectBounds ||
              p == vereda::checks::Property::ExpiredPointer;
     };
-    svcomp(!bug || property == Property::Termination ? "UNKNOWN"
+    svcomp(verdict.check->property == vereda::checks::Property::NonTermination ? "FALSE_TERMINATION"
+           : !bug || property == Property::Termination ? "UNKNOWN"
            : property == Property::UnreachCall ? "FALSE_REACH"
            : property == Property::ValidMemCleanup ? "FALSE_MEMCLEANUP"
            : verdict.check->property == vereda::checks::Property::MemoryLeak ? "FALSE_MEMTRACK"
@@ -783,8 +798,16 @@ static int run(int argc, char **argv) {
   // With an error stream, a bad option returns false instead of exiting with 1.
   if (!cl::ParseCommandLineOptions(argc, argv, "Vereda: LLVM-IR verifier\n", &errs()))
     return ErrorExit;
-  for (auto [enabled, flag] : {std::pair{bool(memoryLeakCheck), "--memory-leak-check"},
-                              {bool(ubDataRaceCheck), "--ub-data-race-check"},
+  if ((memoryLeakCheck || noReachableMemoryLeak) && property != Property::All) {
+    errs() << "vereda: --memory-leak-check and --no-reachable-memory-leak require "
+              "--property all\n";
+    return ErrorExit;
+  }
+  if (noReachableMemoryLeak && !memoryLeakCheck) {
+    errs() << "vereda: --no-reachable-memory-leak requires --memory-leak-check\n";
+    return ErrorExit;
+  }
+  for (auto [enabled, flag] : {std::pair{bool(ubDataRaceCheck), "--ub-data-race-check"},
                               {bool(deadlockCheck), "--deadlock-check"}}) {
     if (enabled) {
       errs() << "vereda: " << flag << " is not implemented\n";
@@ -854,9 +877,11 @@ static int run(int argc, char **argv) {
                        ubUninitCheck && property == Property::All,
                        ubPointerCheck && (property == Property::All ||
                                           property == Property::ValidMemSafety),
-                       errorLabel, unchecked, property == Property::ValidMemSafety,
+                       errorLabel, unchecked,
+                       property == Property::ValidMemSafety ||
+                           (memoryLeakCheck && noReachableMemoryLeak),
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
-                       multiProperty);
+                       multiProperty, property == Property::Termination);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
@@ -982,6 +1007,16 @@ static int run(int argc, char **argv) {
   }
   if (memoryProof())
     return finish(0);
+  if (explicitStateSearch && (property == Property::All || property == Property::UnreachCall) &&
+      !dumpIRToo && !dumpSMTOnly && !dumpSMTToo && dumpDir.empty() &&
+      vereda::solver::available(solverKind)) {
+    if (auto states = vereda::analysis::explicitStates(*fn)) {
+      results();
+      outs() << "\nExplicit-state search exhausted " << *states << " reachable states\n\n";
+      successful();
+      return finish(0);
+    }
+  }
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
   if (dumpSMTOnly && unlimitedKSteps)

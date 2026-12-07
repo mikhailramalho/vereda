@@ -9,7 +9,7 @@ int main(void)
   return p ? 0 : 1;
 }
 // Imported from ESBMC regression/esbmc/cwe_dead_code_reject_leak_check
-// Needs: --dead-code-check --memory-leak-check
+// Needs: --dead-code-check
 // RUN: --dead-code-check --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^ERROR: --dead-code-check cannot be combined with --memory-leak-check$

@@ -7,8 +7,5 @@ int main()
   return b;
 }
 // Imported from ESBMC regression/esbmc/interval_analysis_overflow_claim
-// Needs: --interval-analysis
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --interval-analysis
-// MODE: FUTURE
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

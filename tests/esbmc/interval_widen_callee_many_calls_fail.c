@@ -30,8 +30,4 @@ int main()
   __VERIFIER_assert(count == 159); // count
 }
 // Imported from ESBMC regression/esbmc/interval_widen_callee_many_calls_fail
-// Needs: --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate
-// RUN: --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

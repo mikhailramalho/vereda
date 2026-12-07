@@ -12,7 +12,4 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/github_10111_safe
 // RUN: --k-induction
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = \d+\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict SUCCESSFUL

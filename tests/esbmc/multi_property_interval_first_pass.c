@@ -14,8 +14,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_property_interval_first_pass
-// Needs: --interval-analysis
-// RUN: --interval-analysis --multi-property
-// MODE: FUTURE
+// RUN: --multi-property
 // EXPECT: ^\s+FAILED\s+\[main\.assertion\.\d+\]\s+line\s+13\s+w$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^\s+FAILED\s+\[main\.assertion\.\d+\]\s+line\s+13\s+w$
+// MODE: FUTURE
+// Vereda: verdict FAILED

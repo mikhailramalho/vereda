@@ -14,8 +14,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/goto-contractor/github_650_02_operator_add_fail
-// Needs: --interval-analysis --goto-contractor --incremental
-// RUN: --interval-analysis --ub-pointer-check=false --goto-contractor --incremental --unlimited-k-steps
+// Needs: --goto-contractor --incremental
+// RUN: --ub-pointer-check=false --goto-contractor --incremental --unlimited-k-steps
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

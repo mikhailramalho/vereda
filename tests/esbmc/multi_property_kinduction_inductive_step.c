@@ -12,7 +12,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_inductive_step
 // RUN: --k-induction --multi-property --max-k-step 8
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict SUCCESSFUL

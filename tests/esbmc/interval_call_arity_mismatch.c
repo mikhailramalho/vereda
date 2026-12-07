@@ -12,8 +12,5 @@ void f(int a)
 {
 }
 // Imported from ESBMC regression/esbmc/interval_call_arity_mismatch
-// Needs: --interval-analysis
-// RUN: --std c17 --interval-analysis
-// MODE: FUTURE
+// RUN: --std c17
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

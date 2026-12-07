@@ -38,7 +38,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memtrack_buffer_two_routes_fail
-// Needs: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
+// Needs: --no-abnormal-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --force-malloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

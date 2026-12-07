@@ -34,8 +34,8 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_2928_funptr_rc
-// Needs: --sv-comp --force-realloc-success --data-races-check-only
-// RUN: -m32 --sv-comp --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --ub-pointer-check=false --data-races-check-only --no-assertions --incremental-bmc
+// Needs: --force-realloc-success --data-races-check-only
+// RUN: -m32 --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --ub-pointer-check=false --data-races-check-only --no-assertions --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*data race.*$
 // MODE: FUTURE

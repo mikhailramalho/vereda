@@ -17,7 +17,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix2/28_memory_leak_03
-// Needs: --memory-leak-check --show-stacktrace
+// Needs: --show-stacktrace
 // RUN: --memory-leak-check --show-stacktrace
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

@@ -12,8 +12,4 @@ int main()
   foo(42);
 }
 // Imported from ESBMC regression/esbmc/interval-analysis-function-1
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

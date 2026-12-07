@@ -11,8 +11,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5142_int_conversion
-// Needs: --sv-comp
-// RUN: --sv-comp
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

@@ -22,8 +22,8 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/termination-violationwitness/Ex02_good1
-// Needs: --force-realloc-success --termination --max-inductive-step 3 --interval-analysis --validate-violation-witness --witness witness.yml
-// RUN: --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false -m64 --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3 --interval-analysis --validate-violation-witness --witness witness.yml
+// Needs: --force-realloc-success --termination --max-inductive-step 3 --validate-violation-witness --witness witness.yml
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false -m64 --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3 --validate-violation-witness --witness witness.yml
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
 // Vereda: verdict none
