@@ -61,7 +61,7 @@ sys.dont_write_bytecode = True  # no __pycache__ next to the tests
 import run  # pylint: disable=wrong-import-position
 
 # ESBMC flag -> Vereda flags; a value, if the flag takes one, follows.
-SAME = {"--incremental-bmc", "--multi-property",
+SAME = {"--k-induction", "--incremental-bmc", "--multi-property",
         "--force-malloc-success", "--fp2bv", "--unlimited-k-steps",
         "--no-summarize-array-loops", "--no-assertions"}
 SAME_WITH_VALUE = {"--max-k-step", "--k-step", "--std", "--error-label"}

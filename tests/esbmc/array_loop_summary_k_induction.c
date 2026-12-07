@@ -12,8 +12,7 @@ int main()
     __VERIFIER_assert(b[x] == 42);
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_k_induction
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

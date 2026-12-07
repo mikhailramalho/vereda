@@ -13,8 +13,7 @@ int main()
 #endif
 }
 // Imported from ESBMC regression/cstd/printf_7
-// Needs: --k-induction
 // RUN: -m32 --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
-// Vereda: verdict none
+// Vereda: verdict FAILED

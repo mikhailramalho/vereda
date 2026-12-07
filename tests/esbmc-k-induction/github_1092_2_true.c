@@ -20,7 +20,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_1092_2_true
-// Needs: --k-induction --interval-analysis
+// Needs: --interval-analysis
 // RUN: --k-induction --interval-analysis
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

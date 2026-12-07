@@ -13,10 +13,9 @@ int main()
   assert(x < 5);
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_final_verdict_pass
-// Needs: --k-induction
 // RUN: --k-induction --multi-property --max-k-step 10
 // MODE: FUTURE
 // EXPECT: ^Solution found by the forward condition; all states are reachable \(k = 5\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?![\s\S]*VERIFICATION FAILED)[\s\S]*\Z
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

@@ -30,7 +30,7 @@ int main() {
   }
 }
 // Imported from ESBMC regression/esbmc-unix/github_306
-// Needs: --k-induction --max-inductive-step 3 --interval-analysis
+// Needs: --max-inductive-step 3 --interval-analysis
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 20 --unlimited-k-steps -m32 --k-induction --max-inductive-step 3 --ub-pointer-check=false --interval-analysis
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

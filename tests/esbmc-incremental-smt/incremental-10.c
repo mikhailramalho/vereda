@@ -18,8 +18,5 @@ int main()
   assert(x == 0);
 }
 // Imported from ESBMC regression/incremental-smt/incremental-10
-// Needs: --k-induction
 // RUN: --k-induction
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

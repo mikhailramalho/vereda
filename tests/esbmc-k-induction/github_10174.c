@@ -36,8 +36,5 @@ top:
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_10174
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

@@ -12,7 +12,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/report_unreached_claims_kinduction
-// Needs: --report-unreached-claims --k-induction
+// Needs: --report-unreached-claims
 // RUN: --report-unreached-claims --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -9,7 +9,6 @@ c() {
     a();
 }
 // Imported from ESBMC regression/esbmc/github_252
-// Needs: --k-induction
 // RUN: --k-induction --function c
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
