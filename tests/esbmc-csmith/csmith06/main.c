@@ -1671,7 +1671,7 @@ XXX percentage an existing variable is used: 78.6
 ********************* end of statistics **********************/
 
 // Imported from ESBMC regression/csmith/csmith06
-// Needs: --falsification --memory-leak-check
+// Needs: --falsification
 // RUN: --falsification --ub-pointer-check=false --memory-leak-check --force-malloc-success
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$

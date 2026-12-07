@@ -21,8 +21,5 @@ int main() {
   assert(new_node->payload==1);
 }
 // Imported from ESBMC regression/esbmc/github_2335_2
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

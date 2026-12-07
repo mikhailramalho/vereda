@@ -8,7 +8,6 @@ int main(argc, argv) char **argv;
 }
 
 // Imported from ESBMC regression/esbmc/github_330_3
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

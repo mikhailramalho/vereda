@@ -46,8 +46,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/strndup_model
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

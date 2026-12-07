@@ -219,7 +219,7 @@ public:
     const Function *create = m.getFunction("pthread_create");
     threads = create && !create->use_empty();
     // Function-return checkpoints retain the suspended callers' roots too.
-    trackExitRoots = opts.property == Property::ValidMemSafety;
+    trackExitRoots = tracksLeaks();
   }
 
   void entry(Function &f) {
@@ -2540,8 +2540,8 @@ private:
   }
 
   // Allocation-failure exits collect one state per loop iteration. These
-  // states are unused unless the selected property inspects memory at exit:
-  // valid-memcleanup at each, valid-memsafety at exit and _Exit but not at
+  // states are unused unless the selected leak check inspects memory at exit:
+  // the flags and valid-memcleanup at each, valid-memsafety at exit and _Exit but not at
   // abort (leaks). Nor does any property but termination inspect them where
   // the block only enters an endless loop, which ends its paths (loop());
   // merging uthash's one per iteration grew with the bound.
@@ -2553,7 +2553,7 @@ private:
       return l && l->getHeader() == br->getSuccessor(0) && !l->contains(&bb) && endless(fi, l);
     }
     StringRef f = endCall(bb);
-    if (opts.property == Property::ValidMemCleanup || f.empty())
+    if (cleansLeaks() || (tracksLeaks() && opts.memoryLeakCheck) || f.empty())
       return false;
     return f == "abort" || opts.property != Property::ValidMemSafety;
   }
@@ -2617,8 +2617,7 @@ private:
   // property inspects memory where the program ends, and every path from bb
   // ends it within MaxEndRegion instructions (endRegion).
   bool endsOnArrival(const BasicBlock &bb) {
-    return (opts.property == Property::ValidMemSafety ||
-            opts.property == Property::ValidMemCleanup) &&
+    return (tracksLeaks() || cleansLeaks()) &&
            !exitsWithoutMemory(bb) && endRegion(bb, MaxEndRegion) <= MaxEndRegion;
   }
 
@@ -2933,7 +2932,7 @@ private:
         mem.setLive(returned, p, false);
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                std::move(returned), enc.facts});
-      if (stack.size() == 1 || opts.property == Property::ValidMemSafety)
+      if (stack.size() == 1 || tracksLeaks())
         leaks(frame, term, guard, st);
     } else if (isa<UnreachableInst>(term)) {
       // Clang ends a block with unreachable after a call that never returns:
@@ -4305,22 +4304,34 @@ private:
     accessChecks(inst, guard, p, Type::getIntNTy(inst.getContext(), 8 * n), st);
   }
 
+  bool cleansLeaks() const {
+    return opts.property == Property::ValidMemCleanup ||
+           (opts.property == Property::All && opts.memoryLeakCheck &&
+            !opts.noReachableMemoryLeak);
+  }
+
+  bool tracksLeaks() const {
+    return opts.property == Property::ValidMemSafety ||
+           (opts.property == Property::All && opts.memoryLeakCheck &&
+            opts.noReachableMemoryLeak);
+  }
+
   // As ESBMC's forgotten-memory check, where the program ends at inst:
   // under valid-memcleanup, every heap object the path allocated is freed,
   // reachable or not; under valid-memsafety (valid-memtrack), every live one
   // is still pointed to (Memory::untracked). At the entry function's return
   // every frame is gone, so only globals and the heap hold pointers; at exit
-  // the frames' locals and registers do too. An abnormal end (abort, a failed
-  // assert) counts only for valid-memcleanup, as ESBMC's SV-COMP wrapper
-  // passes --no-abnormal-memory-leak for valid-memsafety.
+  // or abort the active frames' locals and registers do too. Abnormal ends
+  // count for the flags and valid-memcleanup, but not valid-memsafety, whose
+  // ESBMC SV-COMP wrapper passes --no-abnormal-memory-leak.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
     bool defer = !returning && !iterating && !summary;
     Term lost;
-    if (opts.property == Property::ValidMemCleanup)
+    if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (opts.property == Property::ValidMemSafety && !abnormal)
+    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck))
       lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     else
       return;
@@ -4328,7 +4339,7 @@ private:
     if (t.isFalse(violated))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
-    bool deferred = opts.property == Property::ValidMemSafety && defer;
+    bool deferred = tracksLeaks() && defer;
     auto previous = claims.find({&at, &leakCheck});
     unsigned index = previous == claims.end() ? checks.size() : previous->second;
     Term was = index < checks.size() ? checks[index].violated : t.boolean(false);
