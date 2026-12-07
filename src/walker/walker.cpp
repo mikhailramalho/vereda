@@ -294,6 +294,8 @@ public:
 
   void advance(Function &f, unsigned bound) {
     opts.unwind = bound;
+    if (opts.induction)
+      opts.induction = bound;
     truncatedInner = false;
     if (!stopped) {
       entry(f);
@@ -1193,15 +1195,69 @@ private:
     }
   }
 
-  // Whether no path leaves l and it checks nothing: each edge out of it is a
-  // branch on a constant that never takes it, and it calls nothing but
-  // intrinsics without side effects. A check is a call or an edge out of l
-  // (to an assert's, a trap's or an unreachable's block), so l has none, and
-  // nothing after l is reached: ending the paths into it is sound whatever
-  // it stores, so the verdict does not depend on whether the passes deleted
-  // a store (#373). ESBMC turns only an empty loop, `while (1);`, into
-  // assume(0), and unrolls one that stores.
-  static bool endless(FunctionInfo &fi, const Loop *l) {
+  // Whether no path leaves l and no iteration can fail a check: each edge
+  // out of it is a branch on a constant that never takes it, it calls
+  // nothing but intrinsics that neither write nor read memory, and each of
+  // its loads, stores and atomics hits a whole in-bounds slice of a global
+  // or of a local of this activation at a constant offset (the walker's own
+  // access checks have no edge out of the loop, ESBMC's #7964), with no
+  // uninitialised read under --ub-uninit-check and no alloca. Nothing after
+  // l is reached, so ending the paths into it is then sound whatever it
+  // stores (#373). ESBMC turns only `while (1);` into assume(0).
+  bool endless(FunctionInfo &fi, const Loop *l) {
+    const DataLayout &dl = l->getHeader()->getModule()->getDataLayout();
+    // Prove accesses structurally, for all iterations, rather than from
+    // the current encoder state. Cyclic phis and variable offsets remain
+    // ordinary loops. Each arm of a select/phi must independently be safe.
+    SmallPtrSet<const Value *, 16> visiting;
+    auto safeAccess = [&](auto &&self, const Value *p, APInt offset,
+                          uint64_t bytes, bool write) -> bool {
+      if (!visiting.insert(p).second)
+        return false;
+      bool safe = [&]() {
+        if (auto *g = dyn_cast<GEPOperator>(p)) {
+          APInt delta(dl.getIndexTypeSizeInBits(g->getType()), 0);
+          if (!g->accumulateConstantOffset(dl, delta))
+            return false;
+          bool overflow;
+          APInt sum = offset.sadd_ov(delta.sextOrTrunc(128), overflow);
+          return !overflow && self(self, g->getPointerOperand(), sum, bytes, write);
+        }
+        if (auto *s = dyn_cast<SelectInst>(p))
+          return self(self, s->getTrueValue(), offset, bytes, write) &&
+                 self(self, s->getFalseValue(), offset, bytes, write);
+        if (auto *phi = dyn_cast<PHINode>(p))
+          return all_of(phi->incoming_values(), [&](const Value *v) {
+            return self(self, v, offset, bytes, write);
+          });
+        if (auto *op = dyn_cast<Operator>(p);
+            op && op->getOpcode() == Instruction::BitCast)
+          return self(self, op->getOperand(0), offset, bytes, write);
+        std::optional<TypeSize> size;
+        if (auto *g = dyn_cast<GlobalVariable>(p)) {
+          if (!g->hasInitializer() || (write && g->isConstant()))
+            return false;
+          size = dl.getTypeAllocSize(g->getValueType());
+        } else if (auto *a = dyn_cast<AllocaInst>(p)) {
+          // Locals from this activation only, with no tracked lifetime
+          // end that could have invalidated them before entering the loop.
+          if (a->getFunction() != l->getHeader()->getParent() || l->contains(a))
+            return false;
+          if (mortal(*a))
+            for (const Instruction &inst : instructions(a->getFunction()))
+              if (auto *ii = dyn_cast<IntrinsicInst>(&inst);
+                  ii && ii->getIntrinsicID() == Intrinsic::lifetime_end)
+                return false;
+          size = a->getAllocationSize(dl);
+        }
+        if (!size || size->isScalable() || offset.isNegative())
+          return false;
+        uint64_t extent = size->getFixedValue();
+        return bytes <= extent && offset.ule(APInt(128, extent - bytes));
+      }();
+      visiting.erase(p);
+      return safe;
+    };
     auto [it, inserted] = fi.endlessLoop.try_emplace(l, true);
     if (!inserted)
       return it->second;
@@ -1211,9 +1267,38 @@ private:
       for (BasicBlock *succ : successors(bb))
         if (!l->contains(succ) && (!c || br->getSuccessor(c->isZero()) == succ))
           return it->second = false;
-      for (Instruction &i : *bb)
-        if (isa<CallBase>(i) && (!isa<IntrinsicInst>(i) || i.mayHaveSideEffects()))
+      for (Instruction &i : *bb) {
+        if (isa<CallBase>(i) &&
+            (!isa<IntrinsicInst>(i) || i.mayHaveSideEffects() || i.mayReadFromMemory()))
           return it->second = false;
+        Value *pointer = nullptr;
+        Type *type = nullptr;
+        bool write = false, read = false;
+        if (auto *load = dyn_cast<LoadInst>(&i)) {
+          pointer = load->getPointerOperand();
+          type = load->getType();
+          read = true;
+        } else if (auto *store = dyn_cast<StoreInst>(&i)) {
+          pointer = store->getPointerOperand();
+          type = store->getValueOperand()->getType();
+          write = true;
+        } else if (auto *rmw = dyn_cast<AtomicRMWInst>(&i)) {
+          pointer = rmw->getPointerOperand();
+          type = rmw->getType();
+          read = write = true;
+        } else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&i)) {
+          pointer = cx->getPointerOperand();
+          type = cx->getNewValOperand()->getType();
+          read = write = true;
+        } else if (isa<AllocaInst>(&i)) {
+          // Allocation-size checks, and a fresh object on every visit.
+          return it->second = false;
+        }
+        if (pointer && ((read && opts.uninitCheck) ||
+                        !safeAccess(safeAccess, pointer, APInt(128, 0),
+                                    dl.getTypeStoreSize(type).getFixedValue(), write)))
+          return it->second = false;
+      }
     }
     return true;
   }
@@ -1343,7 +1428,7 @@ private:
     return nullptr;
   }
 
-  // This first recurrent-state proof admits only a closed, total integer
+  // This recurrent-state proof admits only a closed, total integer
   // transition system in the entry activation. No memory, calls with hidden
   // state, partial arithmetic, nested loops or arbitrary LLVM assumptions.
   // Auditing the prefix too is essential: an overapproximated reachable
@@ -1368,6 +1453,18 @@ private:
         if (!inst.getOperand(0)->getType()->isIntegerTy())
           return false;
         break;
+      case Instruction::Shl:
+      case Instruction::LShr:
+      case Instruction::AShr: {
+        // A constant in-range count makes an unflagged shift total.
+        auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
+        if (!amount || amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
+          return false;
+        break;
+      }
+      case Instruction::Add:
+      case Instruction::Sub:
+      case Instruction::Mul:
       case Instruction::PHI:
       case Instruction::Select:
       case Instruction::Trunc:
@@ -1495,22 +1592,29 @@ private:
     done.insert(&f);
   }
 
-  void induct(Frame &frame, FunctionInfo &fi, Loop *l) {
+  void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
     if (in == frame.arrivals.end() || in->second.empty())
       return;
-    auto arrivals = std::move(in->second);
-    frame.arrivals.erase(in);
-    Term guard = anyGuard(arrivals);
-    memory::State st = merged(arrivals, guard);
-    mem.setContext(guard);
-    auto pre = anyIteration(frame, fi, l, st, guard);
-    frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
+    if (!start) {
+      auto arrivals = std::move(in->second);
+      frame.arrivals.erase(in);
+      Term guard = anyGuard(arrivals);
+      memory::State st = merged(arrivals, guard);
+      mem.setContext(guard);
+      auto pre = anyIteration(frame, fi, l, st, guard);
+      frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
+    }
     Transition iteration;
     // Also disables optimisations that assume an iteration starts at entry.
     iterating = &iteration;
-    for (unsigned i = 0; i <= opts.induction; ++i) {
+    for (unsigned i = start; i <= opts.induction; ++i) {
+      // Retain the hypotheses and havoc, but replay this checked iteration as
+      // a hypothesis at the next bound. The ordinary checkpoint machinery
+      // restores its checks, bindings, memory and trace before that replay.
+      if (i == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
+        checkpoint(frame, l, i);
       assumingIteration = i < opts.induction;
       assumedViolations = t.boolean(false);
       size_t depth = callStack.size();
@@ -1539,7 +1643,7 @@ private:
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (opts.induction && header->getParent() == inductionEntry) {
-      induct(frame, fi, l);
+      induct(frame, fi, l, start);
       return;
     }
     if (header == iterated) {

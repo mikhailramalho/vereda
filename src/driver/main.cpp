@@ -203,8 +203,8 @@ static cl::opt<Property> property(
                           "a heap object not freed where the program ends: at main's "
                           "return, exit, _Exit, abort or a failed assert"),
                clEnumValN(Property::Termination, "termination",
-                          "every run ends: TRUE when SCEV bounds every loop and nothing "
-                          "recurses, or when the bound unwinds every loop; never FALSE")),
+                          "every run ends: TRUE when loops and recursion are proved finite, "
+                          "or when the bound unwinds every loop; never FALSE")),
     cl::init(Property::All));
 static cl::opt<camada::SolverKind> solverKind(
     "solver", cl::desc("SMT solver"),
@@ -407,16 +407,26 @@ struct BMCState {
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
-static bool inductiveStep(Function &fn, unsigned k) {
+static bool inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
+                          bool &unavailable) {
+  if (unavailable)
+    return false;
   if (property != Property::All && property != Property::UnreachCall)
     return false;
-  auto created = vereda::solver::create(solverKind, true);
-  if (!created) {
-    consumeError(created.takeError());
-    return false;
-  }
   try {
-    BMCState state(std::move(*created), fn, ubUninitCheck && property == Property::All);
+    if (!retained || !retained->resumable()) {
+      auto created = vereda::solver::create(solverKind, true);
+      if (!created) {
+        consumeError(created.takeError());
+        unavailable = true;
+        return false;
+      }
+      retained = std::make_unique<BMCState>(std::move(*created), fn,
+                                          ubUninitCheck && property == Property::All);
+    }
+    auto &state = *retained;
+    if (state.resumable())
+      info() << "Resuming inductive step at bound " << k << "\n";
     vereda::walker::Options opts;
     opts.unwind = k;
     opts.property = property;
@@ -430,9 +440,13 @@ static bool inductiveStep(Function &fn, unsigned k) {
     opts.uninitCheck = ubUninitCheck && property == Property::All;
     opts.pragmaBounds = false;
     opts.induction = k;
-    if (Error e = vereda::walker::walk(fn, opts, *state.encoder, *state.memory,
-                                      state.checks, state.trace)) {
+    if (!state.walk)
+      state.walk = std::make_unique<vereda::walker::Incremental>(
+          fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
+    if (Error e = state.walk->advance(k)) {
+      unavailable = true;
       info() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
+      retained.reset();
       return false;
     }
     auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
@@ -441,6 +455,8 @@ static bool inductiveStep(Function &fn, unsigned k) {
     info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
     return holds;
   } catch (const vereda::Unsupported &e) {
+    unavailable = true;
+    retained.reset();
     info() << "Inductive step unavailable: " << e.what() << "\n";
     return false;
   }
@@ -911,12 +927,14 @@ static int run(int argc, char **argv) {
   }
 
   if (property == Property::Termination) {
-    auto [unbounded, unseen] = vereda::analysis::termination(*fn);
+    auto [unbounded, unseen, recursiveDescent] = vereda::analysis::termination(*fn);
     if (!unseen.empty())
       return finish(unknown(unseen));
     if (unbounded.empty()) {
       results();
-      outs() << "\nSCEV bounds every loop and no function recurses\n\n";
+      outs() << (recursiveDescent
+                     ? "\nArgument descent bounds recursion and every remaining loop is finite\n\n"
+                     : "\nSCEV bounds every loop and no function recurses\n\n");
       successful();
       return finish(0);
     }
@@ -1029,7 +1047,8 @@ static int run(int argc, char **argv) {
   // long loop does not wait for a walk of all of it. The largest bound is
   // never skipped.
   unsigned unwindsAt = 0, walked = 0;
-  std::unique_ptr<BMCState> retained;
+  std::unique_ptr<BMCState> retained, retainedStep;
+  bool stepUnavailable = false;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
       continue;
@@ -1039,7 +1058,7 @@ static int run(int argc, char **argv) {
     progress("Checking bound k = " + std::to_string(k));
     if (int r = bmc(*fn, k, witnessInfoPtr, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
-    if (kInduction && inductiveStep(*fn, k)) {
+    if (kInduction && inductiveStep(*fn, k, retainedStep, stepUnavailable)) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       successful();
       return finish(0);

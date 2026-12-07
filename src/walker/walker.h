@@ -117,6 +117,8 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
 // suffix walked after it between bounds. A walk starts afresh at the next bound
 // when that suffix adds global solver constraints, or when the first cut could
 // not be saved (inside an array loop summary, say).
+// In induction mode the checkpoint precedes the checked iteration, so the
+// next bound replays it as a hypothesis and retains the arbitrary-state prefix.
 class Incremental {
 public:
   Incremental(llvm::Function &entry, const Options &opts, encode::Encoder &enc,
