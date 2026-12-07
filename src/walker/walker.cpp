@@ -2589,9 +2589,9 @@ private:
         if (level->isZero() && !frame.returnAddress)
           frame.returnAddress = fresh();
         Term address = level->isZero() ? frame.returnAddress : fresh();
-        // Use the ordinary outside-address abstraction: exposed data aliases
-        // remain possible, with no code-layout or nonnull assumption.
-        enc.bind(&c, mem.fromAddress(address));
+        // Code addresses exclude data objects without fixing a code layout
+        // or assuming nonnullness or distinct addresses across activations.
+        enc.bind(&c, mem.fromCodeAddress(address));
         return guard;
       }
       case Intrinsic::vastart: vaStart(c, st); return guard;
