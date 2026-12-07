@@ -37,3 +37,23 @@ Still open under #896: test regions that branch (an `||` whose header has
 two in-loop successors), self-loop headers, which need a frontier inside
 the block, keeping easy SAT unwinding queries when pure tests advance, and
 the uthash_SFH_test9-2 timing flag from a stored induction value.
+
+## github_1353 follow-up
+
+The longer frontier exposed a solver regression on github_1353. At bound 1,
+25 checks (main: 6) reached non-incremental solving, whose first query
+joined 22 distinct safety formulas: 536,787 CNF clauses and 6.5 s, for a
+model that only violated the NULL dereference main finds at once. With one
+property, non-incremental solving now asserts one safety check at a time,
+in order, and moves on after each UNSAT. The questions are equivalent: a
+SAT check violates the disjunction, and the disjunction holds only when
+every check is UNSAT. The first query is now 6,666 clauses and 0.008 s.
+Unwinding and multi-property queries keep the joint query and narrowing.
+
+On the perf box (72569bbf against ca843330, three runs each) the suite
+shows no regressions; github_1353's solve time goes from 1.83 s to 0.00 s
+and its peak memory from 227 MB to 46 MB. On 103 memory-safety tasks at
+30 s and 66 reach-safety tasks at 150 s no verdict changes (86 and 21
+correct on every run) and no CPU time moves past noise; peak memory drops on
+some memory-safety timeouts (CWE789 malloc_char_connect_socket_02 275 to
+182 MB, linux-hlist-fst-data 748 to 655 MB).
