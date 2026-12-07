@@ -1434,8 +1434,10 @@ void Memory::own(State &st, Term p, unsigned bits) {
 void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Field> &fields) {
   uint64_t root = key(p)->first;
   unsigned shift = Log2_64(stride);
-  Term count = t.lshr(objects[root].size, t.bv(shift, ptrBits));
-  StructStorage storage{shift, {}};
+  Term count = isPowerOf2_64(stride)
+      ? t.lshr(objects[root].size, t.bv(shift, ptrBits))
+      : t.udiv(objects[root].size, t.bv(stride, ptrBits));
+  StructStorage storage{shift, stride, {}};
   for (const Field &field : fields) {
     uint64_t id = objects.size();
     Term size = t.mul(count, t.bv(field.bytes, ptrBits));
@@ -1451,6 +1453,15 @@ void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Fie
   fieldStorage[root] = std::move(storage);
 }
 
+// A strided range proves a common residue only when it does not wrap.
+// Otherwise keep the remainder of the actual pointer-width byte offset.
+Term Memory::fieldRemainder(Term off, uint64_t stride) {
+  if (auto range = t.range(off); range &&
+      (range->lo == range->hi || range->stride % stride == 0))
+    return t.bv(range->lo % stride, ptrBits);
+  return t.urem(off, t.bv(stride, ptrBits));
+}
+
 Term Memory::fieldPointer(Term p, unsigned bytes) {
   if (fieldStorage.empty())
     return p;
@@ -1461,6 +1472,23 @@ Term Memory::fieldPointer(Term p, unsigned bytes) {
   if (it == fieldStorage.end())
     return p;
   Term off = offset(p);
+  if (!isPowerOf2_64(it->second.stride)) {
+    Term divisor = t.bv(it->second.stride, ptrBits);
+    const APInt *r = t.constant(fieldRemainder(off, it->second.stride));
+    if (!r)
+      return p;
+    uint64_t residue = r->getZExtValue();
+    for (const FieldStorage &storage : it->second.fields) {
+      const Field &f = storage.field;
+      if (residue >= f.offset && residue - f.offset + bytes <= f.bytes) {
+        Term index = t.udiv(t.sub(off, t.bv(residue, ptrBits)), divisor);
+        Term mapped = t.add(t.mul(index, t.bv(f.bytes, ptrBits)),
+                            t.bv(residue - f.offset, ptrBits));
+        return ptr(t.bv(storage.object, ObjBits), mapped);
+      }
+    }
+    return p;
+  }
   for (const FieldStorage &storage : it->second.fields) {
     const Field &f = storage.field;
     for (unsigned delta = 0; delta + bytes <= f.bytes; ++delta) {
@@ -1512,6 +1540,23 @@ State::Cell Memory::storeOwn(uint64_t object, const State::Cell &own, Term at,
   return {t.store(own.data, i, t.bvor(kept, t.shl(t.zext(c.data, n - 8), sh))), own.prov};
 }
 
+bool Memory::canSummariseFields(Term first, uint64_t stride, Term count, unsigned bytes) {
+  const StructStorage *storage = nonPowerFields(first);
+  if (!storage)
+    return true;
+  // A wrapped source offset can reach a different column even when the
+  // recurrence's stride is a multiple of the layout stride.
+  if (stride % storage->stride || fieldPointer(first, bytes) == first || ptrBits > 64)
+    return false;
+  auto start = t.range(offset(first)), trips = t.range(count);
+  if (!start || !trips)
+    return false;
+  if (!trips->hi)
+    return true;
+  using U = unsigned __int128;
+  return U(start->hi) + U(trips->hi - 1) * stride + bytes <= (U(1) << ptrBits);
+}
+
 void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term count,
                        Iteration iteration) {
   Term mapped = fieldPointer(first, storeBits(dl, ty) / 8);
@@ -1523,8 +1568,8 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
     const StructStorage &storage = fieldStorage.find(root)->second;
     for (const FieldStorage &field : storage.fields)
       if (field.object == child) {
-        assert((stride & ((uint64_t(1) << storage.shift) - 1)) == 0);
-        stride = (stride >> storage.shift) * field.field.bytes;
+        assert(stride % storage.stride == 0);
+        stride = (stride / storage.stride) * field.field.bytes;
         break;
       }
     first = mapped;
@@ -1623,8 +1668,10 @@ void Memory::storeArrays(State &st, uint64_t object, Term at, const State::Cell 
   st.prov = t.store(st.prov, at, c.prov);
 }
 
-State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance) {
-  Term mapped = fieldPointer(at);
+State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bool projected) {
+  if (!projected && nonPowerFields(at))
+    return readByte(st, at, withProvenance);
+  Term mapped = projected ? at : fieldPointer(at);
   if (mapped != at)
     return readByte(st, mapped, withProvenance);
   Term objTerm = object(at);
@@ -1699,8 +1746,13 @@ void Memory::prepare(State &st, Term p) {
   Term c, x, y;
   if (key(p) || t.split(p, c, x, y))
     return;
-  for (uint64_t o : candidates(p))
+  for (uint64_t o : candidates(p)) {
     flush(st, o);
+    if (auto it = fieldStorage.find(o); it != fieldStorage.end() &&
+        !isPowerOf2_64(it->second.stride))
+      for (const FieldStorage &field : it->second.fields)
+        flush(st, field.object);
+  }
 }
 
 std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
@@ -1787,32 +1839,89 @@ int Memory::side(const Term &c, bool writing) {
   return writing && decideCondition ? decideCondition(c) : -1;
 }
 
-State::Cell Memory::readByte(const State &st, Term at, bool withProvenance) {
-  at = fieldPointer(at);
+const Memory::StructStorage *Memory::nonPowerFields(Term p) {
+  const APInt *id = t.constant(object(p));
+  if (!id)
+    return nullptr;
+  auto it = fieldStorage.find(id->getZExtValue());
+  return it != fieldStorage.end() && !isPowerOf2_64(it->second.stride) ? &it->second : nullptr;
+}
+
+State::Cell Memory::readByte(const State &st, Term at, bool withProvenance, bool projected) {
+  if (!projected)
+    if (const StructStorage *storage = nonPowerFields(at)) {
+      Term off = offset(at), divisor = t.bv(storage->stride, ptrBits);
+      Term residue = fieldRemainder(off, storage->stride);
+      Term index = t.udiv(t.sub(off, residue), divisor);
+      State::Cell result = readByte(st, at, withProvenance, true);
+      for (const FieldStorage &field : storage->fields) {
+        Term delta = t.sub(residue, t.bv(field.field.offset, ptrBits));
+        Term within = t.ult(delta, t.bv(field.field.bytes, ptrBits));
+        if (t.isFalse(within))
+          continue;
+        Term mapped = ptr(t.bv(field.object, ObjBits),
+                          t.add(t.mul(index, t.bv(field.field.bytes, ptrBits)), delta));
+        State::Cell value = readByte(st, mapped, withProvenance, true);
+        result = {t.ite(within, value.data, result.data),
+                  withProvenance ? t.ite(within, value.prov, result.prov) : Term()};
+      }
+      return result;
+    }
+  if (!projected)
+    at = fieldPointer(at);
   Term c, x, y;
   if (t.split(at, c, x, y)) { // one of two constant pointers
     if (int pick = side(c); pick >= 0)
-      return readByte(st, pick ? x : y, withProvenance);
-    State::Cell a = readByte(st, x, withProvenance), b = readByte(st, y, withProvenance);
+      return readByte(st, pick ? x : y, withProvenance, projected);
+    State::Cell a = readByte(st, x, withProvenance, projected),
+                b = readByte(st, y, withProvenance, projected);
     return {t.ite(c, a.data, b.data), withProvenance ? t.ite(c, a.prov, b.prov) : Term()};
   }
   if (std::optional<Key> k = key(at))
     if (const State::Cell *c = st.known.find(*k))
       return *c;
-  return readArrays(st, at, withProvenance);
+  return readArrays(st, at, withProvenance, projected);
 }
 
-void Memory::writeByte(State &st, Term at, const State::Cell &c) {
-  at = fieldPointer(at);
+void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected) {
+  if (!projected)
+    if (const StructStorage *storage = nonPowerFields(at)) {
+      Term off = offset(at), divisor = t.bv(storage->stride, ptrBits);
+      Term residue = fieldRemainder(off, storage->stride);
+      Term index = t.udiv(t.sub(off, residue), divisor);
+      Term backing = t.boolean(true);
+      for (const FieldStorage &field : storage->fields) {
+        Term delta = t.sub(residue, t.bv(field.field.offset, ptrBits));
+        Term within = t.ult(delta, t.bv(field.field.bytes, ptrBits));
+        if (t.isFalse(within))
+          continue;
+        Term mapped = ptr(t.bv(field.object, ObjBits),
+                          t.add(t.mul(index, t.bv(field.field.bytes, ptrBits)), delta));
+        prepare(st, mapped);
+        State::Cell old = readByte(st, mapped, true, true);
+        writeByte(st, mapped, {t.ite(within, c.data, old.data),
+                              t.ite(within, c.prov, old.prov)}, true);
+        backing = t.land(backing, t.lnot(within));
+      }
+      if (!t.isFalse(backing)) {
+        prepare(st, at);
+        State::Cell old = readByte(st, at, true, true);
+        writeByte(st, at, {t.ite(backing, c.data, old.data),
+                          t.ite(backing, c.prov, old.prov)}, true);
+      }
+      return;
+    }
+  if (!projected)
+    at = fieldPointer(at);
   Term cond, x, y;
   if (t.split(at, cond, x, y)) { // each side keeps its old byte unless chosen
     if (int pick = side(cond, /*writing=*/true); pick >= 0) {
-      writeByte(st, pick ? x : y, c);
+      writeByte(st, pick ? x : y, c, projected);
       return;
     }
-    State::Cell a = readByte(st, x), b = readByte(st, y);
-    writeByte(st, x, {t.ite(cond, c.data, a.data), t.ite(cond, c.prov, a.prov)});
-    writeByte(st, y, {t.ite(cond, b.data, c.data), t.ite(cond, b.prov, c.prov)});
+    State::Cell a = readByte(st, x, true, projected), b = readByte(st, y, true, projected);
+    writeByte(st, x, {t.ite(cond, c.data, a.data), t.ite(cond, c.prov, a.prov)}, projected);
+    writeByte(st, y, {t.ite(cond, b.data, c.data), t.ite(cond, b.prov, c.prov)}, projected);
     return;
   }
   std::optional<Key> k = key(at);
@@ -1822,7 +1931,7 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c) {
     // A field array's own arrays are not what its fields read.
     Term objTerm = object(at);
     if (const APInt *obj = t.constant(objTerm)) {
-      if (fieldStorage.count(obj->getZExtValue()))
+      if (!projected && fieldStorage.count(obj->getZExtValue()))
         throw Unsupported("field array write with an unresolved offset");
       storeArrays(st, obj->getZExtValue(), at, c);
       return;
@@ -1837,7 +1946,7 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c) {
       Term is = t.eq(objTerm, t.bv(o, ObjBits));
       if (t.isFalse(is))
         continue;
-      if (fieldStorage.count(o))
+      if (!projected && fieldStorage.count(o))
         throw Unsupported("field array write with an unresolved offset");
       State::Cell stored = storeOwn(o, *own, at, c);
       st.separate.set({o, 0}, {t.ite(is, stored.data, own->data),
@@ -2127,7 +2236,7 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
   if (trackInit)
     writeInitBytes(st, p, storeBits(dl, ty) / 8, t.boolean(true));
   Term mapped = fieldPointer(p, storeBits(dl, ty) / 8);
-  if (mapped == p && !initialising)
+  if (mapped == p && !initialising && !nonPowerFields(p))
     if (const APInt *id = t.constant(object(p)); id && fieldStorage.count(id->getZExtValue()))
       throw Unsupported("field array store with an unresolved offset");
   p = mapped;
@@ -2145,7 +2254,9 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
   }
   if (!ty->isIntegerTy() && !ty->isFloatingPointTy()) // a float is its bits
     throw Unsupported("store of a non-integer value");
-  if (std::optional<uint64_t> o = element(p, ty)) {
+  // An unresolved source offset must route its bytes, even if the backing
+  // itself has whole-word arrays.
+  if (std::optional<uint64_t> o = nonPowerFields(p) ? std::nullopt : element(p, ty)) {
     prepare(st, p);
     const State::Cell &own = *st.separate.find({*o, 0});
     st.separate.set({*o, 0}, {t.store(own.data, index(*o, p), v), own.prov});
@@ -2167,7 +2278,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
   if (!ty->isIntegerTy() && !ty->isPointerTy() && !ty->isFloatingPointTy())
     throw Unsupported("load of a non-integer value");
   Term mapped = fieldPointer(p, storeBits(dl, ty) / 8);
-  if (mapped == p)
+  if (mapped == p && !nonPowerFields(p))
     if (const APInt *id = t.constant(object(p)); id && fieldStorage.count(id->getZExtValue()))
       throw Unsupported("field array access with an unresolved offset");
   p = mapped;
@@ -2361,7 +2472,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
     }
   }
   prepare(st, p);
-  if (std::optional<uint64_t> o = element(p, ty))
+  if (std::optional<uint64_t> o = nonPowerFields(p) ? std::nullopt : element(p, ty))
     return t.select(st.separate.find({*o, 0})->data, index(*o, p));
   State::Cell first;
   Term bits;
@@ -3412,7 +3523,7 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
   if (d && s && d->second == 0 && s->second == 0) {
     auto to = fieldStorage.find(d->first), from = fieldStorage.find(s->first);
     if (to != fieldStorage.end() && from != fieldStorage.end() &&
-        to->second.shift == from->second.shift &&
+        to->second.stride == from->second.stride &&
         to->second.fields.size() == from->second.fields.size()) {
       const APInt *ds = t.constant(objects[d->first].size);
       const APInt *ss = t.constant(objects[s->first].size);
@@ -3426,7 +3537,7 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
         for (const auto &[a, b] : pairs)
           copy(st, ptr(t.bv(a.object, ObjBits), t.bv(0, ptrBits)),
                ptr(t.bv(b.object, ObjBits), t.bv(0, ptrBits)),
-               (n >> to->second.shift) * a.field.bytes);
+               (n / to->second.stride) * a.field.bytes);
         // The original backing still preserves padding and unobserved fields.
         if (copyArray(st, dst, src, n, true))
           return;

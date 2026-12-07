@@ -977,9 +977,11 @@ private:
     if (!type->isStructTy() || !type->isSized())
       return std::nullopt;
     uint64_t stride = dl.getTypeAllocSize(type).getFixedValue();
-    if (stride < 2 || stride > 64 || !isPowerOf2_64(stride))
+    if (stride < 2)
       return std::nullopt;
     unsigned bits = dl.getPointerSizeInBits();
+    if (bits < 64 && stride >= (uint64_t(1) << bits))
+      return std::nullopt;
     struct Pointer {
       const Value *value;
       APInt constant;
@@ -997,7 +999,10 @@ private:
           APInt constant(bits, 0);
           if (at.depth >= 4 || dl.getIndexTypeSizeInBits(g->getType()) != bits ||
               !g->collectOffset(dl, bits, scales, constant) || at.terms + scales.size() > 4 ||
-              any_of(scales, [&](const auto &s) { return s.second.countr_zero() < Log2_64(stride); }))
+              any_of(scales, [&](const auto &s) { return isPowerOf2_64(stride)
+                  ? s.second.countr_zero() < Log2_64(stride)
+                  : !s.second.urem(APInt(bits, stride)).isZero() &&
+                    !s.second.srem(APInt(bits, stride)).isZero(); }))
             return std::nullopt;
           if (seen.insert(g).second)
             work.push_back({g, at.constant + constant, at.depth + 1,
@@ -1033,7 +1038,7 @@ private:
           return std::nullopt;
         unsigned width = dl.getTypeStoreSize(access).getFixedValue();
         uint64_t offset = at.constant.getZExtValue() % stride;
-        if (!isPowerOf2_32(width) || width > 8 || offset + width > stride)
+        if (!isPowerOf2_32(width) || width > 8 || width > stride - offset)
           return std::nullopt;
         memory::Memory::Field field{offset, width, access->isPointerTy()};
         bool present = false;
@@ -1079,8 +1084,12 @@ private:
     }
     if (!supported)
       return std::nullopt;
+    // Wrapped non-power-of-two strides can reach another column, so any
+    // column that a pointer access can reach must retain byte provenance.
+    bool wrappedPointers = !isPowerOf2_64(stride) &&
+        any_of(result.fields, [](const auto &field) { return field.pointer; });
     for (auto &field : result.fields)
-      field.pointer |= copiedPointers;
+      field.pointer |= copiedPointers || wrappedPointers;
     return result;
   }
 
@@ -1590,6 +1599,11 @@ private:
       if (!object || object->isZero())
         return false;
     }
+    if (sum.store &&
+        !mem.canSummariseFields(start, sum.stride, enc.resize(trips, mem.pointerBits(), false),
+                               sum.store->getModule()->getDataLayout().getTypeStoreSize(
+                                   sum.store->getValueOperand()->getType())))
+      return false;
     if (llvm::any_of(first, [](const Term &v) { return !v; }) ||
         llvm::any_of(last, [](const auto &v) { return !v.second; }))
       return false;
