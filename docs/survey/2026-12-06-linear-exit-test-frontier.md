@@ -74,3 +74,8 @@ github_1198 goes back to FUTURE (UNKNOWN at bound 2, as on main): it
 reached its bug only because the chain crossed the `rand() % 100` handler
 in a constant-bound inner loop, whose effect then let the pure header test
 run at the bound.
+
+On the box (`box/perf --tests --runs 3`, main b43dac5b against this branch
+merged with it), every verdict is unchanged and nothing regresses: wall time
+github_1353 0.06 → 0.05 s, 27_exStbFb 27.0 → 27.5 s (849 → 872 MB),
+32_floppy 43.4 → 43.7 s and 33_s3_srvr_blast_04 71.7 → 72.3 s.
