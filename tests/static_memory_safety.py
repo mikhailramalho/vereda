@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 binary = sys.argv[1]
-proof = "Memory safety follows from unescaped fixed stack objects"
+proof = "Memory safety follows from fixed stack or local global objects"
 
 
 def run(source, *flags, code=None, proved=False):

@@ -18,6 +18,7 @@
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
 using namespace llvm;
 
@@ -249,6 +250,90 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
       return false;
     }
   }
+  return true;
+}
+
+// Promote private, initialized scalar cells on the proof copy. The IR keeps
+// array-shaped allocas in memory to preserve memory checks for the walker.
+// Direct accesses of one type need no alias analysis: the address never
+// escapes. Require an initializing store dominating every load, so promotion
+// cannot introduce undef or poison for an uninitialized read.
+static bool promoteProofCells(Function &f) {
+  DominatorTree dt(f);
+  SmallVector<AllocaInst *, 8> cells;
+  SmallVector<CallInst *, 8> markers;
+  SmallVector<StoreInst *, 8> overwritten;
+  for (Instruction &inst : f.getEntryBlock()) {
+    auto *a = dyn_cast<AllocaInst>(&inst);
+    if (!a || !a->isStaticAlloca())
+      continue;
+    SmallVector<LoadInst *, 8> loads;
+    SmallVector<StoreInst *, 8> stores;
+    SmallVector<CallInst *, 4> inert;
+    Type *type = nullptr;
+    bool valid = true;
+    for (User *u : a->users()) {
+      Type *access = nullptr;
+      if (auto *load = dyn_cast<LoadInst>(u); load && load->getPointerOperand() == a &&
+                                               load->isSimple()) {
+        loads.push_back(load);
+        access = load->getType();
+      } else if (auto *store = dyn_cast<StoreInst>(u);
+                 store && store->getPointerOperand() == a && store->getValueOperand() != a &&
+                 store->isSimple()) {
+        stores.push_back(store);
+        continue;
+      } else if (auto *call = dyn_cast<CallInst>(u);
+                 call && call->getCalledFunction() && call->getCalledFunction()->isDeclaration() &&
+                 call->getCalledFunction()->getName() == "__vereda_uninitialised" &&
+                 call->getType()->isVoidTy() && call->arg_size() == 1 &&
+                 call->getArgOperand(0) == a && !call->hasOperandBundles()) {
+        inert.push_back(call); // The walker treats this preservation marker as a no-op.
+        continue;
+      } else {
+        valid = false;
+        break;
+      }
+      if (type && type != access) {
+        valid = false;
+        break;
+      }
+      type = access;
+    }
+    if (!valid || loads.empty())
+      continue;
+    const DataLayout &dl = f.getDataLayout();
+    StoreInst *initial = nullptr;
+    for (StoreInst *store : stores)
+      if (store->getValueOperand()->getType() == type &&
+          all_of(loads, [&](LoadInst *load) { return dt.dominates(store, load); }) &&
+          all_of(stores, [&](StoreInst *other) {
+            return other->getValueOperand()->getType() == type ||
+                   (dt.dominates(other, store) &&
+                    TypeSize::isKnownLE(dl.getTypeStoreSize(other->getValueOperand()->getType()),
+                                        dl.getTypeStoreSize(type)));
+          })) {
+        initial = store;
+        break;
+      }
+    if (!initial)
+      continue;
+    // Earlier writes at offset zero, fully overwritten by the initializer,
+    // cannot affect any load. IR's byte-sized nondet initialization is one.
+    for (StoreInst *store : stores)
+      if (store->getValueOperand()->getType() != type)
+        overwritten.push_back(store);
+    cells.push_back(a);
+    append_range(markers, inert);
+  }
+  for (StoreInst *store : overwritten)
+    store->eraseFromParent();
+  for (CallInst *marker : markers)
+    marker->eraseFromParent();
+  llvm::erase_if(cells, [](AllocaInst *a) { return !isAllocaPromotable(a); });
+  if (cells.empty())
+    return false;
+  PromoteMemToReg(cells, dt);
   return true;
 }
 
@@ -513,6 +598,31 @@ Termination termination(Function &entry) {
       return inst.getMetadata("vereda.verifier.assume") == origin;
     });
   });
+  // Mem2reg may collapse a phi of undef writes to one invariant undef.
+  // The walker instead chooses a fresh value per use. Promoting one function
+  // must not unlock a count using such a constant in another function. Check
+  // the entire reached copy before changing any cell; retain the old routes
+  // when this additional proof is unavailable.
+  bool safeToPromote = all_of(reached, [](Function *f) {
+    return all_of(instructions(*f), [](const Instruction &inst) {
+      return all_of(inst.operands(), [](const Value *operand) {
+        return !isa<Constant>(operand) || isGuaranteedNotToBeUndefOrPoison(operand);
+      });
+    });
+  });
+  bool promoted = false;
+  if (safeToPromote)
+    for (Function *f : reached)
+      promoted |= promoteProofCells(*f);
+  if (promoted) {
+    Prover raw{TargetLibraryInfoImpl(copy->getTargetTriple()), p.callbacks};
+    raw.result = p.result;
+    raw.verifierOrigin = origin;
+    raw.visit(*main);
+    Prover::note(raw.result.unbounded, raw.result.unseen);
+    if (raw.result.unbounded.empty())
+      return raw.result;
+  }
   if (!trusted)
     return counted();
   if (any_of(reached, [&](Function *f) { return !totalIntegerSSA(*f, origin); })) {
