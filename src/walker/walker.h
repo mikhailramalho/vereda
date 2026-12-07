@@ -107,8 +107,7 @@ struct Transition {
 // it, appends that to out, and goes on after the loop from the iteration's
 // exits, which over-approximate every way out of the loop. A pointer phi
 // without fixed object terms (possibly null or invalid), or a write the
-// pre-state cannot havoc, is
-// unsupported.
+// pre-state cannot havoc, is unsupported.
 llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         const Options &opts, encode::Encoder &enc, memory::Memory &mem,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out);
