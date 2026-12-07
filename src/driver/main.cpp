@@ -6,6 +6,7 @@
 #include "ir/load.h"
 #include "solver/solver.h"
 #include "util/log.h"
+#include "walker/ranking.h"
 #include "walker/walker.h"
 #include "witness/counterexample.h"
 #include "witness/witness.h"
@@ -847,6 +848,27 @@ static int run(int argc, char **argv) {
       outs() << "\nSCEV bounds every loop and no function recurses\n\n";
       successful();
       return finish(0);
+    }
+    // A ranking is checked separately from BMC; its arbitrary iteration
+    // checks are proof obligations, never safety counterexamples.
+    {
+      auto created = vereda::solver::create(solverKind, true);
+      if (!created)
+        return finish(unknown(toString(created.takeError())));
+      BMCState rank(std::move(*created), *fn);
+      vereda::walker::Options options;
+      bool proven = vereda::walker::ranking(*fn, options, *rank.encoder, *rank.memory,
+          [&](vereda::encode::Term bad) {
+            return vereda::encode::checked(*rank.solver,
+                rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)})) ==
+                   camada::CheckResult::UNSAT;
+          });
+      if (proven) {
+        results();
+        outs() << "\nA linear ranking bounds every continuing iteration\n\n";
+        successful();
+        return finish(0);
+      }
     }
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
