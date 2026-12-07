@@ -2007,8 +2007,10 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
       cells.push_back(c);
     }
     State::Cell missingCell;
+    // An arm without the cell reads the shared arrays; base may hold the
+    // cell itself, so readByte would give base's byte.
     if (hasMissing)
-      missingCell = readByte(base, ptr(k));
+      missingCell = readArrays(base, ptr(k));
     checkedData.clear();
     bool anyArith = false, keep = true;
     auto checkCell = [&](const Term &d) {

@@ -62,15 +62,15 @@ int main() {
     sameArms.emplace_back(guards[i], t.bv(42, 8));
   assert(t.choose(sameArms) == t.bv(42, 8));
 
-  // Memory::merge over 8 states writing a shared scalar byte (one arm leaves
-  // it unwritten, reading the shared initial array).
+  // Memory::merge over 8 states writing a shared scalar byte. Arm 6 leaves it
+  // unwritten and must read the shared initial array, not arm 0's byte.
   State base = mem.initial();
   Term obj = mem.allocate(t.bv(4, 64), 1, t.boolean(true));
   llvm::LLVMContext ctx;
   llvm::Type *i8Ty = llvm::Type::getInt8Ty(ctx);
   std::vector<State> states(8, base);
   for (unsigned i = 0; i < 8; ++i)
-    if (i != 0)
+    if (i != 6)
       mem.store(states[i], obj, t.bv(vals[i], 8), i8Ty);
 
   llvm::SmallVector<std::pair<Term, const State *>, 8> memArms;
@@ -83,8 +83,8 @@ int main() {
   State mergedSt = mem.merge(memArms);
   Term mVal = mem.load(mergedSt, obj, i8Ty);
   Term pVal = mem.load(pairSt, obj, i8Ty);
-  // 4 distinct values (initial byte, 10, 20, 30) -> 3 ites instead of 7.
-  assert(countIte(t, mVal) == 3);
+  // 3 distinct values (10, 20, initial byte) -> 2 ites instead of 7.
+  assert(countIte(t, mVal) == 2);
   assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(mVal), t.solverTerm(pVal)))}) ==
          camada::CheckResult::UNSAT);
 
