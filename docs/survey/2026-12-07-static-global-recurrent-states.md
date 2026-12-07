@@ -12,4 +12,4 @@ Against #1041 on all 2,635 termination tasks (their own data models, unwind 8, 1
 
 Persistent stack arrays (initialization and lifetime audits), pre-loop heap allocations without frees or reallocation, and dynamic addresses with complete root sets are left for later. Calls, nested loops and lasso witnesses remain outside this deliverable.
 
-Follow-up issues: #TBD-stack-arrays, #TBD-heap, #TBD-dynamic-addresses
+Follow-up issues: #1082 (persistent stack arrays), #1083 (pre-loop heap objects), #1084 (dynamic addresses).
