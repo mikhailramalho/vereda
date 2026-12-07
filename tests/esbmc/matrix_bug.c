@@ -34,8 +34,5 @@ int main()
 }
 
 // Imported from ESBMC regression/esbmc/matrix_bug
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

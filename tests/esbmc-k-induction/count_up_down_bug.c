@@ -15,8 +15,5 @@ int main()
 //  assert(x==0);
 }
 // Imported from ESBMC regression/k-induction/count_up_down_bug
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

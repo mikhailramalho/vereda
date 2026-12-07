@@ -44,6 +44,7 @@ add_library(libvereda STATIC
   src/encode/terms.cpp
   src/memory/memory.cpp
   src/memory/table.cpp
+  src/walker/ranking.cpp
   src/walker/walker.cpp
   src/solver/solver.cpp
   src/witness/counterexample.cpp

@@ -36,7 +36,7 @@ int main()
 }
 // Imported from ESBMC regression/loop-invariants/multi_loop_frame_rule_pass
 // Needs: __ESBMC_loop_assigns, __ESBMC_loop_invariant
-// Needs: --loop-invariant-check --loop-frame-rule --k-induction
+// Needs: --loop-invariant-check --loop-frame-rule
 // RUN: --loop-invariant-check --loop-frame-rule --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

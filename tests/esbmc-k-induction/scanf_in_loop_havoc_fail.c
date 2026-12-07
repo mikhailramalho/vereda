@@ -18,7 +18,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/scanf_in_loop_havoc_fail
-// Needs: --k-induction --max-inductive-step 3
+// Needs: --max-inductive-step 3
 // RUN: --k-induction --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

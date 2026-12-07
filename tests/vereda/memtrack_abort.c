@@ -1,8 +1,7 @@
 // RUN: --property-file %S/properties/valid-memsafety.prp
-// EXPECT: ^TRUE$
-// valid-memtrack is not checked where abort ends the run, as ESBMC's
-// SV-COMP wrapper passes --no-abnormal-memory-leak (#754): the object f
-// loses gives no violation.
+// EXPECT: ^FALSE_MEMTRACK$
+// Losing the allocation at f's normal return already violates memtrack.
+// A later abnormal termination cannot undo that earlier violation (#853).
 #include <stdlib.h>
 void f(void) {
   int *p = malloc(sizeof(int));

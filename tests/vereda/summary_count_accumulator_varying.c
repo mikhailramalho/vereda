@@ -1,7 +1,9 @@
-// An increment that depends on the outer index is not invariant: fall back.
-// RUN: --unwind 2
-// EXPECT: unwinding assertion loop
-// EXPECT: ^VERIFICATION FAILED$
+// An affine outer-varying delta composes into a quadratic recurrence.
+// RUN: -m32 --unwind 2
+// RUN: -m64 --unwind 2
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: unwinding assertion loop
+// EXPECT-NOT: Unwinding loop
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 extern void __VERIFIER_assert(int);

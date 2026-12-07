@@ -1,3 +1,5 @@
+// Tail-call elimination makes the unbounded recursion an infinite loop.
+// With no failing source property, reachability verification succeeds.
 // Documents the interaction with the incremental strategy: under
 // --incremental-bmc the recursion-unwinding counterexample is not produced the
 // same way as plain --unwind BMC, so no CWE-674 line is emitted. This pins the
@@ -15,8 +17,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/cwe_uncontrolled_recursion_incremental
 // RUN: --incremental-bmc
-// EXPECT: ^VERIFICATION UNKNOWN$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?![\s\S]*CWE-674)[\s\S]*\Z
-// Vereda: unmet EXPECT: ^VERIFICATION UNKNOWN$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
