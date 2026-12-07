@@ -291,6 +291,8 @@ public:
 
   void advance(Function &f, unsigned bound) {
     opts.unwind = bound;
+    if (opts.induction)
+      opts.induction = bound;
     truncatedInner = false;
     if (!stopped) {
       entry(f);
@@ -1395,22 +1397,29 @@ private:
     done.insert(&f);
   }
 
-  void induct(Frame &frame, FunctionInfo &fi, Loop *l) {
+  void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
     if (in == frame.arrivals.end() || in->second.empty())
       return;
-    auto arrivals = std::move(in->second);
-    frame.arrivals.erase(in);
-    Term guard = anyGuard(arrivals);
-    memory::State st = merged(arrivals, guard);
-    mem.setContext(guard);
-    auto pre = anyIteration(fi, l, st, guard);
-    frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
+    if (!start) {
+      auto arrivals = std::move(in->second);
+      frame.arrivals.erase(in);
+      Term guard = anyGuard(arrivals);
+      memory::State st = merged(arrivals, guard);
+      mem.setContext(guard);
+      auto pre = anyIteration(fi, l, st, guard);
+      frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
+    }
     Transition iteration;
     // Also disables optimisations that assume an iteration starts at entry.
     iterating = &iteration;
-    for (unsigned i = 0; i <= opts.induction; ++i) {
+    for (unsigned i = start; i <= opts.induction; ++i) {
+      // Retain the hypotheses and havoc, but replay this checked iteration as
+      // a hypothesis at the next bound. The ordinary checkpoint machinery
+      // restores its checks, bindings, memory and trace before that replay.
+      if (i == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
+        checkpoint(frame, l, i);
       assumingIteration = i < opts.induction;
       assumedViolations = t.boolean(false);
       size_t depth = callStack.size();
@@ -1439,7 +1448,7 @@ private:
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (opts.induction && header->getParent() == inductionEntry) {
-      induct(frame, fi, l);
+      induct(frame, fi, l, start);
       return;
     }
     if (header == iterated) {
