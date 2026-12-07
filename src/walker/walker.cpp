@@ -3,6 +3,7 @@
 
 #include "analysis/loops.h"
 #include "analysis/writes.h"
+#include "ir/recurrent.h"
 #include "ir/debug.h"
 #include "ir/sanitizer.h"
 #include "ir/source.h"
@@ -102,6 +103,7 @@ struct RecurrentState {
   unsigned lastVisit = UINT_MAX;
   Term saved;
   SmallVector<Term, 2> phis;
+  SmallVector<Term, 8> memory;
 };
 
 struct Frame {
@@ -1338,8 +1340,9 @@ private:
   }
 
   // This recurrent-state proof admits only a closed, total integer
-  // transition system in the entry activation. No memory, calls with hidden
-  // state, partial arithmetic, nested loops or arbitrary LLVM assumptions.
+  // transition system in the entry activation, with closed static globals.
+  // No calls with hidden state, partial arithmetic, nested loops or arbitrary
+  // LLVM assumptions.
   // Auditing the prefix too is essential: an overapproximated reachable
   // state would not establish an actual infinite execution.
   bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
@@ -1348,14 +1351,40 @@ private:
         !f.arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
         !l->getSubLoops().empty())
       return false;
+    const DataLayout &dl = f.getParent()->getDataLayout();
     for (Instruction &inst : instructions(f)) {
       for (Value *v : inst.operands())
         if (isa<UndefValue, PoisonValue>(v) ||
-            (isa<Constant>(v) && !isa<ConstantInt, Function>(v)))
+            (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
+             !ir::recurrentGlobal(v, dl)))
           return false;
-      if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
+      if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
+          !isa<GetElementPtrInst>(inst))
         return false;
       switch (inst.getOpcode()) {
+      case Instruction::Load: {
+        auto &ld = cast<LoadInst>(inst);
+        if (!ld.isSimple() ||
+            !ir::recurrentGlobal(ld.getPointerOperand(), dl,
+                                 dl.getTypeStoreSize(ld.getType()),
+                                 ld.getAlign().value()))
+          return false;
+        break;
+      }
+      case Instruction::Store: {
+        auto &st = cast<StoreInst>(inst);
+        if (!st.isSimple() || !st.getValueOperand()->getType()->isIntegerTy() ||
+            !ir::recurrentGlobal(
+                st.getPointerOperand(), dl,
+                dl.getTypeStoreSize(st.getValueOperand()->getType()),
+                st.getAlign().value()))
+          return false;
+        break;
+      }
+      case Instruction::GetElementPtr:
+        if (!ir::recurrentGlobal(&inst, dl))
+          return false;
+        break;
       case Instruction::ICmp:
         if (!inst.getOperand(0)->getType()->isIntegerTy())
           return false;
@@ -1365,7 +1394,8 @@ private:
       case Instruction::AShr: {
         // A constant in-range count makes an unflagged shift total.
         auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
-        if (!amount || amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
+        if (!amount ||
+            amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
           return false;
         break;
       }
@@ -1427,19 +1457,57 @@ private:
       if (state.phis.size() < p)
         state.phis.push_back(t.bv(0, phi.getType()->getIntegerBitWidth()));
     }
+    // Snapshot every referenced global, including read-only dependencies, not
+    // merely the write set. The audit admits no other surviving memory root.
+    memory::State snapshot = merged(arrivals, reached);
+    SmallVector<Term, 8> bytes;
+    SmallPtrSet<const GlobalVariable *, 8> seen;
+    Function &f = *l->getHeader()->getParent();
+    const DataLayout &dl = f.getParent()->getDataLayout();
+    for (Instruction &inst : instructions(f)) {
+      Value *address = nullptr;
+      if (auto *ld = dyn_cast<LoadInst>(&inst))
+        address = ld->getPointerOperand();
+      if (auto *st = dyn_cast<StoreInst>(&inst))
+        address = st->getPointerOperand();
+      const GlobalVariable *g =
+          address ? ir::recurrentGlobal(address, dl) : nullptr;
+      if (!g || !seen.insert(g).second)
+        continue;
+      Term pointer = mem.global(g);
+      uint64_t size = dl.getTypeAllocSize(g->getValueType());
+      for (uint64_t i = 0; i < size; ++i)
+        bytes.push_back(
+            mem.load(snapshot, mem.advance(pointer, t.bv(i, mem.pointerBits())),
+                     Type::getInt8Ty(f.getContext())));
+      if (opts.uninitCheck)
+        for (Term bit : mem.initBytes(snapshot, pointer, size))
+          bytes.push_back(bit);
+      // Global objects exist for the entire execution. No admitted operation
+      // changes their lifetime; include the tracked dead bit as well.
+      bytes.push_back(t.select(snapshot.dead, mem.object(pointer)));
+    }
+    if (state.memory.empty())
+      state.memory = bytes;
+    assert(state.memory.size() == bytes.size());
     Term repeats = t.land(reached, state.saved);
     for (unsigned i = 0; i < phis.size(); ++i)
       repeats = t.land(repeats, t.eq(phis[i], state.phis[i]));
+    for (unsigned i = 0; i < bytes.size(); ++i)
+      repeats = t.land(repeats, t.eq(bytes[i], state.memory[i]));
     // The saved state belongs to a strictly earlier visit. Independent
     // nondet calls are existential choices: repeat the finite sequence of
     // choices on this cycle forever. No fairness restriction is assumed.
     static const char recurrentClaim = 0;
     claim(checks::Property::NonTermination, loopLocation(l),
           "repeated loop-header state", "", 0, repeats, {l, &recurrentClaim});
-    Term save = t.land(t.land(reached, t.lnot(state.saved)),
-                       enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
+    Term save = t.land(
+        t.land(reached, t.lnot(state.saved)),
+        enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
     for (unsigned i = 0; i < phis.size(); ++i)
       state.phis[i] = t.ite(save, phis[i], state.phis[i]);
+    for (unsigned i = 0; i < bytes.size(); ++i)
+      state.memory[i] = t.ite(save, bytes[i], state.memory[i]);
     state.saved = t.lor(state.saved, save);
   }
 
@@ -2151,7 +2219,7 @@ private:
     return t.ite(t.past(anyGuard(arrivals.drop_front(mid)), guard), high, low);
   }
 
-  memory::State merged(const SmallVectorImpl<Arrival> &arrivals, const Term &guard) {
+  memory::State merged(ArrayRef<Arrival> arrivals, const Term &guard) {
     SmallVector<std::pair<Term, const memory::State *>, 8> arms;
     arms.reserve(arrivals.size());
     for (const Arrival &a : arrivals)
