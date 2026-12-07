@@ -1919,6 +1919,143 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   return r;
 }
 
+State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
+  assert(!arms.empty());
+  if (arms.size() == 1)
+    return *arms[0].second;
+  auto fallbackPairwise = [&]() -> State {
+    State st = *arms[0].second;
+    for (size_t i = 1; i < arms.size(); ++i)
+      st = ite(arms[i].first, *arms[i].second, st);
+    return st;
+  };
+  if (arms.size() == 2)
+    return ite(arms[1].first, *arms[1].second, *arms[0].second);
+
+  // Only group multi-way joins when all arms share the same backing arrays:
+  // scalar state-machine joins stay in known with one shared array fallback,
+  // while array-modifying joins keep pairwise ite's array structure.
+  const State &base = *arms[0].second;
+  for (size_t i = 1; i < arms.size(); ++i) {
+    const State &s = *arms[i].second;
+    if (s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
+        !s.separate.same(base.separate))
+      return fallbackPairwise();
+  }
+  if (trackInit)
+    return fallbackPairwise();
+
+  bool allSameKnown = true;
+  for (size_t i = 1; i < arms.size(); ++i)
+    if (!arms[i].second->known.same(base.known)) {
+      allSameKnown = false;
+      break;
+    }
+  if (allSameKnown)
+    return base;
+
+  llvm::DenseMap<uint64_t, size_t> differ;
+  llvm::DenseSet<Key> seenKeys;
+  std::vector<Key> diffKeys;
+  for (size_t i = 1; i < arms.size(); ++i) {
+    if (arms[i].second->known.same(base.known))
+      continue;
+    CellMap::diff(base.known, arms[i].second->known,
+                  [&](Key k, const State::Cell *, const State::Cell *) {
+                    if (seenKeys.insert(k).second) {
+                      if (++differ[k.first] == MaxChoices + 1)
+                        return;
+                      diffKeys.push_back(k);
+                    }
+                  });
+  }
+  for (const auto &[obj, count] : differ)
+    if (count > MaxChoices)
+      return fallbackPairwise();
+  llvm::sort(diffKeys);
+
+  struct KeyCells {
+    Key key;
+    std::vector<const State::Cell *> cells;
+    State::Cell missingCell;
+    bool hasMissing = false;
+  };
+  std::vector<KeyCells> saved;
+  saved.reserve(diffKeys.size());
+  llvm::SmallDenseSet<const void *, 8> checkedData;
+  std::optional<bool> condsStride;
+  auto allCondsStride = [&]() {
+    if (condsStride)
+      return *condsStride;
+    bool ok = true;
+    for (size_t i = 1; i < arms.size(); ++i)
+      if (!t.guardStrides(arms[i].first, true)) {
+        ok = false;
+        break;
+      }
+    condsStride = ok;
+    return ok;
+  };
+  for (Key k : diffKeys) {
+    std::vector<const State::Cell *> cells;
+    cells.reserve(arms.size());
+    bool hasMissing = false;
+    for (const auto &[cond, st] : arms) {
+      const State::Cell *c = st->known.find(k);
+      if (!c)
+        hasMissing = true;
+      cells.push_back(c);
+    }
+    State::Cell missingCell;
+    // An arm without the cell reads the shared arrays; base may hold the
+    // cell itself, so readByte would give base's byte.
+    if (hasMissing)
+      missingCell = readArrays(base, ptr(k));
+    checkedData.clear();
+    bool anyArith = false, keep = true;
+    auto checkCell = [&](const Term &d) {
+      if (!checkedData.insert(d.id()).second)
+        return;
+      bool arith = false;
+      bool stride = t.guardStrides(d, false, &arith);
+      if (arith && !stride)
+        keep = false;
+      anyArith |= arith;
+    };
+    for (const State::Cell *c : cells) {
+      if (c) {
+        checkCell(c->data);
+        if (!keep)
+          break;
+      }
+    }
+    if (keep && hasMissing)
+      checkCell(missingCell.data);
+    if (keep && checkedData.size() > 1 && anyArith && !allCondsStride())
+      keep = false;
+    if (!keep)
+      return fallbackPairwise();
+    saved.push_back({k, std::move(cells), missingCell, hasMissing});
+  }
+
+  State r = base;
+  llvm::SmallVector<std::pair<Term, Term>, 8> dArms, pArms;
+  dArms.reserve(arms.size());
+  pArms.reserve(arms.size());
+  for (const KeyCells &kc : saved) {
+    dArms.clear();
+    pArms.clear();
+    for (size_t i = 0; i < arms.size(); ++i) {
+      const State::Cell &cell = kc.cells[i] ? *kc.cells[i] : kc.missingCell;
+      dArms.emplace_back(arms[i].first, cell.data);
+      pArms.emplace_back(arms[i].first, cell.prov);
+    }
+    r.known.set(kc.key, {t.choose(dArms), t.choose(pArms)});
+  }
+  trimKnown(r);
+  return r;
+}
+
 // Once per term: the choices of a pointer's joins share their sides. A
 // worklist, as isNullMemo: the choices can chain once per loop iteration,
 // too deep to recurse through (#852). A choice is visited first to pick the
