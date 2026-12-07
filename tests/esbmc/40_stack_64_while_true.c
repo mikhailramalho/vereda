@@ -8,7 +8,7 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/40_stack_64_while_true
-// Needs: --k-induction --stack-limit 16
+// Needs: --stack-limit 16
 // RUN: -m64 --k-induction --stack-limit 16
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

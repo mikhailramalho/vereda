@@ -12,9 +12,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/kinduction_overflow_check_proof
-// Needs: --k-induction
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --k-induction --max-k-step 6
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^Solution found by the inductive step
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

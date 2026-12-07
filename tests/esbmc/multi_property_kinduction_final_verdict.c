@@ -13,9 +13,6 @@ int main()
   }
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_final_verdict
-// Needs: --k-induction
 // RUN: --k-induction --multi-property --max-k-step 6
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \A(?![\s\S]*Unable to prove or falsify the program)[\s\S]*\Z
-// Vereda: verdict none

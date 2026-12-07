@@ -216,6 +216,15 @@ public:
   }
 
   void entry(Function &f) {
+    if (opts.induction) {
+      inductionEntry = &f;
+      auto &li = info(f).li;
+      if (li.empty() || std::next(li.begin()) != li.end() ||
+          !(*li.begin())->getSubLoops().empty() || threads)
+        throw Unsupported("k-induction needs one unnested loop in the entry function");
+      DenseSet<const Function *> active, done;
+      inductionCalls(f, active, done, false);
+    }
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str()));
     Module &m = *f.getParent();
@@ -1327,8 +1336,109 @@ private:
     return nullptr;
   }
 
+  // A first, deliberately restricted induction domain. Lifetime/provenance
+  // changes need a richer pre-state than anyIteration currently constructs.
+  void inductionCalls(Function &f, DenseSet<const Function *> &active,
+                      DenseSet<const Function *> &done, bool body) {
+    if (active.contains(&f))
+      throw Unsupported("k-induction through recursion");
+    if (!body && done.contains(&f))
+      return;
+    active.insert(&f);
+    if (&f != inductionEntry && !info(f).li.empty())
+      throw Unsupported("k-induction with loops in callees");
+    for (Instruction &i : instructions(f)) {
+      bool inside = body || info(f).li.getLoopFor(i.getParent());
+      if (inside && isa<AllocaInst>(i))
+        throw Unsupported("k-induction with allocation in the loop or its calls");
+      auto *c = dyn_cast<CallBase>(&i);
+      if (!c)
+        continue;
+      Function *callee = dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts());
+      if (!callee)
+        throw Unsupported("k-induction with an indirect call");
+      StringRef n = callee->getName();
+      if (inside) {
+        if (n.starts_with("llvm.lifetime") || n.starts_with("llvm.stacksave") ||
+            n.starts_with("llvm.stackrestore"))
+          throw Unsupported("k-induction with a lifetime-changing intrinsic");
+        for (unsigned arg = 0; arg < c->arg_size(); ++arg)
+          if (c->paramHasAttr(arg, Attribute::ByVal) ||
+              c->paramHasAttr(arg, Attribute::InAlloca) ||
+              c->paramHasAttr(arg, Attribute::Preallocated))
+            throw Unsupported("k-induction with an implicit argument allocation");
+      }
+      if ((n == "reach_error" && opts.property == Property::UnreachCall) ||
+          (callee->isDeclaration() &&
+           (n == "reach_error" || n == "__VERIFIER_assert" || n == "__VERIFIER_error" ||
+            n == "__VERIFIER_assume" || n.starts_with("__VERIFIER_nondet_") ||
+            n == "abort" || n == "exit" || n == "_Exit" || n == "__assert_fail" ||
+            (n == "assert" && c->arg_size() == 1))))
+        continue;
+      if (callee->isIntrinsic()) {
+        if (inside && !(c->doesNotAccessMemory() || isa<DbgInfoIntrinsic>(c) ||
+                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume))
+          throw Unsupported("k-induction with a lifetime-changing intrinsic");
+        continue;
+      }
+      if (callee->isDeclaration()) {
+        if (inside)
+          throw Unsupported("k-induction with an external call in the loop");
+        continue;
+      }
+      inductionCalls(*callee, active, done, inside);
+    }
+    active.erase(&f);
+    done.insert(&f);
+  }
+
+  void induct(Frame &frame, FunctionInfo &fi, Loop *l) {
+    BasicBlock *header = l->getHeader();
+    auto in = frame.arrivals.find(header);
+    if (in == frame.arrivals.end() || in->second.empty())
+      return;
+    auto arrivals = std::move(in->second);
+    frame.arrivals.erase(in);
+    Term guard = anyGuard(arrivals);
+    memory::State st = merged(arrivals, guard);
+    mem.setContext(guard);
+    auto pre = anyIteration(fi, l, st, guard);
+    frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
+    Transition iteration;
+    // Also disables optimisations that assume an iteration starts at entry.
+    iterating = &iteration;
+    for (unsigned i = 0; i <= opts.induction; ++i) {
+      assumingIteration = i < opts.induction;
+      assumedViolations = t.boolean(false);
+      size_t depth = callStack.size();
+      region(frame, fi, l);
+      drive(frame, l, depth);
+      // Walk exits now, including assertion-failure blocks outside LoopInfo
+      // and code after the loop. Their checks belong to this iteration too.
+      // Keep the back edge aside while walking the function's suffix.
+      SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
+      frame.arrivals.erase(header);
+      region(frame, fi, nullptr, header);
+      drive(frame, nullptr, depth);
+      if (assumingIteration)
+        for (Arrival &a : back)
+          a.guard = t.land(a.guard, t.lnot(assumedViolations));
+      // No outer unwinding obligation: the final back edge ends the step.
+      // Cuts in calls remain ordinary checks, even in assumed iterations.
+      if (i == opts.induction || back.empty())
+        break;
+      frame.arrivals[header] = std::move(back);
+    }
+    assumingIteration = false;
+    iterating = nullptr;
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
+    if (opts.induction && header->getParent() == inductionEntry) {
+      induct(frame, fi, l);
+      return;
+    }
     if (header == iterated) {
       transition(frame, fi, l);
       return;
@@ -4272,6 +4382,11 @@ private:
               viaReachError ? "reach_error" : "", {}, false, it->second);
     if (iterating)
       iterating->checks.push_back({it->second, violated});
+    if (assumingIteration && property != checks::Property::Unwinding &&
+        property != checks::Property::Recursion) {
+      assumedViolations = t.lor(assumedViolations, violated);
+      violated = t.boolean(false);
+    }
     if (!inserted) {
       checks[it->second].violated = t.lor(checks[it->second].violated, violated);
       return;
@@ -5138,6 +5253,9 @@ private:
   const BasicBlock *iterated = nullptr;
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
+  const Function *inductionEntry = nullptr;
+  bool assumingIteration = false;
+  Term assumedViolations;
   // What a call without a body may write besides its arguments' objects:
   // errno, and the writable globals the program declares without defining,
   // except the models' stdin, stdout and stderr objects, whose contents no

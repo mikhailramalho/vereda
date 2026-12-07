@@ -13,7 +13,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_fail_fast
-// Needs: --k-induction --multi-fail-fast 1
+// Needs: --multi-fail-fast 1
 // RUN: --k-induction --multi-property --multi-fail-fast 1 --max-k-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
