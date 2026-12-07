@@ -1793,6 +1793,51 @@ Ref Terms::ite(const Ref &c0, const Ref &a0, const Ref &b0) {
   }
 }
 
+Ref Terms::choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms) {
+  assert(!arms.empty());
+  if (arms.size() == 1)
+    return arms[0].second;
+  if (arms.size() == 2)
+    return ite(arms[1].first, arms[1].second, arms[0].second);
+  const Ref &first = arms[0].second;
+  bool allSame = true;
+  for (size_t i = 1; i < arms.size(); ++i)
+    if (arms[i].second != first) {
+      allSame = false;
+      break;
+    }
+  if (allSame)
+    return first;
+
+  struct Group {
+    Ref value;
+    llvm::SmallVector<Ref, 4> conds;
+  };
+  llvm::SmallVector<Group, 8> groups;
+  llvm::SmallDenseMap<const void *, unsigned, 16> index;
+  for (const auto &[cond, val] : arms) {
+    auto [it, inserted] = index.try_emplace(val.id(), groups.size());
+    if (inserted)
+      groups.push_back({val, {cond}});
+    else
+      groups[it->second].conds.push_back(cond);
+  }
+  unsigned best = 0;
+  for (unsigned g = 1; g < groups.size(); ++g)
+    if (groups[g].conds.size() > groups[best].conds.size())
+      best = g;
+  Ref r = groups[best].value;
+  for (unsigned g = 0; g < groups.size(); ++g) {
+    if (g == best)
+      continue;
+    Ref cond = groups[g].conds[0];
+    for (size_t k = 1; k < groups[g].conds.size(); ++k)
+      cond = lor(cond, groups[g].conds[k]);
+    r = ite(cond, groups[g].value, r);
+  }
+  return r;
+}
+
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))

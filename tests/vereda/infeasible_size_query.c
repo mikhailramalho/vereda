@@ -1,7 +1,3 @@
-// RUN: --unwind 3
-// RUN: --unwind 3 -DOP=1
-// RUN: --unwind 3 -DOP=2
-// RUN: --unwind 3 -DOP=3
 // RUN: --unwind 3 -DOP=4 --force-malloc-success
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: Unwinding loop
@@ -23,7 +19,9 @@ int main(void) {
   __VERIFIER_assert(0);
 #endif
   // A square cannot be 3 modulo 256. The solver must discover that the
-  // path is impossible when resolving the symbolic memory length.
+  // path is impossible when resolving the symbolic memory length, which
+  // it asks only where the write needs a constant one (scanf's %s into a
+  // heap object here; infeasible_size_symbolic.c has the others).
 #ifdef ZERO_LENGTH
   if (x == 0) {
 #else

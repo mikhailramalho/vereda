@@ -1,5 +1,5 @@
-// RUN: --unwind 3 --multi-property -DEARLIER_FAILURE
-// RUN: --unwind 3 --multi-property -DSIBLING_FAILURE
+// RUN: --unwind 3 --multi-property -DEARLIER_FAILURE -DOP=4 --force-malloc-success
+// RUN: --unwind 3 --multi-property -DSIBLING_FAILURE -DOP=4 --force-malloc-success
 // RUN: --unwind 3 -DZERO_LENGTH
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: Unwinding loop

@@ -196,6 +196,9 @@ public:
 
   State initial(); // nondet contents
   State ite(encode::Term c, const State &a, const State &b);
+  // Multi-way merge of pairwise mutually exclusive (guard, state) arms whose
+  // disjunction holds; groups matching cell and array values with Terms::choose.
+  State merge(llvm::ArrayRef<std::pair<encode::Term, const State *>> arms);
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
@@ -230,6 +233,10 @@ public:
   // one of those objects has elements or fields, the bytes go one at a time
   // again up to a bound of at most MaxBytes, and without one it is
   // unsupported.
+  // Whether the symbolic write has a byte or lambda encoding for these objects.
+  // A source selects copy; without one this covers fill and havoc.
+  bool supportsSymbolicWrite(encode::Term dst, std::optional<uint64_t> bound,
+                             encode::Term src = {});
   void set(State &st, encode::Term p, encode::Term byte, encode::Term len,
            std::optional<uint64_t> bound);
   void copy(State &st, encode::Term dst, encode::Term src, encode::Term len,

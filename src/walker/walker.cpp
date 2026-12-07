@@ -2027,10 +2027,11 @@ private:
   }
 
   memory::State merged(const SmallVectorImpl<Arrival> &arrivals, const Term &guard) {
-    memory::State st = arrivals[0].mem;
-    for (unsigned i = 1; i < arrivals.size(); ++i)
-      st = mem.ite(t.past(arrivals[i].guard, guard), arrivals[i].mem, st);
-    return st;
+    SmallVector<std::pair<Term, const memory::State *>, 8> arms;
+    arms.reserve(arrivals.size());
+    for (const Arrival &a : arrivals)
+      arms.emplace_back(t.past(a.guard, guard), &a.mem);
+    return mem.merge(arms);
   }
 
   // Allocation-failure exits collect one state per loop iteration. These
@@ -2756,6 +2757,13 @@ private:
                     checks::Property::ArrayBounds);
       }
       std::optional<uint64_t> n = single(len, guard);
+      std::optional<uint64_t> bound;
+      if (!n || (input && *n > memory::Memory::MaxBytes)) {
+        Term extent = enc.resize(len, mem.pointerBits(), false);
+        bound = rangeBound(extent, guard, {p});
+        if (!n && !mem.supportsSymbolicWrite(p, bound))
+          n = single(len, guard, true);
+      }
       if (t.isFalse(guard))
         return guard;
       if (n && (!input || *n <= memory::Memory::MaxBytes)) {
@@ -2766,7 +2774,7 @@ private:
         len = enc.resize(len, mem.pointerBits(), false);
         if (!input)
           writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), p);
-        mem.havoc(st, p, len, rangeBound(len, guard, {p}));
+        mem.havoc(st, p, len, bound);
       }
       return guard;
     }
@@ -3303,7 +3311,8 @@ private:
 
   // The variadic arguments of scanf, fscanf and sscanf for a constant format
   // f (C17 7.21.6.2): each conversion writes the bytes its type takes, a
-  // string up to its width or the end of the object, an unknown conversion
+  // bounded string through its symbolic terminator, an unbounded string
+  // through the end of the object, an unknown conversion
   // the whole object, and the result r says how many were assigned: the
   // first r, or none for EOF. Each write is checked as a store of its size,
   // of a byte for a string of no width or an unknown conversion. A %n is
@@ -3340,14 +3349,36 @@ private:
         n = ptr;
       else if (cv.conv == 'c')
         n = (cv.width ? cv.width : 1) * wide;
-      else if ((cv.conv == 's' || cv.conv == '[') && cv.width) // the characters and a null
-        n = (cv.width + 1) * wide;
       Term p = enc.value(a);
+      if (!cv.alloc && (cv.conv == 's' || cv.conv == '[') && cv.width) {
+        // A successful string conversion assigns a nonempty prefix and a
+        // terminator, leaving the rest of the destination unchanged (C17
+        // 7.21.6.2p12). The count is independent for each conversion; done
+        // still guards every effect, including EOF and partial assignment.
+        unsigned w = mem.pointerBits();
+        if (cv.width >= (w == 32 ? UINT32_MAX : UINT64_MAX) / wide)
+          throw Unsupported("scanf string width exceeds the address space");
+        Term count = enc.fresh(IntegerType::get(c.getContext(), w), tag + "_length");
+        Term range = t.land(t.uge(count, t.bv(1, w)), t.ule(count, t.bv(cv.width, w)));
+        guard = t.land(guard, t.lor(t.lnot(done), range));
+        Term bytes = t.mul(count, t.bv(wide, w));
+        Term touched = t.land(guard, done);
+        storeChecks(c, touched, p, 1, st);
+        lengthCheck(c, touched, t.add(bytes, t.bv(wide, w)), {p},
+                    "dereference failure: array bounds violated by scanf length",
+                    checks::Property::ArrayBounds);
+        memory::State written = st;
+        mem.havoc(written, p, bytes, cv.width * wide);
+        Type *ch = IntegerType::get(c.getContext(), 8 * wide);
+        mem.store(written, mem.advance(p, bytes), t.bv(0, 8 * wide), ch);
+        st = mem.ite(done, written, st);
+        continue;
+      }
       // A string of no width, or an unknown conversion, writes at least a
       // byte, the string's null.
       storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
       if (!n && (cv.conv == 's' || cv.conv == '['))
-        n = single(t.sub(mem.size(mem.object(p)), mem.offset(p)), guard);
+        n = single(t.sub(mem.size(mem.object(p)), mem.offset(p)), guard, true);
       if (t.isFalse(guard))
         return guard;
       memory::State written = st;
@@ -3469,11 +3500,20 @@ private:
     Term after = t.boolean(false), result;
     for (const Return &r : frame.returns)
       after = t.lor(after, r.guard);
-    for (unsigned i = 0; i < frame.returns.size(); ++i) {
-      const Return &r = frame.returns[i];
-      Term cond = t.past(r.guard, after);
-      result = result ? t.ite(cond, r.value, result) : r.value;
-      st = i ? mem.ite(cond, r.mem, st) : r.mem;
+    if (!frame.returns.empty()) {
+      SmallVector<std::pair<Term, const memory::State *>, 8> memArms;
+      SmallVector<std::pair<Term, Term>, 8> valArms;
+      memArms.reserve(frame.returns.size());
+      valArms.reserve(frame.returns.size());
+      for (const Return &r : frame.returns) {
+        Term cond = t.past(r.guard, after);
+        memArms.emplace_back(cond, &r.mem);
+        if (r.value)
+          valArms.emplace_back(cond, r.value);
+      }
+      if (!valArms.empty())
+        result = t.choose(valArms);
+      st = mem.merge(memArms);
     }
     if (context.bindingsMark)
       enc.restoreBindings(*context.bindingsMark);
@@ -3968,12 +4008,14 @@ private:
     checks.push_back({property, loc, std::move(comment), std::move(expr), index, violated});
   }
 
-  // The one value v takes where guard holds (0 if it holds nowhere), which
-  // the solver checks unless folding terms as they are built, the path's
-  // bounds or a guard already found infeasible settle it. None when v may
-  // take several. A uniqueness proof also holds on an infeasible path,
-  // so that case checks feasibility before returning the candidate.
-  std::optional<uint64_t> single(Term v, Term &guard) {
+  // The one value v takes where guard holds (0 if it holds nowhere), when
+  // folding, the path's bounds or a guard already found infeasible settle
+  // it. With ask, the solver checks it otherwise; callers ask only where a
+  // symbolic v has no encoding, since on large paths the query can cost
+  // more than the whole solve (#949). None when v may take several. A
+  // uniqueness proof also holds on an infeasible path, so that case checks
+  // feasibility before returning the candidate.
+  std::optional<uint64_t> single(Term v, Term &guard, bool ask = false) {
     if (const APInt *c = t.constant(v))
       return c->getLimitedValue();
     if (unsatGuards.contains(guard.id())) {
@@ -3983,6 +4025,8 @@ private:
     auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
     if (std::optional<encode::Terms::Range> r = t.range(v, known); r && r->lo == r->hi)
       return r->lo;
+    if (!ask)
+      return std::nullopt;
     // Symbolic memory-size queries can train the final solve (#452).
     t.preserveQueryState();
     constexpr uint64_t candidate = 0;
@@ -4022,7 +4066,7 @@ private:
   uint64_t constantSize(const Value *v, Term &guard, StringRef what) {
     if (auto *ci = dyn_cast<ConstantInt>(v))
       return ci->getLimitedValue();
-    std::optional<uint64_t> n = single(enc.value(v), guard);
+    std::optional<uint64_t> n = single(enc.value(v), guard, true);
     if (!n)
       throw Unsupported(what.str() + " with a symbolic size");
     return *n;
@@ -4468,6 +4512,13 @@ private:
                     "dereference failure: memset length exceeds object bounds",
                     checks::Property::MemsetBounds);
       std::optional<uint64_t> n = single(len, guard);
+      std::optional<uint64_t> bound;
+      if (!n) {
+        Term extent = enc.resize(len, mem.pointerBits(), false);
+        bound = rangeBound(extent, guard, {dst});
+        if (!mem.supportsSymbolicWrite(dst, bound, copy ? v : Term()))
+          n = single(len, guard, true);
+      }
       if (t.isFalse(guard))
         return true;
       if (n) {
@@ -4482,7 +4533,6 @@ private:
         // dst's object has left where the solver shows len stays within it.
         len = enc.resize(len, mem.pointerBits(), false);
         writes(c, t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width())))), dst);
-        std::optional<uint64_t> bound = rangeBound(len, guard, {dst});
         if (copy)
           mem.copy(st, dst, v, len, bound);
         else
