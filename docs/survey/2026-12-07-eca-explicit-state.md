@@ -14,4 +14,6 @@ All 540 corpus tasks were measured twice per binary, main/head then head/main, w
 
 All 178 expected-FALSE tasks were attempted twice with head: 66 FALSE outcomes, 0 UNKNOWN, 290 timeouts and 0 errors, with no TRUE. No completed run of either binary gives an incorrect verdict. Timeouts remain inconclusive.
 
-Candidate follow-up issues are large-ECA IR-preparation profiling, longer benchmark-box measurements, and exact extensions for fixed stack objects or pure intrinsics. Arithmetic, pointer state, multiple input reads and other properties remain with BMC. K-induction and invariant synthesis remain outside this deliverable. Network access is unavailable, so these candidates could not be filed as GitHub issues.
+Candidate follow-up issues are large-ECA IR-preparation profiling, longer benchmark-box measurements, and exact extensions for fixed stack objects or pure intrinsics. Arithmetic, pointer state, multiple input reads and other properties remain with BMC. K-induction and invariant synthesis remain outside this deliverable.
+
+Follow-up issues: #1065 (interval input classes), #1066 (arithmetic on concrete state), #1067 (FALSE with the concrete path), #1068 (arrays, heap, more loops and reads).
