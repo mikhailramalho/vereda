@@ -65,8 +65,11 @@ the `RGB2YUV` call and the loads before it, so each bound walked a whole
 body before the cut. Such a branch is a check inside the body, as are live
 sanitizer traps, `__builtin_unreachable` and calls to exit, not a loop
 test, so the chain now stops there; the header keeps main's rule. Locally,
-27_exStbFb solves in 66 s (main 70 s, 826 MB against 838 MB), and
-github_1353 takes 0.2 s as on main, with main's solver as well.
+github_1353 takes 0.2 s as on main with main's solver, so the solver
+changes above (ca843330 and its revision) were only working around the
+longer frontier and are dropped: non-incremental solving is main's again.
+27_exStbFb then cuts every loop where main does and solves in 69 s (main
+70 s, 820 MB against 838 MB, on the loaded machine).
 github_1198 goes back to FUTURE (UNKNOWN at bound 2, as on main): it
 reached its bug only because the chain crossed the `rand() % 100` handler
 in a constant-bound inner loop, whose effect then let the pure header test

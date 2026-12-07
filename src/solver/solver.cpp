@@ -281,28 +281,6 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
   return v;
 }
 
-// An asserted Boolean literal lets non-incremental preprocessing substitute
-// its symbol before bit-blasting. Putting it in an OR with compound checks
-// loses that simplification (notably allocation-failure checks). Keep such
-// a prefix separate, but solve compound checks jointly: independent UNSAT
-// proofs can otherwise repeat the same expensive program reasoning. This
-// depends only on formula structure, not query counts or measured cost.
-static bool booleanLiteral(const camada::SMTExprRef &expr) {
-  if (expr->getKind() == camada::SMTExprKind::Symbol)
-    return expr->isBoolSort();
-#if CAMADA_HAVE_BITWUZLA
-  if (expr->getBackendKind() == camada::SMTBackendKind::Bitwuzla) {
-    auto term = camada::toSolverExpr<camada::BitwExpr>(*expr).Expr;
-    if (bitwuzla_term_get_kind(term) == BITWUZLA_KIND_NOT) {
-      size_t size;
-      auto children = bitwuzla_term_get_children(term, &size);
-      return bitwuzla_term_is_const(children[0]);
-    }
-  }
-#endif
-  return false;
-}
-
 Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, bool all,
                              bool skipUnwindModel,
                              function_ref<void(const checks::Check &, Model &)> violated,
@@ -394,33 +372,16 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       auto firstViolated = [&](ArrayRef<Group> gs) {
         return gs.size() == 1 ? gs.begin() : llvm::find_if(gs, violatedInModel);
       };
-      const bool ordered = !all && !unwinding && booleanLiteral(groups.front().expr);
-      // Do not pull later safety checks into a literal early failure.
-      // An UNSAT literal group is discharged separately; the remaining joint
-      // query is narrowed below to preserve the first failing check.
-      s.addConstraint(ordered ? groups.front().expr : disjunction(s, exprs(groups)));
+      s.addConstraint(disjunction(s, exprs(groups)));
       solverUsed = true;
 
       switch (encode::checked(s, s.check())) {
       case camada::CheckResult::UNSAT:
-        if (ordered) {
-          for (size_t idx : groups.front().indices)
-            v.status[idx] = Status::Holds;
-          llvm::erase_if(pending, [&](size_t idx) { return v.status[idx] == Status::Holds; });
-        } else {
-          for (size_t idx : pending)
-            v.status[idx] = Status::Holds;
-          pending.clear();
-        }
+        for (size_t idx : pending)
+          v.status[idx] = Status::Holds;
+        pending.clear();
         break;
       case camada::CheckResult::SAT: {
-        if (ordered) {
-          const Group &first = groups.front();
-          if (!violatedInModel(first))
-            return unknown(first.indices[0], "the solver's model violates no check");
-          reportFirst(first.indices[0], /*callViolated=*/true);
-          return v;
-        }
         if (!all) {
           ArrayRef<Group> phase(groups);
           const Group *first = firstViolated(phase);

@@ -216,22 +216,14 @@ int main() {
     }
   }
 
-  // Literal prefixes get independent preprocessing; compound and unwinding
-  // checks share a joint proof and narrow to the first failure. Renewal
-  // must remove a discharged literal while retaining global constraints.
-  for (unsigned mode : {0u, 1u, 2u, 3u}) {
-    bool unwinding = mode == 3, literals = mode == 0, prefix = mode == 1;
+  // Non-incremental single-property solving narrows to the lowest failing
+  // group by binary search, keeping solver push depth at most 1 and preserving
+  // a satisfying model for the reported check.
+  {
     struct Narrowing : camada::BitwuzlaSolver {
       unsigned checks = 0, pushDepth = 0, maxPushDepth = 0;
-      camada::SMTExprRef lastConstraint;
-      std::vector<camada::SMTExprRef> queries;
-      void addConstraintImpl(const camada::SMTExprRef &e) override {
-        lastConstraint = e;
-        camada::BitwuzlaSolver::addConstraintImpl(e);
-      }
       camada::CheckResult checkImpl() override {
         ++checks;
-        queries.push_back(lastConstraint);
         return camada::BitwuzlaSolver::checkImpl();
       }
       void pushImpl(unsigned nscopes) override {
@@ -252,18 +244,8 @@ int main() {
     encode::Term x = t.symbol("x", s->mkBVSort(32));
     t.addConstraint(t.uge(x, t.bv(6, 32)));
     checks::Checks checks;
-    for (unsigned i = 0; i < 16; ++i) {
-      auto claim = t.eq(x, t.bv(i, 32));
-      if (literals || (prefix && i == 0)) {
-        auto symbol = t.symbol("p" + std::to_string(i), s->mkBoolSort());
-        // Exercise both polarities of Boolean literals.
-        claim = i % 2 ? t.lnot(symbol) : symbol;
-        if (i < 6)
-          t.addConstraint(t.lnot(claim));
-      }
-      checks.push_back({unwinding ? checks::Property::Unwinding : checks::Property::Assertion,
-                        {}, "", "", i, claim});
-    }
+    for (unsigned i = 0; i < 16; ++i)
+      checks.push_back({checks::Property::Assertion, {}, "", "", i, t.eq(x, t.bv(i, 32))});
 
     size_t reportedIdx = ~size_t(0);
     bool modelMatches = false;
@@ -281,35 +263,12 @@ int main() {
     assert(v.check == &checks[6]);
     assert(reportedIdx == 6);
     assert(modelMatches);
-    if (!literals) {
-      assert(raw->maxPushDepth <= 1);
-      if (prefix)
-        assert(*raw->queries[0] == *t.solverTerm(checks[0].violated));
-      assert(raw->queries[prefix ? 1 : 0]->getKind() == camada::SMTExprKind::Or);
-    } else {
-      assert(raw->maxPushDepth == 0);
-      assert(raw->checks == 7);
-      for (size_t i = 0; i < 7; ++i)
-        assert(*raw->queries[i] == *t.solverTerm(checks[i].violated));
-    }
+    assert(raw->maxPushDepth <= 1);
     for (size_t i = 0; i < 6; ++i)
       assert(v.status[i] == Status::Holds);
     assert(v.status[6] == Status::Fails);
     for (size_t i = 7; i < 16; ++i)
       assert(v.status[i] == Status::NotChecked);
-  }
-  // Unknown after an UNSAT prefix leaves that prefix proved and all later
-  // checks unchecked. It must not be mistaken for a proof of the phase.
-  {
-    Faulty::checksMade = 0;
-    Faulty::unknownFrom = 2;
-    Faulty::noModel = false;
-    Query q(checks::Property::Assertion);
-    q.checks[0].violated = q.t.symbol("prefix", q.s->mkBoolSort());
-    q.t.addConstraint(q.t.lnot(q.checks[0].violated));
-    Verdict v = decide(q, /*all=*/false);
-    assert(v.kind == Verdict::Unknown && v.check == &q.checks[1]);
-    assert(v.status[0] == Status::Holds && v.status[1] == Status::NotChecked);
   }
   // Under all, the three checks one model violates get the same Model, whose
   // values are that model's (#559).
