@@ -167,6 +167,13 @@ exit:
   Term g = r.mem->load(tr.preMem, r.mem->global(r.m->getNamedGlobal("g")),
                        llvm::Type::getInt32Ty(r.ctx));
   assert(r.valid(t.eq(g, t.bv(5, 32))));
+  // Every byte at or beyond this iteration's index is still from entry.
+  Term unreached = t.symbol("unreached", r.s->mkBVSort(64));
+  Term future = t.land(tr.next, t.land(t.ule(i, unreached), t.ult(unreached, t.bv(10, 64))));
+  assert(r.valid(t.implies(future, t.eq(r.element(tr.preMem, "a", unreached), t.bv(0, 32)))));
+  // Earlier writes remain arbitrary, rather than being reset to entry.
+  assert(r.sat(t.land(tr.next, t.land(t.ugt(i, t.bv(3, 64)),
+      t.lnot(t.eq(r.element(tr.preMem, "a", t.bv(3, 64)), t.bv(0, 32)))))));
   // a[i] = i, every other element as it was.
   assert(r.valid(t.implies(tr.next, t.eq(r.element(tr.postMem, "a", i), t.extract(i, 31, 0)))));
   Term j = t.symbol("j", r.s->mkBVSort(64));
