@@ -225,6 +225,10 @@ public:
   // one of those objects has elements or fields, the bytes go one at a time
   // again up to a bound of at most MaxBytes, and without one it is
   // unsupported.
+  // Whether the symbolic write has a byte or lambda encoding for these objects.
+  // A source selects copy; without one this covers fill and havoc.
+  bool supportsSymbolicWrite(encode::Term dst, std::optional<uint64_t> bound,
+                             encode::Term src = {});
   void set(State &st, encode::Term p, encode::Term byte, encode::Term len,
            std::optional<uint64_t> bound);
   void copy(State &st, encode::Term dst, encode::Term src, encode::Term len,
