@@ -1312,8 +1312,8 @@ private:
 
   // Extend an exiting header through a linear chain of further exiting
   // tests. Unconditional blocks between tests are included only when another
-  // exiting test follows them. Stop before cycles, inner loops or branches
-  // with two in-loop successors. No back edge or continuation is executed
+  // exiting test follows them. Stop before cycles, inner loops, branches
+  // with two in-loop successors or into unreachable. No back edge or continuation is executed
   // at the bound. Pure tests retain their existing solver-query schedule.
   static BasicBlock *testedBody(Loop *l) {
     BasicBlock *bb = l->getHeader(), *frontier = nullptr;
@@ -1327,6 +1327,13 @@ private:
         break;
       bool exiting = br->isConditional() &&
                      l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1));
+      // Past the header, a branch out to a block ending in unreachable (a
+      // sanitizer trap, __builtin_unreachable, a call to exit) is a check in
+      // the body, not a loop test: following it would walk the body before
+      // the cut.
+      if (exiting && frontier &&
+          isa<UnreachableInst>(br->getSuccessor(l->contains(br->getSuccessor(0)))->getTerminator()))
+        break;
       if ((!exiting && br->isConditional()) || (!frontier && !exiting))
         break;
       BasicBlock *next = br->getSuccessor(exiting && !l->contains(br->getSuccessor(0)) ? 1 : 0);

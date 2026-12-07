@@ -11,8 +11,9 @@ at bound 1, where the loop has in fact exited.
 
 `testedBody` now follows a straight chain of exiting tests from the header,
 with unconditional blocks allowed between two tests, and returns the
-in-loop successor of the last test. It stops at inner loops, cycles and
-branches with two in-loop successors. Whether to cut later still uses the
+in-loop successor of the last test. It stops at inner loops, cycles,
+branches with two in-loop successors and, past the header, branches into a
+block that ends in unreachable. Whether to cut later still uses the
 existing rule (an effect, or a value feeding an in-loop phi, anywhere in
 the chain), so pure tests keep their solver-query schedule. `region` now
 cuts when it reaches that continuation, and the chain's blocks are walked
@@ -49,3 +50,24 @@ its symbol, then joins compound checks and narrows a SAT answer to the first
 failure. Thus github_1353 still asks only for `!malloc_succeeds#0` first,
 while compound checks can share their proof. No timing or count thresholds
 select queries; unwinding and multi-property queries retain their strategy.
+
+## Branches into unreachable
+
+With that rule, 27_exStbFb still took 87.4 s of solving on the box, against
+26.6 s on main 722d9833, and 1,463 MB against 889 MB. The PR's walker change
+alone (main's solver) gave the same slowdown locally, 236 s against 70 s, so
+the solver rule was not the cause. The chain followed the column loop of
+`main` into its body: clang guards the `col % 2` there with a
+division-overflow branch to a handler block that is only `unreachable`
+(Vereda folds its condition to true), and since that block lies outside the
+loop the branch looked like one more exiting test. The frontier moved past
+the `RGB2YUV` call and the loads before it, so each bound walked a whole
+body before the cut. Such a branch is a check inside the body, as are live
+sanitizer traps, `__builtin_unreachable` and calls to exit, not a loop
+test, so the chain now stops there; the header keeps main's rule. Locally,
+27_exStbFb solves in 66 s (main 70 s, 826 MB against 838 MB), and
+github_1353 takes 0.2 s as on main, with main's solver as well.
+github_1198 goes back to FUTURE (UNKNOWN at bound 2, as on main): it
+reached its bug only because the chain crossed the `rand() % 100` handler
+in a constant-bound inner loop, whose effect then let the pure header test
+run at the bound.
