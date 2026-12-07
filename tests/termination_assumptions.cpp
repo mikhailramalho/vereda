@@ -31,6 +31,60 @@ static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
 }
 
 int main() {
+  // Undef stored anew on every iteration is not an invariant bound, even
+  // when mem2reg could collapse its memory phi to one undef constant.
+  check(R"(
+    define void @main() {
+    entry:
+      %cell = alloca i32
+      store i32 undef, ptr %cell
+      br label %loop
+    loop:
+      %i = phi i32 [0, %entry], [%next, %body]
+      %n = load i32, ptr %cell
+      %more = icmp ne i32 %i, %n
+      br i1 %more, label %body, label %exit
+    body:
+      %next = add i32 %i, 1
+      store i32 undef, ptr %cell
+      br label %loop
+    exit:
+      ret void
+    })", false);
+  // A private-cell proof must not unlock an undef count in another callee.
+  check(R"(
+    define void @counter() {
+    entry:
+      %cell = alloca i32
+      store i32 100, ptr %cell
+      br label %loop
+    loop:
+      %n = load i32, ptr %cell
+      %more = icmp sgt i32 %n, 0
+      br i1 %more, label %body, label %exit
+    body:
+      %next = sub i32 %n, 1
+      store i32 %next, ptr %cell
+      br label %loop
+    exit:
+      ret void
+    }
+    define void @arbitrary() {
+    entry:
+      br label %loop
+    loop:
+      %i = phi i32 [0, %entry], [%next, %loop]
+      %next = add i32 %i, 1
+      %more = icmp ne i32 %i, undef
+      br i1 %more, label %loop, label %exit
+    exit:
+      ret void
+    }
+    define void @main() {
+      call void @counter()
+      call void @arbitrary()
+      ret void
+    })", false);
   // The raw memory route consumes only this exact one-bit Boolean algebra,
   // including commuted operands, without optimizing the function body.
   for (bool commuteAnd : {false, true})
