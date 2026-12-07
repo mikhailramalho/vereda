@@ -109,8 +109,5 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc/github_1513_1
-// Needs: --memory-leak-check
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --memory-leak-check --multi-property
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

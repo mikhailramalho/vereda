@@ -2032,7 +2032,7 @@ int main()
 }
 
 // Imported from ESBMC regression/goto-coverage/branch_cov_6
-// Needs: --branch-function-coverage --k-induction
+// Needs: --branch-function-coverage
 // RUN: --branch-function-coverage --k-induction
 // EXPECT: ^Function Entry Points & Branches : 542
 // EXPECT: ^Reached : 3

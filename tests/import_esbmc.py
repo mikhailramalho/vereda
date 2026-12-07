@@ -61,9 +61,10 @@ sys.dont_write_bytecode = True  # no __pycache__ next to the tests
 import run  # pylint: disable=wrong-import-position
 
 # ESBMC flag -> Vereda flags; a value, if the flag takes one, follows.
-SAME = {"--incremental-bmc", "--multi-property",
+SAME = {"--k-induction", "--incremental-bmc", "--multi-property",
         "--force-malloc-success", "--fp2bv", "--unlimited-k-steps",
-        "--no-summarize-array-loops", "--no-assertions"}
+        "--no-summarize-array-loops", "--no-assertions",
+        "--memory-leak-check", "--no-reachable-memory-leak"}
 SAME_WITH_VALUE = {"--max-k-step", "--k-step", "--std", "--error-label"}
 # ESBMC's loop bounds, which only Vereda's own tests check: an imported test
 # runs under incremental BMC, so that its verdict is about the program, not
@@ -137,11 +138,30 @@ IGNORED_FLAGS |= {
     # interactive choice of thread interleavings, and another encoding of
     # them (schedule recording): none changes the verdict.
     "--smt-model", "--memstats", "--interactive-ileaves", "--schedule",
+    # ESBMC's SV-COMP mode, which Vereda gets from --property-file: it hides
+    # front-end warnings, makes __builtin_unreachable a no-op, takes
+    # witnesses' lines from the physical file, models fopen without malloc
+    # and searches thread schedules its own way.
+    "--sv-comp",
+    # ESBMC's interval analysis, which adds the ranges it finds as assumptions
+    # and prunes checks they prove: it helps a proof along but holds on every
+    # run, so it cannot make a verdict right. Its under-approximating options
+    # only make ESBMC check less.
+    "--interval-analysis", "--interval-analysis-dump", "--interval-analysis-wrapped",
+    "--interval-analysis-arithmetic", "--interval-analysis-bitwise",
+    "--interval-analysis-modular", "--interval-analysis-simplify",
+    "--interval-analysis-no-contract", "--interval-analysis-assume-asserts",
+    "--interval-analysis-eval-assumptions", "--interval-analysis-ibex-contractor",
+    "--interval-analysis-extrapolate", "--interval-analysis-extrapolate-under-approximate",
+    "--interval-analysis-narrowing", "--no-interval-symex-guard", "--interval-symex-assert",
 }
 IGNORED_WITH_VALUE = {
     "--verbosity",
     # ESBMC's own time limit; run.py sets each test's.
     "--timeout",
+    # The bound k-induction starts from, which cannot change a verdict.
+    "--base-k-step",
+    "--interval-analysis-csv-dump", "--interval-analysis-extrapolate-limit",
     "--bitwuzllob-prog", "--bitwuzllob-model-prog", "--neurosym-prog",
     "--neurosym-model-prog",
 }
@@ -303,7 +323,9 @@ ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|SAME-OBJECT|properties failed.*, .*(?
 ESBMC_LOG = re.compile(r"Field-sensitive SSA splits|Caching time:|Symex completed in"
                        r"|constant propagation gave up|No bug has been found in the base case"
                        r"|not checking alignment|no definition for external symbol"
-                       r"|No target candidate for function call|CWE: CWE-")
+                       r"|No target candidate for function call|CWE: CWE-"
+                       r"|Solution found by the inductive step|The program can start a thread"
+                       r"|\bc:\S*@")  # the last, its interval dump
 
 
 def esbmc_output(regex, messages):
@@ -788,6 +810,10 @@ ESBMC_ONLY = [
 # Single tests left out, by ESBMC path, with the reason.
 SKIPPED_TESTS = {
     "cbmc/01_cbmc_Pointer24": "increments an uninitialized pointer, which C leaves undefined; ESBMC's answer rests on its object model",
+    "k-induction/github_6094": "checks ESBMC's own error for --base-k-step, a flag Vereda drops",
+    "esbmc/interval_return_scanf_body_fail": "expects ESBMC's scanf model to run in place of the program's own scanf, which writes nothing",
+    "floats-regression/nextafter-spec": "asserts errno == ERANGE for a subnormal result, which glibc does not set",
+    "floats-regression/nextafterf-spec": "asserts errno == ERANGE for a subnormal result, which glibc does not set",
     "esbmc/github_243": "64-bit CIL Linux driver benchmark run under -m32; OOMs over 4 GiB in CI",
     "esbmc/vasprintf_unbounded_s_no_overflow": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",
     "esbmc/vasprintf_unbounded_s_overflow_fail": "tests ESBMC's INT_MAX/2 vasprintf cap on an unconstrained symbolic string",

@@ -6,13 +6,15 @@ import tempfile
 import import_esbmc
 import run
 
+assert import_esbmc.translate("--k-induction", ".") == (["--k-induction"], [], [])
+
 for flag in import_esbmc.IGNORED_WITH_VALUE:
     for argument in (flag + ' "solver -in"', flag + '="solver -in"'):
         assert import_esbmc.translate(argument + ' --z3', '.') == (
             ['--solver', 'z3'], [], [])
         lines = import_esbmc.header('suite/value', 'CORE',
-                                    argument + ' --k-induction --32', [], '.', [])
-        assert '// RUN: --k-induction -m32' in lines, lines
+                                    argument + ' --k-induction-parallel --32', [], '.', [])
+        assert '// RUN: --k-induction-parallel -m32' in lines, lines
 assert import_esbmc.translate('--32 --64 --data-races-check', '.') == (
     ['-m32', '-m64'], [], ['--ub-data-race-check'])
 assert import_esbmc.translate('--data-races-check=false', '.') == (
@@ -70,8 +72,9 @@ assert import_esbmc.translate("--error-label ERROR --unwind 1", ".") == (
     ["--error-label", "ERROR"], [], [])
 assert import_esbmc.translate("--unwindsetname c:@F@f#:0:11 --unwindset 3:11", ".") == (
     [], [], [])
-for flag in ("--memory-leak-check", "--deadlock-check"):
-    assert import_esbmc.translate(flag, ".") == ([], [], [flag])
+assert import_esbmc.translate("--deadlock-check", ".") == ([], [], ["--deadlock-check"])
+for flag in ("--memory-leak-check", "--no-reachable-memory-leak"):
+    assert import_esbmc.translate(flag, ".") == ([flag], [], [])
 
 ignored = sorted(import_esbmc.IGNORED_FLAGS)
 for flag in ignored:
@@ -79,10 +82,10 @@ for flag in ignored:
         assert import_esbmc.translate(token + " --z3", ".") == (["--solver", "z3"], [], [])
         lines = import_esbmc.header("suite/internal_flag", "CORE", token, [], ".", [])
         assert not any(s.startswith(("// RUN:", "// Needs:", "// MODE:")) for s in lines), lines
-        args = f"'{token}' --k-induction -DMSG='keep {flag} text'"
+        args = f"'{token}' --k-induction-parallel -DMSG='keep {flag} text'"
         lines = import_esbmc.header("suite/unsupported", "CORE", args, [], ".", [])
-        assert "// Needs: --k-induction" in lines, lines
-        assert f"// RUN: --k-induction -DMSG='keep {flag} text'" in lines, lines
+        assert "// Needs: --k-induction-parallel" in lines, lines
+        assert f"// RUN: --k-induction-parallel -DMSG='keep {flag} text'" in lines, lines
 lines = import_esbmc.header("suite/internal_flags", "CORE", " ".join(ignored) + " --z3",
                            [], ".", ["__ESBMC_forall"])
 assert "// RUN: --solver z3" in lines, lines
@@ -212,16 +215,16 @@ assert import_esbmc.as_vereda("PASSED message") == "PASSED message"
 
 assert import_esbmc.translate("--floatbv --fixedbv --z3 --32", ".") == (
     ["--solver", "z3", "-m32"], [], [])
-lines = import_esbmc.header("suite/unsupported", "CORE", "--floatbv --fixedbv --k-induction",
+lines = import_esbmc.header("suite/unsupported", "CORE", "--floatbv --fixedbv --k-induction-parallel",
                            [], ".", [])
-assert "// RUN: --k-induction" in lines, lines
-lines = import_esbmc.header("suite/macro", "CORE", "-DMSG='keep --floatbv text' --k-induction",
+assert "// RUN: --k-induction-parallel" in lines, lines
+lines = import_esbmc.header("suite/macro", "CORE", "-DMSG='keep --floatbv text' --k-induction-parallel",
                            [], ".", [])
-assert "// RUN: -DMSG='keep --floatbv text' --k-induction" in lines, lines
-assert "// Needs: --k-induction" in lines, lines
-lines = import_esbmc.header("suite/quoted", "CORE", "'--floatbv' \"--fixedbv\" --k-induction",
+assert "// RUN: -DMSG='keep --floatbv text' --k-induction-parallel" in lines, lines
+assert "// Needs: --k-induction-parallel" in lines, lines
+lines = import_esbmc.header("suite/quoted", "CORE", "'--floatbv' \"--fixedbv\" --k-induction-parallel",
                            [], ".", [])
-assert "// RUN: --k-induction" in lines, lines
+assert "// RUN: --k-induction-parallel" in lines, lines
 lines = import_esbmc.header("floats/precision", "CORE", "--floatbv --z3 --32",
                            ["REQUIRES arch32"], ".", [])
 assert "// RUN: --solver z3 -m32" in lines, lines
@@ -250,11 +253,11 @@ for flag in ('--data-races-check',):
     assert '// MODE: FUTURE' in lines, lines
     assert any(line.startswith('// Needs:') for line in lines), lines
 # A FUTURE test's RUN line has --no-standard-checks translated too.
-lines = import_esbmc.header('suite/standard', 'CORE', '--no-standard-checks --k-induction',
+lines = import_esbmc.header('suite/standard', 'CORE', '--no-standard-checks --k-induction-parallel',
                             [], '.', [])
-assert '// Needs: --k-induction' in lines, lines
+assert '// Needs: --k-induction-parallel' in lines, lines
 assert ('// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false '
-        '--vla-size-check=false --k-induction') in lines, lines
+        '--vla-size-check=false --k-induction-parallel') in lines, lines
 assert import_esbmc.translate('--cvc5 -D__builtin_unreachable()', '.') == (
     ['--solver', 'cvc5', '-D__builtin_unreachable()'], [], [])
 for args, expected in (('--gcse --z3', '--solver z3'),
@@ -267,15 +270,15 @@ for args, expected in (('--gcse --z3', '--solver z3'),
 
 # A FUTURE test's RUN line keeps its flags, but not those translate() drops.
 for args, run in (
-        ("--overflow-check --no-fp-conversion-check --no-bounds-check -Wno-error --k-induction",
-         "--ub-signed-overflow-check --ub-shift-check --k-induction"),
-        ("--k-induction --no-fp-conversion-check --overflow-check --no-slice",
-         "--k-induction --ub-signed-overflow-check --ub-shift-check"),
-        ("--overflow-check --k-induction",
-         "--ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --k-induction")):
+        ("--overflow-check --no-fp-conversion-check --no-bounds-check -Wno-error --k-induction-parallel",
+         "--ub-signed-overflow-check --ub-shift-check --k-induction-parallel"),
+        ("--k-induction-parallel --no-fp-conversion-check --overflow-check --no-slice",
+         "--k-induction-parallel --ub-signed-overflow-check --ub-shift-check"),
+        ("--overflow-check --k-induction-parallel",
+         "--ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --k-induction-parallel")):
     lines = import_esbmc.header("suite/raw_flags", "CORE", args, [], ".", [])
     assert "// RUN: " + run in lines, lines
-    assert "// Needs: --k-induction" in lines, lines
+    assert "// Needs: --k-induction-parallel" in lines, lines
 
 # Output-only and scheduling flags are dropped, --i386-macos is -m32, and a bare
 # "-" (stdin or stdout) goes with the flag before it, never into a Needs line.
@@ -284,14 +287,14 @@ assert import_esbmc.translate("--smt-model --memstats --interactive-ileaves --sc
 assert import_esbmc.translate("--claim-fingerprint-dump - --multi-property", ".") == (
     ["--multi-property"], [], [])
 for args, needs, run in (
-        ("--witness-output-yaml - --k-induction", "--witness-output-yaml --k-induction",
-         "--witness-output-yaml - --k-induction"),
-        ("--claim-fingerprint-dump - --k-induction", "--k-induction", "--k-induction"),
-        ("--schedule --k-induction --i386-macos", "--k-induction", "--k-induction -m32")):
+        ("--witness-output-yaml - --k-induction-parallel", "--witness-output-yaml --k-induction-parallel",
+         "--witness-output-yaml - --k-induction-parallel"),
+        ("--claim-fingerprint-dump - --k-induction-parallel", "--k-induction-parallel", "--k-induction-parallel"),
+        ("--schedule --k-induction-parallel --i386-macos", "--k-induction-parallel", "--k-induction-parallel -m32")):
     lines = import_esbmc.header("suite/dash", "CORE", args, [], ".", [])
     assert "// Needs: " + needs in lines and "// RUN: " + run in lines, lines
 # --timeout and its value go: run.py sets the time limit.
 assert import_esbmc.translate("--timeout 60s --unwind 2", ".") == ([], [], [])
-assert import_esbmc.translate("--timeout=30 --k-induction", ".") == ([], [], ["--k-induction"])
-lines = import_esbmc.header("suite/timeout", "CORE", "--timeout 60s --k-induction", [], ".", [])
-assert "// Needs: --k-induction" in lines and "// RUN: --k-induction" in lines, lines
+assert import_esbmc.translate("--timeout=30 --k-induction-parallel", ".") == ([], [], ["--k-induction-parallel"])
+lines = import_esbmc.header("suite/timeout", "CORE", "--timeout 60s --k-induction-parallel", [], ".", [])
+assert "// Needs: --k-induction-parallel" in lines and "// RUN: --k-induction-parallel" in lines, lines

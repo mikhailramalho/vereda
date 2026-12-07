@@ -18,8 +18,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/goto-coverage/github_2106_3
-// Needs: --condition-coverage --k-induction --base-k-step 3 --no-standard-checks
-// RUN: --condition-coverage --k-induction --base-k-step 3 --function foo --no-standard-checks
+// Needs: --condition-coverage --no-standard-checks
+// RUN: --condition-coverage --k-induction --function foo --no-standard-checks
 // MODE: FUTURE
 // EXPECT: ^Reached Conditions:  4
 // EXPECT: ^Short Circuited Conditions:  0

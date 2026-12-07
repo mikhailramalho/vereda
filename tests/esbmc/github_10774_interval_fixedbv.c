@@ -6,8 +6,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10774_interval_fixedbv
-// Needs: --interval-analysis
-// RUN: --interval-analysis --ub-div-by-zero-check=false
-// MODE: FUTURE
+// RUN: --ub-div-by-zero-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

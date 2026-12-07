@@ -14,9 +14,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_10240_proved
-// Needs: --interval-analysis --k-induction
-// RUN: --interval-analysis --k-induction --max-k-step 3
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step
+// RUN: --k-induction --max-k-step 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

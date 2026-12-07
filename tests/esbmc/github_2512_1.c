@@ -182,7 +182,7 @@ int main()
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_2512_1
-// Needs: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --malloc-zero-is-null
+// Needs: --no-abnormal-memory-leak --malloc-zero-is-null
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false -m64 --memory-leak-check --no-reachable-memory-leak --no-assertions --no-abnormal-memory-leak --malloc-zero-is-null
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

@@ -19,9 +19,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memleak_reachable_via_freed
-// Needs: --memory-leak-check --no-reachable-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: forgotten memory: dynamic_2_array
-// Vereda: verdict none
+// Vereda: verdict FAILED

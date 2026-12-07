@@ -95,8 +95,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/nonz3/github_375
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

@@ -6056,7 +6056,7 @@ main(void)
     return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_2513_6
-// Needs: --witness-output witness.graphml --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --malloc-zero-is-null
+// Needs: --witness-output witness.graphml --no-abnormal-memory-leak --malloc-zero-is-null
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false -m64 --witness-output witness.graphml --memory-leak-check --no-reachable-memory-leak --no-assertions --no-abnormal-memory-leak --malloc-zero-is-null
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: KNOWNBUG

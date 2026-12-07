@@ -17,8 +17,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_10240
-// Needs: --interval-analysis --k-induction
-// RUN: --interval-analysis --k-induction --max-k-step 3
-// MODE: FUTURE
+// RUN: --k-induction --max-k-step 3
 // EXPECT: ^VERIFICATION UNKNOWN$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION UNKNOWN$
+// MODE: FUTURE
+// Vereda: verdict FAILED

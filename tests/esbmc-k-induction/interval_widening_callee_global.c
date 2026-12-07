@@ -14,9 +14,5 @@ int main()
     check(j >= 0);
 }
 // Imported from ESBMC regression/k-induction/interval_widening_callee_global
-// Needs: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
-// RUN: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

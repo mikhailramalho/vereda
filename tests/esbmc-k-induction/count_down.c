@@ -16,8 +16,5 @@ int main() {
 }
 
 // Imported from ESBMC regression/k-induction/count_down
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

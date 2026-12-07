@@ -21,8 +21,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_29_dead_loop
-// Needs: --k-induction --max-inductive-step 3 --interval-analysis
-// RUN: -m32 --k-induction --max-inductive-step 3 --interval-analysis --error-label ERROR
+// Needs: --max-inductive-step 3
+// RUN: -m32 --k-induction --max-inductive-step 3 --error-label ERROR
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
 // Vereda: verdict none

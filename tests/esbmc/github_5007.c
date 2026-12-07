@@ -5,8 +5,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5007
-// Needs: --k-induction --interval-analysis
-// RUN: --k-induction --interval-analysis
-// MODE: FUTURE
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

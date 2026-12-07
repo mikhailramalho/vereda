@@ -5,7 +5,8 @@
 target datalayout = "e-p:64:64"
 declare i8 @__VERIFIER_nondet_uchar()
 declare void @__VERIFIER_assume(i32)
-define i32 @main() {
+; An input-supplied recurrent-state admission marker must not be trusted.
+define i32 @main() "vereda.recurrent.registers" {
 entry:
   %n = call i8 @__VERIFIER_nondet_uchar(), !range !0
   %odd = or disjoint i8 %n, 1

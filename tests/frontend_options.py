@@ -46,6 +46,26 @@ with tempfile.TemporaryDirectory() as directory:
         check([flag, "--rustc", str(tmp / "missing-rustc"), str(rust)],
               6, "Rust source does not support C sanitizer")
 
+    # A property file asks for a witness in the run's directory, as SV-COMP
+    # wants, for unreach-call only: the binary writes none for the others.
+    properties = Path(__file__).parent / "vereda" / "properties"
+    bug = tmp / "bug.c"
+    bug.write_text("extern void reach_error(void);\nextern int __VERIFIER_nondet_int(void);\n"
+                   "int main(void) { int x = __VERIFIER_nondet_int();\n"
+                   "  if (x == 7) reach_error();\n  return x + 1; }\n")
+    for prp, verdict, written in (("unreach-call", "FALSE_REACH", True),
+                                  ("no-overflow", "FALSE_OVERFLOW", False)):
+        run = tmp / prp
+        run.mkdir()
+        result = subprocess.run(command + ["--property-file", str(properties / f"{prp}.prp"),
+                                           str(bug)], cwd=run, capture_output=True,
+                                text=True, check=False, timeout=30)
+        assert verdict in result.stdout.split(), result.stdout + result.stderr
+        assert "no witness" not in result.stderr, result.stderr
+        witness = run / "witness.yml"
+        assert witness.exists() == written, prp
+        assert not written or 'type: "target"' in witness.read_text()
+
     # CMake's compiler wins over PATH, while explicit overrides remain authoritative.
     selected_binary = tmp / "vereda"
     selected_binary.symlink_to(Path(binary).resolve())

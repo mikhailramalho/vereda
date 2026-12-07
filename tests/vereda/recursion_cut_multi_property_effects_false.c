@@ -9,7 +9,7 @@ extern void __VERIFIER_assert(int);
 extern int __VERIFIER_nondet_int(void);
 
 int x;
-void f(int d) {
+__attribute__((disable_tail_calls)) void f(int d) {
   x = d;
   if (d > 0)
     f(d - 1);

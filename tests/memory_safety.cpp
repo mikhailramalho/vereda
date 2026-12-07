@@ -21,7 +21,11 @@ static void check(StringRef body, bool expected, unsigned bits = 64, StringRef e
   auto module = parseAssemblyString(text, error, context);
   if (!module) error.print("memory_safety", errs());
   assert(module && !verifyModule(*module, &errs()));
-  assert(vereda::analysis::provesMemorySafety(*module->getFunction("main")) == expected);
+  bool proved = vereda::analysis::provesMemorySafety(*module->getFunction("main"));
+  if (proved != expected)
+    errs() << "Expected " << expected << ", got " << proved << " for " << bits
+           << "-bit IR:\n" << *module;
+  assert(proved == expected);
 }
 
 int main(int argc, char **argv) {
@@ -50,11 +54,48 @@ define i32 @main() {
           "store i32 0, ptr %a, align 1\nret i32 0 }", false, bits);
     check("define i32 @main() { %a = alloca [8 x i8], align 1\n"
           "store i32 0, ptr %a, align 4\nret i32 0 }", false, bits);
+    // Static lifetime, initialized local definitions only. Constant-expression
+    // byte GEPs obey the same extent and alignment rules as instructions.
+    check("@g = internal global i32 0\n"
+          "define i32 @main() { store volatile i32 7, ptr @g\nret i32 0 }", true, bits);
+    check("@g = internal global [16 x i8] zeroinitializer, align 8\n"
+          "define i32 @main() { store volatile i32 7, ptr getelementptr (i8, ptr @g, i64 4), align 4\nret i32 0 }", true, bits);
+    check("@g = internal global [16 x i8] zeroinitializer, align 8\n"
+          "define i32 @main() { store i32 7, ptr getelementptr (i8, ptr @g, i64 14), align 1\nret i32 0 }", false, bits);
+    check("@g = internal global [16 x i8] zeroinitializer, align 8\n"
+          "define i32 @main() { store i8 7, ptr getelementptr (i8, ptr @g, i64 16)\nret i32 0 }", false, bits);
+    check("@g = internal global [16 x i8] zeroinitializer, align 8\n"
+          "define i32 @main() { store i32 7, ptr getelementptr (i8, ptr @g, i64 2), align 4\nret i32 0 }", false, bits);
+    check("@g = internal global [16 x i8] zeroinitializer, align 8\n"
+          "define i32 @main() { %p = getelementptr i8, ptr @g, i64 17\n"
+          "%q = getelementptr i8, ptr %p, i64 -13\nstore i32 0, ptr %q\nret i32 0 }", false, bits);
+    check("declare void @unknown(ptr)\n@g = internal global i32 0\n"
+          "define i32 @main() { call void @unknown(ptr @g)\nret i32 0 }", false, bits);
+    check("declare void @llvm.lifetime.end.p0(i64, ptr nocapture)\n"
+          "@g = internal global i32 0\n"
+          "define i32 @main() { %a = alloca i32\n"
+          "call void @llvm.lifetime.end.p0(i64 4, ptr %a)\n"
+          "store i32 1, ptr @g\nret i32 0 }", false, bits);
+    for (StringRef definition : {"external global i32", "global i32 0",
+                                 "internal constant i32 0", "internal thread_local global i32 0",
+                                 "internal externally_initialized global i32 0",
+                                 "internal global i32 0, section \"device\"",
+                                 "internal global ptr null"})
+      check("@g = " + definition.str() + "\n"
+            "define i32 @main() { %x = load i32, ptr @g\nret i32 %x }", false, bits);
     std::string max = bits == 32 ? "2147483647" : "9223372036854775807";
     std::string over = bits == 32 ? "2147483648" : "9223372036854775808";
     check("define i32 @main() { %a = alloca [" + max + " x i8]\nret i32 0 }", true, bits);
     check("define i32 @main() { %a = alloca [" + over + " x i8]\nret i32 0 }", false, bits);
     check("define i32 @main() { %a = alloca [18446744073709551615 x i8]\nret i32 0 }", false, bits);
+    check("@g = internal global [" + max + " x i8] zeroinitializer\n"
+          "define i32 @main() { %x = load i8, ptr @g\nret i32 0 }", true, bits);
+    check("@g = internal global [" + over + " x i8] zeroinitializer\n"
+          "define i32 @main() { %x = load i8, ptr @g\nret i32 0 }", false, bits);
+    std::string wrapped = bits == 32 ? "4294967300" : "18446744073709551620";
+    check("@g = internal global [16 x i8] zeroinitializer, align 8\n"
+          "define i32 @main() { store i32 0, ptr getelementptr (i8, ptr @g, i128 " +
+          wrapped + "), align 4\nret i32 0 }", false, bits);
     std::string prefix = "define i32 @main() { %a = alloca [16 x i8], align 8\n";
     check(prefix + "%p = getelementptr i8, ptr %a, i64 4\n"
           "store i32 7, ptr %p, align 4\n%v = load i32, ptr %p, align 4\nret i32 %v }",

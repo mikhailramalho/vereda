@@ -109,7 +109,6 @@ int *create_fresh_int_array(int size) {
   return arr;
 }
 // Imported from ESBMC regression/esbmc/github_1259_unroll-2-v2-fail
-// Needs: --memory-leak-check
 // RUN: --ub-div-by-zero-check=false --force-malloc-success '-D__builtin_unreachable()' --vla-size-check=false -m32 --memory-leak-check --no-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \bforgotten memory\b

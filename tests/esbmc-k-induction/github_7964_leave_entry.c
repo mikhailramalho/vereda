@@ -18,8 +18,8 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/github_7964_leave_entry
 // Rewritten without __ESBMC_same_object: p is a until it moves to b.
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 10
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^\s+FAILED\s+\[main\.array-bounds-violated\.1\]\s+line 12\s+dereference failure: array bounds violated$
+// Vereda: verdict SUCCESSFUL
