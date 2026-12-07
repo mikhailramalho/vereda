@@ -16,4 +16,4 @@ All 178 expected-FALSE tasks were attempted twice with head: 66 FALSE outcomes, 
 
 Candidate follow-up issues are large-ECA IR-preparation profiling, longer benchmark-box measurements, and exact extensions for fixed stack objects or pure intrinsics. Arithmetic, pointer state, multiple input reads and other properties remain with BMC. K-induction and invariant synthesis remain outside this deliverable.
 
-Follow-up issues: #1065 (interval input classes), #1066 (arithmetic on concrete state), #1067 (FALSE with the concrete path), #1068 (arrays, heap and several reads), #1069 (nested loops, callee loops and recursion).
+Follow-up issues: #1065 (interval input classes), #1066 (arithmetic on concrete state), #1067 (FALSE with the concrete path), #1068 (arrays, heap and several reads), #1069 (nested loops, callee loops and recursion), #1070 (the loop in a callee and nondet reads outside it, for product-lines).
