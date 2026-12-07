@@ -28,7 +28,7 @@ static unsigned long descend(unsigned long n) {
     return descend(n - 1) + descend(n - 2);
 #else
   if (n != 0)
-    return descend(n - 1) + 1;
+    return descend(n - 1) * 3 + 1;
 #endif
   return 0;
 }
