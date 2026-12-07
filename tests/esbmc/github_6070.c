@@ -9,7 +9,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_6070
-// Needs: --k-induction --cex-output out.cex
+// Needs: --cex-output out.cex
 // RUN: --k-induction --multi-property --cex-output out.cex
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

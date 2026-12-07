@@ -6,7 +6,7 @@
 // EXPECT: ^VERIFICATION FAILED$
 extern void __VERIFIER_assert(int);
 
-int f(int n) {
+__attribute__((disable_tail_calls)) int f(int n) {
   if (n <= 0)
     return 0;
   return 1 + f(n - 1);

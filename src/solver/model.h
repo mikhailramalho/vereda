@@ -36,6 +36,13 @@ public:
     return it->second ? &*it->second : nullptr;
   }
 
+  // Instantiate a summary step at the iteration reached by trace replay.
+  // In particular, select(nondet_array, k) becomes select(nondet_array, i).
+  encode::Term atIteration(const encode::Term &e, const encode::Term &index,
+                           const llvm::APInt &iteration) {
+    return terms.substitute(e, index, terms.bv(iteration));
+  }
+
   // Records that e is known to be true in this model, avoiding a solver
   // evaluation of a large violated-check term during trace building.
   void assumeTrue(const encode::Term &e) {

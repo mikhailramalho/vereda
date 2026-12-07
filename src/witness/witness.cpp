@@ -354,20 +354,35 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   // library model gets none, and so does a value with no C constant.
   std::string content;
   raw_string_ostream os(content);
-  const walker::Step *target = nullptr;
+  std::optional<walker::Step> target;
   size_t lastBranching = std::string::npos; // where the last waypoint starts, if branching
   // The input file of each interned location, or null.
   DenseMap<uint32_t, const Source *> sourceByLoc;
-  for (const walker::Step &step : trace) {
+  StringSet<> omitted;
+  auto omit = [&](const walker::Step &step, StringRef reason) {
+    std::string key =
+        std::to_string(step.loc) + ":" + std::to_string(step.text) + ":" + reason.str();
+    if (!omitted.insert(key).second)
+      return;
+    const auto &loc = trace.loc(step);
+    errs() << "vereda: omitting witness waypoint at " << loc.file << ":" << loc.line
+           << ":" << loc.col << " (" << trace.text(step) << "): " << reason << "\n";
+  };
+  auto visit = [&](const walker::Step &step) {
     bool isCheck = step.kind == walker::Step::Check;
     if ((isCheck && step.check != violated) || step.kind == walker::Step::Assignment ||
         step.kind == walker::Step::Assumption)
-      continue;
-    if (!model.reaches(step.guard))
-      continue;
+      return false;
+    const APInt *reached = model.value(step.guard);
+    if (!reached) {
+      omit(step, "cannot recover path guard");
+      return false;
+    }
+    if (!reached->isOne())
+      return false;
     if (isCheck) {
-      target = &step;
-      break;
+      target = step;
+      return true;
     }
     const ir::SourceLoc &stepLoc = trace.loc(step);
     auto [src, fresh] = sourceByLoc.try_emplace(step.loc);
@@ -376,7 +391,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       src->second = file == files.end() ? nullptr : &file->second;
     }
     if (!src->second || !stepLoc.line)
-      continue;
+      return false;
     const Source &source = *src->second;
     if (step.kind == walker::Step::Branch) {
       auto [it, fresh] =
@@ -388,9 +403,11 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
         waypoint(os, "branching", stepLoc.file, it->second->first, it->second->second,
                  stepLoc.function, trace.text(step));
       }
-      continue;
+      return false;
     }
     std::string value = constraint(model, trace, step, info);
+    if (value.empty())
+      omit(step, "cannot represent call result");
     if (!value.empty()) {
       lastBranching = std::string::npos;
       auto [it, fresh] =
@@ -400,6 +417,42 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       waypoint(os, "function_return", stepLoc.file, stepLoc.line, it->second, stepLoc.function,
                value);
     }
+    return false;
+  };
+  size_t range = 0;
+  for (size_t pos = 0; pos < trace.size() && !target;) {
+    const auto &ranges = trace.summaryRanges();
+    if (range >= ranges.size() || ranges[range].begin != pos) {
+      visit(trace[pos++]);
+      continue;
+    }
+    const auto &summary = ranges[range++];
+    const APInt *entered = model.value(summary.guard);
+    const APInt *count = entered && entered->isOne() ? model.value(summary.trips) : nullptr;
+    if (count) {
+      // APInt keeps the loop's own width; no host-width trip-count limit.
+      APInt iteration(count->getBitWidth(), 0), trips = *count;
+      for (; iteration.ult(trips) && !target; ++iteration)
+        for (size_t i = summary.begin; i < summary.end; ++i) {
+          walker::Step step = trace[i];
+          // Assignment/assumption terms are irrelevant to violation witnesses.
+          if (step.kind == walker::Step::Assignment || step.kind == walker::Step::Assumption ||
+              (step.kind == walker::Step::Check && step.check != violated))
+            continue;
+          step.guard = model.atIteration(step.guard, summary.index, iteration);
+          if (step.value)
+            step.value = model.atIteration(step.value, summary.index, iteration);
+          if (visit(step))
+            break;
+        }
+    } else if (!entered || !entered->isZero()) {
+      for (size_t i = summary.begin; i < summary.end; ++i)
+        if (trace[i].kind == walker::Step::Call || trace[i].kind == walker::Step::Branch)
+          omit(trace[i], "cannot recover summary iteration count");
+        else if (trace[i].kind == walker::Step::Check && trace[i].check == violated)
+          visit(trace[i]);
+    }
+    pos = summary.end;
   }
   // The witness states unreach-call, which only a call to reach_error
   // violates.

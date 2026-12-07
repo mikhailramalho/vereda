@@ -35,8 +35,5 @@ int main(void){
 }
 
 // Imported from ESBMC regression/k-induction/eureka_05
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
