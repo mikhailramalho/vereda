@@ -321,7 +321,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
                  se.isLoopInvariant(delta->getStart(), l) &&
                  se.isLoopInvariant(delta->getStepRecurrence(se), l)) {
           // Integrate a + b*k in the ring of bitvectors. All coefficients
-          // must be invariant, including dependencies on other header phis.
+          // must be invariant once the recurrences proved for other header
+          // phis are substituted.
           SmallVector<SCEVUse, 3> coefficients{
               se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())),
               delta->getStart(), delta->getStepRecurrence(se)};

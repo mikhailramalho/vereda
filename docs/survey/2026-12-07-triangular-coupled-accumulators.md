@@ -21,7 +21,8 @@ modulo 2^w, evaluated by #1038's existing code. No no-wrap flag is assumed.
 
 Tests: increasing and decreasing (wrapping) `q`, two accumulators reading
 `q`, `q` updated from the inner index, unsigned long wrap, each as a safe and
-a false pair at `-m32` and `-m64`, plus a cyclic pair that keeps its
+a false pair at `-m32` and `-m64`, a narrow `unsigned char` q that
+wraps and is not summarised, plus a cyclic pair that keeps its
 unwinding assertion. `summary_count_accumulator_coupled.c` now reaches its
 assertion instead of an unwinding one. Every C example also ran natively
 under ASan and UBSan.
@@ -33,3 +34,5 @@ main or #1038: none of them has this shape.
 Not handled: delta coefficients hidden in bitwise IR (`2*q + 1` becomes
 `(q << 1) | 1`, a SCEVUnknown) and cubic recurrences, including an inner
 trip count that varies with the outer loop.
+
+Follow-up issues: #1075 (bitwise deltas), #1076 (cubic recurrences).
