@@ -2031,10 +2031,11 @@ private:
   }
 
   memory::State merged(const SmallVectorImpl<Arrival> &arrivals, const Term &guard) {
-    memory::State st = arrivals[0].mem;
-    for (unsigned i = 1; i < arrivals.size(); ++i)
-      st = mem.ite(t.past(arrivals[i].guard, guard), arrivals[i].mem, st);
-    return st;
+    SmallVector<std::pair<Term, const memory::State *>, 8> arms;
+    arms.reserve(arrivals.size());
+    for (const Arrival &a : arrivals)
+      arms.emplace_back(t.past(a.guard, guard), &a.mem);
+    return mem.merge(arms);
   }
 
   // Allocation-failure exits collect one state per loop iteration. These
@@ -3472,11 +3473,20 @@ private:
     Term after = t.boolean(false), result;
     for (const Return &r : frame.returns)
       after = t.lor(after, r.guard);
-    for (unsigned i = 0; i < frame.returns.size(); ++i) {
-      const Return &r = frame.returns[i];
-      Term cond = t.past(r.guard, after);
-      result = result ? t.ite(cond, r.value, result) : r.value;
-      st = i ? mem.ite(cond, r.mem, st) : r.mem;
+    if (!frame.returns.empty()) {
+      SmallVector<std::pair<Term, const memory::State *>, 8> memArms;
+      SmallVector<std::pair<Term, Term>, 8> valArms;
+      memArms.reserve(frame.returns.size());
+      valArms.reserve(frame.returns.size());
+      for (const Return &r : frame.returns) {
+        Term cond = t.past(r.guard, after);
+        memArms.emplace_back(cond, &r.mem);
+        if (r.value)
+          valArms.emplace_back(cond, r.value);
+      }
+      if (!valArms.empty())
+        result = t.choose(valArms);
+      st = mem.merge(memArms);
     }
     if (context.bindingsMark)
       enc.restoreBindings(*context.bindingsMark);

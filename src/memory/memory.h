@@ -188,6 +188,9 @@ public:
 
   State initial(); // nondet contents
   State ite(encode::Term c, const State &a, const State &b);
+  // Multi-way merge of pairwise mutually exclusive (guard, state) arms whose
+  // disjunction holds; groups matching cell and array values with Terms::choose.
+  State merge(llvm::ArrayRef<std::pair<encode::Term, const State *>> arms);
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
