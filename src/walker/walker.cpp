@@ -1564,7 +1564,7 @@ private:
       if (!pragma && getBooleanLoopAttribute(l, "llvm.loop.unroll.enable"))
         pragma = 0;
     }
-    if (!start && !pragma && opts.summarise && !opts.uninitCheck && summarise(frame, fi, l))
+    if (!pragma && opts.summarise && !opts.uninitCheck && summarise(frame, fi, l, start))
       return;
     unsigned number = fi.loopNumber.lookup(l);
     auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
@@ -1696,17 +1696,17 @@ private:
     }
   }
 
-  // Walks loop l as one iteration at a nondet index k below its trip count,
-  // which keeps every check of its body (ESBMC's array loop summaries), and
-  // leaves it with the values its header has after the last iteration and
-  // its store's elements written at once (memory.h). False, with nothing
+  // Walks the suffix of loop l at one nondet absolute index begin <= k < trips.
+  // Keeps the prefix state and every suffix check, then leaves the loop with
+  // its header values at trips and its suffix elements written at once
+  // (memory.h). False, with nothing
   // walked, when l does not have the shape analysis/loops.h describes or a
   // value the summary needs has no term here: l is then unrolled.
   // Iterations up to which a loop with no store is unrolled when its count
   // is a constant.
   static constexpr uint64_t UnrolledChecks = 256;
 
-  bool summarise(Frame &frame, FunctionInfo &fi, Loop *l) {
+  bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
     if (summary || (iterated && l->contains(iterated)))
@@ -1801,9 +1801,17 @@ private:
     for (PHINode &phi : sum.exit->phis())
       if (auto *v = dyn_cast<Instruction>(phi.getIncomingValueForBlock(header)); v && l->contains(v))
         last.push_back({v, at(v, trips)});
+    // The trip count has the loop's own width; a resume point it cannot
+    // represent leaves the loop unrolled.
+    if (trips.width() < 32 && begin >> trips.width())
+      return false;
+    Term lower = t.bv(begin, trips.width());
+    Term remaining = t.ite(t.ult(lower, trips), t.sub(trips, lower), t.bv(0, trips.width()));
     Term start;
     if (sum.store) {
       start = evaluate(frame, fi, sum.address->getStart(), l, {});
+      if (start)
+        start = mem.advance(start, t.bv(uint64_t(begin) * sum.stride, mem.pointerBits()));
       const APInt *object = start ? t.constant(mem.object(start)) : nullptr;
       if (!object || object->isZero())
         return false;
@@ -1820,16 +1828,21 @@ private:
     encode::Encoder::Facts facts = common(arrivals), inside = facts;
     Term body = t.boolean(false);
     if (walk) {
-      Term inRange = t.ult(k, trips);
+      // k remains an absolute iteration number; the checkpoint already owns
+      // every effect before begin, including its checks and nondet bindings.
+      Term inRange = t.land(t.lnot(t.ult(k, lower)), t.ult(k, trips));
       body = t.land(guard, inRange);
-      enc.learn(inRange, inside); // k < trips holds in the iteration
-      // Built after body, which keeps k < trips: every term with k counts
-      // only under body, or as an element the loop wrote, n < trips, once
-      // substitute puts n for k; there, terms fold as if it held.
+      enc.learn(inRange, inside);
+      // Every term with k counts only under body, or as a suffix element
+      // the loop wrote. The memory lambda substitutes begin + n for k,
+      // with n < remaining, so the same range holds there.
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
     }
     if (!t.isFalse(body)) {
+      // Keep exits from the prefix separate from this iteration's exit.
+      SmallVector<Arrival, 2> prefixExits = std::move(frame.arrivals[sum.exit]);
+      frame.arrivals.erase(sum.exit);
       frame.arrivals[header].push_back({body, first, st, inside});
       size_t traceBegin = trace.size();
       summary = Summarising{l, k, sum.store, {}, 0};
@@ -1840,17 +1853,19 @@ private:
         trace.summarise(traceBegin, k, trips, guard);
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
-      frame.arrivals.erase(sum.exit);
+      frame.arrivals[sum.exit] = std::move(prefixExits);
       auto [stored, bits] = summary->stored;
       summary.reset();
       if (stored) {
         unsigned width = k.width(), ptrBits = mem.pointerBits();
         mem.summarise(st, start, sum.stride, sum.store->getValueOperand()->getType(),
-                      enc.resize(trips, ptrBits, false),
-                      [&t = t, k, width, ptrBits, stored, bits](const Term &n) {
+                      enc.resize(remaining, ptrBits, false),
+                      [&t = t, k, lower, width, ptrBits, stored, bits](const Term &n) {
                         Term i = width < ptrBits   ? t.extract(n, width - 1, 0)
                                        : width > ptrBits ? t.zext(n, width - ptrBits)
                                                          : n;
+                        // Memory numbers elements from the suffix start.
+                        i = t.add(i, lower);
                         return std::make_pair(t.substitute(stored, k, i), t.substitute(bits, k, i));
                       });
       }
