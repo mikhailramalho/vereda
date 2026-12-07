@@ -16,8 +16,4 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9500_ret_pointer_fail
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

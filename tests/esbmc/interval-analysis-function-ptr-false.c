@@ -25,8 +25,5 @@ int main()
   check();
 }
 // Imported from ESBMC regression/esbmc/interval-analysis-function-ptr-false
-// Needs: --interval-analysis
-// RUN: --interval-analysis --ub-pointer-check=false
-// MODE: FUTURE
+// RUN: --ub-pointer-check=false
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

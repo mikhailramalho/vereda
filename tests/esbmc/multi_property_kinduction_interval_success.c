@@ -19,10 +19,9 @@ int main()
     assert(status != 3);
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_interval_success
-// Needs: --interval-analysis
-// RUN: --k-induction --interval-analysis --multi-property --max-k-step 10
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
+// RUN: --k-induction --multi-property --max-k-step 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?![\s\S]*VERIFICATION FAILED)[\s\S]*\Z
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

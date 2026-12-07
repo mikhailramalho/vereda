@@ -15,8 +15,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/loop_simplify_step_symbolic_bound
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

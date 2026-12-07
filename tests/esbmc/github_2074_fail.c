@@ -5,8 +5,8 @@ int f(unsigned char x)
   return x;
 }
 // Imported from ESBMC regression/esbmc/github_2074_fail
-// Needs: --interval-analysis
-// RUN: --function f --interval-analysis
-// MODE: FUTURE
+// RUN: --function f
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

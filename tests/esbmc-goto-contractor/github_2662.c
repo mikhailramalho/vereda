@@ -15,8 +15,8 @@ int main(){
 }
 
 // Imported from ESBMC regression/goto-contractor/github_2662
-// Needs: --interval-analysis --goto-contractor
-// RUN: --interval-analysis --goto-contractor --incremental-bmc
+// Needs: --goto-contractor
+// RUN: --goto-contractor --incremental-bmc
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$
 // Vereda: verdict none

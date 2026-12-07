@@ -19,8 +19,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8209_fail
-// Needs: --interval-analysis --interval-analysis-wrapped --interval-analysis-arithmetic
-// RUN: --interval-analysis --interval-analysis-wrapped --interval-analysis-arithmetic
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

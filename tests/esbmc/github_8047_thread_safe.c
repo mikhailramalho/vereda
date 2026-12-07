@@ -22,8 +22,7 @@ int main()
   __VERIFIER_assert(g == 0 || g == 7 || g == -100); // g in range
 }
 // Imported from ESBMC regression/esbmc/github_8047_thread_safe
-// Needs: --interval-symex-assert
-// RUN: --interval-symex-assert
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN
