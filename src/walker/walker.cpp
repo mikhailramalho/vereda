@@ -1402,7 +1402,7 @@ private:
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
-    auto pre = anyIteration(fi, l, st, guard);
+    auto pre = anyIteration(frame, fi, l, st, guard);
     frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
     Transition iteration;
     // Also disables optimisations that assume an iteration starts at entry.
