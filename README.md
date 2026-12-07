@@ -139,7 +139,7 @@ The main verifier flags:
 | `--multi-property` | Check every property instead of stopping at the first violation |
 | `--witness FILE` | Write the first counterexample that reaches `reach_error` as an SV-COMP violation witness (YAML 2.0); `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
-| `--property unreach-call\|no-overflow\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_FREE` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets unreach-call, no-overflow and termination |
+| `--property unreach-call\|no-overflow\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets unreach-call, no-overflow and termination |
 | `--force-malloc-success` | `malloc` never returns null |
 | `--no-assertions` | Disable user assertion checks; unwinding and recursion checks remain enabled |
 | `--error-label L` | Report reaching the C label `L` as a failed assertion, `error label`, as ESBMC's `--error-label` (off with `--no-assertions`) |

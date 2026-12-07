@@ -600,7 +600,10 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     model.assumeTrue(c.violated);
     vereda::witness::printCounterexample(model, trace, checks, idx, outs(),
                                            showLibraryStates);
-    if (witnessInfo && !witnessWritten) {
+    if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
+      errs() << "vereda: no witness: non-termination needs a lasso witness\n";
+    if (witnessInfo && !witnessWritten &&
+        c.property != vereda::checks::Property::NonTermination) {
       outs().flush(); // the file may be standard output too
       Error err = vereda::witness::violationWitness(
           model, trace, checks, idx, *witnessInfo, entry,
@@ -704,7 +707,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
              p == vereda::checks::Property::HeapObjectBounds ||
              p == vereda::checks::Property::ExpiredPointer;
     };
-    svcomp(!bug || property == Property::Termination ? "UNKNOWN"
+    svcomp(verdict.check->property == vereda::checks::Property::NonTermination ? "FALSE_TERMINATION"
+           : !bug || property == Property::Termination ? "UNKNOWN"
            : property == Property::UnreachCall ? "FALSE_REACH"
            : property == Property::ValidMemCleanup ? "FALSE_MEMCLEANUP"
            : verdict.check->property == vereda::checks::Property::MemoryLeak ? "FALSE_MEMTRACK"
@@ -809,7 +813,7 @@ static int run(int argc, char **argv) {
                                           property == Property::ValidMemSafety),
                        errorLabel, unchecked, property == Property::ValidMemSafety,
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
-                       multiProperty);
+                       multiProperty, property == Property::Termination);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
