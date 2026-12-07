@@ -1696,14 +1696,25 @@ private:
     BasicBlock *header = l->getHeader();
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
     SmallPtrSet<const Value *, 16> phiObjects;
+    bool symbolicPointerObject = false;
     for (PHINode &phi : header->phis()) {
       if (!containsPointer(phi.getType()))
         continue;
       if (!phi.getType()->isPointerTy() || phi.getType()->getPointerAddressSpace())
         throw Unsupported("a loop transition with an aggregate or address-space pointer phi");
-      // Follow only provenance-preserving operations. In particular, do not
-      // let ValueTracking look through an integer round trip or a freeze of
-      // poison. Every leaf must name the same object on every iteration.
+      // Within the loop follow only object-preserving operations, not an
+      // integer round trip or freeze of poison. Already evaluated pointer
+      // values are fixed roots regardless of their defining instruction.
+      SmallVector<const Value *, 4> objects;
+      auto fixed = [&](const Value *v) {
+        if (isa<GlobalVariable, ConstantPointerNull>(v))
+          return true;
+        if (auto *a = dyn_cast<Argument>(v))
+          return a->getParent() == header->getParent();
+        auto *i = dyn_cast<Instruction>(v);
+        return i && i->getFunction() == header->getParent() &&
+               current(fi.li, i, l) && fi.dt.dominates(i, header);
+      };
       SmallVector<const Value *, 16> work{&phi};
       SmallPtrSet<const Value *, 32> seen;
       while (!work.empty()) {
@@ -1712,6 +1723,13 @@ private:
           continue;
         if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
           throw Unsupported("a loop transition with an unexplained pointer phi");
+        // Stop at an already evaluated value, even a load or allocation.
+        // Its symbolic object term includes null and invalid provenance;
+        // neither is filtered out of the arbitrary-iteration state.
+        if (fixed(v)) {
+          objects.push_back(v);
+          continue;
+        }
         if (auto *g = dyn_cast<GEPOperator>(v))
           work.push_back(g->getPointerOperand());
         else if (auto *p = dyn_cast<PHINode>(v))
@@ -1723,30 +1741,29 @@ private:
         } else if (auto *op = dyn_cast<Operator>(v);
                    op && op->getOpcode() == Instruction::BitCast)
           work.push_back(op->getOperand(0));
-        else if (!isa<GlobalVariable, AllocaInst>(v))
+        else
           throw Unsupported("a loop transition with an unexplained pointer phi");
       }
-      SmallVector<const Value *, 4> objects;
-      getUnderlyingObjects(&phi, objects, nullptr, 0);
       if (objects.empty())
         throw Unsupported("a loop transition with an unrooted pointer phi");
       auto &pointers = pointerObjects[&phi];
       for (const Value *o : objects) {
-        auto *a = dyn_cast<AllocaInst>(o);
-        if (!isa<GlobalVariable>(o) &&
-            (!a || a->getFunction() != header->getParent() ||
-             !current(fi.li, a, l) || !fi.dt.dominates(a, header)))
-          throw Unsupported("a loop transition with a pointer phi into a varying object");
-        Term p = a ? enc.bound(a) : enc.value(o);
+        Term p = isa<Instruction, Argument>(o) ? enc.bound(o) : enc.value(o);
         if (!p)
           throw Unsupported("a loop transition with an unbound pointer phi object");
         pointers.push_back(mem.object(p));
-        phiObjects.insert(o);
+        SmallVector<const Value *, 4> underlying;
+        getUnderlyingObjects(o, underlying, nullptr, 0);
+        symbolicPointerObject |= underlying.empty();
+        for (const Value *root : underlying) {
+          phiObjects.insert(root);
+          symbolicPointerObject |= !isa<GlobalVariable, AllocaInst>(root);
+        }
       }
     }
     if (!pointerObjects.empty()) {
-      // These stack and global objects cannot be legally freed or reallocated. Refuse
-      // explicit lifetime changes, including those hidden in direct callees.
+      // Keep each root object alive throughout the loop. Refuse lifetime
+      // changes, including those hidden in direct callees.
       SmallVector<const BasicBlock *, 16> blocks(l->block_begin(), l->block_end());
       SmallPtrSet<const Function *, 16> visited;
       while (!blocks.empty())
@@ -1761,7 +1778,7 @@ private:
             if (auto *life = dyn_cast<LifetimeIntrinsic>(c)) {
               SmallVector<const Value *, 4> objects;
               getUnderlyingObjects(life->getArgOperand(0), objects);
-              if (c->getFunction() != header->getParent() || objects.empty() ||
+              if (symbolicPointerObject || c->getFunction() != header->getParent() || objects.empty() ||
                   llvm::any_of(objects, [&](const Value *o) {
                     return !isa<GlobalVariable, AllocaInst>(o) || phiObjects.contains(o);
                   }))
