@@ -41,10 +41,11 @@ struct Verdict {
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                llvm::function_ref<void(const checks::Check &, Model &)> violated);
 
-// Non-incremental mode: asserts safety checks in order (joint disjunctions
-// for unwinding and under all). Before a further query it renews t's solver,
+// Non-incremental mode: asserts leading Boolean-literal safety checks alone,
+// then joins the remaining checks once their first check is compound.
+// Unwinding and all mode also join checks. Before a further query it renews t's solver,
 // removing the previous query assertion while retaining global constraints.
-// Single-property unwinding narrows a SAT disjunction to the first failure.
+// Single-property solving narrows a SAT disjunction to the first failure.
 // Sets solverUsed if at least one check() call was made.
 // violated gets one Model per solver answer, shared by every check that answer violates.
 Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, bool all,
