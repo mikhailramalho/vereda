@@ -129,7 +129,10 @@ static cl::opt<bool> overflowCheck(
     cl::desc("Both overflow flags; of it and either one's own flag, the later decides"),
     cl::init(true));
 static cl::opt<bool> memoryLeakCheck(
-    "memory-leak-check", cl::desc("Check for memory leaks (not implemented)"));
+    "memory-leak-check", cl::desc("Check for unfreed heap objects at program end"));
+static cl::opt<bool> noReachableMemoryLeak(
+    "no-reachable-memory-leak",
+    cl::desc("With --memory-leak-check, check only unreachable heap objects"));
 static cl::opt<bool> ubDataRaceCheck(
     "ub-data-race-check", cl::desc("Check for data races (not implemented)"));
 static cl::opt<bool> deadlockCheck(
@@ -353,6 +356,8 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("valid-memsafety");
   if (property == Property::ValidMemCleanup)
     on.push_back("valid-memcleanup");
+  if (all && memoryLeakCheck)
+    on.push_back(noReachableMemoryLeak ? "memory-leak (unreachable)" : "memory-leak");
   if (all && ubDivByZeroCheck)
     on.push_back("div-by-zero");
   if (all && vlaSizeCheck)
@@ -512,6 +517,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
                                      checkUninit,
                                      boundedLimit,
                                      loopBounds};
+    walkOpts.memoryLeakCheck = memoryLeakCheck;
+    walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
@@ -791,8 +798,16 @@ static int run(int argc, char **argv) {
   // With an error stream, a bad option returns false instead of exiting with 1.
   if (!cl::ParseCommandLineOptions(argc, argv, "Vereda: LLVM-IR verifier\n", &errs()))
     return ErrorExit;
-  for (auto [enabled, flag] : {std::pair{bool(memoryLeakCheck), "--memory-leak-check"},
-                              {bool(ubDataRaceCheck), "--ub-data-race-check"},
+  if ((memoryLeakCheck || noReachableMemoryLeak) && property != Property::All) {
+    errs() << "vereda: --memory-leak-check and --no-reachable-memory-leak require "
+              "--property all\n";
+    return ErrorExit;
+  }
+  if (noReachableMemoryLeak && !memoryLeakCheck) {
+    errs() << "vereda: --no-reachable-memory-leak requires --memory-leak-check\n";
+    return ErrorExit;
+  }
+  for (auto [enabled, flag] : {std::pair{bool(ubDataRaceCheck), "--ub-data-race-check"},
                               {bool(deadlockCheck), "--deadlock-check"}}) {
     if (enabled) {
       errs() << "vereda: " << flag << " is not implemented\n";
@@ -862,7 +877,9 @@ static int run(int argc, char **argv) {
                        ubUninitCheck && property == Property::All,
                        ubPointerCheck && (property == Property::All ||
                                           property == Property::ValidMemSafety),
-                       errorLabel, unchecked, property == Property::ValidMemSafety,
+                       errorLabel, unchecked,
+                       property == Property::ValidMemSafety ||
+                           (memoryLeakCheck && noReachableMemoryLeak),
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
                        multiProperty, property == Property::Termination);
   if (!module) {

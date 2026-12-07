@@ -10,9 +10,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_property_interval_assume_asserts_pass
-// Needs: --interval-analysis --interval-analysis-assume-asserts
-// RUN: --interval-analysis --interval-analysis-assume-asserts --multi-property
-// MODE: FUTURE
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?![\s\S]*VERIFICATION FAILED)[\s\S]*\Z
-// Vereda: verdict none

@@ -24,8 +24,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8097_struct_tm_fail
-// Needs: --memory-leak-check --no-reachable-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

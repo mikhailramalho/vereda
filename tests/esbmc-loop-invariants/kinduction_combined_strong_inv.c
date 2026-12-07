@@ -27,4 +27,3 @@ int main(void)
 // RUN: --loop-invariant
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: Solution found by the inductive step

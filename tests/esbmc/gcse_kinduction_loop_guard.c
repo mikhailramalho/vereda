@@ -66,8 +66,8 @@ ELSE:
     return 0;
 }
 // Imported from ESBMC regression/esbmc/gcse_kinduction_loop_guard
-// Needs: --sv-comp --interval-analysis --max-inductive-step 3
-// RUN: --sv-comp --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --interval-analysis --k-induction --max-inductive-step 3 --max-k-step 6
+// Needs: --max-inductive-step 3
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --k-induction --max-inductive-step 3 --max-k-step 6
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$
 // Vereda: verdict none

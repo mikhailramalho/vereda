@@ -103,7 +103,7 @@ int *create_fresh_int_array(int size) {
 
 
 // Imported from ESBMC regression/esbmc-unix2/github_1270_1
-// Needs: --context-bound 2 --memory-leak-check --no-abnormal-memory-leak
+// Needs: --context-bound 2 --no-abnormal-memory-leak
 // RUN: --force-malloc-success --context-bound 2 --memory-leak-check --no-abnormal-memory-leak
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

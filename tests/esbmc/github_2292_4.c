@@ -21,8 +21,4 @@ void main()
   assert(e);
 }
 // Imported from ESBMC regression/esbmc/github_2292_4
-// Needs: --interval-analysis --interval-analysis-simplify
-// RUN: --interval-analysis --interval-analysis-simplify
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
