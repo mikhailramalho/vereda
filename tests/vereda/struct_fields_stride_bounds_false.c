@@ -1,5 +1,6 @@
 // RUN: -m32
 // RUN: -m64
+// EXPECT: FAILED +\[main\.array-bounds-violated\.1\].*dereference failure: array bounds violated
 // EXPECT: ^VERIFICATION FAILED$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);

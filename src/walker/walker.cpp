@@ -1037,7 +1037,10 @@ private:
             (access->isPointerTy() && access->getPointerAddressSpace() != 0))
           return std::nullopt;
         unsigned width = dl.getTypeStoreSize(access).getFixedValue();
-        uint64_t offset = at.constant.getZExtValue() % stride;
+        APInt remainder = at.constant.srem(APInt(at.constant.getBitWidth(), stride));
+        if (remainder.isNegative())
+          remainder += APInt(at.constant.getBitWidth(), stride);
+        uint64_t offset = remainder.getZExtValue();
         if (!isPowerOf2_32(width) || width > 8 || width > stride - offset)
           return std::nullopt;
         memory::Memory::Field field{offset, width, access->isPointerTy()};

@@ -1546,8 +1546,14 @@ bool Memory::canSummariseFields(Term first, uint64_t stride, Term count, unsigne
     return true;
   // A wrapped source offset can reach a different column even when the
   // recurrence's stride is a multiple of the layout stride.
-  if (stride % storage->stride || fieldPointer(first, bytes) == first || ptrBits > 64)
+  Term mapped = fieldPointer(first, bytes);
+  if (stride % storage->stride || mapped == first || ptrBits > 64)
     return false;
+  // Summaries replace whole column elements, so partial stores cannot use them.
+  uint64_t child = t.constant(object(mapped))->getZExtValue();
+  for (const FieldStorage &field : storage->fields)
+    if (field.object == child && field.field.bytes != bytes)
+      return false;
   auto start = t.range(offset(first)), trips = t.range(count);
   if (!start || !trips)
     return false;
@@ -2537,7 +2543,7 @@ void Memory::fill(State &st, uint64_t o, Term byte) {
 bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *name,
                         const std::function<Term(const Term &j, const Term &d)> &valueAt) {
   using U = unsigned __int128;
-  if (n < MinSeparate || o == 0 || o >= objects.size())
+  if (n < MinSeparate || o == 0 || o >= objects.size() || fieldStorage.count(o))
     return false;
   if (ptrBits < 64 && n >= (U(1) << ptrBits))
     return false;
@@ -2699,7 +2705,7 @@ bool Memory::fillElementRange(State &st, Term p, Term elem, uint64_t stride, uin
 
 bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n) {
   using U = unsigned __int128;
-  if (n < MinSeparate || o == 0 || o >= objects.size())
+  if (n < MinSeparate || o == 0 || o >= objects.size() || fieldStorage.count(o))
     return false;
   if (ptrBits < 64 && n >= (U(1) << ptrBits))
     return false;
@@ -3816,7 +3822,11 @@ void Memory::storeConstant(State &st, Term p, const Constant *c,
   if (isa<UndefValue>(c)) // also poison: leave the contents nondet
     return;
   if (c->isNullValue()) {
-    fillOrSet(st, p, t.bv(0, 8), dl.getTypeStoreSize(ty).getFixedValue());
+    // Array storage is measured in bytes: computing its bit size first can
+    // overflow for the sparse, near-address-space-sized arrays we support.
+    uint64_t bytes = ty->isArrayTy() ? dl.getTypeAllocSize(ty).getFixedValue()
+                                      : dl.getTypeStoreSize(ty).getFixedValue();
+    fillOrSet(st, p, t.bv(0, 8), bytes);
     return;
   }
   if (auto *cf = dyn_cast<ConstantFP>(c)) { // memory holds a float's bits
