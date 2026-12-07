@@ -50,7 +50,7 @@ int main()
     f = 2;
 }
 // Imported from ESBMC regression/goto-coverage/github_2106_2
-// Needs: --condition-coverage --k-induction --base-k-step 3 --no-standard-checks
+// Needs: --condition-coverage --base-k-step 3 --no-standard-checks
 // RUN: --condition-coverage --k-induction --base-k-step 3 --function y --no-standard-checks
 // MODE: FUTURE
 // EXPECT: ^Reached Conditions:  2

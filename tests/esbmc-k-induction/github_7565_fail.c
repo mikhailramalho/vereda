@@ -16,9 +16,8 @@ test:
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_7565_fail
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*Bug found.*$
-// Vereda: verdict none
+// Vereda: verdict FAILED

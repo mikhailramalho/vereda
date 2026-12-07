@@ -49,7 +49,7 @@ int main(void)
   }
 }
 // Imported from ESBMC regression/esbmc/kind_reachable_states_fail
-// Needs: --k-induction --max-inductive-step 3 --interval-analysis
+// Needs: --max-inductive-step 3 --interval-analysis
 // RUN: --k-induction --max-inductive-step 3 --interval-analysis
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
