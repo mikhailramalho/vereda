@@ -51,7 +51,6 @@ int main ()
   return 1;
 }
 // Imported from ESBMC regression/esbmc/00_avg60_true-valid-deref
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check --z3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -10,9 +10,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_822_malloc_no_lhs_fail
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^  dereference failure: forgotten memory: dynamic_1_array$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: verdict FAILED

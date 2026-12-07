@@ -81,7 +81,7 @@ int main()
   
 }
 // Imported from ESBMC regression/esbmc-unix/01_malloc_21
-// Needs: --context-bound 2 --memory-leak-check
+// Needs: --context-bound 2
 // RUN: --context-bound 2 --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

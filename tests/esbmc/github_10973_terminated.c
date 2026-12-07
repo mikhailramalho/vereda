@@ -19,7 +19,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10973_terminated
-// Needs: --printf-check --memory-leak-check
+// Needs: --printf-check
 // RUN: --printf-check --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

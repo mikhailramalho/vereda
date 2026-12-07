@@ -8,8 +8,5 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8554
-// Needs: --memory-leak-check --no-reachable-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --incremental-bmc
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

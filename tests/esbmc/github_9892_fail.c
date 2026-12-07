@@ -14,9 +14,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9892_fail
-// Needs: --memory-leak-check --no-reachable-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: FAILED +\[main\.memory-leak\.1\].*forgotten memory
-// Vereda: verdict none

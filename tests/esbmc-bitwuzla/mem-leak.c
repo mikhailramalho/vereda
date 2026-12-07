@@ -12,7 +12,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/bitwuzla/mem-leak
-// Needs: --memory-leak-check
 // RUN: --bitwuzla --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

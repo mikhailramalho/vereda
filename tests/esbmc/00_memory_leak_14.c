@@ -23,7 +23,7 @@ void really ( char* p )
    p[2] = 'z';
 }
 // Imported from ESBMC regression/esbmc/00_memory_leak_14
-// Needs: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
+// Needs: --no-abnormal-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

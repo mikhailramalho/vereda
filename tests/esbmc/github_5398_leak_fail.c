@@ -8,7 +8,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5398_leak_fail
-// Needs: --malloc-zero-is-null --memory-leak-check
+// Needs: --malloc-zero-is-null
 // RUN: --force-malloc-success --malloc-zero-is-null --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
