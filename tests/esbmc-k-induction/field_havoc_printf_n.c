@@ -26,8 +26,7 @@ int main(void)
   }
 }
 // Imported from ESBMC regression/k-induction/field_havoc_printf_n
-// Needs: --k-induction
 // RUN: --k-induction --k-step 4 --max-k-step 5
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

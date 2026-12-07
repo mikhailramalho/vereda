@@ -20,7 +20,6 @@ main()
 }
 
 // Imported from ESBMC regression/k-induction/array
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -12,5 +12,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_interval_proved_claim
-// Needs: --k-induction --interval-analysis
+// Needs: --interval-analysis
 // RUN: --k-induction --interval-analysis --multi-property --max-k-step 10

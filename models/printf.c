@@ -457,14 +457,19 @@ int asprintf(char **p, const char *f, ...) {
   return r;
 }
 
-// glibc's checked forms abort when the text would not fit in slen, the size
-// the compiler sees for s; here the write itself is checked against the
-// object instead, so they ignore flag and slen.
+// snprintf's supplied bound is checked before any format, argument or
+// destination access, even when the text would fit. Keep the ordinary stores
+// below: an inflated supplied bound does not establish actual object bounds.
+void __chk_fail(void) __attribute__((noreturn));
+
+// The remaining checked forms still use the ordinary formatting rules.
 int __vsprintf_chk(char *s, int flag, size_t slen, const char *f, va_list ap) {
   return vsprintf(s, f, ap);
 }
 
 int __vsnprintf_chk(char *s, size_t n, int flag, size_t slen, const char *f, va_list ap) {
+  if (n > slen)
+    __chk_fail();
   return vsnprintf(s, n, f, ap);
 }
 
@@ -483,7 +488,7 @@ int __sprintf_chk(char *s, int flag, size_t slen, const char *f, ...) {
 int __snprintf_chk(char *s, size_t n, int flag, size_t slen, const char *f, ...) {
   va_list ap;
   va_start(ap, f);
-  int r = vsnprintf(s, n, f, ap);
+  int r = __vsnprintf_chk(s, n, flag, slen, f, ap);
   va_end(ap);
   return r;
 }

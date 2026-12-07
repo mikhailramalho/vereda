@@ -12,7 +12,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/goto-coverage/github_6387_6
-// Needs: --condition-coverage --k-induction
+// Needs: --condition-coverage
 // RUN: --multi-property --condition-coverage --k-induction
 // MODE: FUTURE
 // EXPECT: ^Total Conditions:  8$

@@ -5,7 +5,7 @@
 extern void __VERIFIER_assert(int);
 extern int __VERIFIER_nondet_int(void);
 
-int g(int d) {
+__attribute__((disable_tail_calls)) int g(int d) {
   if (d == 0)
     return 0;
   return g(d - 1) + 1;
