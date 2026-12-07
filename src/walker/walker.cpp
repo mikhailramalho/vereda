@@ -285,6 +285,58 @@ public:
     transitions = &out;
   }
 
+  void scalarIteration(const BasicBlock &header, std::vector<Transition> &out) {
+    Function &f = *const_cast<Function *>(header.getParent());
+    FunctionInfo &fi = info(f);
+    Loop *l = fi.li.getLoopFor(&header);
+    if (!l || l->getHeader() != &header || !l->getSubLoops().empty())
+      throw Unsupported("a scalar transition requires a loop without inner loops");
+    // No prefix is executed. Values that an outer iteration may change must
+    // be arbitrary here, even when the first entry supplied a constant.
+    for (Argument &arg : f.args())
+      if (arg.getType()->isIntegerTy())
+        enc.bind(&arg, enc.fresh(arg.getType(), "input"));
+    for (Instruction &inst : instructions(f))
+      if (!l->contains(&inst) && inst.getType()->isIntegerTy())
+        enc.bind(&inst, enc.fresh(inst.getType(), "input"));
+    // Preserve only total SSA identities outside the loop, never path facts.
+    // Phis, loads and calls remain fresh roots; in particular an outer phi
+    // is not replaced by its first incoming value on an inner-loop re-entry.
+    DenseSet<const Value *> expanded;
+    auto expand = [&](auto &&self, Value *v) -> void {
+      auto *i = dyn_cast<Instruction>(v);
+      if (!i || l->contains(i) || !expanded.insert(i).second)
+        return;
+      switch (i->getOpcode()) {
+      case Instruction::Add: case Instruction::Sub: case Instruction::Mul:
+      case Instruction::And: case Instruction::Or: case Instruction::Xor:
+      case Instruction::Select: case Instruction::Trunc: case Instruction::ZExt:
+      case Instruction::SExt: case Instruction::ICmp:
+        break;
+      default:
+        return;
+      }
+      for (Value *operand : i->operands())
+        if (!operand->getType()->isIntegerTy() ||
+            !isa<Instruction, Argument, ConstantInt>(operand))
+          return;
+      for (Value *operand : i->operands())
+        self(self, operand);
+      enc.encode(*i);
+    };
+    for (BasicBlock *b : l->blocks())
+      for (Instruction &i : *b)
+        for (Value *operand : i.operands())
+          expand(expand, operand);
+    Frame frame;
+    frame.traceInvocation = trace.nextInvocation();
+    frame.arrivals[&header].push_back({t.boolean(true), {}, mem.initial(), {}});
+    transitions = &out;
+    stack.push_back(&f);
+    transition(frame, fi, l);
+    stack.pop_back();
+  }
+
   void finalizeStopped() {
     if (stopped && !stopped->immediate && t.constraintsEpoch() != stopped->epoch) {
       enc.discardCheckpoint();
@@ -5544,6 +5596,18 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
     w.entry(entry);
     w.finishLeaks();
     w.report();
+  } catch (const Unsupported &e) {
+    return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
+  }
+  return Error::success();
+}
+
+Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
+    encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
+    Trace &trace, std::vector<Transition> &out) {
+  try {
+    Walk w(*header.getModule(), opts, enc, mem, checks, trace);
+    w.scalarIteration(header, out);
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }

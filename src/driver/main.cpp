@@ -927,37 +927,40 @@ static int run(int argc, char **argv) {
   }
 
   if (property == Property::Termination) {
-    auto [unbounded, unseen, recursiveDescent] = vereda::analysis::termination(*fn);
-    if (!unseen.empty())
-      return finish(unknown(unseen));
-    if (unbounded.empty()) {
-      results();
-      outs() << (recursiveDescent
-                     ? "\nArgument descent bounds recursion and every remaining loop is finite\n\n"
-                     : "\nSCEV bounds every loop and no function recurses\n\n");
-      successful();
-      return finish(0);
-    }
-    // A ranking is checked separately from BMC; its arbitrary iteration
-    // checks are proof obligations, never safety counterexamples.
-    {
+    bool ranked = false;
+    auto proveLoop = [&](Loop &loop) {
       auto created = vereda::solver::create(solverKind, true);
-      if (!created)
-        return finish(unknown(toString(created.takeError())));
-      BMCState rank(std::move(*created), *fn);
+      if (!created) {
+        consumeError(created.takeError());
+        return false;
+      }
+      // Each proof has fresh solver state: obligations from another loop or
+      // a failed candidate must not become assumptions of this proof.
+      BMCState rank(std::move(*created), *loop.getHeader()->getParent());
       vereda::walker::Options options;
-      bool proven = vereda::walker::ranking(*fn, options, *rank.encoder, *rank.memory,
+      bool proven = vereda::walker::ranking(loop, options, *rank.encoder, *rank.memory,
           [&](vereda::encode::Term bad) {
             return vereda::encode::checked(*rank.solver,
                 rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)})) ==
                    camada::CheckResult::UNSAT;
           });
-      if (proven) {
-        results();
-        outs() << "\nA linear ranking bounds every continuing iteration\n\n";
-        successful();
-        return finish(0);
-      }
+      ranked |= proven;
+      return proven;
+    };
+    auto [unbounded, unseen, recursiveDescent] =
+        vereda::analysis::termination(*fn, proveLoop);
+    if (!unseen.empty())
+      return finish(unknown(unseen));
+    if (unbounded.empty()) {
+      results();
+      if (ranked)
+        outs() << "\nA linear ranking bounds every continuing iteration of each remaining loop\n\n";
+      else if (recursiveDescent)
+        outs() << "\nArgument descent bounds recursion and every remaining loop is finite\n\n";
+      else
+        outs() << "\nSCEV bounds every loop and no function recurses\n\n";
+      successful();
+      return finish(0);
     }
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
