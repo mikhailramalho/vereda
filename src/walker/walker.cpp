@@ -1661,7 +1661,7 @@ private:
     Transition tr;
     tr.preMem = merged(arrivals, guard);
     mem.setContext(guard);
-    SmallVector<Term, 2> pre = anyIteration(fi, l, tr.preMem, guard);
+    SmallVector<Term, 2> pre = anyIteration(frame, fi, l, tr.preMem, guard);
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
@@ -1687,12 +1687,12 @@ private:
     transitions->push_back(std::move(tr));
   }
 
-  // Havocs in st every object an iteration of l may write and gives each of
-  // l's header phis a fresh value, so that st and the phis cover the state
-  // at the start of any iteration of l, from the memory st has as l is
-  // entered. Throws Unsupported where it cannot.
-  SmallVector<Term, 2> anyIteration(FunctionInfo &fi, Loop *l, memory::State &st,
-                                   Term guard) {
+  // Cover every header state from iteration first onward. Written objects
+  // and phis are fresh unless an affine recurrence proves a prefix containing
+  // every earlier write. Bytes outside those prefixes keep their entry values.
+  // Throws Unsupported when the existing whole-object policy cannot apply.
+  SmallVector<Term, 2> anyIteration(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
+                                  Term &guard, unsigned first = 0) {
     BasicBlock *header = l->getHeader();
     for (PHINode &phi : header->phis())
       if (containsPointer(phi.getType()))
@@ -1763,11 +1763,122 @@ private:
     for (PHINode &phi : header->phis())
       pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
 
+    // A finite SCEV bound supplies one common iteration number. Its affine
+    // recurrences are modular; no nsw or pointer no-wrap flag is assumed.
+    // Prefixes are used only when widened arithmetic proves that every earlier
+    // address precedes this iteration's address without wrapping.
+    struct Prefix {
+      Term pointer, length, fits;
+    };
+    SmallVector<SmallVector<Prefix, 2>, 8> prefixes(plans.size());
+    Term k, limit;
+    ScalarEvolution &se = loopsFor(fi, *header->getParent()).scev();
+    Function &owner = *header->getParent();
+    Function *assume = owner.getParent()->getFunction("llvm.assume");
+    bool assumes = assume && llvm::any_of(assume->users(), [&](User *u) {
+      return cast<Instruction>(u)->getFunction() == &owner;
+    });
+    if (!extended && writes.directStoresOnly && !assumes) {
+      // Inputs are local to this loop, including LCSSA values from earlier
+      // loops. Do not reuse a previous summary's evaluation substitutions.
+      inputs.clear();
+      for (BasicBlock *bb : l->blocks())
+        for (Instruction &inst : *bb)
+          for (Value *op : inst.operands())
+            if (auto *i = dyn_cast<Instruction>(op);
+                i && current(fi.li, i, l) && se.isSCEVable(i->getType()))
+              if (const SCEV *e = se.getSCEV(i); !isa<SCEVConstant>(e))
+                if (Term value = enc.bound(i))
+                  inputs.try_emplace(e, value);
+      const SCEV *max = se.getSymbolicMaxBackedgeTakenCount(l);
+      if (!isa<SCEVCouldNotCompute>(max) && se.getTypeSizeInBits(max->getType()) <= 64)
+        limit = evaluate(frame, fi, max, l, {});
+      if (limit) {
+        k = enc.fresh(Type::getInt64Ty(header->getContext()), "pre.iteration");
+        for (unsigned p = 0; p < plans.size(); ++p) {
+          bool complete = true;
+          for (const StoreInst *store : writes.stores) {
+            const Value *root = getUnderlyingObject(store->getPointerOperand());
+            if (!isa<AllocaInst, GlobalVariable>(root)) {
+              complete = false;
+              break;
+            }
+            Term rootPointer = isa<AllocaInst>(root) ? enc.bound(root) : enc.value(root);
+            // Distinct allocations/globals, including body-local allocas,
+            // cannot alias this plan's object.
+            if (!rootPointer || mem.object(rootPointer) != mem.object(plans[p].pointer))
+              continue;
+            auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(
+                const_cast<Value *>(store->getPointerOperand())));
+            auto *step = ar && ar->isAffine()
+                             ? dyn_cast<SCEVConstant>(ar->getStepRecurrence(se)) : nullptr;
+            uint64_t bytes =
+                header->getDataLayout().getTypeStoreSize(store->getValueOperand()->getType());
+            if (!store->isSimple() || !ar || ar->getLoop() != l || !step ||
+                !step->getAPInt().isStrictlyPositive() || step->getAPInt().getActiveBits() > 32 ||
+                step->getAPInt().ult(bytes)) {
+              complete = false;
+              break;
+            }
+            Term start = evaluate(frame, fi, ar->getStart(), l, {});
+            if (!start || mem.object(start) != mem.object(plans[p].pointer)) {
+              complete = false;
+              break;
+            }
+            unsigned bits = mem.pointerBits();
+            Term length = t.mul(t.zext(k, 64), t.bv(step->getAPInt().getZExtValue(), 128));
+            Term end = t.add(enc.resize(mem.offset(start), 128, false), length);
+            Term fits = t.ule(end, t.bv(APInt::getLowBitsSet(128, bits)));
+            prefixes[p].push_back({start, enc.resize(length, bits, false), fits});
+          }
+          if (!complete)
+            prefixes[p].clear();
+        }
+      }
+    }
+    bool narrowed = llvm::any_of(prefixes, [](const auto &p) { return !p.empty(); });
+    if (narrowed) {
+      // st may already contain first iterations' writes. An earlier k could
+      // mistake those writes for values at an unreached index.
+      guard = t.land(guard, t.land(t.ule(t.bv(first, 64), k),
+                                  t.ule(k, enc.resize(limit, 64, false))));
+      unsigned p = 0;
+      for (PHINode &phi : header->phis()) {
+        if (phi.getType()->isIntegerTy() && phi.getType()->getIntegerBitWidth() <= 64)
+          if (Term value = evaluate(frame, fi, se.getSCEV(&phi), l, k))
+            pre[p] = value;
+        ++p;
+      }
+    }
     memory::State before = st;
+    unsigned index = 0;
     for (Plan &plan : plans) {
       // Scalar stores cannot add pointer IDs. The new roots were proved
       // integer-only, while known roots retain the existing static proof.
-      mem.havoc(st, plan.pointer);
+      memory::State whole = st;
+      mem.havoc(whole, plan.pointer);
+      if (prefixes[index].empty()) {
+        st = std::move(whole);
+      } else {
+        Term fits = t.boolean(true);
+        memory::State partial = st;
+        try {
+          for (const Prefix &prefix : prefixes[index]) {
+            fits = t.land(fits, prefix.fits);
+            const APInt *size = t.constant(mem.size(mem.object(prefix.pointer)));
+            std::optional<uint64_t> bound;
+            if (size && size->getActiveBits() <= 64) {
+              bound = size->getZExtValue();
+              fits = t.land(fits, t.ule(prefix.length, t.bv(*bound, mem.pointerBits())));
+            }
+            mem.havoc(partial, prefix.pointer, prefix.length, bound);
+          }
+          st = mem.ite(fits, partial, whole);
+        } catch (const Unsupported &) {
+          st = std::move(whole);
+        }
+      }
+      ++index;
       if (!plan.init.empty()) {
         Type *flag = Type::getInt1Ty(header->getContext());
         for (Term &b : plan.init)
@@ -1814,7 +1925,7 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre;
     try {
-      pre = anyIteration(fi, l, st, guard);
+      pre = anyIteration(frame, fi, l, st, guard, i);
     } catch (const Unsupported &) {
       known->second = false;
       return false;
