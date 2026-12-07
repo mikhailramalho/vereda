@@ -18,4 +18,4 @@ After merging main, the new roots also feed `--k-induction` (#1044) and the resu
 
 Candidate follow-ups within #376 are covering changing loaded roots, and distinguishing unrelated lifetime changes for symbolic roots. The loaded-root work requires an exact finite or symbolic set of objects the memory layer can represent.
 
-Follow-up issues: #TBD-loaded-roots, #TBD-lifetime
+Follow-up issues: #1080 (loaded or changing roots), #1081 (unrelated lifetime markers for symbolic roots), #1079 (a BMC false alarm found while writing the select tests).
