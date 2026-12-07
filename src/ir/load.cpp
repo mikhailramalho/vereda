@@ -8,6 +8,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CycleAnalysis.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -41,8 +42,11 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Scalar/TailRecursionElimination.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
+#include <llvm/Transforms/Utils/ValueMapper.h>
 
 #include <set>
 
@@ -1260,11 +1264,97 @@ static void checkNonnullArguments(Module &m, bool enabled) {
     }
 }
 
+// Constant expressions carry the same wrap promises as instructions. Build
+// a clean graph from the leaves up before changing any uses: replacing a child
+// directly can constant-fold its users with their old, untrusted flags.
+static void stripConstantUBAssumptions(Module &m) {
+  SmallVector<std::pair<Constant *, bool>, 32> work;
+  SmallPtrSet<Constant *, 32> seen;
+  SmallVector<ConstantExpr *, 16> expressions;
+  auto addOperands = [&](User &u) {
+    for (Value *v : u.operand_values())
+      if (auto *c = dyn_cast_or_null<Constant>(v))
+        work.emplace_back(c, false);
+  };
+  for (GlobalValue &g : m.global_values())
+    addOperands(g);
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      addOperands(i);
+      for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange())) {
+        for (Value *v : d.location_ops())
+          if (auto *c = dyn_cast_or_null<Constant>(v))
+            work.emplace_back(c, false);
+        if (d.isDbgAssign())
+          if (auto *c = dyn_cast_or_null<Constant>(d.getAddress()))
+            work.emplace_back(c, false);
+      }
+    }
+  while (!work.empty()) {
+    auto [c, ready] = work.pop_back_val();
+    if (ready) {
+      if (auto *e = dyn_cast<ConstantExpr>(c))
+        expressions.push_back(e);
+      continue;
+    }
+    if (isa<GlobalValue>(c) || !seen.insert(c).second)
+      continue;
+    work.emplace_back(c, true);
+    addOperands(*c);
+  }
+  ValueToValueMapTy clean;
+  auto remap = [&](Constant *c) -> Constant * {
+    if (isa<GlobalValue>(c) || !c->getNumOperands())
+      return c;
+    auto it = clean.find(c);
+    return it != clean.end() ? cast<Constant>(it->second) : MapValue(c, clean);
+  };
+  bool changed = false;
+  for (ConstantExpr *c : expressions) {
+    SmallVector<Constant *, 8> operands;
+    for (Value *op : c->operand_values())
+      operands.push_back(remap(cast<Constant>(op)));
+    Constant *value;
+    if (auto *gep = dyn_cast<GEPOperator>(c))
+      value = ConstantExpr::getGetElementPtr(gep->getSourceElementType(), operands[0],
+                                            ArrayRef(operands).drop_front(),
+                                            GEPNoWrapFlags::none());
+    else if (Instruction::isBinaryOp(c->getOpcode()))
+      value = ConstantExpr::get(c->getOpcode(), operands[0], operands[1], /*Flags=*/0);
+    else
+      value = c->getWithOperands(operands);
+    clean[c] = value;
+    changed |= value != c;
+  }
+  if (!changed)
+    return;
+  auto remapOperands = [&](User &u) {
+    for (Use &op : u.operands())
+      if (auto *c = dyn_cast<Constant>(op.get()))
+        op.set(remap(c));
+  };
+  for (GlobalValue &g : m.global_values())
+    remapOperands(g);
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      remapOperands(i);
+      for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange())) {
+        for (unsigned n = 0; n < d.getNumVariableLocationOps(); ++n)
+          if (auto *c = dyn_cast_or_null<Constant>(d.getVariableLocationOp(n)))
+            d.replaceVariableLocationOp(n, remap(c));
+        if (d.isDbgAssign())
+          if (auto *c = dyn_cast_or_null<Constant>(d.getAddress()))
+            d.setAddress(remap(c));
+      }
+    }
+}
+
 // Poison-generating flags, attributes and metadata let LLVM assume no
-// undefined behaviour; the walker must not. Strip them before InstCombine
-// (which would fold checks with them) and after (which may infer them back,
-// as inferattrs infers mustprogress).
+// undefined behaviour; the walker must not. Strip them before and between
+// combining passes (which would fold checks with them), and after passes
+// which may infer them back, as inferattrs infers mustprogress.
 static void stripUBAssumptions(Module &m) {
+  stripConstantUBAssumptions(m);
   AttributeMask ubAttrs;
   for (auto k : {Attribute::NoUndef, Attribute::NonNull, Attribute::Dereferenceable,
                  Attribute::DereferenceableOrNull, Attribute::Range, Attribute::OptimizeNone,
@@ -2162,6 +2252,113 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
   });
 }
 
+// A SAT cycle needs concrete reachability, unlike the overapproximation
+// sufficient for safety. Audit before any operation or promise can be
+// weakened or erased. Only initialized, private integer slots may disappear
+// during promotion; the walker separately audits the resulting registers.
+static bool recurrentRegisterInput(Function &f) {
+  if (f.isDeclaration() || !f.arg_empty())
+    return false;
+  DominatorTree dt(f);
+  for (Instruction &inst : instructions(f)) {
+    if (inst.hasPoisonGeneratingAnnotations())
+      return false;
+    for (Value *v : inst.operands())
+      if (isa<Constant>(v) && !isa<ConstantInt, Function>(v))
+        return false;
+    if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
+        !isa<AllocaInst>(inst))
+      return false;
+    switch (inst.getOpcode()) {
+    case Instruction::Alloca: {
+      auto &a = cast<AllocaInst>(inst);
+      auto *count = dyn_cast<ConstantInt>(a.getArraySize());
+      if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
+          !a.getAllocatedType()->isIntegerTy() || !writtenBeforeRead(&a, dt))
+        return false;
+      SmallVector<Instruction *, 4> accesses;
+      SmallVector<IntrinsicInst *, 2> starts, ends;
+      for (User *u : a.users()) {
+        if (auto *ld = dyn_cast<LoadInst>(u)) {
+          if (ld->getAlign() > a.getAlign())
+            return false;
+          accesses.push_back(ld);
+        } else if (auto *st = dyn_cast<StoreInst>(u)) {
+          if (st->getAlign() > a.getAlign())
+            return false;
+          accesses.push_back(st);
+        } else if (auto *ii = dyn_cast<IntrinsicInst>(u)) {
+          (ii->getIntrinsicID() == Intrinsic::lifetime_start ? starts : ends).push_back(ii);
+        }
+      }
+      if (!starts.empty() || !ends.empty())
+        for (Instruction *access : accesses) {
+          if (none_of(starts, [&](IntrinsicInst *start) { return dt.dominates(start, access); }))
+            return false;
+          for (IntrinsicInst *end : ends)
+            if (isPotentiallyReachable(end, access, nullptr, &dt))
+              return false;
+        }
+      break;
+    }
+    case Instruction::Load:
+      if (!isa<AllocaInst>(cast<LoadInst>(inst).getPointerOperand()))
+        return false;
+      break;
+    case Instruction::Store:
+      if (!isa<AllocaInst>(cast<StoreInst>(inst).getPointerOperand()))
+        return false;
+      break;
+    case Instruction::ICmp:
+      if (!inst.getOperand(0)->getType()->isIntegerTy())
+        return false;
+      break;
+    case Instruction::PHI:
+    case Instruction::Select:
+    case Instruction::Trunc:
+    case Instruction::ZExt:
+    case Instruction::SExt:
+    case Instruction::And:
+    case Instruction::Or:
+    case Instruction::Xor:
+    case Instruction::CondBr:
+    case Instruction::UncondBr:
+    case Instruction::Ret:
+      break;
+    case Instruction::Call: {
+      auto &c = cast<CallInst>(inst);
+      Function *callee = c.getCalledFunction();
+      if (!callee || !callee->isDeclaration() || c.hasOperandBundles())
+        return false;
+      if (c.isLifetimeStartOrEnd()) {
+        if (!isa<AllocaInst>(c.getArgOperand(0)))
+          return false;
+        break;
+      }
+      if (callee->getAttributes().getRetAttrs().hasAttributes())
+        return false;
+      for (unsigned i = 0; i < callee->arg_size(); ++i)
+        if (callee->getAttributes().getParamAttrs(i).hasAttributes())
+          return false;
+      bool nondet = callee->getName().starts_with("__VERIFIER_nondet_") &&
+                    c.arg_empty() && c.getType()->isIntegerTy() &&
+                    c.getType() == callee->getReturnType();
+      bool assume = callee->getName() == "__VERIFIER_assume" && c.arg_size() == 1 &&
+                    c.getType()->isVoidTy() && c.getArgOperand(0)->getType()->isIntegerTy(32) &&
+                    !callee->isVarArg() && callee->arg_size() == 1 &&
+                    callee->getReturnType()->isVoidTy() &&
+                    callee->getFunctionType()->getParamType(0)->isIntegerTy(32);
+      if (!nondet && !assume)
+        return false;
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
 static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
   SmallVector<WeakVH, 16> generated;
   DenseMap<Type *, FunctionCallee> nondet;
@@ -2775,6 +2972,59 @@ static Error runPipeline(Module &m, StringRef pipeline) {
   return Error::success();
 }
 
+// Probe a clone first: partially eliminating a recursive function would
+// mix loop and recursion bounds. Reapply only a complete elimination to the
+// original so its surviving instructions, debug records and weak handles keep
+// their identities. Failed probes leave the original body untouched.
+static void eliminateTailRecursion(Module &m) {
+  auto recursive = [](Function &f) {
+    return any_of(instructions(f), [&](Instruction &i) {
+      auto *call = dyn_cast<CallBase>(&i);
+      return call && call->getCalledFunction() == &f;
+    });
+  };
+  LoopAnalysisManager lam;
+  FunctionAnalysisManager fam;
+  CGSCCAnalysisManager cgam;
+  ModuleAnalysisManager mam;
+  PassBuilder pb;
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  FunctionPassManager passes;
+  passes.addPass(TailCallElimPass());
+  SmallVector<Function *, 16> candidates;
+  for (Function &f : m)
+    if (!f.isDeclaration() && recursive(f))
+      candidates.push_back(&f);
+  for (Function *f : candidates) {
+    ValueToValueMapTy values;
+    Function *probe = CloneFunction(f, values);
+    for (Instruction &i : instructions(probe))
+      if (auto *call = dyn_cast<CallBase>(&i); call && call->getCalledFunction() == f)
+        call->setCalledFunction(probe);
+    passes.run(*probe, fam);
+    bool complete = !recursive(*probe);
+    fam.clear(*probe, probe->getName());
+    probe->eraseFromParent();
+    if (!complete)
+      continue;
+    SmallVector<WeakVH, 16> ordinaryCalls;
+    for (Instruction &i : instructions(*f))
+      if (auto *call = dyn_cast<CallInst>(&i);
+          call && call->getTailCallKind() == CallInst::TCK_None)
+        ordinaryCalls.push_back(call);
+    passes.run(*f, fam);
+    // Newly added tail hints on surviving calls block the termination proof
+    // copy. Preserve pre-existing annotations, without adding these hints.
+    for (WeakVH &handle : ordinaryCalls)
+      if (auto *call = dyn_cast_or_null<CallInst>(handle); call && call->isTailCall())
+        call->setTailCallKind(CallInst::TCK_None);
+  }
+}
+
 // Links the models a module calls without defining, after its passes, so
 // that calls the passes created (bcmp from memcmp) find theirs too. The
 // models went through the same passes when built; calls into them whose
@@ -3119,6 +3369,21 @@ static void tagDeclaredAllocas(Module &m) {
           a->setMetadata(DeclaredVariable, MDNode::get(m.getContext(), {d.getVariable()}));
 }
 
+// Preserve byte-copy provenance through SROA and InstCombine. Turning a
+// memcpy into integer loads and stores loses which bytes held a pointer;
+// this matters for the tracked-heap-block rule even in character storage.
+// Hide transfer intrinsics from those passes and restore them afterwards.
+static SmallVector<std::pair<Function *, std::string>, 4> keepMemoryTransfers(Module &m) {
+  SmallVector<std::pair<Function *, std::string>, 4> saved;
+  for (Function &f : m)
+    if (f.getIntrinsicID() == Intrinsic::memcpy || f.getIntrinsicID() == Intrinsic::memmove ||
+        f.getIntrinsicID() == Intrinsic::memcpy_inline) {
+      saved.push_back({&f, f.getName().str()});
+      f.setName("__vereda_keep_" + f.getName());
+    }
+  return saved;
+}
+
 // --error-label: a call to the bodyless __vereda_error_label, a failed
 // check for the walker, at each debug label record named label, as ESBMC's
 // assert(false) at the C label. It goes before the instruction the record
@@ -3214,7 +3479,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
                                        const std::set<std::string> &uncheckedSanitizers,
                                        bool memtrack, bool pointerRelationCheck,
-                                       bool multiProperty) {
+                                       bool multiProperty, bool recurrentStates) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -3227,6 +3492,12 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
 
+  // Never trust an input-supplied admission marker.
+  for (Function &f : *module)
+    f.removeFnAttr("vereda.recurrent.registers");
+  if (recurrentStates)
+    if (Function *f = module->getFunction(entry); f && recurrentRegisterInput(*f))
+      f->addFnAttr("vereda.recurrent.registers");
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
   stripUBAssumptions(*module);
@@ -3253,6 +3524,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (pointerRelationCheck && compiledByClang(*module))
     checkPointerRelations(*module);
   tagDeclaredAllocas(*module);
+  auto transfers = memtrack ? keepMemoryTransfers(*module)
+                           : SmallVector<std::pair<Function *, std::string>, 4>();
   // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
   // as llvm.expect, which the walker does not know.
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
@@ -3279,9 +3552,16 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
+  if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)"))
+    return std::move(e);
+  // Each combining pass can infer poison-generating flags again. Do not let
+  // the next pass use them to discard behaviour the walker must check.
+  stripUBAssumptions(*module);
+  if (Error e = runPipeline(*module, "function(bdce)"))
+    return std::move(e);
+  stripUBAssumptions(*module);
   if (Error e = runPipeline(*module,
-                            "function(instcombine<no-verify-fixpoint>,"
-                            "scalarizer<load-store;variable-insert-extract>)"))
+                            "function(scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
   if (sanitizerCondition) {
     for (User *u : make_early_inc_range(sanitizerCondition->users())) {
@@ -3291,6 +3571,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     }
     sanitizerCondition->eraseFromParent();
   }
+  for (auto &[f, name] : transfers)
+    f->setName(name);
   keepNullChoices(*module, {});
   keepAddressCompares(*module, false);
   intrinsicsToLibm(*module, modelledNames);
@@ -3309,6 +3591,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // shape its loops too. inferattrs, last, gives C library declarations the
   // attributes that tell the walker which arguments a bodyless call only
   // reads.
+  eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
   if (Error e = runPipeline(*module, "function(loop-simplify,lcssa),inferattrs"))

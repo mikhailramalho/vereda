@@ -17,7 +17,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_10240
-// Needs: --interval-analysis --k-induction
+// Needs: --interval-analysis
 // RUN: --interval-analysis --k-induction --max-k-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$

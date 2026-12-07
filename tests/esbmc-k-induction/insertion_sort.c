@@ -23,8 +23,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/insertion_sort
-// Needs: --k-induction
 // RUN: --k-induction -m32
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: KNOWNBUG
-// Vereda: verdict none
+// Vereda: verdict FAILED

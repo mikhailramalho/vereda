@@ -52,7 +52,6 @@ main()
 }
 
 // Imported from ESBMC regression/k-induction/string
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

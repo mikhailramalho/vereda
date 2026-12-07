@@ -9,6 +9,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/Support/Alignment.h>
 #include <optional>
 
@@ -33,15 +34,10 @@ bool signature(FunctionType *t) {
 // No type-size multiplication: arrays have byte stride one, and primitive
 // scalars are bounded before asking DataLayout for their size. In particular,
 // a huge array cannot wrap a uint64_t size calculation into a small object.
-uint64_t extent(const AllocaInst &a, const DataLayout &dl) {
-  auto *n = dyn_cast<ConstantInt>(a.getArraySize());
-  if (!n || !n->isOne() || a.isUsedWithInAlloca() || a.getAddressSpace() ||
-      a.getParent() != &a.getFunction()->getEntryBlock())
-    return 0;
+uint64_t extent(Type *t, const DataLayout &dl) {
   unsigned bits = dl.getPointerSizeInBits();
   if (bits != 32 && bits != 64)
     return 0;
-  Type *t = a.getAllocatedType();
   uint64_t bytes = 0;
   if (auto *array = dyn_cast<ArrayType>(t)) {
     if (!array->getElementType()->isIntegerTy(8) ||
@@ -54,29 +50,61 @@ uint64_t extent(const AllocaInst &a, const DataLayout &dl) {
   return bytes && bytes <= ((uint64_t(1) << (bits - 1)) - 1) ? bytes : 0;
 }
 
+uint64_t extent(const AllocaInst &a, const DataLayout &dl) {
+  auto *n = dyn_cast<ConstantInt>(a.getArraySize());
+  if (!n || !n->isOne() || a.isUsedWithInAlloca() || a.getAddressSpace() ||
+      a.getParent() != &a.getFunction()->getEntryBlock())
+    return 0;
+  return extent(a.getAllocatedType(), dl);
+}
+
+uint64_t extent(const GlobalVariable &g, const DataLayout &dl) {
+  // Local definitions cannot be interposed or supplied by another module.
+  // Mutable scalar/byte storage has static lifetime and no pointer initializer.
+  // TLS, special sections and externally initialized storage need other models.
+  if (!g.hasLocalLinkage() || !g.hasInitializer() || g.isConstant() ||
+      g.isThreadLocal() || g.isExternallyInitialized() || g.getAddressSpace() ||
+      g.hasSection() || g.hasComdat())
+    return 0;
+  const Constant *init = g.getInitializer();
+  if (!isa<ConstantInt, ConstantFP, ConstantAggregateZero, ConstantDataArray>(init))
+    return 0;
+  return extent(g.getValueType(), dl);
+}
+
 struct Location {
-  AllocaInst *root;
   uint64_t bytes, offset;
+  Align alignment;
 };
 using Locations = DenseMap<Value *, Location>;
 
-// Only fixed byte steps within one private stack object. Check each prefix,
-// independently of LLVM's inbounds flags, before caching its numeric location.
+// Only fixed byte steps within one fixed stack or local global object. Check
+// each prefix independently of LLVM's inbounds flags before caching its location.
 std::optional<Location> location(Value *pointer, Function &fn,
                                  const DataLayout &dl, Locations &known) {
-  SmallVector<GetElementPtrInst *, 8> path;
+  SmallVector<GEPOperator *, 8> path;
   Value *base = pointer;
   while (!known.count(base)) {
     if (auto *a = dyn_cast<AllocaInst>(base)) {
       uint64_t bytes = extent(*a, dl);
       if (a->getFunction() != &fn || !bytes)
         return std::nullopt;
-      known.try_emplace(a, Location{a, bytes, 0});
+      known.try_emplace(a, Location{bytes, 0, a->getAlign()});
       break;
     }
-    auto *g = dyn_cast<GetElementPtrInst>(base);
+    if (auto *g = dyn_cast<GlobalVariable>(base)) {
+      uint64_t bytes = extent(*g, dl);
+      if (!bytes)
+        return std::nullopt;
+      Align alignment = g->getAlign().value_or(dl.getABITypeAlign(g->getValueType()));
+      known.try_emplace(g, Location{bytes, 0, alignment});
+      break;
+    }
+    auto *g = dyn_cast<GEPOperator>(base);
+    auto *instruction = dyn_cast<Instruction>(base);
     unsigned bits = dl.getPointerSizeInBits();
-    if (!g || g->getFunction() != &fn || g->getAddressSpace() ||
+    if (!g || (instruction && instruction->getFunction() != &fn) ||
+        g->getPointerAddressSpace() ||
         dl.isNonIntegralPointerType(g->getType()) ||
         (bits != 32 && bits != 64) || dl.getIndexSizeInBits(0) != bits ||
         !g->getSourceElementType()->isIntegerTy(8) || g->getNumIndices() != 1 ||
@@ -90,7 +118,7 @@ std::optional<Location> location(Value *pointer, Function &fn,
   }
   Location at = known.find(base)->second;
   unsigned width = dl.getPointerSizeInBits() + 1;
-  for (GetElementPtrInst *g : reverse(path)) {
+  for (GEPOperator *g : reverse(path)) {
     const APInt &index = cast<ConstantInt>(g->idx_begin()->get())->getValue();
     bool overflow;
     APInt offset = APInt(width, at.offset).sadd_ov(index.sextOrTrunc(width), overflow);
@@ -108,7 +136,7 @@ bool access(Value *pointer, Type *value, Align alignment, Function &fn,
     return false;
   auto at = location(pointer, fn, dl, known);
   return at && dl.getTypeStoreSize(value).getFixedValue() <= at->bytes - at->offset &&
-         alignment <= commonAlignment(at->root->getAlign(), at->offset);
+         alignment <= commonAlignment(at->alignment, at->offset);
 }
 
 bool call(CallBase &c, const DataLayout &dl, const TargetLibraryInfoImpl &tli,

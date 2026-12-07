@@ -15,8 +15,5 @@ int main()
   __VERIFIER_assert(c < k); // c < k
 }
 // Imported from ESBMC regression/k-induction/entry_cond_break_to_next_loop_fail
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 20
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

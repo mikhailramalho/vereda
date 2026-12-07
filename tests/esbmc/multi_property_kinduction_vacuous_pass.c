@@ -10,7 +10,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_vacuous_pass
-// Needs: --k-induction --check-vacuity
+// Needs: --check-vacuity
 // RUN: --k-induction --multi-property --check-vacuity --max-k-step 8
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

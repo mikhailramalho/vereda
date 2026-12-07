@@ -37,8 +37,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/gcc_bswap_01
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

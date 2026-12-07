@@ -20,7 +20,7 @@ int main()
   run(0, n);
 }
 // Imported from ESBMC regression/k-induction/interval_widening_callee_param
-// Needs: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
+// Needs: --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
 // RUN: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
 // MODE: FUTURE
 // EXPECT: ^Solution found by the inductive step \(k = 2\)$

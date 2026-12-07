@@ -6,6 +6,7 @@
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/InstIterator.h>
@@ -18,6 +19,7 @@
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
 using namespace llvm;
 
@@ -253,6 +255,90 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
   return true;
 }
 
+// Promote private, initialized scalar cells on the proof copy. The IR keeps
+// array-shaped allocas in memory to preserve memory checks for the walker.
+// Direct accesses of one type need no alias analysis: the address never
+// escapes. Require an initializing store dominating every load, so promotion
+// cannot introduce undef or poison for an uninitialized read.
+static bool promoteProofCells(Function &f) {
+  DominatorTree dt(f);
+  SmallVector<AllocaInst *, 8> cells;
+  SmallVector<CallInst *, 8> markers;
+  SmallVector<StoreInst *, 8> overwritten;
+  for (Instruction &inst : f.getEntryBlock()) {
+    auto *a = dyn_cast<AllocaInst>(&inst);
+    if (!a || !a->isStaticAlloca())
+      continue;
+    SmallVector<LoadInst *, 8> loads;
+    SmallVector<StoreInst *, 8> stores;
+    SmallVector<CallInst *, 4> inert;
+    Type *type = nullptr;
+    bool valid = true;
+    for (User *u : a->users()) {
+      Type *access = nullptr;
+      if (auto *load = dyn_cast<LoadInst>(u); load && load->getPointerOperand() == a &&
+                                               load->isSimple()) {
+        loads.push_back(load);
+        access = load->getType();
+      } else if (auto *store = dyn_cast<StoreInst>(u);
+                 store && store->getPointerOperand() == a && store->getValueOperand() != a &&
+                 store->isSimple()) {
+        stores.push_back(store);
+        continue;
+      } else if (auto *call = dyn_cast<CallInst>(u);
+                 call && call->getCalledFunction() && call->getCalledFunction()->isDeclaration() &&
+                 call->getCalledFunction()->getName() == "__vereda_uninitialised" &&
+                 call->getType()->isVoidTy() && call->arg_size() == 1 &&
+                 call->getArgOperand(0) == a && !call->hasOperandBundles()) {
+        inert.push_back(call); // The walker treats this preservation marker as a no-op.
+        continue;
+      } else {
+        valid = false;
+        break;
+      }
+      if (type && type != access) {
+        valid = false;
+        break;
+      }
+      type = access;
+    }
+    if (!valid || loads.empty())
+      continue;
+    const DataLayout &dl = f.getDataLayout();
+    StoreInst *initial = nullptr;
+    for (StoreInst *store : stores)
+      if (store->getValueOperand()->getType() == type &&
+          all_of(loads, [&](LoadInst *load) { return dt.dominates(store, load); }) &&
+          all_of(stores, [&](StoreInst *other) {
+            return other->getValueOperand()->getType() == type ||
+                   (dt.dominates(other, store) &&
+                    TypeSize::isKnownLE(dl.getTypeStoreSize(other->getValueOperand()->getType()),
+                                        dl.getTypeStoreSize(type)));
+          })) {
+        initial = store;
+        break;
+      }
+    if (!initial)
+      continue;
+    // Earlier writes at offset zero, fully overwritten by the initializer,
+    // cannot affect any load. IR's byte-sized nondet initialization is one.
+    for (StoreInst *store : stores)
+      if (store->getValueOperand()->getType() != type)
+        overwritten.push_back(store);
+    cells.push_back(a);
+    append_range(markers, inert);
+  }
+  for (StoreInst *store : overwritten)
+    store->eraseFromParent();
+  for (CallInst *marker : markers)
+    marker->eraseFromParent();
+  llvm::erase_if(cells, [](AllocaInst *a) { return !isAllocaPromotable(a); });
+  if (cells.empty())
+    return false;
+  PromoteMemToReg(cells, dt);
+  return true;
+}
+
 // The walker uses bitvectors rather than LLVM poison promises. Weaken only
 // the copy, preserving debug locations and our unforgeable origin token.
 static void weakenCopy(Function &f, MDNode *origin = nullptr) {
@@ -303,6 +389,101 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
                             ", which may call a function whose address is taken");
 }
 
+// A zero-extended modular counter visits a finite set of byte offsets. For
+// step d its period covers one residue class modulo gcd(d, 2^w). Scale
+// those offsets by the element size, then bound the smallest interval that
+// can contain them. A smaller object cannot contain every access, even
+// after wrap. No signed-overflow or GEP no-wrap promise is used.
+static bool walksNarrowObject(Value *p, const Loop &l, ScalarEvolution &se) {
+  auto *gep = dyn_cast<GetElementPtrInst>(p);
+  if (!gep || !gep->getSourceElementType()->isSized() ||
+      gep->getNumIndices() != 1 || !l.isLoopInvariant(gep->getPointerOperand()))
+    return false;
+  auto *ext = dyn_cast<SCEVZeroExtendExpr>(se.getSCEV(gep->getOperand(1)));
+  auto *ar = ext ? dyn_cast<SCEVAddRecExpr>(ext->getOperand()) : nullptr;
+  if (!ar || ar->getLoop() != &l || !ar->isAffine())
+    return false;
+  auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se));
+  if (!step || step->isZero())
+    return false;
+  unsigned w = ar->getType()->getIntegerBitWidth();
+  const DataLayout &dl = gep->getModule()->getDataLayout();
+  unsigned pw = dl.getIndexTypeSizeInBits(gep->getType());
+  if (w >= pw)
+    return false;
+  TypeSize element = dl.getTypeAllocSize(gep->getSourceElementType());
+  if (element.isScalable() || !element.getFixedValue())
+    return false;
+  // Include the full 64-bit element size so multiplication cannot hide a
+  // wrap, including on targets whose pointer index is only 32 bits.
+  unsigned wide = pw + 64;
+  APInt scale(wide, element.getFixedValue());
+  APInt modulus = APInt::getOneBitSet(wide, pw);
+  APInt range = APInt::getOneBitSet(wide, w);
+  if (((range - 1) * scale).uge(modulus))
+    return false;
+  APInt gap = APInt::getOneBitSet(wide, step->getAPInt().countr_zero()) * scale;
+  APInt span = range * scale - gap;
+  // Addresses may wrap at the pointer width. The shortest circular interval
+  // containing the offsets omits their largest gap, including the end gap.
+  span = APIntOps::umin(span, modulus - gap).trunc(pw);
+  Value *object = getUnderlyingObject(gep->getPointerOperand());
+  TargetLibraryInfoImpl impl(gep->getModule()->getTargetTriple());
+  TargetLibraryInfo tli(impl);
+  // Allocation annotations may give only a lower bound. For the C
+  // allocators, derive the extent from the standard's argument semantics
+  // instead of treating such an annotation as an object-size upper bound.
+  if (auto *allocation = dyn_cast<CallBase>(object)) {
+    Function *callee = allocation->getCalledFunction();
+    LibFunc function;
+    if (!callee || !callee->isDeclaration() || !isa<CallInst>(allocation) ||
+        allocation->hasOperandBundles() ||
+        allocation->getFunctionType() != callee->getFunctionType() ||
+        allocation->arg_size() != callee->arg_size() ||
+        allocation->getCallingConv() != CallingConv::C ||
+        callee->getCallingConv() != CallingConv::C || !tli.getLibFunc(*callee, function) ||
+        !is_contained({LibFunc_malloc, LibFunc_calloc, LibFunc_realloc, LibFunc_aligned_alloc},
+                      function))
+      return false;
+    unsigned sizeArg = function == LibFunc_malloc || function == LibFunc_calloc ? 0 : 1;
+    Value *size = allocation->getArgOperand(sizeArg);
+    if (!size->getType()->isIntegerTy())
+      return false;
+    APInt maximum = se.getUnsignedRangeMax(se.getSCEV(size));
+    if (maximum.getActiveBits() > pw)
+      return false;
+    APInt requested = maximum.zextOrTrunc(2 * pw);
+    if (function == LibFunc_calloc) {
+      Value *size = allocation->getArgOperand(1);
+      if (!size->getType()->isIntegerTy())
+        return false;
+      APInt unit = se.getUnsignedRangeMax(se.getSCEV(size));
+      if (unit.getActiveBits() > pw)
+        return false;
+      requested *= unit.zextOrTrunc(2 * pw);
+    }
+    return requested.ule(span.zext(2 * pw));
+  }
+  if (auto *global = dyn_cast<GlobalVariable>(object)) {
+    if (!global->hasDefinitiveInitializer())
+      return false;
+  } else if (!isa<AllocaInst>(object)) {
+    return false;
+  }
+  uint64_t bytes;
+  if (getObjectSize(object, bytes, dl, &tli))
+    return APInt(64, bytes).getActiveBits() <= pw && APInt(pw, bytes).ule(span);
+  if (auto *alloca = dyn_cast<AllocaInst>(object)) {
+    TypeSize unit = dl.getTypeAllocSize(alloca->getAllocatedType());
+    APInt count = se.getUnsignedRangeMax(se.getSCEV(alloca->getArraySize()));
+    if (unit.isScalable() || count.getActiveBits() > pw)
+      return false;
+    return (count.zextOrTrunc(wide) * APInt(wide, unit.getFixedValue()))
+        .ule(span.zext(wide));
+  }
+  return false;
+}
+
 // Whether every iteration of l that goes on accesses memory at an address
 // moving by a fixed nonzero step: the access then leaves its object after
 // finitely many iterations, and going on would be an out-of-bounds access,
@@ -316,11 +497,14 @@ static bool walksObject(const Loop &l, ScalarEvolution &se, const DominatorTree 
     if (!all_of(latches, [&](BasicBlock *latch) { return dt.dominates(b, latch); }))
       continue;
     for (Instruction &inst : *b)
-      if (Value *p = getLoadStorePointerOperand(&inst))
+      if (Value *p = getLoadStorePointerOperand(&inst)) {
+        if (walksNarrowObject(p, l, se))
+          return true;
         if (auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(p));
             ar && ar->getLoop() == &l && ar->isAffine())
           if (auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se)); step && !step->isZero())
             return true;
+      }
   }
   return false;
 }
@@ -516,6 +700,31 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
       return inst.getMetadata("vereda.verifier.assume") == origin;
     });
   });
+  // Mem2reg may collapse a phi of undef writes to one invariant undef.
+  // The walker instead chooses a fresh value per use. Promoting one function
+  // must not unlock a count using such a constant in another function. Check
+  // the entire reached copy before changing any cell; retain the old routes
+  // when this additional proof is unavailable.
+  bool safeToPromote = all_of(reached, [](Function *f) {
+    return all_of(instructions(*f), [](const Instruction &inst) {
+      return all_of(inst.operands(), [](const Value *operand) {
+        return !isa<Constant>(operand) || isGuaranteedNotToBeUndefOrPoison(operand);
+      });
+    });
+  });
+  bool promoted = false;
+  if (safeToPromote)
+    for (Function *f : reached)
+      promoted |= promoteProofCells(*f);
+  if (promoted) {
+    Prover raw{TargetLibraryInfoImpl(copy->getTargetTriple()), p.callbacks};
+    raw.result = p.result;
+    raw.verifierOrigin = origin;
+    raw.visit(*main);
+    Prover::note(raw.result.unbounded, raw.result.unseen);
+    if (raw.result.unbounded.empty())
+      return raw.result;
+  }
   if (!trusted)
     return counted();
   if (any_of(reached, [&](Function *f) { return !totalIntegerSSA(*f, origin); })) {

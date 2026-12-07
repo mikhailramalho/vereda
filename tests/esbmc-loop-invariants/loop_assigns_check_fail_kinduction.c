@@ -17,7 +17,7 @@ int main()
 }
 // Imported from ESBMC regression/loop-invariants/loop_assigns_check_fail_kinduction
 // Needs: __ESBMC_loop_assigns, __ESBMC_loop_invariant
-// Needs: --loop-invariant-check --loop-frame-rule --k-induction
+// Needs: --loop-invariant-check --loop-frame-rule
 // RUN: --loop-invariant-check --loop-frame-rule --k-induction --max-k-step 5
 // MODE: FUTURE
 // EXPECT: ^Processing 1 loop invariant$
