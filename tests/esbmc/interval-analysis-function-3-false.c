@@ -13,8 +13,4 @@ int main()
   __VERIFIER_assert(B <= 10);   // Should be able to verify!
 }
 // Imported from ESBMC regression/esbmc/interval-analysis-function-3-false
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

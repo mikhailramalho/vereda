@@ -70,8 +70,8 @@ int main(void)
 }
 
 // Imported from ESBMC regression/esbmc-unix/github_1351_2
-// Needs: --base-k-step 2
-// RUN: --incremental-bmc --base-k-step 2
-// MODE: FUTURE
+// RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

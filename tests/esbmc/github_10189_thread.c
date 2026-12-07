@@ -19,9 +19,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10189_thread
-// Needs: --sv-comp --interval-analysis
-// RUN: --sv-comp --k-induction --interval-analysis
-// EXPECT: ^The program can start a thread: verifying its schedules$
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

@@ -20,8 +20,4 @@ int main()
 }
 
 // Imported from ESBMC regression/floats-regression/Float_div_bad
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

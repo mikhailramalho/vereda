@@ -13,8 +13,4 @@ int main(void)
   __VERIFIER_assert(isnan(fabs(-NAN)));
 }
 // Imported from ESBMC regression/floats-regression/fabs
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

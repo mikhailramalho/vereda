@@ -15,8 +15,4 @@ int main(void)
   __VERIFIER_assert(fmod(5.1, INFINITY) == 5.1);
 }
 // Imported from ESBMC regression/floats-regression/fmod
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
