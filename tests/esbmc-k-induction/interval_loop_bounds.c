@@ -17,7 +17,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/interval_loop_bounds
-// Needs: --k-induction --interval-analysis
+// Needs: --interval-analysis
 // RUN: --k-induction --interval-analysis
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

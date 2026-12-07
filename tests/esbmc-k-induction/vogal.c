@@ -41,7 +41,6 @@ main(void)
   assert(cont_aux==cont);                          
 }
 // Imported from ESBMC regression/k-induction/vogal
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

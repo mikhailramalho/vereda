@@ -22,7 +22,6 @@ int loop_init() {
 	return 0;
 }
 // Imported from ESBMC regression/esbmc/github_447
-// Needs: --k-induction
 // RUN: --function loop_init --k-induction
 // MODE: FUTURE
 // EXPECT: \n\s*res = ([^ ]+) .*\n.*\n.*\n.*\s*a = \1

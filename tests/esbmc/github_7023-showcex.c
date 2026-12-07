@@ -12,9 +12,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_7023-showcex
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?![\s\S]*FAILED)[\s\S]*\Z
-// Vereda: verdict none

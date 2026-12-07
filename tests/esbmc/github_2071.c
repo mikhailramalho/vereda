@@ -33,7 +33,7 @@ int main()
    return 0;
 }
 // Imported from ESBMC regression/esbmc/github_2071
-// Needs: --k-induction --base-k-step 12
+// Needs: --base-k-step 12
 // RUN: --k-induction --base-k-step 12
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
