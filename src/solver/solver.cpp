@@ -342,6 +342,9 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       return v;
     };
 
+    // Safety checks seek the first bug in the existing check order. Keep the
+    // existing joint unwinding query: it asks whether this bound suffices.
+    const bool ordered = !all && !unwinding;
     while (!pending.empty()) {
       // A later query must not see the disjunction an earlier one asserted.
       if (solverUsed)
@@ -372,16 +375,32 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       auto firstViolated = [&](ArrayRef<Group> gs) {
         return gs.size() == 1 ? gs.begin() : llvm::find_if(gs, violatedInModel);
       };
-      s.addConstraint(disjunction(s, exprs(groups)));
+      // Do not pull later safety checks into a trivial early failure.
+      // Each UNSAT group is discharged separately; every group must hold
+      // to prove the phase, and the first SAT group supplies its model.
+      s.addConstraint(ordered ? groups.front().expr : disjunction(s, exprs(groups)));
       solverUsed = true;
 
       switch (encode::checked(s, s.check())) {
       case camada::CheckResult::UNSAT:
-        for (size_t idx : pending)
-          v.status[idx] = Status::Holds;
-        pending.clear();
+        if (ordered) {
+          for (size_t idx : groups.front().indices)
+            v.status[idx] = Status::Holds;
+          llvm::erase_if(pending, [&](size_t idx) { return v.status[idx] == Status::Holds; });
+        } else {
+          for (size_t idx : pending)
+            v.status[idx] = Status::Holds;
+          pending.clear();
+        }
         break;
       case camada::CheckResult::SAT: {
+        if (ordered) {
+          const Group &first = groups.front();
+          if (!violatedInModel(first))
+            return unknown(first.indices[0], "the solver's model violates no check");
+          reportFirst(first.indices[0], /*callViolated=*/true);
+          return v;
+        }
         if (!all) {
           ArrayRef<Group> phase(groups);
           const Group *first = firstViolated(phase);
