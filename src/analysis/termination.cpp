@@ -6,6 +6,7 @@
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/InstIterator.h>
@@ -302,6 +303,101 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
                             ", which may call a function whose address is taken");
 }
 
+// A zero-extended modular counter visits a finite set of byte offsets. For
+// step d its period covers one residue class modulo gcd(d, 2^w). Scale
+// those offsets by the element size, then bound the smallest interval that
+// can contain them. A smaller object cannot contain every access, even
+// after wrap. No signed-overflow or GEP no-wrap promise is used.
+static bool walksNarrowObject(Value *p, const Loop &l, ScalarEvolution &se) {
+  auto *gep = dyn_cast<GetElementPtrInst>(p);
+  if (!gep || !gep->getSourceElementType()->isSized() ||
+      gep->getNumIndices() != 1 || !l.isLoopInvariant(gep->getPointerOperand()))
+    return false;
+  auto *ext = dyn_cast<SCEVZeroExtendExpr>(se.getSCEV(gep->getOperand(1)));
+  auto *ar = ext ? dyn_cast<SCEVAddRecExpr>(ext->getOperand()) : nullptr;
+  if (!ar || ar->getLoop() != &l || !ar->isAffine())
+    return false;
+  auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se));
+  if (!step || step->isZero())
+    return false;
+  unsigned w = ar->getType()->getIntegerBitWidth();
+  const DataLayout &dl = gep->getModule()->getDataLayout();
+  unsigned pw = dl.getIndexTypeSizeInBits(gep->getType());
+  if (w >= pw)
+    return false;
+  TypeSize element = dl.getTypeAllocSize(gep->getSourceElementType());
+  if (element.isScalable() || !element.getFixedValue())
+    return false;
+  // Include the full 64-bit element size so multiplication cannot hide a
+  // wrap, including on targets whose pointer index is only 32 bits.
+  unsigned wide = pw + 64;
+  APInt scale(wide, element.getFixedValue());
+  APInt modulus = APInt::getOneBitSet(wide, pw);
+  APInt range = APInt::getOneBitSet(wide, w);
+  if (((range - 1) * scale).uge(modulus))
+    return false;
+  APInt gap = APInt::getOneBitSet(wide, step->getAPInt().countr_zero()) * scale;
+  APInt span = range * scale - gap;
+  // Addresses may wrap at the pointer width. The shortest circular interval
+  // containing the offsets omits their largest gap, including the end gap.
+  span = APIntOps::umin(span, modulus - gap).trunc(pw);
+  Value *object = getUnderlyingObject(gep->getPointerOperand());
+  TargetLibraryInfoImpl impl(gep->getModule()->getTargetTriple());
+  TargetLibraryInfo tli(impl);
+  // Allocation annotations may give only a lower bound. For the C
+  // allocators, derive the extent from the standard's argument semantics
+  // instead of treating such an annotation as an object-size upper bound.
+  if (auto *allocation = dyn_cast<CallBase>(object)) {
+    Function *callee = allocation->getCalledFunction();
+    LibFunc function;
+    if (!callee || !callee->isDeclaration() || !isa<CallInst>(allocation) ||
+        allocation->hasOperandBundles() ||
+        allocation->getFunctionType() != callee->getFunctionType() ||
+        allocation->arg_size() != callee->arg_size() ||
+        allocation->getCallingConv() != CallingConv::C ||
+        callee->getCallingConv() != CallingConv::C || !tli.getLibFunc(*callee, function) ||
+        !is_contained({LibFunc_malloc, LibFunc_calloc, LibFunc_realloc, LibFunc_aligned_alloc},
+                      function))
+      return false;
+    unsigned sizeArg = function == LibFunc_malloc || function == LibFunc_calloc ? 0 : 1;
+    Value *size = allocation->getArgOperand(sizeArg);
+    if (!size->getType()->isIntegerTy())
+      return false;
+    APInt maximum = se.getUnsignedRangeMax(se.getSCEV(size));
+    if (maximum.getActiveBits() > pw)
+      return false;
+    APInt requested = maximum.zextOrTrunc(2 * pw);
+    if (function == LibFunc_calloc) {
+      Value *size = allocation->getArgOperand(1);
+      if (!size->getType()->isIntegerTy())
+        return false;
+      APInt unit = se.getUnsignedRangeMax(se.getSCEV(size));
+      if (unit.getActiveBits() > pw)
+        return false;
+      requested *= unit.zextOrTrunc(2 * pw);
+    }
+    return requested.ule(span.zext(2 * pw));
+  }
+  if (auto *global = dyn_cast<GlobalVariable>(object)) {
+    if (!global->hasDefinitiveInitializer())
+      return false;
+  } else if (!isa<AllocaInst>(object)) {
+    return false;
+  }
+  uint64_t bytes;
+  if (getObjectSize(object, bytes, dl, &tli))
+    return APInt(64, bytes).getActiveBits() <= pw && APInt(pw, bytes).ule(span);
+  if (auto *alloca = dyn_cast<AllocaInst>(object)) {
+    TypeSize unit = dl.getTypeAllocSize(alloca->getAllocatedType());
+    APInt count = se.getUnsignedRangeMax(se.getSCEV(alloca->getArraySize()));
+    if (unit.isScalable() || count.getActiveBits() > pw)
+      return false;
+    return (count.zextOrTrunc(wide) * APInt(wide, unit.getFixedValue()))
+        .ule(span.zext(wide));
+  }
+  return false;
+}
+
 // Whether every iteration of l that goes on accesses memory at an address
 // moving by a fixed nonzero step: the access then leaves its object after
 // finitely many iterations, and going on would be an out-of-bounds access,
@@ -315,11 +411,14 @@ static bool walksObject(const Loop &l, ScalarEvolution &se, const DominatorTree 
     if (!all_of(latches, [&](BasicBlock *latch) { return dt.dominates(b, latch); }))
       continue;
     for (Instruction &inst : *b)
-      if (Value *p = getLoadStorePointerOperand(&inst))
+      if (Value *p = getLoadStorePointerOperand(&inst)) {
+        if (walksNarrowObject(p, l, se))
+          return true;
         if (auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(p));
             ar && ar->getLoop() == &l && ar->isAffine())
           if (auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se)); step && !step->isZero())
             return true;
+      }
   }
   return false;
 }
