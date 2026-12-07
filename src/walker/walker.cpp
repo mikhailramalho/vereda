@@ -1149,12 +1149,13 @@ private:
         // An earlier/outer stop belongs to somebody else and must remain;
         // a callee cut during this header still needs this prefix too. Any
         // open unwind claim conservatively keeps it without another query.
-        // Active recursive binding marks refer to the checkpoint's journals,
-        // so those journals must live until the recursive frames return.
+        // Retiring the encoder checkpoint rebases active recursive marks
+        // while preserving the undo history needed by their callers.
         if (ownsCheckpoint && enc.canDiscardCheckpoint() &&
             none_of(checks, [&](const checks::Check &check) {
               return check.isUnwinding() && !t.isFalse(check.violated);
             })) {
+          util::progress("Retiring completed loop checkpoint");
           enc.discardCheckpoint();
           stopped.reset();
         }
