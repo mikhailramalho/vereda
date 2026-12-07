@@ -1,5 +1,6 @@
-// RUN: --unwind 8
-// MODE: KNOWNBUG
+// RUN: -m32 --unwind 8
+// RUN: -m64 --unwind 8
+// MODE: CORE
 // Issue #936: the sizing pass changes the source before the output pass.
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #define _GNU_SOURCE

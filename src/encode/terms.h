@@ -17,6 +17,7 @@
 #include "util/unsupported.h"
 #include <camada/camada.h>
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
@@ -174,6 +175,10 @@ public:
   Ref lnot(const Ref &a);
   Ref implies(const Ref &a, const Ref &b) { return lor(lnot(a), b); }
   Ref ite(const Ref &c, const Ref &a, const Ref &b);
+  // Multi-way choice over pairwise mutually exclusive (guard, value) arms
+  // whose disjunction holds: groups arms with the same value and uses the
+  // largest group as the default else arm.
+  Ref choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms);
 
   // Whether the operation overflows.
   Ref uaddo(const Ref &a, const Ref &b);
