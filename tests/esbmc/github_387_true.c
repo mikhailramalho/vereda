@@ -8,7 +8,6 @@ main() {
   free(c);
 }
 // Imported from ESBMC regression/esbmc/github_387_true
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check --z3 --force-malloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

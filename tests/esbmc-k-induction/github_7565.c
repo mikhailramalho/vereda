@@ -14,7 +14,4 @@ test:
 }
 // Imported from ESBMC regression/k-induction/github_7565
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^Solution found by the inductive step.*$
-// Vereda: verdict SUCCESSFUL

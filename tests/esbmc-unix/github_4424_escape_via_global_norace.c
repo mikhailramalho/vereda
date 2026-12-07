@@ -18,8 +18,8 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_4424_escape_via_global_norace
-// Needs: --sv-comp --data-races-check-only
-// RUN: -m32 --sv-comp --ub-div-by-zero-check=false --force-malloc-success --ub-pointer-check=false --data-races-check-only --no-assertions --incremental-bmc
+// Needs: --data-races-check-only
+// RUN: -m32 --ub-div-by-zero-check=false --force-malloc-success --ub-pointer-check=false --data-races-check-only --no-assertions --incremental-bmc
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
 // Vereda: verdict none

@@ -19,8 +19,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_86
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check --force-malloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

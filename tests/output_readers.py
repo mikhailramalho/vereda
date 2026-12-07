@@ -72,8 +72,9 @@ assert import_esbmc.translate("--error-label ERROR --unwind 1", ".") == (
     ["--error-label", "ERROR"], [], [])
 assert import_esbmc.translate("--unwindsetname c:@F@f#:0:11 --unwindset 3:11", ".") == (
     [], [], [])
-for flag in ("--memory-leak-check", "--deadlock-check"):
-    assert import_esbmc.translate(flag, ".") == ([], [], [flag])
+assert import_esbmc.translate("--deadlock-check", ".") == ([], [], ["--deadlock-check"])
+for flag in ("--memory-leak-check", "--no-reachable-memory-leak"):
+    assert import_esbmc.translate(flag, ".") == ([flag], [], [])
 
 ignored = sorted(import_esbmc.IGNORED_FLAGS)
 for flag in ignored:

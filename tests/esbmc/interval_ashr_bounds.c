@@ -9,8 +9,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/interval_ashr_bounds
-// Needs: --interval-analysis --interval-analysis-bitwise
-// RUN: --interval-analysis --interval-analysis-bitwise
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

@@ -19,8 +19,4 @@ int main()
 }
 
 // Imported from ESBMC regression/floats-regression/digits_bad_while
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

@@ -63,7 +63,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_5565_getopt_long_optarg
-// Needs: --memory-leak-check --no-reachable-memory-leak --malloc-zero-is-null
+// Needs: --malloc-zero-is-null
 // RUN: --force-malloc-success --memory-leak-check --no-reachable-memory-leak --malloc-zero-is-null --incremental-bmc
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

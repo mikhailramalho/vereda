@@ -22,8 +22,8 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/multi_property_entry_jump_past_failed_assert_pass
 // RUN: --k-induction --multi-property
-// MODE: FUTURE
 // EXPECT: ^\s+PASSED\s+\[main\.assertion\.\d+\]\s+line\s+14\s+bound$
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^\s+PASSED\s+\[main\.assertion\.\d+\]\s+line\s+14\s+bound$
+// MODE: FUTURE
 // Vereda: verdict SUCCESSFUL

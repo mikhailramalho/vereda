@@ -1,5 +1,5 @@
 // RUN: --property-file %S/properties/termination.prp --unwind 3
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: ^TRUE$
 // An unsigned char is always below 300, so the loop never ends.
 int main(void) {

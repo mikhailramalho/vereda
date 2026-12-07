@@ -7,7 +7,6 @@ main() {
   c->a || d();
 }
 // Imported from ESBMC regression/esbmc/github_387_false
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check --z3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

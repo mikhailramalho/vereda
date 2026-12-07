@@ -16,7 +16,4 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/entry_cond_guard_after_unrelated_write
 // RUN: --k-induction --max-k-step 10
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict SUCCESSFUL

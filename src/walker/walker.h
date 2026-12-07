@@ -70,6 +70,9 @@ struct Options {
   // A #pragma unroll bounds its loop. Off under --incremental-bmc, whose
   // bound grows from walk to walk and a fixed one would never let it end.
   bool pragmaBounds = true;
+  // Add leak checking to Property::All; properties otherwise select their checks.
+  bool memoryLeakCheck = false;
+  bool noReachableMemoryLeak = false;
   // Prove the step from an arbitrary header: assume k iterations, check one.
   unsigned induction = 0;
 };
@@ -109,11 +112,22 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         const Options &opts, encode::Encoder &enc, memory::Memory &mem,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out);
 
+// A prefix-free transition for a scalar loop without inner loops. Integer
+// inputs defined outside it are fresh roots, including enclosing-loop phis;
+// total scalar SSA identities between those roots are retained. The
+// client must audit the body as total integer SSA with nondet/assume calls;
+// no entry assumptions or effects of a truncated inner loop are used.
+llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &opts,
+    encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
+    Trace &trace, std::vector<Transition> &out);
+
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the
 // suffix walked after it between bounds. A walk starts afresh at the next bound
 // when that suffix adds global solver constraints, or when the first cut could
 // not be saved (inside an array loop summary, say).
+// In induction mode the checkpoint precedes the checked iteration, so the
+// next bound replays it as a hypothesis and retains the arbitrary-state prefix.
 class Incremental {
 public:
   Incremental(llvm::Function &entry, const Options &opts, encode::Encoder &enc,

@@ -26,8 +26,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_interval
-// Needs: --synthesise-loop-invariants --interval-analysis
-// RUN: --synthesise-loop-invariants --interval-analysis
+// Needs: --synthesise-loop-invariants
+// RUN: --synthesise-loop-invariants
 // MODE: FUTURE
 // EXPECT: ^Synthesised loop invariants for 1 loop$
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -16,8 +16,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/kind_unsound_ptr_to_ptr_fail
-// Needs: --termination --max-inductive-step 3 --interval-analysis
-// RUN: --k-step 2 --unlimited-k-steps --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3 --interval-analysis
+// Needs: --termination --max-inductive-step 3
+// RUN: --k-step 2 --unlimited-k-steps --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

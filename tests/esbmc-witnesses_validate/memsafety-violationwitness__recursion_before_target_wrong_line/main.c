@@ -17,7 +17,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/memsafety-violationwitness/recursion_before_target_wrong_line
-// Needs: --memory-leak-check --validate-violation-witness --witness witness.yml
+// Needs: --validate-violation-witness --witness witness.yml
 // RUN: --memory-leak-check --incremental-bmc --validate-violation-witness --witness witness.yml
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

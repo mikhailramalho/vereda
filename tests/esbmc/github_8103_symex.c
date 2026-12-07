@@ -12,8 +12,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_8103_symex
-// Needs: --interval-analysis-wrapped
-// RUN: --interval-analysis-wrapped
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
