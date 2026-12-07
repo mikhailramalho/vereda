@@ -1694,10 +1694,89 @@ private:
   SmallVector<Term, 2> anyIteration(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
                                   Term &guard, unsigned first = 0) {
     BasicBlock *header = l->getHeader();
-    for (PHINode &phi : header->phis())
-      if (containsPointer(phi.getType()))
-        throw Unsupported("a loop transition with a pointer phi");
+    DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
+    SmallPtrSet<const Value *, 16> phiObjects;
+    for (PHINode &phi : header->phis()) {
+      if (!containsPointer(phi.getType()))
+        continue;
+      if (!phi.getType()->isPointerTy() || phi.getType()->getPointerAddressSpace())
+        throw Unsupported("a loop transition with an aggregate or address-space pointer phi");
+      // Follow only provenance-preserving operations. In particular, do not
+      // let ValueTracking look through an integer round trip or a freeze of
+      // poison. Every leaf must name the same object on every iteration.
+      SmallVector<const Value *, 16> work{&phi};
+      SmallPtrSet<const Value *, 32> seen;
+      while (!work.empty()) {
+        const Value *v = work.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
+          throw Unsupported("a loop transition with an unexplained pointer phi");
+        if (auto *g = dyn_cast<GEPOperator>(v))
+          work.push_back(g->getPointerOperand());
+        else if (auto *p = dyn_cast<PHINode>(v))
+          for (const Value *incoming : p->incoming_values())
+            work.push_back(incoming);
+        else if (auto *s = dyn_cast<SelectInst>(v)) {
+          work.push_back(s->getTrueValue());
+          work.push_back(s->getFalseValue());
+        } else if (auto *op = dyn_cast<Operator>(v);
+                   op && op->getOpcode() == Instruction::BitCast)
+          work.push_back(op->getOperand(0));
+        else if (!isa<GlobalVariable, AllocaInst>(v))
+          throw Unsupported("a loop transition with an unexplained pointer phi");
+      }
+      SmallVector<const Value *, 4> objects;
+      getUnderlyingObjects(&phi, objects, nullptr, 0);
+      if (objects.empty())
+        throw Unsupported("a loop transition with an unrooted pointer phi");
+      auto &pointers = pointerObjects[&phi];
+      for (const Value *o : objects) {
+        auto *a = dyn_cast<AllocaInst>(o);
+        if (!isa<GlobalVariable>(o) &&
+            (!a || a->getFunction() != header->getParent() ||
+             !current(fi.li, a, l) || !fi.dt.dominates(a, header)))
+          throw Unsupported("a loop transition with a pointer phi into a varying object");
+        Term p = a ? enc.bound(a) : enc.value(o);
+        if (!p)
+          throw Unsupported("a loop transition with an unbound pointer phi object");
+        pointers.push_back(mem.object(p));
+        phiObjects.insert(o);
+      }
+    }
+    if (!pointerObjects.empty()) {
+      // These stack and global objects cannot be legally freed or reallocated. Refuse
+      // explicit lifetime changes, including those hidden in direct callees.
+      SmallVector<const BasicBlock *, 16> blocks(l->block_begin(), l->block_end());
+      SmallPtrSet<const Function *, 16> visited;
+      while (!blocks.empty())
+        for (const Instruction &i : *blocks.pop_back_val())
+          if (auto *c = dyn_cast<CallBase>(&i)) {
+            const Function *f = c->getCalledFunction();
+            if (!f)
+              throw Unsupported("a loop transition with a pointer phi and an indirect call");
+            StringRef name = f->getName();
+            if (name == "free" || name == "realloc" || name.starts_with("llvm.stackrestore"))
+              throw Unsupported("a loop transition with a pointer phi and lifetime effects");
+            if (auto *life = dyn_cast<LifetimeIntrinsic>(c)) {
+              SmallVector<const Value *, 4> objects;
+              getUnderlyingObjects(life->getArgOperand(0), objects);
+              if (c->getFunction() != header->getParent() || objects.empty() ||
+                  llvm::any_of(objects, [&](const Value *o) {
+                    return !isa<GlobalVariable, AllocaInst>(o) || phiObjects.contains(o);
+                  }))
+                throw Unsupported("a loop transition with a pointer phi and lifetime effects");
+            }
+            if (!f->isDeclaration() && visited.insert(f).second)
+              for (const BasicBlock &bb : *f)
+                blocks.push_back(&bb);
+          }
+    }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
+    // The known-object havoc retains initialised-byte flags. Do not admit
+    // a new pointer-phi transition that may reset them by copying bytes.
+    if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
+      throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
     bool extended = writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
@@ -1795,8 +1874,24 @@ private:
       if (planned.contains(mem.object(slot.pointer).id()))
         throw Unsupported("a loop transition writing a loaded pointer's slot");
     SmallVector<Term, 2> pre;
-    for (PHINode &phi : header->phis())
-      pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
+    for (PHINode &phi : header->phis()) {
+      auto found = pointerObjects.find(&phi);
+      if (found == pointerObjects.end()) {
+        pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
+        continue;
+      }
+      const auto &objects = found->second;
+      Term object = objects.front();
+      for (unsigned i = 1; i < objects.size(); ++i)
+        object = t.ite(enc.fresh(Type::getInt1Ty(header->getContext()), "pre.object"),
+                       objects[i], object);
+      // All offsets, including one-past and out-of-bounds, belong to the
+      // overapproximation. The iteration keeps its existing access-check
+      // policy; the pre-state must not prune exits that do not dereference.
+      Term offset = enc.fresh(IntegerType::get(header->getContext(), mem.pointerBits()),
+                              "pre." + phi.getName().str() + ".offset");
+      pre.push_back(mem.ptr(object, offset));
+    }
 
     // A finite SCEV bound supplies one common iteration number. Its affine
     // recurrences are modular; no nsw or pointer no-wrap flag is assumed.

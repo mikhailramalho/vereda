@@ -277,7 +277,7 @@ void nested() {
   }
 }
 
-// Loops whose pre-state cannot be built, each with the reason given.
+// Rejected pre-states, plus the formerly rejected pointer-phi transition.
 void unsupported() {
   auto loop = [](const char *globals, const char *body) {
     return std::string(globals) + R"(
@@ -328,7 +328,14 @@ exit:
 }
 )",
               "loop");
-  assert(pointer.error.find("pointer phi") != std::string::npos);
+  assert(pointer.error.empty() && pointer.out.size() == 1);
+  auto &tr = pointer.out[0];
+  Term pre = tr.pre[pointer.phi("p")];
+  Term object = pointer.mem->object(pointer.mem->global(pointer.m->getNamedGlobal("a")));
+  assert(pointer.valid(pointer.t->eq(pointer.mem->object(pre), object)));
+  // No range restriction: the one-past exit and arbitrary offsets are covered.
+  for (uint64_t off : {0ULL, 12ULL, 16ULL, 4096ULL, ~0ULL})
+    assert(pointer.sat(pointer.t->eq(pointer.mem->offset(pre), pointer.t->bv(off, 64))));
   // An array made in each iteration of an earlier loop: the term bound to it
   // is that loop's last object, not one the analysis can name from here.
   Run earlier(R"(
@@ -905,6 +912,124 @@ exit:
   }
 }
 
+// Unsupported leaves must never be silently dropped from a phi's union.
+void pointerPhiRefusals() {
+  const std::string head = R"(
+@a = global [4 x i32] zeroinitializer
+@pp = global ptr null
+declare ptr @malloc(i64)
+declare void @free(ptr)
+define i32 @main() {
+entry:
+  %seed = call i32 @__VERIFIER_nondet_int()
+  br label %loop
+loop:
+  %p = phi ptr [ @a, %entry ], [ %p1, %body ]
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, %seed
+  br i1 %c, label %body, label %exit
+body:
+  %choice = call i32 @__VERIFIER_nondet_int()
+  %choose = icmp eq i32 %choice, 0
+)";
+  const std::string tail = R"(
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  %address = ptrtoint ptr %p to i32
+  ret i32 %address
+}
+)";
+  for (const char *source : {
+         "  %bad = inttoptr i32 %i to ptr\n",
+         "  %bad = load ptr, ptr @pp\n",
+         "  %bad = alloca i32\n",
+         "  %bad = call ptr @malloc(i64 4)\n",
+         "  %bad = freeze ptr undef\n"}) {
+    Run r(head + source + "  %p1 = select i1 %choose, ptr %p, ptr %bad\n" + tail, "loop");
+    assert(r.error.find("pointer phi") != std::string::npos && r.out.empty());
+  }
+  Run null(head + "  %p1 = select i1 %choose, ptr %p, ptr null\n" + tail, "loop");
+  assert(null.error.find("pointer phi") != std::string::npos && null.out.empty());
+  Run freed(head + "  call void @free(ptr %p)\n"
+                   "  %p1 = getelementptr i32, ptr %p, i32 1\n" + tail, "loop");
+  assert(freed.error.find("lifetime effects") != std::string::npos && freed.out.empty());
+}
+
+void pointerPhiUnion() {
+  Run r(R"(
+@a = global [4 x i32] zeroinitializer
+@b = global [4 x i32] zeroinitializer
+define i32 @main() {
+entry:
+  %n = call i32 @__VERIFIER_nondet_int()
+  br label %loop
+loop:
+  %p = phi ptr [@a, %entry], [%p1, %body]
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %choice = call i32 @__VERIFIER_nondet_int()
+  %choose = icmp eq i32 %choice, 0
+  %p1 = select i1 %choose, ptr %p, ptr @b
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  %address = ptrtoint ptr %p to i32
+  ret i32 %address
+}
+)", "loop");
+  assert(r.error.empty() && r.out.size() == 1);
+  Term pre = r.out[0].pre[r.phi("p")];
+  Term a = r.mem->object(r.mem->global(r.m->getNamedGlobal("a")));
+  Term b = r.mem->object(r.mem->global(r.m->getNamedGlobal("b")));
+  Term object = r.mem->object(pre);
+  assert(r.valid(r.t->lor(r.t->eq(object, a), r.t->eq(object, b))));
+  for (Term id : {a, b})
+    for (uint64_t off : {0ULL, 16ULL, 4096ULL, ~0ULL})
+      assert(r.sat(r.t->land(r.t->eq(object, id),
+                            r.t->eq(r.mem->offset(pre), r.t->bv(off, 64)))));
+}
+
+// Known-object havoc retains byte-initialisation flags. A new pointer
+// transition must not admit copies that can reset those flags.
+void pointerPhiInitialisation() {
+  const std::string head = R"(
+@a = global [4 x i32] zeroinitializer
+@g = global i32 0
+define i32 @main() {
+entry:
+  %src = alloca i32
+  %n = call i32 @__VERIFIER_nondet_int()
+  br label %loop
+loop:
+  %p = phi ptr [@a, %entry], [%p1, %body]
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+)";
+  const std::string tail = R"(
+  %p1 = getelementptr i32, ptr %p, i32 1
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  %result = load i32, ptr %p
+  ret i32 %result
+}
+)";
+  Run copied(head + "  %v = load i32, ptr %src\n  store i32 %v, ptr @g\n" + tail,
+             "loop", 0, true);
+  assert(copied.error.find("copying uninitialised bytes") != std::string::npos &&
+         copied.out.empty());
+  Run constant(head + "  store i32 7, ptr @g\n" + tail, "loop", 0, true);
+  if (!constant.error.empty())
+    llvm::errs() << "pointer phi constant store: " << constant.error << '\n';
+  assert(constant.error.empty() && constant.out.size() == 1);
+  assert(constant.sat(constant.out[0].next));
+}
+
 // A load in the body reads a slot that no iteration can change. Only its
 // scalar destination is havocked; unrelated data and the pointer survive.
 void loadedSlot() {
@@ -952,6 +1077,9 @@ exit:
 }
 
 int main() {
+  pointerPhiInitialisation();
+  pointerPhiRefusals();
+  pointerPhiUnion();
   loadedSlot();
   mappedConstantActuals();
   mappedCallees();
