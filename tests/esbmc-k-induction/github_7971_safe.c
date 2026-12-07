@@ -12,8 +12,5 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction/github_7971_safe
-// Needs: --k-induction --interval-analysis
-// RUN: --k-induction --interval-analysis
-// MODE: FUTURE
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

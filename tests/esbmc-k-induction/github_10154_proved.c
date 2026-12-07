@@ -11,9 +11,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_10154_proved
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 10
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

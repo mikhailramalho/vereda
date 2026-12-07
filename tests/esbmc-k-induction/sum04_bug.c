@@ -12,8 +12,5 @@ int main() {
   assert(sn==SIZE*a || sn == 0);
 }
 // Imported from ESBMC regression/k-induction/sum04_bug
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

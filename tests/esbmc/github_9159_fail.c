@@ -14,9 +14,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9159_fail
-// Needs: --memory-leak-check
 // RUN: -m64 --memory-leak-check
 // EXPECT: ^\s*dereference failure: array bounds violated: heap object$
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

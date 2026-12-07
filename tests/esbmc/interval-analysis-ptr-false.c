@@ -7,8 +7,4 @@ int main()
  __VERIFIER_assert(a != 2);
 }
 // Imported from ESBMC regression/esbmc/interval-analysis-ptr-false
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

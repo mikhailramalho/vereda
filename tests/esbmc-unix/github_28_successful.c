@@ -35,7 +35,7 @@ int main()
   __VERIFIER_assert(str->bytes[str->len] == 0); // This should never fail
 }
 // Imported from ESBMC regression/esbmc-unix/github_28_successful
-// Needs: --context-bound 2 --k-induction --max-inductive-step 3
+// Needs: --context-bound 2 --max-inductive-step 3
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --context-bound 2 -m64 --k-induction --max-inductive-step 3 --ub-pointer-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

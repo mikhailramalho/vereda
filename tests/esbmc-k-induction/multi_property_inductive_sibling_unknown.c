@@ -14,8 +14,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/multi_property_inductive_sibling_unknown
-// Needs: --k-induction
 // RUN: --k-induction --multi-property --max-k-step 5
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

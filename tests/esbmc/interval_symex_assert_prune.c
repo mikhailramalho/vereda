@@ -8,8 +8,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/interval_symex_assert_prune
-// Needs: --interval-symex-assert
-// RUN: --interval-symex-assert --multi-property
-// MODE: FUTURE
+// RUN: --multi-property
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

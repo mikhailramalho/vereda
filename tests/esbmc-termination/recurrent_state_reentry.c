@@ -12,8 +12,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/recurrent_state_reentry
-// Needs: --termination --max-inductive-step 3 --interval-analysis
-// RUN: --ub-div-by-zero-check=false --k-step 2 --vla-size-check=false --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3 --interval-analysis
+// Needs: --termination --max-inductive-step 3
+// RUN: --ub-div-by-zero-check=false --k-step 2 --vla-size-check=false --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict none

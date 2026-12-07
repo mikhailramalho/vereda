@@ -19,9 +19,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_diagnose
-// Needs: --k-induction
 // RUN: --k-induction --multi-property --max-k-step 2
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \A(?![\s\S]*This report is partial)[\s\S]*\Z
-// Vereda: verdict none

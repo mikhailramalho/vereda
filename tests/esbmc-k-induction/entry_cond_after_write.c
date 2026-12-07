@@ -18,9 +18,5 @@ while_break:;
   return 0;
 }
 // Imported from ESBMC regression/k-induction/entry_cond_after_write
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 12
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

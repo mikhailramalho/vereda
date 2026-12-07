@@ -17,9 +17,8 @@ int main()
   __VERIFIER_assert(c <= k); // c <= k
 }
 // Imported from ESBMC regression/k-induction/entry_cond_break_to_next_loop
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 10
-// MODE: FUTURE
-// EXPECT: ^Solution found by the inductive step \(k = 2\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

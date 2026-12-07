@@ -28,8 +28,8 @@ int main()
   return 0;
 }  
 // Imported from ESBMC regression/goto-coverage/branch_cov_7
-// Needs: --branch-coverage-claims --interval-analysis
-// RUN: --branch-coverage-claims --interval-analysis
+// Needs: --branch-coverage-claims
+// RUN: --branch-coverage-claims
 // MODE: FUTURE
 // EXPECT: ^Branches : 8
 // EXPECT: ^Reached : 7

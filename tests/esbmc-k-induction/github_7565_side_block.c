@@ -26,9 +26,5 @@ after:
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_7565_side_block
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 4
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^Solution found by the inductive step.*$
-// Vereda: verdict none

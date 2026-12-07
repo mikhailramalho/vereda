@@ -1577,8 +1577,5 @@ void *ldv_reference_xzalloc(size_t size)
 
 
 // Imported from ESBMC regression/esbmc/github_330_7
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check --force-malloc-success
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

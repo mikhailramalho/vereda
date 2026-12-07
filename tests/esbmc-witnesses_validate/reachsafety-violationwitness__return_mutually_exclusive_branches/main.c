@@ -23,8 +23,8 @@ int main(void)
   reach_error();
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/return_mutually_exclusive_branches
-// Needs: --sv-comp --validate-violation-witness --witness witness.yml
-// RUN: -m32 --sv-comp --std c11 --validate-violation-witness --witness witness.yml
+// Needs: --validate-violation-witness --witness witness.yml
+// RUN: -m32 --std c11 --validate-violation-witness --witness witness.yml
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
 // Vereda: verdict none

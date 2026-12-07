@@ -23,12 +23,21 @@ with tempfile.TemporaryDirectory() as directory:
     source = tmp / "main.c"
     ir = tmp / "main.ll"
     ir.write_text("define i32 @main() { ret i32 0 }\n")
-    for flag in ("--memory-leak-check", "--ub-data-race-check", "--deadlock-check"):
+    for flag in ("--ub-data-race-check", "--deadlock-check"):
         for prefix in ([binary], command):
             output = check(prefix + [str(ir), flag], 6, "is not implemented")
             assert "VERIFICATION" not in output, output
         # Reject the request before trying to load even a nonexistent input.
         check([binary, str(tmp / "missing.ll"), flag], 6, "is not implemented")
+
+    for prefix in ([binary], command):
+        for flags in (["--memory-leak-check"],
+                      ["--memory-leak-check", "--no-reachable-memory-leak"]):
+            check(prefix + [str(ir)] + flags, 0, "VERIFICATION SUCCESSFUL")
+        check(prefix + [str(ir), "--no-reachable-memory-leak"], 6,
+              "requires --memory-leak-check")
+        check(prefix + [str(ir), "--memory-leak-check", "--property=valid-memcleanup"],
+              6, "require --property all")
 
     source.write_text("#include <assert.h>\nint main(void) { assert(0); }\n")
     check(command + [str(source)], 1, "__assert_fail")

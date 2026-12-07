@@ -12,8 +12,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1361_pass
-// Needs: --k-induction
 // RUN: --k-induction --multi-property
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

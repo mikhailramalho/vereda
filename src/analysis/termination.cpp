@@ -14,11 +14,14 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/PatternMatch.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LoopPeel.h>
+#include <llvm/Transforms/Utils/LoopUtils.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
 using namespace llvm;
@@ -336,6 +339,143 @@ static bool promoteProofCells(Function &f) {
     return false;
   PromoteMemToReg(cells, dt);
   return true;
+}
+
+// Clang repeats index extensions in separate blocks. Compare only address
+// formation and total integer casts, ending at identical SSA values. Loads,
+// calls and distinct phis are deliberately opaque.
+static bool sameCellAddress(Value *a, Value *b) {
+  if (a == b)
+    return true;
+  auto *x = dyn_cast<Instruction>(a);
+  auto *y = dyn_cast<Instruction>(b);
+  if (!x || !y || !x->isSameOperationAs(y) ||
+      !isa<GetElementPtrInst, SExtInst, ZExtInst, TruncInst, BitCastInst>(x))
+    return false;
+  for (unsigned i = 0; i < x->getNumOperands(); ++i)
+    if (!sameCellAddress(x->getOperand(i), y->getOperand(i)))
+      return false;
+  return true;
+}
+
+// Retain the first iteration before forwarding a loop's memory cell through
+// registers. A store dominating every backedge initializes the location for
+// all remaining iterations, even when the first reads were uninitialized.
+// Keep the real stores, so accesses after the loop still see their effects.
+static bool promoteLoopCells(Function &f, bool &copyValid) {
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  // Private-cell mem2reg can create uses of header phis after the loop.
+  // Peeling needs those uses behind exit phis to repair the peeled exits.
+  for (Loop *l : li)
+    formLCSSARecursively(*l, dt, &li, nullptr);
+  for (Instruction &inst : instructions(f))
+    for (Value *operand : inst.operands())
+      if (isa<Constant>(operand) && !isGuaranteedNotToBeUndefOrPoison(operand)) {
+        copyValid = false;
+        return false;
+      }
+  AssumptionCache ac(f);
+  TargetLibraryInfoImpl tlii(f.getParent()->getTargetTriple());
+  TargetLibraryInfo tli(tlii);
+  ScalarEvolution se(f, tli, ac, dt, li);
+  bool changed = false;
+  SmallVector<Loop *, 8> loops = li.getLoopsInPreorder();
+  for (Loop *l : reverse(loops)) {
+    if (!l->isInnermost() || !l->getLoopPreheader() || !canPeel(l))
+      continue;
+    if (!isa<SCEVCouldNotCompute>(se.getSymbolicMaxBackedgeTakenCount(l)))
+      continue;
+    SmallVector<LoadInst *, 8> loads;
+    SmallVector<StoreInst *, 8> stores;
+    Value *pointer = nullptr;
+    Type *type = nullptr;
+    bool valid = true;
+    for (BasicBlock *b : l->blocks())
+      for (Instruction &inst : *b) {
+        Value *p = nullptr;
+        Type *t = nullptr;
+        if (auto *load = dyn_cast<LoadInst>(&inst); load && load->isSimple()) {
+          loads.push_back(load);
+          p = load->getPointerOperand();
+          t = load->getType();
+        } else if (auto *store = dyn_cast<StoreInst>(&inst); store && store->isSimple()) {
+          stores.push_back(store);
+          p = store->getPointerOperand();
+          t = store->getValueOperand()->getType();
+        } else if (auto *call = dyn_cast<CallInst>(&inst)) {
+          Function *callee = call->getCalledFunction();
+          StringRef name = callee ? callee->getName() : StringRef();
+          // These declarations cannot write the program's memory. In
+          // particular, callsNothing is insufficient: it includes free.
+          valid &= callee && callee->isDeclaration() && !call->hasOperandBundles() &&
+                   ((name.starts_with("__VERIFIER_nondet_") && call->arg_empty()) ||
+                    name.starts_with("__vereda_check_") ||
+                    name == "__vereda_uninitialised" ||
+                    call->getIntrinsicID() == Intrinsic::assume);
+        } else if (inst.mayReadOrWriteMemory() || isa<CallBase>(&inst)) {
+          valid = false;
+        }
+        if (!p)
+          continue;
+        // Equal SCEVs are not an alias proof. Accept only the same address
+        // expression, with exactly the same SSA operands and access type.
+        if (pointer && !sameCellAddress(pointer, p))
+          valid = false;
+        if (type && type != t)
+          valid = false;
+        pointer = p;
+        type = t;
+      }
+    if (!valid || loads.empty() || stores.empty())
+      continue;
+    SmallVector<BasicBlock *, 4> latches;
+    l->getLoopLatches(latches);
+    auto initial = find_if(stores, [&](StoreInst *s) {
+      return all_of(latches, [&](BasicBlock *b) { return dt.dominates(s, b->getTerminator()); });
+    });
+    if (initial == stores.end())
+      continue;
+    bool hoisted = false;
+    if (!l->makeLoopInvariant(pointer, hoisted))
+      continue;
+    ValueToValueMapTy map;
+    peelLoop(l, 1, false, &li, &se, dt, &ac, true, map);
+    // Peeling can add undef LCSSA inputs on bypass paths. Never feed
+    // these to mem2reg, which could make a fresh choice invariant.
+    for (Instruction &inst : instructions(f))
+      for (Value *operand : inst.operands())
+        if (isa<Constant>(operand) && !isGuaranteedNotToBeUndefOrPoison(operand)) {
+          copyValid = false;
+          return false;
+        }
+    BasicBlock *preheader = l->getLoopPreheader();
+    // Peeling must leave a definite initializing store on every path into
+    // the residual loop. Check the resulting CFG rather than assuming it.
+    auto *seed = dyn_cast_or_null<StoreInst>(map.lookup(*initial));
+    if (!preheader || !seed || !dt.dominates(seed, preheader->getTerminator()))
+      continue;
+    IRBuilder<> entry(&*f.getEntryBlock().getFirstInsertionPt());
+    AllocaInst *cell = entry.CreateAlloca(type, nullptr, "termination.cell");
+    IRBuilder<> before(preheader->getTerminator());
+    LoadInst *value = before.CreateLoad(type, pointer);
+    value->setAlignment(Align(1)); // Do not strengthen the original access's alignment.
+    before.CreateStore(value, cell);
+    for (LoadInst *load : loads) {
+      IRBuilder<> at(load);
+      Value *value = at.CreateLoad(type, cell);
+      load->replaceAllUsesWith(value);
+      load->eraseFromParent();
+    }
+    for (StoreInst *store : stores) {
+      IRBuilder<> at(store->getNextNode());
+      at.CreateStore(store->getValueOperand(), cell);
+    }
+    PromoteMemToReg({cell}, dt);
+    changed = true;
+    se.forgetAllLoops();
+  }
+  return changed;
 }
 
 // The walker uses bitvectors rather than LLVM poison promises. Weaken only
@@ -721,6 +861,35 @@ Termination termination(Function &entry) {
     Prover::note(raw.result.unbounded, raw.result.unseen);
     if (raw.result.unbounded.empty())
       return raw.result;
+  }
+  if (safeToPromote) {
+    // Leave every existing proof route available if peeling or promotion
+    // cannot establish another proof. Only this additional copy changes.
+    ValueToValueMapTy map;
+    auto loopCopy = CloneModule(*copy, map);
+    MDNode *loopOrigin = MDNode::getDistinct(copy->getContext(), {});
+    bool loopPromoted = false, copyValid = true;
+    for (Function *f : reached) {
+      Function *g = cast<Function>(map.lookup(f));
+      for (Instruction &inst : instructions(*f))
+        if (inst.getMetadata("vereda.verifier.assume") == origin)
+          cast<Instruction>(map.lookup(&inst))->setMetadata("vereda.verifier.assume", loopOrigin);
+      loopPromoted |= promoteLoopCells(*g, copyValid);
+      if (!copyValid)
+        break;
+      weakenCopy(*g, loopOrigin);
+    }
+    if (loopPromoted && copyValid && all_of(reached, [&](Function *f) {
+          return !verifyFunction(*cast<Function>(map.lookup(f)));
+        })) {
+      Prover raw{TargetLibraryInfoImpl(loopCopy->getTargetTriple()), p.callbacks};
+      raw.result = p.result;
+      raw.verifierOrigin = loopOrigin;
+      raw.visit(*cast<Function>(map.lookup(main)));
+      Prover::note(raw.result.unbounded, raw.result.unseen);
+      if (raw.result.unbounded.empty())
+        return raw.result;
+    }
   }
   if (!trusted)
     return counted();

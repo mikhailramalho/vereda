@@ -45,8 +45,4 @@ int main(void) {
 }
 
 // Imported from ESBMC regression/floats-regression/rint
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

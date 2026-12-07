@@ -13,8 +13,4 @@ int main(void)
     return 0;
 }
 // Imported from ESBMC regression/floats-regression/isless
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

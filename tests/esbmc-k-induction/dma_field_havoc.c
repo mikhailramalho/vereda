@@ -53,7 +53,6 @@ int main(void)
 }
 // Imported from ESBMC regression/k-induction/dma_field_havoc
 // Needs: __ESBMC_init_object
-// Needs: --k-induction
 // RUN: --k-induction --k-step 4 --max-k-step 5
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

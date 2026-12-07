@@ -15,8 +15,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/interval_div_span_zero
-// Needs: --interval-analysis --interval-analysis-arithmetic
-// RUN: --interval-analysis --interval-analysis-arithmetic
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

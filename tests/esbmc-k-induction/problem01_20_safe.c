@@ -596,8 +596,5 @@ int main()
 	}
 }
 // Imported from ESBMC regression/k-induction/problem01_20_safe
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

@@ -9,7 +9,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/memsafety-violationwitness/cleanup_return_atexit_abort
-// Needs: --memory-leak-check --validate-violation-witness --witness witness.yml
+// Needs: --validate-violation-witness --witness witness.yml
 // RUN: --memory-leak-check --validate-violation-witness --witness witness.yml --incremental-bmc
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

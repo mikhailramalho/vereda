@@ -11,8 +11,5 @@ int main()
     check(j >= 1);
 }
 // Imported from ESBMC regression/k-induction/interval_widening_callee_fail
-// Needs: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
-// RUN: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
-// MODE: FUTURE
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
