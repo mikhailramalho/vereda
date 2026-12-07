@@ -1,11 +1,13 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
+#include "analysis/explicit_state.h"
 #include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
 #include "solver/solver.h"
 #include "util/log.h"
+#include "walker/ranking.h"
 #include "walker/walker.h"
 #include "witness/counterexample.h"
 #include "witness/witness.h"
@@ -135,6 +137,9 @@ static cl::opt<bool> deadlockCheck(
 static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
     cl::desc("Check stack allocations above PTRDIFF_MAX (default on; =false disables)"),
+    cl::init(true));
+static cl::opt<bool> explicitStateSearch("explicit-state-search",
+    cl::desc("Prove concrete finite-input reactive loops by exhaustive state search"),
     cl::init(true));
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
 static cl::opt<bool> incrementalBMC(
@@ -563,7 +568,9 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     }
   }
 
-  if (!state->resumable())
+  // Witness replay substitutes concrete indices in summarised trace terms.
+  // Their expression graphs must outlive the walk until replay finishes.
+  if (!state->resumable() && trace.summaryRanges().empty())
     terms.releaseWalkTables();
 
   auto isAssertion = [](const vereda::checks::Check &c) {
@@ -642,7 +649,10 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     model.assumeTrue(c.violated);
     vereda::witness::printCounterexample(model, trace, checks, idx, outs(),
                                            showLibraryStates);
-    if (witnessInfo && !witnessWritten) {
+    if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
+      errs() << "vereda: no witness: non-termination needs a lasso witness\n";
+    if (witnessInfo && !witnessWritten &&
+        c.property != vereda::checks::Property::NonTermination) {
       outs().flush(); // the file may be standard output too
       Error err = vereda::witness::violationWitness(
           model, trace, checks, idx, *witnessInfo, entry,
@@ -746,7 +756,8 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
              p == vereda::checks::Property::HeapObjectBounds ||
              p == vereda::checks::Property::ExpiredPointer;
     };
-    svcomp(!bug || property == Property::Termination ? "UNKNOWN"
+    svcomp(verdict.check->property == vereda::checks::Property::NonTermination ? "FALSE_TERMINATION"
+           : !bug || property == Property::Termination ? "UNKNOWN"
            : property == Property::UnreachCall ? "FALSE_REACH"
            : property == Property::ValidMemCleanup ? "FALSE_MEMCLEANUP"
            : verdict.check->property == vereda::checks::Property::MemoryLeak ? "FALSE_MEMTRACK"
@@ -853,7 +864,7 @@ static int run(int argc, char **argv) {
                                           property == Property::ValidMemSafety),
                        errorLabel, unchecked, property == Property::ValidMemSafety,
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
-                       multiProperty);
+                       multiProperty, property == Property::Termination);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
@@ -892,6 +903,27 @@ static int run(int argc, char **argv) {
       successful();
       return finish(0);
     }
+    // A ranking is checked separately from BMC; its arbitrary iteration
+    // checks are proof obligations, never safety counterexamples.
+    {
+      auto created = vereda::solver::create(solverKind, true);
+      if (!created)
+        return finish(unknown(toString(created.takeError())));
+      BMCState rank(std::move(*created), *fn);
+      vereda::walker::Options options;
+      bool proven = vereda::walker::ranking(*fn, options, *rank.encoder, *rank.memory,
+          [&](vereda::encode::Term bad) {
+            return vereda::encode::checked(*rank.solver,
+                rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)})) ==
+                   camada::CheckResult::UNSAT;
+          });
+      if (proven) {
+        results();
+        outs() << "\nA linear ranking bounds every continuing iteration\n\n";
+        successful();
+        return finish(0);
+      }
+    }
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
   }
@@ -926,7 +958,7 @@ static int run(int argc, char **argv) {
         !vereda::analysis::provesMemorySafety(*fn))
       return false;
     results();
-    outs() << "\nMemory safety follows from unescaped fixed stack objects\n\n";
+    outs() << "\nMemory safety follows from fixed stack or local global objects\n\n";
     successful();
     return true;
   };
@@ -958,6 +990,16 @@ static int run(int argc, char **argv) {
   }
   if (memoryProof())
     return finish(0);
+  if (explicitStateSearch && (property == Property::All || property == Property::UnreachCall) &&
+      !dumpIRToo && !dumpSMTOnly && !dumpSMTToo && dumpDir.empty() &&
+      vereda::solver::available(solverKind)) {
+    if (auto states = vereda::analysis::explicitStates(*fn)) {
+      results();
+      outs() << "\nExplicit-state search exhausted " << *states << " reachable states\n\n";
+      successful();
+      return finish(0);
+    }
+  }
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
   if (dumpSMTOnly && unlimitedKSteps)

@@ -1,4 +1,4 @@
-void __VERIFIER_assert(int cond) { __VERIFIER_assert(cond); } // cond
+extern void __VERIFIER_assert(int);
 #define N 100000
 int a[N], b[N];
 int main()
@@ -12,6 +12,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_k_induction_fail
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict UNKNOWN

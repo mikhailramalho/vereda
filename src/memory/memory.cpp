@@ -1,11 +1,13 @@
 #include "memory/memory.h"
 #include "memory/table.h"
+#include "ir/debug.h"
 
 #include "util/unsupported.h"
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <set>
@@ -80,8 +82,15 @@ void Memory::ensureLayout(uint64_t id) {
                                  t.bv(0, ptrBits)));
   t.addConstraint(layout);
   end = t.add(o.base, o.size);
-  if (bases && o.exposed)
-    t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), o.base));
+  if (allBaseRows)
+    pinBase(id);
+}
+
+void Memory::pinBase(uint64_t id) {
+  if (baseRows.insert(id).second) {
+    Term b = id == uint32_t(GarbageProvenance) ? objects[0].base : objects[id].base;
+    t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), b));
+  }
 }
 
 Term Memory::base(Term obj) {
@@ -98,16 +107,44 @@ Term Memory::base(Term obj) {
     ensureLayout(idx);
     return objects[idx].base;
   }
+
+  // Ask for completeness explicitly. candidates()'s ordinary exposed-only
+  // fallback is not a proof that a symbolic ID cannot name a private row.
+  // Unexplained arrays and traversal-budget exhaustion must retain all rows.
+  bool unknown = false;
+  auto ids = candidates(obj, true, &unknown);
+  for (uint64_t id : ids)
+    if (id >= objects.size() && id != uint32_t(IntProvenance) &&
+        id != uint32_t(GarbageProvenance))
+      unknown = true;
   if (!bases) {
+    // Preserve the exposed-object layout policy; only row publication is
+    // targeted here, so finite ID sets do not change address placement.
     for (unsigned id = 1; id < objects.size(); ++id)
       if (objects[id].exposed)
         ensureLayout(id);
     bases = t.symbol("bases", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+  }
+  if (unknown && !allBaseRows) {
+    // An opaque ID may name even a future private allocation. Preserve the
+    // general API's full-table invariant, including later materializations.
+    allBaseRows = true;
     for (unsigned id = 0; id < objects.size(); ++id)
-      if (id == 0 || objects[id].exposed)
-        t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), objects[id].base));
+      if (id == 0 || objects[id].laidOut)
+        pinBase(id);
     if (trackGarbage)
-      t.addConstraint(t.eq(t.select(bases, garbage), objects[0].base));
+      pinBase(uint32_t(GarbageProvenance));
+  }
+  // A complete set names only existing objects. Future allocations and other
+  // materialized private addresses cannot affect this select; publish them
+  // only if a later decode actually names them (or has an opaque ID).
+  for (uint64_t id : ids) {
+    if (id < objects.size()) {
+      ensureLayout(id);
+      pinBase(id);
+    } else if (id == uint32_t(GarbageProvenance)) {
+      pinBase(id);
+    }
   }
   return t.select(bases, obj);
 }
@@ -135,10 +172,15 @@ Term Memory::fits(Term size) {
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
                       const State *freed) {
+  rootAddressReads.clear();
   unsigned id = objects.size();
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   baseToObj[b.id()] = id;
   Term e = t.add(b, size);
+  if (kind != Kind::Code)
+    for (Term a : codeAddresses)
+      t.addConstraint(t.implies(exists,
+          t.land(t.lnot(t.eq(a, b)), t.lnot(t.ult(t.sub(a, b), size)))));
   // Ordered with a gap, aligned, not wrapping: objects never overlap, and a
   // one-past-the-end address belongs to its own object only. A constant-size
   // object allocated on every path that fits within a quarter of the address
@@ -200,9 +242,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     if (align > 1)
       layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)), t.bv(0, ptrBits)));
     t.addConstraint(unconditional ? layout : t.implies(exists, layout));
-    if (bases && exposed)
-      t.addConstraint(t.eq(t.select(bases, obj), b));
     objects.push_back({b, size, exists, align, exposed, true, kind});
+    if (allBaseRows)
+      pinBase(id);
     llvm::sort(at);
     at.erase(std::unique(at.begin(), at.end()), at.end());
     for (uint64_t r : at)
@@ -225,19 +267,21 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)),
                                        t.bv(0, ptrBits)));
   t.addConstraint(unconditional ? layout : t.implies(exists, layout));
-  if (bases && exposed)
-    t.addConstraint(t.eq(t.select(bases, obj), b));
   objects.push_back({b, size, exists, align, exposed, true, kind});
+  if (allBaseRows)
+    pinBase(id);
   end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space
   return ptr(obj, t.bv(0, ptrBits));
 }
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
+  rootAddressReads.clear();
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
   // entries. Add any new per-object map to this loop.
   for (size_t id = mark.objects; id < objects.size(); ++id) {
     baseToObj.erase(objects[id].base.id());
+    baseRows.erase(id);
     owned.erase(id);
     shifts.erase(id);
     fieldStorage.erase(id);
@@ -248,6 +292,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   for (auto &[r, ts] : takers)
     llvm::erase_if(ts, [&](uint64_t y) { return y >= mark.objects; });
   objects.resize(mark.objects);
+  codeAddresses.resize(mark.codeAddresses);
   reserved = mark.reserved;
   endBounded = mark.endBounded;
 }
@@ -263,6 +308,11 @@ void Memory::allocateGlobals(const Module &m,
     // global with none that is no string literal is the models' own.
     llvm::SmallVector<llvm::DIGlobalVariableExpression *, 1> vars;
     g.getDebugInfo(vars);
+    // Only a declared C variable gets typed roots. The models' globals keep
+    // every stored pointer, as the library's own state would; typing them
+    // made each leak check reload their slots (open_memstream 0.8 to 39 s).
+    if (!vars.empty())
+      setRootType(globals[&g], g.getValueType(), vars.front()->getVariable()->getType());
     objects.back().unchecked = (size == 0 && g.isDeclaration()) ||
                                (vars.empty() && !g.hasGlobalUnnamedAddr() && !g.isDeclaration());
     if (g.isConstant())
@@ -273,7 +323,7 @@ void Memory::allocateGlobals(const Module &m,
   for (const Function &f : m)
     if (f.hasAddressTaken(nullptr, false, true, false, false, /*IgnoreCastedDirectCall=*/true)) {
       globals[&f] = allocate(t.bv(1, ptrBits), f.getAlign().valueOrOne().value(),
-                             t.boolean(true), exposed(&f), Kind::Static);
+                             t.boolean(true), exposed(&f), Kind::Code);
       objects.back().constant = &f;
     }
 }
@@ -429,10 +479,92 @@ bool Memory::hasFoldableAddress(Term a, unsigned &budget,
   return false;
 }
 
+bool Memory::addressEntails(const Term &condition) {
+  bool answer = context && t.entails(context, condition);
+  if (recordingAddress)
+    recordingAddress->entails.push_back({condition, answer});
+  return answer;
+}
+
+int Memory::addressSide(const Term &condition) {
+  int answer = side(condition);
+  if (recordingAddress)
+    recordingAddress->decisions.push_back({condition, answer});
+  return answer;
+}
+
+Term Memory::fromCodeAddress(Term a) {
+  if (llvm::is_contained(codeAddresses, a))
+    return fromAddress(a);
+  for (uint64_t id = 1; id < objects.size(); ++id) {
+    if (objects[id].kind == Kind::Code)
+      continue;
+    Term b = base(t.bv(id, ObjBits));
+    const Object &o = objects[id];
+    t.addConstraint(t.implies(o.exists,
+        t.land(t.lnot(t.eq(a, b)), t.lnot(t.ult(t.sub(a, b), o.size)))));
+  }
+  codeAddresses.push_back(a);
+  return fromAddress(a);
+}
+
 Term Memory::fromAddress(Term a) {
-  unsigned budget = 32;
-  llvm::DenseMap<const void *, Term> memo;
-  return fromAddress(a, budget, memo);
+  if (!slotAddresses) {
+    unsigned budget = 32;
+    llvm::DenseMap<const void *, Term> memo;
+    return fromAddress(a, budget, memo);
+  }
+  auto rememberSelectors = [&](const AddressRead &read) {
+    if (slotHeapSelectors)
+      for (const auto &[selector, heaps] : read.heapSelectors)
+        (*slotHeapSelectors)[selector.id()] = heaps;
+  };
+  if (Term cached = slotAddresses->lookup(a.id())) {
+    if (auto found = rootAddressReads.find(a.id()); found != rootAddressReads.end())
+      rememberSelectors(found->second);
+    return cached;
+  }
+  AddressRead &read = rootAddressReads[a.id()];
+  bool valid = read.result && read.hasKnown == bool(known);
+  if (valid)
+    for (const auto &[term, answer] : read.bounds)
+      if (known(term) != answer) {
+        valid = false;
+        break;
+      }
+  if (valid)
+    for (const auto &[condition, answer] : read.decisions)
+      if (side(condition) != answer) {
+        valid = false;
+        break;
+      }
+  if (valid)
+    for (const auto &[condition, answer] : read.entails)
+      if (bool(context && t.entails(context, condition)) != answer) {
+        valid = false;
+        break;
+      }
+  if (!valid) {
+    read = {};
+    read.hasKnown = bool(known);
+    auto originalKnown = known;
+    llvm::DenseSet<const void *> asked;
+    auto recordKnown = [&](const Term &term) {
+      auto answer = originalKnown(term);
+      if (asked.insert(term.id()).second)
+        read.bounds.push_back({term, answer});
+      return answer;
+    };
+    llvm::SaveAndRestore factsScope(known, originalKnown ? decltype(known)(recordKnown)
+                                                        : decltype(known){});
+    llvm::SaveAndRestore decisionScope(recordingAddress, &read);
+    unsigned budget = 32;
+    llvm::DenseMap<const void *, Term> memo;
+    read.result = fromAddress(a, budget, memo);
+  }
+  (*slotAddresses)[a.id()] = read.result;
+  rememberSelectors(read);
+  return read.result;
 }
 
 Term Memory::fromAddress(Term root, unsigned &budget,
@@ -476,7 +608,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
           within = t.boolean(d);
       }
       Term inside = t.land(o.exists, within);
-      if (alone(*id) && (t.isTrue(inside) || (context && t.entails(context, inside)))) {
+      if (alone(*id) && (t.isTrue(inside) || addressEntails(inside))) {
         memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
         continue;
       }
@@ -489,7 +621,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       llvm::DenseSet<const void *> seen;
       Term c, left, right;
       if (hasFoldableAddress(a, probe, seen) && t.sumChoice(a, c, left, right)) {
-        if (int pick = side(c); pick >= 0) {
+        if (int pick = addressSide(c); pick >= 0) {
           Term chosen = pick ? left : right;
           work.push_back({a, {}, chosen, {}, true, true});
           if (!memo.contains(chosen.id()))
@@ -509,6 +641,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // offset are built apart, so that object() of the result is a choice
     // among constants.
     Term obj = t.bv(0, ObjBits), off = a; // null, or outside the program
+    Term heaps = obj;
     bool matched = false;
     for (unsigned id = 1; id < objects.size(); ++id) {
       if (!objects[id].exposed)
@@ -539,11 +672,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
                         t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
       }
       Term inside = t.land(o.exists, within);
-      if (alone(id) && (t.isTrue(inside) || (context && t.entails(context, inside)))) {
+      if (alone(id) && (t.isTrue(inside) || addressEntails(inside))) {
         memo[a.id()] = ptr(t.bv(id, ObjBits), x);
         matched = true;
         break;
       }
+      if (recordingAddress && o.kind == Kind::Heap)
+        heaps = t.ite(inside, t.bv(id, ObjBits), heaps);
       obj = t.ite(inside, t.bv(id, ObjBits), obj);
       off = t.ite(inside, x, off);
     }
@@ -552,8 +687,14 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // What object() of the result folds to, which concat may have joined
     // with the offset's choices.
     Term r = ptr(obj, off);
-    if (Term o = object(r); !t.constant(o))
+    if (Term o = object(r); !t.constant(o)) {
       fromInteger[o.id()] = o;
+      // Heap and non-heap layouts are disjoint. For heap targets, this
+      // smaller selector therefore gives the same object, retaining heap
+      // order so allocations reusing an address still select the latest.
+      if (recordingAddress)
+        recordingAddress->heapSelectors.push_back({o, heaps});
+    }
     // No allocated object holds address 0, so fromAddress(a) == null() iff a == 0.
     if (!t.constant(r))
       nullEq[r.id()] = {r, t.eq(a, t.bv(0, ptrBits))};
@@ -708,6 +849,167 @@ void Memory::setScalar(Term p) {
     objects[id->getZExtValue()].scalar = true;
 }
 
+void Memory::setRootType(Term p, Type *type, const DIType *debugType) {
+  if (auto k = key(p)) {
+    objects[k->first].rootType = type;
+    objects[k->first].rootDebugType = debugType;
+  }
+}
+
+static bool hasRootPointers(Type *ty, const DIType *debug) {
+  if (debug) {
+    debug = ir::stripTypedefs(debug);
+    if (!debug)
+      return false;
+    if (debug->getTag() == dwarf::DW_TAG_pointer_type ||
+        debug->getTag() == dwarf::DW_TAG_reference_type ||
+        debug->getTag() == dwarf::DW_TAG_rvalue_reference_type)
+      return true;
+    if (auto *c = dyn_cast<DICompositeType>(debug)) {
+      if (c->getTag() == dwarf::DW_TAG_array_type)
+        return hasRootPointers(nullptr, c->getBaseType());
+      for (DINode *n : c->getElements())
+        if (auto *d = dyn_cast<DIDerivedType>(n);
+            d && d->getTag() == dwarf::DW_TAG_member &&
+            hasRootPointers(nullptr, d->getBaseType()))
+          return true;
+    }
+    return false;
+  }
+  if (!ty)
+    return false;
+  if (ty->isPointerTy())
+    return true;
+  for (Type *sub : ty->subtypes())
+    if (hasRootPointers(sub, nullptr))
+      return true;
+  return false;
+}
+
+// Visit pointer slots, not pointer representations in character or integer
+// subobjects. Array dimensions are traversed with their actual source strides;
+// a union permits the pointer slots of every member.
+static void pointerSlots(Type *ty, const DIType *debug, const DataLayout &dl,
+                         uint64_t base, uint64_t extent,
+                         const std::function<void(uint64_t)> &visit) {
+  if (!hasRootPointers(ty, debug))
+    return;
+  if (debug) {
+    debug = ir::stripTypedefs(debug);
+    if (!debug)
+      return;
+    if (debug->getTag() == dwarf::DW_TAG_pointer_type ||
+        debug->getTag() == dwarf::DW_TAG_reference_type ||
+        debug->getTag() == dwarf::DW_TAG_rvalue_reference_type) {
+      visit(base);
+      return;
+    }
+    auto *compound = dyn_cast<DICompositeType>(debug);
+    if (!compound)
+      return;
+    if (compound->getTag() == dwarf::DW_TAG_array_type) {
+      const DIType *elem = compound->getBaseType();
+      uint64_t stride = elem ? elem->getSizeInBits() / 8 : 0;
+      if (!stride)
+        return;
+      uint64_t bytes = compound->getSizeInBits() / 8;
+      if (!bytes)
+        bytes = extent;
+      for (uint64_t off = 0; off < bytes; off += stride)
+        pointerSlots(nullptr, elem, dl, base + off, stride, visit);
+    } else {
+      for (DINode *node : compound->getElements())
+        if (auto *field = dyn_cast<DIDerivedType>(node);
+            field && field->getTag() == dwarf::DW_TAG_member)
+          pointerSlots(nullptr, field->getBaseType(), dl,
+                       base + field->getOffsetInBits() / 8,
+                       field->getSizeInBits() / 8, visit);
+    }
+    return;
+  }
+  if (!ty)
+    return;
+  if (ty->isPointerTy()) {
+    visit(base);
+  } else if (auto *array = dyn_cast<ArrayType>(ty)) {
+    uint64_t stride = dl.getTypeAllocSize(array->getElementType());
+    for (uint64_t i = 0; i < array->getNumElements(); ++i)
+      pointerSlots(array->getElementType(), nullptr, dl, base + i * stride, stride, visit);
+  } else if (auto *str = dyn_cast<StructType>(ty)) {
+    const StructLayout *layout = dl.getStructLayout(str);
+    for (unsigned i = 0; i < str->getNumElements(); ++i)
+      pointerSlots(str->getElementType(i), nullptr, dl, base + layout->getElementOffset(i),
+                   dl.getTypeAllocSize(str->getElementType(i)), visit);
+  }
+}
+
+// LLVM packs SSA aggregates without memory padding and encodes pointer fields
+// with provenance. Reconstruct only their memory bytes before applying the
+// declared return layout; an ABI integer holding a pointer then counts too.
+std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debugType) {
+  std::vector<Term> roots;
+  if (!hasRootPointers(type, debugType))
+    return roots;
+  DenseMap<uint64_t, Term> bytes, pointers;
+  std::function<unsigned(Type *)> width = [&](Type *ty) -> unsigned {
+    if (ty->isPointerTy())
+      return ptrBits + ObjBits;
+    if (auto *st = dyn_cast<StructType>(ty)) {
+      unsigned n = 0;
+      for (Type *field : st->elements())
+        n += width(field);
+      return n;
+    }
+    if (auto *array = dyn_cast<ArrayType>(ty))
+      return array->getNumElements() * width(array->getElementType());
+    return ty->getPrimitiveSizeInBits();
+  };
+  std::function<void(Term, Type *, uint64_t)> unpack = [&](Term v, Type *ty, uint64_t off) {
+    if (auto *st = dyn_cast<StructType>(ty)) {
+      unsigned lo = 0;
+      const StructLayout *layout = dl.getStructLayout(st);
+      for (unsigned i = 0; i < st->getNumElements(); ++i) {
+        Type *field = st->getElementType(i);
+        unsigned n = width(field);
+        if (!n)
+          throw Unsupported("memtrack return with an unsupported ABI field");
+        unpack(t.extract(v, lo + n - 1, lo), field, off + layout->getElementOffset(i));
+        lo += n;
+      }
+      return;
+    }
+    if (ty->isPointerTy()) {
+      pointers[off] = v;
+      v = address(v);
+    } else if (!ty->isIntegerTy()) {
+      // No C pointer slot can be recovered from a native FP/vector value.
+      return;
+    } else if (ty->isIntegerTy(1)) {
+      v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
+    }
+    unsigned n = dl.getTypeStoreSize(ty);
+    for (unsigned i = 0; i < n; ++i)
+      bytes[off + i] = t.extract(v, 8 * i + 7, 8 * i);
+  };
+  unpack(value, type, 0);
+  uint64_t extent = dl.getTypeAllocSize(type);
+  pointerSlots(type, debugType, dl, 0, extent, [&](uint64_t off) {
+    if (Term p = pointers.lookup(off)) {
+      roots.push_back(p);
+      return;
+    }
+    Term bits;
+    for (unsigned i = 0; i < ptrBits / 8; ++i) {
+      Term byte = bytes.lookup(off + i);
+      if (!byte)
+        throw Unsupported("memtrack return with an unsupported ABI pointer slot");
+      bits = bits ? t.concat(byte, bits) : byte;
+    }
+    roots.push_back(fromAddress(bits));
+  });
+  return roots;
+}
+
 Term Memory::freed(const State &st, Term p) {
   Term obj = object(p);
   // For each heap candidate, the object is freed if the pointer's object
@@ -743,6 +1045,60 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     to = pointers(st, true, true);
   } catch (const Unsupported &) {
     return false;
+  }
+  {
+    // Byte provenance is still needed for heap edges and call havoc. For
+    // declared variables, read only source-level pointer slots from this
+    // snapshot, so memcpy into character storage cannot create a root.
+    State snapshot = st;
+    // The scan does not execute instructions or change context or facts.
+    // Its local memo bypasses even certificate validation for repeated bytes.
+    llvm::DenseMap<const void *, Term> addresses;
+    llvm::SaveAndRestore addressScope(slotAddresses, &addresses);
+    DenseSet<uint64_t> activeStack;
+    for (Term p : stackRoots)
+      for (uint64_t o : candidates(p, true))
+        activeStack.insert(o);
+    for (uint64_t o = 1; o < objects.size(); ++o) {
+      if (objects[o].kind == Kind::Heap ||
+          (objects[o].kind == Kind::Stack && !activeStack.contains(o)))
+        continue;
+      const Object &obj = objects[o];
+      if (!obj.rootType && !obj.rootDebugType)
+        continue; // ABI-created storage (varargs, argv), without a declared C variable
+      auto found = to.find(o);
+      if (found == to.end() || found->second.empty())
+        continue; // no byte points anywhere, so no slot does
+      auto &edges = found->second;
+      if (!hasRootPointers(obj.rootType, obj.rootDebugType)) {
+        edges.clear();
+        continue;
+      }
+      const APInt *size = t.constant(obj.size);
+      if (!size)
+        throw Unsupported("memtrack root with a symbolic storage extent");
+      edges.clear();
+      DenseSet<uint64_t> seen;
+      pointerSlots(obj.rootType, obj.rootDebugType, dl, 0, size->getZExtValue(),
+                   [&](uint64_t off) {
+        if (!seen.insert(off).second || off > size->getZExtValue() ||
+            ptrBits / 8 > size->getZExtValue() - off)
+          return;
+        llvm::DenseMap<const void *, Term> heapSelectors;
+        llvm::SaveAndRestore selectorScope(slotHeapSelectors, &heapSelectors);
+        Term p = load(snapshot, ptr(t.bv(o, ObjBits), t.bv(off, ptrBits)),
+                      PointerType::get(obj.rootType->getContext(), 0));
+        for (uint64_t x : candidates(p, true))
+          // Only heap targets are consumed below; do not expand selectors
+          // for static and stack targets that would immediately be discarded.
+          if (x && x < objects.size() && objects[x].kind == Kind::Heap) {
+            Term cond = into(p, x, true, &heapSelectors);
+            auto [it, inserted] = edges.try_emplace(x, cond);
+            if (!inserted)
+              it->second = t.lor(it->second, cond);
+          }
+      });
+    }
   }
   // Only the copy captured by this exit is simplified. The stored root
   // keeps its history for paths on which this exit does not occur.
@@ -842,10 +1198,13 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
   LeakGraph graph;
   if (!trackLeaks(graph, t.boolean(true), st, roots, stackRoots))
     return t.boolean(false);
-  return untracked(graph, true);
+  // A check's equations belong to its positive violation query. Keeping
+  // unrelated return-state equations at solver level zero makes every
+  // query pay for them, although their fresh auxiliaries always have a model.
+  return untracked(graph);
 }
 
-Term Memory::untracked(const LeakGraph &graph, bool assertConstraints) {
+Term Memory::untracked(const LeakGraph &graph) {
   const auto &from = graph.from;
   auto predicate = [&](const LeakGraph::Entry &run) {
     if (!run.predicate)
@@ -856,12 +1215,7 @@ Term Memory::untracked(const LeakGraph &graph, bool assertConstraints) {
   };
   auto live = [&](uint64_t o) { return predicate(graph.live.lookup(o)); };
   Term constraints = t.boolean(true);
-  auto constrain = [&](Term c) {
-    if (assertConstraints)
-      t.addConstraint(c);
-    else
-      constraints = t.land(constraints, c);
-  };
+  auto constrain = [&](Term c) { constraints = t.land(constraints, c); };
   // Where each heap object is reachable from a root: with heap objects
   // pointing to others, the least fixpoint, so that a cycle or a chain of
   // lost objects is lost too (#764). A fresh reach and rank per object
@@ -1409,7 +1763,7 @@ Term Memory::index(uint64_t object, Term at) {
 bool Memory::mayHoldGarbage(uint64_t o) const {
   if (auto it = fieldOwners.find(o); it != fieldOwners.end())
     o = it->second;
-  return trackGarbage && objects[o].kind != Kind::Static;
+  return trackGarbage && objects[o].kind != Kind::Static && objects[o].kind != Kind::Code;
 }
 
 void Memory::own(State &st, Term p, unsigned bits) {
@@ -2787,13 +3141,18 @@ std::vector<std::pair<const GlobalVariable *, Term>> Memory::readOnly(Term p) {
 
 // Each choice once: the choices that joins share make a DAG, which a walk
 // as a tree would visit exponentially often (#509).
-Term Memory::into(Term obj, uint64_t o, bool integers) {
+Term Memory::into(Term obj, uint64_t o, bool integers,
+                   const llvm::DenseMap<const void *, Term> *heapSelectors) {
+  bool heapTarget = heapSelectors && o < objects.size() && objects[o].kind == Kind::Heap;
   llvm::DenseMap<const void *, Term> memo;
   std::function<Term(Term)> walk = [&](Term e) {
     Term c, x, y;
     // Split choices of whole pointers before projecting their object IDs.
     if (e.width() != ObjBits && !t.choice(e, c, x, y))
       e = object(e);
+    if (heapTarget)
+      if (Term smaller = heapSelectors->lookup(e.id()))
+        return into(smaller, o, integers);
     if (fromInteger.count(e.id()))
       return integers ? t.eq(e, t.bv(o, ObjBits)) : t.boolean(false);
     if (!t.projectedChoice(e, c, x, y))
