@@ -21,7 +21,6 @@ main()
 }
 
 // Imported from ESBMC regression/k-induction/array_bug
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

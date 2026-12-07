@@ -26,7 +26,6 @@ main()
 
 
 // Imported from ESBMC regression/k-induction/terminator_02_bug
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

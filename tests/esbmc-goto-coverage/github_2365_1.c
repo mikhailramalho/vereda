@@ -14,7 +14,7 @@ int main()
     assert(0 && "else");
 }
 // Imported from ESBMC regression/goto-coverage/github_2365_1
-// Needs: --condition-coverage-claims --k-induction
+// Needs: --condition-coverage-claims
 // RUN: --condition-coverage-claims --k-induction
 // MODE: FUTURE
 // EXPECT: ^Reached Conditions:  10

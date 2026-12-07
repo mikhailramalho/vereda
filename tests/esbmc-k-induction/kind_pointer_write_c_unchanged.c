@@ -28,8 +28,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/kind_pointer_write_c_unchanged
-// Needs: --k-induction
 // RUN: --k-induction --max-k-step 4
 // MODE: FUTURE
 // EXPECT: ^WARNING: k-induction cannot havoc what a loop writes through a pointer. Disabling inductive step$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

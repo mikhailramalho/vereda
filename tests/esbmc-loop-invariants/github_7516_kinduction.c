@@ -15,7 +15,7 @@ int main()
 }
 // Imported from ESBMC regression/loop-invariants/github_7516_kinduction
 // Needs: __ESBMC_loop_invariant
-// Needs: --loop-invariant-check --k-induction
+// Needs: --loop-invariant-check
 // RUN: --loop-invariant-check --k-induction --max-k-step 5
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$
