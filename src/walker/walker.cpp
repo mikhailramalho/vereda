@@ -98,7 +98,14 @@ struct Return {
   encode::Encoder::Facts facts;
 };
 
+struct RecurrentState {
+  unsigned lastVisit = UINT_MAX;
+  Term saved;
+  SmallVector<Term, 2> phis;
+};
+
 struct Frame {
+  DenseMap<const Loop *, RecurrentState> recurrent;
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
@@ -1336,6 +1343,102 @@ private:
     return nullptr;
   }
 
+  // This first recurrent-state proof admits only a closed, total integer
+  // transition system in the entry activation. No memory, calls with hidden
+  // state, partial arithmetic, nested loops or arbitrary LLVM assumptions.
+  // Auditing the prefix too is essential: an overapproximated reachable
+  // state would not establish an actual infinite execution.
+  // Inner-loop phis omit outer-loop live-ins, and saved visits survive
+  // separate activations. Only the sole top-level loop has a closed state.
+  bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
+    Function &f = *l->getHeader()->getParent();
+    if (!f.hasFnAttribute("vereda.recurrent.registers") || stack.size() != 1 ||
+        !f.arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
+        l->getParentLoop() || !l->getSubLoops().empty())
+      return false;
+    for (Instruction &inst : instructions(f)) {
+      for (Value *v : inst.operands())
+        if (isa<UndefValue, PoisonValue>(v) ||
+            (isa<Constant>(v) && !isa<ConstantInt, Function>(v)))
+          return false;
+      if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
+        return false;
+      switch (inst.getOpcode()) {
+      case Instruction::ICmp:
+        if (!inst.getOperand(0)->getType()->isIntegerTy())
+          return false;
+        break;
+      case Instruction::PHI:
+      case Instruction::Select:
+      case Instruction::Trunc:
+      case Instruction::ZExt:
+      case Instruction::SExt:
+      case Instruction::And:
+      case Instruction::Or:
+      case Instruction::Xor:
+      case Instruction::CondBr:
+      case Instruction::UncondBr:
+      case Instruction::Ret:
+        break;
+      case Instruction::Call: {
+        auto &c = cast<CallInst>(inst);
+        Function *callee = c.getCalledFunction();
+        if (!callee || !callee->isDeclaration() || c.hasOperandBundles())
+          return false;
+        StringRef name = callee->getName();
+        bool nondet = name.starts_with("__VERIFIER_nondet_") &&
+                      c.arg_empty() && c.getType()->isIntegerTy() &&
+                      c.getType() == callee->getReturnType();
+        bool assume = name == "__VERIFIER_assume" && c.arg_size() == 1 &&
+                      c.getType()->isVoidTy() &&
+                      c.getArgOperand(0)->getType()->isIntegerTy(32) &&
+                      !callee->isVarArg() && callee->arg_size() == 1 &&
+                      callee->getReturnType()->isVoidTy() &&
+                      callee->getFunctionType()->getParamType(0)->isIntegerTy(32);
+        if (!nondet && !assume)
+          return false;
+        break;
+      }
+      default:
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals) {
+    Term reached = anyGuard(arrivals);
+    RecurrentState &state = frame.recurrent[l];
+    // A resumed bound replays its cut header. That is the same visit,
+    // not a nonempty cycle, and its snapshot and claim already exist.
+    if (state.lastVisit == iteration)
+      return;
+    state.lastVisit = iteration;
+    if (!state.saved)
+      state.saved = t.boolean(false);
+    SmallVector<Term, 2> phis;
+    unsigned p = 0;
+    for (PHINode &phi : l->getHeader()->phis()) {
+      phis.push_back(balancedPhi(arrivals, reached, p++));
+      if (state.phis.size() < p)
+        state.phis.push_back(t.bv(0, phi.getType()->getIntegerBitWidth()));
+    }
+    Term repeats = t.land(reached, state.saved);
+    for (unsigned i = 0; i < phis.size(); ++i)
+      repeats = t.land(repeats, t.eq(phis[i], state.phis[i]));
+    // The saved state belongs to a strictly earlier visit. Independent
+    // nondet calls are existential choices: repeat the finite sequence of
+    // choices on this cycle forever. No fairness restriction is assumed.
+    static const char recurrentClaim = 0;
+    claim(checks::Property::NonTermination, loopLocation(l),
+          "repeated loop-header state", "", 0, repeats, {l, &recurrentClaim});
+    Term save = t.land(t.land(reached, t.lnot(state.saved)),
+                       enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
+    for (unsigned i = 0; i < phis.size(); ++i)
+      state.phis[i] = t.ite(save, phis[i], state.phis[i]);
+    state.saved = t.lor(state.saved, save);
+  }
+
   // A first, deliberately restricted induction domain. Lifetime/provenance
   // changes need a richer pre-state than anyIteration currently constructs.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
@@ -1487,11 +1590,19 @@ private:
     std::string locDisplay;
     if (opts.showIterations)
       locDisplay = loopLocation(l).display();
+    // Per the user's 2026-12-07 decision, termination inputs are assumed
+    // UB-free, including source UB clang erased before emitting IR (extending
+    // the 2026-12-05 termination policy). This does not permit UB-dependent
+    // transitions: both input and prepared-IR audits still reject partial
+    // operations and wrapping signed arithmetic in the proof itself.
+    bool recurrent = opts.property == Property::Termination && recurrentRegisters(fi, l);
     Term entryGuard = t.boolean(false);
     for (unsigned i = start;; ++i) {
       auto it = frame.arrivals.find(header);
       if (it == frame.arrivals.end() || it->second.empty())
         return;
+      if (recurrent)
+        recurrentVisit(frame, l, i, it->second);
       if (i == start)
         entryGuard = anyGuard(it->second);
       if (i > 0) {
