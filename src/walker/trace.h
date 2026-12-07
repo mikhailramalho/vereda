@@ -58,6 +58,14 @@ struct ObjectName {
   bool isFunction = false;
 };
 
+// A contiguous trace fragment walked at a symbolic loop index. The witness
+// replays it in iteration order, substituting the concrete index in each
+// guard and returned value. Summaries cannot nest.
+struct SummaryTrace {
+  size_t begin, end;
+  encode::Term index, trips, guard;
+};
+
 class Trace {
 public:
   uint32_t internLoc(const ir::SourceLoc &l) {
@@ -124,7 +132,16 @@ public:
   auto begin() const { return steps.begin(); }
   auto end() const { return steps.end(); }
   size_t size() const { return steps.size(); }
-  void truncate(size_t n) { steps.resize(n); }
+  void truncate(size_t n) {
+    steps.resize(n);
+    while (!summaries.empty() && summaries.back().end > n)
+      summaries.pop_back();
+  }
+  void summarise(size_t begin, encode::Term index, encode::Term trips, encode::Term guard) {
+    summaries.push_back({begin, size(), index, trips, guard});
+  }
+  const auto &summaryRanges() const { return summaries; }
+  const Step &operator[](size_t i) const { return steps[i]; }
   void truncateObjects(size_t from, size_t to) {
     for (size_t id = from; id < to; ++id)
       names.erase(id);
@@ -152,6 +169,7 @@ private:
   };
 
   std::deque<Step> steps;
+  std::vector<SummaryTrace> summaries;
   std::vector<ir::SourceLoc> locs;
   std::unordered_map<ir::SourceLoc, uint32_t, LocHash, LocEq> locIds;
   std::vector<std::string> texts;

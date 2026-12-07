@@ -73,6 +73,7 @@ struct Writes {
 
   void instruction(const Instruction &inst, bool inCallee = false) {
     if (auto *a = dyn_cast<AllocaInst>(&inst)) {
+      result.directStoresOnly = false;
       if (!inCallee || !a->isStaticAlloca())
         rejectExtended("a loop transition with an allocation in its body");
       else
@@ -80,17 +81,21 @@ struct Writes {
     }
     SmallVector<const Value *, 2> targets;
     if (auto *s = dyn_cast<StoreInst>(&inst)) {
+      result.directStoresOnly &= !inCallee;
+      result.stores.push_back(s);
       result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
                            s->getValueOperand()->getType()->isFloatingPointTy();
       result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
     }
     else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
+      result.directStoresOnly = false;
       result.scalarOnly &= a->getValOperand()->getType()->isIntegerTy() ||
                            a->getValOperand()->getType()->isFloatingPointTy();
       targets.push_back(a->getPointerOperand());
     }
     else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst)) {
+      result.directStoresOnly = false;
       result.scalarOnly &= x->getNewValOperand()->getType()->isIntegerTy();
       targets.push_back(x->getPointerOperand());
     }
@@ -138,14 +143,22 @@ struct Writes {
           c.paramHasAttr(i, Attribute::Preallocated))
         rejectExtended("a loop transition with an implicit argument allocation");
     if (!f->isDeclaration()) {
+      result.directStoresOnly = false;
       calls[c.getFunction()].push_back(f);
       callSites.push_back(&c);
       if (walked.insert(f).second)
         pending.push_back(f);
       return;
     }
-    if (writesNothing(name, c.arg_size()))
+    if (writesNothing(name, c.arg_size())) {
+      if (name == "malloc" || name == "calloc" || name == "free" ||
+          name == "__vereda_uninitialised" || name == "__vereda_library_held" ||
+          name.starts_with("llvm.lifetime") || name.starts_with("llvm.stacksave") ||
+          name.starts_with("llvm.stackrestore"))
+        result.directStoresOnly = false;
       return;
+    }
+    result.directStoresOnly = false;
     if (c.onlyReadsMemory()) {
       if (!f->isIntrinsic() || c.mayHaveSideEffects())
         rejectExtended("a loop transition over a call to " + name.str());

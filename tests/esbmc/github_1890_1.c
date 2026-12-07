@@ -13,7 +13,6 @@ int main()
   int b = 5 / num1; // division by zero in line 7
 }
 // Imported from ESBMC regression/esbmc/github_1890_1
-// Needs: --k-induction
 // RUN: --multi-property --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
@@ -21,4 +20,4 @@ int main()
 // EXPECT: \bnum != 0\b
 // EXPECT: \bdivision by zero\b
 // EXPECT: \bnum1 != 0\b
-// Vereda: verdict none
+// Vereda: verdict FAILED

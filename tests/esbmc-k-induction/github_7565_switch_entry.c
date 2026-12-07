@@ -36,9 +36,8 @@ l2:
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_7565_switch_entry
-// Needs: --k-induction
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^Solution found by the inductive step.*$
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

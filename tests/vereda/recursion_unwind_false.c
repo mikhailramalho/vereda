@@ -4,7 +4,7 @@
 // EXPECT: ^VERIFICATION FAILED$
 extern void __VERIFIER_assert(int);
 
-int fact(int n) {
+__attribute__((disable_tail_calls)) int fact(int n) {
   return n <= 1 ? 1 : n * fact(n - 1);
 }
 

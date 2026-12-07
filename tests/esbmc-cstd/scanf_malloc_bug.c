@@ -36,8 +36,5 @@ int main() {
     return 0;
 }  
 // Imported from ESBMC regression/cstd/scanf_malloc_bug
-// Needs: --k-induction
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

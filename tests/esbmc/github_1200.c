@@ -53,8 +53,5 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1200
-// Needs: --k-induction
 // RUN: --k-induction --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

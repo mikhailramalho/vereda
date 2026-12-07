@@ -22,8 +22,5 @@ int main()
   return 1;
 }
 // Imported from ESBMC regression/incremental-smt/incremental-22
-// Needs: --k-induction
 // RUN: --k-induction
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

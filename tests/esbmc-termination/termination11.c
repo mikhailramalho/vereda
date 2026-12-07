@@ -7,7 +7,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/termination11
-// Needs: --k-induction --termination
+// Needs: --termination
 // RUN: --k-induction --termination
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

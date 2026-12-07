@@ -44,8 +44,5 @@ int main()
 }
 
 // Imported from ESBMC regression/esbmc/gcc_popcount_02
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

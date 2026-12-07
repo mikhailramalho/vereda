@@ -46,7 +46,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/goto-coverage/github_2071_1
-// Needs: --condition-coverage --k-induction --base-k-step 2 --no-standard-checks
+// Needs: --condition-coverage --base-k-step 2 --no-standard-checks
 // RUN: --condition-coverage --k-induction --base-k-step 2 --no-standard-checks
 // MODE: FUTURE
 // EXPECT: ^Reached Conditions:  16
