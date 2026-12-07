@@ -1,5 +1,6 @@
 #include "ir/load.h"
 #include "ir/debug.h"
+#include "ir/recurrent.h"
 #include "ir/sanitizer.h"
 #include "util/assert.h"
 
@@ -2260,14 +2261,17 @@ static bool recurrentRegisterInput(Function &f) {
   if (f.isDeclaration() || !f.arg_empty())
     return false;
   DominatorTree dt(f);
+  const DataLayout &dl = f.getParent()->getDataLayout();
   for (Instruction &inst : instructions(f)) {
-    if (inst.hasPoisonGeneratingAnnotations())
+    if (inst.hasPoisonGeneratingAnnotations() &&
+        !(isa<GetElementPtrInst>(inst) && ir::recurrentGlobal(&inst, dl)))
       return false;
     for (Value *v : inst.operands())
-      if (isa<Constant>(v) && !isa<ConstantInt, Function>(v))
+      if (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
+          !ir::recurrentGlobal(v, dl))
         return false;
     if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-        !isa<AllocaInst>(inst))
+        !isa<AllocaInst, GetElementPtrInst>(inst))
       return false;
     switch (inst.getOpcode()) {
     case Instruction::Alloca: {
@@ -2302,11 +2306,25 @@ static bool recurrentRegisterInput(Function &f) {
       break;
     }
     case Instruction::Load:
-      if (!isa<AllocaInst>(cast<LoadInst>(inst).getPointerOperand()))
+      if (!cast<LoadInst>(inst).isSimple() ||
+          (!isa<AllocaInst>(cast<LoadInst>(inst).getPointerOperand()) &&
+           !ir::recurrentGlobal(cast<LoadInst>(inst).getPointerOperand(), dl,
+                                dl.getTypeStoreSize(inst.getType()),
+                                cast<LoadInst>(inst).getAlign().value())))
         return false;
       break;
     case Instruction::Store:
-      if (!isa<AllocaInst>(cast<StoreInst>(inst).getPointerOperand()))
+      if (!cast<StoreInst>(inst).isSimple() ||
+          (!isa<AllocaInst>(cast<StoreInst>(inst).getPointerOperand()) &&
+           !ir::recurrentGlobal(
+               cast<StoreInst>(inst).getPointerOperand(), dl,
+               dl.getTypeStoreSize(
+                   cast<StoreInst>(inst).getValueOperand()->getType()),
+               cast<StoreInst>(inst).getAlign().value())))
+        return false;
+      break;
+    case Instruction::GetElementPtr:
+      if (!ir::recurrentGlobal(&inst, dl))
         return false;
       break;
     case Instruction::ICmp:
