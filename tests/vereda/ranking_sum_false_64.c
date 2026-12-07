@@ -1,5 +1,7 @@
 // RUN: -m64 --property termination --max-k-step 2
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: ^FALSE_TERMINATION$
+// Alternating the two branches returns to the starting state.
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern int __VERIFIER_nondet_int(void);
 int main(void) {
