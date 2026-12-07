@@ -2660,9 +2660,35 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   case Op::Ult:
   case Op::Ule:
   case Op::Slt:
-  case Op::Sle:
-    return order(n->a, n->b, n->op == Op::Ule || n->op == Op::Sle,
-                 n->op == Op::Slt || n->op == Op::Sle, known);
+  case Op::Sle: {
+    bool sign = n->op == Op::Slt || n->op == Op::Sle;
+    bool inclusive = n->op == Op::Ule || n->op == Op::Sle;
+    // Three possible orders of two leaves: less, equal, greater. Intersect
+    // only facts about this pair, with no search through other leaves. The
+    // callback belongs to the current path; never retain its answers here.
+    if (truth && leaf(n->a) && leaf(n->b)) {
+      unsigned possible = 7;
+      auto restrict = [&](const Ref &condition, unsigned mask) {
+        if (!decisionBudget)
+          return;
+        --decisionBudget;
+        int d = isTrue(condition) ? 1 : isFalse(condition) ? 0 : truth(condition);
+        if (d >= 0)
+          possible &= d ? mask : (7 ^ mask);
+      };
+      restrict(eq(n->a, n->b), 2);
+      restrict(sign ? slt(n->a, n->b) : ult(n->a, n->b), 1);
+      restrict(sign ? sle(n->a, n->b) : ule(n->a, n->b), 3);
+      restrict(sign ? slt(n->b, n->a) : ult(n->b, n->a), 4);
+      restrict(sign ? sle(n->b, n->a) : ule(n->b, n->a), 6);
+      unsigned accepts = inclusive ? 3 : 1;
+      if (possible && !(possible & ~accepts))
+        return 1;
+      if (possible && !(possible & accepts))
+        return 0;
+    }
+    return order(n->a, n->b, inclusive, sign, known);
+  }
   case Op::Eq: { // unequal when the ranges, or the signed ones, are apart
     // A constant the path excludes from the other side.
     for (auto [x, c] : {std::pair(n->a, n->b), std::pair(n->b, n->a)})
