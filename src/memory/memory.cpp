@@ -7,6 +7,7 @@
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <set>
@@ -136,6 +137,7 @@ Term Memory::fits(Term size) {
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
                       const State *freed) {
+  rootAddressReads.clear();
   unsigned id = objects.size();
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   baseToObj[b.id()] = id;
@@ -234,6 +236,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 }
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
+  rootAddressReads.clear();
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
   // entries. Add any new per-object map to this loop.
@@ -435,10 +438,77 @@ bool Memory::hasFoldableAddress(Term a, unsigned &budget,
   return false;
 }
 
+bool Memory::addressEntails(const Term &condition) {
+  bool answer = context && t.entails(context, condition);
+  if (recordingAddress)
+    recordingAddress->entails.push_back({condition, answer});
+  return answer;
+}
+
+int Memory::addressSide(const Term &condition) {
+  int answer = side(condition);
+  if (recordingAddress)
+    recordingAddress->decisions.push_back({condition, answer});
+  return answer;
+}
+
 Term Memory::fromAddress(Term a) {
-  unsigned budget = 32;
-  llvm::DenseMap<const void *, Term> memo;
-  return fromAddress(a, budget, memo);
+  if (!slotAddresses) {
+    unsigned budget = 32;
+    llvm::DenseMap<const void *, Term> memo;
+    return fromAddress(a, budget, memo);
+  }
+  auto rememberSelectors = [&](const AddressRead &read) {
+    if (slotHeapSelectors)
+      for (const auto &[selector, heaps] : read.heapSelectors)
+        (*slotHeapSelectors)[selector.id()] = heaps;
+  };
+  if (Term cached = slotAddresses->lookup(a.id())) {
+    if (auto found = rootAddressReads.find(a.id()); found != rootAddressReads.end())
+      rememberSelectors(found->second);
+    return cached;
+  }
+  AddressRead &read = rootAddressReads[a.id()];
+  bool valid = read.result && read.hasKnown == bool(known);
+  if (valid)
+    for (const auto &[term, answer] : read.bounds)
+      if (known(term) != answer) {
+        valid = false;
+        break;
+      }
+  if (valid)
+    for (const auto &[condition, answer] : read.decisions)
+      if (side(condition) != answer) {
+        valid = false;
+        break;
+      }
+  if (valid)
+    for (const auto &[condition, answer] : read.entails)
+      if (bool(context && t.entails(context, condition)) != answer) {
+        valid = false;
+        break;
+      }
+  if (!valid) {
+    read = {};
+    read.hasKnown = bool(known);
+    auto originalKnown = known;
+    llvm::DenseSet<const void *> asked;
+    auto recordKnown = [&](const Term &term) {
+      auto answer = originalKnown(term);
+      if (asked.insert(term.id()).second)
+        read.bounds.push_back({term, answer});
+      return answer;
+    };
+    llvm::SaveAndRestore factsScope(known, originalKnown ? decltype(known)(recordKnown)
+                                                        : decltype(known){});
+    llvm::SaveAndRestore decisionScope(recordingAddress, &read);
+    unsigned budget = 32;
+    llvm::DenseMap<const void *, Term> memo;
+    read.result = fromAddress(a, budget, memo);
+  }
+  (*slotAddresses)[a.id()] = read.result;
+  rememberSelectors(read);
+  return read.result;
 }
 
 Term Memory::fromAddress(Term root, unsigned &budget,
@@ -482,7 +552,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
           within = t.boolean(d);
       }
       Term inside = t.land(o.exists, within);
-      if (alone(*id) && (t.isTrue(inside) || (context && t.entails(context, inside)))) {
+      if (alone(*id) && (t.isTrue(inside) || addressEntails(inside))) {
         memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
         continue;
       }
@@ -495,7 +565,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       llvm::DenseSet<const void *> seen;
       Term c, left, right;
       if (hasFoldableAddress(a, probe, seen) && t.sumChoice(a, c, left, right)) {
-        if (int pick = side(c); pick >= 0) {
+        if (int pick = addressSide(c); pick >= 0) {
           Term chosen = pick ? left : right;
           work.push_back({a, {}, chosen, {}, true, true});
           if (!memo.contains(chosen.id()))
@@ -515,6 +585,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // offset are built apart, so that object() of the result is a choice
     // among constants.
     Term obj = t.bv(0, ObjBits), off = a; // null, or outside the program
+    Term heaps = obj;
     bool matched = false;
     for (unsigned id = 1; id < objects.size(); ++id) {
       if (!objects[id].exposed)
@@ -545,11 +616,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
                         t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
       }
       Term inside = t.land(o.exists, within);
-      if (alone(id) && (t.isTrue(inside) || (context && t.entails(context, inside)))) {
+      if (alone(id) && (t.isTrue(inside) || addressEntails(inside))) {
         memo[a.id()] = ptr(t.bv(id, ObjBits), x);
         matched = true;
         break;
       }
+      if (recordingAddress && o.kind == Kind::Heap)
+        heaps = t.ite(inside, t.bv(id, ObjBits), heaps);
       obj = t.ite(inside, t.bv(id, ObjBits), obj);
       off = t.ite(inside, x, off);
     }
@@ -558,8 +631,14 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // What object() of the result folds to, which concat may have joined
     // with the offset's choices.
     Term r = ptr(obj, off);
-    if (Term o = object(r); !t.constant(o))
+    if (Term o = object(r); !t.constant(o)) {
       fromInteger[o.id()] = o;
+      // Heap and non-heap layouts are disjoint. For heap targets, this
+      // smaller selector therefore gives the same object, retaining heap
+      // order so allocations reusing an address still select the latest.
+      if (recordingAddress)
+        recordingAddress->heapSelectors.push_back({o, heaps});
+    }
     // No allocated object holds address 0, so fromAddress(a) == null() iff a == 0.
     if (!t.constant(r))
       nullEq[r.id()] = {r, t.eq(a, t.bv(0, ptrBits))};
@@ -916,6 +995,10 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     // declared variables, read only source-level pointer slots from this
     // snapshot, so memcpy into character storage cannot create a root.
     State snapshot = st;
+    // The scan does not execute instructions or change context or facts.
+    // Its local memo bypasses even certificate validation for repeated bytes.
+    llvm::DenseMap<const void *, Term> addresses;
+    llvm::SaveAndRestore addressScope(slotAddresses, &addresses);
     DenseSet<uint64_t> activeStack;
     for (Term p : stackRoots)
       for (uint64_t o : candidates(p, true))
@@ -945,11 +1028,15 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         if (!seen.insert(off).second || off > size->getZExtValue() ||
             ptrBits / 8 > size->getZExtValue() - off)
           return;
+        llvm::DenseMap<const void *, Term> heapSelectors;
+        llvm::SaveAndRestore selectorScope(slotHeapSelectors, &heapSelectors);
         Term p = load(snapshot, ptr(t.bv(o, ObjBits), t.bv(off, ptrBits)),
                       PointerType::get(obj.rootType->getContext(), 0));
         for (uint64_t x : candidates(p, true))
-          if (x && x < objects.size()) {
-            Term cond = into(p, x, true);
+          // Only heap targets are consumed below; do not expand selectors
+          // for static and stack targets that would immediately be discarded.
+          if (x && x < objects.size() && objects[x].kind == Kind::Heap) {
+            Term cond = into(p, x, true, &heapSelectors);
             auto [it, inserted] = edges.try_emplace(x, cond);
             if (!inserted)
               it->second = t.lor(it->second, cond);
@@ -1055,10 +1142,13 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
   LeakGraph graph;
   if (!trackLeaks(graph, t.boolean(true), st, roots, stackRoots))
     return t.boolean(false);
-  return untracked(graph, true);
+  // A check's equations belong to its positive violation query. Keeping
+  // unrelated return-state equations at solver level zero makes every
+  // query pay for them, although their fresh auxiliaries always have a model.
+  return untracked(graph);
 }
 
-Term Memory::untracked(const LeakGraph &graph, bool assertConstraints) {
+Term Memory::untracked(const LeakGraph &graph) {
   const auto &from = graph.from;
   auto predicate = [&](const LeakGraph::Entry &run) {
     if (!run.predicate)
@@ -1069,12 +1159,7 @@ Term Memory::untracked(const LeakGraph &graph, bool assertConstraints) {
   };
   auto live = [&](uint64_t o) { return predicate(graph.live.lookup(o)); };
   Term constraints = t.boolean(true);
-  auto constrain = [&](Term c) {
-    if (assertConstraints)
-      t.addConstraint(c);
-    else
-      constraints = t.land(constraints, c);
-  };
+  auto constrain = [&](Term c) { constraints = t.land(constraints, c); };
   // Where each heap object is reachable from a root: with heap objects
   // pointing to others, the least fixpoint, so that a cycle or a chain of
   // lost objects is lost too (#764). A fresh reach and rank per object
@@ -2863,13 +2948,18 @@ std::vector<std::pair<const GlobalVariable *, Term>> Memory::readOnly(Term p) {
 
 // Each choice once: the choices that joins share make a DAG, which a walk
 // as a tree would visit exponentially often (#509).
-Term Memory::into(Term obj, uint64_t o, bool integers) {
+Term Memory::into(Term obj, uint64_t o, bool integers,
+                   const llvm::DenseMap<const void *, Term> *heapSelectors) {
+  bool heapTarget = heapSelectors && o < objects.size() && objects[o].kind == Kind::Heap;
   llvm::DenseMap<const void *, Term> memo;
   std::function<Term(Term)> walk = [&](Term e) {
     Term c, x, y;
     // Split choices of whole pointers before projecting their object IDs.
     if (e.width() != ObjBits && !t.choice(e, c, x, y))
       e = object(e);
+    if (heapTarget)
+      if (Term smaller = heapSelectors->lookup(e.id()))
+        return into(smaller, o, integers);
     if (fromInteger.count(e.id()))
       return integers ? t.eq(e, t.bv(o, ObjBits)) : t.boolean(false);
     if (!t.projectedChoice(e, c, x, y))

@@ -182,7 +182,8 @@ public:
   // object only, its base plus an offset proved within it, gives an ordinary
   // pointer into it, not one made from an integer.
   encode::Term fromAddress(encode::Term a);
-  // Bounds of the current path, supplied by the encoder; never cached here.
+  // Bounds of the current path, supplied by the encoder. Saved address reads
+  // recheck every answer before reuse; they never assume another path's facts.
   std::function<std::optional<encode::Terms::Bounds>(const encode::Term &)> known;
 
   // A store destination condition decided by the current path facts: 1, 0,
@@ -356,8 +357,7 @@ public:
                   llvm::ArrayRef<encode::Term> stackRoots);
   // Includes the graph equations in the query, so replacing it at a deeper
   // bound leaves no old graph constraints in the incremental solver.
-  // assertConstraints adds them to the solver instead, for an immediate check.
-  encode::Term untracked(const LeakGraph &graph, bool assertConstraints = false);
+  encode::Term untracked(const LeakGraph &graph);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets
@@ -388,6 +388,23 @@ public:
 
 private:
   friend struct MemoryNullMemoTest;
+  // A conversion's complete oracle read set. Matching answers replay the
+  // same computation; allocation and rollback invalidate object metadata.
+  struct AddressRead {
+    encode::Term result;
+    bool hasKnown = false;
+    std::vector<std::pair<encode::Term, std::optional<encode::Terms::Bounds>>> bounds;
+    std::vector<std::pair<encode::Term, int>> decisions;
+    std::vector<std::pair<encode::Term, bool>> entails;
+    std::vector<std::pair<encode::Term, encode::Term>> heapSelectors;
+  };
+  llvm::DenseMap<const void *, AddressRead> rootAddressReads;
+  AddressRead *recordingAddress = nullptr;
+  int addressSide(const encode::Term &condition);
+  bool addressEntails(const encode::Term &condition);
+  // Set only during one typed-slot scan, whose context and facts stay fixed.
+  llvm::DenseMap<const void *, encode::Term> *slotAddresses = nullptr;
+  llvm::DenseMap<const void *, encode::Term> *slotHeapSelectors = nullptr;
   encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
   encode::Term fromAddress(encode::Term a, unsigned &budget,
                            llvm::DenseMap<const void *, encode::Term> &memo);
@@ -428,7 +445,8 @@ private:
                  encode::Term prov, bool constants);
   // Where obj, an object id or a pointer, is object o, but by an address
   // converted to a pointer, unless integers.
-  encode::Term into(encode::Term obj, uint64_t o, bool integers = false);
+  encode::Term into(encode::Term obj, uint64_t o, bool integers = false,
+                    const llvm::DenseMap<const void *, encode::Term> *heapSelectors = nullptr);
   void havocObject(State &st, uint64_t o, encode::Term prov);
   // For each object of st that may hold a pointer, the objects other than
   // null it may point to, each with where it does: from its known bytes'
