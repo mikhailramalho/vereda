@@ -178,6 +178,74 @@ int main() {
     reach.store(rs, staticNext, reach.null(), ptr);
     sameReach(lost(), rt.boolean(true));
 
+    // A projected choice publishes only its possible private objects' rows,
+    // leaving an unrelated materialized private address unpublished.
+    auto choiceSolver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(choiceSolver);
+    Terms ct(**choiceSolver);
+    Memory choiceMemory(ct, dl);
+    Term cp = choiceMemory.allocate(ct.bv(16, bits), 8, ct.boolean(true), false);
+    Term cq = choiceMemory.allocate(ct.bv(16, bits), 8, ct.boolean(true), false);
+    Term cr = choiceMemory.allocate(ct.bv(16, bits), 8, ct.boolean(true), false);
+    Term ca = choiceMemory.address(cp), cb = choiceMemory.address(cq);
+    Term cc = choiceMemory.address(cr);
+    Term cg = ct.symbol("base-choice-g", (*choiceSolver)->mkBoolSort());
+    Term ch = ct.symbol("base-choice-h", (*choiceSolver)->mkBoolSort());
+    Term chosen = ct.ite(cg, cp, ct.ite(ch, cq, cr));
+    Term unrelated = choiceMemory.allocate(ct.bv(16, bits), 8, ct.boolean(true), false);
+    Term unrelatedAddress = choiceMemory.address(unrelated);
+    uint64_t beforeChoice = ct.constraintsEpoch();
+    Term chosenAddress = choiceMemory.address(chosen);
+    assert(ct.constraintsEpoch() == beforeChoice + 3);
+    assert((*choiceSolver)->checkSatAssuming({}) == camada::CheckResult::SAT);
+    assert((*choiceSolver)->checkSatAssuming({ct.solverTerm(ct.lnot(ct.eq(
+               chosenAddress, ct.ite(cg, ca, ct.ite(ch, cb, cc)))))}) ==
+           camada::CheckResult::UNSAT);
+
+    // A larger provenance set uses only its rows, without constraining
+    // unrelated materialized private addresses or future allocations.
+    auto idSort = (*choiceSolver)->mkBVSort(choiceMemory.object(cp).width());
+    Term ids = ct.constArray(idSort, choiceMemory.object(choiceMemory.null()));
+    Term addresses = ct.constArray(idSort, ct.bv(0, bits));
+    for (unsigned i = 0; i < 9; ++i) {
+      Term p = choiceMemory.allocate(ct.bv(16, bits), 8, ct.boolean(true), false);
+      Term index = ct.bv(i, choiceMemory.object(cp).width());
+      ids = ct.store(ids, index, choiceMemory.object(p));
+      addresses = ct.store(addresses, index, choiceMemory.address(p));
+    }
+    Term index = ct.symbol("base-row-index", idSort);
+    uint64_t beforeRows = ct.constraintsEpoch();
+    Term rowAddress = choiceMemory.address(
+        choiceMemory.ptr(ct.select(ids, index), ct.bv(0, bits)));
+    assert(ct.constraintsEpoch() == beforeRows + 10); // nine objects and null
+    auto sameRow = [&](Term actual, Term expected) {
+      assert((*choiceSolver)->checkSatAssuming({}) == camada::CheckResult::SAT);
+      assert((*choiceSolver)->checkSatAssuming({ct.solverTerm(ct.lnot(
+                 ct.eq(actual, expected)))}) == camada::CheckResult::UNSAT);
+    };
+    sameRow(rowAddress, ct.select(addresses, index));
+    Term fresh = choiceMemory.allocate(ct.bv(16, bits), 8, ct.boolean(true), false);
+    uint64_t beforeFresh = ct.constraintsEpoch();
+    Term freshAddress = choiceMemory.address(fresh);
+    assert(ct.constraintsEpoch() == beforeFresh + 1); // layout, no base row
+    ids = ct.store(ids, ct.bv(0, choiceMemory.object(cp).width()),
+                   choiceMemory.object(fresh));
+    addresses = ct.store(addresses, ct.bv(0, choiceMemory.object(cp).width()), freshAddress);
+    beforeRows = ct.constraintsEpoch();
+    rowAddress = choiceMemory.address(
+        choiceMemory.ptr(ct.select(ids, index), ct.bv(0, bits)));
+    assert(ct.constraintsEpoch() == beforeRows + 1); // only the new candidate
+    sameRow(rowAddress, ct.select(addresses, index));
+    // Broadening an existing targeted table to an opaque ID must publish
+    // the previously omitted private rows too.
+    Term opaqueId = ct.symbol("base-row-opaque-id", idSort);
+    Term opaqueAddress = choiceMemory.address(choiceMemory.ptr(opaqueId, ct.bv(0, bits)));
+    assert((*choiceSolver)->checkSatAssuming({}) == camada::CheckResult::SAT);
+    assert((*choiceSolver)->checkSatAssuming({
+               ct.solverTerm(ct.eq(opaqueId, choiceMemory.object(unrelated))),
+               ct.solverTerm(ct.lnot(ct.eq(opaqueAddress, unrelatedAddress)))}) ==
+           camada::CheckResult::UNSAT);
+
     // A private address observed before the base array is created, and
     // private allocations materialized after it, obey the same lookup.
     auto baseSolver = vereda::solver::create(camada::SolverKind::Bitwuzla);

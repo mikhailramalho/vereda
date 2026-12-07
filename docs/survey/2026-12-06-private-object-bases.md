@@ -1,40 +1,57 @@
 # Private objects' bases in the symbolic base table (#848, #689)
 
-`Memory::base` decodes a pointer whose object id is symbolic through the
-`bases` array, but only exposed objects had their row pinned
-(`bases[id] == base`). A pointer to a private object stored through a
-conditional destination loads back with a symbolic id, and the solver could
-then pick any value for that object's row: #848's Memory API test found a
-model with the right object id and offset 31 instead of 0. No C program is
-known to give a wrong verdict from it.
+Private pointers stored through conditional destinations can load with symbolic
+object IDs. Main left private `bases[id]` rows free, allowing the right ID with
+the wrong offset. PR #1021 pins every materialized object's row; its API tests
+cover this invariant at 32 and 64 bits, with satisfiable controls. No C-level
+wrong verdict has been demonstrated.
 
-## The change
+## Targeted pinning
 
-Every object's row is pinned once its address exists: in `allocate` and
-`ensureLayout` when the table exists, and, when the table is created, for
-the objects already laid out. Objects not laid out yet stay unplaced, so
-deferred layout keeps its savings.
+`base()` now asks `candidates(obj, true, &unknown)` for a path-independent,
+complete set. It keeps the array select and publishes only that set’s rows,
+once, preserving main's exposed-object layout policy. A complete ID set cannot
+name an omitted row or an allocation made later: that is why those constraints
+may be omitted. Later decodes can publish more rows. Materializing unrelated private addresses adds
+no rows. Rollback clears per-object publication bookkeeping.
 
-API tests in `tests/memory_pointer_context.cpp`, at 32 and 64 bits, fail on
-main and pass with the fix. They cover private-pointer decoding, snapshots,
-unrelated writes, overlapping destinations, eager and deferred addresses,
-and the reuse of an unobserved allocation's id after rollback, each with a
-satisfiable control so that a proof cannot be vacuous.
+An unexplained term/array, invalid ID, or provenance traversal budget exhaustion
+retains the full-table fallback, including future materialized private objects.
+Using candidates()'s ordinary exposed-only fallback here would be unsound.
+The arbitrary-symbolic-ID API tests still require this general invariant.
 
-## Measurements
+The expanded API tests cover small choices with only their candidate rows, larger
+provenance arrays, later candidate insertion, and broadening an existing table
+to an opaque ID, at both widths. No new C examples were introduced.
 
-Benchmark box, main 4abdd3d1 against this change. Verdicts are the same on
-every task.
+## Local measurements
 
-| Set | Result |
-|---|---|
-| 33_s3_srvr_blast_04, 32_floppy, 27_exStbFb (3 runs) | 33_s3 72.5 → 72.2 s; 32_floppy 35.4 → 25.4 s, 1,525 → 1,235 MB; 27_exStbFb 30.5 → 46.3 s, 823 → 1,299 MB |
-| 18 unreach-call tasks, 180 s (3 runs) | 18 of 18 correct on both; times within noise |
-| 701 valid-memsafety tasks, 120 s (1 run) | 616 correct on both; CPU 958.7 → 956.9 s on the 619 with the same verdict |
+The bound-8 27_exStbFb formula has 12 distinct symbolic base selects on main,
+the original PR, and this change. Row equalities are 40, 54, and 43 respectively.
+The PR's extra global row equalities increase solver work without a material
+walk change; this change removes 11 rows outside all observed complete candidate sets.
+It retains the required private candidates.
 
-27_exStbFb is the one cost: its solve goes from 29.8 to 45.5 s, with the
-walk unchanged, so the cost is in the solver's work on the added rows. Why
-this task and not the others is not known yet.
+<!-- local-results -->
+Local medians, two runs per binary. Solve ratios use each comparison’s
+paired main median; the final column is wall s / summed solve s / peak MiB:
+
+| Task | PR/main solve | Targeted/main solve | Targeted wall / solve / MiB |
+|---|---:|---:|---:|
+| 27_exStbFb.c | 1.59x | 0.88x | 74.21 / 70.83 / 847 |
+| 27_exStbFb.c.ll | 1.65x | 0.84x | 70.27 / 66.85 / 835 |
+| 32_floppy.c | 1.03x | 1.07x | 132.43 / 125.31 / 1730 |
+| 32_floppy.c.ll | 0.96x | 0.97x | 132.67 / 126.24 / 1723 |
+| 33_s3_srvr_blast_04.c | 1.00x | 1.01x | 208.59 / 206.89 / 1272 |
+
+Every verdict is FAILED. Comparisons were interleaved main/change/change/main
+after the reported external load ended. Earlier loaded-machine timings and
+model-less copied-binary re-takes are excluded. Projection variants were also
+re-timed; their excessive walk cost remained. API checks pass at both widths.
+Suite: 2,456/2,456 passed (497.16 s).
+Perf-box validation remains pending; exact pairs,
+flags, hashes and raw results are in `scratch/REPORT.md`.
+<!-- /local-results -->
 
 ## Rejected: batching #689's conditional stores
 

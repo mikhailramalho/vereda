@@ -396,6 +396,7 @@ private:
                           llvm::DenseSet<const void *> &seen) const;
   encode::Term bytePtr(encode::Term p, uint64_t i);
   void ensureLayout(uint64_t id);
+  void pinBase(uint64_t id);
   encode::Term base(encode::Term obj);
   encode::Term isNull(encode::Term p);
   // p as a load or store through it sees it: an access through null is
@@ -526,6 +527,8 @@ private:
   unsigned ptrBits;
   std::vector<Object> objects; // index = object id; 0 is null
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
+  llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
+  bool allBaseRows = false;        // an opaque ID can also name future objects
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end;      // first address after the last object
