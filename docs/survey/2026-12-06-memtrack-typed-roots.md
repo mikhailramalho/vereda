@@ -19,7 +19,9 @@ only when `main` returned or the program exited, after the block was freed.
   one there. A union permits the pointer slots of every member. Heap blocks
   have no declared type and keep every stored pointer as an edge, as the
   definition's second rule says. Storage with no declared C variable (varargs,
-  argv) keeps the old rule.
+  argv, the library models' globals) keeps the old rule. Typing the models'
+  globals made every leak check reload their pointer slots:
+  `lib_open_memstream_two_ok` went from 0.8 to 39 s.
 - **A check at every return.** Under valid-memsafety each function's return is
   a memtrack checkpoint. The returning frame's locals are dropped; the
   suspended callers' locals and live registers stay roots, and so do the

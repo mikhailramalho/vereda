@@ -260,11 +260,13 @@ void Memory::allocateGlobals(const Module &m,
     globals[&g] = allocate(t.bv(size, ptrBits), g.getPointerAlignment(dl).value(),
                            t.boolean(true), exposed(&g), Kind::Static);
     objects.back().scalar = !g.getValueType()->isArrayTy();
-    setRootType(globals[&g], g.getValueType());
     // The program is compiled with debug info, the models without: a
     // global with none that is no string literal is the models' own.
     llvm::SmallVector<llvm::DIGlobalVariableExpression *, 1> vars;
     g.getDebugInfo(vars);
+    // Only a declared C variable gets typed roots. The models' globals keep
+    // every stored pointer, as the library's own state would; typing them
+    // made each leak check reload their slots (open_memstream 0.8 to 39 s).
     if (!vars.empty())
       setRootType(globals[&g], g.getValueType(), vars.front()->getVariable()->getType());
     objects.back().unchecked = (size == 0 && g.isDeclaration()) ||
