@@ -1342,11 +1342,13 @@ private:
   // state, partial arithmetic, nested loops or arbitrary LLVM assumptions.
   // Auditing the prefix too is essential: an overapproximated reachable
   // state would not establish an actual infinite execution.
+  // Inner-loop phis omit outer-loop live-ins, and saved visits survive
+  // separate activations. Only the sole top-level loop has a closed state.
   bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
     Function &f = *l->getHeader()->getParent();
     if (!f.hasFnAttribute("vereda.recurrent.registers") || stack.size() != 1 ||
         !f.arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
-        !l->getSubLoops().empty())
+        l->getParentLoop() || !l->getSubLoops().empty())
       return false;
     for (Instruction &inst : instructions(f)) {
       for (Value *v : inst.operands())
