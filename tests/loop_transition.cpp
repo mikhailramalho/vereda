@@ -946,8 +946,6 @@ exit:
          "  %bad = alloca i32\n",
          "  %bad = call ptr @malloc(i64 4)\n"}) {
     Run r(head + source + "  %p1 = select i1 %choose, ptr %p, ptr %bad\n" + tail, "loop");
-    if (r.error.find("pointer phi") == std::string::npos || !r.out.empty())
-      llvm::errs() << "pointer phi refusal: " << source << "error: " << r.error << '\n';
     assert(r.error.find("pointer phi") != std::string::npos && r.out.empty());
   }
   Run null(head + "  %p1 = select i1 %choose, ptr %p, ptr null\n" + tail, "loop");
@@ -994,6 +992,51 @@ entry:
     Term original = r.mem->advance(r.mem->null(), r.t->bv(
         llvm::StringRef(actual) == "null" ? 0 : 13, 64));
     assert(r.sat(r.t->land(r.out[0].next, r.t->eq(pre, original))));
+  }
+}
+
+// A symbolic root may be any object, so a lifetime change in the loop is
+// refused even when its operand looks unrelated. A global root keeps it.
+void pointerPhiSymbolicLifetime() {
+  for (const char *root : {"%root", "@g"}) {
+    Run r(std::string(R"(
+@g = global [4 x i8] zeroinitializer
+declare void @llvm.lifetime.start.p0(ptr captures(none))
+declare void @llvm.lifetime.end.p0(ptr captures(none))
+define i32 @read(ptr captures(none) %p) memory(argmem: read) {
+  %v = load i32, ptr %p
+  ret i32 %v
+}
+define i64 @walk(ptr %root) noinline {
+entry:
+  %tmp = alloca i32
+  br label %loop
+loop:
+  %p = phi ptr [)") + root + R"(, %entry], [%next, %body]
+  %n = call i32 @__VERIFIER_nondet_int()
+  %go = icmp ne i32 %n, 0
+  br i1 %go, label %body, label %exit
+body:
+  call void @llvm.lifetime.start.p0(ptr %tmp)
+  %v = call i32 @read(ptr %tmp)
+  call void @llvm.lifetime.end.p0(ptr %tmp)
+  %next = getelementptr i8, ptr %p, i64 1
+  br label %loop
+exit:
+  %address = ptrtoint ptr %p to i64
+  ret i64 %address
+}
+define i32 @main() {
+entry:
+  %result = call i64 @walk(ptr @g)
+  %low = trunc i64 %result to i32
+  ret i32 %low
+}
+)", "loop", 0, false, "walk");
+    if (llvm::StringRef(root) == "%root")
+      assert(r.error.find("lifetime effects") != std::string::npos && r.out.empty());
+    else
+      assert(r.error.empty() && r.out.size() == 1);
   }
 }
 
@@ -1121,6 +1164,7 @@ int main() {
   pointerPhiInitialisation();
   pointerPhiRefusals();
   pointerPhiFixedArgument();
+  pointerPhiSymbolicLifetime();
   pointerPhiUnion();
   loadedSlot();
   mappedConstantActuals();
