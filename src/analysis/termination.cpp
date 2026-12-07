@@ -514,7 +514,8 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
 // on edges whose graph is acyclic: every call cycle must decrease the rank.
 // Guarding n - d by n >= d proves descent even with bitvector arithmetic;
 // no source or inferred signed-overflow promise is needed.
-static bool removeDescendingRecursion(Function &entry) {
+static bool removeDescendingRecursion(Function &entry,
+                                      SmallVectorImpl<Function *> &roots) {
   Module &m = *entry.getParent();
   CallGraph graph(m);
   SmallVector<CallInst *, 16> remove;
@@ -604,6 +605,7 @@ static bool removeDescendingRecursion(Function &entry) {
     }
     if (!ranked)
       return false;
+    append_range(roots, component);
     append_range(remove, edges);
   }
   if (remove.empty())
@@ -787,8 +789,17 @@ Termination termination(Function &entry) {
           if (initialized)
             promoteProofCells(f);
         }
-      if (removeDescendingRecursion(*recursive->getFunction(entry.getName()))) {
+      SmallVector<Function *, 8> roots;
+      if (removeDescendingRecursion(*recursive->getFunction(entry.getName()), roots)) {
         Termination proof = termination(*recursive->getFunction(entry.getName()));
+        // Dropping recursive edges can disconnect component members from the
+        // entry. Each member must still terminate for arbitrary arguments:
+        // descent bounds call depth, but does not bound loops inside a call.
+        for (Function *root : roots) {
+          Termination member = termination(*root);
+          Prover::note(proof.unbounded, member.unbounded);
+          Prover::note(proof.unseen, member.unseen);
+        }
         if (proof.unbounded.empty() && proof.unseen.empty()) {
           proof.recursiveDescent = true;
           return proof;
