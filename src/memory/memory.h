@@ -263,6 +263,8 @@ public:
   // The effect of a loop whose iterations n < count stored a value of type
   // ty at first + n * stride, as iteration(n) says, where first's object is
   // a constant and the stride at least the value's size.
+  // A field summary needs one column and no wrap of source byte offsets.
+  bool canSummariseFields(encode::Term first, uint64_t stride, encode::Term count, unsigned bytes);
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
                  encode::Term count, Iteration iteration);
   // Gives the n bytes at p nondet contents (__VERIFIER_nondet_memory), or
@@ -479,7 +481,9 @@ private:
   // Evict objects in allocation order only until the known-byte cache fits.
   void trimKnown(State &st);
   // Data-only reads may leave prov null; state updates and copies need both.
-  State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true);
+  // projected skips field routing for a private column or the source backing.
+  State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true,
+                       bool projected = false);
   // The byte at at from object's own arrays own, and those arrays with c
   // stored at at.
   State::Cell readOwn(uint64_t object, const State::Cell &own, encode::Term at,
@@ -490,7 +494,8 @@ private:
   // offset, where an access is one select or store once prepare(st, p) ran.
   std::optional<uint64_t> element(encode::Term p, llvm::Type *ty);
   // The arrays' bytes at a pointer that is not a known byte.
-  State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true);
+  State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true,
+                         bool projected = false);
   // Stores c at at in the arrays that hold object's bytes in st: its own or
   // the shared ones.
   void storeArrays(State &st, uint64_t object, encode::Term at, const State::Cell &c);
@@ -521,7 +526,10 @@ private:
     if (!fillObject(st, p, byte, n) && !fillRange(st, p, byte, n))
       setBytes(st, p, byte, n);
   }
-  void writeByte(State &st, encode::Term at, const State::Cell &c);
+  void writeByte(State &st, encode::Term at, const State::Cell &c, bool projected = false);
+  encode::Term fieldRemainder(encode::Term off, uint64_t stride);
+  struct StructStorage;
+  const StructStorage *nonPowerFields(encode::Term p);
   // The n bytes from p, and writing bytes there: with len, only those below
   // it, the others keeping their value.
   std::vector<State::Cell> readBytes(State &st, encode::Term p, uint64_t n);
@@ -574,6 +582,7 @@ private:
   };
   struct StructStorage {
     unsigned shift;
+    uint64_t stride;
     std::vector<FieldStorage> fields;
   };
   llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
