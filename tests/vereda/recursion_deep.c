@@ -6,7 +6,7 @@
 // overflowing the native C++ stack (#730).
 #include <assert.h>
 
-static int sum_down(int n) {
+__attribute__((disable_tail_calls)) static int sum_down(int n) {
   if (n <= 0)
     return 0;
   return 1 + sum_down(n - 1);

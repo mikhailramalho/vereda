@@ -211,12 +211,8 @@ public:
     // see half written.
     const Function *create = m.getFunction("pthread_create");
     threads = create && !create->use_empty();
-    // Only exit keeps active frames as leak roots. Returning from main drops
-    // them, so programs without an exit call need no per-frame root tracking.
-    if (opts.property == Property::ValidMemSafety)
-      for (StringRef name : {"exit", "_Exit"})
-        if (const Function *f = m.getFunction(name); f && !f->use_empty())
-          trackExitRoots = true;
+    // Function-return checkpoints retain the suspended callers' roots too.
+    trackExitRoots = opts.property == Property::ValidMemSafety;
   }
 
   void entry(Function &f) {
@@ -1149,12 +1145,13 @@ private:
         // An earlier/outer stop belongs to somebody else and must remain;
         // a callee cut during this header still needs this prefix too. Any
         // open unwind claim conservatively keeps it without another query.
-        // Active recursive binding marks refer to the checkpoint's journals,
-        // so those journals must live until the recursive frames return.
+        // Retiring the encoder checkpoint rebases active recursive marks
+        // while preserving the undo history needed by their callers.
         if (ownsCheckpoint && enc.canDiscardCheckpoint() &&
             none_of(checks, [&](const checks::Check &check) {
               return check.isUnwinding() && !t.isFalse(check.violated);
             })) {
+          util::info() << "Retiring completed loop checkpoint\n";
           enc.discardCheckpoint();
           stopped.reset();
         }
@@ -1715,6 +1712,11 @@ private:
         plans.push_back({p, std::move(init)});
     };
     SmallVector<Term, 8> roots;
+    struct LoadedSlot {
+      Term pointer, value;
+      Type *type;
+    };
+    SmallVector<LoadedSlot, 4> loadedSlots;
     // Validate every known object and snapshot init on a copy. An error in
     // a later root must not leave the earlier objects partially havocked.
     for (const Value *o : writes.objects) {
@@ -1742,6 +1744,33 @@ private:
     }
     for (const Value *v : writes.pointerRoots) {
       bool invariant = false;
+      // A load in the loop can still read an invariant pointer slot. Read
+      // it on a copy, then prove below that the complete havoc plan keeps
+      // its pointer value unchanged. Do not bind the speculative value in the
+      // encoder: the real iteration must still perform its load and checks.
+      if (auto *load = dyn_cast<LoadInst>(v);
+          load && l->contains(load) && load->getType()->isPointerTy() &&
+          load->isSimple() && load->getType()->getPointerAddressSpace() == 0 &&
+          load->getPointerAddressSpace() == 0) {
+        const Value *slot = load->getPointerOperand();
+        bool available = isa<GlobalVariable>(slot);
+        if (auto *i = dyn_cast<Instruction>(slot))
+          available = i->getFunction() == header->getParent() && !l->contains(i) &&
+                      fi.dt.dominates(i, header) && current(fi.li, i, l) && enc.bound(i);
+        if (auto *a = dyn_cast<Argument>(slot))
+          available = a->getParent() == header->getParent() && enc.bound(a);
+        if (!available)
+          throw Unsupported("a loop transition loading a pointer from a varying slot");
+        Term p = enc.value(slot);
+        const APInt *id = t.constant(mem.object(p));
+        if (!id || id->isZero())
+          throw Unsupported("a loop transition loading a pointer from an unplaced slot");
+        memory::State copy = st;
+        Term value = mem.load(copy, p, load->getType());
+        loadedSlots.push_back({p, value, load->getType()});
+        roots.push_back(value);
+        continue;
+      }
       if (auto *a = dyn_cast<Argument>(v))
         invariant = a->getParent() == header->getParent();
       else if (auto *i = dyn_cast<Instruction>(v))
@@ -1759,6 +1788,9 @@ private:
         add(object.pointer, std::move(object.initialised));
       }
     }
+    for (const LoadedSlot &slot : loadedSlots)
+      if (planned.contains(mem.object(slot.pointer).id()))
+        throw Unsupported("a loop transition writing a loaded pointer's slot");
     SmallVector<Term, 2> pre;
     for (PHINode &phi : header->phis())
       pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
@@ -1850,18 +1882,18 @@ private:
         ++p;
       }
     }
-    memory::State before = st;
+    memory::State after = st;
     unsigned index = 0;
     for (Plan &plan : plans) {
       // Scalar stores cannot add pointer IDs. The new roots were proved
       // integer-only, while known roots retain the existing static proof.
-      memory::State whole = st;
+      memory::State whole = after;
       mem.havoc(whole, plan.pointer);
       if (prefixes[index].empty()) {
-        st = std::move(whole);
+        after = std::move(whole);
       } else {
         Term fits = t.boolean(true);
-        memory::State partial = st;
+        memory::State partial = after;
         try {
           for (const Prefix &prefix : prefixes[index]) {
             fits = t.land(fits, prefix.fits);
@@ -1873,9 +1905,9 @@ private:
             }
             mem.havoc(partial, prefix.pointer, prefix.length, bound);
           }
-          st = mem.ite(fits, partial, whole);
+          after = mem.ite(fits, partial, whole);
         } catch (const Unsupported &) {
-          st = std::move(whole);
+          after = std::move(whole);
         }
       }
       ++index;
@@ -1883,10 +1915,19 @@ private:
         Type *flag = Type::getInt1Ty(header->getContext());
         for (Term &b : plan.init)
           b = t.lor(b, enc.fresh(flag, "pre.init"));
-        mem.setInitBytes(st, plan.pointer, plan.init);
+        mem.setInitBytes(after, plan.pointer, plan.init);
       }
     }
-    st = mem.ite(guard, st, before);
+    // Check the actual memory effect too: field storage can make distinct
+    // object IDs share a containing object. Equality of the complete loaded
+    // pointer includes its provenance. A failed proof leaves st untouched.
+    for (const LoadedSlot &slot : loadedSlots) {
+      memory::State copy = after;
+      Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
+      if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
+        throw Unsupported("a loop transition changing a loaded pointer's slot");
+    }
+    st = mem.ite(guard, after, st);
     return pre;
   }
 
@@ -2543,7 +2584,7 @@ private:
         mem.setLive(returned, p, false);
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                std::move(returned), enc.facts});
-      if (stack.size() == 1) // the entry function's return ends the program
+      if (stack.size() == 1 || opts.property == Property::ValidMemSafety)
         leaks(frame, term, guard, st);
     } else if (isa<UnreachableInst>(term)) {
       // Clang ends a block with unreachable after a call that never returns:
@@ -2700,9 +2741,9 @@ private:
         if (level->isZero() && !frame.returnAddress)
           frame.returnAddress = fresh();
         Term address = level->isZero() ? frame.returnAddress : fresh();
-        // Use the ordinary outside-address abstraction: exposed data aliases
-        // remain possible, with no code-layout or nonnull assumption.
-        enc.bind(&c, mem.fromAddress(address));
+        // Code addresses exclude data objects without fixing a code layout
+        // or assuming nonnullness or distinct addresses across activations.
+        enc.bind(&c, mem.fromCodeAddress(address));
         return guard;
       }
       case Intrinsic::vastart: vaStart(c, st); return guard;
@@ -3574,6 +3615,7 @@ private:
         if (MaybeAlign a = arg.getParamAlign())
           align = std::max(align, a->value());
         Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg));
+        mem.setRootType(copy, byValTy);
         mem.copy(st, copy, val, size);
         if (accessChecked() && provenanceCaptured(&arg))
           locals.push_back(copy);
@@ -3922,18 +3964,20 @@ private:
   // passes --no-abnormal-memory-leak for valid-memsafety.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
+    bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
+    bool defer = !returning && !iterating && !summary;
     Term lost;
     if (opts.property == Property::ValidMemCleanup)
       lost = mem.leaked(st);
     else if (opts.property == Property::ValidMemSafety && !abnormal)
-      lost = untracked(frame, inst, st, guard, !iterating && !summary ? &exitGraph : nullptr);
+      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     else
       return;
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
-    bool deferred = opts.property == Property::ValidMemSafety && !iterating && !summary;
+    bool deferred = opts.property == Property::ValidMemSafety && defer;
     auto previous = claims.find({&at, &leakCheck});
     unsigned index = previous == claims.end() ? checks.size() : previous->second;
     Term was = index < checks.size() ? checks[index].violated : t.boolean(false);
@@ -3961,15 +4005,27 @@ private:
         return mem.untracked(st, roots, stackRoots);
       return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
     };
-    if (!isa<CallBase>(inst))
+    bool returning = isa<ReturnInst>(inst);
+    if (returning && stack.size() == 1)
       return capture({}, {});
     std::vector<Term> roots;
+    if (auto *ret = dyn_cast<ReturnInst>(&inst))
+      if (const Value *v = ret->getReturnValue()) {
+        const DIType *type = nullptr;
+        if (const DISubprogram *sp = ret->getFunction()->getSubprogram()) {
+          auto types = sp->getType()->getTypeArray();
+          if (!types.empty())
+            type = types[0];
+        }
+        append_range(roots, mem.valueRoots(enc.value(v), v->getType(), type));
+      }
     SmallVector<Term, 8> stackRoots;
     auto addLocals = [&](const Frame &f) {
       for (auto [p, live] : f.leakLocals)
         stackRoots.push_back(t.ite(live, p, mem.null()));
     };
-    addLocals(frame);
+    if (!returning)
+      addLocals(frame);
     for (const Caller &caller : callStack)
       addLocals(caller.frame);
     for (const VarArgs &va : varArgs) {
@@ -3978,7 +4034,7 @@ private:
         stackRoots.push_back(va.regs);
     }
     SmallPtrSet<const Function *, 8> seen;
-    for (size_t k = 0; k < stack.size(); ++k) {
+    for (size_t k = 0; k < stack.size() - (returning ? 1 : 0); ++k) {
       const Function *f = stack[k];
       if (!seen.insert(f).second)
         return t.boolean(false);
@@ -3990,9 +4046,7 @@ private:
       if (k + 1 == stack.size())
         at.push_back(&inst);
       else
-        for (const User *u : stack[k + 1]->users())
-          if (auto *c = dyn_cast<CallBase>(u); c && c->getFunction() == f)
-            at.push_back(c);
+        at.push_back(callStack[k].state.call);
       SmallPtrSet<const BasicBlock *, 16> reach;
       SmallVector<const BasicBlock *, 16> work;
       for (const Instruction *i : at)
@@ -4021,11 +4075,21 @@ private:
               r && (!precise.lookup(r->variable) || active.coarseRoots.contains(r->variable)))
             for (Value *v : d.location_ops())
               named.insert(v);
+      // A value not bound yet (such as the result of a call still running)
+      // holds nothing; a struct's roots are its pointer fields.
       auto add = [&](const Value &v) {
-        if (!v.getType()->isPointerTy())
-          return !hasPointer(v.getType());
-        if (Term p = enc.bound(&v); p && (named.count(&v) || usedAfter(v)))
+        Type *ty = v.getType();
+        if (!hasPointer(ty))
+          return true;
+        Term p = enc.bound(&v);
+        if (!p || !(named.count(&v) || usedAfter(v)))
+          return true;
+        if (ty->isPointerTy())
           roots.push_back(p);
+        else if (ty->isStructTy())
+          append_range(roots, mem.valueRoots(p, ty));
+        else
+          return false;
         return true;
       };
       for (const Argument &a : f->args())
@@ -4170,6 +4234,8 @@ private:
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
     Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
+    mem.setRootType(p, a.getAllocatedType(),
+                    ir::declaredVariable(a) ? ir::declaredVariable(a)->getType() : nullptr);
     if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
       mem.setScalar(p);
     if (const DILocalVariable *var = ir::declaredVariable(a))
