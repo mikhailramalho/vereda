@@ -521,7 +521,9 @@ static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModul
     }
   }
 
-  if (!state->resumable())
+  // Witness replay substitutes concrete indices in summarised trace terms.
+  // Their expression graphs must outlive the walk until replay finishes.
+  if (!state->resumable() && trace.summaryRanges().empty())
     terms.releaseWalkTables();
 
   auto isAssertion = [](const vereda::checks::Check &c) {
@@ -882,7 +884,7 @@ static int run(int argc, char **argv) {
         !vereda::analysis::provesMemorySafety(*fn))
       return false;
     results();
-    outs() << "\nMemory safety follows from unescaped fixed stack objects\n\n";
+    outs() << "\nMemory safety follows from fixed stack or local global objects\n\n";
     successful();
     return true;
   };

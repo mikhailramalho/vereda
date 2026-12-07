@@ -4,7 +4,9 @@
 // bcmp and memchr when their length has a constant bound; their loops here
 // run only for a length the walker cannot bound. Each loop runs only
 // as far as the result needs, as glibc's do: the walker unrolls every
-// iteration, and --unwind bounds each loop.
+// iteration, and --unwind bounds each loop. For strlen on a finite object,
+// the walker can instead encode the first zero and the guarded read checks
+// directly; that reduction has no loop for --unwind to bound.
 #include <stddef.h>
 #include <locale.h>
 #include <stdint.h>

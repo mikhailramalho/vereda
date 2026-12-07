@@ -83,9 +83,9 @@ llvm::Error walk(llvm::Function &entry, const Options &opts, encode::Encoder &en
 // built from the pre-state's symbols, so next with post = f(pre) is the
 // relation.
 struct Transition {
-  // Each header phi a fresh value, in order, and memory as the loop is
-  // entered but with every object the loop may write given nondet contents
-  // (analysis/writes.h).
+  // Header phis in order, with affine recurrences sharing an iteration
+  // number where a finite SCEV bound is evaluable. Written memory is nondet,
+  // except for bytes proved unreached at that iteration (analysis/writes.h).
   std::vector<encode::Term> pre;
   memory::State preMem;
   // Where the iteration takes a back edge, and the phis and memory there.
