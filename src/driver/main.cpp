@@ -194,8 +194,8 @@ static cl::opt<Property> property(
                           "a heap object not freed where the program ends: at main's "
                           "return, exit, _Exit, abort or a failed assert"),
                clEnumValN(Property::Termination, "termination",
-                          "every run ends: TRUE when SCEV bounds every loop and nothing "
-                          "recurses, or when the bound unwinds every loop; never FALSE")),
+                          "every run ends: TRUE when loops and recursion are proved finite, "
+                          "or when the bound unwinds every loop; never FALSE")),
     cl::init(Property::All));
 static cl::opt<camada::SolverKind> solverKind(
     "solver", cl::desc("SMT solver"),
@@ -839,12 +839,14 @@ static int run(int argc, char **argv) {
   }
 
   if (property == Property::Termination) {
-    auto [unbounded, unseen] = vereda::analysis::termination(*fn);
+    auto [unbounded, unseen, recursiveDescent] = vereda::analysis::termination(*fn);
     if (!unseen.empty())
       return finish(unknown(unseen));
     if (unbounded.empty()) {
       results();
-      outs() << "\nSCEV bounds every loop and no function recurses\n\n";
+      outs() << (recursiveDescent
+                     ? "\nArgument descent bounds recursion and every remaining loop is finite\n\n"
+                     : "\nSCEV bounds every loop and no function recurses\n\n");
       successful();
       return finish(0);
     }

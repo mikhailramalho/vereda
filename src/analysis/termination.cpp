@@ -5,6 +5,8 @@
 #include "util/assert.h"
 
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/Analysis/CallGraph.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
@@ -203,7 +205,8 @@ static void assumeExits(ArrayRef<Function *> functions, const Function &entry, M
 // The proof copy may optimize only total integer operations. LLVM's UB
 // reasoning about a load/store, division or poison could otherwise remove an
 // infinite path, even if an inferred assume no longer survives the passes.
-static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
+static bool totalIntegerSSA(const Function &f, const MDNode *origin,
+                            const SmallPtrSetImpl<Function *> *recursive = nullptr) {
   if (!f.getReturnType()->isVoidTy() && !f.getReturnType()->isIntegerTy())
     return false;
   for (const Argument &arg : f.args())
@@ -243,9 +246,15 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
                     call.getCallingConv() == CallingConv::C &&
                     callee->getCallingConv() == CallingConv::C &&
                     !call.hasOperandBundles();
-      bool trusted = call.getIntrinsicID() == Intrinsic::assume &&
+      bool trusted = origin && call.getIntrinsicID() == Intrinsic::assume &&
                      call.getMetadata("vereda.verifier.assume") == origin;
-      if (call.isTailCall() || (!trusted && !nondet))
+      bool descent = recursive && callee && recursive->contains(callee) &&
+                     call.getFunctionType() == callee->getFunctionType() &&
+                     call.getCallingConv() == CallingConv::C &&
+                     callee->getCallingConv() == CallingConv::C &&
+                     !call.hasOperandBundles();
+      bool blocks = recursive && verifierAssume(call);
+      if (call.isTailCall() || (!trusted && !nondet && !descent && !blocks))
         return false;
       break;
     }
@@ -500,6 +509,121 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
   }
 }
 
+// Replace pure recursive calls only after proving a finite unsigned argument
+// rank for every recursive component. An unchanged argument is allowed only
+// on edges whose graph is acyclic: every call cycle must decrease the rank.
+// Guarding n - d by n >= d proves descent even with bitvector arithmetic;
+// no source or inferred signed-overflow promise is needed.
+static bool removeDescendingRecursion(Function &entry) {
+  Module &m = *entry.getParent();
+  CallGraph graph(m);
+  SmallVector<CallInst *, 16> remove;
+  for (auto it = scc_begin(graph[&entry]); !it.isAtEnd(); ++it) {
+    SmallPtrSet<Function *, 8> component;
+    for (CallGraphNode *node : *it)
+      if (Function *f = node->getFunction(); f && !f->isDeclaration())
+        component.insert(f);
+    SmallVector<CallInst *, 8> edges;
+    for (Function *f : component)
+      for (Instruction &inst : instructions(*f))
+        if (auto *call = dyn_cast<CallInst>(&inst))
+          if (Function *g = call->getCalledFunction(); g && component.contains(g))
+            edges.push_back(call);
+    if (edges.empty())
+      continue;
+    if (any_of(component, [&](Function *f) { return !totalIntegerSSA(*f, nullptr, &component); }))
+      return false;
+    bool ranked = false;
+    unsigned arguments = (*component.begin())->arg_size();
+    for (unsigned index = 0; index < arguments && !ranked; ++index) {
+      Type *type = (*component.begin())->getArg(index)->getType();
+      if (!type->isIntegerTy() || any_of(component, [&](Function *f) {
+            return index >= f->arg_size() || f->getArg(index)->getType() != type;
+          }))
+        continue;
+      DenseMap<Function *, SmallVector<Function *, 4>> neutral;
+      bool valid = true;
+      for (CallInst *call : edges) {
+        Function *f = call->getFunction();
+        Value *parent = f->getArg(index), *child = call->getArgOperand(index);
+        if (child == parent) {
+          neutral[f].push_back(call->getCalledFunction());
+          continue;
+        }
+        auto *sub = dyn_cast<BinaryOperator>(child);
+        ConstantInt *constant = nullptr;
+        if (sub && sub->getOperand(0) == parent &&
+            is_contained({Instruction::Sub, Instruction::Add}, sub->getOpcode()))
+          constant = dyn_cast<ConstantInt>(sub->getOperand(1));
+        if (!constant) {
+          valid = false;
+          break;
+        }
+        APInt delta = constant->getValue();
+        if (sub->getOpcode() == Instruction::Add)
+          delta.negate();
+        if (delta.isZero()) {
+          neutral[f].push_back(call->getCalledFunction());
+          continue;
+        }
+        DominatorTree dt(*f);
+        Constant *bound = ConstantInt::get(type, delta);
+        const DomTreeNode *node = dt.getNode(call->getParent());
+        while (node && isImpliedByDomCondition(ICmpInst::ICMP_UGE, parent, bound,
+                                                node->getBlock()->getTerminator(),
+                                                m.getDataLayout()) != true)
+          node = node->getIDom();
+        if (!node) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid)
+        continue;
+      // Kahn's algorithm on just the non-decreasing edges. Parallel edges
+      // count separately in both the indegrees and the removals.
+      DenseMap<Function *, unsigned> indegree;
+      for (Function *f : component)
+        indegree[f] = 0;
+      for (auto &item : neutral)
+        for (Function *g : item.second)
+          ++indegree[g];
+      SmallVector<Function *, 8> ready;
+      for (auto &item : indegree)
+        if (!item.second)
+          ready.push_back(item.first);
+      unsigned removed = 0;
+      while (!ready.empty()) {
+        Function *f = ready.pop_back_val();
+        ++removed;
+        for (Function *g : neutral.lookup(f))
+          if (!--indegree[g])
+            ready.push_back(g);
+      }
+      ranked = removed == component.size();
+    }
+    if (!ranked)
+      return false;
+    append_range(remove, edges);
+  }
+  if (remove.empty())
+    return false;
+  for (CallInst *call : remove) {
+    if (!call->getType()->isVoidTy()) {
+      std::string name = "__VERIFIER_nondet_termination_i" +
+                         std::to_string(call->getType()->getIntegerBitWidth());
+      // Function::Create gives a fresh declaration even if the source used
+      // this name, so no existing definition or signature supplies behaviour.
+      auto *nondet = Function::Create(FunctionType::get(call->getType(), false),
+                                      GlobalValue::ExternalLinkage, name, m);
+      IRBuilder<> builder(call);
+      call->replaceAllUsesWith(builder.CreateCall(nondet));
+    }
+    call->eraseFromParent();
+  }
+  return true;
+}
+
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   auto *callee = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
   std::string at = " at " + ir::location(c).display();
@@ -650,6 +774,27 @@ Termination termination(Function &entry) {
   p.visit(entry);
   Prover::note(p.result.unbounded, p.result.unseen);
   if (!p.result.unbounded.empty()) {
+    if (p.result.unseen.empty() && StringRef(p.result.unbounded).starts_with("recursion through ")) {
+      auto recursive = CloneModule(m);
+      for (Function &f : *recursive)
+        if (!f.isDeclaration()) {
+          weakenCopy(f);
+          bool initialized = all_of(instructions(f), [](const Instruction &inst) {
+            return all_of(inst.operands(), [](const Value *v) {
+              return !isa<Constant>(v) || isGuaranteedNotToBeUndefOrPoison(v);
+            });
+          });
+          if (initialized)
+            promoteProofCells(f);
+        }
+      if (removeDescendingRecursion(*recursive->getFunction(entry.getName()))) {
+        Termination proof = termination(*recursive->getFunction(entry.getName()));
+        if (proof.unbounded.empty() && proof.unseen.empty()) {
+          proof.recursiveDescent = true;
+          return proof;
+        }
+      }
+    }
     // Preserve the old counting path's in-place inclusive-bound rewrites even
     // when the audit prevents a proof-copy result from being trusted.
     p.visited.clear();
