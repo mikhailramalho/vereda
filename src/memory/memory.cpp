@@ -927,7 +927,10 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       const Object &obj = objects[o];
       if (!obj.rootType && !obj.rootDebugType)
         continue; // ABI-created storage (varargs, argv), without a declared C variable
-      auto &edges = to[o];
+      auto found = to.find(o);
+      if (found == to.end() || found->second.empty())
+        continue; // no byte points anywhere, so no slot does
+      auto &edges = found->second;
       if (!hasRootPointers(obj.rootType, obj.rootDebugType)) {
         edges.clear();
         continue;
