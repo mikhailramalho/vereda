@@ -1155,7 +1155,7 @@ private:
             none_of(checks, [&](const checks::Check &check) {
               return check.isUnwinding() && !t.isFalse(check.violated);
             })) {
-          util::progress("Retiring completed loop checkpoint");
+          util::info() << "Retiring completed loop checkpoint\n";
           enc.discardCheckpoint();
           stopped.reset();
         }
