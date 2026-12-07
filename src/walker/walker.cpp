@@ -1496,7 +1496,7 @@ private:
       return false;
     analysis::Loops &loops = loopsFor(fi, *header->getParent());
     const analysis::Summary *found = loops.summary(l);
-    if (!found || (found->nondet && opts.witness))
+    if (!found)
       return false;
     const analysis::Summary &sum = *found;
     // A loop that only checks or counts, a few times, unrolls into reads at
@@ -1610,10 +1610,13 @@ private:
     }
     if (!t.isFalse(body)) {
       frame.arrivals[header].push_back({body, first, st, inside});
+      size_t traceBegin = trace.size();
       summary = Summarising{l, k, sum.store, {}, 0};
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
+      if (opts.witness && sum.nondet)
+        trace.summarise(traceBegin, k, trips, guard);
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
       frame.arrivals.erase(sum.exit);
