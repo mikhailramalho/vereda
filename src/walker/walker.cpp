@@ -1622,6 +1622,9 @@ private:
         t.bound(k, n->getZExtValue());
     }
     if (!t.isFalse(body)) {
+      // Keep exits from the prefix separate from this iteration's exit.
+      SmallVector<Arrival, 2> prefixExits = std::move(frame.arrivals[sum.exit]);
+      frame.arrivals.erase(sum.exit);
       frame.arrivals[header].push_back({body, first, st, inside});
       summary = Summarising{l, k, sum.store, {}, 0};
       size_t baseDepth = callStack.size();
@@ -1629,7 +1632,7 @@ private:
       drive(frame, l, baseDepth);
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
-      frame.arrivals.erase(sum.exit);
+      frame.arrivals[sum.exit] = std::move(prefixExits);
       auto [stored, bits] = summary->stored;
       summary.reset();
       if (stored) {
