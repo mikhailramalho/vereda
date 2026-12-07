@@ -898,7 +898,54 @@ exit:
   }
 }
 
+// A load in the body reads a slot that no iteration can change. Only its
+// scalar destination is havocked; unrelated data and the pointer survive.
+void loadedSlot() {
+  for (bool uninit : {false, true}) {
+    Run r(R"(
+@a = global i32 7
+@g = global i32 17
+@slot = global ptr @a
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %body]
+  %c = icmp ult i32 %i, 2
+  br i1 %c, label %body, label %exit
+body:
+  %p = load ptr, ptr @slot
+  store i32 9, ptr %p
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop", 0, uninit);
+    if (!r.error.empty())
+      llvm::errs() << r.error << "\n";
+    assert(r.error.empty() && r.out.size() == 1);
+    auto &tr = r.out[0];
+    auto *i32 = llvm::Type::getInt32Ty(r.ctx);
+    Term a = r.mem->global(r.m->getNamedGlobal("a"));
+    Term g = r.mem->global(r.m->getNamedGlobal("g"));
+    Term slot = r.mem->global(r.m->getNamedGlobal("slot"));
+    Term pre = r.mem->load(tr.preMem, a, i32);
+    assert(r.sat(r.t->eq(pre, r.t->bv(123, 32))));
+    assert(r.valid(r.t->eq(r.mem->load(tr.postMem, a, i32), r.t->bv(9, 32))));
+    assert(r.valid(r.t->eq(r.mem->load(tr.preMem, g, i32), r.t->bv(17, 32))));
+    assert(r.valid(r.t->eq(r.mem->load(tr.preMem, slot,
+                                     llvm::PointerType::get(r.ctx, 0)), a)));
+    if (uninit) {
+      assert(r.valid(r.mem->isInitialised(tr.preMem, g, 4)));
+      assert(r.valid(r.mem->isInitialised(tr.preMem, slot, 8)));
+      assert(r.valid(r.mem->isInitialised(tr.preMem, a, 4)));
+    }
+  }
+}
+
 int main() {
+  loadedSlot();
   mappedConstantActuals();
   mappedCallees();
   mappedNullable();
