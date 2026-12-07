@@ -2690,6 +2690,8 @@ private:
     if ((name == "memcmp" || name == "bcmp" || name == "memchr") && !callee->getSubprogram() &&
         stringFunction(c, name == "memchr", guard, st))
       return guard;
+    if (name == "strlen" && !callee->getSubprogram() && strlenFunction(c, guard, st))
+      return guard;
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -4528,6 +4530,77 @@ private:
     // memcpy, memmove and memset return their destination.
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.value(c.getArgOperand(0)));
+    return true;
+  }
+
+  // A first-zero reduction over the remaining bytes of a finite object.
+  // Reading terms is not executing reads. Interior reads are proved valid
+  // by the constant object extent and lifetime; the remaining read check
+  // is guarded by exactly the prefix for which the C loop reaches it.
+  // A missing terminator reaches the same one-past-object read check.
+  // Under properties that do not count that check, require a terminator
+  // proof instead: an uncounted invalid read must not restrict later paths.
+  bool strlenFunction(CallBase &c, Term guard, memory::State &st) {
+    if (opts.uninitCheck || c.arg_size() != 1 || !c.getType()->isIntegerTy(mem.pointerBits()) ||
+        !c.getArgOperand(0)->getType()->isPointerTy())
+      return false;
+    Term p = enc.value(c.getArgOperand(0));
+    const APInt *obj = t.constant(mem.object(p));
+    const APInt *size = t.constant(mem.size(mem.object(p)));
+    const APInt *off = t.constant(mem.offset(p));
+    if (!obj || obj->isZero() || !size || !off || off->uge(*size) ||
+        (*size - *off).ugt(memory::Memory::MaxBytes))
+      return false;
+    // Let the model perform its dereference instrumentation for pointers
+    // whose validity or lifetime is not already settled.
+    std::vector<uint64_t> locals;
+    if (!t.isFalse(enc.assuming(mem.freed(st, p))) ||
+        !t.isFalse(enc.assuming(mem.garbage(p))) ||
+        !t.isFalse(enc.assuming(mem.expired(st, p, locals))))
+      return false;
+    Type *i8 = Type::getInt8Ty(c.getContext());
+    SmallVector<Term, 32> bytes;
+    bool symbolic = false, terminated = false;
+    uint64_t bound = (*size - *off).getZExtValue();
+    for (uint64_t i = 0; i < bound; ++i) {
+      Term x = enc.assuming(mem.load(st, mem.advance(p, t.bv(i, mem.pointerBits())), i8));
+      symbolic |= !t.constant(x);
+      bytes.push_back(x);
+      if (t.isTrue(t.eq(x, t.bv(0, 8)))) {
+        terminated = true;
+        break;
+      }
+    }
+    // Concrete strings keep their cheap, folding C model.
+    if (!symbolic)
+      return false;
+    unsigned bits = c.getType()->getIntegerBitWidth();
+    // The sentinel cannot be a defined result: every in-object index is
+    // smaller. Testing the reduction once avoids building every growing
+    // nonzero-prefix conjunction as the C loop would.
+    Term result = t.bv(bytes.size(), bits);
+    for (uint64_t i = bytes.size(); i-- > 0;)
+      result = t.ite(t.eq(bytes[i], t.bv(0, 8)), t.bv(i, bits), result);
+    Term missing = terminated ? t.boolean(false) : t.eq(result, t.bv(bytes.size(), bits));
+    bool heap, scalar;
+    bool checksEnd = accessChecked() &&
+        t.isTrue(enc.assuming(mem.outOfBounds(
+            mem.advance(p, t.bv(bound, mem.pointerBits())), 1, heap, scalar)));
+    if (!checksEnd && !t.isFalse(missing)) {
+      t.preserveQueryState();
+      if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(missing)})) !=
+          camada::CheckResult::UNSAT)
+        return false;
+    }
+    // This read is reached iff there is no terminator in the object. Its
+    // failure already settles the requested property; no defined execution
+    // returns from this arm. Do not invent a zero just beyond the object.
+    if (!t.isFalse(missing))
+      accessChecks(c, t.land(guard, missing),
+                   mem.advance(p, t.bv(bytes.size(), mem.pointerBits())), i8, st);
+    if (!t.isFalse(missing))
+      result = t.ite(missing, enc.fresh(c.getType(), "strlen_invalid"), result);
+    enc.bind(&c, result);
     return true;
   }
 
