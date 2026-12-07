@@ -307,6 +307,17 @@ std::optional<Summary> Loops::match(const Loop *l) {
         sum.recurrences[&phi] = se.getAddRecExpr(
             se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())), step, l,
             SCEV::FlagAnyWrap);
+      else if (auto *delta = dyn_cast<SCEVAddRecExpr>(step);
+               delta && delta->getLoop() == l && delta->isAffine() &&
+               se.isLoopInvariant(delta->getStart(), l) &&
+               se.isLoopInvariant(delta->getStepRecurrence(se), l)) {
+        // Integrate a + b*k in the ring of bitvectors. All coefficients
+        // must be invariant, including dependencies on other header phis.
+        SmallVector<SCEVUse, 3> coefficients{
+            se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())),
+            delta->getStart(), delta->getStepRecurrence(se)};
+        sum.recurrences[&phi] = se.getAddRecExpr(coefficients, l, SCEV::FlagAnyWrap);
+      }
     }
   return sum;
 }
