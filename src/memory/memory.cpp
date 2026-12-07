@@ -142,6 +142,10 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   baseToObj[b.id()] = id;
   Term e = t.add(b, size);
+  if (kind != Kind::Code)
+    for (Term a : codeAddresses)
+      t.addConstraint(t.implies(exists,
+          t.land(t.lnot(t.eq(a, b)), t.lnot(t.ult(t.sub(a, b), size)))));
   // Ordered with a gap, aligned, not wrapping: objects never overlap, and a
   // one-past-the-end address belongs to its own object only. A constant-size
   // object allocated on every path that fits within a quarter of the address
@@ -252,6 +256,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   for (auto &[r, ts] : takers)
     llvm::erase_if(ts, [&](uint64_t y) { return y >= mark.objects; });
   objects.resize(mark.objects);
+  codeAddresses.resize(mark.codeAddresses);
   reserved = mark.reserved;
   endBounded = mark.endBounded;
 }
@@ -282,7 +287,7 @@ void Memory::allocateGlobals(const Module &m,
   for (const Function &f : m)
     if (f.hasAddressTaken(nullptr, false, true, false, false, /*IgnoreCastedDirectCall=*/true)) {
       globals[&f] = allocate(t.bv(1, ptrBits), f.getAlign().valueOrOne().value(),
-                             t.boolean(true), exposed(&f), Kind::Static);
+                             t.boolean(true), exposed(&f), Kind::Code);
       objects.back().constant = &f;
     }
 }
@@ -450,6 +455,21 @@ int Memory::addressSide(const Term &condition) {
   if (recordingAddress)
     recordingAddress->decisions.push_back({condition, answer});
   return answer;
+}
+
+Term Memory::fromCodeAddress(Term a) {
+  if (llvm::is_contained(codeAddresses, a))
+    return fromAddress(a);
+  for (uint64_t id = 1; id < objects.size(); ++id) {
+    if (objects[id].kind == Kind::Code)
+      continue;
+    Term b = base(t.bv(id, ObjBits));
+    const Object &o = objects[id];
+    t.addConstraint(t.implies(o.exists,
+        t.land(t.lnot(t.eq(a, b)), t.lnot(t.ult(t.sub(a, b), o.size)))));
+  }
+  codeAddresses.push_back(a);
+  return fromAddress(a);
 }
 
 Term Memory::fromAddress(Term a) {
@@ -1707,7 +1727,7 @@ Term Memory::index(uint64_t object, Term at) {
 bool Memory::mayHoldGarbage(uint64_t o) const {
   if (auto it = fieldOwners.find(o); it != fieldOwners.end())
     o = it->second;
-  return trackGarbage && objects[o].kind != Kind::Static;
+  return trackGarbage && objects[o].kind != Kind::Static && objects[o].kind != Kind::Code;
 }
 
 void Memory::own(State &st, Term p, unsigned bits) {

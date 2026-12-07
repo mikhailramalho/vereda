@@ -106,8 +106,9 @@ public:
     size_t objects = 0;
     uint64_t reserved = 1;
     bool endBounded = true;
+    size_t codeAddresses = 0;
   };
-  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded}; }
+  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded, codeAddresses.size()}; }
   void rollbackObjects(const ObjectMark &mark);
   const llvm::DataLayout &layout() const { return dl; }
   camada::SMTSortRef pointerSort();
@@ -125,7 +126,7 @@ public:
   // solver cannot make a small allocation fail by placing earlier objects.
   encode::Term fits(encode::Term size);
   // Where an object lives, which says whether free may end its life.
-  enum class Kind : uint8_t { Static, Stack, Heap };
+  enum class Kind : uint8_t { Static, Stack, Heap, Code };
   // A new object of size bytes (pointer-width term) that exists when exists
   // holds; its layout constraints bind only then. Returns its start. An
   // address converted to a pointer may land in it only if exposed. Under
@@ -182,6 +183,8 @@ public:
   // object only, its base plus an offset proved within it, gives an ordinary
   // pointer into it, not one made from an integer.
   encode::Term fromAddress(encode::Term a);
+  // A return address may be null or code, but cannot name a data byte.
+  encode::Term fromCodeAddress(encode::Term a);
   // Bounds of the current path, supplied by the encoder. Saved address reads
   // recheck every answer before reuse; they never assume another path's facts.
   std::function<std::optional<encode::Terms::Bounds>(const encode::Term &)> known;
@@ -598,6 +601,7 @@ private:
                          llvm::ArrayRef<ProvEdge> from);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
+  std::vector<encode::Term> codeAddresses;
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
