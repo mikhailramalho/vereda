@@ -49,6 +49,42 @@ int main() {
     assert(enc.assuming(borrow) == borrow);
     assert(t.decide(borrow, {}) == -1);
   }
+  // Exhaust every value of two three-bit leaves for each single signed or
+  // unsigned order fact, both polarities. Every answer must follow from it.
+  auto small = (*solver)->mkBVSort(3);
+  Term a = t.symbol("relation_a", small), b = t.symbol("relation_b", small);
+  std::vector<Term> orders{t.ult(a, b), t.ule(a, b), t.ult(b, a), t.ule(b, a),
+                           t.slt(a, b), t.sle(a, b), t.slt(b, a), t.sle(b, a), t.eq(a, b)};
+  auto evaluate = [](unsigned which, int x, int y) {
+    if (which >= 4 && which < 8) {
+      if (x >= 4) x -= 8;
+      if (y >= 4) y -= 8;
+    }
+    switch (which) {
+    case 0: case 4: return x < y;
+    case 1: case 5: return x <= y;
+    case 2: case 6: return y < x;
+    case 3: case 7: return y <= x;
+    default: return x == y;
+    }
+  };
+  for (unsigned f = 0; f < orders.size(); ++f)
+    for (bool holds : {false, true}) {
+      auto truth = [&](const Term &x) { return x == orders[f] ? int(holds) : -1; };
+      for (unsigned q = 0; q < 8; ++q) {
+        int answer = t.decide(orders[q], {}, truth);
+        for (int x = 0; x < 8; ++x)
+          for (int y = 0; y < 8; ++y)
+            if (answer >= 0 && evaluate(f, x, y) == holds)
+              assert(evaluate(q, x, y) == bool(answer));
+      }
+    }
+  enc.facts = {};
+  enc.learn(t.ult(a, b), enc.facts);
+  assert(t.isTrue(enc.assuming(t.ule(a, b))));
+  assert(t.isFalse(enc.assuming(t.usubo(b, a))));
+  enc.facts = {};
+  assert(enc.assuming(t.ule(a, b)) == t.ule(a, b));
   // Recursive decisions share one work budget, including the borrow bridge.
   auto sort = (*solver)->mkBVSort(32);
   Term chain = t.boolean(true);

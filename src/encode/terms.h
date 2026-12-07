@@ -177,7 +177,7 @@ public:
   Ref ite(const Ref &c, const Ref &a, const Ref &b);
   // Multi-way choice over pairwise mutually exclusive (guard, value) arms
   // whose disjunction holds: groups arms with the same value and uses the
-  // largest group as the default else arm.
+  // first arm's value as the default else arm.
   Ref choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms);
 
   // Whether the operation overflows.

@@ -1,0 +1,351 @@
+// Stage analysis: exhaustive concrete reachability for finite-input reactive
+// loops.
+#include "analysis/explicit_state.h"
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+#include <map>
+#include <set>
+#include <vector>
+
+using namespace llvm;
+namespace vereda::analysis {
+namespace {
+struct NotConcrete {};
+using Values = std::map<const Value *, ConstantInt *>;
+using State = std::vector<ConstantInt *>;
+enum class End { Returned, Stopped, Header };
+struct Result {
+  End end;
+  ConstantInt *value = nullptr;
+};
+
+// nullptr denotes the single abstract input class outside all the literal
+// constants compared in the module. It is usable only in equality tests
+// and switches against those literals. Every member of that class therefore
+// follows the same path. It must leave the program before the next loop header.
+class Search {
+  Function &entry;
+  BasicBlock *header;
+  CallInst *input = nullptr;
+  Values globals, prefix;
+  std::vector<GlobalVariable *> objects;
+  std::vector<PHINode *> phis;
+  std::vector<ConstantInt *> alphabet;
+  std::set<Function *> active;
+  ConstantInt *choice = nullptr;
+  unsigned reads = 0;
+  bool started = false;
+  State next;
+
+  ConstantInt *get(Value *v, const Values &values) {
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      return c;
+    auto it = values.find(v);
+    if (it == values.end())
+      throw NotConcrete{};
+    return it->second;
+  }
+  ConstantInt *concrete(Value *v, const Values &values) {
+    auto *c = get(v, values);
+    if (!c)
+      throw NotConcrete{};
+    return c;
+  }
+  bool truth(Value *v, const Values &values) {
+    return !concrete(v, values)->isZero();
+  }
+  State snapshot(const Values &values) {
+    State s;
+    for (auto *g : objects)
+      s.push_back(globals.at(g));
+    for (auto *p : phis)
+      s.push_back(concrete(p, values));
+    return s;
+  }
+  // Phi assignments are simultaneous, including mutually dependent phis.
+  void enter(BasicBlock *bb, BasicBlock *from, Values &values) {
+    Values incoming;
+    for (auto &p : bb->phis())
+      incoming[&p] = get(p.getIncomingValueForBlock(from), values);
+    for (auto [p, v] : incoming)
+      values[p] = v;
+  }
+  Result run(Function &fn, Values &values, BasicBlock *bb, BasicBlock *from,
+             bool atHeader = false) {
+    if (!active.insert(&fn).second)
+      throw NotConcrete{};
+    struct Guard {
+      std::set<Function *> &active;
+      Function *fn;
+      ~Guard() { active.erase(fn); }
+    } guard{active, &fn};
+    std::set<BasicBlock *> visited;
+    while (true) {
+      if (&fn == &entry && bb == header && !atHeader) {
+        enter(bb, from, values);
+        if (!started) {
+          prefix = values;
+          next = snapshot(values);
+          return {End::Header};
+        }
+        if (reads != 1 || !choice)
+          throw NotConcrete{};
+        next = snapshot(values);
+        return {End::Header};
+      }
+      if (!visited.insert(bb).second)
+        throw NotConcrete{};
+      if (!atHeader && from)
+        enter(bb, from, values);
+      atHeader = false;
+      BasicBlock *dest = nullptr;
+      for (auto &i : *bb) {
+        if (isa<PHINode>(i))
+          continue;
+        if (auto *b = dyn_cast<UncondBrInst>(&i)) {
+          dest = b->getSuccessor(0);
+          break;
+        }
+        if (auto *b = dyn_cast<CondBrInst>(&i)) {
+          dest = b->getSuccessor(truth(b->getCondition(), values) ? 0 : 1);
+          break;
+        }
+        if (auto *s = dyn_cast<SwitchInst>(&i)) {
+          auto *v = get(s->getCondition(), values);
+          dest = s->getDefaultDest();
+          for (auto c : s->cases())
+            if (v && c.getCaseValue() == v)
+              dest = c.getCaseSuccessor();
+          break;
+        }
+        if (auto *r = dyn_cast<ReturnInst>(&i))
+          return {End::Returned, r->getReturnValue()
+                                     ? concrete(r->getReturnValue(), values)
+                                     : nullptr};
+        if (auto *l = dyn_cast<LoadInst>(&i)) {
+          auto *g = dyn_cast<GlobalVariable>(l->getPointerOperand());
+          if (!g || l->isVolatile() || l->isAtomic() ||
+              l->getType() != g->getValueType() || !globals.count(g) ||
+              l->getAlign() >
+                  g->getAlign().value_or(
+                      g->getParent()->getDataLayout().getABITypeAlign(
+                          g->getValueType())))
+            throw NotConcrete{};
+          values[&i] = globals.at(g);
+        } else if (auto *s = dyn_cast<StoreInst>(&i)) {
+          auto *g = dyn_cast<GlobalVariable>(s->getPointerOperand());
+          if (!g || g->isConstant() || s->isVolatile() || s->isAtomic() ||
+              s->getValueOperand()->getType() != g->getValueType() ||
+              !globals.count(g) ||
+              s->getAlign() >
+                  g->getAlign().value_or(
+                      g->getParent()->getDataLayout().getABITypeAlign(
+                          g->getValueType())))
+            throw NotConcrete{};
+          globals[g] = concrete(s->getValueOperand(), values);
+        } else if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
+          auto *a = get(cmp->getOperand(0), values);
+          auto *b = get(cmp->getOperand(1), values);
+          bool answer;
+          if (!a || !b) {
+            // A computed concrete value need not be one of the literals
+            // partitioning the input domain, so it cannot refine this class.
+            Value *literal = cmp->getOperand(!a ? 1 : 0);
+            if ((!a && !b) || !isa<ConstantInt>(literal) ||
+                (cmp->getPredicate() != ICmpInst::ICMP_EQ &&
+                 cmp->getPredicate() != ICmpInst::ICMP_NE))
+              throw NotConcrete{};
+            answer = cmp->getPredicate() == ICmpInst::ICMP_NE;
+          } else {
+            answer = ICmpInst::compare(a->getValue(), b->getValue(),
+                                       cmp->getPredicate());
+          }
+          values[&i] =
+              ConstantInt::get(Type::getInt1Ty(i.getContext()), answer);
+        } else if (auto *b = dyn_cast<BinaryOperator>(&i)) {
+          auto a = concrete(b->getOperand(0), values)->getValue();
+          auto c = concrete(b->getOperand(1), values)->getValue();
+          // Arithmetic, poison-producing flags and shifts are deliberately
+          // left to BMC; bitwise operations are total over these bitvectors.
+          if (b->hasPoisonGeneratingFlags())
+            throw NotConcrete{};
+          switch (b->getOpcode()) {
+          case Instruction::And:
+            a &= c;
+            break;
+          case Instruction::Or:
+            a |= c;
+            break;
+          case Instruction::Xor:
+            a ^= c;
+            break;
+          default:
+            throw NotConcrete{};
+          }
+          values[&i] = ConstantInt::get(i.getContext(), a);
+        } else if (auto *s = dyn_cast<SelectInst>(&i)) {
+          values[&i] =
+              get(truth(s->getCondition(), values) ? s->getTrueValue()
+                                                   : s->getFalseValue(),
+                  values);
+        } else if (auto *c = dyn_cast<CastInst>(&i)) {
+          auto a = concrete(c->getOperand(0), values)->getValue();
+          if (!c->getType()->isIntegerTy() || c->hasPoisonGeneratingFlags())
+            throw NotConcrete{};
+          unsigned w = c->getType()->getIntegerBitWidth();
+          switch (c->getOpcode()) {
+          case Instruction::ZExt:
+            a = a.zext(w);
+            break;
+          case Instruction::SExt:
+            a = a.sext(w);
+            break;
+          case Instruction::Trunc:
+            a = a.trunc(w);
+            break;
+          default:
+            throw NotConcrete{};
+          }
+          values[&i] = ConstantInt::get(i.getContext(), a);
+        } else if (auto *call = dyn_cast<CallInst>(&i)) {
+          Function *callee = call->getCalledFunction();
+          if (!callee)
+            throw NotConcrete{};
+          auto name = callee->getName();
+          if (call == input) {
+            if (!started || ++reads != 1)
+              throw NotConcrete{};
+            values[&i] = choice;
+          } else if (name == "__VERIFIER_assume") {
+            if (call->arg_size() != 1)
+              throw NotConcrete{};
+            if (!truth(call->getArgOperand(0), values))
+              return {End::Stopped};
+          } else if (name == "__VERIFIER_assert") {
+            if (call->arg_size() != 1 || !truth(call->getArgOperand(0), values))
+              throw NotConcrete{};
+          } else if (name == "reach_error" || name == "__VERIFIER_error" ||
+                     name == "__assert_fail" || name.starts_with("__ubsan_")) {
+            throw NotConcrete{};
+          } else if (name == "exit" || name == "_Exit" || name == "abort") {
+            return {End::Stopped};
+          } else {
+            if (callee->isDeclaration() || callee->isVarArg() ||
+                callee->arg_size() != call->arg_size())
+              throw NotConcrete{};
+            Values args;
+            for (auto &arg : callee->args())
+              args[&arg] = get(call->getArgOperand(arg.getArgNo()), values);
+            auto r = run(*callee, args, &callee->getEntryBlock(), nullptr);
+            if (r.end != End::Returned)
+              return r;
+            if (!call->getType()->isVoidTy()) {
+              if (!r.value)
+                throw NotConcrete{};
+              values[&i] = r.value;
+            }
+          }
+        } else {
+          // Includes allocas, pointer arithmetic, undef/poison uses,
+          // unhandled intrinsics and unreachable without a modeled stop.
+          throw NotConcrete{};
+        }
+      }
+      if (!dest)
+        throw NotConcrete{};
+      from = bb;
+      bb = dest;
+    }
+  }
+
+public:
+  Search(Function &fn, BasicBlock *h) : entry(fn), header(h) {}
+  std::optional<size_t> prove(Loop &loop) {
+    for (auto &bb : entry)
+      for (auto &i : bb)
+        if (auto *c = dyn_cast<CallInst>(&i))
+          if (auto *f = c->getCalledFunction();
+              f && f->getName().starts_with("__VERIFIER_nondet_")) {
+            if (input || !loop.contains(&bb) || !c->getType()->isIntegerTy() ||
+                c->arg_size() ||
+                f->getName().starts_with("__VERIFIER_nondet_uninitialised"))
+              return std::nullopt;
+            input = c;
+          }
+    if (!input)
+      return std::nullopt;
+    std::set<ConstantInt *> literals;
+    for (auto &fn : *entry.getParent())
+      for (auto &bb : fn)
+        for (auto &i : bb) {
+          if (auto *cmp = dyn_cast<ICmpInst>(&i))
+            for (auto &op : cmp->operands())
+              if (auto *c = dyn_cast<ConstantInt>(op);
+                  c && c->getType() == input->getType())
+                literals.insert(c);
+          if (auto *s = dyn_cast<SwitchInst>(&i))
+            for (auto c : s->cases())
+              if (c.getCaseValue()->getType() == input->getType())
+                literals.insert(c.getCaseValue());
+        }
+    alphabet.assign(literals.begin(), literals.end());
+    // The complement may be empty (e.g. a boolean input). Exploring it
+    // anyway is conservative: inability to eliminate it only declines proof.
+    alphabet.push_back(nullptr);
+    for (auto &g : entry.getParent()->globals()) {
+      if (auto *c = dyn_cast_or_null<ConstantInt>(
+              g.hasInitializer() ? g.getInitializer() : nullptr)) {
+        if (g.isThreadLocal() || g.isExternallyInitialized())
+          return std::nullopt;
+        globals[&g] = c;
+        objects.push_back(&g);
+      }
+    }
+    for (auto &p : header->phis())
+      phis.push_back(&p);
+    Values initial;
+    auto stem = run(entry, initial, &entry.getEntryBlock(), nullptr);
+    if (stem.end != End::Header)
+      return std::nullopt;
+    started = true;
+    std::vector<State> pending{next};
+    std::set<State> seen{next};
+    for (size_t n = 0; n < pending.size(); ++n) {
+      // Copy: discovering a successor may reallocate pending.
+      State state = pending[n];
+      for (auto *letter : alphabet) {
+        choice = letter;
+        reads = 0;
+        Values values = prefix;
+        size_t k = 0;
+        for (auto *g : objects)
+          globals[g] = state[k++];
+        for (auto *p : phis)
+          values[p] = state[k++];
+        auto r = run(entry, values, header, nullptr, true);
+        if (r.end == End::Header && seen.insert(next).second)
+          pending.push_back(next);
+      }
+    }
+    return seen.size();
+  }
+};
+} // namespace
+
+std::optional<size_t> explicitStates(Function &entry) {
+  DominatorTree dt(entry);
+  LoopInfo loops(dt);
+  if (std::distance(loops.begin(), loops.end()) != 1 ||
+      !(*loops.begin())->getSubLoops().empty() || !entry.arg_empty())
+    return std::nullopt;
+  auto *loop = *loops.begin();
+  try {
+    return Search(entry, loop->getHeader()).prove(*loop);
+  } catch (const NotConcrete &) {
+    return std::nullopt;
+  }
+}
+} // namespace vereda::analysis
