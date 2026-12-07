@@ -48,3 +48,5 @@ CPU, and no expected-false task answers TRUE.
 Not handled: supporting invariants proved at every loop entry, outer ranks
 composed with inner-loop effects, ranks over memory, and coefficients other
 than ±1.
+
+Follow-up issues: #1056, #1057
