@@ -1985,13 +1985,28 @@ private:
           auto it = frame.iteration.find(ar->getLoop());
           n = it == frame.iteration.end() ? Term() : t.bv(APInt(64, it->second));
         }
-        if (!ar->isAffine() || !n)
+        if (ar->getNumOperands() > 3 || !n || (pointer && !ar->isAffine()))
           return {};
         Term start = ops[0], step = ops[1];
         if (pointer)
           res = mem.advance(start, t.mul(enc.resize(step, ptrBits, true), enc.resize(n, ptrBits, false)));
-        else
+        else {
           res = t.add(start, t.mul(step, enc.resize(n, w, false)));
+          if (ar->getNumOperands() == 3) {
+            // C(n,2) needs one more bit of n than its result: truncating n
+            // to w bits first loses the high bit after division by two.
+            // Divide the even factor before multiplying, so multiplication
+            // may wrap without changing the low w bits of the exact sum.
+            Term wide = enc.resize(n, w + 1, false);
+            Term prev = t.sub(wide, t.bv(1, w + 1));
+            Term two = t.bv(2, w + 1);
+            Term even = t.eq(t.urem(wide, two), t.bv(0, w + 1));
+            Term a = t.ite(even, t.udiv(wide, two), wide);
+            Term b = t.ite(even, prev, t.udiv(prev, two));
+            Term choose = enc.resize(t.mul(a, b), w, false);
+            res = t.add(res, t.mul(ops[2], choose));
+          }
+        }
         break;
       }
       default:
