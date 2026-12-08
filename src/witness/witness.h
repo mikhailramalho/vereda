@@ -1,4 +1,5 @@
-// Stage witness: the counterexample as an SV-COMP violation witness.
+// Stage witness: SV-COMP witnesses: the counterexample as a violation
+// witness, a proof as a correctness witness.
 #pragma once
 #include "checks/checks.h"
 #include "solver/model.h"
@@ -54,5 +55,12 @@ llvm::Error violationWitness(
     solver::Model &model, const walker::Trace &trace, const checks::Checks &checks,
     unsigned violated, const WitnessModuleInfo &info, llvm::StringRef entry,
     llvm::function_ref<void(llvm::function_ref<void(llvm::raw_ostream &)>)> emit);
+
+// A correctness witness for unreach-call from entry, YAML format 2.0: an
+// invariant_set with no invariants, which the format allows and which leaves
+// the proof to the validator. An error says why there is none: no input
+// file can be read for its hashes.
+llvm::Error correctnessWitness(const WitnessModuleInfo &info, llvm::StringRef entry,
+                               llvm::raw_ostream &os);
 
 } // namespace vereda::witness

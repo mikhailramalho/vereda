@@ -14,6 +14,7 @@ int main(void) {
   __VERIFIER_assume(x == 0);
   while (__VERIFIER_nondet_uint()) {
     __VERIFIER_assert(x != 4);
-    x = x == 0 ? 1 : x == 1 ? 0 : x == 2 ? 3 : x == 3 ? 4 : 5;
+    // 0 and 5 alternate; the interval over them still admits 2 to 4.
+    x = x == 0 ? 5 : x == 5 ? 0 : x == 2 ? 3 : x == 3 ? 4 : 6;
   }
 }
