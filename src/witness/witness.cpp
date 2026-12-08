@@ -287,6 +287,51 @@ static std::string constraint(solver::Model &model, const walker::Trace &trace,
   return "";
 }
 
+// An entry's type and metadata, format 2.0, for unreach-call from entry.
+static void header(raw_ostream &w, StringRef entryType, const std::map<std::string, Source> &files,
+                   const WitnessModuleInfo &info, StringRef entry) {
+  char now[32];
+  std::time_t t = std::time(nullptr);
+  std::strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
+  w << "- entry_type: ";
+  writeQuoted(w, entryType);
+  w << "\n"
+    << "  metadata:\n"
+    << "    format_version: \"2.0\"\n"
+    << "    uuid: ";
+  writeQuoted(w, uuid());
+  w << "\n"
+    << "    creation_time: ";
+  writeQuoted(w, now);
+  w << "\n"
+    << "    producer:\n"
+    << "      name: \"Vereda\"\n"
+    << "      version: ";
+  writeQuoted(w, VEREDA_VERSION);
+  w << "\n"
+    << "    task:\n"
+    << "      input_files:\n";
+  for (auto &[name, source] : files) {
+    w << "      - ";
+    writeQuoted(w, name);
+    w << "\n";
+  }
+  w << "      input_file_hashes:\n";
+  for (auto &[name, source] : files) {
+    w << "        ";
+    writeQuoted(w, name);
+    w << ": ";
+    writeQuoted(w, toHex(SHA256::hash(arrayRefFromStringRef(source.text())), /*LowerCase=*/true));
+    w << "\n";
+  }
+  w << "      specification: ";
+  writeQuoted(w, "CHECK( init(" + entry.str() + "()), LTL(G ! call(reach_error())) )");
+  w << "\n"
+    << "      data_model: "
+    << (info.pointerBitWidth == 32 ? "\"ILP32\"" : "\"LP64\"") << "\n"
+    << "      language: \"C\"\n";
+}
+
 static void waypoint(raw_ostream &os, StringRef type, StringRef file, unsigned line, unsigned col,
                      StringRef function, StringRef constraint) {
   os << "  - segment:\n"
@@ -471,48 +516,19 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     content.resize(lastBranching);
   waypoint(os, "target", targetLoc.file, targetLoc.line, targetLoc.col, targetLoc.function, "");
 
-  char now[32];
-  std::time_t t = std::time(nullptr);
-  std::strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
   emit([&](raw_ostream &w) {
-    w << "- entry_type: \"violation_sequence\"\n"
-      << "  metadata:\n"
-      << "    format_version: \"2.0\"\n"
-      << "    uuid: ";
-    writeQuoted(w, uuid());
-    w << "\n"
-      << "    creation_time: ";
-    writeQuoted(w, now);
-    w << "\n"
-      << "    producer:\n"
-      << "      name: \"Vereda\"\n"
-      << "      version: ";
-    writeQuoted(w, VEREDA_VERSION);
-    w << "\n"
-      << "    task:\n"
-      << "      input_files:\n";
-    for (auto &[name, source] : files) {
-      w << "      - ";
-      writeQuoted(w, name);
-      w << "\n";
-    }
-    w << "      input_file_hashes:\n";
-    for (auto &[name, source] : files) {
-      w << "        ";
-      writeQuoted(w, name);
-      w << ": ";
-      writeQuoted(w, toHex(SHA256::hash(arrayRefFromStringRef(source.text())), /*LowerCase=*/true));
-      w << "\n";
-    }
-    w << "      specification: ";
-    writeQuoted(w, "CHECK( init(" + entry.str() + "()), LTL(G ! call(reach_error())) )");
-    w << "\n"
-      << "      data_model: "
-      << (info.pointerBitWidth == 32 ? "\"ILP32\"" : "\"LP64\"") << "\n"
-      << "      language: \"C\"\n"
-      << "  content:\n"
-      << content;
+    header(w, "violation_sequence", files, info, entry);
+    w << "  content:\n" << content;
   });
+  return Error::success();
+}
+
+Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ostream &os) {
+  auto files = inputFiles(info);
+  if (files.empty())
+    return createStringError("no input file can be read");
+  header(os, "invariant_set", files, info, entry);
+  os << "  content: []\n";
   return Error::success();
 }
 
