@@ -118,6 +118,15 @@ struct Writes {
               formals.insert(arg);
               continue;
             }
+            // A pointer loaded from a global slot names the same slot in
+            // every frame. The walker reads it at the loop's start and
+            // refuses unless the havoc plan leaves the slot unwritten, as for
+            // such a load in the loop's own body.
+            if (auto *load = dyn_cast<LoadInst>(o);
+                load && isa<GlobalVariable>(load->getPointerOperand())) {
+              result.pointerRoots.insert(o);
+              continue;
+            }
             rejectExtended("a loop transition writing through a foreign callee pointer");
           }
           result.pointerRoots.insert(o);

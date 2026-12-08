@@ -1,0 +1,24 @@
+// A k-induction proof under unreach-call writes a correctness witness: an
+// invariant_set with no invariants, in the data model of the run.
+// RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --witness -
+// RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --witness -
+// EXPECT: Proved by k-induction
+// EXPECT: entry_type: "invariant_set"
+// EXPECT: specification: "CHECK\( init\(main\(\)\), LTL\(G ! call\(reach_error\(\)\)\) \)"
+// EXPECT: data_model: "(ILP32|LP64)"
+// EXPECT: ^  content: \[\]$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: violation_sequence
+// EXPECT-NOT: no witness
+extern unsigned __VERIFIER_nondet_uint(void);
+extern void abort(void);
+void reach_error(void) { abort(); }
+int main(void) {
+  unsigned x = 0;
+  while (__VERIFIER_nondet_uint()) {
+    if (x % 2)
+      reach_error();
+    x += 2;
+  }
+  return 0;
+}

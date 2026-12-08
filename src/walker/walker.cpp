@@ -850,6 +850,11 @@ private:
   // its address is not exposed and does not escape, any global initialiser has
   // no pointer type, and every write reachable through getelementptrs from it
   // stores a non-pointer value, is a memset, or copies from another such object.
+  // Phis and selects are followed like getelementptrs: a pointer derived from
+  // v may reach v's bytes only through them, and their other operands, which
+  // point elsewhere, do not matter here. clang turns max(a, b) over two
+  // globals into a phi of their addresses feeding one load (SV-COMP's
+  // hardness tasks), which must not make either global look like a pointer.
   bool holdsNoPointers(const Value *root, const Value *assumeOk = nullptr) {
     if (auto it = noPointers.find(root); it != noPointers.end())
       return it->second;
@@ -889,9 +894,9 @@ private:
         for (const User *u : p->users()) {
           if (isa<ICmpInst>(u) || isa<LoadInst>(u))
             continue;
-          if (auto *g = dyn_cast<GEPOperator>(u)) {
-            if (seen.insert(g).second)
-              work.push_back(g);
+          if (isa<GEPOperator, PHINode, SelectInst>(u)) {
+            if (seen.insert(u).second)
+              work.push_back(u);
             continue;
           }
           if (auto *s = dyn_cast<StoreInst>(u)) {
@@ -1466,10 +1471,11 @@ private:
   // Extend an exiting header through a linear chain of further exiting
   // tests. Unconditional blocks between tests are included only when another
   // exiting test follows them. Stop before cycles, inner loops, branches
-  // with two in-loop successors or into unreachable. No back edge or continuation is executed
-  // at the bound. Pure tests retain their existing solver-query schedule.
+  // with two in-loop successors, different exits or exits into unreachable.
+  // No back edge or continuation is executed at the bound. Pure tests retain
+  // their existing solver-query schedule.
   static BasicBlock *testedBody(Loop *l) {
-    BasicBlock *bb = l->getHeader(), *frontier = nullptr;
+    BasicBlock *bb = l->getHeader(), *frontier = nullptr, *exit = nullptr;
     SmallPtrSet<BasicBlock *, 8> seen;
     bool effects = false, frontierEffects = false;
     while (seen.insert(bb).second) {
@@ -1480,13 +1486,15 @@ private:
         break;
       bool exiting = br->isConditional() &&
                      l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1));
-      // Past the header, a branch out to a block ending in unreachable (a
-      // sanitizer trap, __builtin_unreachable, a call to exit) is a check in
-      // the body, not a loop test: following it would walk the body before
-      // the cut.
-      if (exiting && frontier &&
-          isa<UnreachableInst>(br->getSuccessor(l->contains(br->getSuccessor(0)))->getTerminator()))
-        break;
+      // Extend only tests sharing the header's exit block. A distinct exit
+      // can start a body check, break or allocation-failure loop. Crossing
+      // it would execute body effects and checks before the cut.
+      if (exiting) {
+        BasicBlock *outside = br->getSuccessor(l->contains(br->getSuccessor(0)));
+        if (exit && (outside != exit || isa<UnreachableInst>(outside->getTerminator())))
+          break;
+        exit = outside;
+      }
       if ((!exiting && br->isConditional()) || (!frontier && !exiting))
         break;
       BasicBlock *next = br->getSuccessor(exiting && !l->contains(br->getSuccessor(0)) ? 1 : 0);
@@ -2443,12 +2451,14 @@ private:
     }
     for (const Value *v : writes.pointerRoots) {
       bool invariant = false;
-      // A load in the loop can still read an invariant pointer slot. Read
+      // A load in the loop, or in a callee (from a global slot only, see
+      // analysis/writes.cpp), can still read an invariant pointer slot. Read
       // it on a copy, then prove below that the complete havoc plan keeps
       // its pointer value unchanged. Do not bind the speculative value in the
       // encoder: the real iteration must still perform its load and checks.
       if (auto *load = dyn_cast<LoadInst>(v);
-          load && l->contains(load) && load->getType()->isPointerTy() &&
+          load && (l->contains(load) || load->getFunction() != header->getParent()) &&
+          load->getType()->isPointerTy() &&
           load->isSimple() && load->getType()->getPointerAddressSpace() == 0 &&
           load->getPointerAddressSpace() == 0) {
         const Value *slot = load->getPointerOperand();
@@ -3265,7 +3275,7 @@ private:
       }
       Term c = enc.value(br->getCondition());
       Term taken[2] = {t.land(guard, c), t.land(guard, t.lnot(c))};
-      if (opts.witness)
+      if (opts.witness && !t.constant(c))
         if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
             if (site->takenTextId[i] && !t.isFalse(taken[i]))
