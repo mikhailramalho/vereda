@@ -47,15 +47,15 @@ on:
       filter:
         description: Python regular expression; only the tasks whose path under c/ it matches (e.g. ^loops/)
         default: ''
-      # Pinned so that runs compared with one another use the same tasks and
-      # verdicts: sv-benchmarks main as of 4 Dec 2026, past svcomp27-rc.1,
-      # with fixes to tasks Vereda answered wrongly (hacl-star, verifythis
-      # calloc bounds, aws-c-common) and the memtrack verdicts of the
-      # coreutils tasks. Bump it deliberately, in a change of its own, so
-      # that the first run after a bump shows what it changed.
+      # sv-benchmarks' main by default, to pick up its fixes to tasks as they
+      # land; plan resolves it to one commit, which every shard fetches and
+      # the summary names. A run compared with an earlier one on another
+      # commit lists the tasks whose expected verdict changed apart from those
+      # Vereda gained or lost (ci.py compare); give a commit to repeat a run
+      # on the same tasks.
       svbenchmarks:
         description: sv-benchmarks branch, tag or commit
-        default: 033f2a20c9384f79225e98d060a7b3719d5a66e7
+        default: main
       compare:
         description: ID or URL of an earlier run of this workflow to compare with
         default: ''
