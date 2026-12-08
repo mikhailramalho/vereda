@@ -4,8 +4,8 @@
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // This __VERIFIER_assert does not stop the run, so the analysis's x below
-// 3, which the loop keeps (x == 100 cannot hold there), is wrong where the loop is entered. The check on
-// the entry arrival drops it; trusted, it would prove the program.
+// 3, which the loop keeps, is wrong where the loop is entered. The entry
+// check drops it. Passing the global address hides its value from intervals.
 extern unsigned __VERIFIER_nondet_uint(void);
 static int initial;
 extern void __VERIFIER_error(void);
@@ -24,4 +24,5 @@ static void run(int input) {
 }
 
 static void caller(void) { run(initial); }
-int main(void) { initial = 7; caller(); }
+static void set_initial(int *p) { *p = 7; }
+int main(void) { set_initial(&initial); caller(); }

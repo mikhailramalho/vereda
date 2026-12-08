@@ -2,10 +2,12 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PatternMatch.h>
+#include <memory>
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -47,9 +49,78 @@ ConstantRange widen(const ConstantRange &old, const ConstantRange &now, const Th
   return ConstantRange::getNonEmpty(lo, hi + 1);
 }
 
+// One input and one last result per function. Growing inputs are joined,
+// then widened; summaries cover every call site that has reached the function.
+struct FunctionState {
+  Env input, returned;
+  std::vector<Candidate> candidates;
+  Thresholds thresholds;
+  unsigned growths = 0;
+  bool ready = false;
+};
+
+class Program {
+public:
+  explicit Program(const Module &module) {
+    // Only whole scalar cells whose addresses never escape are tracked.
+    // Unsupported uses leave a cell permanently unknown.
+    for (const GlobalVariable &g : module.globals()) {
+      if (!g.getValueType()->isIntegerTy())
+        continue;
+      bool scalar = true;
+      for (const User *u : g.users()) {
+        if (auto *load = dyn_cast<LoadInst>(u)) {
+          scalar &= load->getPointerOperand() == &g && load->getType() == g.getValueType() &&
+                    load->isSimple();
+        } else if (auto *store = dyn_cast<StoreInst>(u)) {
+          scalar &= store->getPointerOperand() == &g &&
+                    store->getValueOperand()->getType() == g.getValueType() && store->isSimple();
+        } else {
+          scalar = false;
+        }
+      }
+      if (scalar)
+        globals.push_back(&g);
+    }
+  }
+
+  const FunctionState &analyse(const Function &f, Env seed);
+
+  SmallPtrSet<const Function *, 16> active;
+  bool recursive = false;
+  SmallVector<const GlobalVariable *, 4> globals;
+  DenseMap<const Function *, std::unique_ptr<FunctionState>> functions;
+};
+
+Thresholds thresholds(const Function &f) {
+  Thresholds thresholds;
+  for (const BasicBlock *b : ReversePostOrderTraversal<const Function *>(&f))
+    for (const Instruction &i : *b) {
+      SmallVector<const APInt *, 4> cs;
+      if (auto *cmp = dyn_cast<ICmpInst>(&i))
+        for (const Value *v : cmp->operands())
+          if (auto *c = dyn_cast<ConstantInt>(v))
+            cs.push_back(&c->getValue());
+      if (auto *sw = dyn_cast<SwitchInst>(&i))
+        for (auto c : sw->cases())
+          cs.push_back(&c.getCaseValue()->getValue());
+      for (const APInt *c : cs)
+        for (APInt t : {*c - 1, *c, *c + 1})
+          thresholds[c->getBitWidth()].push_back(t);
+    }
+  for (auto &[w, ts] : thresholds) {
+    sort(ts, [](const APInt &a, const APInt &b) { return a.slt(b); });
+    ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
+  }
+  return thresholds;
+}
+
 class Intervals {
 public:
-  explicit Intervals(const Function &f) : entry(&f.getEntryBlock()) {
+  explicit Intervals(const Function &f, Env seed, Program &program,
+                     const Thresholds &thresholds)
+      : program(program), entry(&f.getEntryBlock()), thresholds(thresholds),
+        globals(program.globals), initial(std::move(seed)) {
     for (const BasicBlock *b : ReversePostOrderTraversal<const Function *>(&f)) {
       position[b] = order.size();
       order.push_back(b);
@@ -60,52 +131,6 @@ public:
       for (const BasicBlock *p : predecessors(b))
         if (auto it = position.find(p); it != position.end() && it->second >= position[b])
           headers.insert(b);
-    for (const BasicBlock *b : order)
-      for (const Instruction &i : *b) {
-        SmallVector<const APInt *, 4> cs;
-        if (auto *cmp = dyn_cast<ICmpInst>(&i))
-          for (const Value *v : cmp->operands())
-            if (auto *c = dyn_cast<ConstantInt>(v))
-              cs.push_back(&c->getValue());
-        if (auto *sw = dyn_cast<SwitchInst>(&i))
-          for (auto c : sw->cases())
-            cs.push_back(&c.getCaseValue()->getValue());
-        for (const APInt *c : cs)
-          for (APInt t : {*c - 1, *c, *c + 1})
-            thresholds[c->getBitWidth()].push_back(t);
-      }
-    for (auto &[w, ts] : thresholds) {
-      sort(ts, [](const APInt &a, const APInt &b) { return a.slt(b); });
-      ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
-    }
-    // Only whole scalar cells whose addresses never escape are tracked.
-    // Unsupported uses leave a cell permanently unknown.
-    for (const GlobalVariable &g : f.getParent()->globals()) {
-      if (!g.getValueType()->isIntegerTy())
-        continue;
-      bool used = false, scalar = true;
-      for (const User *u : g.users()) {
-        if (auto *load = dyn_cast<LoadInst>(u)) {
-          scalar &= load->getPointerOperand() == &g && load->getType() == g.getValueType() &&
-                    load->isSimple();
-          used |= load->getFunction() == &f;
-        } else if (auto *store = dyn_cast<StoreInst>(u)) {
-          scalar &= store->getPointerOperand() == &g &&
-                    store->getValueOperand()->getType() == g.getValueType() && store->isSimple();
-          used |= store->getFunction() == &f;
-        } else {
-          scalar = false;
-        }
-      }
-      if (used && scalar)
-        globals.push_back(&g);
-    }
-    for (const GlobalVariable *g : globals)
-      initial.try_emplace(g, ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()));
-    if (f.getName() == "main")
-      for (const GlobalVariable *g : globals)
-        if (auto *c = dyn_cast_or_null<ConstantInt>(g->hasInitializer() ? g->getInitializer() : nullptr))
-          initial.insert_or_assign(g, ConstantRange(c->getValue()));
     while (pass(true))
       ;
     // Two descending passes recover bounds the widening lost, such as a
@@ -132,13 +157,36 @@ public:
     return out;
   }
 
+  // Return blocks join both cells and an integer result. A function key
+  // names the result only in this temporary return environment.
+  Env returns() const {
+    Env joined;
+    bool first = true;
+    for (const BasicBlock *b : order)
+      if (auto *ret = dyn_cast<ReturnInst>(b->getTerminator()))
+        if (auto it = out.find(b); it != out.end()) {
+          Env state;
+          for (const GlobalVariable *g : globals)
+            state.insert_or_assign(g, get(it->second, g));
+          if (const Value *v = ret->getReturnValue(); v && v->getType()->isIntegerTy())
+            state.insert_or_assign(entry->getParent(), get(it->second, v));
+          for (auto &[v, r] : state) {
+            auto old = joined.find(v);
+            joined.insert_or_assign(v, first ? r : old->second.unionWith(r));
+          }
+          first = false;
+        }
+    return joined;
+  }
+
 private:
+  Program &program;
   const BasicBlock *entry;
   std::vector<const BasicBlock *> order;
   DenseMap<const BasicBlock *, unsigned> position;
   DenseSet<const BasicBlock *> headers;
-  Thresholds thresholds;
-  SmallVector<const GlobalVariable *, 4> globals;
+  const Thresholds &thresholds;
+  const SmallVector<const GlobalVariable *, 4> &globals;
   Env initial;
   // Each integer instruction's range as last computed, phis included.
   DenseMap<const Value *, ConstantRange> values;
@@ -290,6 +338,8 @@ private:
   bool pass(bool ascending) {
     bool changed = false;
     for (const BasicBlock *b : order) {
+      if (program.recursive)
+        return false;
       bool header = headers.contains(b);
       SmallVector<std::pair<const BasicBlock *, Env>, 2> edges;
       SmallPtrSet<const BasicBlock *, 4> seen;
@@ -344,22 +394,49 @@ private:
           if (auto *g = dyn_cast<GlobalVariable>(store->getPointerOperand());
               g && is_contained(globals, g))
             e.insert_or_assign(g, get(e, store->getValueOperand()));
-        // Scalar cells do not escape, but a call can still name a global.
-        if (auto *call = dyn_cast<CallBase>(&i); call && call->mayWriteToMemory() &&
-                                                   !call->onlyAccessesArgMemory()) {
+        bool followed = false;
+        if (auto *call = dyn_cast<CallBase>(&i)) {
+          // This activation computes a fresh result, even if an earlier
+          // iteration narrowed the same call instruction on a branch.
+          e.erase(&i);
           const Function *callee = call->getCalledFunction();
-          bool builtin = callee && callee->isDeclaration() &&
-                         (callee->getName().starts_with("__VERIFIER_nondet_") ||
-                          callee->getName() == "__VERIFIER_assume" ||
-                          callee->getName() == "__VERIFIER_assert");
-          if (!builtin)
+          if (callee && !callee->isDeclaration() && !program.active.contains(callee)) {
+            Env seed;
             for (const GlobalVariable *g : globals)
-              e.insert_or_assign(g, ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()));
+              seed.insert_or_assign(g, get(e, g));
+            for (const Argument &arg : callee->args())
+              if (arg.getType()->isIntegerTy())
+                seed.insert_or_assign(&arg, get(e, call->getArgOperand(arg.getArgNo())));
+            const Env &returned = program.analyse(*callee, std::move(seed)).returned;
+            if (program.recursive)
+              return false;
+            for (const GlobalVariable *g : globals) {
+              auto r = returned.find(g);
+              e.insert_or_assign(g, r == returned.end()
+                  ? ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()) : r->second);
+            }
+            if (i.getType()->isIntegerTy()) {
+              auto r = returned.find(callee);
+              changed |= set(&i, r == returned.end()
+                  ? ConstantRange::getFull(i.getType()->getIntegerBitWidth()) : r->second);
+            }
+            followed = true;
+          } else {
+            if (callee && program.active.contains(callee))
+              program.recursive = true;
+            bool builtin = callee && callee->isDeclaration() &&
+                (callee->getName().starts_with("__VERIFIER_nondet_") ||
+                 callee->getName() == "__VERIFIER_assume" ||
+                 callee->getName() == "__VERIFIER_assert");
+            if (!builtin && call->mayWriteToMemory() && !call->onlyAccessesArgMemory())
+              for (const GlobalVariable *g : globals)
+                e.insert_or_assign(g, ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()));
+          }
         }
         // A new load must not reuse a previous iteration's path constraint.
         if (isa<LoadInst>(i))
           e.erase(&i);
-        if (i.getType()->isIntegerTy())
+        if (i.getType()->isIntegerTy() && !followed)
           changed |= set(&i, transfer(e, i));
         // Past an assume or an assert, its condition holds.
         if (auto *call = dyn_cast<CallInst>(&i); call && call->arg_size() == 1) {
@@ -399,12 +476,67 @@ private:
   }
 };
 
+const FunctionState &Program::analyse(const Function &f, Env seed) {
+  for (const GlobalVariable *g : globals)
+    seed.try_emplace(g, ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()));
+  for (const Argument &arg : f.args())
+    if (arg.getType()->isIntegerTy())
+      seed.try_emplace(&arg, ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
+  auto &slot = functions[&f];
+  if (!slot) {
+    slot = std::make_unique<FunctionState>();
+    slot->thresholds = thresholds(f);
+  }
+  FunctionState &state = *slot;
+  if (state.ready && all_of(seed, [&](const auto &item) {
+        return state.input.find(item.first)->second.contains(item.second);
+      }))
+    return state;
+  if (!state.ready) {
+    state.input = std::move(seed);
+  } else {
+    // Two joins keep nearby entry constants precise. Subsequent growth uses
+    // the same finite threshold widening as headers, so inputs converge.
+    bool widening = state.growths == 2;
+    if (!widening)
+      ++state.growths;
+    for (const auto &[v, r] : seed) {
+      auto old = state.input.find(v);
+      ConstantRange joined = old->second.unionWith(r);
+      old->second = widening ? widen(old->second, joined, state.thresholds) : joined;
+    }
+  }
+  active.insert(&f);
+  Intervals run(f, state.input, *this, state.thresholds);
+  active.erase(&f);
+  state.returned = run.returns();
+  state.candidates = run.results();
+  state.ready = true;
+  return state;
+}
+
 } // namespace
 
 std::vector<Candidate> intervalCandidates(const Function &f) {
   if (f.isDeclaration())
     return {};
-  return Intervals(f).results();
+  Program program(*f.getParent());
+  Env seed;
+  for (const GlobalVariable *g : program.globals)
+    if (g->hasInitializer())
+      if (auto *c = dyn_cast<ConstantInt>(g->getInitializer()))
+        seed.try_emplace(g, ConstantRange(c->getValue()));
+  program.analyse(f, std::move(seed));
+  // An active recursive call leaves only partial summaries. None of their
+  // interval candidates are used; recurrence candidates remain independent.
+  if (program.recursive)
+    return {};
+  std::vector<Candidate> out;
+  // Module order, not the map's pointer order, keeps the output deterministic.
+  for (const Function &g : *f.getParent())
+    if (auto it = program.functions.find(&g); it != program.functions.end())
+      append_range(out, it->second->candidates);
+  return out;
 }
 
 } // namespace vereda::analysis
