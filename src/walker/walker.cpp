@@ -1727,6 +1727,19 @@ private:
               c->paramHasAttr(arg, Attribute::Preallocated))
             throw Unsupported("k-induction with an implicit argument allocation");
       }
+      // These helpers only check their arguments and the current memory state.
+      // Allocation, release and lifetime changes remain rejected by this audit,
+      // so object sizes and liveness stay fixed across the arbitrary pre-state.
+      // Mutable bytes and pointer values are covered by anyIteration's havoc.
+      // Keep this list explicit: a new helper needs its effects reviewed here.
+      if (callee->isDeclaration() &&
+          (n == "__vereda_check_deref" || n == "__vereda_check_nonnull" ||
+           n == "__vereda_check_access" || n == "__vereda_check_alignment" ||
+           n == "__vereda_check_same_object" || n == "__vereda_check_call" ||
+           n == "__vereda_check_divisor" || n == "__vereda_check_count_zero" ||
+           n == "__vereda_check_memory_extent" || n == "__vereda_check_float_cast_overflow" ||
+           n == "__vereda_check_free"))
+        continue;
       if ((n == "reach_error" && opts.property == Property::UnreachCall) ||
           (callee->isDeclaration() &&
            (n == "reach_error" || n == "__VERIFIER_assert" || n == "__VERIFIER_error" ||
