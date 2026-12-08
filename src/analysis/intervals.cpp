@@ -4,6 +4,7 @@
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
 #include <llvm/IR/PatternMatch.h>
 
 using namespace llvm;
@@ -77,6 +78,34 @@ public:
       sort(ts, [](const APInt &a, const APInt &b) { return a.slt(b); });
       ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
     }
+    // Only whole scalar cells whose addresses never escape are tracked.
+    // Unsupported uses leave a cell permanently unknown.
+    for (const GlobalVariable &g : f.getParent()->globals()) {
+      if (!g.getValueType()->isIntegerTy())
+        continue;
+      bool used = false, scalar = true;
+      for (const User *u : g.users()) {
+        if (auto *load = dyn_cast<LoadInst>(u)) {
+          scalar &= load->getPointerOperand() == &g && load->getType() == g.getValueType() &&
+                    load->isSimple();
+          used |= load->getFunction() == &f;
+        } else if (auto *store = dyn_cast<StoreInst>(u)) {
+          scalar &= store->getPointerOperand() == &g &&
+                    store->getValueOperand()->getType() == g.getValueType() && store->isSimple();
+          used |= store->getFunction() == &f;
+        } else {
+          scalar = false;
+        }
+      }
+      if (used && scalar)
+        globals.push_back(&g);
+    }
+    for (const GlobalVariable *g : globals)
+      initial.try_emplace(g, ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()));
+    if (f.getName() == "main")
+      for (const GlobalVariable *g : globals)
+        if (auto *c = dyn_cast_or_null<ConstantInt>(g->hasInitializer() ? g->getInitializer() : nullptr))
+          initial.insert_or_assign(g, ConstantRange(c->getValue()));
     while (pass(true))
       ;
     // Two descending passes recover bounds the widening lost, such as a
@@ -90,6 +119,11 @@ public:
     for (const BasicBlock *b : order) {
       if (!headers.contains(b))
         continue;
+      if (auto state = in.find(b); state != in.end())
+        for (const GlobalVariable *g : globals)
+          if (auto it = state->second.find(g); it != state->second.end() &&
+              !it->second.isFullSet() && !it->second.isEmptySet())
+            out.push_back({b, {{g, APInt(it->second.getBitWidth(), 1)}}, {it->second}});
       for (const PHINode &phi : b->phis())
         if (auto it = values.find(&phi); it != values.end() && !it->second.isFullSet() &&
                                          !it->second.isEmptySet())
@@ -104,6 +138,8 @@ private:
   DenseMap<const BasicBlock *, unsigned> position;
   DenseSet<const BasicBlock *> headers;
   Thresholds thresholds;
+  SmallVector<const GlobalVariable *, 4> globals;
+  Env initial;
   // Each integer instruction's range as last computed, phis included.
   DenseMap<const Value *, ConstantRange> values;
   // Where a block starts and ends; a block without one is not reached.
@@ -116,7 +152,8 @@ private:
       return it->second;
     if (auto it = values.find(v); it != values.end())
       return it->second;
-    return ConstantRange::getFull(v->getType()->getIntegerBitWidth());
+    Type *type = isa<GlobalVariable>(v) ? cast<GlobalVariable>(v)->getValueType() : v->getType();
+    return ConstantRange::getFull(type->getIntegerBitWidth());
   }
 
   static bool tracked(const Value *v) {
@@ -164,7 +201,8 @@ private:
     const Instruction *term = p->getTerminator();
     if (auto *br = dyn_cast<BranchInst>(term);
         br && br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1))
-      return assume(e, br->getCondition(), br->getSuccessor(0) == b);
+      if (!assume(e, br->getCondition(), br->getSuccessor(0) == b))
+        return false;
     if (auto *sw = dyn_cast<SwitchInst>(term); sw && sw->getDefaultDest() != b) {
       const Value *v = sw->getCondition();
       ConstantRange cases = ConstantRange::getEmpty(v->getType()->getIntegerBitWidth());
@@ -177,12 +215,26 @@ private:
       if (tracked(v))
         e.insert_or_assign(v, r);
     }
+    // A branch's constraint on a load also constrains its cell if nothing
+    // could have written memory since that load. Later blocks then reload
+    // the narrowed range, as a counter's increment does after its exit test.
+    for (const Instruction &i : *p)
+      if (auto *load = dyn_cast<LoadInst>(&i))
+        if (auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+            g && is_contained(globals, g) &&
+            none_of(make_range(std::next(load->getIterator()), p->end()),
+                    [](const Instruction &after) { return after.mayWriteToMemory(); }))
+          e.insert_or_assign(g, get(e, g).intersectWith(get(e, load)));
     return true;
   }
 
   ConstantRange transfer(const Env &e, const Instruction &i) const {
     unsigned w = i.getType()->getIntegerBitWidth();
     auto integer = [](const Value *v) { return v->getType()->isIntegerTy(); };
+    if (auto *load = dyn_cast<LoadInst>(&i))
+      if (auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+          g && is_contained(globals, g))
+        return get(e, g);
     if (auto *bo = dyn_cast<BinaryOperator>(&i))
       return get(e, bo->getOperand(0)).binaryOp(bo->getOpcode(), get(e, bo->getOperand(1)));
     if (auto *c = dyn_cast<CastInst>(&i); c && integer(c->getOperand(0)))
@@ -253,7 +305,7 @@ private:
         continue;
       }
       // Keep what every edge narrowed, joined.
-      Env e;
+      Env e = b == entry ? initial : Env{};
       if (!edges.empty())
         for (auto &[v, r] : edges[0].second) {
           ConstantRange joined = r;
@@ -265,7 +317,7 @@ private:
             }
             joined = joined.unionWith(other->second);
           }
-          if (!joined.isFullSet())
+          if (!joined.isFullSet() || isa<GlobalVariable>(v))
             e.insert_or_assign(v, joined);
         }
       for (const PHINode &phi : b->phis())
@@ -288,6 +340,25 @@ private:
       }
       bool reached = true;
       for (const Instruction &i : make_range(b->getFirstNonPHIIt(), b->end())) {
+        if (auto *store = dyn_cast<StoreInst>(&i))
+          if (auto *g = dyn_cast<GlobalVariable>(store->getPointerOperand());
+              g && is_contained(globals, g))
+            e.insert_or_assign(g, get(e, store->getValueOperand()));
+        // Scalar cells do not escape, but a call can still name a global.
+        if (auto *call = dyn_cast<CallBase>(&i); call && call->mayWriteToMemory() &&
+                                                   !call->onlyAccessesArgMemory()) {
+          const Function *callee = call->getCalledFunction();
+          bool builtin = callee && callee->isDeclaration() &&
+                         (callee->getName().starts_with("__VERIFIER_nondet_") ||
+                          callee->getName() == "__VERIFIER_assume" ||
+                          callee->getName() == "__VERIFIER_assert");
+          if (!builtin)
+            for (const GlobalVariable *g : globals)
+              e.insert_or_assign(g, ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()));
+        }
+        // A new load must not reuse a previous iteration's path constraint.
+        if (isa<LoadInst>(i))
+          e.erase(&i);
         if (i.getType()->isIntegerTy())
           changed |= set(&i, transfer(e, i));
         // Past an assume or an assert, its condition holds.
