@@ -1466,10 +1466,11 @@ private:
   // Extend an exiting header through a linear chain of further exiting
   // tests. Unconditional blocks between tests are included only when another
   // exiting test follows them. Stop before cycles, inner loops, branches
-  // with two in-loop successors or into unreachable. No back edge or continuation is executed
-  // at the bound. Pure tests retain their existing solver-query schedule.
+  // with two in-loop successors, different exits or exits into unreachable.
+  // No back edge or continuation is executed at the bound. Pure tests retain
+  // their existing solver-query schedule.
   static BasicBlock *testedBody(Loop *l) {
-    BasicBlock *bb = l->getHeader(), *frontier = nullptr;
+    BasicBlock *bb = l->getHeader(), *frontier = nullptr, *exit = nullptr;
     SmallPtrSet<BasicBlock *, 8> seen;
     bool effects = false, frontierEffects = false;
     while (seen.insert(bb).second) {
@@ -1480,13 +1481,15 @@ private:
         break;
       bool exiting = br->isConditional() &&
                      l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1));
-      // Past the header, a branch out to a block ending in unreachable (a
-      // sanitizer trap, __builtin_unreachable, a call to exit) is a check in
-      // the body, not a loop test: following it would walk the body before
-      // the cut.
-      if (exiting && frontier &&
-          isa<UnreachableInst>(br->getSuccessor(l->contains(br->getSuccessor(0)))->getTerminator()))
-        break;
+      // Extend only tests sharing the header's exit block. A distinct exit
+      // can start a body check, break or allocation-failure loop. Crossing
+      // it would execute body effects and checks before the cut.
+      if (exiting) {
+        BasicBlock *outside = br->getSuccessor(l->contains(br->getSuccessor(0)));
+        if (exit && (outside != exit || isa<UnreachableInst>(outside->getTerminator())))
+          break;
+        exit = outside;
+      }
       if ((!exiting && br->isConditional()) || (!frontier && !exiting))
         break;
       BasicBlock *next = br->getSuccessor(exiting && !l->contains(br->getSuccessor(0)) ? 1 : 0);
