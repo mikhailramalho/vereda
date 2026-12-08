@@ -112,19 +112,19 @@ struct Writes {
                                      !l.contains(a)))
           result.objects.insert(o);
         else if (!a) {
+          // A pointer loaded from a global slot names the same slot in
+          // every frame. The walker reads it at the loop's start and
+          // refuses unless the havoc plan leaves the slot unwritten. Direct
+          // stores and callee stores use the same pointer-root policy.
+          if (auto *load = dyn_cast<LoadInst>(o);
+              load && isa<GlobalVariable>(load->getPointerOperand())) {
+            result.pointerRoots.insert(o);
+            continue;
+          }
           if (inCallee) {
             if (auto *arg = dyn_cast<Argument>(o)) {
               result.usesMappedRoots = true;
               formals.insert(arg);
-              continue;
-            }
-            // A pointer loaded from a global slot names the same slot in
-            // every frame. The walker reads it at the loop's start and
-            // refuses unless the havoc plan leaves the slot unwritten, as for
-            // such a load in the loop's own body.
-            if (auto *load = dyn_cast<LoadInst>(o);
-                load && isa<GlobalVariable>(load->getPointerOperand())) {
-              result.pointerRoots.insert(o);
               continue;
             }
             rejectExtended("a loop transition writing through a foreign callee pointer");
