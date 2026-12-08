@@ -914,7 +914,12 @@ private:
             continue;
           }
           if (auto *c = dyn_cast<CallBase>(u)) {
-            if (marksOnly(c))
+            // The dereference helper checks metadata and cannot put pointers
+            // into the object. Direct stores retain this call even when IR
+            // preparation folds their global pointer slot to its initializer.
+            if (marksOnly(c) || (c->getCalledFunction() &&
+                                 c->getCalledFunction()->isDeclaration() &&
+                                 c->getCalledFunction()->getName() == "__vereda_check_deref"))
               continue;
             bool isCopy = false;
             if (isMemoryCopyOrSet(c, isCopy)) {
@@ -2555,7 +2560,9 @@ private:
     }
     for (const Value *v : writes.pointerRoots) {
       bool invariant = false;
-      // A load in the loop, or in a callee (from a global slot only, see
+      // A load before the loop keeps its bound SSA value, even if its slot
+      // changed between that load and the header. A load in the loop, or
+      // in a callee (from a global slot only, see
       // analysis/writes.cpp), can still read an invariant pointer slot. Read
       // it on a copy, then prove below that the complete havoc plan keeps
       // its pointer value unchanged. Do not bind the speculative value in the
