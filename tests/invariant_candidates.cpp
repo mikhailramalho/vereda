@@ -189,4 +189,37 @@ exit:
 )");
   assert(described(recurrenceCandidates(*recurrences->getFunction("main"))) ==
          (Strings{"2*%i + -1*%j in [-5,-4)", "3*%i + -1*%k + %n in [0,1)"}));
+  // Discover the loop through callers, once even with two call sites.
+  // An unreachable loop is not a source of candidates.
+  flag->getFunction("main")->setName("count");
+  std::string called;
+  raw_string_ostream os(called);
+  flag->print(os, nullptr);
+  os << R"(
+define i32 @caller() {
+  %a = call i32 @count()
+  %b = call i32 @count()
+  ret i32 %b
+}
+define i32 @start() {
+  %a = call i32 @caller()
+  ret i32 %a
+}
+define i32 @unreachable() {
+entry:
+  br label %head
+head:
+  %x = phi i32 [0, %entry], [0, %head]
+  %choice = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %choice, 0
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %x
+}
+)";
+  auto reachable = parse(called.substr(called.find("define")));
+  auto cs = reachableCandidates(*reachable->getFunction("start"));
+  assert(described(cs) == Strings{"%s in [0,1)"});
+  assert(cs.front().header->getParent() == reachable->getFunction("count"));
+
 }

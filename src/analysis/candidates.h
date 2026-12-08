@@ -51,4 +51,8 @@ struct Candidate {
   }
 };
 
+// Propose candidates in the entry function and its reachable direct callees.
+// The walker separately audits whether their loop shape admits induction.
+std::vector<Candidate> reachableCandidates(llvm::Function &entry);
+
 } // namespace vereda::analysis

@@ -1,8 +1,8 @@
 // A resumed step has the same check formula as a fresh step at that bound,
-// for a loop in the entry function and for one in a callee, with and
-// without loop-header candidates (analysis/candidates.h), and a candidate's
-// check fails where the candidate is wrong: on the entry arrival, or one
-// iteration after a havoc that satisfies all of them.
+// for a loop in the entry function or a callee, with and without loop-header
+// candidates (analysis/candidates.h). A
+// candidate's check fails where the candidate is wrong: on the entry arrival,
+// or one iteration after a havoc that satisfies all of them.
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
@@ -14,8 +14,8 @@
 
 using namespace vereda;
 
-// A candidate on the loop header: value lies in [lo,hi); x is the phi and g
-// the global.
+// A candidate on the loop header: value lies in [lo,hi); x is the phi
+// and g the global.
 struct Claim {
   const char *value;
   unsigned lo, hi;
@@ -82,8 +82,8 @@ entry:
   checks::Checks checks;
   walker::Trace trace;
   auto &entry = *module->getFunction("main");
-  auto &looping = *module->getFunction(callee ? "count" : "main");
-  const llvm::BasicBlock *header = &*std::next(looping.begin());
+  auto &loopFunction = *module->getFunction(callee ? "count" : "main");
+  const llvm::BasicBlock *header = &*std::next(loopFunction.begin());
   walker::Candidates candidates;
   for (const Claim &c : claims) {
     const llvm::Value *v = *c.value == 'g' ? module->getNamedGlobal("g")
@@ -129,15 +129,15 @@ entry:
 }
 
 int main() {
-  for (bool safe : {true, false}) {
-    compare(safe, true, {});
-    // x stays in {0,1} for the safe machine, and g holds the last x; the
-    // false machine counts x up. Each check rests on the other candidates
-    // assumed at the havoc: there g in [0,2) follows from x in [0,2), and x
-    // in [0,2) from x in [0,1), even for the false machine.
-    compare(safe, false, {});
-    compare(safe, false, {{"x", 0, 2, !safe}, {"g", 0, 2, false}});
-    compare(safe, false, {{"x", 0, 2, false}, {"x", 0, 1, true}});
-    compare(safe, false, {{"x", 1, 2, true}});
-  }
+  // x stays in {0,1} for the safe machine, and g holds the last x; the
+  // false machine counts x up. Each check rests on the other candidates
+  // assumed at the havoc: there g in [0,2) follows from x in [0,2), and x in
+  // [0,2) from x in [0,1), even for the false machine.
+  for (bool callee : {false, true})
+    for (bool safe : {true, false}) {
+      compare(safe, callee, {});
+      compare(safe, callee, {{"x", 0, 2, !safe}, {"g", 0, 2, false}});
+      compare(safe, callee, {{"x", 0, 2, false}, {"x", 0, 1, true}});
+      compare(safe, callee, {{"x", 1, 2, true}});
+    }
 }
