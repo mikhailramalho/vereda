@@ -850,6 +850,11 @@ private:
   // its address is not exposed and does not escape, any global initialiser has
   // no pointer type, and every write reachable through getelementptrs from it
   // stores a non-pointer value, is a memset, or copies from another such object.
+  // Phis and selects are followed like getelementptrs: a pointer derived from
+  // v may reach v's bytes only through them, and their other operands, which
+  // point elsewhere, do not matter here. clang turns max(a, b) over two
+  // globals into a phi of their addresses feeding one load (SV-COMP's
+  // hardness tasks), which must not make either global look like a pointer.
   bool holdsNoPointers(const Value *root, const Value *assumeOk = nullptr) {
     if (auto it = noPointers.find(root); it != noPointers.end())
       return it->second;
@@ -889,9 +894,9 @@ private:
         for (const User *u : p->users()) {
           if (isa<ICmpInst>(u) || isa<LoadInst>(u))
             continue;
-          if (auto *g = dyn_cast<GEPOperator>(u)) {
-            if (seen.insert(g).second)
-              work.push_back(g);
+          if (isa<GEPOperator, PHINode, SelectInst>(u)) {
+            if (seen.insert(u).second)
+              work.push_back(u);
             continue;
           }
           if (auto *s = dyn_cast<StoreInst>(u)) {
@@ -2345,12 +2350,14 @@ private:
     }
     for (const Value *v : writes.pointerRoots) {
       bool invariant = false;
-      // A load in the loop can still read an invariant pointer slot. Read
+      // A load in the loop, or in a callee (from a global slot only, see
+      // analysis/writes.cpp), can still read an invariant pointer slot. Read
       // it on a copy, then prove below that the complete havoc plan keeps
       // its pointer value unchanged. Do not bind the speculative value in the
       // encoder: the real iteration must still perform its load and checks.
       if (auto *load = dyn_cast<LoadInst>(v);
-          load && l->contains(load) && load->getType()->isPointerTy() &&
+          load && (l->contains(load) || load->getFunction() != header->getParent()) &&
+          load->getType()->isPointerTy() &&
           load->isSimple() && load->getType()->getPointerAddressSpace() == 0 &&
           load->getPointerAddressSpace() == 0) {
         const Value *slot = load->getPointerOperand();

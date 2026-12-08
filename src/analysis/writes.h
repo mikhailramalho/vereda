@@ -30,7 +30,8 @@ struct LoopWrites {
 // known objects only, retain the existing local/allocation/lifetime and
 // readonly-call handling. Unplaced roots require runtime validation and
 // reject allocation/lifetime effects and recursion. Callee formals map through
-// every direct call site; foreign instruction roots remain unsupported.
+// every direct call site; other foreign instruction roots than a
+// load from a global slot remain unsupported.
 // Unknown writes always reject. Copies are not scalar-only and may reset
 // initialization, as can copied load/argument results.
 LoopWrites loopWrites(const llvm::Loop &l);
