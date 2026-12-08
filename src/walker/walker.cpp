@@ -120,7 +120,8 @@ struct Frame {
   SmallVector<Return, 2> returns;
   // The iteration being walked of each loop being unrolled.
   DenseMap<const Loop *, unsigned> iteration;
-  DenseMap<const Loop *, bool> cutAfterHeader; // whether this header owns its checkpoint
+  // Pending test frontier and whether it owns the checkpoint; survives calls.
+  DenseMap<const Loop *, std::pair<BasicBlock *, bool>> cutAfterTests;
 };
 
 // A conversion of a scanf format (C17 7.21.6.2), as glibc reads it: S and
@@ -1211,39 +1212,39 @@ private:
   // reverse post-order with each inner loop collapsed to its header.
   // With after, finish the region following an already-walked inner loop.
   void region(Frame &frame, FunctionInfo &fi, Loop *l, BasicBlock *after = nullptr) {
-    if (l && after == l->getHeader()) {
-      auto cut = frame.cutAfterHeader.find(l);
-      if (cut != frame.cutAfterHeader.end()) {
-        bool ownsCheckpoint = cut->second;
-        frame.cutAfterHeader.erase(cut);
-        frame.iteration.erase(l);
-        auto in = frame.arrivals.find(testedBody(l));
-        if (in != frame.arrivals.end()) {
-          Term reached = anyGuard(in->second);
-          if (!t.isFalse(reached)) {
-            unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
-            boundUnwinding(fi, l);
-          }
-          frame.arrivals.erase(in);
+    auto cutAtBody = [&](BasicBlock *body) {
+      auto cut = frame.cutAfterTests.find(l);
+      if (cut == frame.cutAfterTests.end() || body != cut->second.first)
+        return false;
+      bool ownsCheckpoint = cut->second.second;
+      frame.cutAfterTests.erase(cut);
+      frame.iteration.erase(l);
+      auto in = frame.arrivals.find(body);
+      if (in != frame.arrivals.end()) {
+        Term reached = anyGuard(in->second);
+        if (!t.isFalse(reached)) {
+          unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
+          boundUnwinding(fi, l);
         }
-        // A header that exits leaves no truncated prefix to resume. Keep
-        // its live effects, but let later loops save their own checkpoint.
-        // An earlier/outer stop belongs to somebody else and must remain;
-        // a callee cut during this header still needs this prefix too. Any
-        // open unwind claim conservatively keeps it without another query.
-        // Retiring the encoder checkpoint rebases active recursive marks
-        // while preserving the undo history needed by their callers.
-        if (ownsCheckpoint && enc.canDiscardCheckpoint() &&
-            none_of(checks, [&](const checks::Check &check) {
-              return check.isUnwinding() && !t.isFalse(check.violated);
-            })) {
-          util::info() << "Retiring completed loop checkpoint\n";
-          enc.discardCheckpoint();
-          stopped.reset();
-        }
-        return;
+        frame.arrivals.erase(in);
       }
-    }
+      // A header that exits leaves no truncated prefix to resume. Keep
+      // its live effects, but let later loops save their own checkpoint.
+      // An earlier/outer stop belongs to somebody else and must remain;
+      // a callee cut during this header still needs this prefix too. Any
+      // open unwind claim conservatively keeps it without another query.
+      // Retiring the encoder checkpoint rebases active recursive marks
+      // while preserving the undo history needed by their callers.
+      if (ownsCheckpoint && enc.canDiscardCheckpoint() &&
+          none_of(checks, [&](const checks::Check &check) {
+            return check.isUnwinding() && !t.isFalse(check.violated);
+          })) {
+        util::info() << "Retiring completed loop checkpoint\n";
+        enc.discardCheckpoint();
+        stopped.reset();
+      }
+      return true;
+    };
     auto it = fi.regionBlocks.find(l);
     if (it == fi.regionBlocks.end())
       return;
@@ -1253,6 +1254,8 @@ private:
           after = nullptr;
         continue;
       }
+      if (l && cutAtBody(bb))
+        return;
       Loop *inner = fi.li.getLoopFor(bb);
       if (inner == l)
         block(frame, *bb);
@@ -1460,40 +1463,58 @@ private:
         checks[c->second].unwindsAt = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
   }
 
-  // An exiting header with a distinct in-loop successor. The incremental
-  // cut can move to that edge after executing the whole header, including
-  // any body prefix before its exit branch. A self-loop has no separate
-  // continuation to cut without executing the next header again.
+  // Extend an exiting header through a linear chain of further exiting
+  // tests. Unconditional blocks between tests are included only when another
+  // exiting test follows them. Stop before cycles, inner loops, branches
+  // with two in-loop successors or into unreachable. No back edge or continuation is executed
+  // at the bound. Pure tests retain their existing solver-query schedule.
   static BasicBlock *testedBody(Loop *l) {
-    auto *br = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
-    if (!br || l->contains(br->getSuccessor(0)) == l->contains(br->getSuccessor(1)))
-      return nullptr;
-    BasicBlock *body = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 0 : 1);
-    if (body == l->getHeader())
-      return nullptr;
-    // Keep pure header tests on the existing solver-query schedule. Advancing
-    // them can replace an easy SAT unwinding query with a hard UNSAT program
-    // query. Stateful tests need their effects before taking an exit instead.
-    // A check marker adds a property, not a program effect: strcmp's header
-    // must not turn stateful just because pointer checks are on.
-    for (Instruction &inst : *l->getHeader()) {
-      if (isa<PHINode>(inst) || inst.isTerminator())
-        continue;
-      if (auto *call = dyn_cast<CallBase>(&inst)) {
-        Function *callee = call->getCalledFunction();
-        if (marksOnly(call) || isa<DbgInfoIntrinsic>(call) ||
-            (callee && callee->getName().starts_with("__vereda_check_")) ||
-            (callee && (callee->getIntrinsicID() == Intrinsic::assume ||
-                        callee->getIntrinsicID() == Intrinsic::prefetch)))
+    BasicBlock *bb = l->getHeader(), *frontier = nullptr;
+    SmallPtrSet<BasicBlock *, 8> seen;
+    bool effects = false, frontierEffects = false;
+    while (seen.insert(bb).second) {
+      if (any_of(l->getSubLoops(), [&](Loop *sub) { return sub->contains(bb); }))
+        break;
+      auto *br = dyn_cast<BranchInst>(bb->getTerminator());
+      if (!br)
+        break;
+      bool exiting = br->isConditional() &&
+                     l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1));
+      // Past the header, a branch out to a block ending in unreachable (a
+      // sanitizer trap, __builtin_unreachable, a call to exit) is a check in
+      // the body, not a loop test: following it would walk the body before
+      // the cut.
+      if (exiting && frontier &&
+          isa<UnreachableInst>(br->getSuccessor(l->contains(br->getSuccessor(0)))->getTerminator()))
+        break;
+      if ((!exiting && br->isConditional()) || (!frontier && !exiting))
+        break;
+      BasicBlock *next = br->getSuccessor(exiting && !l->contains(br->getSuccessor(0)) ? 1 : 0);
+      if (!l->contains(next) || seen.contains(next))
+        break;
+      for (Instruction &inst : *bb) {
+        if (isa<PHINode>(inst) || inst.isTerminator())
           continue;
+        if (auto *call = dyn_cast<CallBase>(&inst)) {
+          Function *callee = call->getCalledFunction();
+          if (marksOnly(call) || isa<DbgInfoIntrinsic>(call) ||
+              (callee && callee->getName().starts_with("__vereda_check_")) ||
+              (callee && (callee->getIntrinsicID() == Intrinsic::assume ||
+                          callee->getIntrinsicID() == Intrinsic::prefetch)))
+            continue;
+        }
+        effects |= inst.mayHaveSideEffects();
+        for (User *u : inst.users())
+          if (auto *phi = dyn_cast<PHINode>(u); phi && l->contains(phi->getParent()))
+            effects = true;
       }
-      if (inst.mayHaveSideEffects())
-        return body;
-      for (User *u : inst.users())
-        if (auto *phi = dyn_cast<PHINode>(u); phi && l->contains(phi->getParent()))
-          return body;
+      if (exiting) {
+        frontier = next;
+        frontierEffects = effects;
+      }
+      bb = next;
     }
-    return nullptr;
+    return frontierEffects ? frontier : nullptr;
   }
 
   // This recurrent-state proof admits only a closed, total integer
@@ -1847,18 +1868,18 @@ private:
         if (unwind && i >= unwind) {
           if (iterateRest(frame, fi, l, i))
             return;
-          if (incremental && testedBody(l)) {
+          if (BasicBlock *body = incremental ? testedBody(l) : nullptr) {
             // Save the state before the header: a deeper bound replays it
             // from the same memory and bindings. At this bound its exit paths
-            // and effects remain, but region() cuts its in-loop successor.
-            // The marker stays in the frame across a suspended header call.
+            // and effects remain, but region() cuts the test continuation.
+            // The marker stays in the frame across suspended test calls.
             bool checkpointed = canCheckpoint(reached);
             if (checkpointed)
               checkpoint(frame, l, i);
             else if (!stopped && !t.isFalse(reached))
               truncatedInner = true;
             frame.iteration[l] = i;
-            frame.cutAfterHeader[l] = checkpointed;
+            frame.cutAfterTests[l] = {body, checkpointed};
             block(frame, *header);
             if (pendingCall || (stopped && stopped->immediate))
               return;
