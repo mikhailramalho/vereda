@@ -19,12 +19,19 @@ struct LoopWrites {
   // A callee formal was lifted through call-site actuals. Even a union of
   // known objects or private locals must retain the extended policy.
   bool usesMappedRoots = false;
+  // Bodyless printf also havocs external state before its scalar %n stores.
+  bool printfEffects = false;
   // Complete direct store destinations, when no other write can occur.
   llvm::SmallVector<const llvm::StoreInst *, 4> stores;
   bool directStoresOnly = true;
   bool scalarOnly = true;
   bool mayCopyInitialisation = false;
 };
+
+// Recognize the constant, non-positional printf form handled by the walker.
+// Append its %n destinations in format order. Other printf forms stay refused.
+bool printfWrites(const llvm::CallBase &c,
+                  llvm::SmallVectorImpl<const llvm::Value *> &targets);
 
 // Collect the complete write set before selecting the effect policy. With
 // known objects only, retain the existing local/allocation/lifetime and
