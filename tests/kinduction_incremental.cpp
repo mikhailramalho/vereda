@@ -1,5 +1,8 @@
 // A resumed step has the same check formula as a fresh step at that bound,
-// for a loop in the entry function and for one in a callee.
+// for a loop in the entry function and for one in a callee, with and
+// without loop-header candidates (analysis/candidates.h), and a candidate's
+// check fails where the candidate is wrong: on the entry arrival, or one
+// iteration after a havoc that satisfies all of them.
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
@@ -11,7 +14,15 @@
 
 using namespace vereda;
 
-static void compare(bool safe, bool callee) {
+// A candidate on the loop header: value lies in [lo,hi); x is the phi and g
+// the global.
+struct Claim {
+  const char *value;
+  unsigned lo, hi;
+  bool fails; // its check
+};
+
+static void compare(bool safe, bool callee, std::vector<Claim> claims) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diagnostic;
   std::string ir = R"(
@@ -70,11 +81,21 @@ entry:
   encode::Encoder encoder(terms, memory);
   checks::Checks checks;
   walker::Trace trace;
+  auto &entry = *module->getFunction("main");
+  auto &looping = *module->getFunction(callee ? "count" : "main");
+  const llvm::BasicBlock *header = &*std::next(looping.begin());
+  walker::Candidates candidates;
+  for (const Claim &c : claims) {
+    const llvm::Value *v = *c.value == 'g' ? module->getNamedGlobal("g")
+                                           : static_cast<const llvm::Value *>(&header->front());
+    candidates.list.push_back({header, {{v, llvm::APInt(32, 1)}},
+                               {llvm::ConstantRange(llvm::APInt(32, c.lo), llvm::APInt(32, c.hi))}});
+  }
   walker::Options opts;
+  opts.candidates = &candidates;
   opts.induction = 1;
   opts.summarise = false;
   opts.showIterations = false;
-  auto &entry = *module->getFunction("main");
   walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
@@ -84,8 +105,11 @@ entry:
     encode::Encoder freshEncoder(terms, freshMemory);
     checks::Checks freshChecks;
     walker::Trace freshTrace;
-    opts.induction = k;
-    error = walker::walk(entry, opts, freshEncoder, freshMemory, freshChecks, freshTrace);
+    walker::Candidates freshCandidates{candidates.list, {}};
+    walker::Options freshOpts = opts;
+    freshOpts.induction = k;
+    freshOpts.candidates = &freshCandidates;
+    error = walker::walk(entry, freshOpts, freshEncoder, freshMemory, freshChecks, freshTrace);
     assert(!error);
     assert(checks.size() == freshChecks.size());
     for (size_t i = 0; i < checks.size(); ++i) {
@@ -93,14 +117,27 @@ entry:
       auto different = terms.lnot(terms.eq(checks[i].violated, freshChecks[i].violated));
       assert(solver->checkSatAssuming({terms.solverTerm(different)}) == camada::CheckResult::UNSAT);
     }
+    assert(candidates.checks == freshCandidates.checks);
+    for (size_t n = 0; n < claims.size(); ++n) {
+      auto violated = terms.solverTerm(checks[candidates.checks[n]].violated);
+      assert(solver->checkSatAssuming({violated}) ==
+             (claims[n].fails ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
+    }
     // No suffix constraint may silently make that equivalence vacuous.
     assert(terms.constraintsEpoch() == 0);
   }
 }
 
 int main() {
-  for (bool callee : {false, true}) {
-    compare(true, callee);
-    compare(false, callee);
+  for (bool safe : {true, false}) {
+    compare(safe, true, {});
+    // x stays in {0,1} for the safe machine, and g holds the last x; the
+    // false machine counts x up. Each check rests on the other candidates
+    // assumed at the havoc: there g in [0,2) follows from x in [0,2), and x
+    // in [0,2) from x in [0,1), even for the false machine.
+    compare(safe, false, {});
+    compare(safe, false, {{"x", 0, 2, !safe}, {"g", 0, 2, false}});
+    compare(safe, false, {{"x", 0, 2, false}, {"x", 0, 1, true}});
+    compare(safe, false, {{"x", 1, 2, true}});
   }
 }
