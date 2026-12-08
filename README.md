@@ -24,7 +24,8 @@ default checks and unreach-call, one unnested loop in the entry function,
 acyclic calls without loops, and the memory writes `anyIteration` can havoc.
 Allocation and lifetime changes in the loop are unsupported. Other cases keep
 the BMC result, including UNKNOWN when no bound suffices. Explicit unwinding
-bounds, witnesses and SMT dumps cannot be combined with this flag.
+bounds cannot be combined with this flag; a violation witness comes only from
+the base case.
 
 Supported today:
 
@@ -148,7 +149,7 @@ The main verifier flags:
 | `--no-incremental-bmc` | Check one bound: unroll until the next iteration is unreachable, or to `--unwind` |
 | `--show-library-states` | Show Rust standard-library states in counterexamples |
 | `--multi-property` | Check every property instead of stopping at the first violation |
-| `--witness FILE` | Write the first counterexample that reaches `reach_error` as an SV-COMP violation witness (YAML 2.0); `-` is standard output |
+| `--witness FILE` | Write the first counterexample that reaches `reach_error` as an SV-COMP violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness without invariants; `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
 | `--property unreach-call\|no-overflow\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets unreach-call, no-overflow and termination |
 | `--force-malloc-success` | `malloc` never returns null |
