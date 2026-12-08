@@ -427,8 +427,8 @@ struct BMCState {
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
 // step is walked again at the same bound without it, until none fails: each
 // round drops one, so the rounds are at most the candidates.
-static bool inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
-                          bool &unavailable, vereda::walker::Candidates &candidates) {
+static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
+                                    bool &unavailable, vereda::walker::Candidates &candidates) {
   if (unavailable)
     return false;
   if (property != Property::All && property != Property::UnreachCall)
@@ -465,14 +465,38 @@ static bool inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &r
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
             fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
+      vereda::util::Stopwatch walkTime;
       if (Error e = state.walk->advance(k)) {
         unavailable = true;
         info() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
         retained.reset();
         return false;
       }
+      info() << "Inductive step walk time: " << walkTime.elapsed() << " ("
+             << state.checks.size() << " checks, " << state.encoder->symbolCount()
+             << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+      if (dumpSMTOnly || dumpSMTToo) {
+        auto bad = state.terms.boolean(false);
+        for (const auto &check : state.checks)
+          bad = state.terms.lor(bad, check.violated);
+        state.solver->push();
+        state.solver->addConstraint(state.terms.solverTerm(bad));
+        std::string formula;
+        state.solver->dump(formula);
+        state.solver->pop();
+        if (!dump("step-k" + std::to_string(k) + ".smt2",
+                  [&](raw_ostream &os) { os << formula; }))
+          return createStringError(inconvertibleErrorCode(), "cannot write inductive step formula");
+        if (dumpSMTOnly)
+          return false;
+      }
+      info() << "Solving inductive step k = " << k << "\n";
+      outs().flush();
+      vereda::util::Stopwatch solveTime;
       auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
           [](const vereda::checks::Check &, vereda::solver::Model &) {});
+      info() << "Inductive step solving time: " << solveTime.elapsed()
+             << " (peak memory " << vereda::util::peakMemory() << ")\n";
       auto failed = verdict.kind == vereda::solver::Verdict::Violated
                         ? find(candidates.checks, size_t(verdict.check - state.checks.data()))
                         : candidates.checks.end();
@@ -1032,9 +1056,8 @@ static int run(int argc, char **argv) {
   // A violation witness comes only from the base case, whose model is a real
   // path from entry; the inductive step starts from a havocked state and
   // never answers FALSE, so its model is never written as a witness.
-  if (kInduction && (!incrementalBMC || noUnwindingAssertions || dumpSMTOnly || dumpSMTToo)) {
-    errs() << "vereda: --k-induction needs incremental BMC and unwinding assertions; "
-              "SMT dumps are not supported\n";
+  if (kInduction && (!incrementalBMC || noUnwindingAssertions)) {
+    errs() << "vereda: --k-induction needs incremental BMC and unwinding assertions\n";
     return ErrorExit;
   }
   if (!incrementalBMC) {
@@ -1097,10 +1120,17 @@ static int run(int argc, char **argv) {
     progress("Checking bound k = " + std::to_string(k));
     if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
-    if (kInduction && inductiveStep(*fn, k, retainedStep, stepUnavailable, candidates)) {
-      info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
-      successful();
-      return finish(0);
+    if (kInduction) {
+      auto step = inductiveStep(*fn, k, retainedStep, stepUnavailable, candidates);
+      if (!step) {
+        errs() << "vereda: " << toString(step.takeError()) << "\n";
+        return finish(ErrorExit);
+      }
+      if (*step) {
+        info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
+        successful();
+        return finish(0);
+      }
     }
   }
   if (dumpSMTOnly) {

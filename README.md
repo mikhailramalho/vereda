@@ -24,8 +24,8 @@ default checks and unreach-call, one unnested loop in the entry function,
 acyclic calls without loops, and the memory writes `anyIteration` can havoc.
 Allocation and lifetime changes in the loop are unsupported. Other cases keep
 the BMC result, including UNKNOWN when no bound suffices. Explicit unwinding
-bounds and SMT dumps cannot be combined with this flag; a violation witness
-comes only from the base case.
+bounds cannot be combined with this flag; a violation witness comes only from
+the base case.
 
 Supported today:
 
