@@ -46,6 +46,6 @@ steps are `step-kN.smt2`; a dump-only run walks both through the bounds and
 claims no verdict. Tests: `kinduction_dump_{safe,false,only}`. The vereda
 suite and the k-induction subset pass.
 
-Follow-up issues: to be filed (division as an uninterpreted function with an
-exact fallback; the operatoramount500 base solves and the other seven
+Follow-up issues: #1110 (division as an uninterpreted function with an
+exact fallback), #1111 (the operatoramount500 base solves and the other seven
 timeouts).
