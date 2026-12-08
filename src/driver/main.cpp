@@ -1,8 +1,7 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
 #include "analysis/explicit_state.h"
-#include "analysis/intervals.h"
-#include "analysis/recurrences.h"
+#include "analysis/candidates.h"
 #include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
@@ -1072,11 +1071,8 @@ static int run(int argc, char **argv) {
   std::unique_ptr<BMCState> retained, retainedStep;
   bool stepUnavailable = false;
   vereda::walker::Candidates candidates;
-  if (kInduction) {
-    candidates.list = vereda::analysis::intervalCandidates(*fn);
-    for (auto &c : vereda::analysis::recurrenceCandidates(*fn))
-      candidates.list.push_back(std::move(c));
-  }
+  if (kInduction)
+    candidates.list = vereda::analysis::reachableCandidates(*fn);
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe() << "\n";
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
