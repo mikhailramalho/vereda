@@ -35,5 +35,5 @@ Not done: allocation and release in the loop, which need a pre-state with
 arbitrary object liveness and sizes; a direct store through a global pointer
 slot, still refused as an object that may hold pointers.
 
-Follow-up issues: none yet (allocation in the step and the global slot store
-to be filed).
+Follow-up issues: #1108 (allocation and release in the step), #1109 (the global
+slot store).
