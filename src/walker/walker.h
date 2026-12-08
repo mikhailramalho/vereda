@@ -1,12 +1,14 @@
 // Stage walker: symbolic execution over the rolled IR. Loops are unrolled on
 // the fly and calls are walked in their own frame; nothing is copied.
 #pragma once
+#include "analysis/candidates.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "memory/memory.h"
 #include "walker/trace.h"
 #include <llvm/IR/Function.h>
 #include <llvm/Support/Error.h>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
@@ -31,6 +33,14 @@ enum class Property {
   // No failure: a path ends only by ending the run, and the unwinding and
   // recursion checks say whether the bound left some run unfinished.
   Termination,
+};
+
+// The inductive step's loop-header candidates (analysis/candidates.h). The
+// walk records in checks, by position in list, the index of each one's
+// check; SIZE_MAX for one it did not check.
+struct Candidates {
+  std::vector<analysis::Candidate> list;
+  std::vector<size_t> checks;
 };
 
 struct Options {
@@ -77,6 +87,8 @@ struct Options {
   unsigned induction = 0;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
+  // The step's header candidates, or none.
+  Candidates *candidates = nullptr;
 };
 
 // Headers of entry loops, in a stable order. The induction walk audits shape

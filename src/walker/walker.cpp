@@ -1477,10 +1477,11 @@ private:
   // Extend an exiting header through a linear chain of further exiting
   // tests. Unconditional blocks between tests are included only when another
   // exiting test follows them. Stop before cycles, inner loops, branches
-  // with two in-loop successors or into unreachable. No back edge or continuation is executed
-  // at the bound. Pure tests retain their existing solver-query schedule.
+  // with two in-loop successors, different exits or exits into unreachable.
+  // No back edge or continuation is executed at the bound. Pure tests retain
+  // their existing solver-query schedule.
   static BasicBlock *testedBody(Loop *l) {
-    BasicBlock *bb = l->getHeader(), *frontier = nullptr;
+    BasicBlock *bb = l->getHeader(), *frontier = nullptr, *exit = nullptr;
     SmallPtrSet<BasicBlock *, 8> seen;
     bool effects = false, frontierEffects = false;
     while (seen.insert(bb).second) {
@@ -1491,13 +1492,15 @@ private:
         break;
       bool exiting = br->isConditional() &&
                      l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1));
-      // Past the header, a branch out to a block ending in unreachable (a
-      // sanitizer trap, __builtin_unreachable, a call to exit) is a check in
-      // the body, not a loop test: following it would walk the body before
-      // the cut.
-      if (exiting && frontier &&
-          isa<UnreachableInst>(br->getSuccessor(l->contains(br->getSuccessor(0)))->getTerminator()))
-        break;
+      // Extend only tests sharing the header's exit block. A distinct exit
+      // can start a body check, break or allocation-failure loop. Crossing
+      // it would execute body effects and checks before the cut.
+      if (exiting) {
+        BasicBlock *outside = br->getSuccessor(l->contains(br->getSuccessor(0)));
+        if (exit && (outside != exit || isa<UnreachableInst>(outside->getTerminator())))
+          break;
+        exit = outside;
+      }
       if ((!exiting && br->isConditional()) || (!frontier && !exiting))
         break;
       BasicBlock *next = br->getSuccessor(exiting && !l->contains(br->getSuccessor(0)) ? 1 : 0);
@@ -1740,6 +1743,19 @@ private:
               c->paramHasAttr(arg, Attribute::Preallocated))
             throw Unsupported("k-induction with an implicit argument allocation");
       }
+      // These helpers only check their arguments and the current memory state.
+      // Allocation, release and lifetime changes remain rejected by this audit,
+      // so object sizes and liveness stay fixed across the arbitrary pre-state.
+      // Mutable bytes and pointer values are covered by anyIteration's havoc.
+      // Keep this list explicit: a new helper needs its effects reviewed here.
+      if (callee->isDeclaration() &&
+          (n == "__vereda_check_deref" || n == "__vereda_check_nonnull" ||
+           n == "__vereda_check_access" || n == "__vereda_check_alignment" ||
+           n == "__vereda_check_same_object" || n == "__vereda_check_call" ||
+           n == "__vereda_check_divisor" || n == "__vereda_check_count_zero" ||
+           n == "__vereda_check_memory_extent" || n == "__vereda_check_float_cast_overflow" ||
+           n == "__vereda_check_free"))
+        continue;
       if ((n == "reach_error" && opts.property == Property::UnreachCall) ||
           (callee->isDeclaration() &&
            (n == "reach_error" || n == "__VERIFIER_assert" || n == "__VERIFIER_error" ||
@@ -1786,6 +1802,105 @@ private:
     return true;
   }
 
+  // Whether the walk can evaluate c at l's header (analysis/candidates.h).
+  static bool evaluable(const analysis::Candidate &c, Loop *l, FunctionInfo &fi) {
+    unsigned w = c.allowed.empty() ? 0 : c.allowed[0].getBitWidth();
+    auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
+    if (!w || c.terms.empty() || c.header != l->getHeader())
+      return false;
+    for (const ConstantRange &r : c.allowed)
+      if (r.getBitWidth() != w)
+        return false;
+    for (const auto &[v, coefficient] : c.terms) {
+      if (coefficient.getBitWidth() != w)
+        return false;
+      if (auto *g = dyn_cast<GlobalVariable>(v)) {
+        if (!fits(g->getValueType()))
+          return false;
+        continue;
+      }
+      if (!fits(v->getType()))
+        return false;
+      auto *i = dyn_cast<Instruction>(v);
+      if (i && !(isa<PHINode>(i) && i->getParent() == c.header) &&
+          !(i->getParent() != c.header && fi.dt.dominates(i->getParent(), c.header)))
+        return false;
+      if (!i && !isa<Argument, ConstantInt>(v))
+        return false;
+    }
+    return true;
+  }
+
+  // Whether c holds at an arrival on its header.
+  Term holds(const analysis::Candidate &c, Arrival &a) {
+    Term sum;
+    for (const auto &[v, coefficient] : c.terms) {
+      Term x;
+      if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
+        unsigned p = 0;
+        for (const PHINode &other : c.header->phis()) {
+          if (&other == phi)
+            break;
+          ++p;
+        }
+        x = a.phiValues[p];
+      } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
+        memory::State st = a.mem;
+        x = mem.load(st, mem.global(g), g->getValueType());
+      } else
+        x = enc.value(v);
+      if (coefficient.getBitWidth() == 1) // a boolean term
+        x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
+      if (!coefficient.isOne())
+        x = t.mul(t.bv(coefficient), x);
+      sum = sum ? t.add(sum, x) : x;
+    }
+    Term in = t.boolean(false);
+    for (const ConstantRange &r : c.allowed)
+      in = t.lor(in, r.isFullSet() ? t.boolean(true)
+                                   : t.ult(t.sub(sum, t.bv(r.getLower())),
+                                           t.bv(r.getUpper() - r.getLower())));
+    return in;
+  }
+
+  // The step's candidates on arrivals at l's header (Options::candidates):
+  // checked where check is set, then assumed where assume is. Each check
+  // takes the arrivals' guards before any candidate is assumed, so it rests
+  // only on what came before. Checking the entry arrivals and the first
+  // header after the havoc suffices: by induction, every header a run
+  // reaches satisfies a candidate that passes both
+  // (docs/survey/2026-12-07-interval-candidates.md).
+  void candidates(Loop *l, FunctionInfo &fi, SmallVectorImpl<Arrival> &arrivals, bool check,
+                  bool assume) {
+    if (!opts.candidates)
+      return;
+    auto &[list, indices] = *opts.candidates;
+    indices.resize(list.size(), SIZE_MAX);
+    SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
+    for (size_t n = 0; n < list.size(); ++n) {
+      if (!evaluable(list[n], l, fi))
+        continue;
+      Term violated = t.boolean(false);
+      for (auto [a, h] : zip(arrivals, all)) {
+        Term in = holds(list[n], a);
+        violated = t.lor(violated, t.land(a.guard, t.lnot(in)));
+        h = t.land(h, in);
+      }
+      if (!check)
+        continue;
+      // An ordinary check even in an assumed iteration.
+      bool assuming = std::exchange(assumingIteration, false);
+      ClaimKey key{&list[n], l};
+      claim(checks::Property::Assertion, loopLocation(l), "loop invariant candidate", "", 0,
+            violated, key);
+      assumingIteration = assuming;
+      indices[n] = claims.lookup(key);
+    }
+    if (assume)
+      for (auto [a, h] : zip(arrivals, all))
+        a.guard = t.land(a.guard, h);
+  }
+
   void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
@@ -1794,6 +1909,7 @@ private:
     if (!start) {
       auto arrivals = std::move(in->second);
       frame.arrivals.erase(in);
+      candidates(l, fi, arrivals, true, false);
       Term guard = anyGuard(arrivals);
       memory::State st = merged(arrivals, guard);
       mem.setContext(guard);
@@ -1810,6 +1926,7 @@ private:
       if (!opts.inductionHeader && i == opts.induction &&
           canCheckpoint(anyGuard(frame.arrivals[header])))
         checkpoint(frame, l, i);
+      candidates(l, fi, frame.arrivals[header], i == 1, true);
       assumingIteration = i < opts.induction;
       assumedViolations = t.boolean(false);
       size_t depth = callStack.size();
@@ -3257,7 +3374,7 @@ private:
       }
       Term c = enc.value(br->getCondition());
       Term taken[2] = {t.land(guard, c), t.land(guard, t.lnot(c))};
-      if (opts.witness)
+      if (opts.witness && !t.constant(c))
         if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
             if (site->takenTextId[i] && !t.isFalse(taken[i]))
