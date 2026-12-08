@@ -128,5 +128,5 @@ across outer iterations must be covered at the outer header, and the inner
 loop either unrolled in each outer iteration (sound only when bounded, with
 its unwinding check kept) or abstracted by its transition.
 
-Follow-up issues: #ISSUE1 (sequential loops), #ISSUE2 (nested loops and
-loops in callees of the loop), #ISSUE3 (printf in the loop).
+Follow-up issues: #1105 (sequential loops), #1106 (nested loops and
+loops in callees of the loop), #1107 (printf in the loop).
