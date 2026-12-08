@@ -229,13 +229,12 @@ public:
 
   void entry(Function &f) {
     if (opts.induction) {
-      inductionEntry = &f;
-      auto &li = info(f).li;
-      if (li.empty() || std::next(li.begin()) != li.end() ||
-          !(*li.begin())->getSubLoops().empty() || threads)
-        throw Unsupported("k-induction needs one unnested loop in the entry function");
+      inductionLoop = nullptr;
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
+      if (!inductionLoop || threads ||
+          !enteredOnce(f, inductionLoop->getHeader()->getParent(), done))
+        throw Unsupported("k-induction needs one unnested loop, entered once");
     }
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str()));
@@ -1700,6 +1699,8 @@ private:
 
   // A first, deliberately restricted induction domain. Lifetime/provenance
   // changes need a richer pre-state than anyIteration currently constructs.
+  // The functions reachable from the entry function hold one loop between
+  // them, inductionLoop, without inner loops.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, bool body) {
     if (active.contains(&f))
@@ -1707,8 +1708,11 @@ private:
     if (!body && done.contains(&f))
       return;
     active.insert(&f);
-    if (&f != inductionEntry && !info(f).li.empty())
-      throw Unsupported("k-induction with loops in callees");
+    for (Loop *l : info(f).li) {
+      if ((inductionLoop && inductionLoop != l) || !l->getSubLoops().empty())
+        throw Unsupported("k-induction needs one unnested loop, entered once");
+      inductionLoop = l;
+    }
     for (Instruction &i : instructions(f)) {
       bool inside = body || info(f).li.getLoopFor(i.getParent());
       if (inside && isa<AllocaInst>(i))
@@ -1767,6 +1771,127 @@ private:
     done.insert(&f);
   }
 
+  // Whether a run calls g at most once: one call path leads from the entry
+  // function to it. The call graph of the reachable functions is acyclic
+  // (inductionCalls refuses recursion) and has no indirect calls, and each of
+  // them has a call path, so that holds when each function from g up has a
+  // single call site among them.
+  static bool enteredOnce(const Function &entry, const Function *g,
+                          const DenseSet<const Function *> &reachable) {
+    while (g != &entry) {
+      const Function *caller = nullptr;
+      for (const User *u : g->users())
+        if (auto *c = dyn_cast<CallBase>(u); c && reachable.contains(c->getFunction())) {
+          if (caller || c->getCalledOperand() != g)
+            return false;
+          caller = c->getFunction();
+        }
+      if (!caller)
+        return false;
+      g = caller;
+    }
+    return true;
+  }
+
+  // Whether the walk can evaluate c at l's header (analysis/candidates.h).
+  static bool evaluable(const analysis::Candidate &c, Loop *l, FunctionInfo &fi) {
+    unsigned w = c.allowed.empty() ? 0 : c.allowed[0].getBitWidth();
+    auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
+    if (!w || c.terms.empty() || c.header != l->getHeader())
+      return false;
+    for (const ConstantRange &r : c.allowed)
+      if (r.getBitWidth() != w)
+        return false;
+    for (const auto &[v, coefficient] : c.terms) {
+      if (coefficient.getBitWidth() != w)
+        return false;
+      if (auto *g = dyn_cast<GlobalVariable>(v)) {
+        if (!fits(g->getValueType()))
+          return false;
+        continue;
+      }
+      if (!fits(v->getType()))
+        return false;
+      auto *i = dyn_cast<Instruction>(v);
+      if (i && !(isa<PHINode>(i) && i->getParent() == c.header) &&
+          !(i->getParent() != c.header && fi.dt.dominates(i->getParent(), c.header)))
+        return false;
+      if (!i && !isa<Argument, ConstantInt>(v))
+        return false;
+    }
+    return true;
+  }
+
+  // Whether c holds at an arrival on its header.
+  Term holds(const analysis::Candidate &c, Arrival &a) {
+    Term sum;
+    for (const auto &[v, coefficient] : c.terms) {
+      Term x;
+      if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
+        unsigned p = 0;
+        for (const PHINode &other : c.header->phis()) {
+          if (&other == phi)
+            break;
+          ++p;
+        }
+        x = a.phiValues[p];
+      } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
+        memory::State st = a.mem;
+        x = mem.load(st, mem.global(g), g->getValueType());
+      } else
+        x = enc.value(v);
+      if (coefficient.getBitWidth() == 1) // a boolean term
+        x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
+      if (!coefficient.isOne())
+        x = t.mul(t.bv(coefficient), x);
+      sum = sum ? t.add(sum, x) : x;
+    }
+    Term in = t.boolean(false);
+    for (const ConstantRange &r : c.allowed)
+      in = t.lor(in, r.isFullSet() ? t.boolean(true)
+                                   : t.ult(t.sub(sum, t.bv(r.getLower())),
+                                           t.bv(r.getUpper() - r.getLower())));
+    return in;
+  }
+
+  // The step's candidates on arrivals at l's header (Options::candidates):
+  // checked where check is set, then assumed where assume is. Each check
+  // takes the arrivals' guards before any candidate is assumed, so it rests
+  // only on what came before. Checking the entry arrivals and the first
+  // header after the havoc suffices: by induction, every header a run
+  // reaches satisfies a candidate that passes both
+  // (docs/survey/2026-12-07-interval-candidates.md).
+  void candidates(Loop *l, FunctionInfo &fi, SmallVectorImpl<Arrival> &arrivals, bool check,
+                  bool assume) {
+    if (!opts.candidates)
+      return;
+    auto &[list, indices] = *opts.candidates;
+    indices.resize(list.size(), SIZE_MAX);
+    SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
+    for (size_t n = 0; n < list.size(); ++n) {
+      if (!evaluable(list[n], l, fi))
+        continue;
+      Term violated = t.boolean(false);
+      for (auto [a, h] : zip(arrivals, all)) {
+        Term in = holds(list[n], a);
+        violated = t.lor(violated, t.land(a.guard, t.lnot(in)));
+        h = t.land(h, in);
+      }
+      if (!check)
+        continue;
+      // An ordinary check even in an assumed iteration.
+      bool assuming = std::exchange(assumingIteration, false);
+      ClaimKey key{&list[n], l};
+      claim(checks::Property::Assertion, loopLocation(l), "loop invariant candidate", "", 0,
+            violated, key);
+      assumingIteration = assuming;
+      indices[n] = claims.lookup(key);
+    }
+    if (assume)
+      for (auto [a, h] : zip(arrivals, all))
+        a.guard = t.land(a.guard, h);
+  }
+
   void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
@@ -1775,6 +1900,7 @@ private:
     if (!start) {
       auto arrivals = std::move(in->second);
       frame.arrivals.erase(in);
+      candidates(l, fi, arrivals, true, false);
       Term guard = anyGuard(arrivals);
       memory::State st = merged(arrivals, guard);
       mem.setContext(guard);
@@ -1790,6 +1916,7 @@ private:
       // restores its checks, bindings, memory and trace before that replay.
       if (i == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
         checkpoint(frame, l, i);
+      candidates(l, fi, frame.arrivals[header], i == 1, true);
       assumingIteration = i < opts.induction;
       assumedViolations = t.boolean(false);
       size_t depth = callStack.size();
@@ -1800,11 +1927,17 @@ private:
       // Keep the back edge aside while walking the function's suffix.
       SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
       frame.arrivals.erase(header);
+      size_t returns = frame.returns.size();
       region(frame, fi, nullptr, header);
       drive(frame, nullptr, depth);
-      if (assumingIteration)
+      if (assumingIteration) {
         for (Arrival &a : back)
           a.guard = t.land(a.guard, t.lnot(assumedViolations));
+        // A path that leaves the loop in an assumed iteration ends where its
+        // function returns: the code after the call, in a loop in a callee,
+        // would otherwise check what this iteration only assumes.
+        frame.returns.truncate(returns);
+      }
       // No outer unwinding obligation: the final back edge ends the step.
       // Cuts in calls remain ordinary checks, even in assumed iterations.
       if (i == opts.induction || back.empty())
@@ -1817,7 +1950,7 @@ private:
 
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
-    if (opts.induction && header->getParent() == inductionEntry) {
+    if (opts.induction && l == inductionLoop) {
       induct(frame, fi, l, start);
       return;
     }
@@ -5693,7 +5826,7 @@ private:
   const BasicBlock *iterated = nullptr;
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
-  const Function *inductionEntry = nullptr;
+  Loop *inductionLoop = nullptr;
   bool assumingIteration = false;
   Term assumedViolations;
   // What a call without a body may write besides its arguments' objects:
