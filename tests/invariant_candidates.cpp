@@ -1,0 +1,136 @@
+// The candidate producers (analysis/intervals.h, analysis/recurrences.h) on
+// small loops: what each proposes, and that a wrapping loop gets no interval.
+#undef NDEBUG
+#include "analysis/intervals.h"
+#include "analysis/recurrences.h"
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/SourceMgr.h>
+#include <cassert>
+#include <string>
+
+using namespace llvm;
+using namespace vereda::analysis;
+
+static LLVMContext ctx;
+
+static std::unique_ptr<Module> parse(const std::string &body) {
+  SMDiagnostic diagnostic;
+  auto m = parseAssemblyString(R"(
+declare i32 @__VERIFIER_nondet_uint()
+declare void @__VERIFIER_assume(i32)
+)" + body, diagnostic, ctx);
+  assert(m);
+  return m;
+}
+
+static std::vector<std::string> described(std::vector<Candidate> cs) {
+  std::vector<std::string> out;
+  for (const Candidate &c : cs)
+    out.push_back(c.describe());
+  return out;
+}
+
+using Strings = std::vector<std::string>;
+
+int main() {
+  // A flag set only where it is already set stays 0 (const.c).
+  auto flag = parse(R"(
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %s = phi i32 [ 0, %entry ], [ %s1, %latch ]
+  %c = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %c, 0
+  br i1 %more, label %body, label %exit
+body:
+  %zero = icmp eq i32 %s, 0
+  br i1 %zero, label %latch, label %bump
+bump:
+  %inc = add i32 %s, 1
+  br label %latch
+latch:
+  %s1 = phi i32 [ %inc, %bump ], [ %s, %body ]
+  br label %head
+exit:
+  ret i32 %s
+}
+)");
+  assert(described(intervalCandidates(*flag->getFunction("main"))) == Strings{"%s in [0,1)"});
+
+  // The exit test is a widening threshold, and narrowing recovers the bound;
+  // the branch on c > 1000 is then never taken, so st stays 0.
+  auto counter = parse(R"(
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %c = phi i32 [ 0, %entry ], [ %inc, %latch ]
+  %st = phi i32 [ 0, %entry ], [ %st1, %latch ]
+  %in = icmp slt i32 %c, 1000
+  br i1 %in, label %body, label %exit
+body:
+  %over = icmp sgt i32 %c, 1000
+  br i1 %over, label %set, label %latch
+set:
+  br label %latch
+latch:
+  %st1 = phi i32 [ 1, %set ], [ %st, %body ]
+  %inc = add i32 %c, 1
+  br label %head
+exit:
+  ret i32 %st
+}
+)");
+  assert(described(intervalCandidates(*counter->getFunction("main"))) ==
+         (Strings{"%c in [0,1001)", "%st in [0,1)"}));
+
+  // An unbounded i8 counter wraps through every value: no candidate. An
+  // assumed bound on the loop's input carries into the loop.
+  auto wrap = parse(R"(
+define i32 @main() {
+entry:
+  %x = call i32 @__VERIFIER_nondet_uint()
+  %small = icmp ult i32 %x, 10
+  %a = zext i1 %small to i32
+  call void @__VERIFIER_assume(i32 %a)
+  br label %head
+head:
+  %b = phi i8 [ 0, %entry ], [ %b1, %head ]
+  %y = phi i32 [ %x, %entry ], [ %y1, %head ]
+  %b1 = add i8 %b, 1
+  %fifty = icmp eq i32 %y, 50
+  %y1 = select i1 %fifty, i32 0, i32 %y
+  %c = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %c, 0
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %y
+}
+)");
+  assert(described(intervalCandidates(*wrap->getFunction("main"))) == Strings{"%y in [0,10)"});
+
+  // i = {0,+,1}, j = {5,+,2}, k = {n,+,3}: 2i - j = -5 and 3i - k + n = 0.
+  auto recurrences = parse(R"(
+define i32 @main() {
+entry:
+  %n = call i32 @__VERIFIER_nondet_uint()
+  br label %head
+head:
+  %i = phi i32 [ 0, %entry ], [ %i1, %head ]
+  %j = phi i32 [ 5, %entry ], [ %j1, %head ]
+  %k = phi i32 [ %n, %entry ], [ %k1, %head ]
+  %i1 = add i32 %i, 1
+  %j1 = add i32 %j, 2
+  %k1 = add i32 %k, 3
+  %c = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %c, 0
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %k
+}
+)");
+  assert(described(recurrenceCandidates(*recurrences->getFunction("main"))) ==
+         (Strings{"2*%i + -1*%j in [-5,-4)", "3*%i + -1*%k + %n in [0,1)"}));
+}

@@ -1,6 +1,8 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
 #include "analysis/explicit_state.h"
+#include "analysis/intervals.h"
+#include "analysis/recurrences.h"
 #include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
@@ -423,78 +425,94 @@ struct BMCState {
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
+// A candidate (analysis/candidates.h) whose check fails is dropped, and the
+// step is walked again at the same bound without it, until none fails: each
+// round drops one, so the rounds are at most the candidates.
 static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
-                          bool &unavailable) {
+                                    bool &unavailable, vereda::walker::Candidates &candidates) {
   if (unavailable)
     return false;
   if (property != Property::All && property != Property::UnreachCall)
     return false;
   try {
-    if (!retained || !retained->resumable()) {
-      auto created = vereda::solver::create(solverKind, true);
-      if (!created) {
-        consumeError(created.takeError());
+    for (;;) {
+      if (!retained || !retained->resumable()) {
+        auto created = vereda::solver::create(solverKind, true);
+        if (!created) {
+          consumeError(created.takeError());
+          unavailable = true;
+          return false;
+        }
+        retained = std::make_unique<BMCState>(std::move(*created), fn,
+                                            ubUninitCheck && property == Property::All);
+      }
+      auto &state = *retained;
+      if (state.resumable())
+        info() << "Resuming inductive step at bound " << k << "\n";
+      vereda::walker::Options opts;
+      opts.unwind = k;
+      opts.property = property;
+      opts.forceMallocSuccess = forceMallocSuccess;
+      opts.showIterations = false;
+      opts.summarise = false;
+      opts.pointerCheck = ubPointerCheck;
+      opts.vlaSizeCheck = vlaSizeCheck;
+      opts.assertions = !noAssertions;
+      opts.multiProperty = multiProperty;
+      opts.uninitCheck = ubUninitCheck && property == Property::All;
+      opts.pragmaBounds = false;
+      opts.induction = k;
+      opts.candidates = &candidates;
+      if (!state.walk)
+        state.walk = std::make_unique<vereda::walker::Incremental>(
+            fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
+      vereda::util::Stopwatch walkTime;
+      if (Error e = state.walk->advance(k)) {
         unavailable = true;
+        info() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
+        retained.reset();
         return false;
       }
-      retained = std::make_unique<BMCState>(std::move(*created), fn,
-                                          ubUninitCheck && property == Property::All);
+      info() << "Inductive step walk time: " << walkTime.elapsed() << " ("
+             << state.checks.size() << " checks, " << state.encoder->symbolCount()
+             << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+      if (dumpSMTOnly || dumpSMTToo) {
+        auto bad = state.terms.boolean(false);
+        for (const auto &check : state.checks)
+          bad = state.terms.lor(bad, check.violated);
+        state.solver->push();
+        state.solver->addConstraint(state.terms.solverTerm(bad));
+        std::string formula;
+        state.solver->dump(formula);
+        state.solver->pop();
+        if (!dump("step-k" + std::to_string(k) + ".smt2",
+                  [&](raw_ostream &os) { os << formula; }))
+          return createStringError(inconvertibleErrorCode(), "cannot write inductive step formula");
+        if (dumpSMTOnly)
+          return false;
+      }
+      info() << "Solving inductive step k = " << k << "\n";
+      outs().flush();
+      vereda::util::Stopwatch solveTime;
+      auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
+          [](const vereda::checks::Check &, vereda::solver::Model &) {});
+      info() << "Inductive step solving time: " << solveTime.elapsed()
+             << " (peak memory " << vereda::util::peakMemory() << ")\n";
+      auto failed = verdict.kind == vereda::solver::Verdict::Violated
+                        ? find(candidates.checks, size_t(verdict.check - state.checks.data()))
+                        : candidates.checks.end();
+      if (failed != candidates.checks.end()) {
+        auto dropped = candidates.list.begin() + (failed - candidates.checks.begin());
+        info() << "Dropped loop invariant candidate " << dropped->describe() << "\n";
+        candidates.list.erase(dropped);
+        candidates.checks.clear();
+        retained.reset();
+        continue;
+      }
+      bool holds = verdict.kind == vereda::solver::Verdict::Safe;
+      info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
+      return holds;
     }
-    auto &state = *retained;
-    if (state.resumable())
-      info() << "Resuming inductive step at bound " << k << "\n";
-    vereda::walker::Options opts;
-    opts.unwind = k;
-    opts.property = property;
-    opts.forceMallocSuccess = forceMallocSuccess;
-    opts.showIterations = false;
-    opts.summarise = false;
-    opts.pointerCheck = ubPointerCheck;
-    opts.vlaSizeCheck = vlaSizeCheck;
-    opts.assertions = !noAssertions;
-    opts.multiProperty = multiProperty;
-    opts.uninitCheck = ubUninitCheck && property == Property::All;
-    opts.pragmaBounds = false;
-    opts.induction = k;
-    if (!state.walk)
-      state.walk = std::make_unique<vereda::walker::Incremental>(
-          fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
-    vereda::util::Stopwatch walkTime;
-    if (Error e = state.walk->advance(k)) {
-      unavailable = true;
-      info() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
-      retained.reset();
-      return false;
-    }
-    info() << "Inductive step walk time: " << walkTime.elapsed() << " ("
-           << state.checks.size() << " checks, " << state.encoder->symbolCount()
-           << " symbols, peak memory "
-           << vereda::util::peakMemory() << ")\n";
-    if (dumpSMTOnly || dumpSMTToo) {
-      auto bad = state.terms.boolean(false);
-      for (const auto &check : state.checks)
-        bad = state.terms.lor(bad, check.violated);
-      state.solver->push();
-      state.solver->addConstraint(state.terms.solverTerm(bad));
-      std::string formula;
-      state.solver->dump(formula);
-      state.solver->pop();
-      if (!dump("step-k" + std::to_string(k) + ".smt2",
-                [&](raw_ostream &os) { os << formula; }))
-        return createStringError(inconvertibleErrorCode(), "cannot write inductive step formula");
-      if (dumpSMTOnly)
-        return false;
-    }
-    info() << "Solving inductive step k = " << k << "\n";
-    outs().flush();
-    vereda::util::Stopwatch solveTime;
-    auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
-        [](const vereda::checks::Check &, vereda::solver::Model &) {});
-    info() << "Inductive step solving time: " << solveTime.elapsed()
-           << " (peak memory " << vereda::util::peakMemory() << ")\n";
-    bool holds = verdict.kind == vereda::solver::Verdict::Safe;
-    info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
-    return holds;
   } catch (const vereda::Unsupported &e) {
     unavailable = true;
     retained.reset();
@@ -1089,6 +1107,14 @@ static int run(int argc, char **argv) {
   unsigned unwindsAt = 0, walked = 0;
   std::unique_ptr<BMCState> retained, retainedStep;
   bool stepUnavailable = false;
+  vereda::walker::Candidates candidates;
+  if (kInduction) {
+    candidates.list = vereda::analysis::intervalCandidates(*fn);
+    for (auto &c : vereda::analysis::recurrenceCandidates(*fn))
+      candidates.list.push_back(std::move(c));
+  }
+  for (const auto &c : candidates.list)
+    info() << "Loop invariant candidate " << c.describe() << "\n";
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
       continue;
@@ -1099,7 +1125,7 @@ static int run(int argc, char **argv) {
     if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
     if (kInduction) {
-      auto step = inductiveStep(*fn, k, retainedStep, stepUnavailable);
+      auto step = inductiveStep(*fn, k, retainedStep, stepUnavailable, candidates);
       if (!step) {
         errs() << "vereda: " << toString(step.takeError()) << "\n";
         return finish(ErrorExit);
