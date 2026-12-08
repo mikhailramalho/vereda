@@ -141,7 +141,7 @@ this branch side by side. 73 of them list unreach-call with a verdict.
 
 The four gained are loop-invariants/const and eq2, loops/n.c11 and
 loops/sum01-2, each proved TRUE; no verdict got worse and no candidate was
-dropped on these tasks. eq1.c stays UNKNOWN (it needs w - x == 0, #A).
+dropped on these tasks. eq1.c stays UNKNOWN (it needs w - x == 0, #1096).
 infeasible-control-flow/conflict_branch4, inconclusive on main up to the
 bounds tried, is proved at k = 1 (the threshold widening keeps c in
 [0,200000], so st and a stay 0). Three imported ESBMC tests become CORE:
@@ -156,5 +156,5 @@ their states {0,1} now fit an interval that proves them at k = 1, so their
 machines alternate 0 and 5, whose interval still admits the states the
 step must rule out by induction.
 
-Follow-up issues: #A (relational candidates, eq1.c), #B (scalar cells in
-the interval producer), #C (candidates for the loops #1077 adds).
+Follow-up issues: #1096 (relational candidates, eq1.c), #1097 (scalar cells in
+the interval producer), #1098 (candidates for the loops #1077 adds).
