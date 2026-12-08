@@ -22,6 +22,4 @@ int main()
 // Imported from ESBMC regression/k-induction/github_1092_3_true
 // RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE

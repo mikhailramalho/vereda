@@ -422,6 +422,53 @@ unsigned long long strtoull(const char *s, char **end, int base) {
   return strto(s, end, base, ULLONG_MAX, 0);
 }
 
+// C17 7.22.1.3: read the string and leave the end within it, including
+// its terminator. The subject sequence and converted value are not parsed;
+// a range error may set errno to ERANGE, and success leaves it alone.
+static void strtofp(const char *nptr, char **endptr) {
+  size_t len = 0;
+  while (nptr[len])
+    ++len;
+  size_t n = __VERIFIER_nondet_ulong();
+  __VERIFIER_assume(n <= len);
+  if (endptr)
+    *endptr = (char *)nptr + n;
+  if (__VERIFIER_nondet_int())
+    errno = ERANGE;
+}
+
+float __VERIFIER_nondet_float(void);
+double __VERIFIER_nondet_double(void);
+long double __VERIFIER_nondet_long_double(void);
+
+float strtof(const char *s, char **end) {
+  strtofp(s, end);
+  return __VERIFIER_nondet_float();
+}
+double strtod(const char *s, char **end) {
+  strtofp(s, end);
+  return __VERIFIER_nondet_double();
+}
+long double strtold(const char *s, char **end) {
+  strtofp(s, end);
+  return __VERIFIER_nondet_long_double();
+}
+
+// glibc's internal entry points take a digit grouping flag. Any grouping
+// still leaves the end within the string, so the same abstraction applies.
+float __strtof_internal(const char *s, char **end, int group) {
+  (void)group;
+  return strtof(s, end);
+}
+double __strtod_internal(const char *s, char **end, int group) {
+  (void)group;
+  return strtod(s, end);
+}
+long double __strtold_internal(const char *s, char **end, int group) {
+  (void)group;
+  return strtold(s, end);
+}
+
 // C17 7.22.4.2: atexit registers f, called without arguments when the
 // program ends normally; at least 32 registrations must succeed. glibc takes
 // any number, here 32, and a 33rd fails. ir calls __vereda_atexit_run before
