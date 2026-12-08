@@ -114,7 +114,7 @@ exit:
 )");
   assert(described(intervalCandidates(*wrap->getFunction("main"))) == Strings{"%y in [0,10)"});
 
-  // Direct scalar cells use main's initializer and whole-object stores.
+  // Direct scalar cells use the entry's initializer and whole-object stores.
   // Unknown calls and escaping or partial accesses give no cell candidate.
   auto cell = [](const std::string &decl, const std::string &body,
                  const std::string &name = "main") {
@@ -154,12 +154,33 @@ latch:
   assert(described(intervalCandidates(*initialized->getFunction("main"))) ==
          Strings{"@cell in [0,1)"});
   auto other = cell("", "", "other");
-  assert(intervalCandidates(*other->getFunction("other")).empty());
+  assert(described(intervalCandidates(*other->getFunction("other"))) ==
+         Strings{"@cell in [0,1)"});
   auto havoc = cell("declare void @write()", "call void @write()");
   assert(intervalCandidates(*havoc->getFunction("main")).empty());
   auto definedWrite = cell("define void @write() { store i32 1, ptr @cell ret void }",
                            "call void @write()");
-  assert(intervalCandidates(*definedWrite->getFunction("main")).empty());
+  assert(described(intervalCandidates(*definedWrite->getFunction("main"))) ==
+         Strings{"@cell in [0,2)"});
+  // A call inside a loop receives each growing cell range, then its return
+  // state feeds the next header visit. Reusing an earlier input is invalid.
+  auto bump = cell(R"(
+define void @bump() {
+  %old = load i32, ptr @cell
+  %next = add i32 %old, 1
+  store i32 %next, ptr @cell
+  ret void
+}
+)", R"(
+  %small = icmp slt i32 %n, 1000
+  br i1 %small, label %body, label %exit
+exit:
+  ret i32 %n
+body:
+  call void @bump()
+)");
+  assert(described(intervalCandidates(*bump->getFunction("main"))) ==
+         Strings{"@cell in [0,1001)"});
   auto readOnly = cell("declare void @read() memory(read)", "call void @read()");
   assert(described(intervalCandidates(*readOnly->getFunction("main"))) ==
          Strings{"@cell in [0,1)"});
@@ -249,8 +270,8 @@ exit:
 )");
   assert(described(differenceCandidates(*differences->getFunction("main"))) ==
          (Strings{"%x + -1*%y + -1*%a + %b in [0,1)"}));
-  auto *bump = &*std::next(differences->getFunction("main")->begin(), 2);
-  auto *yi = cast<BinaryOperator>(&*std::next(bump->begin()));
+  auto *bumpBlock = &*std::next(differences->getFunction("main")->begin(), 2);
+  auto *yi = cast<BinaryOperator>(&*std::next(bumpBlock->begin()));
   yi->setOperand(1, ConstantInt::get(yi->getType(), 2));
   assert(differenceCandidates(*differences->getFunction("main")).empty());
 
@@ -275,5 +296,36 @@ exit:
   auto *selectIncrement = cast<BinaryOperator>(&*std::next(head->begin(), 3));
   selectIncrement->setOperand(1, ConstantInt::get(selectIncrement->getType(), 2));
   assert(differenceCandidates(*selects->getFunction("main")).empty());
+
+  // Both call contexts contribute, including a context that widens the cell.
+  std::string contextsIR = R"(
+@cell = global i32 0
+define i32 @loop(i32 %start) {
+entry:
+  store i32 %start, ptr @cell
+  br label %head
+head:
+  %n = load i32, ptr @cell
+  %c = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %c, 0
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %n
+}
+define i32 @start() {
+  %a = call i32 @loop(i32 0)
+  %b = call i32 @loop(i32 3)
+  ret i32 %b
+}
+)";
+  auto contexts = parse(contextsIR);
+  assert(described(intervalCandidates(*contexts->getFunction("start"))) ==
+         Strings{"@cell in [0,4)"});
+  contextsIR.replace(contextsIR.find("%b = call i32 @loop(i32 3)"),
+                     std::string("%b = call i32 @loop(i32 3)").size(),
+                     "%unknown = call i32 @__VERIFIER_nondet_uint()\n"
+                     "  %b = call i32 @loop(i32 %unknown)");
+  auto unknownContext = parse(contextsIR);
+  assert(intervalCandidates(*unknownContext->getFunction("start")).empty());
 
 }
