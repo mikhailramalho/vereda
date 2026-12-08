@@ -408,7 +408,7 @@ struct BMCState {
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 static bool inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
-                          bool &unavailable) {
+                          bool &unavailable, const BasicBlock *header = nullptr) {
   if (unavailable)
     return false;
   if (property != Property::All && property != Property::UnreachCall)
@@ -440,6 +440,7 @@ static bool inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &r
     opts.uninitCheck = ubUninitCheck && property == Property::All;
     opts.pragmaBounds = false;
     opts.induction = k;
+    opts.inductionHeader = header;
     if (!state.walk)
       state.walk = std::make_unique<vereda::walker::Incremental>(
           fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
@@ -1050,7 +1051,12 @@ static int run(int argc, char **argv) {
   // long loop does not wait for a walk of all of it. The largest bound is
   // never skipped.
   unsigned unwindsAt = 0, walked = 0;
-  std::unique_ptr<BMCState> retained, retainedStep;
+  std::unique_ptr<BMCState> retained;
+  auto stepHeaders = kInduction ? vereda::walker::inductionHeaders(*fn)
+                               : std::vector<const BasicBlock *>{};
+  if (stepHeaders.empty())
+    stepHeaders.push_back(nullptr);
+  std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   bool stepUnavailable = false;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
@@ -1061,7 +1067,13 @@ static int run(int argc, char **argv) {
     progress("Checking bound k = " + std::to_string(k));
     if (int r = bmc(*fn, k, witnessInfoPtr, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
-    if (kInduction && inductiveStep(*fn, k, retainedStep, stepUnavailable)) {
+    bool stepsHold = kInduction;
+    if (kInduction)
+      for (size_t j = 0; j < stepHeaders.size(); ++j) {
+        bool holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepHeaders[j]);
+        stepsHold = stepsHold && holds;
+      }
+    if (stepsHold) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       successful();
       return finish(0);

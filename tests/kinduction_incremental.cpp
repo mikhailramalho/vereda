@@ -1,5 +1,5 @@
 // A resumed step has the same check formula as a fresh step at that bound,
-// for a loop in the entry function and for one in a callee.
+// for a loop in the entry function, a callee, and each of two sequential loops.
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
@@ -11,7 +11,7 @@
 
 using namespace vereda;
 
-static void compare(bool safe, bool callee) {
+static void compare(bool safe, bool callee, bool sequential = false, unsigned target = 0) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diagnostic;
   std::string ir = R"(
@@ -53,6 +53,18 @@ define i32 @main() {
 entry:
   call void @count()
 )";
+  if (sequential)
+    ir += R"(  br label %second
+second:
+  %j = phi i32 [0, %exit], [%inc, %secondbody]
+  %again = call i32 @__VERIFIER_nondet_uint()
+  %continue = icmp ne i32 %again, 0
+  br i1 %continue, label %secondbody, label %secondexit
+secondbody:
+  %inc = add i32 %j, 1
+  br label %second
+secondexit:
+)";
   ir += R"(  %value = load i32, ptr @g
   %exitok = icmp ne i32 %value, 3
   %exitassert = zext i1 %exitok to i32
@@ -60,6 +72,9 @@ entry:
   ret i32 0
 }
 )";
+  // Keep the arrival walk alive through bound 7 in the unsafe variant too.
+  if (sequential)
+    ir.replace(ir.find("[0, %entry]"), 11, "[10, %entry]");
   auto module = llvm::parseAssemblyString(ir, diagnostic, ctx);
   assert(module);
   auto created = solver::create(camada::SolverKind::Bitwuzla, true);
@@ -75,6 +90,11 @@ entry:
   opts.summarise = false;
   opts.showIterations = false;
   auto &entry = *module->getFunction("main");
+  auto headers = walker::inductionHeaders(entry);
+  if (sequential) {
+    assert(headers.size() == 2);
+    opts.inductionHeader = headers[target];
+  }
   walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
@@ -99,6 +119,10 @@ entry:
 }
 
 int main() {
+  for (unsigned target : {0u, 1u}) {
+    compare(true, false, true, target);
+    compare(false, false, true, target);
+  }
   for (bool callee : {false, true}) {
     compare(true, callee);
     compare(false, callee);

@@ -75,7 +75,13 @@ struct Options {
   bool noReachableMemoryLeak = false;
   // Prove the step from an arbitrary header: assume k iterations, check one.
   unsigned induction = 0;
+  // Select a loop for a sequential-loop step; null keeps the single-loop mode.
+  const llvm::BasicBlock *inductionHeader = nullptr;
 };
+
+// Headers of entry loops, in a stable order. The induction walk audits shape
+// and calls before using them. An empty list selects the existing single-loop mode.
+std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry);
 
 // Walks entry and everything it calls, binding values in the encoder and
 // appending checks and trace steps. Returns an error for IR it cannot

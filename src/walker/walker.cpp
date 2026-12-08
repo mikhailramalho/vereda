@@ -232,6 +232,13 @@ public:
       inductionLoop = nullptr;
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
+      if (opts.inductionHeader) {
+        inductionLoop = info(f).li.getLoopFor(opts.inductionHeader);
+        if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
+          throw Unsupported("invalid induction loop header");
+        assumingIteration = true;
+        assumedViolations = t.boolean(false);
+      }
       if (!inductionLoop || threads ||
           !enteredOnce(f, inductionLoop->getHeader()->getParent(), done))
         throw Unsupported("k-induction needs one unnested loop, entered once");
@@ -1696,8 +1703,8 @@ private:
 
   // A first, deliberately restricted induction domain. Lifetime/provenance
   // changes need a richer pre-state than anyIteration currently constructs.
-  // The functions reachable from the entry function hold one loop between
-  // them, inductionLoop, without inner loops.
+  // Admit one loop across the reachable functions, or several loops in main.
+  // Every loop is unnested; a loop body calls only loop-free functions.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, bool body) {
     if (active.contains(&f))
@@ -1706,7 +1713,9 @@ private:
       return;
     active.insert(&f);
     for (Loop *l : info(f).li) {
-      if ((inductionLoop && inductionLoop != l) || !l->getSubLoops().empty())
+      if ((!opts.inductionHeader && inductionLoop && inductionLoop != l) ||
+          (opts.inductionHeader && (f.getName() != "main" || body)) ||
+          !l->getSubLoops().empty())
         throw Unsupported("k-induction needs one unnested loop, entered once");
       inductionLoop = l;
     }
@@ -1798,7 +1807,8 @@ private:
       // Retain the hypotheses and havoc, but replay this checked iteration as
       // a hypothesis at the next bound. The ordinary checkpoint machinery
       // restores its checks, bindings, memory and trace before that replay.
-      if (i == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
+      if (!opts.inductionHeader && i == opts.induction &&
+          canCheckpoint(anyGuard(frame.arrivals[header])))
         checkpoint(frame, l, i);
       assumingIteration = i < opts.induction;
       assumedViolations = t.boolean(false);
@@ -1831,10 +1841,54 @@ private:
     iterating = nullptr;
   }
 
+  // Check early iterations from the abstract arrival before the usual step.
+  // Retain this prefix; on resume the arbitrary-header obligation is rebuilt.
+  void sequentialInduct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
+    BasicBlock *header = l->getHeader();
+    if (!start)
+      inductionEntry = frame.arrivals[header];
+    checkingInduction = true;
+    assumingIteration = false;
+    Transition iteration;
+    iterating = &iteration;
+    for (unsigned i = start; i < opts.induction; ++i) {
+      if (frame.arrivals[header].empty())
+        break;
+      if (i + 1 == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
+        checkpoint(frame, l, i);
+      size_t depth = callStack.size();
+      region(frame, fi, l);
+      drive(frame, l, depth);
+      auto back = std::move(frame.arrivals[header]);
+      frame.arrivals.erase(header);
+      region(frame, fi, nullptr, header);
+      drive(frame, nullptr, depth);
+      frame.arrivals[header] = std::move(back);
+    }
+    iterating = nullptr;
+    frame.arrivals[header] = inductionEntry;
+    enc.facts = common(inductionEntry);
+    induct(frame, fi, l, 0);
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (opts.induction && l == inductionLoop) {
-      induct(frame, fi, l, start);
+      if (opts.inductionHeader)
+        sequentialInduct(frame, fi, l, start);
+      else
+        induct(frame, fi, l, start);
+      return;
+    }
+    if (opts.inductionHeader) {
+      if (checkingInduction) {
+        frame.arrivals.erase(header);
+      } else {
+        std::vector<Transition> out;
+        transitions = &out;
+        transition(frame, fi, l);
+        transitions = nullptr;
+      }
       return;
     }
     if (header == iterated) {
@@ -5710,6 +5764,8 @@ private:
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
   Loop *inductionLoop = nullptr;
+  bool checkingInduction = false;
+  SmallVector<Arrival, 2> inductionEntry;
   bool assumingIteration = false;
   Term assumedViolations;
   // What a call without a body may write besides its arguments' objects:
@@ -5763,6 +5819,15 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }
   return Error::success();
+}
+
+std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
+  DominatorTree dt(entry);
+  LoopInfo li(dt);
+  std::vector<const BasicBlock *> headers;
+  for (Loop *l : li)
+    headers.push_back(l->getHeader());
+  return headers.size() > 1 ? headers : std::vector<const BasicBlock *>{};
 }
 
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
