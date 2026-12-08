@@ -471,6 +471,11 @@ camada::SMTExprRef Terms::build(const Node &n) {
   camada::SMTExprRef a = solverTerm(n.a), b = solverTerm(n.b), c = solverTerm(n.c);
   if (divisionAbstraction && (n.op == Op::UDiv || n.op == Op::SDiv ||
                              n.op == Op::URem || n.op == Op::SRem)) {
+    // One function per operation and width; two operations sharing one would
+    // equate their results, which no longer over-approximates them.
+    static_assert(unsigned(Op::SDiv) == unsigned(Op::UDiv) + 1 &&
+                  unsigned(Op::URem) == unsigned(Op::UDiv) + 2 &&
+                  unsigned(Op::SRem) == unsigned(Op::UDiv) + 3);
     unsigned key = n.a.width() * 4 + (unsigned(n.op) - unsigned(Op::UDiv));
     auto &function = divisionFunctions[key];
     if (!function) {
