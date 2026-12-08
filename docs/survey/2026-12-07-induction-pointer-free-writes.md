@@ -63,5 +63,5 @@ dereference pointers under the default checks: `__vereda_check_deref`
 counts as an external call in the loop, so the step is refused without
 `--property unreach-call`.
 
-Follow-up issues: #ISSUE1 (pointer checks block the step), #ISSUE2 (slow steps
+Follow-up issues: #1094 (pointer checks block the step), #1095 (slow steps
 on large hardness tasks).
