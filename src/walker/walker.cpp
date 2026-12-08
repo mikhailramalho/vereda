@@ -1745,6 +1745,9 @@ private:
         continue;
       }
       if (callee->isDeclaration()) {
+        SmallVector<const Value *, 2> targets;
+        if (analysis::printfWrites(*c, targets))
+          continue;
         if (inside)
           throw Unsupported("k-induction with an external call in the loop");
         continue;
@@ -2330,7 +2333,11 @@ private:
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    bool extended = writes.usesMappedRoots || !writes.pointerRoots.empty();
+    // External havoc initializes bytes. A conditional printf may leave
+    // them uninitialized, so it cannot supply the pre-state's init flags.
+    if (writes.printfEffects && opts.uninitCheck)
+      throw Unsupported("a loop transition with printf under --ub-uninit-check");
+    bool extended = writes.printfEffects || writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -2570,6 +2577,18 @@ private:
           b = t.lor(b, enc.fresh(flag, "pre.init"));
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
+    }
+    if (writes.printfEffects) {
+      // Scalar loop stores cannot add pointer edges. The external call's
+      // closure includes the pointers it can retain across later iterations,
+      // just as in the actual bodyless-call summary. No stdout object is
+      // synthesized: only declared external globals and outside memory exist.
+      SmallVector<Term, 8> external{mem.outside()};
+      for (GlobalVariable *g : externs)
+        external.push_back(enc.value(g));
+      mem.havocCall(after, external, {}, true);
+      if (errnoObject)
+        mem.havoc(after, enc.value(errnoObject));
     }
     // Check the actual memory effect too: field storage can make distinct
     // object IDs share a containing object. Equality of the complete loaded
