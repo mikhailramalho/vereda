@@ -31,4 +31,4 @@ int main()
 // RUN: --k-induction
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL

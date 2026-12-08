@@ -1,4 +1,5 @@
-// A resumed step has the same check formula as a fresh step at that bound.
+// A resumed step has the same check formula as a fresh step at that bound,
+// for a loop in the entry function and for one in a callee.
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
@@ -10,7 +11,7 @@
 
 using namespace vereda;
 
-static void compare(bool safe) {
+static void compare(bool safe, bool callee) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diagnostic;
   std::string ir = R"(
@@ -19,8 +20,9 @@ target triple = "x86_64-unknown-linux-gnu"
 declare i32 @__VERIFIER_nondet_uint()
 declare void @__VERIFIER_assert(i32)
 @g = global i32 0
-define i32 @main() {
-entry:
+)";
+  ir += callee ? "define void @count() {\n" : "define i32 @main() {\n";
+  ir += R"(entry:
   br label %loop
 loop:
   %x = phi i32 [0, %entry], [%next, %body]
@@ -43,7 +45,15 @@ body:
   store i32 %x, ptr @g
   br label %loop
 exit:
-  %value = load i32, ptr @g
+)";
+  if (callee)
+    ir += R"(  ret void
+}
+define i32 @main() {
+entry:
+  call void @count()
+)";
+  ir += R"(  %value = load i32, ptr @g
   %exitok = icmp ne i32 %value, 3
   %exitassert = zext i1 %exitok to i32
   call void @__VERIFIER_assert(i32 %exitassert)
@@ -89,6 +99,8 @@ exit:
 }
 
 int main() {
-  compare(true);
-  compare(false);
+  for (bool callee : {false, true}) {
+    compare(true, callee);
+    compare(false, callee);
+  }
 }
