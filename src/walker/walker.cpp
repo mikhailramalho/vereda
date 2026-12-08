@@ -230,6 +230,8 @@ public:
   void entry(Function &f) {
     if (opts.induction) {
       inductionLoop = nullptr;
+      inductionInnerLoop = nullptr;
+      inductionContexts.clear();
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
@@ -419,7 +421,10 @@ public:
 
 private:
   bool canCheckpoint(Term guard) const {
-    return incremental && !summary && !stopped && !truncatedInner && !t.isFalse(guard);
+    // A larger induction bound also deepens every inner unrolling. Rebuild
+    // nested steps so no hypothesis or cut retains the old inner bound.
+    return incremental && !(opts.induction && inductionInnerLoop) && !summary &&
+           !stopped && !truncatedInner && !t.isFalse(guard);
   }
 
   void checkpoint(const Frame &frame, Loop *l, unsigned iteration,
@@ -1711,25 +1716,51 @@ private:
 
   // A first, deliberately restricted induction domain. Lifetime/provenance
   // changes need a richer pre-state than anyIteration currently constructs.
-  // Admit one loop across the reachable functions, or several loops in the
-  // entry function (inductionHeaders).
-  // Every loop is unnested; a loop body calls only loop-free functions.
+  // The outer loop is entered once. A bounded inner loop is unrolled with
+  // the base case's bound; its unwinding checks remain checked even in
+  // assumed outer iterations. The checked cuts cover early inner
+  // violations that the base case has not reached yet.
+  void inductionInner(Function &f, Loop *l) {
+    if (l == inductionLoop || (inductionInnerLoop && inductionInnerLoop != l) ||
+        !l->getSubLoops().empty())
+      throw Unsupported("k-induction needs at most two loop levels");
+    if (!isa<SCEVConstant>(loopsFor(info(f), f).scev().getConstantMaxBackedgeTakenCount(l)))
+      throw Unsupported("k-induction needs a constant bound for the inner loop");
+    inductionInnerLoop = l;
+  }
+
+  // Admit one outer loop across the reachable functions, with at most one
+  // bounded inner loop (inductionInner), or several unnested loops in the
+  // entry function (inductionHeaders). Other calls from a loop body reach
+  // only loop-free functions.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
-                      DenseSet<const Function *> &done, bool body) {
+                      DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
       throw Unsupported("k-induction through recursion");
-    if (!body && done.contains(&f))
+    if (!inductionContexts.insert({&f, body}).second)
       return;
     active.insert(&f);
     for (Loop *l : info(f).li) {
-      if ((!opts.inductionHeader && inductionLoop && inductionLoop != l) ||
-          (opts.inductionHeader && (&f != opts.inductionHeader->getParent() || body)) ||
-          !l->getSubLoops().empty())
-        throw Unsupported("k-induction needs one unnested loop, entered once");
-      inductionLoop = l;
+      if (opts.inductionHeader) {
+        if (&f != opts.inductionHeader->getParent() || body || !l->getSubLoops().empty())
+          throw Unsupported("k-induction needs one unnested loop, entered once");
+        inductionLoop = l;
+      } else if (body) {
+        if (body != 1)
+          throw Unsupported("k-induction needs at most two loop levels");
+        inductionInner(f, l);
+      } else {
+        if ((inductionLoop && inductionLoop != l) || inductionInnerLoop == l)
+          throw Unsupported("k-induction needs one outer loop, entered once");
+        inductionLoop = l;
+        for (Loop *inner : l->getSubLoops())
+          inductionInner(f, inner);
+      }
     }
     for (Instruction &i : instructions(f)) {
-      bool inside = body || info(f).li.getLoopFor(i.getParent());
+      Loop *local = info(f).li.getLoopFor(i.getParent());
+      unsigned depth = body + (local ? local->getLoopDepth() : 0);
+      bool inside = depth != 0;
       if (inside && isa<AllocaInst>(i))
         throw Unsupported("k-induction with allocation in the loop or its calls");
       auto *c = dyn_cast<CallBase>(&i);
@@ -1783,7 +1814,7 @@ private:
           throw Unsupported("k-induction with an external call in the loop");
         continue;
       }
-      inductionCalls(*callee, active, done, inside);
+      inductionCalls(*callee, active, done, depth);
     }
     active.erase(&f);
     done.insert(&f);
@@ -5912,6 +5943,8 @@ private:
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
   Loop *inductionLoop = nullptr;
+  Loop *inductionInnerLoop = nullptr;
+  DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
   bool checkingInduction = false;
   SmallVector<Arrival, 2> inductionEntry;
   bool assumingIteration = false;
