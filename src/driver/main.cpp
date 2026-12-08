@@ -180,8 +180,9 @@ static cl::opt<bool> fp2bv("fp2bv",
                                     "of the solver's floating-point theory"));
 static cl::opt<std::string> witnessFile(
     "witness", cl::desc("Write the first counterexample that reaches reach_error to this file "
-                        "as an SV-COMP violation witness (YAML, format 2.0); - is standard "
-                        "output"),
+                        "as an SV-COMP violation witness (YAML, format 2.0), and under "
+                        "--property unreach-call a TRUE answer as a correctness witness; - is "
+                        "standard output"),
     cl::value_desc("file"));
 static cl::list<std::string> sanitized(
     "sanitized", cl::Hidden, cl::CommaSeparated,
@@ -280,7 +281,22 @@ static int unknown(const Twine &reason) {
   return 2;
 }
 
+// What the witnesses need from the module, kept from before it is freed;
+// set under --witness.
+static std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;
+
+// A TRUE answer under unreach-call comes with a correctness witness. Without
+// unwinding assertions the answer holds only up to the bound, so it gets none.
 static void successful() {
+  if (witnessInfo && property == Property::UnreachCall && !noUnwindingAssertions) {
+    outs().flush(); // the file may be standard output too
+    std::error_code ec;
+    raw_fd_ostream os(witnessFile, ec);
+    if (ec)
+      errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
+    else if (Error err = vereda::witness::correctnessWitness(*witnessInfo, entry, os))
+      errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
+  }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
   outs() << "\n";
   svcomp("TRUE");
@@ -488,9 +504,8 @@ static bool inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &r
 // before solving, whenever no further walk or bound can run, to keep peak
 // memory down.
 // retained keeps a resumable prefix and its solver alive between bounds.
-static int bmc(Function &fn, unsigned bound, const vereda::witness::WitnessModuleInfo *witnessInfo,
-               std::unique_ptr<Module> *releaseModule = nullptr, unsigned *unwindsAt = nullptr,
-               std::unique_ptr<BMCState> *retained = nullptr) {
+static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseModule = nullptr,
+               unsigned *unwindsAt = nullptr, std::unique_ptr<BMCState> *retained = nullptr) {
   std::unique_ptr<BMCState> local;
   auto &state = retained ? *retained : local;
   bool checkUninit = ubUninitCheck && property == Property::All;
@@ -938,6 +953,8 @@ static int run(int argc, char **argv) {
       return 0;
   }
   info() << "Checks: " << checkFamilies(**module) << "\n";
+  if (!witnessFile.empty())
+    witnessInfo = vereda::witness::extractModuleInfo(**module);
   Function *fn = (*module)->getFunction(entry);
   if (!fn || fn->isDeclaration()) {
     errs() << argv[0] << ": no function " << entry << "\n";
@@ -991,12 +1008,6 @@ static int run(int argc, char **argv) {
     return finish(0);
   }
 
-  std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;
-  if (!witnessFile.empty())
-    witnessInfo = vereda::witness::extractModuleInfo(**module);
-  const vereda::witness::WitnessModuleInfo *witnessInfoPtr =
-      witnessInfo ? &*witnessInfo : nullptr;
-
   if (incrementalBMC && noIncrementalBMC) {
     errs() << argv[0] << ": --incremental-bmc conflicts with --no-incremental-bmc\n";
     return ErrorExit;
@@ -1018,10 +1029,12 @@ static int run(int argc, char **argv) {
     successful();
     return true;
   };
-  if (kInduction && (!incrementalBMC || noUnwindingAssertions || !witnessFile.empty() ||
-                     dumpSMTOnly || dumpSMTToo)) {
+  // A violation witness comes only from the base case, whose model is a real
+  // path from entry; the inductive step starts from a havocked state and
+  // never answers FALSE, so its model is never written as a witness.
+  if (kInduction && (!incrementalBMC || noUnwindingAssertions || dumpSMTOnly || dumpSMTToo)) {
     errs() << "vereda: --k-induction needs incremental BMC and unwinding assertions; "
-              "witnesses and SMT dumps are not supported\n";
+              "SMT dumps are not supported\n";
     return ErrorExit;
   }
   if (!incrementalBMC) {
@@ -1034,7 +1047,7 @@ static int run(int argc, char **argv) {
       }
     if (memoryProof())
       return finish(0);
-    return bmc(*fn, unwind, witnessInfoPtr, &*module);
+    return bmc(*fn, unwind, &*module);
   }
   if (!kStep) {
     errs() << argv[0] << ": --k-step must be at least 1\n";
@@ -1082,7 +1095,7 @@ static int run(int argc, char **argv) {
     // Extend the prefix stopped at the cut loop or recursive call when the walk
     // kept one (see walker::Incremental); otherwise start afresh.
     progress("Checking bound k = " + std::to_string(k));
-    if (int r = bmc(*fn, k, witnessInfoPtr, &*module, &unwindsAt, &retained); r != BoundTooSmall)
+    if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
     if (kInduction && inductiveStep(*fn, k, retainedStep, stepUnavailable, candidates)) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
