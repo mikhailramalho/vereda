@@ -425,6 +425,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                           ubUninitCheck && property == Property::All);
     }
     auto &state = *retained;
+    state.terms.abstractDivisions();
     if (state.resumable())
       info() << "Resuming inductive step at bound " << k << "\n";
     vereda::walker::Options opts;
@@ -459,6 +460,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       for (const auto &check : state.checks)
         bad = state.terms.lor(bad, check.violated);
       state.solver->push();
+      state.terms.constrainDivisions();
       state.solver->addConstraint(state.terms.solverTerm(bad));
       std::string formula;
       state.solver->dump(formula);
@@ -474,6 +476,19 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     vereda::util::Stopwatch solveTime;
     auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
         [](const vereda::checks::Check &, vereda::solver::Model &) {});
+    if (state.terms.hasAbstractDivisions()) {
+      if (verdict.kind == vereda::solver::Verdict::Violated) {
+        info() << "Inductive step division abstraction SAT; solving exact step\n";
+        // Keep exact equations out of the next bound's abstract query.
+        state.solver->push();
+        state.terms.constrainDivisions();
+        verdict = vereda::solver::decide(state.terms, state.checks, false, false,
+            [](const vereda::checks::Check &, vereda::solver::Model &) {});
+        state.solver->pop();
+      } else if (verdict.kind == vereda::solver::Verdict::Safe) {
+        info() << "Inductive step division abstraction UNSAT\n";
+      }
+    }
     info() << "Inductive step solving time: " << solveTime.elapsed()
            << " (peak memory " << vereda::util::peakMemory() << ")\n";
     bool holds = verdict.kind == vereda::solver::Verdict::Safe;

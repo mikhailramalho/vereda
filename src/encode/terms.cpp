@@ -451,16 +451,45 @@ Ref Terms::makeComm(Op op, const Ref &a, const Ref &b) {
   return make({op, a, b});
 }
 
-camada::SMTExprRef Terms::build(const Node &n) {
-  camada::SMTExprRef a = solverTerm(n.a), b = solverTerm(n.b), c = solverTerm(n.c);
-  switch (n.op) {
-  case Op::Add: return s.mkBVAdd(a, b);
-  case Op::Sub: return s.mkBVSub(a, b);
-  case Op::Mul: return s.mkBVMul(a, b);
+camada::SMTExprRef Terms::exactDivision(Op op, camada::SMTExprRef a,
+                                        camada::SMTExprRef b) {
+  switch (op) {
   case Op::UDiv: return s.mkBVUDiv(a, b);
   case Op::SDiv: return s.mkBVSDiv(a, b);
   case Op::URem: return s.mkBVURem(a, b);
   case Op::SRem: return s.mkBVSRem(a, b);
+  default: llvm_unreachable("expected integer division or remainder");
+  }
+}
+
+void Terms::constrainDivisions() {
+  for (const auto &d : divisions)
+    s.addConstraint(s.mkEqual(d.result, exactDivision(d.op, d.a, d.b)));
+}
+
+camada::SMTExprRef Terms::build(const Node &n) {
+  camada::SMTExprRef a = solverTerm(n.a), b = solverTerm(n.b), c = solverTerm(n.c);
+  if (divisionAbstraction && (n.op == Op::UDiv || n.op == Op::SDiv ||
+                             n.op == Op::URem || n.op == Op::SRem)) {
+    unsigned key = n.a.width() * 4 + (unsigned(n.op) - unsigned(Op::UDiv));
+    auto &function = divisionFunctions[key];
+    if (!function) {
+      auto sort = s.mkBVSort(n.a.width());
+      function = s.mkSymbol("step.division." + std::to_string(key),
+                           s.mkFunctionSort({sort, sort}, sort));
+    }
+    auto result = s.mkApply(function, {a, b});
+    divisions.push_back({n.op, a, b, result});
+    return result;
+  }
+  switch (n.op) {
+  case Op::Add: return s.mkBVAdd(a, b);
+  case Op::Sub: return s.mkBVSub(a, b);
+  case Op::Mul: return s.mkBVMul(a, b);
+  case Op::UDiv:
+  case Op::SDiv:
+  case Op::URem:
+  case Op::SRem: return exactDivision(n.op, a, b);
   case Op::Shl: return s.mkBVShl(a, b);
   case Op::LShr: return s.mkBVLshr(a, b);
   case Op::AShr: return s.mkBVAshr(a, b);
