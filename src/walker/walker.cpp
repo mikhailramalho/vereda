@@ -229,13 +229,21 @@ public:
 
   void entry(Function &f) {
     if (opts.induction) {
-      inductionEntry = &f;
-      auto &li = info(f).li;
-      if (li.empty() || std::next(li.begin()) != li.end() ||
-          !(*li.begin())->getSubLoops().empty() || threads)
-        throw Unsupported("k-induction needs one unnested loop in the entry function");
+      inductionLoop = nullptr;
+      inductionInnerLoop = nullptr;
+      inductionContexts.clear();
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
+      if (opts.inductionHeader) {
+        inductionLoop = info(f).li.getLoopFor(opts.inductionHeader);
+        if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
+          throw Unsupported("invalid induction loop header");
+        assumingIteration = true;
+        assumedViolations = t.boolean(false);
+      }
+      if (!inductionLoop || threads ||
+          !enteredOnce(f, inductionLoop->getHeader()->getParent(), done))
+        throw Unsupported("k-induction needs one unnested loop, entered once");
     }
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str()));
@@ -413,7 +421,10 @@ public:
 
 private:
   bool canCheckpoint(Term guard) const {
-    return incremental && !summary && !stopped && !truncatedInner && !t.isFalse(guard);
+    // A larger induction bound also deepens every inner unrolling. Rebuild
+    // nested steps so no hypothesis or cut retains the old inner bound.
+    return incremental && !(opts.induction && inductionInnerLoop) && !summary &&
+           !stopped && !truncatedInner && !t.isFalse(guard);
   }
 
   void checkpoint(const Frame &frame, Loop *l, unsigned iteration,
@@ -850,6 +861,11 @@ private:
   // its address is not exposed and does not escape, any global initialiser has
   // no pointer type, and every write reachable through getelementptrs from it
   // stores a non-pointer value, is a memset, or copies from another such object.
+  // Phis and selects are followed like getelementptrs: a pointer derived from
+  // v may reach v's bytes only through them, and their other operands, which
+  // point elsewhere, do not matter here. clang turns max(a, b) over two
+  // globals into a phi of their addresses feeding one load (SV-COMP's
+  // hardness tasks), which must not make either global look like a pointer.
   bool holdsNoPointers(const Value *root, const Value *assumeOk = nullptr) {
     if (auto it = noPointers.find(root); it != noPointers.end())
       return it->second;
@@ -889,9 +905,9 @@ private:
         for (const User *u : p->users()) {
           if (isa<ICmpInst>(u) || isa<LoadInst>(u))
             continue;
-          if (auto *g = dyn_cast<GEPOperator>(u)) {
-            if (seen.insert(g).second)
-              work.push_back(g);
+          if (isa<GEPOperator, PHINode, SelectInst>(u)) {
+            if (seen.insert(u).second)
+              work.push_back(u);
             continue;
           }
           if (auto *s = dyn_cast<StoreInst>(u)) {
@@ -903,7 +919,12 @@ private:
             continue;
           }
           if (auto *c = dyn_cast<CallBase>(u)) {
-            if (marksOnly(c))
+            // The dereference helper checks metadata and cannot put pointers
+            // into the object. Direct stores retain this call even when IR
+            // preparation folds their global pointer slot to its initializer.
+            if (marksOnly(c) || (c->getCalledFunction() &&
+                                 c->getCalledFunction()->isDeclaration() &&
+                                 c->getCalledFunction()->getName() == "__vereda_check_deref"))
               continue;
             bool isCopy = false;
             if (isMemoryCopyOrSet(c, isCopy)) {
@@ -1466,10 +1487,11 @@ private:
   // Extend an exiting header through a linear chain of further exiting
   // tests. Unconditional blocks between tests are included only when another
   // exiting test follows them. Stop before cycles, inner loops, branches
-  // with two in-loop successors or into unreachable. No back edge or continuation is executed
-  // at the bound. Pure tests retain their existing solver-query schedule.
+  // with two in-loop successors, different exits or exits into unreachable.
+  // No back edge or continuation is executed at the bound. Pure tests retain
+  // their existing solver-query schedule.
   static BasicBlock *testedBody(Loop *l) {
-    BasicBlock *bb = l->getHeader(), *frontier = nullptr;
+    BasicBlock *bb = l->getHeader(), *frontier = nullptr, *exit = nullptr;
     SmallPtrSet<BasicBlock *, 8> seen;
     bool effects = false, frontierEffects = false;
     while (seen.insert(bb).second) {
@@ -1480,13 +1502,15 @@ private:
         break;
       bool exiting = br->isConditional() &&
                      l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1));
-      // Past the header, a branch out to a block ending in unreachable (a
-      // sanitizer trap, __builtin_unreachable, a call to exit) is a check in
-      // the body, not a loop test: following it would walk the body before
-      // the cut.
-      if (exiting && frontier &&
-          isa<UnreachableInst>(br->getSuccessor(l->contains(br->getSuccessor(0)))->getTerminator()))
-        break;
+      // Extend only tests sharing the header's exit block. A distinct exit
+      // can start a body check, break or allocation-failure loop. Crossing
+      // it would execute body effects and checks before the cut.
+      if (exiting) {
+        BasicBlock *outside = br->getSuccessor(l->contains(br->getSuccessor(0)));
+        if (exit && (outside != exit || isa<UnreachableInst>(outside->getTerminator())))
+          break;
+        exit = outside;
+      }
       if ((!exiting && br->isConditional()) || (!frontier && !exiting))
         break;
       BasicBlock *next = br->getSuccessor(exiting && !l->contains(br->getSuccessor(0)) ? 1 : 0);
@@ -1692,17 +1716,51 @@ private:
 
   // A first, deliberately restricted induction domain. Lifetime/provenance
   // changes need a richer pre-state than anyIteration currently constructs.
+  // The outer loop is entered once. A bounded inner loop is unrolled with
+  // the base case's bound; its unwinding checks remain checked even in
+  // assumed outer iterations. The checked cuts cover early inner
+  // violations that the base case has not reached yet.
+  void inductionInner(Function &f, Loop *l) {
+    if (l == inductionLoop || (inductionInnerLoop && inductionInnerLoop != l) ||
+        !l->getSubLoops().empty())
+      throw Unsupported("k-induction needs at most two loop levels");
+    if (!isa<SCEVConstant>(loopsFor(info(f), f).scev().getConstantMaxBackedgeTakenCount(l)))
+      throw Unsupported("k-induction needs a constant bound for the inner loop");
+    inductionInnerLoop = l;
+  }
+
+  // Admit one outer loop across the reachable functions, with at most one
+  // bounded inner loop (inductionInner), or several unnested loops in the
+  // entry function (inductionHeaders). Other calls from a loop body reach
+  // only loop-free functions.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
-                      DenseSet<const Function *> &done, bool body) {
+                      DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
       throw Unsupported("k-induction through recursion");
-    if (!body && done.contains(&f))
+    if (!inductionContexts.insert({&f, body}).second)
       return;
     active.insert(&f);
-    if (&f != inductionEntry && !info(f).li.empty())
-      throw Unsupported("k-induction with loops in callees");
+    for (Loop *l : info(f).li) {
+      if (opts.inductionHeader) {
+        if (&f != opts.inductionHeader->getParent() || body || !l->getSubLoops().empty())
+          throw Unsupported("k-induction needs one unnested loop, entered once");
+        inductionLoop = l;
+      } else if (body) {
+        if (body != 1)
+          throw Unsupported("k-induction needs at most two loop levels");
+        inductionInner(f, l);
+      } else {
+        if ((inductionLoop && inductionLoop != l) || inductionInnerLoop == l)
+          throw Unsupported("k-induction needs one outer loop, entered once");
+        inductionLoop = l;
+        for (Loop *inner : l->getSubLoops())
+          inductionInner(f, inner);
+      }
+    }
     for (Instruction &i : instructions(f)) {
-      bool inside = body || info(f).li.getLoopFor(i.getParent());
+      Loop *local = info(f).li.getLoopFor(i.getParent());
+      unsigned depth = body + (local ? local->getLoopDepth() : 0);
+      bool inside = depth != 0;
       if (inside && isa<AllocaInst>(i))
         throw Unsupported("k-induction with allocation in the loop or its calls");
       auto *c = dyn_cast<CallBase>(&i);
@@ -1722,6 +1780,19 @@ private:
               c->paramHasAttr(arg, Attribute::Preallocated))
             throw Unsupported("k-induction with an implicit argument allocation");
       }
+      // These helpers only check their arguments and the current memory state.
+      // Allocation, release and lifetime changes remain rejected by this audit,
+      // so object sizes and liveness stay fixed across the arbitrary pre-state.
+      // Mutable bytes and pointer values are covered by anyIteration's havoc.
+      // Keep this list explicit: a new helper needs its effects reviewed here.
+      if (callee->isDeclaration() &&
+          (n == "__vereda_check_deref" || n == "__vereda_check_nonnull" ||
+           n == "__vereda_check_access" || n == "__vereda_check_alignment" ||
+           n == "__vereda_check_same_object" || n == "__vereda_check_call" ||
+           n == "__vereda_check_divisor" || n == "__vereda_check_count_zero" ||
+           n == "__vereda_check_memory_extent" || n == "__vereda_check_float_cast_overflow" ||
+           n == "__vereda_check_free"))
+        continue;
       if ((n == "reach_error" && opts.property == Property::UnreachCall) ||
           (callee->isDeclaration() &&
            (n == "reach_error" || n == "__VERIFIER_assert" || n == "__VERIFIER_error" ||
@@ -1736,14 +1807,39 @@ private:
         continue;
       }
       if (callee->isDeclaration()) {
+        SmallVector<const Value *, 2> targets;
+        if (analysis::printfWrites(*c, targets))
+          continue;
         if (inside)
           throw Unsupported("k-induction with an external call in the loop");
         continue;
       }
-      inductionCalls(*callee, active, done, inside);
+      inductionCalls(*callee, active, done, depth);
     }
     active.erase(&f);
     done.insert(&f);
+  }
+
+  // Whether a run calls g at most once: one call path leads from the entry
+  // function to it. The call graph of the reachable functions is acyclic
+  // (inductionCalls refuses recursion) and has no indirect calls, and each of
+  // them has a call path, so that holds when each function from g up has a
+  // single call site among them.
+  static bool enteredOnce(const Function &entry, const Function *g,
+                          const DenseSet<const Function *> &reachable) {
+    while (g != &entry) {
+      const Function *caller = nullptr;
+      for (const User *u : g->users())
+        if (auto *c = dyn_cast<CallBase>(u); c && reachable.contains(c->getFunction())) {
+          if (caller || c->getCalledOperand() != g)
+            return false;
+          caller = c->getFunction();
+        }
+      if (!caller)
+        return false;
+      g = caller;
+    }
+    return true;
   }
 
   // Whether the walk can evaluate c at l's header (analysis/candidates.h).
@@ -1867,7 +1963,8 @@ private:
       // Retain the hypotheses and havoc, but replay this checked iteration as
       // a hypothesis at the next bound. The ordinary checkpoint machinery
       // restores its checks, bindings, memory and trace before that replay.
-      if (i == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
+      if (!opts.inductionHeader && i == opts.induction &&
+          canCheckpoint(anyGuard(frame.arrivals[header])))
         checkpoint(frame, l, i);
       candidates(l, fi, frame.arrivals[header], i == 1, true);
       assumingIteration = i < opts.induction;
@@ -1880,11 +1977,17 @@ private:
       // Keep the back edge aside while walking the function's suffix.
       SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
       frame.arrivals.erase(header);
+      size_t returns = frame.returns.size();
       region(frame, fi, nullptr, header);
       drive(frame, nullptr, depth);
-      if (assumingIteration)
+      if (assumingIteration) {
         for (Arrival &a : back)
           a.guard = t.land(a.guard, t.lnot(assumedViolations));
+        // A path that leaves the loop in an assumed iteration ends where its
+        // function returns: the code after the call, in a loop in a callee,
+        // would otherwise check what this iteration only assumes.
+        frame.returns.truncate(returns);
+      }
       // No outer unwinding obligation: the final back edge ends the step.
       // Cuts in calls remain ordinary checks, even in assumed iterations.
       if (i == opts.induction || back.empty())
@@ -1895,10 +1998,54 @@ private:
     iterating = nullptr;
   }
 
+  // Check early iterations from the abstract arrival before the usual step.
+  // Retain this prefix; on resume the arbitrary-header obligation is rebuilt.
+  void sequentialInduct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
+    BasicBlock *header = l->getHeader();
+    if (!start)
+      inductionEntry = frame.arrivals[header];
+    checkingInduction = true;
+    assumingIteration = false;
+    Transition iteration;
+    iterating = &iteration;
+    for (unsigned i = start; i < opts.induction; ++i) {
+      if (frame.arrivals[header].empty())
+        break;
+      if (i + 1 == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
+        checkpoint(frame, l, i);
+      size_t depth = callStack.size();
+      region(frame, fi, l);
+      drive(frame, l, depth);
+      auto back = std::move(frame.arrivals[header]);
+      frame.arrivals.erase(header);
+      region(frame, fi, nullptr, header);
+      drive(frame, nullptr, depth);
+      frame.arrivals[header] = std::move(back);
+    }
+    iterating = nullptr;
+    frame.arrivals[header] = inductionEntry;
+    enc.facts = common(inductionEntry);
+    induct(frame, fi, l, 0);
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
-    if (opts.induction && header->getParent() == inductionEntry) {
-      induct(frame, fi, l, start);
+    if (opts.induction && l == inductionLoop) {
+      if (opts.inductionHeader)
+        sequentialInduct(frame, fi, l, start);
+      else
+        induct(frame, fi, l, start);
+      return;
+    }
+    if (opts.inductionHeader) {
+      if (checkingInduction) {
+        frame.arrivals.erase(header);
+      } else {
+        std::vector<Transition> out;
+        transitions = &out;
+        transition(frame, fi, l);
+        transitions = nullptr;
+      }
       return;
     }
     if (header == iterated) {
@@ -2265,6 +2412,10 @@ private:
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
+    // A loop before the sequential step's loop: its candidates hold at every
+    // header a run reaches, since its own step checks them.
+    if (opts.inductionHeader)
+      candidates(l, fi, frame.arrivals[header], false, true);
     iterating = &tr;
     size_t baseDepth = callStack.size();
     region(frame, fi, l);
@@ -2394,7 +2545,11 @@ private:
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    bool extended = writes.usesMappedRoots || !writes.pointerRoots.empty();
+    // External havoc initializes bytes. A conditional printf may leave
+    // them uninitialized, so it cannot supply the pre-state's init flags.
+    if (writes.printfEffects && opts.uninitCheck)
+      throw Unsupported("a loop transition with printf under --ub-uninit-check");
+    bool extended = writes.printfEffects || writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -2443,12 +2598,16 @@ private:
     }
     for (const Value *v : writes.pointerRoots) {
       bool invariant = false;
-      // A load in the loop can still read an invariant pointer slot. Read
+      // A load before the loop keeps its bound SSA value, even if its slot
+      // changed between that load and the header. A load in the loop, or
+      // in a callee (from a global slot only, see
+      // analysis/writes.cpp), can still read an invariant pointer slot. Read
       // it on a copy, then prove below that the complete havoc plan keeps
       // its pointer value unchanged. Do not bind the speculative value in the
       // encoder: the real iteration must still perform its load and checks.
       if (auto *load = dyn_cast<LoadInst>(v);
-          load && l->contains(load) && load->getType()->isPointerTy() &&
+          load && (l->contains(load) || load->getFunction() != header->getParent()) &&
+          load->getType()->isPointerTy() &&
           load->isSimple() && load->getType()->getPointerAddressSpace() == 0 &&
           load->getPointerAddressSpace() == 0) {
         const Value *slot = load->getPointerOperand();
@@ -2632,6 +2791,18 @@ private:
           b = t.lor(b, enc.fresh(flag, "pre.init"));
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
+    }
+    if (writes.printfEffects) {
+      // Scalar loop stores cannot add pointer edges. The external call's
+      // closure includes the pointers it can retain across later iterations,
+      // just as in the actual bodyless-call summary. No stdout object is
+      // synthesized: only declared external globals and outside memory exist.
+      SmallVector<Term, 8> external{mem.outside()};
+      for (GlobalVariable *g : externs)
+        external.push_back(enc.value(g));
+      mem.havocCall(after, external, {}, true);
+      if (errnoObject)
+        mem.havoc(after, enc.value(errnoObject));
     }
     // Check the actual memory effect too: field storage can make distinct
     // object IDs share a containing object. Equality of the complete loaded
@@ -3265,7 +3436,7 @@ private:
       }
       Term c = enc.value(br->getCondition());
       Term taken[2] = {t.land(guard, c), t.land(guard, t.lnot(c))};
-      if (opts.witness)
+      if (opts.witness && !t.constant(c))
         if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
             if (site->takenTextId[i] && !t.isFalse(taken[i]))
@@ -5771,7 +5942,11 @@ private:
   const BasicBlock *iterated = nullptr;
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
-  const Function *inductionEntry = nullptr;
+  Loop *inductionLoop = nullptr;
+  Loop *inductionInnerLoop = nullptr;
+  DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
+  bool checkingInduction = false;
+  SmallVector<Arrival, 2> inductionEntry;
   bool assumingIteration = false;
   Term assumedViolations;
   // What a call without a body may write besides its arguments' objects:
@@ -5825,6 +6000,15 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }
   return Error::success();
+}
+
+std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
+  DominatorTree dt(entry);
+  LoopInfo li(dt);
+  std::vector<const BasicBlock *> headers;
+  for (Loop *l : li)
+    headers.push_back(l->getHeader());
+  return headers.size() > 1 ? headers : std::vector<const BasicBlock *>{};
 }
 
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,

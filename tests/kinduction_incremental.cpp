@@ -1,5 +1,6 @@
 // A resumed step has the same check formula as a fresh step at that bound,
-// with and without loop-header candidates (analysis/candidates.h), and a
+// for a loop in the entry function, a callee, and each of two sequential
+// loops, with and without loop-header candidates (analysis/candidates.h). A
 // candidate's check fails where the candidate is wrong: on the entry arrival,
 // or one iteration after a havoc that satisfies all of them.
 #undef NDEBUG
@@ -13,7 +14,7 @@
 
 using namespace vereda;
 
-// A candidate on main's loop header: value lies in [lo,hi); x is the phi
+// A candidate on the loop header: value lies in [lo,hi); x is the phi
 // and g the global.
 struct Claim {
   const char *value;
@@ -21,7 +22,8 @@ struct Claim {
   bool fails; // its check
 };
 
-static void compare(bool safe, std::vector<Claim> claims) {
+static void compare(bool safe, bool callee, std::vector<Claim> claims,
+                    bool sequential = false, unsigned target = 0) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diagnostic;
   std::string ir = R"(
@@ -30,8 +32,9 @@ target triple = "x86_64-unknown-linux-gnu"
 declare i32 @__VERIFIER_nondet_uint()
 declare void @__VERIFIER_assert(i32)
 @g = global i32 0
-define i32 @main() {
-entry:
+)";
+  ir += callee ? "define void @count() {\n" : "define i32 @main() {\n";
+  ir += R"(entry:
   br label %loop
 loop:
   %x = phi i32 [0, %entry], [%next, %body]
@@ -54,13 +57,36 @@ body:
   store i32 %x, ptr @g
   br label %loop
 exit:
-  %value = load i32, ptr @g
+)";
+  if (callee)
+    ir += R"(  ret void
+}
+define i32 @main() {
+entry:
+  call void @count()
+)";
+  if (sequential)
+    ir += R"(  br label %second
+second:
+  %j = phi i32 [0, %exit], [%inc, %secondbody]
+  %again = call i32 @__VERIFIER_nondet_uint()
+  %continue = icmp ne i32 %again, 0
+  br i1 %continue, label %secondbody, label %secondexit
+secondbody:
+  %inc = add i32 %j, 1
+  br label %second
+secondexit:
+)";
+  ir += R"(  %value = load i32, ptr @g
   %exitok = icmp ne i32 %value, 3
   %exitassert = zext i1 %exitok to i32
   call void @__VERIFIER_assert(i32 %exitassert)
   ret i32 0
 }
 )";
+  // Keep the arrival walk alive through bound 7 in the unsafe variant too.
+  if (sequential)
+    ir.replace(ir.find("[0, %entry]"), 11, "[10, %entry]");
   auto module = llvm::parseAssemblyString(ir, diagnostic, ctx);
   assert(module);
   auto created = solver::create(camada::SolverKind::Bitwuzla, true);
@@ -72,7 +98,8 @@ exit:
   checks::Checks checks;
   walker::Trace trace;
   auto &entry = *module->getFunction("main");
-  const llvm::BasicBlock *header = &*std::next(entry.begin());
+  auto &loopFunction = *module->getFunction(callee ? "count" : "main");
+  const llvm::BasicBlock *header = &*std::next(loopFunction.begin());
   walker::Candidates candidates;
   for (const Claim &c : claims) {
     const llvm::Value *v = *c.value == 'g' ? module->getNamedGlobal("g")
@@ -85,6 +112,11 @@ exit:
   opts.induction = 1;
   opts.summarise = false;
   opts.showIterations = false;
+  auto headers = walker::inductionHeaders(entry);
+  if (sequential) {
+    assert(headers.size() == 2);
+    opts.inductionHeader = headers[target];
+  }
   walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
@@ -122,10 +154,14 @@ int main() {
   // false machine counts x up. Each check rests on the other candidates
   // assumed at the havoc: there g in [0,2) follows from x in [0,2), and x in
   // [0,2) from x in [0,1), even for the false machine.
-  for (bool safe : {true, false}) {
-    compare(safe, {});
-    compare(safe, {{"x", 0, 2, !safe}, {"g", 0, 2, false}});
-    compare(safe, {{"x", 0, 2, false}, {"x", 0, 1, true}});
-    compare(safe, {{"x", 1, 2, true}});
-  }
+  for (bool callee : {false, true})
+    for (bool safe : {true, false}) {
+      compare(safe, callee, {});
+      compare(safe, callee, {{"x", 0, 2, !safe}, {"g", 0, 2, false}});
+      compare(safe, callee, {{"x", 0, 2, false}, {"x", 0, 1, true}});
+      compare(safe, callee, {{"x", 1, 2, true}});
+    }
+  for (unsigned target : {0u, 1u})
+    for (bool safe : {true, false})
+      compare(safe, false, {}, true, target);
 }

@@ -1,0 +1,19 @@
+// RUN: -m32 --k-induction --max-k-step 8
+// RUN: -m64 --k-induction --max-k-step 8
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT-NOT: VERIFICATION SUCCESSFUL
+extern void __VERIFIER_assert(int);
+extern unsigned __VERIFIER_nondet_uint(void);
+// A reachable reader keeps the counter in memory after global promotion.
+int counter;
+int read_counter(void) { return counter; }
+int main(void) {
+  __VERIFIER_assert(read_counter() == 0);
+  while (counter < 1000) {
+    if (__VERIFIER_nondet_uint())
+      __VERIFIER_assert(counter >= 0);
+    ++counter;
+    if (counter == 4) counter = 1001;
+  }
+  __VERIFIER_assert(counter == 1000);
+}

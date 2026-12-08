@@ -114,6 +114,62 @@ exit:
 )");
   assert(described(intervalCandidates(*wrap->getFunction("main"))) == Strings{"%y in [0,10)"});
 
+  // Direct scalar cells use main's initializer and whole-object stores.
+  // Unknown calls and escaping or partial accesses give no cell candidate.
+  auto cell = [](const std::string &decl, const std::string &body,
+                 const std::string &name = "main") {
+    return parse("@cell = global i32 0\n" + decl + "\ndefine i32 @" + name + R"(() {
+entry:
+  br label %head
+head:
+  %n = load i32, ptr @cell
+)" + body + R"(
+  br label %head
+}
+)");
+  };
+  auto scalar = cell("", R"(
+  %small = icmp slt i32 %n, 1000
+  br i1 %small, label %body, label %exit
+exit:
+  ret i32 %n
+body:
+  %reload = load i32, ptr @cell
+  %next = add i32 %reload, 1
+  store i32 %next, ptr @cell
+)");
+  assert(described(intervalCandidates(*scalar->getFunction("main"))) ==
+         Strings{"@cell in [0,1001)"});
+  auto overwritten = cell("", R"(
+  store i32 100, ptr @cell
+  %small = icmp slt i32 %n, 50
+  br i1 %small, label %latch, label %exit
+exit:
+  ret i32 %n
+latch:
+)");
+  assert(described(intervalCandidates(*overwritten->getFunction("main"))) ==
+         Strings{"@cell in [0,101)"});
+  auto initialized = cell("", "");
+  assert(described(intervalCandidates(*initialized->getFunction("main"))) ==
+         Strings{"@cell in [0,1)"});
+  auto other = cell("", "", "other");
+  assert(intervalCandidates(*other->getFunction("other")).empty());
+  auto havoc = cell("declare void @write()", "call void @write()");
+  assert(intervalCandidates(*havoc->getFunction("main")).empty());
+  auto definedWrite = cell("define void @write() { store i32 1, ptr @cell ret void }",
+                           "call void @write()");
+  assert(intervalCandidates(*definedWrite->getFunction("main")).empty());
+  auto readOnly = cell("declare void @read() memory(read)", "call void @read()");
+  assert(described(intervalCandidates(*readOnly->getFunction("main"))) ==
+         Strings{"@cell in [0,1)"});
+  auto escape = cell("declare void @escape(ptr)", "call void @escape(ptr @cell)");
+  assert(intervalCandidates(*escape->getFunction("main")).empty());
+  auto partial = cell("", "store i8 1, ptr @cell");
+  assert(intervalCandidates(*partial->getFunction("main")).empty());
+  auto atomic = cell("", "store atomic i32 1, ptr @cell seq_cst, align 4");
+  assert(intervalCandidates(*atomic->getFunction("main")).empty());
+
   // i = {0,+,1}, j = {5,+,2}, k = {n,+,3}: 2i - j = -5 and 3i - k + n = 0.
   auto recurrences = parse(R"(
 define i32 @main() {
@@ -136,6 +192,39 @@ exit:
 )");
   assert(described(recurrenceCandidates(*recurrences->getFunction("main"))) ==
          (Strings{"2*%i + -1*%j in [-5,-4)", "3*%i + -1*%k + %n in [0,1)"}));
+  // Discover the loop through callers, once even with two call sites.
+  // An unreachable loop is not a source of candidates.
+  flag->getFunction("main")->setName("count");
+  std::string called;
+  raw_string_ostream os(called);
+  flag->print(os, nullptr);
+  os << R"(
+define i32 @caller() {
+  %a = call i32 @count()
+  %b = call i32 @count()
+  ret i32 %b
+}
+define i32 @start() {
+  %a = call i32 @caller()
+  ret i32 %a
+}
+define i32 @unreachable() {
+entry:
+  br label %head
+head:
+  %x = phi i32 [0, %entry], [0, %head]
+  %choice = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %choice, 0
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %x
+}
+)";
+  auto reachable = parse(called.substr(called.find("define")));
+  auto cs = reachableCandidates(*reachable->getFunction("start"));
+  assert(described(cs) == Strings{"%s in [0,1)"});
+  assert(cs.front().header->getParent() == reachable->getFunction("count"));
+
   // Conditional increments merge on the same edges; entry differences may
   // have two independent symbolic starts. A mismatched increment is rejected.
   auto differences = parse(R"(
