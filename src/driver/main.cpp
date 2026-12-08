@@ -1121,7 +1121,7 @@ static int run(int argc, char **argv) {
     candidates.list = vereda::analysis::reachableCandidates(*fn);
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe() << "\n";
-  // Each loop's step drops the candidates its own checks refute.
+  // One copy per loop's step: each records the indices of its own checks.
   std::vector<vereda::walker::Candidates> stepCandidates(stepHeaders.size(), candidates);
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
@@ -1133,9 +1133,13 @@ static int run(int argc, char **argv) {
     if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
     // The proof needs every loop's step, so the first inconclusive one ends
-    // the round; the later steps resume from their own last bound.
+    // the round; the later steps resume from their own last bound. A step
+    // assumes the candidates of the loops before its own, which their steps
+    // check, so a candidate one step drops is dropped from all of them and
+    // the round starts again; each restart drops one.
     bool stepsHold = kInduction;
     for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
+      size_t before = stepCandidates[j].list.size();
       auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
                                  stepHeaders[j], j);
       if (!holds) {
@@ -1143,6 +1147,15 @@ static int run(int argc, char **argv) {
         return finish(ErrorExit);
       }
       stepsHold = *holds;
+      if (stepCandidates[j].list.size() != before) {
+        for (size_t i = 0; i < stepHeaders.size(); ++i)
+          if (i != j) {
+            stepCandidates[i] = {stepCandidates[j].list, {}};
+            retainedSteps[i].reset();
+          }
+        stepsHold = kInduction;
+        j = SIZE_MAX; // the loop's increment makes it 0
+      }
     }
     if (stepsHold) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";

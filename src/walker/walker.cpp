@@ -2373,6 +2373,10 @@ private:
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
+    // A loop before the sequential step's loop: its candidates hold at every
+    // header a run reaches, since its own step checks them.
+    if (opts.inductionHeader)
+      candidates(l, fi, frame.arrivals[header], false, true);
     iterating = &tr;
     size_t baseDepth = callStack.size();
     region(frame, fi, l);

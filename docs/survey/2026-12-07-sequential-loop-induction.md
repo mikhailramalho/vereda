@@ -55,5 +55,27 @@ The wrapper caused 2 cleanup timeouts and hid rustc-path.txt in 11 tests.
 The corrected wrapper preserves process groups and supplies that file.
 The k-induction subset has 103 passes and 28 skips in 51.07 s.
 No nesting, multiple loop activations, or new write-set policies were added.
+## Candidates across the loops' steps (2026-12-08)
+
+After the merge with the loop-header candidates (#1093), the step for loop L
+also assumes each earlier loop's candidates where it abstracts that loop, on
+the arbitrary header state before its one iteration. That is sound because
+the proof needs every loop's step at the same bound, and the earlier loop's
+own step checks those candidates on its entry arrival and one iteration after
+its havoc; its arrival depends only on loops before it, so no step rests on
+a later one. All steps must therefore use the same candidates: a candidate
+one step drops is dropped from every step, the other steps are walked again,
+and the round restarts, once per dropped candidate. Without that,
+`kinduction_sequential_drop_false` (a wrong candidate the first loop's step
+refutes, which the second loop's step assumed first) is reported SUCCESSFUL.
+
+With it, `github_1092_3_true` (a flag kept in {0,1,2} by the first loop and
+asserted in the second) is proved at k = 1 in 0.12 s instead of ending
+UNKNOWN after 4.8 s, and `github_1092_2_true`, `interval_widening_delay` and
+`multi_property_kinduction_interval_success` turn from FUTURE to CORE.
+Several-loop mode now admits loops in any entry function, not one named
+main, and a bound stops at the first inconclusive step.
+
 Follow-up issues: nested loops and loops in loop-body callees remain #1106;
-several loops in a callee remain unsupported; printf in a loop remains #1107.
+several loops in a callee remain unsupported; printf in a loop remains #1107;
+invariants for callee loops from the call-site state remain #1129.
