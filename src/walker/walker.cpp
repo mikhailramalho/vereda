@@ -229,13 +229,12 @@ public:
 
   void entry(Function &f) {
     if (opts.induction) {
-      inductionEntry = &f;
-      auto &li = info(f).li;
-      if (li.empty() || std::next(li.begin()) != li.end() ||
-          !(*li.begin())->getSubLoops().empty() || threads)
-        throw Unsupported("k-induction needs one unnested loop in the entry function");
+      inductionLoop = nullptr;
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
+      if (!inductionLoop || threads ||
+          !enteredOnce(f, inductionLoop->getHeader()->getParent(), done))
+        throw Unsupported("k-induction needs one unnested loop, entered once");
     }
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str()));
@@ -1700,6 +1699,8 @@ private:
 
   // A first, deliberately restricted induction domain. Lifetime/provenance
   // changes need a richer pre-state than anyIteration currently constructs.
+  // The functions reachable from the entry function hold one loop between
+  // them, inductionLoop, without inner loops.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, bool body) {
     if (active.contains(&f))
@@ -1707,8 +1708,11 @@ private:
     if (!body && done.contains(&f))
       return;
     active.insert(&f);
-    if (&f != inductionEntry && !info(f).li.empty())
-      throw Unsupported("k-induction with loops in callees");
+    for (Loop *l : info(f).li) {
+      if ((inductionLoop && inductionLoop != l) || !l->getSubLoops().empty())
+        throw Unsupported("k-induction needs one unnested loop, entered once");
+      inductionLoop = l;
+    }
     for (Instruction &i : instructions(f)) {
       bool inside = body || info(f).li.getLoopFor(i.getParent());
       if (inside && isa<AllocaInst>(i))
@@ -1752,6 +1756,28 @@ private:
     }
     active.erase(&f);
     done.insert(&f);
+  }
+
+  // Whether a run calls g at most once: one call path leads from the entry
+  // function to it. The call graph of the reachable functions is acyclic
+  // (inductionCalls refuses recursion) and has no indirect calls, and each of
+  // them has a call path, so that holds when each function from g up has a
+  // single call site among them.
+  static bool enteredOnce(const Function &entry, const Function *g,
+                          const DenseSet<const Function *> &reachable) {
+    while (g != &entry) {
+      const Function *caller = nullptr;
+      for (const User *u : g->users())
+        if (auto *c = dyn_cast<CallBase>(u); c && reachable.contains(c->getFunction())) {
+          if (caller || c->getCalledOperand() != g)
+            return false;
+          caller = c->getFunction();
+        }
+      if (!caller)
+        return false;
+      g = caller;
+    }
+    return true;
   }
 
   // Whether the walk can evaluate c at l's header (analysis/candidates.h).
@@ -1888,11 +1914,17 @@ private:
       // Keep the back edge aside while walking the function's suffix.
       SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
       frame.arrivals.erase(header);
+      size_t returns = frame.returns.size();
       region(frame, fi, nullptr, header);
       drive(frame, nullptr, depth);
-      if (assumingIteration)
+      if (assumingIteration) {
         for (Arrival &a : back)
           a.guard = t.land(a.guard, t.lnot(assumedViolations));
+        // A path that leaves the loop in an assumed iteration ends where its
+        // function returns: the code after the call, in a loop in a callee,
+        // would otherwise check what this iteration only assumes.
+        frame.returns.truncate(returns);
+      }
       // No outer unwinding obligation: the final back edge ends the step.
       // Cuts in calls remain ordinary checks, even in assumed iterations.
       if (i == opts.induction || back.empty())
@@ -1905,7 +1937,7 @@ private:
 
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
-    if (opts.induction && header->getParent() == inductionEntry) {
+    if (opts.induction && l == inductionLoop) {
       induct(frame, fi, l, start);
       return;
     }
@@ -5781,7 +5813,7 @@ private:
   const BasicBlock *iterated = nullptr;
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
-  const Function *inductionEntry = nullptr;
+  Loop *inductionLoop = nullptr;
   bool assumingIteration = false;
   Term assumedViolations;
   // What a call without a body may write besides its arguments' objects:
