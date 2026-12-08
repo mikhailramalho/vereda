@@ -16,6 +16,4 @@ int main()
 // Imported from ESBMC regression/k-induction/interval_widening_delay
 // RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE

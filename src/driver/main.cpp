@@ -428,7 +428,8 @@ struct BMCState {
 // step is walked again at the same bound without it, until none fails: each
 // round drops one, so the rounds are at most the candidates.
 static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
-                                    bool &unavailable, vereda::walker::Candidates &candidates) {
+                                    bool &unavailable, vereda::walker::Candidates &candidates,
+                                    const BasicBlock *header = nullptr, size_t loop = 0) {
   if (unavailable)
     return false;
   if (property != Property::All && property != Property::UnreachCall)
@@ -462,6 +463,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.pragmaBounds = false;
       opts.induction = k;
       opts.candidates = &candidates;
+      opts.inductionHeader = header;
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
             fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
@@ -484,7 +486,10 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         std::string formula;
         state.solver->dump(formula);
         state.solver->pop();
-        if (!dump("step-k" + std::to_string(k) + ".smt2",
+        std::string name = "step-k" + std::to_string(k);
+        if (header)
+          name += "-loop" + std::to_string(loop + 1);
+        if (!dump(name + ".smt2",
                   [&](raw_ostream &os) { os << formula; }))
           return createStringError(inconvertibleErrorCode(), "cannot write inductive step formula");
         if (dumpSMTOnly)
@@ -1104,13 +1109,20 @@ static int run(int argc, char **argv) {
   // long loop does not wait for a walk of all of it. The largest bound is
   // never skipped.
   unsigned unwindsAt = 0, walked = 0;
-  std::unique_ptr<BMCState> retained, retainedStep;
+  std::unique_ptr<BMCState> retained;
+  auto stepHeaders = kInduction ? vereda::walker::inductionHeaders(*fn)
+                               : std::vector<const BasicBlock *>{};
+  if (stepHeaders.empty())
+    stepHeaders.push_back(nullptr);
+  std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   bool stepUnavailable = false;
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(*fn);
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe() << "\n";
+  // One copy per loop's step: each records the indices of its own checks.
+  std::vector<vereda::walker::Candidates> stepCandidates(stepHeaders.size(), candidates);
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
       continue;
@@ -1120,17 +1132,35 @@ static int run(int argc, char **argv) {
     progress("Checking bound k = " + std::to_string(k));
     if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
-    if (kInduction) {
-      auto step = inductiveStep(*fn, k, retainedStep, stepUnavailable, candidates);
-      if (!step) {
-        errs() << "vereda: " << toString(step.takeError()) << "\n";
+    // The proof needs every loop's step, so the first inconclusive one ends
+    // the round; the later steps resume from their own last bound. A step
+    // assumes the candidates of the loops before its own, which their steps
+    // check, so a candidate one step drops is dropped from all of them and
+    // the round starts again; each restart drops one.
+    bool stepsHold = kInduction;
+    for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
+      size_t before = stepCandidates[j].list.size();
+      auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
+                                 stepHeaders[j], j);
+      if (!holds) {
+        errs() << "vereda: " << toString(holds.takeError()) << "\n";
         return finish(ErrorExit);
       }
-      if (*step) {
-        info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
-        successful();
-        return finish(0);
+      stepsHold = *holds;
+      if (stepCandidates[j].list.size() != before) {
+        for (size_t i = 0; i < stepHeaders.size(); ++i)
+          if (i != j) {
+            stepCandidates[i] = {stepCandidates[j].list, {}};
+            retainedSteps[i].reset();
+          }
+        stepsHold = kInduction;
+        j = SIZE_MAX; // the loop's increment makes it 0
       }
+    }
+    if (stepsHold) {
+      info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
+      successful();
+      return finish(0);
     }
   }
   if (dumpSMTOnly) {
