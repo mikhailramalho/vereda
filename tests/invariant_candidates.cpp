@@ -1,10 +1,13 @@
-// The candidate producers (analysis/intervals.h, analysis/recurrences.h) on
+// The candidate producers (intervals.h, recurrences.h, differences.h) on
 // small loops: what each proposes, and that a wrapping loop gets no interval.
 #undef NDEBUG
 #include "analysis/intervals.h"
 #include "analysis/recurrences.h"
+#include "analysis/differences.h"
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/Support/SourceMgr.h>
 #include <cassert>
 #include <string>
@@ -133,4 +136,55 @@ exit:
 )");
   assert(described(recurrenceCandidates(*recurrences->getFunction("main"))) ==
          (Strings{"2*%i + -1*%j in [-5,-4)", "3*%i + -1*%k + %n in [0,1)"}));
+  // Conditional increments merge on the same edges; entry differences may
+  // have two independent symbolic starts. A mismatched increment is rejected.
+  auto differences = parse(R"(
+define i32 @main(i32 %a, i32 %b, i1 %choose, i1 %more) {
+entry:
+  br label %head
+head:
+  %x = phi i32 [ %a, %entry ], [ %xn, %latch ]
+  %y = phi i32 [ %b, %entry ], [ %yn, %latch ]
+  br i1 %choose, label %bump, label %latch
+bump:
+  %xi = add i32 %x, 1
+  %yi = add i32 %y, 1
+  br label %latch
+latch:
+  %xn = phi i32 [ %x, %head ], [ %xi, %bump ]
+  %yn = phi i32 [ %y, %head ], [ %yi, %bump ]
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %xn
+}
+)");
+  assert(described(differenceCandidates(*differences->getFunction("main"))) ==
+         (Strings{"%x + -1*%y + -1*%a + %b in [0,1)"}));
+  auto *bump = &*std::next(differences->getFunction("main")->begin(), 2);
+  auto *yi = cast<BinaryOperator>(&*std::next(bump->begin()));
+  yi->setOperand(1, ConstantInt::get(yi->getType(), 2));
+  assert(differenceCandidates(*differences->getFunction("main")).empty());
+
+  auto selects = parse(R"(
+define i32 @main(i32 %a, i32 %b, i1 %choose, i1 %more) {
+entry:
+  br label %head
+head:
+  %x = phi i32 [ %a, %entry ], [ %xn, %head ]
+  %y = phi i32 [ %b, %entry ], [ %yn, %head ]
+  %xi = add i32 %x, 1
+  %yi = add i32 %y, 1
+  %xn = select i1 %choose, i32 %xi, i32 %x
+  %yn = select i1 %choose, i32 %yi, i32 %y
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %xn
+}
+)");
+  assert(differenceCandidates(*selects->getFunction("main")).size() == 1);
+  auto *head = &*std::next(selects->getFunction("main")->begin());
+  auto *selectIncrement = cast<BinaryOperator>(&*std::next(head->begin(), 3));
+  selectIncrement->setOperand(1, ConstantInt::get(selectIncrement->getType(), 2));
+  assert(differenceCandidates(*selects->getFunction("main")).empty());
+
 }

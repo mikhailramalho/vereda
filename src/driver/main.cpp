@@ -1,5 +1,6 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
+#include "analysis/differences.h"
 #include "analysis/explicit_state.h"
 #include "analysis/intervals.h"
 #include "analysis/recurrences.h"
@@ -1074,6 +1075,8 @@ static int run(int argc, char **argv) {
   vereda::walker::Candidates candidates;
   if (kInduction) {
     candidates.list = vereda::analysis::intervalCandidates(*fn);
+    for (auto &c : vereda::analysis::differenceCandidates(*fn))
+      candidates.list.push_back(std::move(c));
     for (auto &c : vereda::analysis::recurrenceCandidates(*fn))
       candidates.list.push_back(std::move(c));
   }
