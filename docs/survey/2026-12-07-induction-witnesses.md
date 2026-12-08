@@ -133,6 +133,6 @@ with undefined behaviour is invalid.
 Nothing of this is small: candidates come from #35, and each needs a check
 in both walks. It stays under #37.
 
-Follow-up issues: #A (k-inductive loop invariants in correctness
-witnesses), #B (no-overflow witnesses), #C (measure how many TRUE answers
+Follow-up issues: #1087 (k-inductive loop invariants in correctness
+witnesses), #1088 (no-overflow witnesses), #1089 (measure how many TRUE answers
 an invariant-free witness gets confirmed)
