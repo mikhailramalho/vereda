@@ -263,7 +263,7 @@ would be checked as an assumption at each allocation and each store into
 such objects rather than as a formula at the header. Allocation sites in C
 source (Eva's `__malloc_main_l538`, Crab's allocation tags) map to Vereda's
 objects through the malloc call's debug location. This is deferred until some
-source exports such facts (ISSUE-B).
+source exports such facts (#1100).
 
 ## Recommendation
 
@@ -315,7 +315,7 @@ Not worth pursuing now:
 - SeaHorn: pinned to LLVM 14 or 18, heavy, and its invariants come from Clam.
 - Frama-C Eva: strong heap reasoning, but exporting loop-head states needs
   an OCaml plugin and gives C-level facts; revisit it as a heap source if
-  ISSUE-B goes ahead.
+  #1100 goes ahead.
 
-Follow-up issues: ISSUE-A (witness import through the clang splice, and the
-headroom measurement), ISSUE-B (candidates over heap objects).
+Follow-up issues: #1099 (witness import through the clang splice, and the
+headroom measurement), #1100 (candidates over heap objects).
