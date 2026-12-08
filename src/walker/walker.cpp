@@ -1706,7 +1706,8 @@ private:
 
   // A first, deliberately restricted induction domain. Lifetime/provenance
   // changes need a richer pre-state than anyIteration currently constructs.
-  // Admit one loop across the reachable functions, or several loops in main.
+  // Admit one loop across the reachable functions, or several loops in the
+  // entry function (inductionHeaders).
   // Every loop is unnested; a loop body calls only loop-free functions.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, bool body) {
@@ -1717,7 +1718,7 @@ private:
     active.insert(&f);
     for (Loop *l : info(f).li) {
       if ((!opts.inductionHeader && inductionLoop && inductionLoop != l) ||
-          (opts.inductionHeader && (f.getName() != "main" || body)) ||
+          (opts.inductionHeader && (&f != opts.inductionHeader->getParent() || body)) ||
           !l->getSubLoops().empty())
         throw Unsupported("k-induction needs one unnested loop, entered once");
       inductionLoop = l;

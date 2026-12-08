@@ -1132,17 +1132,18 @@ static int run(int argc, char **argv) {
     progress("Checking bound k = " + std::to_string(k));
     if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained); r != BoundTooSmall)
       return r;
+    // The proof needs every loop's step, so the first inconclusive one ends
+    // the round; the later steps resume from their own last bound.
     bool stepsHold = kInduction;
-    if (kInduction)
-      for (size_t j = 0; j < stepHeaders.size(); ++j) {
-        auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
-                                   stepHeaders[j], j);
-        if (!holds) {
-          errs() << "vereda: " << toString(holds.takeError()) << "\n";
-          return finish(ErrorExit);
-        }
-        stepsHold = stepsHold && *holds;
+    for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
+      auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
+                                 stepHeaders[j], j);
+      if (!holds) {
+        errs() << "vereda: " << toString(holds.takeError()) << "\n";
+        return finish(ErrorExit);
       }
+      stepsHold = *holds;
+    }
     if (stepsHold) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       successful();
