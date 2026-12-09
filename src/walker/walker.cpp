@@ -1914,7 +1914,10 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
-    auto &[list, indices] = *opts.candidates;
+    auto &list = opts.candidates->list;
+    auto &indices = opts.candidates->checks;
+    auto &evidence = opts.candidates->evidence;
+    evidence.resize(list.size());
     indices.resize(list.size(), SIZE_MAX);
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
     for (size_t n = 0; n < list.size(); ++n) {
@@ -1935,6 +1938,10 @@ private:
             violated, key);
       assumingIteration = assuming;
       indices[n] = claims.lookup(key);
+      if (assume)
+        evidence[n].stepChecked = true;
+      else
+        evidence[n].entryChecked = true;
     }
     if (assume)
       for (auto [a, h] : zip(arrivals, all))
@@ -2030,6 +2037,12 @@ private:
 
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
+    if (opts.reachedHeaders && !start && !summary && !iterating) {
+      Term guard = anyGuard(frame.arrivals[header]);
+      auto [it, inserted] = opts.reachedHeaders->try_emplace(header, guard);
+      if (!inserted)
+        it->second = t.lor(it->second, guard);
+    }
     if (opts.induction && l == inductionLoop) {
       if (opts.inductionHeader)
         sequentialInduct(frame, fi, l, start);
