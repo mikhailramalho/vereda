@@ -1863,6 +1863,8 @@ private:
     auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
     if (!w || c.terms.empty() || c.header != l->getHeader())
       return false;
+    if (c.modulus && (c.modulus->getBitWidth() != w || c.modulus->isZero()))
+      return false;
     for (const ConstantRange &r : c.allowed)
       if (r.getBitWidth() != w)
         return false;
@@ -1910,6 +1912,8 @@ private:
         x = t.mul(t.bv(coefficient), x);
       sum = sum ? t.add(sum, x) : x;
     }
+    if (c.modulus)
+      sum = t.urem(sum, t.bv(*c.modulus));
     Term in = t.boolean(false);
     for (const ConstantRange &r : c.allowed)
       in = t.lor(in, r.isFullSet() ? t.boolean(true)

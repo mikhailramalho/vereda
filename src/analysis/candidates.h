@@ -13,6 +13,7 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Value.h>
 #include <llvm/Support/raw_ostream.h>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,8 +21,9 @@
 namespace vereda::analysis {
 
 // At every visit of header, the sum of coefficient times value over terms,
-// wrapping at their one integer width, lies in one of allowed: a range, a
-// few single values (a finite set), or one value (an affine equality).
+// wrapping at their one integer width, optionally reduced by an unsigned
+// remainder, lies in one of allowed: a range, a few single values (a finite
+// set), or one value (an affine equality or remainder equality).
 struct Candidate {
   const llvm::BasicBlock *header;
   // A value is a phi of header, an integer global (a scalar cell: what it
@@ -30,6 +32,9 @@ struct Candidate {
   // dominates header. The step ignores a candidate with any other value.
   std::vector<std::pair<const llvm::Value *, llvm::APInt>> terms;
   llvm::SmallVector<llvm::ConstantRange, 1> allowed;
+  // When present, take the unsigned remainder of the wrapping linear sum
+  // before testing allowed. The modulus has the sum's width and is nonzero.
+  std::optional<llvm::APInt> modulus = std::nullopt;
 
   // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
   // where upper is below lower.
@@ -44,6 +49,10 @@ struct Candidate {
         os << "*";
       }
       value->printAsOperand(os, false);
+    }
+    if (modulus) {
+      os << " urem ";
+      modulus->print(os, false);
     }
     os << " in ";
     for (const llvm::ConstantRange &r : allowed)
