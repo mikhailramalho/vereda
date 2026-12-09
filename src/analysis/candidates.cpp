@@ -16,10 +16,11 @@ using namespace llvm;
 namespace vereda::analysis {
 
 // A header phi that indexes a fixed-size object in its loop, directly or
-// through an extension, proposed below that object's element count. The exit test
-// of a search such as loop-acceleration/array_4's (for (i = 0; A[i] != 0;
-// i++), with A's last element 0) says nothing about i, so intervals lose it,
-// yet the bound is inductive while the loop keeps the element that stops it.
+// through an extension, proposed below that object's element count. The
+// exit test of a search such as loop-acceleration/array_4's (for (i = 0;
+// A[i] != 0; i++), with A's last element 0) says nothing about i, so
+// intervals lose it, yet the bound is inductive while the loop keeps the
+// element that stops it.
 static std::vector<Candidate> sizeCandidates(Function &f) {
   DominatorTree dt(f);
   LoopInfo li(dt);
