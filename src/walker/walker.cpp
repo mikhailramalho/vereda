@@ -236,8 +236,10 @@ public:
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
+        // Loops of callees called from a loop body are unrolled inside it.
         for (const Function *callee : done)
-          if (!info(*const_cast<Function *>(callee)).li.empty() &&
+          if (inductionContexts.contains({callee, 0}) &&
+              !info(*const_cast<Function *>(callee)).li.empty() &&
               !enteredOnce(f, callee, done))
             throw Unsupported("k-induction needs one unnested loop, entered once");
         auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
