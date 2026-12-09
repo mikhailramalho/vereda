@@ -219,36 +219,37 @@ def compile_and_link(args, flags, inputs, tmp, run):
             continue
         print(tag, "Compiling", source)
         ir = os.path.join(tmp, os.path.basename(source) + ext)
+        # The command without the witness's invariants, if they changed the source.
+        fallback = None
         if source.endswith(".rs"):
             cmd = [args.rustc, "--edition=2024", "--crate-type=bin", "-C", "panic=abort",
                    "-C", "opt-level=0", "-C", "overflow-checks=on", "-g",
                    "--emit=" + ("llvm-ir" if args.keep_ir else "llvm-bc"), source, "-o", ir]
         else:
             compiled, mapping = physical_lines(source, tmp)
-            original, original_mapping = compiled, mapping[:]
+            includes = ["-I" + d for d in args.I] + ["-D" + d for d in args.D]
             if args.invariant_witness:
                 from witness_input import read_invariants, splice_invariants
-                command = ([args.clang] + CLANG_FLAGS + flags + ["-I" + d for d in args.I]
-                           + ["-D" + d for d in args.D])
                 claims = read_invariants(args.invariant_witness)
                 if args.witness_uninit_check:
                     print("[INFO] Skipped witness invariants: uninitialized-read checking "
                           "would observe injected reads")
                     claims = []
+                original, original_mapping = compiled, mapping[:]
                 compiled, extra = splice_invariants(compiled, claims,
-                                                    command, tmp, source)
+                                                    [args.clang] + CLANG_FLAGS + flags + includes,
+                                                    tmp, source)
                 mapping += extra
-            cmd = ([args.clang] + CLANG_FLAGS + flags + mapping + ["-I" + d for d in args.I]
-                   + ["-D" + d for d in args.D] + textual + [compiled, "-o", ir])
+                if compiled != original and source.endswith((".c", ".i")):
+                    fallback = ([args.clang] + CLANG_FLAGS + flags + original_mapping + includes
+                                + textual + [original, "-o", ir])
+            cmd = ([args.clang] + CLANG_FLAGS + flags + mapping + includes
+                   + textual + [compiled, "-o", ir])
         if run(cmd) != 0:
-            if source.endswith((".c", ".i")) and args.invariant_witness and compiled != original:
-                print("[INFO] Skipped witness invariants: clang rejected the instrumented source")
-                cmd = ([args.clang] + CLANG_FLAGS + flags + original_mapping
-                       + ["-I" + d for d in args.I] + ["-D" + d for d in args.D]
-                       + textual + [original, "-o", ir])
-                if run(cmd) != 0:
-                    return None
-            else:
+            if not fallback:
+                return None
+            print("[INFO] Skipped witness invariants: clang rejected the instrumented source")
+            if run(fallback) != 0:
                 return None
         irs.append(ir)
     if len(irs) == 1:
