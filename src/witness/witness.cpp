@@ -14,6 +14,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <map>
 #include <random>
+#include <set>
 #include <unordered_map>
 
 using namespace llvm;
@@ -173,7 +174,7 @@ static std::optional<std::pair<unsigned, unsigned>> keyword(const Source &file, 
     return std::nullopt;
   auto isIdent = [](char c) { return isAlnum(c) || c == '_'; };
   StringRef word = text.drop_front(pos).take_while(isIdent);
-  if (word == "while" || word == "for")
+  if (word == "while" || word == "for" || word == "do")
     return std::pair<unsigned, unsigned>{line, col};
   StringRef before = text.take_front(pos).rtrim();
   if (!before.consume_back("("))
@@ -523,12 +524,42 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   return Error::success();
 }
 
-Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ostream &os) {
+Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ostream &os,
+                         ArrayRef<LoopInvariant> invariants) {
   auto files = inputFiles(info);
   if (files.empty())
     return createStringError("no input file can be read");
   header(os, "invariant_set", files, info, entry);
-  os << "  content: []\n";
+  std::string content;
+  raw_string_ostream out(content);
+  std::set<std::tuple<std::string, unsigned, unsigned, std::string>> seen;
+  for (const auto &invariant : invariants) {
+    const auto &loc = invariant.location;
+    auto file = files.find(loc.file);
+    if (file == files.end() || !loc.line)
+      continue;
+    auto point = keyword(file->second, loc.line, loc.col);
+    if (!point)
+      continue;
+    StringRef word = file->second.line(point->first).drop_front(point->second - 1)
+                         .take_while([](char c) { return isAlnum(c) || c == '_'; });
+    if ((word != "for" && word != "while" && word != "do") ||
+        !seen.emplace(loc.file, point->first, point->second,
+                                invariant.expression).second)
+      continue;
+    out << "    - invariant:\n        type: loop_invariant\n        location:\n          file_name: ";
+    writeQuoted(out, loc.file);
+    out << "\n          line: " << point->first << "\n          column: " << point->second
+        << "\n          function: ";
+    writeQuoted(out, loc.function);
+    out << "\n        value: ";
+    writeQuoted(out, invariant.expression);
+    out << "\n        format: c_expression\n";
+  }
+  if (content.empty())
+    os << "  content: []\n";
+  else
+    os << "  content:\n" << content;
   return Error::success();
 }
 

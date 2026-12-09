@@ -12,8 +12,9 @@ namespace vereda::analysis {
 
 // Candidates at reachable loop headers from shared function summaries. The
 // entry starts with global initializers; callees receive arguments and cells.
-// Function inputs join call sites and widen on growth. Recursion suppresses
-// interval candidates; unsupported calls forget effects.
+// Function inputs join call sites and widen on growth. Recursive calls read
+// the callee's current summary, repeated until no summary changes;
+// unsupported calls forget effects.
 std::vector<Candidate> intervalCandidates(const llvm::Function &f);
 
 } // namespace vereda::analysis

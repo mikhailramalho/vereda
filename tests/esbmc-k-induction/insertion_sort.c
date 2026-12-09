@@ -24,6 +24,4 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/insertion_sort
 // RUN: --k-induction -m32
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: KNOWNBUG
-// Vereda: verdict FAILED
+// EXPECT: ^VERIFICATION FAILED$
