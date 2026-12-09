@@ -1719,13 +1719,13 @@ private:
   // The outer loop is entered once. A bounded inner loop is unrolled with
   // the base case's bound; its unwinding checks remain checked even in
   // assumed outer iterations. The checked cuts cover early inner
-  // violations that the base case has not reached yet.
-  void inductionInner(Function &f, Loop *l) {
+  // violations that the base case has not reached yet. The inner bound need
+  // not be known statically: its cut must be proved unreachable from the arbitrary
+  // outer pre-state, including in the assumed iterations.
+  void inductionInner(Loop *l) {
     if (l == inductionLoop || (inductionInnerLoop && inductionInnerLoop != l) ||
         !l->getSubLoops().empty())
       throw Unsupported("k-induction needs at most two loop levels");
-    if (!isa<SCEVConstant>(loopsFor(info(f), f).scev().getConstantMaxBackedgeTakenCount(l)))
-      throw Unsupported("k-induction needs a constant bound for the inner loop");
     inductionInnerLoop = l;
   }
 
@@ -1748,13 +1748,13 @@ private:
       } else if (body) {
         if (body != 1)
           throw Unsupported("k-induction needs at most two loop levels");
-        inductionInner(f, l);
+        inductionInner(l);
       } else {
         if ((inductionLoop && inductionLoop != l) || inductionInnerLoop == l)
           throw Unsupported("k-induction needs one outer loop, entered once");
         inductionLoop = l;
         for (Loop *inner : l->getSubLoops())
-          inductionInner(f, inner);
+          inductionInner(inner);
       }
     }
     for (Instruction &i : instructions(f)) {
@@ -2056,7 +2056,8 @@ private:
     // and its header keeps the IR, debug info and loop numbers as they were.
     // Under termination such a path is the violation, so the loop unrolls
     // and the bound's unwinding check reports it.
-    if (opts.property != Property::Termination && endless(fi, l)) {
+    if (opts.property != Property::Termination &&
+        !(opts.induction && l == inductionInnerLoop) && endless(fi, l)) {
       frame.arrivals.erase(header);
       return;
     }
@@ -2070,7 +2071,8 @@ private:
       if (!pragma && getBooleanLoopAttribute(l, "llvm.loop.unroll.enable"))
         pragma = 0;
     }
-    if (!pragma && opts.summarise && !opts.uninitCheck && summarise(frame, fi, l, start))
+    if (!pragma && opts.summarise && !opts.uninitCheck &&
+        !(opts.induction && l == inductionInnerLoop) && summarise(frame, fi, l, start))
       return;
     unsigned number = fi.loopNumber.lookup(l);
     auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
