@@ -230,7 +230,7 @@ public:
   void entry(Function &f) {
     if (opts.induction) {
       inductionLoop = nullptr;
-      inductionInnerLoop = nullptr;
+      inductionInnerLoops.clear();
       inductionContexts.clear();
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
@@ -423,7 +423,7 @@ private:
   bool canCheckpoint(Term guard) const {
     // A larger induction bound also deepens every inner unrolling. Rebuild
     // nested steps so no hypothesis or cut retains the old inner bound.
-    return incremental && !(opts.induction && inductionInnerLoop) && !summary &&
+    return incremental && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
            !stopped && !truncatedInner && !t.isFalse(guard);
   }
 
@@ -1714,25 +1714,19 @@ private:
     state.saved = t.lor(state.saved, save);
   }
 
-  // A first, deliberately restricted induction domain. Lifetime/provenance
-  // changes need a richer pre-state than anyIteration currently constructs.
-  // The outer loop is entered once. A bounded inner loop is unrolled with
-  // the base case's bound; its unwinding checks remain checked even in
-  // assumed outer iterations. The checked cuts cover early inner
-  // violations that the base case has not reached yet. The inner bound need
-  // not be known statically: its cut must be proved unreachable from the arbitrary
-  // outer pre-state, including in the assumed iterations.
+  // Every loop below the inducted loop unrolls to the base case's bound.
+  // Its cuts remain checked even in assumed iterations. Applying this at
+  // each depth covers early violations before any inner run completes.
   void inductionInner(Loop *l) {
-    if (l == inductionLoop || (inductionInnerLoop && inductionInnerLoop != l) ||
-        !l->getSubLoops().empty())
-      throw Unsupported("k-induction needs at most two loop levels");
-    inductionInnerLoop = l;
+    if (l == inductionLoop)
+      throw Unsupported("k-induction needs one outer loop, entered once");
+    inductionInnerLoops.insert(l);
+    for (Loop *inner : l->getSubLoops())
+      inductionInner(inner);
   }
 
-  // Admit one outer loop across the reachable functions, with at most one
-  // bounded inner loop (inductionInner), or several unnested loops in the
-  // entry function (inductionHeaders). Other calls from a loop body reach
-  // only loop-free functions.
+  // Admit one outer loop across the reachable functions, with checked inner
+  // unrolling at every depth, or several outer loops in the entry function.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
@@ -1741,16 +1735,16 @@ private:
       return;
     active.insert(&f);
     for (Loop *l : info(f).li) {
-      if (opts.inductionHeader) {
-        if (&f != opts.inductionHeader->getParent() || body || !l->getSubLoops().empty())
-          throw Unsupported("k-induction needs one unnested loop, entered once");
-        inductionLoop = l;
-      } else if (body) {
-        if (body != 1)
-          throw Unsupported("k-induction needs at most two loop levels");
+      if (body) {
         inductionInner(l);
+      } else if (opts.inductionHeader) {
+        if (&f != opts.inductionHeader->getParent())
+          throw Unsupported("k-induction needs outer loops in the entry function");
+        inductionLoop = l;
+        for (Loop *inner : l->getSubLoops())
+          inductionInner(inner);
       } else {
-        if ((inductionLoop && inductionLoop != l) || inductionInnerLoop == l)
+        if ((inductionLoop && inductionLoop != l) || inductionInnerLoops.contains(l))
           throw Unsupported("k-induction needs one outer loop, entered once");
         inductionLoop = l;
         for (Loop *inner : l->getSubLoops())
@@ -2010,8 +2004,12 @@ private:
   // Retain this prefix; on resume the arbitrary-header obligation is rebuilt.
   void sequentialInduct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
     BasicBlock *header = l->getHeader();
-    if (!start)
+    if (!start) {
       inductionEntry = frame.arrivals[header];
+      // A preceding loop's transition may have no path to this header.
+      if (inductionEntry.empty())
+        return;
+    }
     checkingInduction = true;
     assumingIteration = false;
     Transition iteration;
@@ -2051,7 +2049,7 @@ private:
         induct(frame, fi, l, start);
       return;
     }
-    if (opts.inductionHeader) {
+    if (opts.inductionHeader && !inductionInnerLoops.contains(l)) {
       if (checkingInduction) {
         frame.arrivals.erase(header);
       } else {
@@ -2071,7 +2069,7 @@ private:
     // Under termination such a path is the violation, so the loop unrolls
     // and the bound's unwinding check reports it.
     if (opts.property != Property::Termination &&
-        !(opts.induction && l == inductionInnerLoop) && endless(fi, l)) {
+        !(opts.induction && inductionInnerLoops.contains(l)) && endless(fi, l)) {
       frame.arrivals.erase(header);
       return;
     }
@@ -2086,7 +2084,7 @@ private:
         pragma = 0;
     }
     if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && l == inductionInnerLoop) && summarise(frame, fi, l, start))
+        !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start))
       return;
     unsigned number = fi.loopNumber.lookup(l);
     auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
@@ -5961,7 +5959,7 @@ private:
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
   Loop *inductionLoop = nullptr;
-  Loop *inductionInnerLoop = nullptr;
+  DenseSet<Loop *> inductionInnerLoops;
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
   bool checkingInduction = false;
   SmallVector<Arrival, 2> inductionEntry;
