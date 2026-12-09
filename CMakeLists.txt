@@ -41,6 +41,7 @@ add_library(libvereda STATIC
   src/analysis/candidates.cpp
   src/analysis/intervals.cpp
   src/analysis/loops.cpp
+  src/analysis/path_equalities.cpp
   src/analysis/recurrences.cpp
   src/analysis/termination.cpp
   src/analysis/writes.cpp
