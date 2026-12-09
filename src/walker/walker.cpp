@@ -56,11 +56,16 @@ struct FunctionInfo {
       for (BasicBlock *succ : successors(bb))
         if (index.lookup(succ) <= index.lookup(bb) && !dt.dominates(succ, bb))
           throw Unsupported("irreducible control flow in " + llvm::demangle(f.getName().str()));
+    auto add = [&](const Loop *region, BasicBlock *bb) {
+      auto &blocks = regionBlocks[region];
+      regionIndex[{region, bb}] = blocks.size();
+      blocks.push_back(bb);
+    };
     for (BasicBlock *bb : rpo) {
       Loop *in = li.getLoopFor(bb);
-      regionBlocks[in].push_back(bb);
+      add(in, bb);
       if (in && in->getHeader() == bb)
-        regionBlocks[in->getParentLoop()].push_back(bb);
+        add(in->getParentLoop(), bb);
     }
     // ESBMC numbers a function's loops in the order of their back edges: an
     // inner loop before the loop around it, siblings in program order.
@@ -73,6 +78,9 @@ struct FunctionInfo {
   LoopInfo li;
   std::unique_ptr<analysis::Loops> loops;
   DenseMap<const Loop *, SmallVector<BasicBlock *, 8>> regionBlocks;
+  // Where each block sits in its region's list, for region() to resume
+  // after it without scanning the list.
+  DenseMap<std::pair<const Loop *, const BasicBlock *>, unsigned> regionIndex;
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
   DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
@@ -236,7 +244,14 @@ public:
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
-        inductionLoop = info(f).li.getLoopFor(opts.inductionHeader);
+        // Loops of callees called from a loop body are unrolled inside it.
+        for (const Function *callee : done)
+          if (inductionContexts.contains({callee, 0}) &&
+              !info(*const_cast<Function *>(callee)).li.empty() &&
+              !enteredOnce(f, callee, done))
+            throw Unsupported("k-induction needs one unnested loop, entered once");
+        auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
+        inductionLoop = info(selected).li.getLoopFor(opts.inductionHeader);
         if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
           throw Unsupported("invalid induction loop header");
         assumingIteration = true;
@@ -1275,12 +1290,14 @@ private:
     auto it = fi.regionBlocks.find(l);
     if (it == fi.regionBlocks.end())
       return;
-    for (BasicBlock *bb : it->second) {
-      if (after) {
-        if (bb == after)
-          after = nullptr;
-        continue;
-      }
+    size_t first = 0;
+    if (after) {
+      auto at = fi.regionIndex.find({l, after});
+      if (at == fi.regionIndex.end())
+        return;
+      first = at->second + 1;
+    }
+    for (BasicBlock *bb : drop_begin(it->second, first)) {
       if (l && cutAtBody(bb))
         return;
       Loop *inner = fi.li.getLoopFor(bb);
@@ -1503,10 +1520,11 @@ private:
     while (seen.insert(bb).second) {
       if (any_of(l->getSubLoops(), [&](Loop *sub) { return sub->contains(bb); }))
         break;
-      auto *br = dyn_cast<BranchInst>(bb->getTerminator());
-      if (!br)
+      Instruction *br = bb->getTerminator();
+      if (!isa<UncondBrInst, CondBrInst>(br))
         break;
-      bool exiting = br->isConditional() &&
+      bool conditional = isa<CondBrInst>(br);
+      bool exiting = conditional &&
                      l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1));
       // Extend only tests sharing the header's exit block. A distinct exit
       // can start a body check, break or allocation-failure loop. Crossing
@@ -1517,7 +1535,7 @@ private:
           break;
         exit = outside;
       }
-      if ((!exiting && br->isConditional()) || (!frontier && !exiting))
+      if ((!exiting && conditional) || (!frontier && !exiting))
         break;
       BasicBlock *next = br->getSuccessor(exiting && !l->contains(br->getSuccessor(0)) ? 1 : 0);
       if (!l->contains(next) || seen.contains(next))
@@ -1732,7 +1750,8 @@ private:
   }
 
   // Admit one outer loop across the reachable functions, with checked inner
-  // unrolling at every depth, or several outer loops in the entry function.
+  // unrolling at every depth, or several outer loops across functions entered
+  // once (inductionHeaders).
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
@@ -1744,9 +1763,8 @@ private:
       if (body) {
         inductionInner(l);
       } else if (opts.inductionHeader) {
-        if (&f != opts.inductionHeader->getParent())
-          throw Unsupported("k-induction needs outer loops in the entry function");
-        inductionLoop = l;
+        if (l->getHeader() == opts.inductionHeader)
+          inductionLoop = l;
         for (Loop *inner : l->getSubLoops())
           inductionInner(inner);
       } else {
@@ -1915,37 +1933,41 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
-    auto &list = opts.candidates->list;
-    auto &indices = opts.candidates->checks;
-    auto &evidence = opts.candidates->evidence;
-    evidence.resize(list.size());
-    indices.resize(list.size(), SIZE_MAX);
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
-    for (size_t n = 0; n < list.size(); ++n) {
-      if (!evaluable(list[n], l, fi))
-        continue;
-      Term violated = t.boolean(false);
-      for (auto [a, h] : zip(arrivals, all)) {
-        Term in = holds(list[n], a);
-        violated = t.lor(violated, t.land(a.guard, t.lnot(in)));
-        h = t.land(h, in);
+    // Only the ordinary candidates keep evidence, for witness invariants.
+    auto collect = [&](const auto &list, auto &indices,
+                       decltype(opts.candidates->evidence) *evidence) {
+      indices.resize(list.size(), SIZE_MAX);
+      if (evidence)
+        evidence->resize(list.size());
+      for (size_t n = 0; n < list.size(); ++n) {
+        if (!evaluable(list[n], l, fi))
+          continue;
+        Term violated = t.boolean(false);
+        for (auto [a, h] : zip(arrivals, all)) {
+          Term in = holds(list[n], a);
+          violated = t.lor(violated, t.land(a.guard, t.lnot(in)));
+          h = t.land(h, in);
+        }
+        if (!check)
+          continue;
+        // An ordinary check even in an assumed iteration.
+        bool assuming = std::exchange(assumingIteration, false);
+        ClaimKey key{&list[n], l};
+        claim(checks::Property::Assertion, loopLocation(l), "loop invariant candidate", "", 0,
+              violated, key);
+        assumingIteration = assuming;
+        indices[n] = claims.lookup(key);
+        if (evidence) {
+          if (!opts.induction)
+            checks[indices[n]].baseCandidate = n;
+          (assume ? (*evidence)[n].stepChecked : (*evidence)[n].entryChecked) = true;
+        }
       }
-      if (!check)
-        continue;
-      // An ordinary check even in an assumed iteration.
-      bool assuming = std::exchange(assumingIteration, false);
-      ClaimKey key{&list[n], l};
-      claim(checks::Property::Assertion, loopLocation(l), "loop invariant candidate", "", 0,
-            violated, key);
-      assumingIteration = assuming;
-      indices[n] = claims.lookup(key);
-      if (!opts.induction)
-        checks[indices[n]].baseCandidate = n;
-      if (assume)
-        evidence[n].stepChecked = true;
-      else
-        evidence[n].entryChecked = true;
-    }
+    };
+    collect(opts.candidates->list, opts.candidates->checks, &opts.candidates->evidence);
+    if (is_contained(opts.candidateInner, l->getHeader()))
+      collect(opts.candidates->innerBounds, opts.candidates->innerChecks, nullptr);
     if (assume)
       for (auto [a, h] : zip(arrivals, all))
         a.guard = t.land(a.guard, h);
@@ -2458,17 +2480,27 @@ private:
       return;
     auto arrivals = std::move(in->second);
     frame.arrivals.erase(in);
+    // Establish the hypotheses on outside arrivals before forgetting writes.
+    // The candidate loop drops any refuted entry or preservation claim and
+    // rebuilds the step, including every transition that assumed it.
+    bool refine = is_contained(opts.candidateInner, l->getHeader());
+    if (refine)
+      candidates(l, fi, arrivals, true, false);
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
     auto pre = anyIteration(frame, fi, l, st, guard);
     frame.arrivals[l->getHeader()].push_back({guard, pre, st, common(arrivals)});
+    if (refine)
+      candidates(l, fi, frame.arrivals[l->getHeader()], false, true);
     Transition iteration;
     auto *outer = std::exchange(iterating, &iteration);
     bool assuming = std::exchange(assumingIteration, false);
     size_t depth = callStack.size();
     region(frame, fi, l);
     drive(frame, l, depth);
+    if (refine)
+      candidates(l, fi, frame.arrivals[l->getHeader()], true, false);
     frame.arrivals.erase(l->getHeader());
     assumingIteration = assuming;
     iterating = outer;
@@ -6105,11 +6137,31 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
 }
 
 std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
-  DominatorTree dt(entry);
-  LoopInfo li(dt);
   std::vector<const BasicBlock *> headers;
-  for (Loop *l : li)
-    headers.push_back(l->getHeader());
+  DenseSet<const Function *> seen;
+  SmallVector<Function *, 8> pending{&entry};
+  while (!pending.empty()) {
+    Function &f = *pending.pop_back_val();
+    if (!seen.insert(&f).second)
+      continue;
+    DominatorTree dt(f);
+    LoopInfo li(dt);
+    for (Loop *l : li)
+      headers.push_back(l->getHeader());
+    // A loop called from a loop body belongs to the existing nested-loop
+    // audit, rather than adding a sequential step of its own.
+    SmallVector<Function *, 8> callees;
+    for (Instruction &i : instructions(f)) {
+      if (li.getLoopFor(i.getParent()))
+        continue;
+      if (auto *c = dyn_cast<CallBase>(&i))
+        if (Function *callee = ir::calledFunction(*c); callee && !callee->isDeclaration())
+          callees.push_back(callee);
+    }
+    // The stack visits the callees in call order.
+    for (Function *callee : reverse(callees))
+      pending.push_back(callee);
+  }
   return headers.size() > 1 ? headers : std::vector<const BasicBlock *>{};
 }
 

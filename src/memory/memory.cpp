@@ -2731,20 +2731,22 @@ Term Memory::load(State &st, Term p, Type *ty) {
         encode::Terms::Known bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
         if (std::optional<encode::Terms::Range> r = t.range(off, bounds)) {
           constexpr uint64_t MaxFoldDomain = 16;
-          // Larger uniform domains need no choice tree; bound their byte lookups.
+          // Bound both uniform scans and pointer choice trees by the bytes read.
           constexpr uint64_t MaxFoldBytes = MinSeparate;
-          constexpr uint64_t MaxPtrChoices = 8;
+          constexpr unsigned InlinePtrChoices = 8;
           uint64_t count = r->lo == r->hi ? 1 : (r->hi - r->lo) / r->stride + 1;
           if (count >= 1 && (count <= MaxFoldDomain || count <= MaxFoldBytes / n)) {
-            bool needChoices = ty->isPointerTy() && count <= MaxPtrChoices;
+            // Reconstruct pointers before joining the entries. Joining address
+            // bytes first leaves a symbolic base subtraction in every load.
+            bool needChoices = ty->isPointerTy();
             auto concatBytes = [&](const SmallVectorImpl<Term> &bs) {
               Term bits = bs[0];
               for (unsigned b = 1; b < n; ++b)
                 bits = t.concat(bs[b], bits);
               return bits;
             };
-            SmallVector<State::Cell, MaxPtrChoices> choiceCells;
-            SmallVector<SmallVector<Term, 8>, MaxPtrChoices> choiceBytes;
+            SmallVector<State::Cell, InlinePtrChoices> choiceCells;
+            SmallVector<SmallVector<Term, 8>, InlinePtrChoices> choiceBytes;
             if (needChoices) {
               choiceCells.reserve(count);
               choiceBytes.reserve(count);
@@ -2806,7 +2808,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
                   return finishLoad(first0, bits0);
                 }
               } else {
-                SmallVector<Term, MaxPtrChoices> choiceBits;
+                SmallVector<Term, InlinePtrChoices> choiceBits;
                 choiceBits.reserve(count);
                 bits0 = concatBytes(choiceBytes[0]);
                 choiceBits.push_back(bits0);
