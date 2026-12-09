@@ -60,4 +60,9 @@ std::vector<Candidate> reachableCandidates(llvm::Function &entry);
 // conditional updates are not affine recurrences. Every proposal is checked.
 std::vector<Candidate> comparisonCandidates(const llvm::BasicBlock &header);
 
+// Affine comparisons and unit-increment exit proposals, translated through
+// nested carried phis to this header and its enclosing headers. Every
+// relation remains a checked claim.
+std::vector<Candidate> relationalCandidates(const llvm::BasicBlock &header);
+
 } // namespace vereda::analysis
