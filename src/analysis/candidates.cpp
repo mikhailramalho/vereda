@@ -1,4 +1,5 @@
 #include "analysis/candidates.h"
+#include "ir/callee.h"
 #include "analysis/differences.h"
 #include "analysis/intervals.h"
 #include "analysis/recurrences.h"
@@ -24,7 +25,7 @@ std::vector<Candidate> reachableCandidates(Function &entry) {
       out.push_back(std::move(c));
     for (Instruction &i : instructions(f))
       if (auto *call = dyn_cast<CallBase>(&i))
-        if (Function *callee = call->getCalledFunction())
+        if (Function *callee = ir::calledFunction(*call))
           work.push_back(callee);
   }
   return out;

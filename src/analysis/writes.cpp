@@ -1,4 +1,5 @@
 #include "analysis/writes.h"
+#include "ir/callee.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
 
@@ -17,7 +18,7 @@ using namespace llvm;
 namespace vereda::analysis {
 
 bool printfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
-  auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+  auto *f = ir::calledFunction(c);
   StringRef format;
   if (!f || !f->isDeclaration() || f->getName() != "printf" ||
       !c.getFunctionType()->isVarArg() || c.getFunctionType()->getNumParams() != 1 ||
@@ -198,11 +199,11 @@ struct Writes {
   }
 
   void call(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
-    auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+    auto *f = ir::calledFunction(c);
     if (!f)
       throw Unsupported("a loop transition over an indirect call");
     if (!isa<CallInst>(c) || c.hasOperandBundles() ||
-        (c.getCalledFunction() != f && !f->isDeclaration()))
+        (c.getFunctionType() != f->getFunctionType() && !f->isDeclaration()))
       rejectExtended("a loop transition over an indirect or exceptional call");
     StringRef name = f->getName();
     if (name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
@@ -261,7 +262,7 @@ struct Writes {
   void mapFormals() {
     DenseMap<const Function *, SmallVector<const CallBase *, 4>> callers;
     for (const CallBase *c : callSites)
-      callers[c->getCalledFunction()].push_back(c);
+      callers[ir::calledFunction(*c)].push_back(c);
     const Function *owner = l.getHeader()->getParent();
     using Roots = SmallSetVector<const Value *, 4>;
     DenseMap<const Argument *, Roots> mapped;
@@ -303,10 +304,9 @@ struct Writes {
       if (found == callers.end())
         throw Unsupported("a loop transition with an unmapped callee argument");
       for (const CallBase *call : found->second) {
-        if (a->getArgNo() >= call->arg_size() ||
-            call->getArgOperand(a->getArgNo())->getType() != a->getType())
+        const Value *actual = ir::calledArgument(*call, *a);
+        if (!actual)
           throw Unsupported("a loop transition with incompatible callee arguments");
-        const Value *actual = call->getArgOperand(a->getArgNo());
         checkActual(actual);
         SmallVector<const Value *, 4> roots;
         getUnderlyingObjects(actual, roots);

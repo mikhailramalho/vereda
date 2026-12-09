@@ -1,4 +1,5 @@
 #include "analysis/intervals.h"
+#include "ir/callee.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -399,14 +400,17 @@ private:
           // This activation computes a fresh result, even if an earlier
           // iteration narrowed the same call instruction on a branch.
           e.erase(&i);
-          const Function *callee = call->getCalledFunction();
+          const Function *callee = ir::calledFunction(*call);
           if (callee && !callee->isDeclaration() && !program.active.contains(callee)) {
             Env seed;
             for (const GlobalVariable *g : globals)
               seed.insert_or_assign(g, get(e, g));
             for (const Argument &arg : callee->args())
-              if (arg.getType()->isIntegerTy())
-                seed.insert_or_assign(&arg, get(e, call->getArgOperand(arg.getArgNo())));
+              if (arg.getType()->isIntegerTy()) {
+                const Value *actual = ir::calledArgument(*call, arg);
+                seed.insert_or_assign(&arg, actual ? get(e, actual)
+                    : ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
+              }
             const Env &returned = program.analyse(*callee, std::move(seed)).returned;
             if (program.recursive)
               return false;
@@ -416,7 +420,8 @@ private:
                   ? ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()) : r->second);
             }
             if (i.getType()->isIntegerTy()) {
-              auto r = returned.find(callee);
+              auto r = i.getType() == callee->getReturnType()
+                  ? returned.find(callee) : returned.end();
               changed |= set(&i, r == returned.end()
                   ? ConstantRange::getFull(i.getType()->getIntegerBitWidth()) : r->second);
             }
@@ -440,7 +445,7 @@ private:
           changed |= set(&i, transfer(e, i));
         // Past an assume or an assert, its condition holds.
         if (auto *call = dyn_cast<CallInst>(&i); call && call->arg_size() == 1) {
-          const Function *callee = call->getCalledFunction();
+          const Function *callee = ir::calledFunction(*call);
           const Value *c = call->getArgOperand(0);
           if (!callee || !(callee->getName() == "__VERIFIER_assume" ||
                            callee->getName() == "__VERIFIER_assert"))
