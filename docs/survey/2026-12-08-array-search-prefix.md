@@ -58,4 +58,5 @@ Tasks: CWE135_42_good, CWE135_44_good, CWE135_51_good, CWE135_52_good, CWE135_53
 For CWE135_01_good, the user's native ASan/LeakSanitizer run confirmed direct leaks of 50 bytes from goodG2B (line 885) and 200 bytes from goodB2G. Main's FALSE_MEMTRACK is correct; this is a label error.
 The full paired verdict and timing CSVs and the full-path disagreement list are in scratch/all-paired-results.csv, scratch/timing-changes.csv, and scratch/shared-label-disagreements.txt.
 
-Follow-up issues: Complete measurement-box coverage; resolve five unclassified tasks; support additional reads, compound exits, pointer induction, joined source objects, and reusable transitions; investigate Z3 quantified-lambda SAT performance (a scratch-only experiment timed out and is not a regression fixture).
+Follow-up issues: #1259 (more reads, compound exits, pointer induction, joined source
+objects, reusable transitions), #1260 (witness replay of summarised searches).
