@@ -21,8 +21,5 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/Interval-analysis-ibex-contractor/06-logic-operators-success
-// Needs: --interval-analysis --interval-analysis-ibex-contractor --k-induction
-// RUN: --interval-analysis --ub-pointer-check=false --interval-analysis-ibex-contractor --k-induction --unlimited-k-steps
-// MODE: FUTURE
+// RUN: --ub-pointer-check=false --k-induction --unlimited-k-steps
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

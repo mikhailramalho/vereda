@@ -451,16 +451,50 @@ Ref Terms::makeComm(Op op, const Ref &a, const Ref &b) {
   return make({op, a, b});
 }
 
-camada::SMTExprRef Terms::build(const Node &n) {
-  camada::SMTExprRef a = solverTerm(n.a), b = solverTerm(n.b), c = solverTerm(n.c);
-  switch (n.op) {
-  case Op::Add: return s.mkBVAdd(a, b);
-  case Op::Sub: return s.mkBVSub(a, b);
-  case Op::Mul: return s.mkBVMul(a, b);
+camada::SMTExprRef Terms::exactDivision(Op op, camada::SMTExprRef a,
+                                        camada::SMTExprRef b) {
+  switch (op) {
   case Op::UDiv: return s.mkBVUDiv(a, b);
   case Op::SDiv: return s.mkBVSDiv(a, b);
   case Op::URem: return s.mkBVURem(a, b);
   case Op::SRem: return s.mkBVSRem(a, b);
+  default: llvm_unreachable("expected integer division or remainder");
+  }
+}
+
+void Terms::constrainDivisions() {
+  for (const auto &d : divisions)
+    s.addConstraint(s.mkEqual(d.result, exactDivision(d.op, d.a, d.b)));
+}
+
+camada::SMTExprRef Terms::build(const Node &n) {
+  camada::SMTExprRef a = solverTerm(n.a), b = solverTerm(n.b), c = solverTerm(n.c);
+  if (divisionAbstraction && (n.op == Op::UDiv || n.op == Op::SDiv ||
+                             n.op == Op::URem || n.op == Op::SRem)) {
+    // One function per operation and width; two operations sharing one would
+    // equate their results, which no longer over-approximates them.
+    static_assert(unsigned(Op::SDiv) == unsigned(Op::UDiv) + 1 &&
+                  unsigned(Op::URem) == unsigned(Op::UDiv) + 2 &&
+                  unsigned(Op::SRem) == unsigned(Op::UDiv) + 3);
+    unsigned key = n.a.width() * 4 + (unsigned(n.op) - unsigned(Op::UDiv));
+    auto &function = divisionFunctions[key];
+    if (!function) {
+      auto sort = s.mkBVSort(n.a.width());
+      function = s.mkSymbol("step.division." + std::to_string(key),
+                           s.mkFunctionSort({sort, sort}, sort));
+    }
+    auto result = s.mkApply(function, {a, b});
+    divisions.push_back({n.op, a, b, result});
+    return result;
+  }
+  switch (n.op) {
+  case Op::Add: return s.mkBVAdd(a, b);
+  case Op::Sub: return s.mkBVSub(a, b);
+  case Op::Mul: return s.mkBVMul(a, b);
+  case Op::UDiv:
+  case Op::SDiv:
+  case Op::URem:
+  case Op::SRem: return exactDivision(n.op, a, b);
   case Op::Shl: return s.mkBVShl(a, b);
   case Op::LShr: return s.mkBVLshr(a, b);
   case Op::AShr: return s.mkBVAshr(a, b);
@@ -1793,6 +1827,48 @@ Ref Terms::ite(const Ref &c0, const Ref &a0, const Ref &b0) {
   }
 }
 
+Ref Terms::choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms) {
+  assert(!arms.empty());
+  if (arms.size() == 1)
+    return arms[0].second;
+  if (arms.size() == 2)
+    return ite(arms[1].first, arms[1].second, arms[0].second);
+  const Ref &first = arms[0].second;
+  bool allSame = true;
+  for (size_t i = 1; i < arms.size(); ++i)
+    if (arms[i].second != first) {
+      allSame = false;
+      break;
+    }
+  if (allSame)
+    return first;
+
+  struct Group {
+    Ref value;
+    llvm::SmallVector<Ref, 4> conds;
+  };
+  llvm::SmallVector<Group, 8> groups;
+  llvm::SmallDenseMap<const void *, unsigned, 16> index;
+  for (const auto &[cond, val] : arms) {
+    auto [it, inserted] = index.try_emplace(val.id(), groups.size());
+    if (inserted)
+      groups.push_back({val, {cond}});
+    else
+      groups[it->second].conds.push_back(cond);
+  }
+  // Keep the pairwise join's default. Grouping still needs one ite per
+  // other value, but does not introduce the first arm's guard into the
+  // expression: pairwise joins never tested that guard.
+  Ref r = groups[0].value;
+  for (unsigned g = 1; g < groups.size(); ++g) {
+    Ref cond = groups[g].conds[0];
+    for (size_t k = 1; k < groups[g].conds.size(); ++k)
+      cond = lor(cond, groups[g].conds[k]);
+    r = ite(cond, groups[g].value, r);
+  }
+  return r;
+}
+
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
@@ -2615,9 +2691,35 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   case Op::Ult:
   case Op::Ule:
   case Op::Slt:
-  case Op::Sle:
-    return order(n->a, n->b, n->op == Op::Ule || n->op == Op::Sle,
-                 n->op == Op::Slt || n->op == Op::Sle, known);
+  case Op::Sle: {
+    bool sign = n->op == Op::Slt || n->op == Op::Sle;
+    bool inclusive = n->op == Op::Ule || n->op == Op::Sle;
+    // Three possible orders of two leaves: less, equal, greater. Intersect
+    // only facts about this pair, with no search through other leaves. The
+    // callback belongs to the current path; never retain its answers here.
+    if (truth && leaf(n->a) && leaf(n->b)) {
+      unsigned possible = 7;
+      auto restrict = [&](const Ref &condition, unsigned mask) {
+        if (!decisionBudget)
+          return;
+        --decisionBudget;
+        int d = isTrue(condition) ? 1 : isFalse(condition) ? 0 : truth(condition);
+        if (d >= 0)
+          possible &= d ? mask : (7 ^ mask);
+      };
+      restrict(eq(n->a, n->b), 2);
+      restrict(sign ? slt(n->a, n->b) : ult(n->a, n->b), 1);
+      restrict(sign ? sle(n->a, n->b) : ule(n->a, n->b), 3);
+      restrict(sign ? slt(n->b, n->a) : ult(n->b, n->a), 4);
+      restrict(sign ? sle(n->b, n->a) : ule(n->b, n->a), 6);
+      unsigned accepts = inclusive ? 3 : 1;
+      if (possible && !(possible & ~accepts))
+        return 1;
+      if (possible && !(possible & accepts))
+        return 0;
+    }
+    return order(n->a, n->b, inclusive, sign, known);
+  }
   case Op::Eq: { // unequal when the ranges, or the signed ones, are apart
     // A constant the path excludes from the other side.
     for (auto [x, c] : {std::pair(n->a, n->b), std::pair(n->b, n->a)})

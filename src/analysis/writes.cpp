@@ -3,6 +3,7 @@
 #include "util/unsupported.h"
 
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Analysis/CaptureTracking.h>
@@ -14,6 +15,54 @@
 using namespace llvm;
 
 namespace vereda::analysis {
+
+bool printfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
+  auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+  StringRef format;
+  if (!f || !f->isDeclaration() || f->getName() != "printf" ||
+      !c.getFunctionType()->isVarArg() || c.getFunctionType()->getNumParams() != 1 ||
+      c.arg_empty() || !getConstantStringInfo(c.getArgOperand(0), format) ||
+      format.contains('$'))
+    return false;
+  unsigned arg = 1;
+  // Match printed's argument consumption, including stars and glibc's %m.
+  for (size_t i = 0; i < format.size() && arg < c.arg_size(); ++i) {
+    if (format[i] != '%' || i + 1 == format.size() || format[++i] == '%')
+      continue;
+    for (; i < format.size() && StringRef("-+ #0'").contains(format[i]); ++i)
+      ;
+    if (i < format.size() && format[i] == '*') {
+      ++arg;
+      ++i;
+    }
+    for (; i < format.size() && isDigit(format[i]); ++i)
+      ;
+    if (i < format.size() && format[i] == '.') {
+      ++i;
+      if (i < format.size() && format[i] == '*') {
+        ++arg;
+        ++i;
+      } else {
+        for (; i < format.size() && isDigit(format[i]); ++i)
+          ;
+      }
+    }
+    for (; i < format.size() && StringRef("hljztLq").contains(format[i]); ++i)
+      ;
+    if (i == format.size() || arg >= c.arg_size())
+      break;
+    // An unrecognized directive could consume a different number of
+    // arguments and hide a later %n from printed's parser.
+    if (!StringRef("diouxXfFeEgGaAcspnmCS").contains(format[i]))
+      return false;
+    if (format[i] == 'm')
+      continue;
+    const Value *a = c.getArgOperand(arg++);
+    if (format[i] == 'n' && a->getType()->isPointerTy())
+      targets.push_back(a);
+  }
+  return true;
+}
 
 namespace {
 
@@ -73,6 +122,7 @@ struct Writes {
 
   void instruction(const Instruction &inst, bool inCallee = false) {
     if (auto *a = dyn_cast<AllocaInst>(&inst)) {
+      result.directStoresOnly = false;
       if (!inCallee || !a->isStaticAlloca())
         rejectExtended("a loop transition with an allocation in its body");
       else
@@ -80,22 +130,30 @@ struct Writes {
     }
     SmallVector<const Value *, 2> targets;
     if (auto *s = dyn_cast<StoreInst>(&inst)) {
+      result.directStoresOnly &= !inCallee;
+      result.stores.push_back(s);
       result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
                            s->getValueOperand()->getType()->isFloatingPointTy();
       result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
     }
     else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
+      result.directStoresOnly = false;
       result.scalarOnly &= a->getValOperand()->getType()->isIntegerTy() ||
                            a->getValOperand()->getType()->isFloatingPointTy();
       targets.push_back(a->getPointerOperand());
     }
     else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst)) {
+      result.directStoresOnly = false;
       result.scalarOnly &= x->getNewValOperand()->getType()->isIntegerTy();
       targets.push_back(x->getPointerOperand());
     }
     else if (auto *c = dyn_cast<CallBase>(&inst))
       call(*c, targets);
+    // LLVM calls volatile loads side effects, but the walker only reads
+    // memory for them. The puts and fputs models use one to check s.
+    else if (isa<LoadInst>(inst) && !cast<LoadInst>(inst).isAtomic())
+      return;
     else if (inst.mayWriteToMemory())
       throw Unsupported("a loop transition over " + std::string(inst.getOpcodeName()));
     for (const Value *p : targets) {
@@ -107,10 +165,28 @@ struct Writes {
                                      !l.contains(a)))
           result.objects.insert(o);
         else if (!a) {
+          // A pointer loaded from a global slot names the same slot in
+          // every frame. The walker reads it at the loop's start and
+          // refuses unless the havoc plan leaves the slot unwritten. Direct
+          // stores and callee stores use the same pointer-root policy.
+          if (auto *load = dyn_cast<LoadInst>(o);
+              load && isa<GlobalVariable>(load->getPointerOperand())) {
+            result.pointerRoots.insert(o);
+            continue;
+          }
           if (inCallee) {
             if (auto *arg = dyn_cast<Argument>(o)) {
               result.usesMappedRoots = true;
               formals.insert(arg);
+              continue;
+            }
+            // A pointer loaded from a global slot names the same slot in
+            // every frame. The walker reads it at the loop's start and
+            // refuses unless the havoc plan leaves the slot unwritten, as for
+            // such a load in the loop's own body.
+            if (auto *load = dyn_cast<LoadInst>(o);
+                load && isa<GlobalVariable>(load->getPointerOperand())) {
+              result.pointerRoots.insert(o);
               continue;
             }
             rejectExtended("a loop transition writing through a foreign callee pointer");
@@ -138,14 +214,26 @@ struct Writes {
           c.paramHasAttr(i, Attribute::Preallocated))
         rejectExtended("a loop transition with an implicit argument allocation");
     if (!f->isDeclaration()) {
+      result.directStoresOnly = false;
       calls[c.getFunction()].push_back(f);
       callSites.push_back(&c);
       if (walked.insert(f).second)
         pending.push_back(f);
       return;
     }
-    if (writesNothing(name, c.arg_size()))
+    if (writesNothing(name, c.arg_size())) {
+      if (name == "malloc" || name == "calloc" || name == "free" ||
+          name == "__vereda_uninitialised" || name == "__vereda_library_held" ||
+          name.starts_with("llvm.lifetime") || name.starts_with("llvm.stacksave") ||
+          name.starts_with("llvm.stackrestore"))
+        result.directStoresOnly = false;
       return;
+    }
+    result.directStoresOnly = false;
+    if (printfWrites(c, targets)) {
+      result.printfEffects = true;
+      return;
+    }
     if (c.onlyReadsMemory()) {
       if (!f->isIntrinsic() || c.mayHaveSideEffects())
         rejectExtended("a loop transition over a call to " + name.str());
@@ -310,7 +398,7 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  if (w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
+  if (w.result.printfEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
     w.rejectRecursion();

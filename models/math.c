@@ -49,6 +49,14 @@ union lbits {
   } i;
 };
 
+// Keep approximation kernels nearest-rounded and narrow their signed
+// result in the caller's mode. A separate function confines the pragma
+// to this conversion, rather than changing the kernel's arithmetic.
+static __attribute__((noinline)) float libm_float_result(double value) {
+#pragma STDC FENV_ACCESS ON
+  return value;
+}
+
 // atan as ESBMC's model computes it (Cody and Waite's rational
 // approximation, C17 7.12.4.3); a zero and a NaN come back as they are
 // and an infinity gives pi/2 with its sign (F.10.1.3). atanf and atanl
@@ -141,7 +149,7 @@ double acos(double x) {
     return __builtin_nan("");
   return pi_2 - asin(x);
 }
-float acosf(float x) { return (float)acos(x); }
+float acosf(float x) { return libm_float_result(acos(x)); }
 long double acosl(long double x) { return (double)acos(x); }
 
 // frexp splits x into m·2^e with 0.5 <= |m| < 1 (C17 7.12.6.4, F.10.3.4);
@@ -575,7 +583,7 @@ double cbrt(double x) {
   p.i = (unsigned long long)(1023 + q + k) << 52;
   return __builtin_copysign((double)y * p.f, x);
 }
-float cbrtf(float x) { return (float)cbrt(x); }
+float cbrtf(float x) { return libm_float_result(cbrt(x)); }
 long double cbrtl(long double x) {
   if (x == 0 || !__builtin_isfinite(x))
     return x;
@@ -735,7 +743,10 @@ long double powl(long double x, long double y) {
 // zero (7.12.9.7) and lrint in the rounding mode fesetround last set
 // (7.12.9.5, models/fenv.c); a NaN or a result outside long gives LONG_MIN,
 // as glibc on x86 does.
-double fdim(double x, double y) { return x <= y ? 0.0 : x - y; }
+double fdim(double x, double y) {
+#pragma STDC FENV_ACCESS ON
+  return x <= y ? 0.0 : x - y;
+}
 double nan(const char *tagp) { return __builtin_nan(""); }
 long lround(double x) {
   double r = __builtin_round(x);

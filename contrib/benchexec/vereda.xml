@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <!DOCTYPE benchmark PUBLIC "+//IDN sosy-lab.org//DTD BenchExec benchmark 2.3//EN" "https://www.sosy-lab.org/benchexec/benchmark-2.3.dtd">
-<!-- SV-COMP categories with incremental BMC, as ESBMC's SV-COMP runs, for
+<!-- SV-COMP categories with incremental BMC and k-induction, for
      .github/workflows/benchexec.yml. The tool-info module (vereda.py here)
      adds -m32 or -m64 from the task's data model and the property file.
      The tasks are those of the set file contrib/benchexec/ci.py wrote for
@@ -10,8 +10,11 @@
 <benchmark tool="vereda" timelimit="60 s" memlimit="6 GB" cpuCores="2">
   <option name="--clang">/usr/lib/llvm-23/bin/clang</option>
   <option name="--incremental-bmc"/>
-  <!-- Why a run has no verdict (the tool-info module's reason). -->
+  <option name="--k-induction"/>
+  <!-- Why a run has no verdict (the tool-info module's reason), and what
+       proved a TRUE answer (its proof). -->
   <columns>
+    <column title="proof">proof</column>
     <column title="reason">reason</column>
   </columns>
   <rundefinition name="unreach-call">

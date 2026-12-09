@@ -15,8 +15,4 @@ int main()
   __VERIFIER_assert(g == 0); // g
 }
 // Imported from ESBMC regression/esbmc/interval_return_global_nested_write_fail
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

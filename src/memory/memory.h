@@ -106,8 +106,9 @@ public:
     size_t objects = 0;
     uint64_t reserved = 1;
     bool endBounded = true;
+    size_t codeAddresses = 0;
   };
-  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded}; }
+  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded, codeAddresses.size()}; }
   void rollbackObjects(const ObjectMark &mark);
   const llvm::DataLayout &layout() const { return dl; }
   camada::SMTSortRef pointerSort();
@@ -125,7 +126,7 @@ public:
   // solver cannot make a small allocation fail by placing earlier objects.
   encode::Term fits(encode::Term size);
   // Where an object lives, which says whether free may end its life.
-  enum class Kind : uint8_t { Static, Stack, Heap };
+  enum class Kind : uint8_t { Static, Stack, Heap, Code };
   // A new object of size bytes (pointer-width term) that exists when exists
   // holds; its layout constraints bind only then. Returns its start. An
   // address converted to a pointer may land in it only if exposed. Under
@@ -135,6 +136,13 @@ public:
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
                               Kind kind = Kind::Stack, const State *freed = nullptr);
+  // Declared storage layout for memtrack roots; heap edges use the separate
+  // tracked-block rule. Debug types preserve character storage after SROA.
+  void setRootType(encode::Term p, llvm::Type *type,
+                   const llvm::DIType *debugType = nullptr);
+  // Pointer slots of a returned value, including ABI-coerced aggregates.
+  std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
+                                     const llvm::DIType *debugType = nullptr);
   // Set where the program compares pointers converted to integers, the
   // only way it can see two objects share an address.
   bool reuseFreed = false;
@@ -175,8 +183,15 @@ public:
   // object only, its base plus an offset proved within it, gives an ordinary
   // pointer into it, not one made from an integer.
   encode::Term fromAddress(encode::Term a);
-  // Bounds of the current path, supplied by the encoder; never cached here.
+  // A return address may be null or code, but cannot name a data byte.
+  encode::Term fromCodeAddress(encode::Term a);
+  // Bounds of the current path, supplied by the encoder. Saved address reads
+  // recheck every answer before reuse; they never assume another path's facts.
   std::function<std::optional<encode::Terms::Bounds>(const encode::Term &)> known;
+
+  // A store destination condition decided by the current path facts: 1, 0,
+  // or -1 when undecided. Supplied by the encoder and never cached here.
+  std::function<int(const encode::Term &)> decideCondition;
 
   // The guard of the code being walked: an access at ite(c, p, q) whose c
   // or not c it implies goes to one side only.
@@ -184,6 +199,9 @@ public:
 
   State initial(); // nondet contents
   State ite(encode::Term c, const State &a, const State &b);
+  // Multi-way merge of pairwise mutually exclusive (guard, state) arms whose
+  // disjunction holds; groups matching cell and array values with Terms::choose.
+  State merge(llvm::ArrayRef<std::pair<encode::Term, const State *>> arms);
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
@@ -218,6 +236,10 @@ public:
   // one of those objects has elements or fields, the bytes go one at a time
   // again up to a bound of at most MaxBytes, and without one it is
   // unsupported.
+  // Whether the symbolic write has a byte or lambda encoding for these objects.
+  // A source selects copy; without one this covers fill and havoc.
+  bool supportsSymbolicWrite(encode::Term dst, std::optional<uint64_t> bound,
+                             encode::Term src = {});
   void set(State &st, encode::Term p, encode::Term byte, encode::Term len,
            std::optional<uint64_t> bound);
   void copy(State &st, encode::Term dst, encode::Term src, encode::Term len,
@@ -241,6 +263,8 @@ public:
   // The effect of a loop whose iterations n < count stored a value of type
   // ty at first + n * stride, as iteration(n) says, where first's object is
   // a constant and the stride at least the value's size.
+  // A field summary needs one column and no wrap of source byte offsets.
+  bool canSummariseFields(encode::Term first, uint64_t stride, encode::Term count, unsigned bytes);
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
                  encode::Term count, Iteration iteration);
   // Gives the n bytes at p nondet contents (__VERIFIER_nondet_memory), or
@@ -345,8 +369,7 @@ public:
                   llvm::ArrayRef<encode::Term> stackRoots);
   // Includes the graph equations in the query, so replacing it at a deeper
   // bound leaves no old graph constraints in the incremental solver.
-  // assertConstraints adds them to the solver instead, for an immediate check.
-  encode::Term untracked(const LeakGraph &graph, bool assertConstraints = false);
+  encode::Term untracked(const LeakGraph &graph);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets
@@ -377,6 +400,23 @@ public:
 
 private:
   friend struct MemoryNullMemoTest;
+  // A conversion's complete oracle read set. Matching answers replay the
+  // same computation; allocation and rollback invalidate object metadata.
+  struct AddressRead {
+    encode::Term result;
+    bool hasKnown = false;
+    std::vector<std::pair<encode::Term, std::optional<encode::Terms::Bounds>>> bounds;
+    std::vector<std::pair<encode::Term, int>> decisions;
+    std::vector<std::pair<encode::Term, bool>> entails;
+    std::vector<std::pair<encode::Term, encode::Term>> heapSelectors;
+  };
+  llvm::DenseMap<const void *, AddressRead> rootAddressReads;
+  AddressRead *recordingAddress = nullptr;
+  int addressSide(const encode::Term &condition);
+  bool addressEntails(const encode::Term &condition);
+  // Set only during one typed-slot scan, whose context and facts stay fixed.
+  llvm::DenseMap<const void *, encode::Term> *slotAddresses = nullptr;
+  llvm::DenseMap<const void *, encode::Term> *slotHeapSelectors = nullptr;
   encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
   encode::Term fromAddress(encode::Term a, unsigned &budget,
                            llvm::DenseMap<const void *, encode::Term> &memo);
@@ -385,6 +425,7 @@ private:
                           llvm::DenseSet<const void *> &seen) const;
   encode::Term bytePtr(encode::Term p, uint64_t i);
   void ensureLayout(uint64_t id);
+  void pinBase(uint64_t id);
   encode::Term base(encode::Term obj);
   encode::Term isNull(encode::Term p);
   // p as a load or store through it sees it: an access through null is
@@ -417,7 +458,8 @@ private:
                  encode::Term prov, bool constants);
   // Where obj, an object id or a pointer, is object o, but by an address
   // converted to a pointer, unless integers.
-  encode::Term into(encode::Term obj, uint64_t o, bool integers = false);
+  encode::Term into(encode::Term obj, uint64_t o, bool integers = false,
+                    const llvm::DenseMap<const void *, encode::Term> *heapSelectors = nullptr);
   void havocObject(State &st, uint64_t o, encode::Term prov);
   // For each object of st that may hold a pointer, the objects other than
   // null it may point to, each with where it does: from its known bytes'
@@ -439,7 +481,9 @@ private:
   // Evict objects in allocation order only until the known-byte cache fits.
   void trimKnown(State &st);
   // Data-only reads may leave prov null; state updates and copies need both.
-  State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true);
+  // projected skips field routing for a private column or the source backing.
+  State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true,
+                       bool projected = false);
   // The byte at at from object's own arrays own, and those arrays with c
   // stored at at.
   State::Cell readOwn(uint64_t object, const State::Cell &own, encode::Term at,
@@ -450,7 +494,8 @@ private:
   // offset, where an access is one select or store once prepare(st, p) ran.
   std::optional<uint64_t> element(encode::Term p, llvm::Type *ty);
   // The arrays' bytes at a pointer that is not a known byte.
-  State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true);
+  State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true,
+                         bool projected = false);
   // Stores c at at in the arrays that hold object's bytes in st: its own or
   // the shared ones.
   void storeArrays(State &st, uint64_t object, encode::Term at, const State::Cell &c);
@@ -481,7 +526,10 @@ private:
     if (!fillObject(st, p, byte, n) && !fillRange(st, p, byte, n))
       setBytes(st, p, byte, n);
   }
-  void writeByte(State &st, encode::Term at, const State::Cell &c);
+  void writeByte(State &st, encode::Term at, const State::Cell &c, bool projected = false);
+  encode::Term fieldRemainder(encode::Term off, uint64_t stride);
+  struct StructStorage;
+  const StructStorage *nonPowerFields(encode::Term p);
   // The n bytes from p, and writing bytes there: with len, only those below
   // it, the others keeping their value.
   std::vector<State::Cell> readBytes(State &st, encode::Term p, uint64_t n);
@@ -507,6 +555,8 @@ private:
     bool scalar = false, unchecked = false;
     // Kept by the C library (setLibraryHeld).
     bool libraryHeld = false;
+    llvm::Type *rootType = nullptr;
+    const llvm::DIType *rootDebugType = nullptr;
   };
 
   encode::Terms &t;
@@ -515,6 +565,8 @@ private:
   unsigned ptrBits;
   std::vector<Object> objects; // index = object id; 0 is null
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
+  llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
+  bool allBaseRows = false;        // an opaque ID can also name future objects
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end;      // first address after the last object
@@ -530,6 +582,7 @@ private:
   };
   struct StructStorage {
     unsigned shift;
+    uint64_t stride;
     std::vector<FieldStorage> fields;
   };
   llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
@@ -560,6 +613,7 @@ private:
                          llvm::ArrayRef<ProvEdge> from);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
+  std::vector<encode::Term> codeAddresses;
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
@@ -573,7 +627,8 @@ private:
   encode::Term context;
   bool initialising = false;
   // Which side of a split pointer the context picks: 1, 0, or -1 for both.
-  int side(const encode::Term &c);
+  // Byte stores may also use path facts to exclude an impossible destination.
+  int side(const encode::Term &c, bool writing = false);
   void flushInitObject(State &st, uint64_t o);
   void flushInitFor(State &st, encode::Term p);
   encode::Term readInitByte(State &st, encode::Term p);

@@ -14,8 +14,6 @@ int main()
     __VERIFIER_assert(status != 3); // three
 }
 // Imported from ESBMC regression/k-induction/interval_widening_delay
-// Needs: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
-// RUN: --k-induction --interval-analysis --interval-analysis-arithmetic --interval-analysis-extrapolate --interval-analysis-extrapolate-under-approximate
-// MODE: FUTURE
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// MODE: CORE

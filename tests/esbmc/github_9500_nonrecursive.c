@@ -11,8 +11,4 @@ int main(void) {
   return l - 6;
 }
 // Imported from ESBMC regression/esbmc/github_9500_nonrecursive
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

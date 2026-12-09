@@ -10,7 +10,7 @@ int main(int argc, char **argv) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/realloc7
-// Needs: --force-realloc-success --memory-leak-check
+// Needs: --force-realloc-success
 // RUN: --force-realloc-success --force-malloc-success --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$

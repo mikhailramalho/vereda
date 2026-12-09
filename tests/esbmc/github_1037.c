@@ -10,8 +10,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_1037
-// Needs: --interval-analysis
-// RUN: --interval-analysis
-// MODE: FUTURE
 // EXPECT: \A(?![\s\S]*fails to convert)[\s\S]*VERIFICATION SUCCESSFUL[\s\S]*\Z
-// Vereda: verdict none

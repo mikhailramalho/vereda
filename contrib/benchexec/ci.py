@@ -379,12 +379,24 @@ def both_correct(new, a, b, sets):
 def compare(new, old):
     common = new.keys() & old.keys()
     print(f"\n### Against the earlier run ({len(common)} tasks in both)")
-    now = {t for t in common if new[t].category == "correct"}
-    before = {t for t in common if old[t].category == "correct"}
+    # The runs may use different sv-benchmarks commits: a task whose expected
+    # verdict changed there is listed apart, not as Vereda's gain or loss.
+    relabelled = {t for t in common if new[t].expected != old[t].expected}
+    same = common - relabelled
+    now = {t for t in same if new[t].category == "correct"}
+    before = {t for t in same if old[t].category == "correct"}
     for title, changed in (("Gained", now - before), ("Lost", before - now)):
         print(f"\n{title}: {len(changed)}\n")
         for t in sorted(changed):
             print(f"- `{t}`: {old[t].status} → {new[t].status}")
+    if relabelled:
+        print(f"\nExpected verdict changed in sv-benchmarks: {len(relabelled)}\n")
+        for t in sorted(relabelled):
+            print(f"- `{t}`: expected {old[t].expected} → {new[t].expected}, "
+                  f"answered {old[t].status} → {new[t].status}")
+    added, removed = len(new.keys() - old.keys()), len(old.keys() - new.keys())
+    if added or removed:
+        print(f"\n{added} tasks only in this run, {removed} only in the earlier one.")
 
 
 def main():

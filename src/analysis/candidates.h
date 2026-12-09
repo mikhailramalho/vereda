@@ -1,0 +1,58 @@
+// Stage analysis: loop-header invariant candidates, the one interface between
+// whatever proposes an invariant (intervals.h, recurrences.h, differences.h) and the
+// k-induction step that uses it (walker::Options::candidates). A candidate is
+// a claim, never a fact: the step checks it where the loop is entered and one
+// iteration after its havoc, and drops one that either check refutes, so a
+// producer that is imprecise or wrong costs precision or time, never a wrong
+// verdict (docs/survey/2026-12-07-interval-candidates.md).
+#pragma once
+#include <llvm/ADT/APInt.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/ConstantRange.h>
+#include <llvm/IR/Value.h>
+#include <llvm/Support/raw_ostream.h>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vereda::analysis {
+
+// At every visit of header, the sum of coefficient times value over terms,
+// wrapping at their one integer width, lies in one of allowed: a range, a
+// few single values (a finite set), or one value (an affine equality).
+struct Candidate {
+  const llvm::BasicBlock *header;
+  // A value is a phi of header, an integer global (a scalar cell: what it
+  // holds at the header), or an integer value the loop does not change: a
+  // constant, an argument, or an instruction in a block that strictly
+  // dominates header. The step ignores a candidate with any other value.
+  std::vector<std::pair<const llvm::Value *, llvm::APInt>> terms;
+  llvm::SmallVector<llvm::ConstantRange, 1> allowed;
+
+  // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
+  // where upper is below lower.
+  std::string describe() const {
+    std::string out;
+    llvm::raw_string_ostream os(out);
+    for (const auto &[value, coefficient] : terms) {
+      if (&value != &terms.front().first)
+        os << " + ";
+      if (!coefficient.isOne()) {
+        coefficient.print(os, true);
+        os << "*";
+      }
+      value->printAsOperand(os, false);
+    }
+    os << " in ";
+    for (const llvm::ConstantRange &r : allowed)
+      os << (&r == &allowed.front() ? "" : " or ") << r;
+    return out;
+  }
+};
+
+// Propose candidates in the entry function and its reachable direct callees.
+// The walker separately audits whether their loop shape admits induction.
+std::vector<Candidate> reachableCandidates(llvm::Function &entry);
+
+} // namespace vereda::analysis

@@ -17,6 +17,7 @@
 #include "util/unsupported.h"
 #include <camada/camada.h>
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
@@ -93,6 +94,11 @@ public:
     s.addConstraint(constraints.back());
     ++epoch;
   }
+  // Enable only on the inductive step, before building any terms.
+  void abstractDivisions() { divisionAbstraction = true; }
+  bool hasAbstractDivisions() const { return !divisions.empty(); }
+  // Assert exact equations in the caller's temporary solver scope.
+  void constrainDivisions();
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
   // Swaps the solver's instance for a fresh one over the same terms and
@@ -174,6 +180,10 @@ public:
   Ref lnot(const Ref &a);
   Ref implies(const Ref &a, const Ref &b) { return lor(lnot(a), b); }
   Ref ite(const Ref &c, const Ref &a, const Ref &b);
+  // Multi-way choice over pairwise mutually exclusive (guard, value) arms
+  // whose disjunction holds: groups arms with the same value and uses the
+  // first arm's value as the default else arm.
+  Ref choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms);
 
   // Whether the operation overflows.
   Ref uaddo(const Ref &a, const Ref &b);
@@ -500,6 +510,14 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<const camada::SMTExpr *, Ref> made;
   Ref bools[2];
   unsigned joinDepth = 0; // nesting of the concat join, bounded
+  bool divisionAbstraction = false;
+  llvm::DenseMap<unsigned, camada::SMTExprRef> divisionFunctions;
+  struct Division {
+    Op op;
+    camada::SMTExprRef a, b, result;
+  };
+  std::vector<Division> divisions;
+  camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat
   llvm::DenseMap<std::pair<const void *, const void *>, bool> implied;
   bool entails(const Ref &guard, const Ref &lit, unsigned depth, unsigned &budget);

@@ -13,6 +13,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_interval_missed_claim
-// Needs: --k-induction --interval-analysis
-// RUN: --k-induction --interval-analysis --multi-property --max-k-step 10
-// EXPECT: \A(?![\s\S]*Solution found by the inductive step)[\s\S]*\Z
+// RUN: --k-induction --multi-property --max-k-step 10

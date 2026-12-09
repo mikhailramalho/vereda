@@ -7,9 +7,10 @@
 // own. Each iteration then depends only on its index, so the walker runs one
 // iteration at a nondet index, which keeps every check, and writes the
 // store's effect on the whole array at once. A loop that may not have this
-// shape is unrolled as before. Count-only nests can compose invariant additive
-// updates through inner exits. A store loop can contain small bounded inner
-// loops, which the walker must unroll completely in its representative iteration.
+// shape is unrolled as before. Count-only nests can compose invariant or
+// affine outer-varying additive updates through inner exits. A store loop
+// can contain small bounded inner loops, which the walker must unroll completely
+// in its representative iteration.
 #pragma once
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PointerIntPair.h>

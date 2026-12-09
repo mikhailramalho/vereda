@@ -10,8 +10,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_822_alloca_no_lhs
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

@@ -1,5 +1,5 @@
 // The SV-COMP shape: initialise, copy, then check through __VERIFIER_assert.
-void __VERIFIER_assert(int cond) { __VERIFIER_assert(cond); } // cond
+extern void __VERIFIER_assert(int);
 #define N 100000
 int a[N], b[N];
 int main()
@@ -12,8 +12,5 @@ int main()
     __VERIFIER_assert(b[x] == 42);
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_k_induction
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

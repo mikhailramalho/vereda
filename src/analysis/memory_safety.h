@@ -1,5 +1,5 @@
 // Stage analysis: proves memory safety and cleanup for scalar code whose only
-// objects are unescaped, fixed entry allocas accessed directly at offset zero.
+// objects are fixed entry allocas or local globals, with checked byte offsets.
 #pragma once
 
 namespace llvm { class Function; }

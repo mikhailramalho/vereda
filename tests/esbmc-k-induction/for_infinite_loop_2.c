@@ -13,8 +13,6 @@ int main() {
 }
 
 // Imported from ESBMC regression/k-induction/for_infinite_loop_2
-// Needs: --k-induction
 // RUN: --k-induction --std=gnu89
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

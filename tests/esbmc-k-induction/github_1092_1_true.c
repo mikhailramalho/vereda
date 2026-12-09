@@ -23,8 +23,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_1092_1_true
-// Needs: --k-induction
 // RUN: --k-induction
-// MODE: KNOWNBUG
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

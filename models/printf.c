@@ -17,6 +17,7 @@
 #include <wchar.h>
 
 void *malloc(size_t);
+void free(void *);
 char __VERIFIER_nondet_char(void);
 unsigned __VERIFIER_nondet_uint(void);
 int __VERIFIER_nondet_int(void);
@@ -147,12 +148,27 @@ static size_t wide_string(char *s, size_t cap, size_t len, const wchar_t *p,
   return len;
 }
 
+// An allocation that may fail, under the allocator's own policy (so
+// --force-malloc-success applies).
+static int allocation_fails(void) {
+  void *probe = malloc(1);
+  free(probe);
+  return !probe;
+}
+
 // Writes the text of f and ap to s, at most cap bytes of it, and returns its
-// whole length. A null failed pointer keeps the allocating wrappers on
-// their previous conversion path until their allocation ordering is modeled.
-static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed) {
+// whole length. With nomem, the output is growing allocated memory: glibc
+// may fail to grow it before any conversion, which then does not run (no
+// later %n store or source read). Failing between two literal characters
+// has no effect that failing at the next conversion lacks.
+static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed,
+                     int *nomem) {
   size_t len = 0;
   for (; *f; ++f) {
+    if (nomem && *f == '%' && allocation_fails()) {
+      *nomem = 1;
+      break;
+    }
     if (*f != '%') {
       PUT(*f);
       continue;
@@ -384,7 +400,7 @@ static int result(size_t len) { return len > INT_MAX ? -1 : (int)len; }
 
 int vsnprintf(char *s, size_t n, const char *f, va_list ap) {
   int failed = 0;
-  size_t len = format(s, n ? n - 1 : 0, f, ap, &failed);
+  size_t len = format(s, n ? n - 1 : 0, f, ap, &failed, NULL);
   if (n)
     s[len < n - 1 ? len : n - 1] = 0;
   return failed ? -1 : result(len);
@@ -392,18 +408,26 @@ int vsnprintf(char *s, size_t n, const char *f, va_list ap) {
 
 int vsprintf(char *s, const char *f, va_list ap) { return vsnprintf(s, SIZE_MAX, f, ap); }
 
-// Two passes, the first to size the object: the second must give the same
-// length, which keeps the nondet bytes of a floating conversion apart from
-// their count.
 int vasprintf(char **p, const char *f, va_list ap) {
-  va_list aq;
-  va_copy(aq, ap);
-  size_t len = format(NULL, 0, f, aq, NULL);
-  va_end(aq);
-  char *s = malloc(len + 1);
-  if (!s)
+  // One pass, into an object whose size is chosen to be the text's length
+  // plus one: each %n store happens once, after the text before it, and no
+  // conversion reads its source again. glibc may also fail its final
+  // allocation after the last conversion.
+  size_t size = __VERIFIER_nondet_ulong();
+  __VERIFIER_assume(size > 0);
+  char *s = malloc(size);
+  int failed = 0, nomem = !s;
+  size_t len = nomem ? 0 : format(s, size - 1, f, ap, &failed, &nomem);
+  if (!failed && !nomem && allocation_fails())
+    nomem = 1;
+  if (failed || nomem) {
+    if (nomem)
+      errno = ENOMEM;
+    free(s);
+    *p = NULL;
     return -1;
-  __VERIFIER_assume(format(s, len, f, ap, NULL) == len);
+  }
+  __VERIFIER_assume(size == len + 1);
   s[len] = 0;
   *p = s;
   return result(len);
@@ -433,14 +457,19 @@ int asprintf(char **p, const char *f, ...) {
   return r;
 }
 
-// glibc's checked forms abort when the text would not fit in slen, the size
-// the compiler sees for s; here the write itself is checked against the
-// object instead, so they ignore flag and slen.
+// snprintf's supplied bound is checked before any format, argument or
+// destination access, even when the text would fit. Keep the ordinary stores
+// below: an inflated supplied bound does not establish actual object bounds.
+void __chk_fail(void) __attribute__((noreturn));
+
+// The remaining checked forms still use the ordinary formatting rules.
 int __vsprintf_chk(char *s, int flag, size_t slen, const char *f, va_list ap) {
   return vsprintf(s, f, ap);
 }
 
 int __vsnprintf_chk(char *s, size_t n, int flag, size_t slen, const char *f, va_list ap) {
+  if (n > slen)
+    __chk_fail();
   return vsnprintf(s, n, f, ap);
 }
 
@@ -459,7 +488,7 @@ int __sprintf_chk(char *s, int flag, size_t slen, const char *f, ...) {
 int __snprintf_chk(char *s, size_t n, int flag, size_t slen, const char *f, ...) {
   va_list ap;
   va_start(ap, f);
-  int r = vsnprintf(s, n, f, ap);
+  int r = __vsnprintf_chk(s, n, flag, slen, f, ap);
   va_end(ap);
   return r;
 }

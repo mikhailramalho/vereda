@@ -40,6 +40,7 @@
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Value.h>
 #include <cassert>
+#include <iterator>
 #include <optional>
 #include <memory>
 #include <string>
@@ -56,8 +57,15 @@ public:
       : t(t), s(t.solver()), mem(mem),
         fpEncoding(fp2bv ? camada::FPEncoding::BV : camada::FPEncoding::Native) {
     mem.known = [this](const Term &x) { return known(facts, x); };
+    mem.decideCondition = [this](const Term &c) {
+      Term v = assuming(c);
+      return this->t.isTrue(v) ? 1 : this->t.isFalse(v) ? 0 : -1;
+    };
   }
-  ~Encoder() { mem.known = {}; }
+  ~Encoder() {
+    mem.known = {};
+    mem.decideCondition = {};
+  }
   camada::SMTSolver &solver() { return s; }
   Terms &terms() { return t; }
   unsigned symbolCount() const { return freshCount; }
@@ -135,20 +143,27 @@ public:
   Term bound(const llvm::Value *v) const { return env.lookup(v); }
   // Undo-log marks for recursive calls and incremental BMC checkpoints,
   // avoiding full env copies and per-instruction scans.
-  struct BindingsMark {
+  struct BindingPosition {
     size_t pos = 0;
     bool inSuffix = false;
   };
+  // Call states keep depth handles so retirement can rebase their positions.
+  struct BindingsMark {
+    size_t depth = 0;
+  };
   struct CheckpointMark {
-    unsigned logDepth = 0;
+    std::vector<BindingPosition> positions;
   };
   BindingsMark markBindings() {
-    ++logDepth;
-    return checkpointActive ? BindingsMark{suffixLog.size(), true}
-                            : BindingsMark{undoLog.size(), false};
+    bindingPositions.push_back(checkpointActive
+        ? BindingPosition{suffixLog.size(), true}
+        : BindingPosition{undoLog.size(), false});
+    return BindingsMark{logDepth++};
   }
-  void restoreBindings(BindingsMark m) {
-    assert(logDepth > 0);
+  void restoreBindings(BindingsMark mark) {
+    assert(logDepth > 0 && mark.depth == logDepth - 1);
+    BindingPosition m = bindingPositions.back();
+    bindingPositions.pop_back();
     auto replay = [&](std::vector<std::pair<const llvm::Value *, Term>> &log, size_t to) {
       for (size_t i = log.size(); i > to; --i) {
         auto &[v, old] = log[i - 1];
@@ -196,7 +211,7 @@ public:
     checkpointActive = true;
     prefixCursor = undoLog.size();
     checkpointNext = freshNext;
-    return CheckpointMark{logDepth};
+    return CheckpointMark{bindingPositions};
   }
   void restoreCheckpoint(CheckpointMark m) {
     assert(checkpointActive);
@@ -209,19 +224,34 @@ public:
     checkpointSaved.clear();
     suffixLog.clear();
     checkpointActive = false;
-    logDepth = m.logDepth;
+    bindingPositions = std::move(m.positions);
+    logDepth = bindingPositions.size();
     freshNext = checkpointNext;
   }
-  // Active recursive binding marks refer to the checkpoint's journals.
-  // Retiring it while keeping live bindings is safe only after they return.
-  bool canDiscardCheckpoint() const { return checkpointActive && logDepth == 0; }
+  // Preserve the live undo history, rebasing recursive marks from the two
+  // checkpoint journals into one. Entries beyond prefixCursor have already
+  // been replayed and are needed only by checkpoint restoration.
+  bool canDiscardCheckpoint() const { return checkpointActive; }
   void discardCheckpoint() {
     assert(checkpointActive);
+    assert(prefixCursor <= undoLog.size());
+    assert(bindingPositions.size() == logDepth);
+    undoLog.resize(prefixCursor);
+    for (auto &mark : bindingPositions) {
+      if (mark.inSuffix) {
+        mark.pos += prefixCursor;
+        mark.inSuffix = false;
+      } else {
+        assert(mark.pos <= prefixCursor);
+      }
+    }
+    undoLog.insert(undoLog.end(), std::make_move_iterator(suffixLog.begin()),
+                   std::make_move_iterator(suffixLog.end()));
     checkpointActive = false;
     checkpointSaved.clear();
     suffixLog.clear();
-    assert(logDepth == 0);
-    undoLog.clear();
+    if (logDepth == 0)
+      undoLog.clear();
   }
   // A value of type ty as the bits memory holds, and back: the identity
   // except for floats in the solver's theory.
@@ -358,6 +388,7 @@ private:
   std::vector<std::pair<const llvm::Value *, Term>> undoLog;
   std::vector<std::pair<const llvm::Value *, Term>> suffixLog;
   llvm::DenseMap<const llvm::Value *, Term> checkpointSaved;
+  std::vector<BindingPosition> bindingPositions;
   unsigned logDepth = 0;
   size_t prefixCursor = 0;
   bool checkpointActive = false;

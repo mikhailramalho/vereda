@@ -22,8 +22,7 @@ int main()
   assert(*r1 == 2 || *r1 == 4);
 }
 // Imported from ESBMC regression/incremental-smt/incremental-24
-// Needs: --k-induction
 // RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: KNOWNBUG
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

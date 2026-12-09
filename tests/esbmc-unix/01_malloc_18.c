@@ -40,8 +40,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/01_malloc_18
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

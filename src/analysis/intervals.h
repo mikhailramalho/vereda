@@ -1,0 +1,19 @@
+// Stage analysis: integer intervals of loop-header phis and scalar globals, by abstract
+// interpretation from the program entry over wrapped intervals (llvm::ConstantRange),
+// with widening and narrowing at loop headers. Arithmetic wraps as the
+// walker's does; nothing assumes the absence of overflow. The intervals are
+// only candidates (candidates.h).
+#pragma once
+#include "analysis/candidates.h"
+#include <llvm/IR/Function.h>
+#include <vector>
+
+namespace vereda::analysis {
+
+// Candidates at reachable loop headers from shared function summaries. The
+// entry starts with global initializers; callees receive arguments and cells.
+// Function inputs join call sites and widen on growth. Recursion suppresses
+// interval candidates; unsupported calls forget effects.
+std::vector<Candidate> intervalCandidates(const llvm::Function &f);
+
+} // namespace vereda::analysis

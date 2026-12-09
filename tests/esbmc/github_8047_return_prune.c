@@ -16,8 +16,4 @@ int main()
   __VERIFIER_assert(x <= 10); // x at most 10
 }
 // Imported from ESBMC regression/esbmc/github_8047_return_prune
-// Needs: --interval-symex-assert
-// RUN: --interval-symex-assert
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

@@ -1,6 +1,7 @@
-// RUN: --unwind 8
-// MODE: KNOWNBUG
-// Allocating wrappers retain their legacy conversion path.
+// RUN: -m32 --unwind 8
+// RUN: -m64 --unwind 8
+// MODE: CORE
+// Encoding failure and allocation failure both stop before the count store.
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #define _GNU_SOURCE
 #include <assert.h>

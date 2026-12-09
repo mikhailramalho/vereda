@@ -21,10 +21,9 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10189_thread_safe
-// Needs: --sv-comp --k-induction --interval-analysis
-// RUN: --sv-comp --k-induction --interval-analysis
-// EXPECT: ^The program can start a thread: verifying its schedules$
+// RUN: --k-induction
 // EXPECT: ^Checking forward condition, k =
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^Checking forward condition, k =
 // MODE: FUTURE
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

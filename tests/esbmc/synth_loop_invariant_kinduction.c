@@ -13,7 +13,7 @@ int main(void)
   return s;
 }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_kinduction
-// Needs: --synthesise-loop-invariants --k-induction
+// Needs: --synthesise-loop-invariants
 // RUN: --synthesise-loop-invariants --k-induction
 // MODE: FUTURE
 // EXPECT: ^WARNING: --synthesise-loop-invariants added no invariant: the k-induction transform has already rewritten the loop heads it matches on\. Drop the k-induction phase to use it$

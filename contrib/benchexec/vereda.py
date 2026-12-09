@@ -12,11 +12,21 @@ VERDICTS = {
     "TRUE": result.RESULT_TRUE_PROP,
     "FALSE_REACH": result.RESULT_FALSE_REACH,
     "FALSE_OVERFLOW": result.RESULT_FALSE_OVERFLOW,
+    "FALSE_TERMINATION": result.RESULT_FALSE_TERMINATION,
     "FALSE_DEREF": result.RESULT_FALSE_DEREF,
     "FALSE_FREE": result.RESULT_FALSE_FREE,
     "FALSE_MEMTRACK": result.RESULT_FALSE_MEMTRACK,
     "FALSE_MEMCLEANUP": result.RESULT_FALSE_MEMCLEANUP,
     "UNKNOWN": result.RESULT_UNKNOWN,
+}
+
+
+# The lines the binary prints when it proves the program, and the proof
+# column's value for each.
+PROOFS = {
+    "Proved by k-induction": "k-induction",
+    "Proved by base case (complete unwinding)": "complete unwinding",
+    "Memory safety follows from fixed stack or local global objects": "memory objects",
 }
 
 
@@ -54,9 +64,16 @@ class Tool(benchexec.tools.template.BaseTool2):
         return result.RESULT_ERROR
 
     def get_value_from_output(self, output, identifier):
-        """The reason column (identifier "reason"): why there is no verdict,
+        """The proof column (identifier "proof"): what proved a TRUE answer.
+        The reason column (identifier "reason"): why there is no verdict,
         the text after VERIFICATION UNKNOWN, the last error line, or the
         first error clang gave compiling the task."""
+        if identifier == "proof":
+            for line in output:
+                for text, proof in PROOFS.items():
+                    if text in line:
+                        return proof
+            return None
         if identifier != "reason":
             return None
         for line in reversed(output):

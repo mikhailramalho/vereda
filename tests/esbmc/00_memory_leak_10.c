@@ -24,8 +24,5 @@ void really ( void )
 //   p[-1] = 'z';
 }
 // Imported from ESBMC regression/esbmc/00_memory_leak_10
-// Needs: --memory-leak-check
 // RUN: --memory-leak-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
