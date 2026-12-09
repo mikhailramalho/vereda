@@ -6,6 +6,7 @@
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 
 using namespace llvm;
@@ -57,6 +58,73 @@ std::vector<Candidate> recurrenceCandidates(Function &f) {
       add(&phi, start, -base->second.step);
       c.allowed.push_back(ConstantRange(right));
       out.push_back(std::move(c));
+    }
+  }
+  return out;
+}
+
+std::vector<Candidate> recurrenceBoundCandidates(const BasicBlock &selected) {
+  Function &f = *const_cast<Function *>(selected.getParent());
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  AssumptionCache ac(f);
+  TargetLibraryInfoImpl tlii(f.getParent()->getTargetTriple());
+  TargetLibraryInfo tli(tlii);
+  ScalarEvolution se(f, tli, ac, dt, li);
+  std::vector<Candidate> out;
+  for (Loop *l : li.getLoopsInPreorder()) {
+    BasicBlock *header = l->getHeader();
+    if (header != &selected)
+      continue;
+    auto *branch = dyn_cast<BranchInst>(header->getTerminator());
+    if (!branch || !branch->isConditional())
+      continue;
+    auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
+    if (!cmp || l->contains(branch->getSuccessor(0)) ==
+                    l->contains(branch->getSuccessor(1)))
+      continue;
+    for (PHINode &phi : header->phis()) {
+      if (!phi.getType()->isIntegerTy())
+        continue;
+      auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(&phi));
+      if (!rec || rec->getLoop() != l || !rec->isAffine())
+        continue;
+      auto *step = dyn_cast<SCEVConstant>(rec->getStepRecurrence(se));
+      if (!step || !step->getAPInt().isStrictlyPositive())
+        continue;
+      auto predicate = cmp->getPredicate();
+      Value *limit = cmp->getOperand(1);
+      if (cmp->getOperand(0) != &phi) {
+        if (limit != &phi)
+          continue;
+        limit = cmp->getOperand(0);
+        predicate = ICmpInst::getSwappedPredicate(predicate);
+      }
+      if (!l->contains(branch->getSuccessor(0)))
+        predicate = ICmpInst::getInversePredicate(predicate);
+      if (predicate != ICmpInst::ICMP_SLT && predicate != ICmpInst::ICMP_ULT &&
+          predicate != ICmpInst::ICMP_SLE && predicate != ICmpInst::ICMP_ULE &&
+          predicate != ICmpInst::ICMP_NE)
+        continue;
+      if (!l->isLoopInvariant(limit))
+        continue;
+      unsigned w = phi.getType()->getIntegerBitWidth();
+      APInt one(w, 1);
+      auto propose = [&](Value *base, ConstantRange range) {
+        out.push_back({header, {{&phi, one}, {base, -one}}, {range}});
+      };
+      // These are modular signed differences, not mathematical integers.
+      // Entry and preservation checks reject a range crossed by wrapping.
+      if (BasicBlock *preheader = l->getLoopPreheader())
+        propose(phi.getIncomingValueForBlock(preheader),
+                ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w)));
+      // A disequality guard may jump past its limit. Preservation must
+      // reject the proposed upper bound in that case too.
+      APInt upper = step->getAPInt();
+      if (predicate == ICmpInst::ICMP_SLE || predicate == ICmpInst::ICMP_ULE)
+        ++upper;
+      if (upper.isStrictlyPositive())
+        propose(limit, ConstantRange(APInt::getSignedMinValue(w), upper));
     }
   }
   return out;

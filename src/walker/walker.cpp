@@ -1908,28 +1908,32 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
-    auto &[list, indices] = *opts.candidates;
-    indices.resize(list.size(), SIZE_MAX);
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
-    for (size_t n = 0; n < list.size(); ++n) {
-      if (!evaluable(list[n], l, fi))
-        continue;
-      Term violated = t.boolean(false);
-      for (auto [a, h] : zip(arrivals, all)) {
-        Term in = holds(list[n], a);
-        violated = t.lor(violated, t.land(a.guard, t.lnot(in)));
-        h = t.land(h, in);
+    auto collect = [&](const auto &list, auto &indices) {
+      indices.resize(list.size(), SIZE_MAX);
+      for (size_t n = 0; n < list.size(); ++n) {
+        if (!evaluable(list[n], l, fi))
+          continue;
+        Term violated = t.boolean(false);
+        for (auto [a, h] : zip(arrivals, all)) {
+          Term in = holds(list[n], a);
+          violated = t.lor(violated, t.land(a.guard, t.lnot(in)));
+          h = t.land(h, in);
+        }
+        if (!check)
+          continue;
+        // An ordinary check even in an assumed iteration.
+        bool assuming = std::exchange(assumingIteration, false);
+        ClaimKey key{&list[n], l};
+        claim(checks::Property::Assertion, loopLocation(l), "loop invariant candidate", "", 0,
+              violated, key);
+        assumingIteration = assuming;
+        indices[n] = claims.lookup(key);
       }
-      if (!check)
-        continue;
-      // An ordinary check even in an assumed iteration.
-      bool assuming = std::exchange(assumingIteration, false);
-      ClaimKey key{&list[n], l};
-      claim(checks::Property::Assertion, loopLocation(l), "loop invariant candidate", "", 0,
-            violated, key);
-      assumingIteration = assuming;
-      indices[n] = claims.lookup(key);
-    }
+    };
+    collect(opts.candidates->list, opts.candidates->checks);
+    if (is_contained(opts.candidateInner, l->getHeader()))
+      collect(opts.candidates->innerBounds, opts.candidates->innerChecks);
     if (assume)
       for (auto [a, h] : zip(arrivals, all))
         a.guard = t.land(a.guard, h);
@@ -2405,17 +2409,27 @@ private:
       return;
     auto arrivals = std::move(in->second);
     frame.arrivals.erase(in);
+    // Establish the hypotheses on outside arrivals before forgetting writes.
+    // The candidate loop drops any refuted entry or preservation claim and
+    // rebuilds the step, including every transition that assumed it.
+    bool refine = is_contained(opts.candidateInner, l->getHeader());
+    if (refine)
+      candidates(l, fi, arrivals, true, false);
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
     auto pre = anyIteration(frame, fi, l, st, guard);
     frame.arrivals[l->getHeader()].push_back({guard, pre, st, common(arrivals)});
+    if (refine)
+      candidates(l, fi, frame.arrivals[l->getHeader()], false, true);
     Transition iteration;
     auto *outer = std::exchange(iterating, &iteration);
     bool assuming = std::exchange(assumingIteration, false);
     size_t depth = callStack.size();
     region(frame, fi, l);
     drive(frame, l, depth);
+    if (refine)
+      candidates(l, fi, frame.arrivals[l->getHeader()], true, false);
     frame.arrivals.erase(l->getHeader());
     assumingIteration = assuming;
     iterating = outer;
