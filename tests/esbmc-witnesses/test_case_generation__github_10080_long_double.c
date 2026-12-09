@@ -10,8 +10,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/witnesses/test_case_generation/github_10080_long_double
-// Needs: --generate-testcase --i386-linux
-// RUN: --generate-testcase --ub-pointer-check=false -m64 --i386-linux
+// Needs: --generate-testcase
+// RUN: --generate-testcase --ub-pointer-check=false -m64 -m32
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
 // Vereda: verdict none

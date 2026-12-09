@@ -24,8 +24,8 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/loop_invariant_combined_termination
 // Needs: __ESBMC_loop_invariant
-// Needs: --loop-invariant --termination
-// RUN: --loop-invariant --termination
+// Needs: --loop-invariant
+// RUN: --loop-invariant --property termination
 // MODE: FUTURE
 // EXPECT: \A(?![\s\S]*cannot be combined with --termination)[\s\S]*\Z
 // EXPECT: ^VERIFICATION UNKNOWN$

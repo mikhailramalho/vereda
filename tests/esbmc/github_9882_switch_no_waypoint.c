@@ -23,10 +23,9 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9882_switch_no_waypoint
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^ +type: "target"$
 // EXPECT: (?s)\A(?!.*type: "branching")
-// Vereda: verdict none
+// Vereda: verdict FAILED

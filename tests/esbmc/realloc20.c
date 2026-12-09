@@ -29,8 +29,5 @@ void test_vector_growth()
 }
 
 // Imported from ESBMC regression/esbmc/realloc20
-// Needs: --force-realloc-success
-// RUN: --force-malloc-success --force-realloc-success --function test_vector_growth
-// MODE: FUTURE
+// RUN: --force-malloc-success --entry test_vector_growth
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

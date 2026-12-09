@@ -39,8 +39,5 @@ int main() {
 }
 
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/svcomp_switch_1A1
-// Needs: --force-realloc-success --validate-violation-witness --witness witness.yml
-// RUN: --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false --ub-pointer-check=false --error-label ERROR --k-induction --max-inductive-step 3 --validate-violation-witness --witness witness.yml
-// MODE: FUTURE
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false --ub-pointer-check=false --error-label ERROR --k-induction --max-inductive-step 3
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

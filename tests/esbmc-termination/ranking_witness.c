@@ -10,9 +10,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/ranking_witness
-// Needs: --termination --witness-output-yaml witness.yml
-// RUN: --termination --k-step 2 --max-inductive-step 3 --no-assertions --ub-pointer-check=false --witness-output-yaml witness.yml
+// RUN: --property termination --k-step 2 --max-inductive-step 3 --no-assertions --ub-pointer-check=false --witness witness.yml
 // MODE: FUTURE
 // EXPECT: ^Ranking function shows all executions terminate$
 // EXPECT: ^Generating Correctness Yaml Witness for: .*ranking_witness\.c$
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

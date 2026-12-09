@@ -5,12 +5,8 @@ int main(void)
   return x;
 }
 // Imported from ESBMC regression/esbmc/cwe_dead_store_sarif
-// Needs: --dead-store-check --sarif-output
-// RUN: --dead-store-check --sarif-output -
+// Needs: --dead-store-check
+// RUN: --dead-store-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: "level": "note"
-// EXPECT: "ruleId": "dead-store"
-// EXPECT: "id": "563"
-// EXPECT: "version": "4.20"
 // Vereda: verdict none

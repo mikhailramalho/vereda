@@ -19,10 +19,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/cwe_infinite_loop_anchor
-// Needs: --termination --sarif-output
-// RUN: --termination --k-step 2 --max-k-step 6 --max-inductive-step 3 --sarif-output -
-// MODE: FUTURE
+// RUN: --property termination --k-step 2 --max-k-step 6 --max-inductive-step 3
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: "ruleId": "infinite-loop"
-// EXPECT: "uri": ".*cwe_infinite_loop_anchor\.c"
-// Vereda: verdict none

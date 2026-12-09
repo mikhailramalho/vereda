@@ -19,11 +19,10 @@ int main(void)
   return x + 1;
 }
 // Imported from ESBMC regression/esbmc/github_9884_sliced_guard_fail
-// Needs: --witness-output-yaml
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness-output-yaml -
+// RUN: --ub-signed-overflow-check --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: value: "true"\n\s+location:\n\s+file_name: ".*github_9884_sliced_guard_fail\.c"\n\s+line: 12$
 // EXPECT: type: "target"
 // EXPECT: (?s)\A(?!.*line: 16$)
-// Vereda: verdict none
+// Vereda: verdict FAILED

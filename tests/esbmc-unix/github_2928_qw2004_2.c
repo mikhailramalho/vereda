@@ -79,8 +79,8 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_2928_qw2004_2
-// Needs: --force-realloc-success --data-races-check-only
-// RUN: -m32 --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --ub-pointer-check=false --data-races-check-only --no-assertions --incremental-bmc
+// Needs: --data-races-check-only
+// RUN: -m32 --ub-div-by-zero-check=false --force-malloc-success --ub-pointer-check=false --data-races-check-only --no-assertions --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*data race.*$
 // MODE: FUTURE

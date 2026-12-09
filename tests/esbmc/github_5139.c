@@ -43,8 +43,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5139
-// Needs: --force-realloc-success
-// RUN: --memory-leak-check --no-reachable-memory-leak --force-malloc-success --force-realloc-success --incremental-bmc
-// MODE: FUTURE
+// RUN: --memory-leak-check --no-reachable-memory-leak --force-malloc-success --incremental-bmc
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

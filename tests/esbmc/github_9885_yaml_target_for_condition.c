@@ -8,9 +8,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9885_yaml_target_for_condition
-// Needs: --witness-output-yaml
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --witness-output-yaml -
+// RUN: --ub-signed-overflow-check --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "target"\n.*\n.*\n.*\n\s*line: 6\n\s*column: 19$
-// Vereda: verdict none
+// Vereda: verdict FAILED

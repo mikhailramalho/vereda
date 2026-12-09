@@ -12,5 +12,6 @@ int main(void)
 // Needs: --validate-correctness-witness --witness witness.yml
 // RUN: -m32 --ub-div-by-zero-check=false --k-step 2 --unlimited-k-steps --vla-size-check=false --ub-pointer-check=false --error-label ERROR --k-induction --max-inductive-step 3 --validate-correctness-witness --witness witness.yml
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
 // Vereda: verdict none

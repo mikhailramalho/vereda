@@ -16,10 +16,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10770_initialised_struct_fail
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
-// MODE: FUTURE
+// RUN: --witness -
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)\A(?:(?!function_return).)*type: "function_return"(?:(?!function_return).)*\Z
 // EXPECT: value: "\\\\result == 7"\n.*\n.*\n.*\n *line: 13\n
-// Vereda: verdict none

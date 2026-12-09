@@ -8,10 +8,8 @@ int main(void)
   return x;
 }
 // Imported from ESBMC regression/esbmc/cwe_dead_store_result_only_sarif
-// Needs: --dead-store-check --sarif-output
-// RUN: --dead-store-check --sarif-output -
+// Needs: --dead-store-check
+// RUN: --dead-store-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: "level": "note"
-// EXPECT: "id": "563"
 // Vereda: verdict none

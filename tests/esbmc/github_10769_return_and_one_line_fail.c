@@ -13,10 +13,9 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10769_return_and_one_line_fail
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)type: "branching"(?:(?!type:).)*?^\s+line: 11$
 // EXPECT: (?s)\A(?!.*type: "branching"(?:(?!type:).)*?^\s+line: 7$)
-// Vereda: verdict none
+// Vereda: verdict FAILED

@@ -12,10 +12,9 @@ int main(void)
   __VERIFIER_assert(x != 7 || y != 5); // x is 7 and y is 5
 }
 // Imported from ESBMC regression/esbmc/github_9881_function_return_rparen
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: value: "\\\\result == 3"\n.*\n.*\n.*\n *line: 9\n *column: 43$
 // EXPECT: value: "\\\\result == 5"\n.*\n.*\n.*\n *line: 11\n *column: 29$
-// Vereda: verdict none
+// Vereda: verdict FAILED

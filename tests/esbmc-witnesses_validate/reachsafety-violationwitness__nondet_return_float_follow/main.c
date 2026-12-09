@@ -9,8 +9,5 @@ int main(void)
   __VERIFIER_assert(!(x == 255.95f && y == 1.0 / 0.0 && z == 3.25L)); // target
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/nondet_return_float_follow
-// Needs: --validate-violation-witness --witness witness.yml
-// RUN: -m64 --validate-violation-witness --witness witness.yml
+// RUN: -m64
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

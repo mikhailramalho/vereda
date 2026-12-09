@@ -8,8 +8,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9657_nonterm_witness_fail
-// Needs: --termination --witness-output-yaml
-// RUN: --termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --witness-output-yaml -
+// RUN: --property termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: non-terminating execution
@@ -17,4 +16,4 @@ int main(void)
 // EXPECT: line: 6$
 // EXPECT: column: 3$
 // EXPECT: specification: "F end"
-// Vereda: verdict none
+// Vereda: verdict FAILED

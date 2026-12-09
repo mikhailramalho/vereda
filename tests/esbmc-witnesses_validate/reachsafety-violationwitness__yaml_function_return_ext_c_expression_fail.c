@@ -8,8 +8,5 @@ int main(void)
   return x;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/yaml_function_return_ext_c_expression_fail
-// Needs: --witness-output-yaml
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness-output-yaml -
-// MODE: FUTURE
+// RUN: --ub-signed-overflow-check --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness -
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

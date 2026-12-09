@@ -18,8 +18,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4309-graphml-fanout
-// Needs: --all-witnesses --witness-output-graphml violation.graphml --witness-output-yaml violation.yaml
-// RUN: --all-witnesses --witness-output-graphml violation.graphml --witness-output-yaml violation.yaml
+// Needs: --all-witnesses --witness-output-graphml violation.graphml
+// RUN: --all-witnesses --witness-output-graphml violation.graphml --witness violation.yaml
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \[Counterexamples - 2 witnesses\]

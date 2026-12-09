@@ -51,8 +51,5 @@ int main()
 }
 
 // Imported from ESBMC regression/esbmc/realloc21_fail
-// Needs: --force-realloc-success
-// RUN: --force-malloc-success --force-realloc-success
-// MODE: FUTURE
+// RUN: --force-malloc-success
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

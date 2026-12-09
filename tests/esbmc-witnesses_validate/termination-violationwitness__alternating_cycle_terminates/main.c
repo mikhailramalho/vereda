@@ -11,8 +11,9 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/termination-violationwitness/alternating_cycle_terminates
-// Needs: --termination --validate-violation-witness --witness witness.yml
-// RUN: --termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --validate-violation-witness --witness witness.yml
-// MODE: FUTURE
+// Needs: --validate-violation-witness --witness witness.yml
+// RUN: --property termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --validate-violation-witness --witness witness.yml
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
 // Vereda: verdict none

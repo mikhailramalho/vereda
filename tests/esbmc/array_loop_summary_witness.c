@@ -12,10 +12,9 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_witness
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "target"
 // EXPECT: (?s)\A(?!.*type: "(branching|function_return)")
-// Vereda: verdict none
+// Vereda: verdict FAILED

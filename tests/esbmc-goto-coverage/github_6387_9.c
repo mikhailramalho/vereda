@@ -14,8 +14,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/goto-coverage/github_6387_9
-// Needs: --assertion-coverage --witness-output-yaml w.yaml SEED_FILE base-k0-0-w.yaml SENTINEL_NOT_OVERWRITTEN CHECK_FILE base-k0-0-w.yaml contains SENTINEL_NOT_OVERWRITTEN
-// RUN: --multi-property --assertion-coverage --function target --witness-output-yaml w.yaml
+// Needs: --assertion-coverage SEED_FILE base-k0-0-w.yaml SENTINEL_NOT_OVERWRITTEN CHECK_FILE base-k0-0-w.yaml contains SENTINEL_NOT_OVERWRITTEN
+// RUN: --multi-property --assertion-coverage --entry target --witness w.yaml
 // MODE: FUTURE
 // EXPECT: claim\(s\) outside the coverage instrumentation were violated
 // Vereda: verdict none

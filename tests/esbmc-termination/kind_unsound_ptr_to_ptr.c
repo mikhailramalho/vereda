@@ -22,8 +22,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/kind_unsound_ptr_to_ptr
-// Needs: --termination
-// RUN: --k-step 2 --unlimited-k-steps --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
-// MODE: FUTURE
+// RUN: --k-step 2 --unlimited-k-steps --ub-pointer-check=false --no-assertions --property termination --max-inductive-step 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

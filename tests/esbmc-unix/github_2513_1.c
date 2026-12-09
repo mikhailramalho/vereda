@@ -809,8 +809,7 @@ int store_buffering_4_assertions(headerT* g_history){
 #endif
 
 // Imported from ESBMC regression/esbmc-unix/github_2513_1
-// Needs: --force-realloc-success
-// RUN: --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false -m64 --ub-pointer-check=false --error-label ERROR
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false -m64 --ub-pointer-check=false --error-label ERROR
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
 // Vereda: verdict none

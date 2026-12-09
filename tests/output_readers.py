@@ -287,8 +287,8 @@ assert import_esbmc.translate("--smt-model --memstats --interactive-ileaves --sc
 assert import_esbmc.translate("--claim-fingerprint-dump - --multi-property", ".") == (
     ["--multi-property"], [], [])
 for args, needs, run in (
-        ("--witness-output-yaml - --k-induction-parallel", "--witness-output-yaml --k-induction-parallel",
-         "--witness-output-yaml - --k-induction-parallel"),
+        ("--witness-output-yaml - --k-induction-parallel", "--k-induction-parallel",
+         "--witness - --k-induction-parallel"),
         ("--claim-fingerprint-dump - --k-induction-parallel", "--k-induction-parallel", "--k-induction-parallel"),
         ("--schedule --k-induction-parallel --i386-macos", "--k-induction-parallel", "--k-induction-parallel -m32")):
     lines = import_esbmc.header("suite/dash", "CORE", args, [], ".", [])

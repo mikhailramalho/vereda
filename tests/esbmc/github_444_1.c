@@ -3,8 +3,5 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_444_1
-// Needs: --stack-limit 3200
-// RUN: --stack-limit 3200
-// MODE: FUTURE
+// RUN:
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

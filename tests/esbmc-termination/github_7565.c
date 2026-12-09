@@ -15,9 +15,8 @@ test:
   return s;
 }
 // Imported from ESBMC regression/termination/github_7565
-// Needs: --termination
-// RUN: --termination --k-step 2 --max-k-step 6 --max-inductive-step 3
+// RUN: --property termination --k-step 2 --max-k-step 6 --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^.*all executions terminate.*$
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

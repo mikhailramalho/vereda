@@ -18,11 +18,10 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/ranking_transition_invariant_lex
-// Needs: --termination --witness-output-yaml
-// RUN: --termination --k-step 2 --max-k-step 6 --max-inductive-step 3 --no-assertions --ub-pointer-check=false --witness-output-yaml -
+// RUN: --property termination --k-step 2 --max-k-step 6 --max-inductive-step 3 --no-assertions --ub-pointer-check=false --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: type: "loop_transition_invariant"
 // EXPECT: line: 11$
 // EXPECT: value: ".*AnyPrev.* > .* \|\| .*AnyPrev.* > .*"$
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

@@ -14,9 +14,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/ranking_transition_invariant_fail
-// Needs: --termination --witness-output-yaml
-// RUN: --termination --k-step 2 --max-k-step 6 --max-inductive-step 3 --no-assertions --ub-pointer-check=false --witness-output-yaml -
-// MODE: FUTURE
+// RUN: --property termination --k-step 2 --max-k-step 6 --max-inductive-step 3 --no-assertions --ub-pointer-check=false --witness -
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \A(?![\s\S]*loop_transition_invariant)[\s\S]*\Z
-// Vereda: verdict none

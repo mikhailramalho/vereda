@@ -22,8 +22,8 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/partial_order_witness_fail
-// Needs: --partial-order --witness-output-yaml
-// RUN: --partial-order --error-label ERROR --witness-output-yaml -
+// Needs: --partial-order
+// RUN: --partial-order --error-label ERROR --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^    format_version: "2\.4"$

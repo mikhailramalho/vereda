@@ -13,8 +13,8 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_10853_partial_unwind
 // Needs: __ESBMC_loop_invariant
-// Needs: --loop-invariant-check --witness-output-yaml
-// RUN: --loop-invariant-check --witness-output-yaml -
+// Needs: --loop-invariant-check
+// RUN: --loop-invariant-check --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^  content:\n    \[\]$

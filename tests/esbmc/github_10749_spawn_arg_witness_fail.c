@@ -14,11 +14,10 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10749_spawn_arg_witness_fail
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^    format_version: "2\.4"$
 // EXPECT: (?s)type: "function_return"(?:(?!waypoint:).)*line: 13\s+column: 65\s+function: "main"\s+- segment:\s+- waypoint:\s+type: "function_enter"(?:(?!waypoint:).)*line: 13\s+column: 66\s+function: "main"\s+- segment:
 // EXPECT: (?s)type: "target"(?:(?!waypoint:).)*function: "t"\s+thread_id: 1
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

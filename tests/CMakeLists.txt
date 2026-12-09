@@ -10,6 +10,9 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_test(NAME vereda/import_esbmc_flags
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/vereda/import_esbmc_flags.py")
+  set_tests_properties(vereda/import_esbmc_flags PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-memory-null-memo memory_null_memo.cpp)
   target_link_libraries(vereda-memory-null-memo PRIVATE libvereda)
   add_test(NAME vereda/memory_null_memo COMMAND vereda-memory-null-memo)

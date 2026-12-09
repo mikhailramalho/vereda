@@ -20,8 +20,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/recurrent_state_hidden_state
-// Needs: --termination
-// RUN: --termination --k-step 2 --max-k-step 12 --max-inductive-step 3 --ub-pointer-check=false --no-assertions
-// MODE: FUTURE
+// RUN: --property termination --k-step 2 --max-k-step 12 --max-inductive-step 3 --ub-pointer-check=false --no-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

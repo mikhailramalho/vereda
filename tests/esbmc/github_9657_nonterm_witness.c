@@ -8,9 +8,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9657_nonterm_witness
-// Needs: --termination --witness-output-yaml
-// RUN: --termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --witness-output-yaml -
-// MODE: FUTURE
+// RUN: --property termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --witness -
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: \A(?![\s\S]*action: "cycle")[\s\S]*\Z
-// Vereda: verdict none

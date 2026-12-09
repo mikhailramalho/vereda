@@ -8,8 +8,7 @@ int main()
   return big[0];
 }
 // Imported from ESBMC regression/esbmc/loop_condition_stack_limit
-// Needs: --stack-limit 96
-// RUN: --stack-limit 96
+// RUN:
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

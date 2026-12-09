@@ -12,9 +12,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/github_10856_memset
-// Needs: --termination
-// RUN: --termination --ub-pointer-check=false --no-assertions --k-step 2 --max-k-step 40 --max-inductive-step 3
+// RUN: --property termination --ub-pointer-check=false --no-assertions --k-step 2 --max-k-step 40 --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^Forward condition shows all executions terminate \(k = 33\)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

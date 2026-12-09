@@ -97,6 +97,10 @@ RENAMED = {
     "--no-div-by-zero-check": ["--ub-div-by-zero-check=false"],
     # 32-bit x86 with macOS's ABI; -m32 is the closest target Vereda has.
     "--i386-macos": ["-m32"],
+    "--i386-linux": ["-m32"],
+    "--termination": ["--property", "termination"],
+    # realloc uses malloc in the C library model.
+    "--force-realloc-success": ["--force-malloc-success"],
     "--no-pointer-check": ["--ub-pointer-check=false"],
     "--no-pointer-relation-check": ["--ub-pointer-relation-check=false"],
     "--no-vla-size-check": ["--vla-size-check=false"],
@@ -105,7 +109,10 @@ RENAMED = {
     "--cvc": ["--solver", "cvc5"], "--cvc5": ["--solver", "cvc5"],
 }
 UNSUPPORTED_ALIASES = {"--data-races-check": "--ub-data-race-check"}
-RENAMED_WITH_VALUE = {"--function": "--entry", "--func": "--entry"}
+# ESBMC --witness is a validation input, not Vereda's output option.
+# YAML generation is the matching output operation (Vereda writes format 2.0).
+RENAMED_WITH_VALUE = {"--function": "--entry", "--func": "--entry",
+                      "--witness-output-yaml": "--witness"}
 # Checks and tuning Vereda does not have, so turning them off changes nothing,
 # --summarize-array-loops, which Vereda does by default. Ignore ESBMC's internal
 # pipeline switches and numeric selectors in both normal and fallback commands,
@@ -143,6 +150,10 @@ IGNORED_FLAGS |= {
     # witnesses' lines from the physical file, models fopen without malloc
     # and searches thread schedules its own way.
     "--sv-comp",
+    # Diagnostics and resource checks outside Vereda's verification properties.
+    "--add-symex-value-set", "--enable-core-dump", "--print-stack-traces",
+    # This is a boolean switch; ESBMC writes report.json.
+    "--generate-json-report",
     # ESBMC's interval analysis, which adds the ranges it finds as assumptions
     # and prunes checks they prove: it helps a proof along but holds on every
     # run, so it cannot make a verdict right. Its under-approximating options
@@ -156,7 +167,7 @@ IGNORED_FLAGS |= {
     "--interval-analysis-narrowing", "--no-interval-symex-guard", "--interval-symex-assert",
 }
 IGNORED_WITH_VALUE = {
-    "--verbosity",
+    "--verbosity", "--sarif-output", "--stack-limit",
     # ESBMC's own time limit; run.py sets each test's.
     "--timeout",
     # The bound k-induction starts from, which cannot change a verdict.
@@ -208,7 +219,15 @@ def translate(args, test_dir):
             missing.append(tok)
     if no_fp_conversion and FLOAT_CAST in flags:
         flags.remove(FLOAT_CAST)
-    return flags, files, missing
+    seen_malloc = False
+    unique = []
+    for flag in flags:
+        if flag == "--force-malloc-success":
+            if seen_malloc:
+                continue
+            seen_malloc = True
+        unique.append(flag)
+    return unique, files, missing
 
 
 def suite_name(suite):
@@ -234,10 +253,63 @@ def output_mode(args):
     return any(token.partition("=")[0] in OUTPUT_MODES for token in shlex.split(args))
 
 
-def header(origin, mode, args, expected, test_dir, builtins):
+VERDICT_LINE = re.compile(
+    r"\^?VERIFICATION (?:SUCCESSFUL|FAILED|UNKNOWN|"
+    r"\((?:\?:)?(?:SUCCESSFUL|FAILED|UNKNOWN)(?:\|(?:SUCCESSFUL|FAILED|UNKNOWN))*\))\$?")
+VALIDATION_FLAGS = {"--validate-correctness-witness", "--validate-violation-witness"}
+
+
+def verdict_only_expectations(expected, expected_not=()):
+    """Whether every positive and negative expectation only checks a verdict."""
+    return bool(expected or expected_not) and all(VERDICT_LINE.fullmatch(r)
+                                  for r in [*expected, *expected_not])
+
+
+def confirms_witness(expected, args):
+    """Whether the expected verdict is the validator confirming the witness:
+    FAILED for a violation witness, SUCCESSFUL for a correctness witness.
+    Only then is it also the program's verdict; a refuted witness says
+    nothing about the program."""
+    names = {t.partition("=")[0] for t in shlex.split(args)}
+    word = ("FAILED" if "--validate-violation-witness" in names else
+            "SUCCESSFUL" if "--validate-correctness-witness" in names else None)
+    return bool(word and expected) and all(
+        re.findall(r"SUCCESSFUL|FAILED|UNKNOWN", r) == [word] for r in expected)
+
+
+def without_witness_validation(args):
+    """Keep ordinary verification options, omitting validation and its input."""
+    tokens, kept = iter(shlex.split(args)), []
+    for token in tokens:
+        name, eq, _ = token.partition("=")
+        if name in VALIDATION_FLAGS:
+            continue
+        if name == "--witness":
+            if not eq:
+                next(tokens, "")
+            continue
+        kept.append(token)
+    return shlex.join(kept)
+
+
+def header(origin, mode, args, expected, test_dir, builtins, expected_not=()):
     """The comment header Vereda's run.py reads, for one test.desc whose
     sources call the __ESBMC_ and __CPROVER_ functions in builtins."""
     flags, files, missing = translate(args, test_dir)
+    # Explicit target flags satisfy these requirements independently of the host.
+    target = "-m64" if "-m64" in flags else "-m32" if "-m32" in flags else None
+    architectures = {"REQUIRES arch32": "-m32", "REQUIRES arch64": "-m64"}
+    effective = [r for r in expected if not (r in architectures and architectures[r] == target)]
+    if (verdict_only_expectations(effective, expected_not)
+            and confirms_witness(effective, args)):
+        args = without_witness_validation(args)
+        flags, files, missing = translate(args, test_dir)
+    names = {t.partition("=")[0] for t in shlex.split(args)}
+    # These expectations read ESBMC reports, not the program verdict.
+    if "--sarif-output" in names:
+        expected = [r for r in expected if not r.lstrip("^").startswith('"')]
+    if "--generate-json-report" in names:
+        expected = [r for r in expected if not r.startswith("CHECK_JSON ")]
     regexes = [r for r in expected if r.split()[0] not in DIRECTIVES]
     # These pointer-relation tests rely on ESBMC assuming the symbolic size bound.
     if origin in {"esbmc/ptr_rel_huge_object_alloca", "esbmc/ptr_rel_huge_object_vla"}:
@@ -249,9 +321,6 @@ def header(origin, mode, args, expected, test_dir, builtins):
     if origin == "esbmc/github_2240_fail":
         message = "dereference failure: Data object accessed with code type"
         regexes = [message if r == "^  " + message + "$" else r for r in regexes]
-    # Explicit target flags satisfy these requirements independently of the host.
-    target = "-m64" if "-m64" in flags else "-m32" if "-m32" in flags else None
-    architectures = {"REQUIRES arch32": "-m32", "REQUIRES arch64": "-m64"}
     missing += [r for r in expected if r.split()[0] in DIRECTIVES
                 and not (r in architectures and architectures[r] == target)]
     lines = [f"// Imported from ESBMC regression/{origin}"]
@@ -272,6 +341,7 @@ def header(origin, mode, args, expected, test_dir, builtins):
             if token == "-":  # the value of the flag before it, kept with it
                 if kept:
                     raw_args.append(args[start:end])
+                skip_value = False
                 start = end
                 continue
             kept = False
@@ -281,12 +351,15 @@ def header(origin, mode, args, expected, test_dir, builtins):
                 skip_value = not eq
             elif name in UNSUPPORTED_ALIASES:
                 raw_args.append(UNSUPPORTED_ALIASES[name] + ("=" + value if eq else "") + " ")
+            elif name == "--force-realloc-success" and "--force-malloc-success" in shlex.split(args):
+                pass
             elif name in RENAMED or name in OVERFLOW:
                 renamed = [f for f in RENAMED.get(name) or OVERFLOW[name]
                            if not (no_fp_conversion and f == FLOAT_CAST)]
                 raw_args.append(shlex.join(renamed) + " ")
             elif name in RENAMED_WITH_VALUE:
                 raw_args.append(RENAMED_WITH_VALUE[name] + ("=" + value if eq else " "))
+                kept = True
             elif name not in DROPPED and name != "--no-fp-conversion-check" \
                     and not name.startswith("-Wno-"):
                 raw_args.append(args[start:end])
@@ -305,7 +378,8 @@ def header(origin, mode, args, expected, test_dir, builtins):
         lines.append("// FILES: " + " ".join(files))
     if mode != "CORE":
         lines.append("// MODE: " + mode)
-    return lines + ["// EXPECT: " + r for r in regexes]
+    return (lines + ["// EXPECT: " + r for r in regexes]
+            + ["// EXPECT-NOT: " + r for r in expected_not])
 
 
 # Output only ESBMC prints, which no Vereda run can match: its formula
@@ -809,6 +883,22 @@ ESBMC_ONLY = [
 
 # Single tests left out, by ESBMC path, with the reason.
 SKIPPED_TESTS = {
+    "termination/recurrent_state_other_claim": "expects UNKNOWN solely because ESBMC's stack-limit check interrupts its recurrent-state search",
+    "esbmc/40_stack_32_pointer_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_32_scoped_variables_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_array_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_function_call_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_inner_scope_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_pointer_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_primitives_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_return_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_struct_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_union_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_while_false": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/40_stack_64_while_true": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/github_444": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/github_444_2": "expects FAILED solely from ESBMC's stack-limit check",
+    "esbmc/loop_condition_stack_limit_fail": "expects FAILED solely from ESBMC's stack-limit check",
     "cbmc/01_cbmc_Pointer24": "increments an uninitialized pointer, which C leaves undefined; ESBMC's answer rests on its object model",
     "k-induction/github_6094": "checks ESBMC's own error for --base-k-step, a flag Vereda drops",
     "esbmc/interval_return_scanf_body_fail": "expects ESBMC's scanf model to run in place of the program's own scanf, which writes nothing",
