@@ -4958,7 +4958,9 @@ private:
   // every frame is gone, so only globals and the heap hold pointers; at exit
   // or abort the active frames' locals and registers do too. Abnormal ends
   // count for the flags and valid-memcleanup, but not valid-memsafety, whose
-  // ESBMC SV-COMP wrapper passes --no-abnormal-memory-leak.
+  // ESBMC SV-COMP wrapper passes --no-abnormal-memory-leak. Until the walk
+  // allocates its first heap object no path can lose one, so valid-memsafety
+  // makes no claim and collects no roots.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
@@ -4966,7 +4968,7 @@ private:
     Term lost;
     if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck))
+    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap())
       lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     else
       return;
