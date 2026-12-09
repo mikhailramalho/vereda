@@ -1551,7 +1551,11 @@ static void lowerCalls(Module &m, bool checkTargets) {
                                : nullptr;
                  return f && (handlers.insert(f), true);
                });
-  for (CallInst *c : calls) {
+  // Back to front, so that each split moves only the instructions up to the
+  // call lowered before it, and every tail is named after the block the
+  // program has, not after the tail before it: front to back, K calls in one
+  // block moved K^2 instructions and made K^2 bytes of names.
+  for (CallInst *c : reverse(calls)) {
     IRBuilder<> b(c);
     if (auto *f = calledFunction(*c)) {
       if (f->isDeclaration() || !compatible(*c, *f, dl))
