@@ -2,9 +2,11 @@
 #include "ir/callee.h"
 #include "analysis/differences.h"
 #include "analysis/intervals.h"
+#include "analysis/path_equalities.h"
 #include "analysis/recurrences.h"
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -15,6 +17,232 @@
 using namespace llvm;
 
 namespace vereda::analysis {
+
+std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
+  Function &f = *const_cast<Function *>(selected.getParent());
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  Loop *loop = li.getLoopFor(&selected);
+  if (!loop || loop->getHeader() != &selected)
+    return {};
+  std::vector<Candidate> out;
+  for (BasicBlock *block : loop->blocks())
+    for (Instruction &inst : *block) {
+      auto *cmp = dyn_cast<ICmpInst>(&inst);
+      if (!cmp || !cmp->isSigned() || !cmp->getOperand(0)->getType()->isIntegerTy())
+        continue;
+      Value *value = cmp->getOperand(0), *base = cmp->getOperand(1);
+      auto predicate = cmp->getPredicate();
+      auto atHeader = [&](Value *v) {
+        auto *phi = dyn_cast<PHINode>(v);
+        return phi && phi->getParent() == &selected;
+      };
+      if (!atHeader(value)) {
+        std::swap(value, base);
+        predicate = ICmpInst::getSwappedPredicate(predicate);
+      }
+      if (!atHeader(value) || !loop->isLoopInvariant(base))
+        continue;
+      unsigned width = value->getType()->getIntegerBitWidth();
+      APInt one(width, 1), right(width, 0);
+      Candidate c{&selected, {{value, one}}, {}};
+      if (auto *constant = dyn_cast<ConstantInt>(base))
+        right = constant->getValue();
+      else
+        c.terms.push_back({base, -one});
+      // A signed difference can wrap, so a variable comparison is only a
+      // proposal. Entry and preservation must establish the modular range.
+      for (auto pred : {predicate, ICmpInst::getInversePredicate(predicate)}) {
+        c.allowed = {ConstantRange::makeExactICmpRegion(pred, right)};
+        if (llvm::none_of(out, [&](const Candidate &old) {
+              return old.terms == c.terms && old.allowed == c.allowed;
+            }))
+          out.push_back(c);
+      }
+    }
+  return out;
+}
+
+// Follow carried phis through nested exits. Resets on a nested loop's entry
+// do not identify its counter with the enclosing carried value. These links
+// select proposal operands only; they do not establish an equality.
+static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
+  Function &f = *const_cast<Function *>(selected.getParent());
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  Loop *selectedLoop = li.getLoopFor(&selected);
+  if (!selectedLoop || selectedLoop->getHeader() != &selected)
+    return {};
+  std::vector<Candidate> out;
+  DenseMap<const Value *, const PHINode *> carried;
+  SmallPtrSet<const Value *, 8> ambiguous;
+  for (const PHINode &phi : selected.phis()) {
+    SmallPtrSet<const Value *, 16> seen;
+    SmallVector<const PHINode *, 16> work{&phi};
+    while (!work.empty()) {
+      const PHINode *p = work.pop_back_val();
+      if (!seen.insert(p).second)
+        continue;
+      auto [it, inserted] = carried.try_emplace(p, &phi);
+      if (!inserted && it->second != &phi)
+        ambiguous.insert(p);
+      Loop *owner = li.getLoopFor(p->getParent());
+      bool header = owner && owner->getHeader() == p->getParent();
+      for (unsigned i = 0; i < p->getNumIncomingValues(); ++i) {
+        if (header && !owner->contains(p->getIncomingBlock(i)))
+          continue;
+        if (auto *next = dyn_cast<PHINode>(p->getIncomingValue(i));
+            next && selectedLoop->contains(next->getParent()))
+          work.push_back(next);
+      }
+    }
+  }
+  auto unitIncrement = [](const PHINode &phi, const Loop &loop) {
+    bool back = false;
+    for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+      if (!loop.contains(phi.getIncomingBlock(i)))
+        continue;
+      auto *add = dyn_cast<BinaryOperator>(phi.getIncomingValue(i));
+      if (!add || add->getOpcode() != Instruction::Add)
+        return false;
+      auto *constant = dyn_cast<ConstantInt>(add->getOperand(1));
+      if (!constant || !constant->isOne() || add->getOperand(0) != &phi)
+        return false;
+      back = true;
+    }
+    return back;
+  };
+  auto propose = [&](Value *left, Value *right, ICmpInst::Predicate predicate) {
+    unsigned width = left->getType()->getIntegerBitWidth();
+    Candidate c{&selected, {}, {}};
+    APInt offset(width, 0), one(width, 1);
+    auto expand = [&](auto &&self, const Value *v, APInt scale) -> bool {
+      if (!v->getType()->isIntegerTy(width))
+        return false;
+      if (auto *constant = dyn_cast<ConstantInt>(v)) {
+        offset += scale * constant->getValue();
+        return true;
+      }
+      if (auto *op = dyn_cast<BinaryOperator>(v)) {
+        if (op->getOpcode() == Instruction::Add || op->getOpcode() == Instruction::Sub)
+          return self(self, op->getOperand(0), scale) &&
+                 self(self, op->getOperand(1), op->getOpcode() == Instruction::Sub ? -scale : scale);
+        if (op->getOpcode() == Instruction::Mul || op->getOpcode() == Instruction::Shl)
+          if (auto *constant = dyn_cast<ConstantInt>(op->getOperand(1))) {
+            APInt factor = constant->getValue();
+            if (op->getOpcode() == Instruction::Shl) {
+              if (factor.uge(width))
+                return false;
+              factor = one.shl(factor.getZExtValue());
+            }
+            return self(self, op->getOperand(0), scale * factor);
+          }
+      }
+      if (auto *inst = dyn_cast<Instruction>(v)) {
+        bool available = (inst->getParent() == &selected && isa<PHINode>(inst)) ||
+                         (inst->getParent() != &selected && dt.dominates(inst->getParent(), &selected));
+        if (!available) {
+          auto it = carried.find(v);
+          if (it == carried.end() || ambiguous.contains(v))
+            return false;
+          v = it->second;
+        }
+      } else if (!isa<Argument>(v))
+        return false;
+      auto it = llvm::find_if(c.terms, [&](const auto &term) { return term.first == v; });
+      if (it == c.terms.end())
+        c.terms.push_back({v, scale});
+      else
+        it->second += scale;
+      return true;
+    };
+    if (!expand(expand, left, one) || !expand(expand, right, -one))
+      return;
+    llvm::erase_if(c.terms, [](const auto &term) { return term.second.isZero(); });
+    if (!llvm::any_of(c.terms, [&](const auto &term) {
+          auto *phi = dyn_cast<PHINode>(term.first);
+          return phi && phi->getParent() == &selected;
+        }))
+      return;
+    c.allowed = {ConstantRange::makeExactICmpRegion(predicate, -offset)};
+    if (llvm::none_of(out, [&](const Candidate &old) {
+          return old.terms == c.terms && old.allowed == c.allowed;
+        }))
+      out.push_back(std::move(c));
+  };
+  // Initial values of enclosing counters supply constant lower-bound
+  // proposals for derived starts such as j = 2*i and k = j. Modular
+  // differences alone admit negative aliases and cannot express signed order.
+  SmallPtrSet<const Value *, 16> visiting;
+  auto initial = [&](auto &&self, Value *value) -> ConstantInt * {
+    if (auto *constant = dyn_cast<ConstantInt>(value))
+      return constant;
+    if (!visiting.insert(value).second)
+      return nullptr;
+    ConstantInt *result = nullptr;
+    if (auto *phi = dyn_cast<PHINode>(value)) {
+      Loop *owner = li.getLoopFor(phi->getParent());
+      if (owner && owner->getHeader() == phi->getParent())
+        if (BasicBlock *preheader = owner->getLoopPreheader())
+          result = self(self, phi->getIncomingValueForBlock(preheader));
+    } else if (auto *op = dyn_cast<BinaryOperator>(value)) {
+      if (op->getOpcode() == Instruction::Add || op->getOpcode() == Instruction::Sub ||
+          op->getOpcode() == Instruction::Mul || op->getOpcode() == Instruction::Shl) {
+        ConstantInt *left = self(self, op->getOperand(0));
+        ConstantInt *right = self(self, op->getOperand(1));
+        if (left && right)
+          result = dyn_cast_or_null<ConstantInt>(ConstantExpr::get(op->getOpcode(), left, right));
+      }
+    }
+    visiting.erase(value);
+    return result;
+  };
+  for (BasicBlock *block : selectedLoop->blocks()) {
+    Loop *owner = li.getLoopFor(block);
+    if (owner && owner->getHeader() == block)
+      for (PHINode &phi : block->phis()) {
+        if (!phi.getType()->isIntegerTy() || !unitIncrement(phi, *owner))
+          continue;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i)
+          if (!owner->contains(phi.getIncomingBlock(i)))
+            propose(&phi, phi.getIncomingValue(i), ICmpInst::ICMP_SGE);
+        if (ConstantInt *start = initial(initial, &phi))
+          propose(&phi, start, ICmpInst::ICMP_SGE);
+      }
+    for (Instruction &inst : *block) {
+      auto *cmp = dyn_cast<ICmpInst>(&inst);
+      if (!cmp || !cmp->isSigned())
+        continue;
+      propose(cmp->getOperand(0), cmp->getOperand(1), cmp->getPredicate());
+      propose(cmp->getOperand(0), cmp->getOperand(1), ICmpInst::getInversePredicate(cmp->getPredicate()));
+      // A unit increment approaching a strict upper exit bound suggests an
+      // inclusive header bound and an exact exit value at enclosing headers.
+      // Wrapping and resets can invalidate either; both remain checked claims.
+      auto *branch = dyn_cast<CondBrInst>(block->getTerminator());
+      if (!owner || !branch || branch->getCondition() != cmp ||
+          owner->contains(branch->getSuccessor(0)) == owner->contains(branch->getSuccessor(1)))
+        continue;
+      Value *value = cmp->getOperand(0), *limit = cmp->getOperand(1);
+      auto predicate = cmp->getPredicate();
+      if (!isa<PHINode>(value)) {
+        std::swap(value, limit);
+        predicate = ICmpInst::getSwappedPredicate(predicate);
+      }
+      auto *phi = dyn_cast<PHINode>(value);
+      if (!phi || phi->getParent() != owner->getHeader() || !unitIncrement(*phi, *owner) ||
+          !owner->isLoopInvariant(limit))
+        continue;
+      if (!owner->contains(branch->getSuccessor(0)))
+        predicate = ICmpInst::getInversePredicate(predicate);
+      if (predicate == ICmpInst::ICMP_SLT) {
+        propose(value, limit, ICmpInst::ICMP_SLE);
+        if (owner != selectedLoop)
+          propose(value, limit, ICmpInst::ICMP_EQ);
+      }
+    }
+  }
+  return out;
+}
 
 // A header phi that indexes a fixed-size object in its loop, directly or
 // through an extension, proposed below that object's element count. The
@@ -57,8 +285,20 @@ static std::vector<Candidate> sizeCandidates(Function &f) {
   return out;
 }
 
-std::vector<Candidate> reachableCandidates(Function &entry) {
-  std::vector<Candidate> out = intervalCandidates(entry);
+std::vector<Candidate> relationalCandidates(const BasicBlock &selected) {
+  Function &f = *const_cast<Function *>(selected.getParent());
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  std::vector<Candidate> out;
+  for (Loop *loop = li.getLoopFor(&selected); loop; loop = loop->getParentLoop())
+    for (auto &candidate : relationalAtHeader(*loop->getHeader()))
+      out.push_back(std::move(candidate));
+  return out;
+}
+
+std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences) {
+  std::vector<Candidate> out =
+      additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry);
   // A counting loop's phi reaches the object's size on its last test, so the
   // size bound would be wrong there and cost a restart; the intervals bound
   // such a phi already. Only a phi they leave unbounded gets a size bound.
@@ -72,13 +312,18 @@ std::vector<Candidate> reachableCandidates(Function &entry) {
     Function *f = work.pop_back_val();
     if (f->isDeclaration() || !seen.insert(f).second)
       continue;
-    for (auto &c : differenceCandidates(*f))
-      out.push_back(std::move(c));
-    for (auto &c : recurrenceCandidates(*f))
-      out.push_back(std::move(c));
-    for (auto &c : sizeCandidates(*f))
-      if (!bounded.contains(c.terms.front().first))
+    if (!additionalRecurrences) {
+      for (auto &c : differenceCandidates(*f))
         out.push_back(std::move(c));
+      for (auto &c : pathEqualityCandidates(*f))
+        out.push_back(std::move(c));
+    }
+    for (auto &c : recurrenceCandidates(*f, additionalRecurrences))
+      out.push_back(std::move(c));
+    if (!additionalRecurrences)
+      for (auto &c : sizeCandidates(*f))
+        if (!bounded.contains(c.terms.front().first))
+          out.push_back(std::move(c));
     for (Instruction &i : instructions(f))
       if (auto *call = dyn_cast<CallBase>(&i))
         if (Function *callee = ir::calledFunction(*call))

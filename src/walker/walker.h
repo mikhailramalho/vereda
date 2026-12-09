@@ -48,6 +48,13 @@ struct Candidates {
     bool stepChecked = false;
   };
   std::vector<Evidence> evidence;
+  // Refined inner headers have their own proposals and rejection history.
+  std::vector<analysis::Candidate> innerBounds;
+  std::vector<size_t> innerChecks;
+  std::vector<const llvm::BasicBlock *> boundHeaders;
+  std::vector<const llvm::BasicBlock *> comparisonHeaders;
+  std::vector<const llvm::BasicBlock *> relationalHeaders;
+  std::vector<const llvm::BasicBlock *> relationalOuterHeaders;
 };
 
 struct Options {
@@ -96,6 +103,8 @@ struct Options {
   const llvm::BasicBlock *inductionHeader = nullptr;
   // Inner loops whose reachable checked cut requested a transition instead.
   std::vector<const llvm::BasicBlock *> abstractInner;
+  // Transitions whose inconclusive obligations requested checked hypotheses.
+  std::vector<const llvm::BasicBlock *> candidateInner;
   // Check indices and headers of inner unwinding obligations in this walk.
   std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
   // The step's header candidates, or none.
@@ -106,7 +115,7 @@ struct Options {
   std::set<const llvm::BasicBlock *> *finishedLoops = nullptr;
 };
 
-// Headers of entry loops, in a stable order. The induction walk audits shape
+// Headers of reachable outer loops, in a stable order. The induction walk audits shape
 // and calls before using them. An empty list selects the existing single-loop mode.
 std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry);
 

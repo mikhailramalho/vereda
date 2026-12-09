@@ -1,5 +1,6 @@
 // Stage analysis: loop-header invariant candidates, the one interface between
-// whatever proposes an invariant (intervals.h, recurrences.h, differences.h) and the
+// whatever proposes an invariant (intervals.h, recurrences.h, differences.h,
+// path_equalities.h) and the
 // k-induction step that uses it (walker::Options::candidates). A candidate is
 // a claim, never a fact: the step checks it where the loop is entered and one
 // iteration after its havoc, and drops one that either check refutes, so a
@@ -53,6 +54,18 @@ struct Candidate {
 
 // Propose candidates in the entry function and its reachable direct callees.
 // The walker separately audits whether their loop shape admits induction.
-std::vector<Candidate> reachableCandidates(llvm::Function &entry);
+// additionalRecurrences returns only congruences and global recurrences, for
+// a retry after the ordinary candidates leave a step inconclusive.
+std::vector<Candidate> reachableCandidates(llvm::Function &entry,
+                                           bool additionalRecurrences = false);
+
+// Comparison ranges at a selected inner header, including counters whose
+// conditional updates are not affine recurrences. Every proposal is checked.
+std::vector<Candidate> comparisonCandidates(const llvm::BasicBlock &header);
+
+// Affine comparisons and unit-increment exit proposals, translated through
+// nested carried phis to this header and its enclosing headers. Every
+// relation remains a checked claim.
+std::vector<Candidate> relationalCandidates(const llvm::BasicBlock &header);
 
 } // namespace vereda::analysis
