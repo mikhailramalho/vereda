@@ -1716,9 +1716,9 @@ private:
     state.saved = t.lor(state.saved, save);
   }
 
-  // Every loop below the inducted loop unrolls to the base case's bound.
-  // Its cuts remain checked even in assumed iterations. Applying this at
-  // each depth covers early violations before any inner run completes.
+  // Collect every descendant, including those in direct callees. Checked
+  // unrolling keeps its cuts in assumed iterations; a reachable cut may
+  // request an arbitrary-iteration transition on a subsequent walk.
   void inductionInner(Loop *l) {
     if (l == inductionLoop)
       throw Unsupported("k-induction needs one outer loop, entered once");
@@ -2002,7 +2002,9 @@ private:
     iterating = nullptr;
   }
 
-  // Check early iterations from the abstract arrival before the usual step.
+  // Check early iterations from entry before the arbitrary-header step.
+  // Inner abstraction needs this even without preceding sequential loops:
+  // bounded BMC may not yet have reached the first inner loop's exit.
   // Retain this prefix; on resume the arbitrary-header obligation is rebuilt.
   void sequentialInduct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
     BasicBlock *header = l->getHeader();
@@ -2045,10 +2047,15 @@ private:
         it->second = t.lor(it->second, guard);
     }
     if (opts.induction && l == inductionLoop) {
-      if (opts.inductionHeader)
+      if (opts.inductionHeader || !opts.abstractInner.empty())
         sequentialInduct(frame, fi, l, start);
       else
         induct(frame, fi, l, start);
+      return;
+    }
+    if (opts.induction && inductionInnerLoops.contains(l) &&
+        is_contained(opts.abstractInner, header)) {
+      innerTransition(frame, fi, l);
       return;
     }
     if (opts.inductionHeader && !inductionInnerLoops.contains(l)) {
@@ -2404,6 +2411,30 @@ private:
     ++summaryCount;
     summarised.insert(l);
     return true;
+  }
+
+  // Cover every finite exit and check an arbitrary body iteration. These
+  // checks also cover long first runs missed by the bounded base case.
+  void innerTransition(Frame &frame, FunctionInfo &fi, Loop *l) {
+    auto in = frame.arrivals.find(l->getHeader());
+    if (in == frame.arrivals.end() || in->second.empty())
+      return;
+    auto arrivals = std::move(in->second);
+    frame.arrivals.erase(in);
+    Term guard = anyGuard(arrivals);
+    memory::State st = merged(arrivals, guard);
+    mem.setContext(guard);
+    auto pre = anyIteration(frame, fi, l, st, guard);
+    frame.arrivals[l->getHeader()].push_back({guard, pre, st, common(arrivals)});
+    Transition iteration;
+    auto *outer = std::exchange(iterating, &iteration);
+    bool assuming = std::exchange(assumingIteration, false);
+    size_t depth = callStack.size();
+    region(frame, fi, l);
+    drive(frame, l, depth);
+    frame.arrivals.erase(l->getHeader());
+    assumingIteration = assuming;
+    iterating = outer;
   }
 
   // Walks one iteration of l from any state at its header and appends it to
@@ -3047,6 +3078,14 @@ private:
                                  : "recursion unwinding assertion";
     claim(isLoop ? checks::Property::Unwinding : checks::Property::Recursion, loc, comment, "",
           number, reached, {key, nullptr});
+    if (isLoop && opts.innerCuts) {
+      auto *l = static_cast<const Loop *>(key);
+      if (inductionInnerLoops.contains(const_cast<Loop *>(l))) {
+        std::pair<size_t, const BasicBlock *> cut{claims.lookup({key, nullptr}), l->getHeader()};
+        if (!is_contained(*opts.innerCuts, cut))
+          opts.innerCuts->push_back(cut);
+      }
+    }
   }
 
   static ir::SourceLoc loopLocation(Loop *l) {
