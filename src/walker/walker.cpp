@@ -288,6 +288,8 @@ public:
   void report() const {
     if (!summarised.empty())
       util::info() << "Summarised " << summarised.size() << " array loop(s)\n";
+    if (!searched.empty())
+      util::info() << "Summarised " << searched.size() << " read-only search loop(s)\n";
   }
 
   bool resumable() const { return stopped.has_value(); }
@@ -386,6 +388,7 @@ public:
       recursionNumber = std::move(saved.recursionNumber);
       recursionsIn = std::move(saved.recursionsIn);
       summarised = std::move(saved.summarised);
+      searched = std::move(saved.searched);
     }
     // An immediate checkpoint saves neither the bindings nor the shadows:
     // nothing ran after it, so the live ones are still the prefix's.
@@ -448,6 +451,7 @@ private:
     cp.recursionNumber = recursionNumber;
     cp.recursionsIn = recursionsIn;
     cp.summarised = summarised;
+    cp.searched = searched;
     cp.bindingsMark = enc.markCheckpoint();
     cp.shadows = shadows;
     cp.stack = stack;
@@ -2070,7 +2074,7 @@ private:
       if (!pragma && getBooleanLoopAttribute(l, "llvm.loop.unroll.enable"))
         pragma = 0;
     }
-    if (!pragma && opts.summarise && !opts.uninitCheck && summarise(frame, fi, l, start))
+    if (!pragma && opts.summarise && summarise(frame, fi, l, start))
       return;
     unsigned number = fi.loopNumber.lookup(l);
     auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
@@ -2226,6 +2230,15 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    if (sum.search) {
+      // The private prefix index describes an actual execution, not a
+      // reusable symbolic transition or a proof of universal termination.
+      if (iterating || iterated || opts.property == Property::Termination)
+        return false;
+      return summariseSearch(frame, fi, l, begin, sum);
+    }
+    if (opts.uninitCheck)
+      return false;
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
@@ -2387,6 +2400,205 @@ private:
     arrive(frame, header, sum.exit, guard, st);
     ++summaryCount;
     summarised.insert(l);
+    return true;
+  }
+
+  bool summariseSearch(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin,
+                       const analysis::Summary &sum) {
+    auto *header = l->getHeader();
+    auto &loops = loopsFor(fi, *header->getParent());
+    auto &se = loops.scev();
+    inputs.clear();
+    for (BasicBlock *bb : l->blocks())
+      for (Instruction &inst : *bb)
+        for (Value *op : inst.operands())
+          if (auto *i = dyn_cast<Instruction>(op);
+              i && current(fi.li, i, l) && se.isSCEVable(i->getType()))
+            if (const SCEV *e = se.getSCEV(i); !isa<SCEVConstant>(e))
+              if (Term v = enc.bound(i))
+                inputs.try_emplace(e, v);
+    unsigned width = mem.pointerBits();
+    for (PHINode &phi : header->phis())
+      width = std::max(width, phi.getType()->getIntegerBitWidth());
+    Term lower = t.bv(begin, width);
+    auto in = frame.arrivals.find(header);
+    Term entryGuard = anyGuard(in->second);
+    memory::State initial = merged(in->second, entryGuard);
+    auto outside = enc.facts;
+    enc.facts = common(in->second);
+    enc.learn(entryGuard, enc.facts);
+    mem.setContext(entryGuard);
+    Term pointer = evaluate(frame, fi, se.getSCEV(sum.search->getPointerOperand()), l, lower);
+    if (pointer)
+      pointer = enc.assuming(pointer);
+    if (!pointer) {
+      enc.facts = std::move(outside);
+      return false;
+    }
+    Term object = enc.assuming(mem.object(pointer));
+    if (!t.constant(object)) {
+      // A nullable allocation still names one object when incoming facts
+      // exclude null. Choices between distinct objects keep ordinary walking.
+      SmallVector<Term, 4> candidates{object};
+      DenseSet<const void *> seen;
+      Term unique;
+      bool nullable = false, opaque = false;
+      while (!candidates.empty() && !opaque) {
+        Term candidate = candidates.pop_back_val();
+        if (!seen.insert(candidate.id()).second)
+          continue;
+        if (const APInt *id = t.constant(candidate)) {
+          if (id->isZero())
+            nullable = true;
+          else if (unique && unique != candidate)
+            opaque = true;
+          else
+            unique = candidate;
+        } else {
+          Term condition, yes, no;
+          if (t.projectedChoice(candidate, condition, yes, no)) {
+            candidates.push_back(yes);
+            candidates.push_back(no);
+          } else {
+            opaque = true;
+          }
+        }
+      }
+      if (opaque || !unique ||
+          (nullable && !t.isFalse(enc.assuming(mem.equal(pointer, mem.null()))))) {
+        enc.facts = std::move(outside);
+        return false;
+      }
+      object = unique;
+    }
+    bool concrete = false;
+    if (pointer && t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer))) {
+      bool heap, scalar;
+      std::vector<uint64_t> locals;
+      if (t.isFalse(enc.assuming(mem.freed(initial, pointer))) &&
+          t.isFalse(enc.assuming(mem.garbage(pointer))) &&
+          t.isFalse(enc.assuming(mem.expired(initial, pointer, locals))) &&
+          t.isFalse(enc.assuming(mem.outOfBounds(pointer, sum.search->getModule()->getDataLayout()
+                                                .getTypeStoreSize(sum.search->getType()),
+                                   heap, scalar)))) {
+        auto *cmp = cast<ICmpInst>(cast<CondBrInst>(header->getTerminator())->getCondition());
+        Value *other = cmp->getOperand(cmp->getOperand(0) == sum.search ? 1 : 0);
+        // Concrete reads keep constant folding in this loop and its users.
+        // Reading a term here does not replace any executed read or check.
+        concrete = t.constant(enc.assuming(mem.load(initial, pointer, sum.search->getType()))) &&
+                   t.constant(enc.value(other));
+      }
+    }
+    if (concrete) {
+      enc.facts = std::move(outside);
+      return false;
+    }
+    uint64_t bytes = mem.layout().getTypeStoreSize(sum.search->getType());
+    uint64_t cachedReads = initial.known.objectSize(t.constant(object)->getZExtValue()) / bytes;
+    // A previous symbolic read may have flushed a constant global's
+    // cached bytes. Its initializer still provides the finite domain.
+    for (GlobalVariable &global : header->getModule()->globals())
+      if (global.isConstant() && global.hasInitializer()) {
+        Term address = mem.globalIfAny(&global);
+        if (address && mem.object(address) == object)
+          cachedReads = std::max(cachedReads,
+              mem.layout().getTypeAllocSize(global.getValueType()).getFixedValue() / bytes);
+      }
+    enc.facts = std::move(outside);
+    Term k = t.symbol("search_index#" + std::to_string(summaryCount), s.mkBVSort(width));
+    SmallVector<Term, 2> first;
+    for (PHINode &phi : header->phis()) {
+      Term value = evaluate(frame, fi, se.getSCEV(&phi), l, k);
+      if (!value)
+        return false;
+      first.push_back(value);
+    }
+    SmallVector<Arrival, 2> arrivals = std::move(in->second);
+    frame.arrivals.erase(header);
+    Term guard = anyGuard(arrivals);
+    auto st = merged(arrivals, guard);
+    auto facts = common(arrivals);
+    guard = t.land(guard, t.lnot(t.ult(k, lower)));
+    SmallVector<Arrival, 2> prefixExits = std::move(frame.arrivals[sum.exit]);
+    frame.arrivals.erase(sum.exit);
+    frame.arrivals[header].push_back({guard, first, st, facts});
+    summary = Summarising{l, k, nullptr, {}, 0};
+    region(frame, fi, l);
+    summary.reset();
+    auto &back = frame.arrivals[header];
+    bool completed = !back.empty() || !frame.arrivals[sum.exit].empty();
+    // Use the actual back edge, including the read preconditions that
+    // stopped paths in the representative iteration. Only incoming facts
+    // may simplify it; the body's facts already imply continuation.
+    enc.facts = facts;
+    enc.learn(guard, enc.facts);
+    Term continues = back.empty() ? t.boolean(false) : enc.assuming(anyGuard(back));
+    frame.arrivals.erase(header);
+    // A check can kill every path before the comparison, as for a freed
+    // object. In that case the first read already fails; do not use a
+    // comparison that the encoder never reached.
+    Term reachable, endpoint;
+    if (completed) {
+      // Cached reads give a finite prefix when one of their continuation
+      // predicates is false. That endpoint proves that no later ordinal
+      // is reachable, so this conjunction equals the universal prefix.
+      // Without a proved endpoint, keep quantification.
+      auto prefixFacts = enc.facts;
+      Term finite = t.boolean(true);
+      SmallVector<std::pair<Term, Term>, 4> tests;
+      for (uint64_t i = 0; i < cachedReads; ++i) {
+        Term j = t.add(lower, t.bv(i, width));
+        Term at = enc.assuming(t.substitute(continues, k, j));
+        finite = t.land(finite, t.implies(t.ult(j, k), at));
+        if (t.isFalse(at)) {
+          reachable = finite;
+          endpoint = j;
+          for (auto &[ordinal, condition] : llvm::reverse(tests))
+            endpoint = t.ite(condition, endpoint, ordinal);
+          break;
+        }
+        tests.push_back({j, at});
+        enc.learn(at, enc.facts);
+      }
+      enc.facts = std::move(prefixFacts);
+      if (!reachable)
+        reachable = t.prefix(continues, k, lower);
+    } else {
+      reachable = t.eq(k, lower);
+    }
+    // k is private to this search. Requiring its prefix globally cannot
+    // restrict an incoming state: k = begin always has an empty prefix.
+    // Keep quantifiers out of property terms, which Z3's model evaluator
+    // may leave unevaluated even after a SAT answer.
+    t.addConstraint(reachable);
+    // Checks use an arbitrary reachable read, including the exit read.
+    // They do not require a normal exit, so an absent sentinel still
+    // exposes the first read outside the object.
+    if (endpoint) {
+      // The finite prefix also gives the first failed continuation as a
+      // value expression. Keep the arbitrary index for read checks, but
+      // let users of the exit retain constant choices such as string lengths.
+      for (BasicBlock *bb : l->blocks())
+        for (Instruction &inst : *bb)
+          if (Term value = enc.bound(&inst))
+            enc.bind(&inst, t.substitute(value, k, endpoint));
+    }
+    for (auto &a : frame.arrivals[sum.exit]) {
+      if (endpoint) {
+        a.guard = t.substitute(a.guard, k, endpoint);
+        for (Term &value : a.phiValues)
+          value = t.substitute(value, k, endpoint);
+        a.mem = initial;
+        a.facts = facts;
+        enc.learn(a.guard, a.facts);
+      }
+      prefixExits.push_back(std::move(a));
+    }
+    frame.arrivals[sum.exit] = std::move(prefixExits);
+    enc.facts = facts;
+    ++summaryCount;
+    summarised.insert(l);
+    searched.insert(l);
     return true;
   }
 
@@ -5871,7 +6083,7 @@ private:
     DenseMap<ClaimKey, unsigned> claims;
     DenseMap<const CallBase *, unsigned> recursionNumber;
     DenseMap<const Function *, unsigned> recursionsIn;
-    SmallPtrSet<const Loop *, 8> summarised;
+    SmallPtrSet<const Loop *, 8> summarised, searched;
     std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
@@ -5937,7 +6149,7 @@ private:
   // it, by their SCEVs.
   DenseMap<const SCEV *, Term> inputs;
   unsigned summaryCount = 0; // names each summary's fresh symbols
-  SmallPtrSet<const Loop *, 8> summarised;
+  SmallPtrSet<const Loop *, 8> summarised, searched;
   // The loop walked as transitions (iterate()), and the one being walked.
   const BasicBlock *iterated = nullptr;
   std::vector<Transition> *transitions = nullptr;

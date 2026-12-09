@@ -10,7 +10,9 @@
 // shape is unrolled as before. Count-only nests can compose invariant or
 // affine outer-varying additive updates through inner exits. A store loop
 // can contain small bounded inner loops, which the walker must unroll completely
-// in its representative iteration.
+// in its representative iteration. A read-only search with a unit index step
+// can instead use a quantified prefix: every earlier iteration continues,
+// and the representative read either exits or reports its original checks.
 #pragma once
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PointerIntPair.h>
@@ -35,7 +37,7 @@ struct Counted {
 };
 
 struct Summary {
-  const llvm::SCEV *trips; // iterations of the body: the header's exit count
+  const llvm::SCEV *trips; // the header's exit count, or null for a search
   llvm::BasicBlock *exit;  // where the header leaves the loop
   // The one store, if any, at {first,+,stride} with stride at least its
   // size, into an object no other access in the loop reads but at the same
@@ -46,6 +48,7 @@ struct Summary {
   bool nondet = false; // the body calls a __VERIFIER_nondet_ function
   llvm::ValueToSCEVMapTy recurrences; // additive header updates through inner loops
   bool boundedInner = false; // the walker must fully unroll small inner loops
+  llvm::LoadInst *search = nullptr; // the header searches unchanged memory
 };
 
 class Loops {
@@ -60,6 +63,7 @@ public:
 
 private:
   std::optional<Summary> match(const llvm::Loop *l);
+  std::optional<Summary> search(const llvm::Loop *l);
   bool countsOnly(const llvm::Loop *l);
   const llvm::SCEV *atScope(llvm::Value *v, const llvm::Loop *l);
   bool callOk(const llvm::CallBase &c, unsigned depth, bool reads);

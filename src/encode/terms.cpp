@@ -524,6 +524,7 @@ camada::SMTExprRef Terms::build(const Node &n) {
   case Op::SMulO: return s.mkBVSMulOverflow(a, b);
   case Op::Select: return s.mkArraySelect(a, b);
   case Op::Store: return s.mkArrayStore(a, b, c);
+  case Op::Forall: return s.mkForall({a}, b);
   }
   llvm_unreachable("unknown op");
 }
@@ -2084,6 +2085,21 @@ Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
   return known(e);
 }
 
+Ref Terms::prefix(const Ref &condition, const Ref &index, const Ref &lower) {
+  Ref j = symbol("search_prefix#" + std::to_string(prefixes++),
+                 s.mkBVSort(index.width()));
+  size_t before = constraints.size();
+  Ref at = substitute(condition, index, j);
+  // A read through a stored lambda can emit equations for the underlying
+  // array at j. Those equations must hold for every j, rather than only
+  // for the free symbol used to construct the body.
+  size_t after = constraints.size();
+  for (size_t i = before; i < after; ++i)
+    addConstraint(make({Op::Forall, j, Ref(constraints[i])}));
+  Ref range = land(lnot(ult(j, lower)), ult(j, index));
+  return make({Op::Forall, j, implies(range, at)});
+}
+
 Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {
   switch (n.op) {
   case Op::Add: return add(a, b);
@@ -2122,6 +2138,7 @@ Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {
   case Op::SMulO: return smulo(a, b);
   case Op::Select: return select(a, b);
   case Op::Store: return store(a, b, c);
+  case Op::Forall: return make({Op::Forall, a, b});
   }
   llvm_unreachable("operation");
 }

@@ -210,6 +210,9 @@ public:
              const Ref &below = {}, std::function<bool(const Ref &)> misses = {});
   // e with the symbol from replaced by to, folded again.
   Ref substitute(const Ref &e, const Ref &from, const Ref &to);
+  // Every earlier iteration satisfies condition. Lambda definitions made
+  // while replacing index must be bound by the same quantifier.
+  Ref prefix(const Ref &condition, const Ref &index, const Ref &lower);
 
   // Whether guard entails lit by its and/or structure alone: lit is a
   // conjunct of guard, or implied by both sides of a disjunction.
@@ -387,7 +390,7 @@ private:
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
-    Not, Ite, UAddO, SAddO, USubO, SSubO, UMulO, SMulO, Select, Store,
+    Not, Ite, UAddO, SAddO, USubO, SSubO, UMulO, SMulO, Select, Store, Forall,
   };
   struct Node {
     Op op;
@@ -534,6 +537,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     std::function<bool(const Ref &)> misses;
   };
   std::unordered_map<const void *, Lambda> lambdas;
+  unsigned prefixes = 0;
   // At most two descendants covering each array's reachable lambdas. Forward
   // their children when the union fits, otherwise keep the two choice arms.
   llvm::DenseMap<const void *, llvm::SmallVector<Ref, 2>> under;

@@ -212,7 +212,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
   sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
   sum.trips = se.getExitCount(l, header);
   if (isa<SCEVCouldNotCompute>(sum.trips))
-    return std::nullopt;
+    return search(l);
 
   // The header runs once more than the body, at the exit: no effect there.
   if (any_of(*header, [](Instruction &inst) { return isa<StoreInst>(inst) || isa<CallBase>(inst); }))
@@ -333,6 +333,72 @@ std::optional<Summary> Loops::match(const Loop *l) {
       }
     } while (progress);
   }
+  return sum;
+}
+
+std::optional<Summary> Loops::search(const Loop *l) {
+  auto *header = l->getHeader();
+  auto *br = cast<CondBrInst>(header->getTerminator());
+  auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+  if (!l->isInnermost() || l->getExitingBlock() != header || !cmp)
+    return std::nullopt;
+  auto *load = dyn_cast<LoadInst>(cmp->getOperand(0));
+  Value *value = cmp->getOperand(1);
+  if (!load) {
+    load = dyn_cast<LoadInst>(value);
+    value = cmp->getOperand(0);
+  }
+  if (!load || load->getParent() != header || !load->isSimple() ||
+      !load->getType()->isIntegerTy() || !l->isLoopInvariant(value) ||
+      isa<UndefValue>(value))
+    return std::nullopt;
+  auto *gep = dyn_cast<GetElementPtrInst>(load->getPointerOperand());
+  if (!gep || gep->getNumIndices() != 1 || !l->isLoopInvariant(gep->getPointerOperand()))
+    return std::nullopt;
+  Value *index = gep->getOperand(1);
+  if (auto *cast = dyn_cast<CastInst>(index);
+      cast && (isa<SExtInst>(cast) || isa<ZExtInst>(cast)))
+    index = cast->getOperand(0);
+  auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(index));
+  if (!rec || rec->getLoop() != l || !rec->isAffine())
+    return std::nullopt;
+  auto *step = dyn_cast<SCEVConstant>(rec->getStepRecurrence(se));
+  uint64_t size = header->getDataLayout().getTypeStoreSize(load->getType());
+  if (!step || (!step->getAPInt().isOne() && !step->getAPInt().isAllOnes()) ||
+      header->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != size)
+    return std::nullopt;
+  for (BasicBlock *bb : l->blocks())
+    for (Instruction &inst : *bb) {
+      if (&inst == load)
+        continue;
+      // The loader's read checks run with the representative read. Other
+      // calls and additional reads need their own reachability predicates.
+      if (auto *call = dyn_cast<CallBase>(&inst)) {
+        const Function *f = callee(call);
+        StringRef name = f ? f->getName() : "";
+        if (name != "__vereda_check_deref" && name != "__vereda_check_access" &&
+            name != "__vereda_check_alignment" && name != "__vereda_check_nonnull")
+          return std::nullopt;
+        if (floating(inst) || any_of(inst.operands(), [](const Use &u) {
+              return isa<UndefValue>(u);
+            }))
+          return std::nullopt;
+        continue;
+      }
+      if (isa<LoadInst, FreezeInst>(inst) || !sideEffectFree(inst, 0, false))
+        return std::nullopt;
+    }
+  for (PHINode &phi : header->phis()) {
+    auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(&phi));
+    if (!phi.getType()->isIntegerTy() || !rec || rec->getLoop() != l || !rec->isAffine())
+      return std::nullopt;
+  }
+  Summary sum;
+  sum.trips = nullptr;
+  sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
+  if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
+    return std::nullopt;
+  sum.search = load;
   return sum;
 }
 
