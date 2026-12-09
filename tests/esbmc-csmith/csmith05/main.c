@@ -148,7 +148,7 @@ FYI: the random generator makes assumptions about the integer size. See platform
 ********************* end of statistics **********************/
 
 // Imported from ESBMC regression/csmith/csmith05
-// Needs: --enable-core-dump --print-stack-traces --i386-linux --termination --no-library --max-inductive-step 2
+// Needs: --enable-core-dump --print-stack-traces --i386-linux --termination --no-library
 // RUN: --enable-core-dump --print-stack-traces --i386-linux --termination --no-library --max-inductive-step 2
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION FAILED$

@@ -22,8 +22,5 @@ int main()
   return a;
 }
 // Imported from ESBMC regression/k-induction/interval_overflow_call_target_fail
-// Needs: --max-inductive-step 3
 // RUN: --k-induction --max-inductive-step 3 --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

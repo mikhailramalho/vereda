@@ -30,7 +30,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/ranking_pointer_invariant
-// Needs: --force-realloc-success --termination --max-inductive-step 3
+// Needs: --force-realloc-success --termination
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
 // EXPECT: ^Ranking function shows all executions terminate
 // EXPECT: ^VERIFICATION SUCCESSFUL$

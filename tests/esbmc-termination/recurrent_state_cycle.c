@@ -15,7 +15,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/recurrent_state_cycle
-// Needs: --termination --max-inductive-step 3
+// Needs: --termination
 // RUN: --ub-div-by-zero-check=false --k-step 2 --vla-size-check=false --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^Recurrent state shows a non-terminating execution
