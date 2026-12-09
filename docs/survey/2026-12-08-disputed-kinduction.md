@@ -2,9 +2,7 @@ The four disputed k-induction tests now expect VERIFICATION FAILED in CORE mode.
 No verifier code or proof path changed. No new C regression was needed.
 The existing four tests retain their source and RUN flags.
 
-All commands used CPUs 0-19 in this worktree. A fresh Ninja build used LLVM
-23.1.6 and /tmp/claude-1000/deps. Each front-end run used gnutimeout with
-SIGKILL at 300 seconds. Logs and native replay sources are under scratch/.
+Vereda was built with LLVM 23.1.6, and each run had a 300 s limit.
 The four front-end wall times were 0.14, 0.14, 0.19 and 0.14 seconds, in the
 order linear_search, insertion_sort, github_5188_bounded and github_10240.
 Vereda reported FAILED on all four, using 40, 40, 42 and 37 MB peak memory.
@@ -24,9 +22,8 @@ The replay replaces only that initialization with a nondet stub returning
 the reported value. A 64-bit sanitizer build reports stack overflow while
 allocating the 8589934592-byte VLA. This supports FAILED, not SUCCESSFUL.
 An exact 32-bit native replay remains unconfirmed: LLVM 23 and system clang
-lack 32-bit ASan archives. Linking clang instrumentation to the installed
-32-bit GCC sanitizer libraries succeeds, but execution receives SIGSYS in
-this sandbox. The 64-bit replay does not validate the exact 32-bit check.
+lack 32-bit ASan archives. A build against the 32-bit GCC sanitizer
+libraries links but could not be run here. The 64-bit replay does not validate the exact 32-bit check.
 
 github_5188_bounded reports x = INT_MAX initially and masked b = 207.
 A main-side stub returns these entry arguments in order. Native UBSan
@@ -45,9 +42,6 @@ The vereda label ran 3467 tests: 3462 passed, 5 skipped, 0 failed in
 356.91 seconds. The kinduction name subset ran 216 tests: 189 passed,
 27 skipped, 0 failed in 15.32 seconds.
 The four changed imported tests passed separately in 1.77 seconds.
-CTest uses -j16 with generated PROCESSORS=4 properties to allow at most four
-concurrent tests. Each test command is wrapped in gnutimeout. These generated
-build-only settings are not source changes.
 
 Follow-up issues: #1146 (concrete accumulator states in traces). The 32-bit
 native replay of insertion_sort was not filed: its SIZE is read uninitialized,
