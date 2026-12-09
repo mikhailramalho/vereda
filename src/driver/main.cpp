@@ -1195,8 +1195,11 @@ static int run(int argc, char **argv) {
         for (const BasicBlock *next : successors(bb))
           pending.push_back(next);
     }
+    // The search stays in one function, so a loop in another function
+    // counts as a predecessor either way.
     for (size_t j = 0; j < stepHeaders.size(); ++j)
-      if (i != j && reached.contains(stepHeaders[j]))
+      if (i != j && (stepHeaders[i]->getParent() != stepHeaders[j]->getParent() ||
+                     reached.contains(stepHeaders[j])))
         stepPredecessors[j].push_back(i);
   }
   std::vector<bool> retired(stepHeaders.size(), false), stepHolds(stepHeaders.size(), false);
