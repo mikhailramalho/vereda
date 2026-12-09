@@ -660,6 +660,42 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           retained.reset();
           continue;
         }
+        // Relations across nested exits also need the enclosing headers.
+        // Keep their rejection history separate, and try them only after the
+        // existing inner refinements fail. The usual entry and back-edge
+        // obligations check every proposal before the step can prove safety.
+        bool relations = false;
+        for (const BasicBlock *inner : abstractInner) {
+          if (is_contained(candidates.relationalHeaders, inner))
+            continue;
+          auto proposals = vereda::analysis::relationalCandidates(*inner);
+          std::vector<const BasicBlock *> generated{inner};
+          for (auto &c : proposals) {
+            if (is_contained(candidates.relationalHeaders, c.header))
+              continue;
+            if (!is_contained(generated, c.header))
+              generated.push_back(c.header);
+            auto &list = is_contained(abstractInner, c.header) ? candidates.innerBounds : candidates.list;
+            if (none_of(list, [&](const auto &old) {
+                  return old.header == c.header && old.terms == c.terms && old.allowed == c.allowed;
+                })) {
+              list.push_back(std::move(c));
+              relations = true;
+            }
+          }
+          for (const BasicBlock *generatedHeader : generated) {
+            candidates.relationalHeaders.push_back(generatedHeader);
+            if (!is_contained(abstractInner, generatedHeader))
+              candidates.relationalOuterHeaders.push_back(generatedHeader);
+            if (is_contained(abstractInner, generatedHeader) && !is_contained(candidateInner, generatedHeader))
+              candidateInner.push_back(generatedHeader);
+          }
+        }
+        if (relations) {
+          info() << "Inconclusive inner transition; retrying with relational candidates\n";
+          retained.reset();
+          continue;
+        }
       }
       info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
       return holds;
@@ -1284,14 +1320,15 @@ static int run(int argc, char **argv) {
     // The proof needs every loop's step, so the first inconclusive one ends
     // the round; the later steps resume from their own last bound. A step
     // assumes the candidates of the loops before its own, which their steps
-    // check, so a candidate one step drops is dropped from all of them and
-    // the round starts again; each restart drops one.
+    // check. A changed candidate list is shared with every step and restarts
+    // the round. Lazy producers visit each header once; other changes drop a
+    // candidate. Rejection history survives these restarts.
     bool stepsHold = kInduction && k <= maxInductiveStep;
     if (kInduction && !stepsHold)
       for (auto &step : retainedSteps)
         step.reset();
     for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
-      size_t before = stepCandidates[j].list.size();
+      auto before = stepCandidates[j].list;
       auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
                                  stepHeaders[j], j);
       if (!holds) {
@@ -1299,10 +1336,23 @@ static int run(int argc, char **argv) {
         return finish(ErrorExit);
       }
       stepsHold = *holds;
-      if (stepCandidates[j].list.size() != before) {
+      auto sameCandidate = [](const auto &left, const auto &right) {
+        return left.header == right.header && left.terms == right.terms && left.allowed == right.allowed;
+      };
+      if (!std::equal(before.begin(), before.end(), stepCandidates[j].list.begin(),
+                      stepCandidates[j].list.end(), sameCandidate)) {
         for (size_t i = 0; i < stepHeaders.size(); ++i)
           if (i != j) {
-            stepCandidates[i] = {stepCandidates[j].list, {}};
+            stepCandidates[i].list = stepCandidates[j].list;
+            stepCandidates[i].checks.clear();
+            // Preserve local rejection history across another loop's update.
+            // Enclosing proposals are shared, so their history is shared too.
+            for (const BasicBlock *generated : stepCandidates[j].relationalOuterHeaders) {
+              if (!is_contained(stepCandidates[i].relationalHeaders, generated))
+                stepCandidates[i].relationalHeaders.push_back(generated);
+              if (!is_contained(stepCandidates[i].relationalOuterHeaders, generated))
+                stepCandidates[i].relationalOuterHeaders.push_back(generated);
+            }
             retainedSteps[i].reset();
           }
         stepsHold = kInduction;
