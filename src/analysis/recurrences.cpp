@@ -76,8 +76,8 @@ std::vector<Candidate> recurrenceBoundCandidates(const BasicBlock &selected) {
     BasicBlock *header = l->getHeader();
     if (header != &selected)
       continue;
-    auto *branch = dyn_cast<BranchInst>(header->getTerminator());
-    if (!branch || !branch->isConditional())
+    auto *branch = dyn_cast<CondBrInst>(header->getTerminator());
+    if (!branch)
       continue;
     auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
     if (!cmp || l->contains(branch->getSuccessor(0)) ==
