@@ -87,6 +87,10 @@ struct Options {
   unsigned induction = 0;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
+  // Inner loops whose reachable checked cut requested a transition instead.
+  std::vector<const llvm::BasicBlock *> abstractInner;
+  // Check indices and headers of inner unwinding obligations in this walk.
+  std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
   // The step's header candidates, or none.
   Candidates *candidates = nullptr;
 };
