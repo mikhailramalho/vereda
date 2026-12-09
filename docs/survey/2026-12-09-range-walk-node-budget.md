@@ -65,9 +65,5 @@ most of it the lookup of the node's facts in the trie, which `rangeOf` and
 `srange` each do for the same node. And incremental BMC walks every bound
 from 1 to 384 again.
 
-Follow-up issues: trex01's walk time is the count of short range queries
-per loop iteration (`narrow`'s `now()` clears the scratch per call, and
-`learn` asks several times for one condition) and the repeated
-`Encoder::known` lookups per node, not their depth; reducing either is not
-done here. The node budget could also keep a fold it now loses by looking
-up known facts below the cut, which is not done either.
+Follow-up issues: #1257 (trex01: the number of short range queries and the repeated
+`Encoder::known` lookups per node), #1258 (keeping the fold the budget now loses).
