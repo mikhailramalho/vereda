@@ -328,4 +328,35 @@ define i32 @start() {
   auto unknownContext = parse(contextsIR);
   assert(intervalCandidates(*unknownContext->getFunction("start")).empty());
 
+  // A mismatched direct call still reaches its callee. Missing or differently
+  // typed actuals are unknown; extra actuals do not bind another formal.
+  auto arguments = [&](const std::string &call) {
+    return parse(R"(
+@cell = global i32 0
+define i32 @loop(i32 %start) {
+entry:
+  store i32 %start, ptr @cell
+  br label %head
+head:
+  %n = load i32, ptr @cell
+  %c = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %c, 0
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %n
+}
+define i32 @start() {
+  %result = )" + call + R"(
+  ret i32 %result
+}
+)");
+  };
+  auto missing = arguments("call i32 () @loop()");
+  assert(intervalCandidates(*missing->getFunction("start")).empty());
+  auto wrongType = arguments("call i32 (i64) @loop(i64 3)");
+  assert(intervalCandidates(*wrongType->getFunction("start")).empty());
+  auto extra = arguments("call i32 (i32, i32) @loop(i32 3, i32 99)");
+  assert(described(intervalCandidates(*extra->getFunction("start"))) ==
+         Strings{"@cell in [3,4)"});
+
 }

@@ -65,7 +65,7 @@ SAME = {"--k-induction", "--incremental-bmc", "--multi-property",
         "--force-malloc-success", "--fp2bv", "--unlimited-k-steps",
         "--no-summarize-array-loops", "--no-assertions",
         "--memory-leak-check", "--no-reachable-memory-leak"}
-SAME_WITH_VALUE = {"--max-k-step", "--k-step", "--std", "--error-label"}
+SAME_WITH_VALUE = {"--max-k-step", "--k-step", "--max-inductive-step", "--std", "--error-label"}
 # ESBMC's loop bounds, which only Vereda's own tests check: an imported test
 # runs under incremental BMC, so that its verdict is about the program, not
 # where a bound cut it (an expected unwinding failure goes with them).

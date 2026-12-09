@@ -37,10 +37,16 @@ enum class Property {
 
 // The inductive step's loop-header candidates (analysis/candidates.h). The
 // walk records in checks, by position in list, the index of each one's
-// check; SIZE_MAX for one it did not check.
+// check; SIZE_MAX for one it did not check. Evidence distinguishes the entry
+// obligation from the step obligation when exporting proved candidates.
 struct Candidates {
   std::vector<analysis::Candidate> list;
   std::vector<size_t> checks;
+  struct Evidence {
+    bool entryChecked = false;
+    bool stepChecked = false;
+  };
+  std::vector<Evidence> evidence;
 };
 
 struct Options {
@@ -89,6 +95,8 @@ struct Options {
   const llvm::BasicBlock *inductionHeader = nullptr;
   // The step's header candidates, or none.
   Candidates *candidates = nullptr;
+  // Header entry guards from the reachable base walk, for witness provenance.
+  std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;
 };
 
 // Headers of reachable outer loops, in a stable order. The induction walk audits shape

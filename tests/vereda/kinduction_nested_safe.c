@@ -1,7 +1,8 @@
 // RUN: -m32 --k-induction --max-k-step 2 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 2 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: Inductive step unavailable: unsupported: k-induction needs a constant bound for the inner loop
+// EXPECT: Inductive step k = 2 inconclusive
+// EXPECT-NOT: Inductive step unavailable
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);

@@ -1,4 +1,5 @@
 #include "walker/walker.h"
+#include "ir/callee.h"
 #include "util/assert.h"
 
 #include "analysis/loops.h"
@@ -230,7 +231,7 @@ public:
   void entry(Function &f) {
     if (opts.induction) {
       inductionLoop = nullptr;
-      inductionInnerLoop = nullptr;
+      inductionInnerLoops.clear();
       inductionContexts.clear();
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
@@ -414,7 +415,7 @@ public:
     } else {
       enc.facts = saved.facts;
       mem.setContext(saved.guard);
-      Term guard = enter(frame, *saved.call, *saved.call->getCalledFunction(),
+      Term guard = enter(frame, *saved.call, *ir::calledFunction(*saved.call),
                          saved.guard, saved.mem);
       if (!pendingCall)
         finishBlock(frame, *saved.call, guard, saved.mem);
@@ -428,7 +429,7 @@ private:
   bool canCheckpoint(Term guard) const {
     // A larger induction bound also deepens every inner unrolling. Rebuild
     // nested steps so no hypothesis or cut retains the old inner bound.
-    return incremental && !(opts.induction && inductionInnerLoop) && !summary &&
+    return incremental && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
            !stopped && !truncatedInner && !t.isFalse(guard);
   }
 
@@ -605,13 +606,14 @@ private:
           continue;
         }
         auto *c = dyn_cast<CallBase>(u.getUser());
-        Function *callee = c ? c->getCalledFunction() : nullptr;
+        Function *callee = c ? ir::calledFunction(*c) : nullptr;
         if (!callee || callee->isDeclaration() || !c->isArgOperand(&u)) {
           ok = false;
           break;
         }
         unsigned i = c->getArgOperandNo(&u);
-        if (i >= callee->arg_size() || c->isByValArgument(i)) {
+        if (i >= callee->arg_size() || c->isByValArgument(i) ||
+            !ir::calledArgument(*c, *callee->getArg(i))) {
           ok = false;
           break;
         }
@@ -743,8 +745,8 @@ private:
         bool stays =
             isa<LoadInst, ICmpInst>(u) || (store && store->getValueOperand() != v) ||
             (call && (marksOnly(call) ||
-                      (call->getCalledFunction() &&
-                       call->getCalledFunction()->getName().starts_with("__vereda_check_")) ||
+                      (ir::calledFunction(*call) &&
+                       ir::calledFunction(*call)->getName().starts_with("__vereda_check_")) ||
                       (call->isArgOperand(&use) &&
                        !capturesAnyProvenance(
                            CaptureComponents(call->getCaptureInfo(call->getArgOperandNo(&use)))))));
@@ -845,7 +847,7 @@ private:
   // A call that marks a local without reading or writing it: ir's
   // __vereda_uninitialised and __vereda_check_access, or llvm.lifetime.
   static bool marksOnly(const CallBase *c) {
-    const Function *f = c->getCalledFunction();
+    const Function *f = ir::calledFunction(*c);
     return f && (f->getName() == "__vereda_uninitialised" ||
                  f->getName() == "__vereda_check_access" ||
                  f->getIntrinsicID() == Intrinsic::lifetime_start ||
@@ -853,7 +855,7 @@ private:
   }
 
   static bool isMemoryCopyOrSet(const CallBase *c, bool &isCopy) {
-    const Function *callee = c->getCalledFunction();
+    const Function *callee = ir::calledFunction(*c);
     if (!callee || c->arg_size() < 3 || !c->use_empty())
       return false;
     StringRef name = callee->getName();
@@ -927,9 +929,9 @@ private:
             // The dereference helper checks metadata and cannot put pointers
             // into the object. Direct stores retain this call even when IR
             // preparation folds their global pointer slot to its initializer.
-            if (marksOnly(c) || (c->getCalledFunction() &&
-                                 c->getCalledFunction()->isDeclaration() &&
-                                 c->getCalledFunction()->getName() == "__vereda_check_deref"))
+            if (marksOnly(c) || (ir::calledFunction(*c) &&
+                                 ir::calledFunction(*c)->isDeclaration() &&
+                                 ir::calledFunction(*c)->getName() == "__vereda_check_deref"))
               continue;
             bool isCopy = false;
             if (isMemoryCopyOrSet(c, isCopy)) {
@@ -1115,8 +1117,8 @@ private:
           if (store->getValueOperand() != at.value)
             access = store->getValueOperand()->getType();
         } else if (auto *call = dyn_cast<CallBase>(u)) {
-          if (marksOnly(call) || (call->getCalledFunction() &&
-                                  call->getCalledFunction()->getName() == "__vereda_check_alignment"))
+          if (marksOnly(call) || (ir::calledFunction(*call) &&
+                                  ir::calledFunction(*call)->getName() == "__vereda_check_alignment"))
             continue;
           bool copy = false;
           if (at.value == v && bytes && isMemoryCopyOrSet(call, copy)) {
@@ -1445,7 +1447,7 @@ private:
         for (Instruction &inst : *bb) {
           ++insts;
           if (auto *c = dyn_cast<CallBase>(&inst)) {
-            Function *callee = c->getCalledFunction();
+            Function *callee = ir::calledFunction(*c);
             if (callee && !callee->isDeclaration()) {
               hasCall = true; // avoid multiplying through callee loops
               break;
@@ -1525,7 +1527,7 @@ private:
         if (isa<PHINode>(inst) || inst.isTerminator())
           continue;
         if (auto *call = dyn_cast<CallBase>(&inst)) {
-          Function *callee = call->getCalledFunction();
+          Function *callee = ir::calledFunction(*call);
           if (marksOnly(call) || isa<DbgInfoIntrinsic>(call) ||
               (callee && callee->getName().starts_with("__vereda_check_")) ||
               (callee && (callee->getIntrinsicID() == Intrinsic::assume ||
@@ -1624,7 +1626,7 @@ private:
         break;
       case Instruction::Call: {
         auto &c = cast<CallInst>(inst);
-        Function *callee = c.getCalledFunction();
+        Function *callee = ir::calledFunction(c);
         if (!callee || !callee->isDeclaration() || c.hasOperandBundles())
           return false;
         StringRef name = callee->getName();
@@ -1719,25 +1721,20 @@ private:
     state.saved = t.lor(state.saved, save);
   }
 
-  // A first, deliberately restricted induction domain. Lifetime/provenance
-  // changes need a richer pre-state than anyIteration currently constructs.
-  // The outer loop is entered once. A bounded inner loop is unrolled with
-  // the base case's bound; its unwinding checks remain checked even in
-  // assumed outer iterations. The checked cuts cover early inner
-  // violations that the base case has not reached yet.
-  void inductionInner(Function &f, Loop *l) {
-    if (l == inductionLoop || (inductionInnerLoop && inductionInnerLoop != l) ||
-        !l->getSubLoops().empty())
-      throw Unsupported("k-induction needs at most two loop levels");
-    if (!isa<SCEVConstant>(loopsFor(info(f), f).scev().getConstantMaxBackedgeTakenCount(l)))
-      throw Unsupported("k-induction needs a constant bound for the inner loop");
-    inductionInnerLoop = l;
+  // Every loop below the inducted loop unrolls to the base case's bound.
+  // Its cuts remain checked even in assumed iterations. Applying this at
+  // each depth covers early violations before any inner run completes.
+  void inductionInner(Loop *l) {
+    if (l == inductionLoop)
+      throw Unsupported("k-induction needs one outer loop, entered once");
+    inductionInnerLoops.insert(l);
+    for (Loop *inner : l->getSubLoops())
+      inductionInner(inner);
   }
 
-  // Admit one outer loop across the reachable functions, with at most one
-  // bounded inner loop (inductionInner), or several unnested loops across
-  // functions entered once (inductionHeaders). Other calls from a loop body reach
-  // only loop-free functions.
+  // Admit one outer loop across the reachable functions, with checked inner
+  // unrolling at every depth, or several outer loops across functions entered
+  // once (inductionHeaders).
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
@@ -1746,21 +1743,19 @@ private:
       return;
     active.insert(&f);
     for (Loop *l : info(f).li) {
-      if (opts.inductionHeader) {
-        if (body || !l->getSubLoops().empty())
-          throw Unsupported("k-induction needs one unnested loop, entered once");
+      if (body) {
+        inductionInner(l);
+      } else if (opts.inductionHeader) {
         if (l->getHeader() == opts.inductionHeader)
           inductionLoop = l;
-      } else if (body) {
-        if (body != 1)
-          throw Unsupported("k-induction needs at most two loop levels");
-        inductionInner(f, l);
+        for (Loop *inner : l->getSubLoops())
+          inductionInner(inner);
       } else {
-        if ((inductionLoop && inductionLoop != l) || inductionInnerLoop == l)
+        if ((inductionLoop && inductionLoop != l) || inductionInnerLoops.contains(l))
           throw Unsupported("k-induction needs one outer loop, entered once");
         inductionLoop = l;
         for (Loop *inner : l->getSubLoops())
-          inductionInner(f, inner);
+          inductionInner(inner);
       }
     }
     for (Instruction &i : instructions(f)) {
@@ -1772,7 +1767,7 @@ private:
       auto *c = dyn_cast<CallBase>(&i);
       if (!c)
         continue;
-      Function *callee = dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts());
+      Function *callee = ir::calledFunction(*c);
       if (!callee)
         throw Unsupported("k-induction with an indirect call");
       StringRef n = callee->getName();
@@ -1814,7 +1809,8 @@ private:
       }
       if (callee->isDeclaration()) {
         SmallVector<const Value *, 2> targets;
-        if (analysis::printfWrites(*c, targets))
+        SmallVector<const Value *, 2> strings;
+        if (analysis::printfWrites(*c, targets) || analysis::scanfWrites(*c, targets, strings))
           continue;
         if (inside)
           throw Unsupported("k-induction with an external call in the loop");
@@ -1920,7 +1916,10 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
-    auto &[list, indices] = *opts.candidates;
+    auto &list = opts.candidates->list;
+    auto &indices = opts.candidates->checks;
+    auto &evidence = opts.candidates->evidence;
+    evidence.resize(list.size());
     indices.resize(list.size(), SIZE_MAX);
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
     for (size_t n = 0; n < list.size(); ++n) {
@@ -1941,6 +1940,10 @@ private:
             violated, key);
       assumingIteration = assuming;
       indices[n] = claims.lookup(key);
+      if (assume)
+        evidence[n].stepChecked = true;
+      else
+        evidence[n].entryChecked = true;
     }
     if (assume)
       for (auto [a, h] : zip(arrivals, all))
@@ -2008,8 +2011,12 @@ private:
   // Retain this prefix; on resume the arbitrary-header obligation is rebuilt.
   void sequentialInduct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
     BasicBlock *header = l->getHeader();
-    if (!start)
+    if (!start) {
       inductionEntry = frame.arrivals[header];
+      // A preceding loop's transition may have no path to this header.
+      if (inductionEntry.empty())
+        return;
+    }
     checkingInduction = true;
     assumingIteration = false;
     Transition iteration;
@@ -2036,6 +2043,12 @@ private:
 
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
+    if (opts.reachedHeaders && !start && !summary && !iterating) {
+      Term guard = anyGuard(frame.arrivals[header]);
+      auto [it, inserted] = opts.reachedHeaders->try_emplace(header, guard);
+      if (!inserted)
+        it->second = t.lor(it->second, guard);
+    }
     if (opts.induction && l == inductionLoop) {
       if (opts.inductionHeader)
         sequentialInduct(frame, fi, l, start);
@@ -2043,7 +2056,7 @@ private:
         induct(frame, fi, l, start);
       return;
     }
-    if (opts.inductionHeader) {
+    if (opts.inductionHeader && !inductionInnerLoops.contains(l)) {
       if (checkingInduction) {
         frame.arrivals.erase(header);
       } else {
@@ -2062,7 +2075,8 @@ private:
     // and its header keeps the IR, debug info and loop numbers as they were.
     // Under termination such a path is the violation, so the loop unrolls
     // and the bound's unwinding check reports it.
-    if (opts.property != Property::Termination && endless(fi, l)) {
+    if (opts.property != Property::Termination &&
+        !(opts.induction && inductionInnerLoops.contains(l)) && endless(fi, l)) {
       frame.arrivals.erase(header);
       return;
     }
@@ -2076,7 +2090,8 @@ private:
       if (!pragma && getBooleanLoopAttribute(l, "llvm.loop.unroll.enable"))
         pragma = 0;
     }
-    if (!pragma && opts.summarise && !opts.uninitCheck && summarise(frame, fi, l, start))
+    if (!pragma && opts.summarise && !opts.uninitCheck &&
+        !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start))
       return;
     unsigned number = fi.loopNumber.lookup(l);
     auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
@@ -2526,7 +2541,7 @@ private:
       while (!blocks.empty())
         for (const Instruction &i : *blocks.pop_back_val())
           if (auto *c = dyn_cast<CallBase>(&i)) {
-            const Function *f = c->getCalledFunction();
+            const Function *f = ir::calledFunction(*c);
             if (!f)
               throw Unsupported("a loop transition with a pointer phi and an indirect call");
             StringRef name = f->getName();
@@ -2551,11 +2566,13 @@ private:
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    // External havoc initializes bytes. A conditional printf may leave
+    // External havoc initializes bytes. Conditional formatted I/O may leave
     // them uninitialized, so it cannot supply the pre-state's init flags.
-    if (writes.printfEffects && opts.uninitCheck)
-      throw Unsupported("a loop transition with printf under --ub-uninit-check");
-    bool extended = writes.printfEffects || writes.usesMappedRoots || !writes.pointerRoots.empty();
+    if ((writes.printfEffects || writes.scanfEffects) && opts.uninitCheck)
+      throw Unsupported(writes.scanfEffects ? "a loop transition with scanf under --ub-uninit-check"
+                                           : "a loop transition with printf under --ub-uninit-check");
+    bool extended = writes.printfEffects || writes.scanfEffects || writes.usesMappedRoots ||
+                    !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -2798,7 +2815,7 @@ private:
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
     }
-    if (writes.printfEffects) {
+    if (writes.printfEffects || writes.scanfEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's
       // closure includes the pointers it can retain across later iterations,
       // just as in the actual bodyless-call summary. No stdout object is
@@ -3122,7 +3139,7 @@ private:
     if (bb.size() != 2 || !isa<UnreachableInst>(bb.back()))
       return {};
     const auto *c = dyn_cast<CallInst>(&bb.front());
-    const Function *f = c ? c->getCalledFunction() : nullptr;
+    const Function *f = c ? ir::calledFunction(*c) : nullptr;
     if (!f || !f->isDeclaration() ||
         !llvm::is_contained({"abort", "exit", "_Exit"}, f->getName()))
       return {};
@@ -3148,7 +3165,7 @@ private:
       return it->second;
     auto bodyless = [](const Instruction &i) {
       const auto *c = dyn_cast<CallBase>(&i);
-      return !c || (c->getCalledFunction() && c->getCalledFunction()->isDeclaration());
+      return !c || (ir::calledFunction(*c) && ir::calledFunction(*c)->isDeclaration());
     };
     if (!isa<UncondBrInst, CondBrInst, SwitchInst, UnreachableInst>(bb.getTerminator()) ||
         info(const_cast<Function &>(*bb.getParent())).li.getLoopFor(&bb) ||
@@ -3242,7 +3259,7 @@ private:
           return false;
       } else if (auto *call = dyn_cast<CallBase>(&i)) {
         auto *ii = dyn_cast<IntrinsicInst>(call);
-        const Function *f = call->getCalledFunction();
+        const Function *f = ir::calledFunction(*call);
         if (!(ii && ii->isLifetimeStartOrEnd()) &&
             !(f && f->isDeclaration() && f->getName().starts_with("__vereda_check_")))
           return false;
@@ -3577,19 +3594,18 @@ private:
         enc.bind(&c, enc.fresh(c.getType(), "asm@" + ir::location(c).str()));
       return guard;
     }
-    // getCalledFunction() is null for an indirect call, and also for a direct
-    // one whose type disagrees with the function (K&R, or across files). A
-    // bodyless callee is still handled by name, as SV-COMP tasks often
-    // declare __VERIFIER_nondet_int() without a prototype.
-    Function *callee = c.getCalledFunction();
-    if (!callee) {
-      callee = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
-      if (!callee)
-        throw Unsupported("indirect call at " + ir::location(c).display());
-      if (!callee->isDeclaration())
-        throw Unsupported("call to " + llvm::demangle(callee->getName().str()) +
-                          " with a mismatched signature at " + ir::location(c).display());
-    }
+    Function *callee = ir::calledFunction(c);
+    if (!callee)
+      throw Unsupported("indirect call at " + ir::location(c).display());
+    // ir converts supported argument and result types. An incomplete call
+    // keeps its absent formals for enter() to bind to fresh values.
+    if (!callee->isDeclaration() &&
+        (c.getType() != callee->getReturnType() ||
+         any_of(callee->args(), [&](const Argument &arg) {
+           return arg.getArgNo() < c.arg_size() && !ir::calledArgument(c, arg);
+         })))
+      throw Unsupported("call to " + llvm::demangle(callee->getName().str()) +
+                        " with a mismatched signature at " + ir::location(c).display());
     StringRef name = callee->getName();
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
 
@@ -4483,8 +4499,9 @@ private:
     }
 
     SmallVector<Term, 4> actuals;
-    for (Value *arg : c.args())
-      actuals.push_back(enc.value(arg));
+    unsigned matched = std::min<unsigned>(c.arg_size(), callee.arg_size());
+    for (unsigned i = 0; i < matched; ++i)
+      actuals.push_back(enc.value(c.getArgOperand(i)));
     // A recursive call rebinds the caller's own values; keep them.
     CallState context;
     context.call = &c;
@@ -4506,13 +4523,18 @@ private:
       }
     }
     SmallVector<Shadow, 4> passed;
-    for (Value *arg : c.args())
-      passed.push_back(shadows.lookup(arg));
+    for (unsigned i = 0; i < matched; ++i)
+      passed.push_back(shadows.lookup(c.getArgOperand(i)));
     SmallVector<Term, 4> locals;
     const DataLayout &dl = mem.layout();
     SmallVector<Term, 4> leakLocals;
     for (Argument &arg : callee.args()) {
       unsigned i = arg.getArgNo();
+      if (i >= actuals.size()) {
+        enc.bind(&arg, enc.fresh(arg.getType(), "missing.argument@" + ir::location(c).str()));
+        shadows.erase(&arg);
+        continue;
+      }
       Term val = actuals[i];
       if (Type *byValTy = c.getParamByValType(i) ? c.getParamByValType(i)
                                                  : arg.getParamByValType()) {
@@ -4554,7 +4576,7 @@ private:
   Term leave(const Frame &frame, const CallState &context, memory::State &st) {
     CallBase &c = *context.call;
     enc.facts = frame.returns.empty() ? context.facts : common(frame.returns);
-    if (c.getCalledFunction()->isVarArg())
+    if (ir::calledFunction(c)->isVarArg())
       varArgs.pop_back();
     reachError = context.reachError;
     site = context.site;
@@ -4738,7 +4760,7 @@ private:
       const Instruction *end = b.getTerminator();
       auto *c = isa<UnreachableInst>(end) ? dyn_cast_or_null<CallBase>(end->getPrevNode())
                                           : nullptr;
-      Function *f = c ? c->getCalledFunction() : nullptr;
+      Function *f = c ? ir::calledFunction(*c) : nullptr;
       if (!f)
         return false;
       if (f->getName() == "llvm.ubsantrap")
@@ -5949,7 +5971,7 @@ private:
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
   Loop *inductionLoop = nullptr;
-  Loop *inductionInnerLoop = nullptr;
+  DenseSet<Loop *> inductionInnerLoops;
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
   bool checkingInduction = false;
   SmallVector<Arrival, 2> inductionEntry;
@@ -6027,8 +6049,7 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
       if (li.getLoopFor(i.getParent()))
         continue;
       if (auto *c = dyn_cast<CallBase>(&i))
-        if (auto *callee = dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts());
-            callee && !callee->isDeclaration())
+        if (Function *callee = ir::calledFunction(*c); callee && !callee->isDeclaration())
           callees.push_back(callee);
     }
     // The stack visits the callees in call order.

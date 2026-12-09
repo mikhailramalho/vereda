@@ -41,8 +41,5 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/k-induction/is_pointer_invariant_list_bug
-// Needs: --max-inductive-step 3
 // RUN: --ub-pointer-check=false --error-label ERROR --k-induction --max-inductive-step 3
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

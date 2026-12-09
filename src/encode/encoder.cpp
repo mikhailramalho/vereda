@@ -1334,8 +1334,10 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
       if (!(c->convertToInteger(r, APFloat::rmTowardZero, &exact) & APFloat::opInvalidOp))
         return to == 1 ? t.boolean(r[0]) : t.bv(r);
     }
-    Term r = t.fromSolver(opcode == Instruction::FPToSI ? s.mkFPToSBV(fp(op), to)
-                                                        : s.mkFPToUBV(fp(op), to));
+    auto x = fp(op);
+    Term r = t.fromSolver(t.floatingPoint(
+        opcode == Instruction::FPToSI ? Terms::FPOp::ToSigned : Terms::FPOp::ToUnsigned,
+        {x}, opcode == Instruction::FPToSI ? s.mkFPToSBV(x, to) : s.mkFPToUBV(x, to)));
     return to == 1 ? t.eq(r, t.bv(1, 1)) : r;
   }
   case Instruction::SIToFP:
@@ -1349,10 +1351,12 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
       return floatValue(r, dst);
     }
     camada::SMTExprRef x = t.solverTerm(a);
-    return bits(opcode == Instruction::SIToFP
-                    ? s.mkSBVToFP(x, fpSort(dst), roundingFor(mode, dst))
-                    : s.mkUBVToFP(x, fpSort(dst), roundingFor(mode, dst)),
-                dst);
+    auto rounding = roundingFor(mode, dst);
+    return bits(t.floatingPoint(
+        opcode == Instruction::SIToFP ? Terms::FPOp::FromSigned : Terms::FPOp::FromUnsigned,
+        {x, rounding}, opcode == Instruction::SIToFP
+            ? s.mkSBVToFP(x, fpSort(dst), rounding)
+            : s.mkUBVToFP(x, fpSort(dst), rounding)), dst);
   }
   case Instruction::FPExt:
   case Instruction::FPTrunc: {
@@ -1382,8 +1386,11 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
       r = fromBVFloat(s.mkFPToFP(bvFloat(a, src), fpSort(dst, camada::FPEncoding::BV),
                                  roundingFor(mode, useNative(src) ? dst : src)),
                       dst);
-    else
-      r = bits(s.mkFPToFP(fp(op), fpSort(dst), roundingFor(mode, dst)), dst);
+    else {
+      auto x = fp(op), rounding = roundingFor(mode, dst);
+      r = bits(t.floatingPoint(Terms::FPOp::Convert, {x, rounding},
+                              s.mkFPToFP(x, fpSort(dst), rounding)), dst);
+    }
     // A NaN that did not fold (a native one widened to x86_fp80) keeps the
     // encoding's bits, but is known to be a NaN.
     if (isNaN(c))
@@ -1498,8 +1505,14 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
     switch (opcode) {
     case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, roundingFor(mode, ty)), ty); break;
     case Instruction::FSub: result = bits(s.mkFPSub(a, b, roundingFor(mode, ty)), ty); break;
-    case Instruction::FMul: result = bits(s.mkFPMul(a, b, roundingFor(mode, ty)), ty); break;
-    case Instruction::FDiv: result = bits(s.mkFPDiv(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FMul:
+    case Instruction::FDiv: {
+      auto rounding = roundingFor(mode, ty);
+      bool divide = opcode == Instruction::FDiv;
+      result = bits(t.floatingPoint(divide ? Terms::FPOp::Div : Terms::FPOp::Mul,
+          {a, b, rounding}, divide ? s.mkFPDiv(a, b, rounding) : s.mkFPMul(a, b, rounding)), ty);
+      break;
+    }
     case Instruction::FRem: {
       // fp.rem is IEEE remainder, whose quotient rounds to nearest; frem is
       // C's fmod, whose quotient truncates. They differ where the remainder

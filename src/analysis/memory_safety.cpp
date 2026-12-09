@@ -1,5 +1,6 @@
 // Stage analysis: a sufficient, deliberately narrow memory-property proof.
 #include "analysis/memory_safety.h"
+#include "ir/callee.h"
 
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
@@ -141,7 +142,7 @@ bool access(Value *pointer, Type *value, Align alignment, Function &fn,
 
 bool call(CallBase &c, const DataLayout &dl, const TargetLibraryInfoImpl &tli,
           SmallVectorImpl<Function *> &todo) {
-  auto *f = c.getCalledFunction();
+  auto *f = ir::calledFunction(c);
   if (!isa<CallInst>(c) || !f || c.hasOperandBundles() ||
       c.getFunctionType() != f->getFunctionType() ||
       c.getCallingConv() != f->getCallingConv())

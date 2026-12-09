@@ -32,7 +32,7 @@ int main(void)
         __VERIFIER_nondet_int());
 }
 // Imported from ESBMC regression/termination/ranking_lexicographic_3d
-// Needs: --force-realloc-success --termination --max-inductive-step 3
+// Needs: --force-realloc-success --termination
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
