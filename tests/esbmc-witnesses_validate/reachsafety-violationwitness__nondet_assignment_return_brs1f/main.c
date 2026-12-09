@@ -57,7 +57,7 @@ int main()
 	return 1;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/nondet_assignment_return_brs1f
-// Needs: --max-inductive-step 3 --validate-violation-witness --witness witness.yml
+// Needs: --validate-violation-witness --witness witness.yml
 // RUN: --ub-div-by-zero-check=false --k-step 2 --unlimited-k-steps --vla-size-check=false -m32 --ub-pointer-check=false --error-label ERROR --k-induction --max-inductive-step 3 --validate-violation-witness --witness witness.yml
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

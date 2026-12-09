@@ -22,7 +22,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-correctnesswitness/injected_control_bodies
-// Needs: --max-inductive-step 3 --validate-correctness-witness --witness witness.yml
+// Needs: --validate-correctness-witness --witness witness.yml
 // RUN: -m32 --ub-div-by-zero-check=false --k-step 2 --unlimited-k-steps --vla-size-check=false --ub-pointer-check=false --error-label ERROR --k-induction --max-inductive-step 3 --validate-correctness-witness --witness witness.yml
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

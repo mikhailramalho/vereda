@@ -95,13 +95,32 @@ jobs:
           path: vereda.tar
           retention-days: 30
 
+      # ctest runs the tests that took longest last time first, from the
+      # cost file it keeps in the build directory, so the slowest ones do not
+      # all end up at the end. Main's runs save it; every run restores the
+      # newest one it can see.
+      - name: Restore the tests' last times
+        uses: actions/cache/restore@v4
+        with:
+          path: build/Testing/Temporary/CTestCostData.txt
+          key: ctest-cost-${{ github.run_id }}
+          restore-keys: ctest-cost-
+
       - name: Test
-        # Three at a time: each test may use REGRESS_MEMORY_LIMIT (4 GB), and
-        # the runner has 16 GB. Each test's time and memory go to
-        # REGRESS_STATS, which bench compares with the base's.
+        # Four at a time, one per core. Each test may use up to
+        # REGRESS_MEMORY_LIMIT (4 GB of address space), but the largest peak
+        # so far is under 2 GB of the runner's 16 GB. Each test's time and
+        # memory go to REGRESS_STATS, which bench compares with the base's.
         env:
           REGRESS_STATS: ${{ github.workspace }}/regress-stats
-        run: ctest --test-dir build -j3 --output-on-failure
+        run: ctest --test-dir build -j4 --output-on-failure
+
+      - name: Save the tests' times
+        if: always() && github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: build/Testing/Temporary/CTestCostData.txt
+          key: ctest-cost-${{ github.run_id }}
 
       - name: Upload the tests' time and memory
         if: always()
@@ -134,7 +153,7 @@ jobs:
       contents: read
       pull-requests: write
       actions: read
-    # A base build and the base's suite (about 30 minutes three at a time)
+    # A base build and the base's suite (about 20 minutes four at a time)
     # when main has no binary or numbers, and the side-by-side reruns.
     timeout-minutes: 150
     steps:
@@ -277,7 +296,7 @@ jobs:
           REGRESS_STATS: ${{ github.workspace }}/base-stats
         run: |
           cp head/tests/run.py base/tests/run.py
-          ctest --test-dir base/build -j3 > /dev/null || true
+          ctest --test-dir base/build -j4 > /dev/null || true
           ls base-stats | wc -l
 
       # The full table goes to the step summary; changes.md holds only the

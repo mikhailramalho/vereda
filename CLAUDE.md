@@ -84,7 +84,8 @@ output included (a loop unrolled under `--no-incremental-bmc` without `--unwind`
 a line per iteration); one stopped there counts as timed out.
 Every test also runs under a memory limit (`REGRESS_MEMORY_LIMIT`, 4096 MB of address
 space); going past it fails the test, except a KNOWNBUG one, and `--mark` leaves its mode
-alone. CI runs 3 tests at a time so that three such tests fit its 16 GB.
+alone. CI runs 4 tests at a time, one per core of its 16 GB runner, longest first by
+the times of main's last run.
 When adding a flag that has an ESBMC equivalent, add it to the tables in that script.
 
 With `REGRESS_STATS=<dir>` set, `tests/run.py` records each test's wall, walk and
