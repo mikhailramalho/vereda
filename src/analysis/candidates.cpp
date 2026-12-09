@@ -16,7 +16,7 @@ using namespace llvm;
 namespace vereda::analysis {
 
 // A header phi that indexes a fixed-size object in its loop, directly or
-// through a cast, proposed below that object's element count. The exit test
+// through an extension, proposed below that object's element count. The exit test
 // of a search such as loop-acceleration/array_4's (for (i = 0; A[i] != 0;
 // i++), with A's last element 0) says nothing about i, so intervals lose it,
 // yet the bound is inductive while the loop keeps the element that stops it.
@@ -30,8 +30,8 @@ static std::vector<Candidate> sizeCandidates(Function &f) {
     if (!gep || gep->getNumIndices() != 1)
       continue;
     Value *index = gep->getOperand(1);
-    if (auto *cast = dyn_cast<CastInst>(index))
-      index = cast->getOperand(0);
+    if (isa<SExtInst, ZExtInst>(index))
+      index = cast<CastInst>(index)->getOperand(0);
     auto *phi = dyn_cast<PHINode>(index);
     Loop *loop = phi ? li.getLoopFor(phi->getParent()) : nullptr;
     if (!loop || loop->getHeader() != phi->getParent() || !loop->contains(gep) ||
@@ -57,6 +57,13 @@ static std::vector<Candidate> sizeCandidates(Function &f) {
 
 std::vector<Candidate> reachableCandidates(Function &entry) {
   std::vector<Candidate> out = intervalCandidates(entry);
+  // A counting loop's phi reaches the object's size on its last test, so the
+  // size bound would be wrong there and cost a restart; the intervals bound
+  // such a phi already. Only a phi they leave unbounded gets a size bound.
+  SmallPtrSet<const Value *, 16> bounded;
+  for (const Candidate &c : out)
+    if (c.terms.size() == 1)
+      bounded.insert(c.terms.front().first);
   SmallPtrSet<Function *, 16> seen;
   SmallVector<Function *, 16> work{&entry};
   while (!work.empty()) {
@@ -68,7 +75,8 @@ std::vector<Candidate> reachableCandidates(Function &entry) {
     for (auto &c : recurrenceCandidates(*f))
       out.push_back(std::move(c));
     for (auto &c : sizeCandidates(*f))
-      out.push_back(std::move(c));
+      if (!bounded.contains(c.terms.front().first))
+        out.push_back(std::move(c));
     for (Instruction &i : instructions(f))
       if (auto *call = dyn_cast<CallBase>(&i))
         if (Function *callee = call->getCalledFunction())

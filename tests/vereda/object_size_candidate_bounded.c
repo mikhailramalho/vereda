@@ -1,9 +1,9 @@
 // RUN: --k-induction --max-k-step 5
-// EXPECT: Dropped loop invariant candidate %j[.0-9]* in \[0,8\)
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// The first loop's counter reaches A's size at its header on the last test,
-// so the size candidate is wrong and the step drops it; the intervals still
-// prove the program.
+// EXPECT-NOT: candidate %[ij][.0-9]* in \[0,8\)
+// Both counters reach A's size at their headers on the last test, where a
+// size bound would be wrong. The intervals bound them already, so no size
+// candidate is proposed for them.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);
 int main(void) {
