@@ -2288,8 +2288,34 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
     else if (auto *ii = dyn_cast<IntrinsicInst>(u); !ii || !ii->isLifetimeStartOrEnd())
       return false;
   }
+  // Whether some store dominates each load, without asking the tree about
+  // every pair, which is quadratic for a local written and read all over a
+  // function (the state of a switch-based machine). A store in the load's
+  // block decides by position; otherwise only another block's store can,
+  // and of the store blocks only the outermost matter, which are disjoint
+  // ranges of the tree's depth-first numbers.
+  DenseMap<const BasicBlock *, StoreInst *> first; // of each block
+  for (StoreInst *st : stores)
+    if (StoreInst *&f = first[st->getParent()]; !f || st->comesBefore(f))
+      f = st;
+  dt.updateDFSNumbers();
+  SmallVector<std::pair<unsigned, unsigned>, 2> ranges, outermost;
+  for (auto &[bb, st] : first)
+    if (const DomTreeNode *n = dt.getNode(bb)) // an unreachable store dominates nothing
+      ranges.emplace_back(n->getDFSNumIn(), n->getDFSNumOut());
+  sort(ranges);
+  for (auto &r : ranges)
+    if (outermost.empty() || r.first > outermost.back().second)
+      outermost.push_back(r);
   return all_of(loads, [&](LoadInst *ld) {
-    return any_of(stores, [&](StoreInst *st) { return dt.dominates(st, ld); });
+    const DomTreeNode *n = dt.getNode(ld->getParent());
+    if (!n) // every store dominates an unreachable load
+      return !stores.empty();
+    if (StoreInst *st = first.lookup(ld->getParent()); st && st->comesBefore(ld))
+      return true;
+    auto it = upper_bound(outermost, std::pair(n->getDFSNumIn(), ~0u));
+    return it != outermost.begin() && n->getDFSNumIn() != std::prev(it)->first &&
+           n->getDFSNumOut() <= std::prev(it)->second;
   });
 }
 
