@@ -100,6 +100,5 @@ sequence that reaches an even entry.
 The Vereda suite: 3,679 scheduled, 3,674 passed, 5 skipped, none failed
 (`vereda/out_of_memory` needs a `build` link in an out-of-tree build and passed with it).
 
-Follow-up issues: pointer cells that keep allocation-success and early-return choices
-the path has settled (the jump at N = 32, M = 112 and in the test-before-store variant),
-with the two designs above; the walk time of this probe growing faster than N.
+Follow-up issues: #1253 (pointer cells that keep choices the path has settled, with the
+two designs above), #1254 (walk time of this probe).
