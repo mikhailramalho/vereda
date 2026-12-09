@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check isolated guard mutations. Logs and the disposable copy live in scratch/.
 
-Run under taskset on the assigned CPUs. Positional names select a subset.
+Positional names select a subset.
 The default run exits nonzero for surviving mutations and invalid experiments.
 """
 import argparse
@@ -20,10 +20,10 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("names", nargs="*", help="manifest names; default: all")
-    parser.add_argument("--clang", default="/home/mgadelha/tools/llvm-23/bin/clang")
+    parser.add_argument("--clang", default="clang", help="clang 23")
     parser.add_argument("--cxx", help="C++ compiler; default: clang++ beside clang")
-    parser.add_argument("--llvm-dir", default="/home/mgadelha/tools/llvm-23/lib/cmake/llvm")
-    parser.add_argument("--rustc", default="/home/mgadelha/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc")
+    parser.add_argument("--llvm-dir", help="LLVM 23's CMake directory; default: CMake's search")
+    parser.add_argument("--rustc", default="rustc", help="rustc built on LLVM 23")
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args()
     started = time.monotonic()
@@ -57,12 +57,13 @@ def main():
     def run(command, log, timeout=None):
         with (work / log).open("w") as output:
             return subprocess.run(command, cwd=tree, stdout=output,
-                                  stderr=subprocess.STDOUT, timeout=timeout).returncode
+                                  stderr=subprocess.STDOUT, timeout=timeout, check=False).returncode
 
     def test(entry, binary, log):
         outputs, codes = [], []
         for index in range(1, len(parse(str(tree / entry["test"]))["RUN"]) + 1):
-            command = ["gnutimeout", "-s", "KILL", str(args.timeout + 10),
+            # uutils timeout ignores -s KILL; GNU's is gnutimeout where both exist.
+            command = [shutil.which("gnutimeout") or "timeout", "-s", "KILL", str(args.timeout + 10),
                        sys.executable, str(tree / "tests/run.py"),
                        "--vereda", str(tree / "vereda.py"), "--bin", str(binary),
                        "--clang", args.clang, "--timeout", str(args.timeout),
@@ -78,15 +79,16 @@ def main():
         return code, verdicts
 
     configure = ["cmake", "-S", str(tree), "-B", str(build), "-G", "Ninja",
-                 "-DDOWNLOAD_DEPENDENCIES=ON", "-DLLVM_DIR=" + args.llvm_dir,
+                 "-DDOWNLOAD_DEPENDENCIES=ON",
                  "-DCMAKE_C_COMPILER=" + args.clang,
                  "-DCMAKE_CXX_COMPILER=" + (args.cxx or str(Path(args.clang).with_name("clang++"))),
                  "-DRUSTC_EXECUTABLE=" + args.rustc,
                  "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O0 -g0 -DNDEBUG",
                  "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"]
+    if args.llvm_dir:
+        configure.append("-DLLVM_DIR=" + args.llvm_dir)
     if shutil.which("ccache"):
         configure += ["-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"]
-    os.environ.setdefault("VEREDA_DEPS_DIR", "/tmp/claude-1000/deps")
     os.environ["CCACHE_DIR"] = str(work / "ccache")
     os.environ["CCACHE_TEMPDIR"] = str(temporary)
     try:
