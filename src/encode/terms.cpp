@@ -462,6 +462,44 @@ camada::SMTExprRef Terms::exactDivision(Op op, camada::SMTExprRef a,
   }
 }
 
+camada::SMTExprRef Terms::floatingPoint(FPOp op,
+    const std::vector<camada::SMTExprRef> &args, const camada::SMTExprRef &exact) {
+  if (!fpAbstraction)
+    return exact;
+  std::vector<camada::SMTSortRef> domain;
+  for (const auto &a : args)
+    domain.push_back(a->Sort);
+  auto it = llvm::find_if(fpFunctions, [&](const FPFunction &f) {
+    return f.op == op && f.domain == domain && f.range == exact->Sort;
+  });
+  if (it == fpFunctions.end()) {
+    auto function = s.mkSymbol("step.fp." + std::to_string(fpFunctions.size()),
+                               s.mkFunctionSort(domain, exact->Sort));
+    fpFunctions.push_back({op, domain, exact->Sort, function});
+    it = std::prev(fpFunctions.end());
+  }
+  auto result = s.mkApply(it->function, args);
+  fpDefinitions.emplace_back(result, exact);
+  // These operations propagate NaNs. Integer conversions cannot produce a
+  // NaN. No real-number identities are assumed for rounded arithmetic.
+  if (result->isFPSort()) {
+    bool floatInput = false;
+    for (const auto &a : args)
+      if (a->isFPSort()) {
+        floatInput = true;
+        addConstraint(fromSolver(s.mkImplies(s.mkFPIsNaN(a), s.mkFPIsNaN(result))));
+      }
+    if (!floatInput)
+      addConstraint(fromSolver(s.mkNot(s.mkFPIsNaN(result))));
+  }
+  return result;
+}
+
+void Terms::constrainFloatingPoint() {
+  for (const auto &[result, exact] : fpDefinitions)
+    s.addConstraint(s.mkEqual(result, exact));
+}
+
 void Terms::constrainDivisions() {
   for (const auto &d : divisions)
     s.addConstraint(s.mkEqual(d.result, exactDivision(d.op, d.a, d.b)));
