@@ -440,7 +440,10 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                     const BasicBlock *header = nullptr, size_t loop = 0) {
   if (unavailable)
     return false;
-  if (property != Property::All && property != Property::UnreachCall)
+  // Overflow checks are hypotheses in assumed iterations, just like assertions.
+  // The walker keeps unwinding and recursion obligations in every iteration.
+  if (property != Property::All && property != Property::UnreachCall &&
+      property != Property::NoOverflow)
     return false;
   try {
     for (;;) {
