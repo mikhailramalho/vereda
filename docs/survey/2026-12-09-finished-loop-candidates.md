@@ -108,8 +108,6 @@ The controller stopped and reaped remaining descendants after each suite
 and confirmed none remained at final cleanup. The normal build/vereda ELF
 binary was restored after validation. No merge, rebase, or commit was made.
 
-Follow-up issues: prove candidate obligations through loop summaries so
-summarized loops can supply complete header evidence; reconsider candidates
-previously rejected by a step after their loop is completely base-checked;
-export base-proved retired candidates in correctness witnesses (the existing
-witness exporter still requires step evidence).
+Follow-up issues: #1266 (candidate obligations through loop summaries), #1267
+(step-rejected candidates once their loop is base-checked), #1268 (base-proved
+candidates in correctness witnesses).
