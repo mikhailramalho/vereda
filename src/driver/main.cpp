@@ -450,6 +450,20 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     return false;
   std::vector<const BasicBlock *> abstractInner;
   std::vector<const BasicBlock *> candidateInner;
+  // A candidate refuted while an inner loop is replaced by its transition
+  // may fail only against that overapproximation. If the step still does
+  // not hold, the next bound gets it back and checks it again, now with the
+  // inner loop perhaps unrolled; a candidate is never assumed unchecked.
+  std::vector<std::pair<size_t, vereda::analysis::Candidate>> suspended;
+  auto restore = [&] {
+    if (suspended.empty())
+      return;
+    for (auto &[index, c] : reverse(suspended))
+      candidates.list.insert(candidates.list.begin() + index, std::move(c));
+    suspended.clear();
+    candidates.checks.clear();
+    retained.reset();
+  };
   try {
     for (;;) {
       if (!retained || !retained->resumable()) {
@@ -584,6 +598,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         auto dropped = candidates.list.begin() + (failed - candidates.checks.begin());
         info() << "Dropped loop invariant candidate " << dropped->describe() << "\n";
         size_t droppedIndex = dropped - candidates.list.begin();
+        if (!abstractInner.empty())
+          suspended.push_back({droppedIndex, *dropped});
         candidates.list.erase(dropped);
         if (droppedIndex < candidates.evidence.size())
           candidates.evidence.erase(candidates.evidence.begin() + droppedIndex);
@@ -698,6 +714,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         }
       }
       info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
+      if (!holds)
+        restore();
       return holds;
     }
   } catch (const vereda::Unsupported &e) {
