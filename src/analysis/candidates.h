@@ -56,4 +56,8 @@ struct Candidate {
 // The walker separately audits whether their loop shape admits induction.
 std::vector<Candidate> reachableCandidates(llvm::Function &entry);
 
+// Comparison ranges at a selected inner header, including counters whose
+// conditional updates are not affine recurrences. Every proposal is checked.
+std::vector<Candidate> comparisonCandidates(const llvm::BasicBlock &header);
+
 } // namespace vereda::analysis

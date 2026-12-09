@@ -639,6 +639,27 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           retained.reset();
           continue;
         }
+        // Conditional updates may defeat SCEV's bounds. Try comparisons only
+        // after the existing refinement fails, and remember rejected proposals.
+        auto compare = find_if(abstractInner, [&](const auto *inner) {
+          if (is_contained(candidates.comparisonHeaders, inner))
+            return false;
+          candidates.comparisonHeaders.push_back(inner);
+          auto proposals = vereda::analysis::comparisonCandidates(*inner);
+          if (proposals.empty())
+            return false;
+          for (auto &c : proposals)
+            candidates.innerBounds.push_back(std::move(c));
+          return true;
+        });
+        if (compare != abstractInner.end()) {
+          if (!is_contained(candidateInner, *compare))
+            candidateInner.push_back(*compare);
+          info() << "Inconclusive inner transition; retrying with comparison candidates in "
+                 << (*compare)->getParent()->getName() << ":" << (*compare)->getName() << "\n";
+          retained.reset();
+          continue;
+        }
       }
       info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
       return holds;
