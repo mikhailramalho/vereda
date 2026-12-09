@@ -1506,10 +1506,11 @@ private:
     while (seen.insert(bb).second) {
       if (any_of(l->getSubLoops(), [&](Loop *sub) { return sub->contains(bb); }))
         break;
-      auto *br = dyn_cast<BranchInst>(bb->getTerminator());
-      if (!br)
+      Instruction *br = bb->getTerminator();
+      if (!isa<UncondBrInst, CondBrInst>(br))
         break;
-      bool exiting = br->isConditional() &&
+      bool conditional = isa<CondBrInst>(br);
+      bool exiting = conditional &&
                      l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1));
       // Extend only tests sharing the header's exit block. A distinct exit
       // can start a body check, break or allocation-failure loop. Crossing
@@ -1520,7 +1521,7 @@ private:
           break;
         exit = outside;
       }
-      if ((!exiting && br->isConditional()) || (!frontier && !exiting))
+      if ((!exiting && conditional) || (!frontier && !exiting))
         break;
       BasicBlock *next = br->getSuccessor(exiting && !l->contains(br->getSuccessor(0)) ? 1 : 0);
       if (!l->contains(next) || seen.contains(next))

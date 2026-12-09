@@ -257,8 +257,7 @@ private:
       return false;
     e = it->second;
     const Instruction *term = p->getTerminator();
-    if (auto *br = dyn_cast<BranchInst>(term);
-        br && br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1))
+    if (auto *br = dyn_cast<CondBrInst>(term); br && br->getSuccessor(0) != br->getSuccessor(1))
       if (!assume(e, br->getCondition(), br->getSuccessor(0) == b))
         return false;
     if (auto *sw = dyn_cast<SwitchInst>(term); sw && sw->getDefaultDest() != b) {

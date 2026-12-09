@@ -1215,7 +1215,7 @@ static bool guardsMemoryOperation(const CallInst &handler) {
     }
     if (callFound)
       continue;
-    if (!isa<BranchInst>(bb->getTerminator()))
+    if (!isa<UncondBrInst, CondBrInst>(bb->getTerminator()))
       return false;
     for (const BasicBlock *next : successors(bb))
       todo.push_back(next);
@@ -3014,7 +3014,7 @@ static void keepAddressCompares(Module &m, bool keep) {
     Type *ty = pi->getType();
     FunctionCallee k = m.getOrInsertFunction(
         ("__vereda_keep_address." + Twine(ty->getIntegerBitWidth())).str(), ty, ty);
-    auto *c = CallInst::Create(k, {pi}, "", pi->getNextNode());
+    auto *c = CallInst::Create(k, {pi}, "", std::next(pi->getIterator()));
     pi->replaceUsesWithIf(c, [c](Use &u) { return u.getUser() != c; });
   }
   if (!kept.empty())

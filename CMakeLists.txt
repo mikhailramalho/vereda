@@ -65,6 +65,9 @@ target_compile_definitions(libvereda PUBLIC ${llvm_definitions}
 if(NOT LLVM_ENABLE_RTTI)
   target_compile_options(libvereda PUBLIC -fno-rtti)
 endif()
+# libstdc++'s std::find_if asks for #pragma GCC unroll, which clang cannot
+# always honour; its pass-failed note is about the library, not Vereda.
+target_compile_options(libvereda PUBLIC $<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>)
 target_link_libraries(libvereda PUBLIC ${llvm_libs} camada::camada)
 
 add_executable(vereda src/driver/main.cpp)
@@ -113,6 +116,8 @@ if(MIMALLOC_SOURCE_DIR)
   add_subdirectory("${MIMALLOC_SOURCE_DIR}" mimalloc EXCLUDE_FROM_ALL)
   target_compile_definitions(mimalloc-obj PRIVATE # KiB
     MI_DEFAULT_ARENA_RESERVE=65536 MI_DEFAULT_ARENA_MAX_OBJECT_SIZE=32768)
+  # Its malloc_usable_size alias differs from glibc's by a const and noexcept.
+  target_compile_options(mimalloc-obj PRIVATE $<$<CXX_COMPILER_ID:Clang>:-Wno-attribute-alias>)
   target_sources(vereda PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
   target_include_directories(vereda PRIVATE "${MIMALLOC_SOURCE_DIR}/include")
   target_compile_definitions(vereda PRIVATE VEREDA_MIMALLOC)
