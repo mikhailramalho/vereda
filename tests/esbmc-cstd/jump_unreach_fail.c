@@ -32,9 +32,6 @@ int main(void)
 
 
 // Imported from ESBMC regression/cstd/jump_unreach_fail
-// Needs: --max-inductive-step 3
 // RUN: --ub-div-by-zero-check=false --k-step 2 --unlimited-k-steps --vla-size-check=false -m64 --ub-pointer-check=false --error-label ERROR --k-induction --max-inductive-step 3
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  file .*jump_unreach_fail\.c line 10 column 50 function __VERIFIER_assert$
-// MODE: FUTURE
-// Vereda: verdict none

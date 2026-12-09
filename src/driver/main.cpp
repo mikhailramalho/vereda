@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -160,6 +161,11 @@ static cl::opt<bool> unlimitedKSteps("unlimited-k-steps",
                                      cl::desc("No largest bound for incremental BMC: raise it "
                                               "until a verdict or the time limit; "
                                               "--dump-smt-only still stops at --max-k-step"));
+static cl::opt<unsigned> maxInductiveStep(
+    "max-inductive-step",
+    cl::desc("Under --k-induction, run the inductive step only at bounds up to this; "
+             "later bounds run the base case alone (default: every bound)"),
+    cl::init(std::numeric_limits<unsigned>::max()));
 static cl::opt<unsigned> kStep("k-step", cl::desc("Raise the bound of incremental BMC by this"),
                                cl::init(1));
 static cl::opt<bool> multiProperty("multi-property",
@@ -1154,7 +1160,10 @@ static int run(int argc, char **argv) {
     // assumes the candidates of the loops before its own, which their steps
     // check, so a candidate one step drops is dropped from all of them and
     // the round starts again; each restart drops one.
-    bool stepsHold = kInduction;
+    bool stepsHold = kInduction && k <= maxInductiveStep;
+    if (kInduction && !stepsHold)
+      for (auto &step : retainedSteps)
+        step.reset();
     for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
       size_t before = stepCandidates[j].list.size();
       auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
