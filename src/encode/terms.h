@@ -597,7 +597,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   void clearScratch() {
     scratch.clear();
     sscratch.clear();
-    knownItes = knownSItes = MaxKnownItes;
+    resetKnownBudgets();
   }
   // How many ites one query or comparison under known looks into, range's
   // walk and srange's each. Past them an ite has its range on every path,
@@ -605,11 +605,17 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // itself: a chain of ites a state variable is joined into is otherwise
   // walked again by every query under a path's facts (#594).
   static constexpr unsigned MaxKnownItes = 32;
-  unsigned knownItes = MaxKnownItes, knownSItes = MaxKnownItes;
+  // The same for terms of any kind, ites among them: a sum built in N steps
+  // is otherwise walked whole by every comparison on it (#1233).
+  static constexpr unsigned MaxKnownNodes = 256;
+  struct KnownBudget {
+    unsigned ites = MaxKnownItes, nodes = MaxKnownNodes;
+  } knownBudget, knownSBudget;
+  void resetKnownBudgets() { knownBudget = knownSBudget = {}; }
   // Whether a walk under known goes on into the operands of a term it has
-  // not seen: any but an ite past the budget, which this counts.
-  static bool lookInto(unsigned &budget, bool ite, Known known) {
-    return !ite || !known || (budget && budget--);
+  // not seen, which this counts: not past either budget.
+  static bool lookInto(KnownBudget &budget, bool ite, Known known) {
+    return !known || ((!ite || (budget.ites && budget.ites--)) && budget.nodes && budget.nodes--);
   }
   // How many low bits of e, a sum or product, are known to be zero.
   unsigned zeros(const Ref &e);
