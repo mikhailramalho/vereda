@@ -51,6 +51,7 @@ struct Candidates {
   std::vector<analysis::Candidate> innerBounds;
   std::vector<size_t> innerChecks;
   std::vector<const llvm::BasicBlock *> boundHeaders;
+  std::vector<const llvm::BasicBlock *> comparisonHeaders;
 };
 
 struct Options {

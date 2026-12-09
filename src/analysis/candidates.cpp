@@ -5,6 +5,7 @@
 #include "analysis/recurrences.h"
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -15,6 +16,51 @@
 using namespace llvm;
 
 namespace vereda::analysis {
+
+std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
+  Function &f = *const_cast<Function *>(selected.getParent());
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  Loop *loop = li.getLoopFor(&selected);
+  if (!loop || loop->getHeader() != &selected)
+    return {};
+  std::vector<Candidate> out;
+  for (BasicBlock *block : loop->blocks())
+    for (Instruction &inst : *block) {
+      auto *cmp = dyn_cast<ICmpInst>(&inst);
+      if (!cmp || !cmp->isSigned() || !cmp->getOperand(0)->getType()->isIntegerTy())
+        continue;
+      Value *value = cmp->getOperand(0), *base = cmp->getOperand(1);
+      auto predicate = cmp->getPredicate();
+      auto atHeader = [&](Value *v) {
+        auto *phi = dyn_cast<PHINode>(v);
+        return phi && phi->getParent() == &selected;
+      };
+      if (!atHeader(value)) {
+        std::swap(value, base);
+        predicate = ICmpInst::getSwappedPredicate(predicate);
+      }
+      if (!atHeader(value) || !loop->isLoopInvariant(base))
+        continue;
+      unsigned width = value->getType()->getIntegerBitWidth();
+      APInt one(width, 1), right(width, 0);
+      Candidate c{&selected, {{value, one}}, {}};
+      if (auto *constant = dyn_cast<ConstantInt>(base))
+        right = constant->getValue();
+      else
+        c.terms.push_back({base, -one});
+      // A signed difference can wrap, so a variable comparison is only a
+      // proposal. Entry and preservation must establish the modular range.
+      for (auto pred : {predicate, ICmpInst::getInversePredicate(predicate)}) {
+        c.allowed = {ConstantRange::makeExactICmpRegion(pred, right)};
+        if (llvm::none_of(out, [&](const Candidate &old) {
+              return old.terms == c.terms && old.allowed == c.allowed;
+            }))
+          out.push_back(c);
+      }
+    }
+  return out;
+}
 
 // A header phi that indexes a fixed-size object in its loop, directly or
 // through an extension, proposed below that object's element count. The
