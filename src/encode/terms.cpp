@@ -122,6 +122,7 @@ void Terms::releaseWalkTables() {
   decltype(filled)().swap(filled);
   decltype(constArrays)().swap(constArrays);
   decltype(lambdas)().swap(lambdas);
+  decltype(preservedArrays)().swap(preservedArrays);
   decltype(under)().swap(under);
   decltype(constrained)().swap(constrained);
   decltype(reduced)().swap(reduced);
@@ -2006,6 +2007,20 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       return ite(c, select(b, index), select(d, index));
     }
   }
+  // At this index, replacing the havoc base by its old array changes only
+  // the outside value. Stores and choices commute with that replacement.
+  // Both arrays stay native solver arrays, with no equation per read.
+  if (auto u = under.find(arr.id()); u != under.end() && u->second.size() == 1) {
+    auto l = lambdas.find(u->second.front().id());
+    if (l != lambdas.end() && l->second.inside &&
+        !lambdas.count(l->second.below.id()) && !under.count(l->second.below.id())) {
+      Ref in = l->second.inside(index);
+      if (isTrue(in))
+        return make({Op::Select, arr, index});
+      Ref old = select(preservedArray(arr), index);
+      return isFalse(in) ? old : ite(in, make({Op::Select, arr, index}), old);
+    }
+  }
   bool fresh = !memoFind({Op::Select, arr.id(), index.id(), nullptr, 0, 0});
   Ref r = make({Op::Select, arr, index});
   if (!lambdas.empty() && fresh && under.count(arr.id())) {
@@ -2015,8 +2030,9 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       if (!constrained.insert({cur.id(), index.id()}).second)
         continue;
       if (lambdas.count(cur.id())) {
-        if (!memoFind({Op::Select, cur.id(), index.id(), nullptr, 0, 0}))
-          addConstraint(eq(make({Op::Select, cur, index}), reduce(cur, index)));
+        // A havoc definition itself contains a select of cur. Its presence
+        // does not mean the preservation equation has been asserted.
+        addConstraint(eq(make({Op::Select, cur, index}), reduce(cur, index)));
       } else if (auto u = under.find(cur.id()); u != under.end()) {
         llvm::SmallVector<Ref, 2> kids = u->second;
         for (const Ref &k : kids)
@@ -2027,10 +2043,67 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
   return r;
 }
 
+Ref Terms::preservedArray(const Ref &array) {
+  auto known = [&](const Ref &a) {
+    return preservedArrays.count(a.id()) || !under.count(a.id());
+  };
+  auto value = [&](const Ref &a) {
+    auto it = preservedArrays.find(a.id());
+    return it == preservedArrays.end() ? a : it->second;
+  };
+  llvm::SmallVector<Ref, 16> work{array};
+  while (!work.empty()) {
+    Ref a = work.back();
+    if (known(a)) {
+      work.pop_back();
+      continue;
+    }
+    const Node n = *node(a);
+    if (n.op == Op::Store) {
+      if (!known(n.a)) {
+        work.push_back(n.a);
+        continue;
+      }
+      preservedArrays.try_emplace(a.id(), store(value(n.a), n.b, n.c));
+    } else {
+      assert(n.op == Op::Ite);
+      if (!known(n.b)) {
+        work.push_back(n.b);
+        continue;
+      }
+      if (!known(n.c)) {
+        work.push_back(n.c);
+        continue;
+      }
+      preservedArrays.try_emplace(a.id(), ite(n.a, value(n.b), value(n.c)));
+    }
+    work.pop_back();
+  }
+  return value(array);
+}
+
+Ref Terms::havoc(const camada::SMTSortRef &sort, const std::string &name,
+                 const Ref &below, Def inside) {
+  Ref r(s.mkSymbol(name, sort));
+  // The self select is free inside the range. Equating it to this
+  // definition constrains only the elements that havoc must preserve.
+  auto def = [=, this](const Ref &index) {
+    Ref in = inside(index);
+    if (isFalse(in))
+      return select(below, index);
+    Ref arbitrary = make({Op::Select, r, index});
+    return isTrue(in) ? arbitrary : ite(in, arbitrary, select(below, index));
+  };
+  auto misses = [=, this](const Ref &index) { return isFalse(inside(index)); };
+  lambdas.emplace(r.id(), Lambda{std::move(def), below, std::move(misses), std::move(inside)});
+  preservedArrays.try_emplace(r.id(), below);
+  return r;
+}
+
 Ref Terms::lambda(const camada::SMTSortRef &sort, const std::string &name, Def def,
                   const Ref &below, std::function<bool(const Ref &)> misses) {
   Ref r(s.mkSymbol(name, sort));
-  lambdas.emplace(r.id(), Lambda{std::move(def), below, std::move(misses)});
+  lambdas.emplace(r.id(), Lambda{std::move(def), below, std::move(misses), {}});
   return r;
 }
 

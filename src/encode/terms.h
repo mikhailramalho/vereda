@@ -208,6 +208,10 @@ public:
   using Def = std::function<Ref(const Ref &)>;
   Ref lambda(const camada::SMTSortRef &sort, const std::string &name, Def def,
              const Ref &below = {}, std::function<bool(const Ref &)> misses = {});
+  // A fresh array, arbitrary where inside(index) holds and equal to below
+  // elsewhere.
+  Ref havoc(const camada::SMTSortRef &sort, const std::string &name,
+            const Ref &below, Def inside);
   // e with the symbol from replaced by to, folded again.
   Ref substitute(const Ref &e, const Ref &from, const Ref &to);
 
@@ -378,6 +382,9 @@ private:
   Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps, Join join = Join::Top);
   // select without the cache below.
   Ref uncached(const Ref &array, const Ref &index);
+  // Replace one havoc base by below through array stores and choices.
+  // The caller has checked that below contains no lambda.
+  Ref preservedArray(const Ref &array);
   // decide without clearing scratch, for queries under one known.
   int decided(const Ref &cmp, Known known, KnownBool truth = {}, unsigned depth = 0);
   unsigned decisionBudget = 64;
@@ -532,8 +539,12 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     Def def;
     Ref below;
     std::function<bool(const Ref &)> misses;
+    Def inside; // Set when this array supplies its own arbitrary inside values.
   };
   std::unordered_map<const void *, Lambda> lambdas;
+  // A single havoc's array expression with that havoc replaced by below.
+  // Stores and choices are rebuilt once, independently of the read index.
+  llvm::DenseMap<const void *, Ref> preservedArrays;
   // At most two descendants covering each array's reachable lambdas. Forward
   // their children when the union fits, otherwise keep the two choice arms.
   llvm::DenseMap<const void *, llvm::SmallVector<Ref, 2>> under;

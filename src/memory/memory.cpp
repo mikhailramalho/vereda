@@ -4054,9 +4054,14 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
         return t.ite(in, prov ? c.prov : c.data, old);
       };
     };
-    State::Cell after{t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)), name + ("#" + id),
-                               def(false), below.data, misses),
-                      below.prov};
+    // Aligned integer havoc needs only to preserve elements outside the
+    // range. The array itself supplies independent values inside it.
+    Term data = elements && shift
+        ? t.havoc(s.mkArraySort(index, s.mkBVSort(8u << shift)), name + ("#" + id),
+                  below.data, [=](const Term &j) { return inRange(j).first; })
+        : t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)), name + ("#" + id),
+                   def(false), below.data, misses);
+    State::Cell after{data, below.prov};
     if (!shift && (!from.empty() || t.filledWith(below.prov) != intProv)) {
       after.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)),
                             name + ("_provenance#" + id), def(true), below.prov, misses);
