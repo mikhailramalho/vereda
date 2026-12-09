@@ -56,11 +56,16 @@ struct FunctionInfo {
       for (BasicBlock *succ : successors(bb))
         if (index.lookup(succ) <= index.lookup(bb) && !dt.dominates(succ, bb))
           throw Unsupported("irreducible control flow in " + llvm::demangle(f.getName().str()));
+    auto add = [&](const Loop *region, BasicBlock *bb) {
+      auto &blocks = regionBlocks[region];
+      regionIndex[{region, bb}] = blocks.size();
+      blocks.push_back(bb);
+    };
     for (BasicBlock *bb : rpo) {
       Loop *in = li.getLoopFor(bb);
-      regionBlocks[in].push_back(bb);
+      add(in, bb);
       if (in && in->getHeader() == bb)
-        regionBlocks[in->getParentLoop()].push_back(bb);
+        add(in->getParentLoop(), bb);
     }
     // ESBMC numbers a function's loops in the order of their back edges: an
     // inner loop before the loop around it, siblings in program order.
@@ -73,6 +78,9 @@ struct FunctionInfo {
   LoopInfo li;
   std::unique_ptr<analysis::Loops> loops;
   DenseMap<const Loop *, SmallVector<BasicBlock *, 8>> regionBlocks;
+  // Where each block sits in its region's list, for region() to resume
+  // after it without scanning the list.
+  DenseMap<std::pair<const Loop *, const BasicBlock *>, unsigned> regionIndex;
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
   DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
@@ -1278,12 +1286,14 @@ private:
     auto it = fi.regionBlocks.find(l);
     if (it == fi.regionBlocks.end())
       return;
-    for (BasicBlock *bb : it->second) {
-      if (after) {
-        if (bb == after)
-          after = nullptr;
-        continue;
-      }
+    size_t first = 0;
+    if (after) {
+      auto at = fi.regionIndex.find({l, after});
+      if (at == fi.regionIndex.end())
+        return;
+      first = at->second + 1;
+    }
+    for (BasicBlock *bb : drop_begin(it->second, first)) {
       if (l && cutAtBody(bb))
         return;
       Loop *inner = fi.li.getLoopFor(bb);
