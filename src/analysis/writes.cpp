@@ -64,6 +64,64 @@ bool printfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
   return true;
 }
 
+bool scanfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets,
+                 SmallVectorImpl<const Value *> &strings) {
+  auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+  if (!f || !f->isDeclaration())
+    return false;
+  StringRef name = f->getName();
+  name.consume_front("__isoc99_");
+  name.consume_front("__isoc23_");
+  unsigned params = name == "scanf" ? 1 : name == "fscanf" || name == "sscanf" ? 2 : 0;
+  StringRef format;
+  if (!params || !c.getFunctionType()->isVarArg() ||
+      c.getFunctionType()->getNumParams() != params || c.arg_size() < params ||
+      !getConstantStringInfo(c.getArgOperand(params - 1), format) || format.contains('$'))
+    return false;
+  unsigned arg = params;
+  for (size_t i = 0; i < format.size(); ++i) {
+    if (format[i] != '%')
+      continue;
+    if (++i == format.size())
+      return false;
+    if (format[i] == '%')
+      continue;
+    bool suppressed = format[i] == '*';
+    i += suppressed;
+    for (; i < format.size() && isDigit(format[i]); ++i)
+      ;
+    for (; i < format.size() && StringRef("hljztLq").contains(format[i]); ++i)
+      ;
+    if (i == format.size() || !StringRef("diouxXnaAeEfFgGcCsS[").contains(format[i]))
+      return false;
+    char conv = format[i];
+    if (conv == '[') {
+      size_t start = i + 1;
+      if (start < format.size() && format[start] == '^')
+        ++start;
+      if (start < format.size() && format[start] == ']')
+        ++start;
+      i = format.find(']', start);
+      if (i == StringRef::npos)
+        return false;
+    }
+    if (suppressed)
+      continue;
+    if (arg == c.arg_size() || !c.getArgOperand(arg)->getType()->isPointerTy())
+      return false;
+    (conv == 's' || conv == 'S' || conv == '[' ? strings : targets)
+        .push_back(c.getArgOperand(arg++));
+  }
+  // Match the bodyless summary's writable fixed pointer arguments too.
+  for (unsigned i = 0; i < params; ++i) {
+    const Value *a = c.getArgOperand(i);
+    auto *g = dyn_cast<GlobalVariable>(a->stripPointerCasts());
+    if (a->getType()->isPointerTy() && !c.onlyReadsMemory(i) && !(g && g->isConstant()))
+      targets.push_back(a);
+  }
+  return true;
+}
+
 namespace {
 
 // The bodyless functions the walker models as writing no memory the loop
@@ -107,6 +165,7 @@ struct Writes {
   LoopWrites result;
   std::string extendedError;
   SmallVector<const AllocaInst *, 4> calleeLocals;
+  SmallVector<const Value *, 4> scanStrings;
   DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
   SmallVector<const CallBase *, 8> callSites;
   SmallSetVector<const Argument *, 4> formals;
@@ -232,6 +291,10 @@ struct Writes {
     result.directStoresOnly = false;
     if (printfWrites(c, targets)) {
       result.printfEffects = true;
+      return;
+    }
+    if (scanfWrites(c, targets, scanStrings)) {
+      result.scanfEffects = true;
       return;
     }
     if (c.onlyReadsMemory()) {
@@ -398,7 +461,8 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  if (w.result.printfEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
+  if (w.result.printfEffects || w.result.scanfEffects || w.result.usesMappedRoots ||
+      !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
     w.rejectRecursion();
@@ -411,6 +475,16 @@ LoopWrites scan(const Loop &l) {
         throw Unsupported("a loop transition with an allocation in its body");
     if (w.result.usesMappedRoots)
       w.mapFormals();
+  }
+  // A string call does not add its own target to the write set. Require
+  // every possible object to be covered by an independent loop write.
+  for (const Value *p : w.scanStrings) {
+    SmallVector<const Value *, 4> objects;
+    getUnderlyingObjects(p, objects);
+    if (objects.empty() || llvm::any_of(objects, [&](const Value *o) {
+          return !w.result.objects.contains(o);
+        }))
+      throw Unsupported("a loop transition with a scanf string target not already havocked");
   }
   return std::move(w.result);
 }

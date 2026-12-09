@@ -1802,7 +1802,8 @@ private:
       }
       if (callee->isDeclaration()) {
         SmallVector<const Value *, 2> targets;
-        if (analysis::printfWrites(*c, targets))
+        SmallVector<const Value *, 2> strings;
+        if (analysis::printfWrites(*c, targets) || analysis::scanfWrites(*c, targets, strings))
           continue;
         if (inside)
           throw Unsupported("k-induction with an external call in the loop");
@@ -1908,7 +1909,10 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
-    auto &[list, indices] = *opts.candidates;
+    auto &list = opts.candidates->list;
+    auto &indices = opts.candidates->checks;
+    auto &evidence = opts.candidates->evidence;
+    evidence.resize(list.size());
     indices.resize(list.size(), SIZE_MAX);
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
     for (size_t n = 0; n < list.size(); ++n) {
@@ -1929,6 +1933,10 @@ private:
             violated, key);
       assumingIteration = assuming;
       indices[n] = claims.lookup(key);
+      if (assume)
+        evidence[n].stepChecked = true;
+      else
+        evidence[n].entryChecked = true;
     }
     if (assume)
       for (auto [a, h] : zip(arrivals, all))
@@ -2028,6 +2036,12 @@ private:
 
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
+    if (opts.reachedHeaders && !start && !summary && !iterating) {
+      Term guard = anyGuard(frame.arrivals[header]);
+      auto [it, inserted] = opts.reachedHeaders->try_emplace(header, guard);
+      if (!inserted)
+        it->second = t.lor(it->second, guard);
+    }
     if (opts.induction && l == inductionLoop) {
       if (opts.inductionHeader)
         sequentialInduct(frame, fi, l, start);
@@ -2545,11 +2559,13 @@ private:
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    // External havoc initializes bytes. A conditional printf may leave
+    // External havoc initializes bytes. Conditional formatted I/O may leave
     // them uninitialized, so it cannot supply the pre-state's init flags.
-    if (writes.printfEffects && opts.uninitCheck)
-      throw Unsupported("a loop transition with printf under --ub-uninit-check");
-    bool extended = writes.printfEffects || writes.usesMappedRoots || !writes.pointerRoots.empty();
+    if ((writes.printfEffects || writes.scanfEffects) && opts.uninitCheck)
+      throw Unsupported(writes.scanfEffects ? "a loop transition with scanf under --ub-uninit-check"
+                                           : "a loop transition with printf under --ub-uninit-check");
+    bool extended = writes.printfEffects || writes.scanfEffects || writes.usesMappedRoots ||
+                    !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -2792,7 +2808,7 @@ private:
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
     }
-    if (writes.printfEffects) {
+    if (writes.printfEffects || writes.scanfEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's
       // closure includes the pointers it can retain across later iterations,
       // just as in the actual bodyless-call summary. No stdout object is

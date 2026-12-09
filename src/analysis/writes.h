@@ -21,6 +21,8 @@ struct LoopWrites {
   bool usesMappedRoots = false;
   // Bodyless printf also havocs external state before its scalar %n stores.
   bool printfEffects = false;
+  // Bodyless scanf has the same external havoc and explicit conversion stores.
+  bool scanfEffects = false;
   // Complete direct store destinations, when no other write can occur.
   llvm::SmallVector<const llvm::StoreInst *, 4> stores;
   bool directStoresOnly = true;
@@ -32,6 +34,12 @@ struct LoopWrites {
 // Append its %n destinations in format order. Other printf forms stay refused.
 bool printfWrites(const llvm::CallBase &c,
                   llvm::SmallVectorImpl<const llvm::Value *> &targets);
+
+// Recognize scalar and string targets of constant scanf-family formats.
+// Strings require an independent whole-object havoc.
+bool scanfWrites(const llvm::CallBase &c,
+                 llvm::SmallVectorImpl<const llvm::Value *> &targets,
+                 llvm::SmallVectorImpl<const llvm::Value *> &strings);
 
 // Collect the complete write set before selecting the effect policy. With
 // known objects only, retain the existing local/allocation/lifetime and

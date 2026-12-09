@@ -232,10 +232,10 @@ public:
   // that holds bytes of an object dst may point into becomes a lambda, as
   // for a partial fill or copy: an index is in the range where it is in
   // dst's object at a distance from dst below len. A copy reads its source
-  // from the arrays as they were before, so the ranges may overlap. Where
-  // one of those objects has elements or fields, the bytes go one at a time
-  // again up to a bound of at most MaxBytes, and without one it is
-  // unsupported.
+  // from the arrays as they were before, so the ranges may overlap.
+  // Havoc also uses element indices when its offset and length are aligned.
+  // Other writes into elements or fields go one byte at a time again up to
+  // a bound of at most MaxBytes, and without one are unsupported.
   // Whether the symbolic write has a byte or lambda encoding for these objects.
   // A source selects copy; without one this covers fill and havoc.
   bool supportsSymbolicWrite(encode::Term dst, std::optional<uint64_t> bound,
@@ -604,13 +604,14 @@ private:
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
   llvm::DenseMap<const void *, std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>> provBelow;
-  // The lambdas of set and copy with a symbolic len, byte d of the range
+  // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
   // from. Null when done, else why it cannot be, having changed nothing: dst
-  // points into no known object, or into one of elements or fields.
+  // points into no known object, fields, or elements without aligned bounds.
+  // With elements, complete integer elements can be assembled from value's bytes.
   const char *writeRange(State &st, encode::Term dst, encode::Term len, const char *name,
                          const std::function<State::Cell(const encode::Term &, bool)> &value,
-                         llvm::ArrayRef<ProvEdge> from);
+                         llvm::ArrayRef<ProvEdge> from, bool elements = false);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
   std::vector<encode::Term> codeAddresses;

@@ -2,6 +2,7 @@
 #include "analysis/termination.h"
 #include "analysis/explicit_state.h"
 #include "analysis/candidates.h"
+#include "analysis/source_invariant.h"
 #include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
@@ -31,6 +32,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -160,6 +162,11 @@ static cl::opt<bool> unlimitedKSteps("unlimited-k-steps",
                                      cl::desc("No largest bound for incremental BMC: raise it "
                                               "until a verdict or the time limit; "
                                               "--dump-smt-only still stops at --max-k-step"));
+static cl::opt<unsigned> maxInductiveStep(
+    "max-inductive-step",
+    cl::desc("Under --k-induction, run the inductive step only at bounds up to this; "
+             "later bounds run the base case alone (default: every bound)"),
+    cl::init(std::numeric_limits<unsigned>::max()));
 static cl::opt<unsigned> kStep("k-step", cl::desc("Raise the bound of incremental BMC by this"),
                                cl::init(1));
 static cl::opt<bool> multiProperty("multi-property",
@@ -287,14 +294,14 @@ static std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;
 
 // A TRUE answer under unreach-call comes with a correctness witness. Without
 // unwinding assertions the answer holds only up to the bound, so it gets none.
-static void successful() {
+static void successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants = {}) {
   if (witnessInfo && property == Property::UnreachCall && !noUnwindingAssertions) {
     outs().flush(); // the file may be standard output too
     std::error_code ec;
     raw_fd_ostream os(witnessFile, ec);
     if (ec)
       errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
-    else if (Error err = vereda::witness::correctnessWitness(*witnessInfo, entry, os))
+    else if (Error err = vereda::witness::correctnessWitness(*witnessInfo, entry, os, invariants))
       errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
   }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
@@ -405,6 +412,7 @@ static std::string checkFamilies(const Module &m) {
 }
 
 struct BMCState {
+  std::map<const BasicBlock *, vereda::encode::Term> reachedHeaders;
   camada::SMTSolverRef solver;
   vereda::encode::Terms terms;
   vereda::checks::Checks checks;
@@ -437,6 +445,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
   try {
     for (;;) {
       if (!retained || !retained->resumable()) {
+        candidates.evidence.clear();
         auto created = vereda::solver::create(solverKind, true);
         if (!created) {
           consumeError(created.takeError());
@@ -448,6 +457,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       }
       auto &state = *retained;
       state.terms.abstractDivisions();
+      state.terms.abstractFloatingPoint();
       if (state.resumable())
         info() << "Resuming inductive step at bound " << k << "\n";
       vereda::walker::Options opts;
@@ -482,10 +492,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         auto bad = state.terms.boolean(false);
         for (const auto &check : state.checks)
           bad = state.terms.lor(bad, check.violated);
-        // Build the query first, so the exact equations cover its divisions.
+        // Build the query first, so the exact equations cover every abstracted term.
         auto query = state.terms.solverTerm(bad);
         state.solver->push();
         state.terms.constrainDivisions();
+        state.terms.constrainFloatingPoint();
         state.solver->addConstraint(query);
         std::string formula;
         state.solver->dump(formula);
@@ -504,17 +515,22 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       vereda::util::Stopwatch solveTime;
       auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
           [](const vereda::checks::Check &, vereda::solver::Model &) {});
-      if (state.terms.hasAbstractDivisions()) {
+      if (state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint()) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
-          info() << "Inductive step division abstraction SAT; solving exact step\n";
+          info() << (state.terms.hasAbstractFloatingPoint()
+              ? "Inductive step FP abstraction SAT; solving exact step\n"
+              : "Inductive step division abstraction SAT; solving exact step\n");
           // Keep exact equations out of the next bound's abstract query.
           state.solver->push();
           state.terms.constrainDivisions();
+          state.terms.constrainFloatingPoint();
           verdict = vereda::solver::decide(state.terms, state.checks, false, false,
               [](const vereda::checks::Check &, vereda::solver::Model &) {});
           state.solver->pop();
         } else if (verdict.kind == vereda::solver::Verdict::Safe) {
-          info() << "Inductive step division abstraction UNSAT\n";
+          info() << (state.terms.hasAbstractFloatingPoint()
+              ? "Inductive step FP abstraction UNSAT\n"
+              : "Inductive step division abstraction UNSAT\n");
         }
       }
       info() << "Inductive step solving time: " << solveTime.elapsed()
@@ -525,7 +541,10 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (failed != candidates.checks.end()) {
         auto dropped = candidates.list.begin() + (failed - candidates.checks.begin());
         info() << "Dropped loop invariant candidate " << dropped->describe() << "\n";
+        size_t droppedIndex = dropped - candidates.list.begin();
         candidates.list.erase(dropped);
+        if (droppedIndex < candidates.evidence.size())
+          candidates.evidence.erase(candidates.evidence.begin() + droppedIndex);
         candidates.checks.clear();
         retained.reset();
         continue;
@@ -615,6 +634,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     walkOpts.memoryLeakCheck = memoryLeakCheck;
     walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
+    if (kInduction && witnessInfo && property == Property::UnreachCall)
+      walkOpts.reachedHeaders = &state->reachedHeaders;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
@@ -1154,7 +1175,10 @@ static int run(int argc, char **argv) {
     // assumes the candidates of the loops before its own, which their steps
     // check, so a candidate one step drops is dropped from all of them and
     // the round starts again; each restart drops one.
-    bool stepsHold = kInduction;
+    bool stepsHold = kInduction && k <= maxInductiveStep;
+    if (kInduction && !stepsHold)
+      for (auto &step : retainedSteps)
+        step.reset();
     for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
       size_t before = stepCandidates[j].list.size();
       auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
@@ -1176,7 +1200,37 @@ static int run(int argc, char **argv) {
     }
     if (stepsHold) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
-      successful();
+      std::vector<vereda::witness::LoopInvariant> invariants;
+      // Without a retained base walk (as with --k-step above 1) there is no
+      // reachability evidence, and the witness stays empty.
+      if (witnessInfo && property == Property::UnreachCall && retained) {
+        // Each candidate needs both discharged step obligations and a feasible
+        // visit in the reachable base walk. Later sequential steps can reach
+        // a header that the bounded base case has not yet reached.
+        auto &state = *retained;
+        for (auto &cs : stepCandidates) {
+          for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n) {
+            const auto &e = cs.evidence[n];
+            if (!e.entryChecked || !e.stepChecked)
+              continue;
+            auto source = vereda::analysis::sourceInvariant(cs.list[n]);
+            if (!source)
+              continue;
+            auto arrival = state.reachedHeaders.find(cs.list[n].header);
+            if (arrival == state.reachedHeaders.end())
+              continue;
+            auto guard = state.terms.solverTerm(arrival->second);
+            state.solver->push();
+            state.terms.constrainDivisions();
+            auto reached = vereda::encode::checked(*state.solver,
+                state.solver->checkSatAssuming({guard}));
+            state.solver->pop();
+            if (reached == camada::CheckResult::SAT)
+              invariants.push_back({source->first, source->second});
+          }
+        }
+      }
+      successful(invariants);
       return finish(0);
     }
   }
