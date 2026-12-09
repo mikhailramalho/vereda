@@ -103,7 +103,7 @@ struct Options {
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;
 };
 
-// Headers of entry loops, in a stable order. The induction walk audits shape
+// Headers of reachable outer loops, in a stable order. The induction walk audits shape
 // and calls before using them. An empty list selects the existing single-loop mode.
 std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry);
 
