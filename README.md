@@ -27,6 +27,14 @@ the BMC result, including UNKNOWN when no bound suffices. Explicit unwinding
 bounds cannot be combined with this flag; a violation witness comes only from
 the base case.
 
+`--invariant-witness file.yml --k-induction` imports `loop_invariant`
+claims in `c_expression` format from SV-COMP YAML 2.0 or 2.1 witnesses.
+It requires PyYAML (`python3-yaml` on Debian/Ubuntu). Clang locates a
+`while` or `for` condition and compiles the claim into a Boolean candidate.
+The induction hook checks each claim before using it. Unplaceable claims,
+side effects and expressions whose evaluation could introduce undefined
+behavior are skipped with an `[INFO]` line. The source file is unchanged.
+
 Supported today:
 
 - Properties: reachability of `reach_error`/`__VERIFIER_error`/`__assert_fail`,

@@ -29,12 +29,19 @@ struct Candidate {
   // dominates header. The step ignores a candidate with any other value.
   std::vector<std::pair<const llvm::Value *, llvm::APInt>> terms;
   llvm::SmallVector<llvm::ConstantRange, 1> allowed;
+  // A Boolean expression computed at the header, instead of a linear range.
+  const llvm::Value *predicate = nullptr;
 
   // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
   // where upper is below lower.
   std::string describe() const {
     std::string out;
     llvm::raw_string_ostream os(out);
+    if (predicate) {
+      os << "Boolean ";
+      predicate->printAsOperand(os, false);
+      return out;
+    }
     for (const auto &[value, coefficient] : terms) {
       if (&value != &terms.front().first)
         os << " + ";

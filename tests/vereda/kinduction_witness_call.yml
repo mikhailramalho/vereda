@@ -1,0 +1,12 @@
+- entry_type: invariant_set
+  metadata:
+    format_version: "2.1"
+  content:
+    - invariant:
+        type: loop_invariant
+        location:
+          file_name: kinduction_witness_call.c
+          line: 12
+          column: 3
+        value: '__VERIFIER_nondet_uint() == 0'
+        format: c_expression

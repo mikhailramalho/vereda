@@ -71,7 +71,7 @@ jobs:
           # nothing here comes from it.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y ninja-build zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib clang-23 lld-23 llvm-23-dev libpolly-23-dev
+          sudo apt-get install -y ninja-build zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib python3-yaml clang-23 lld-23 llvm-23-dev libpolly-23-dev
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
@@ -190,7 +190,7 @@ jobs:
           # nothing here comes from it.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-23 gcc-multilib
+          sudo apt-get install -y --no-install-recommends clang-23 gcc-multilib python3-yaml
 
       - uses: actions/download-artifact@v4
         with:
