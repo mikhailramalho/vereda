@@ -58,6 +58,8 @@ struct FunctionState {
   Thresholds thresholds;
   unsigned growths = 0;
   bool ready = false;
+  bool initialized = false;
+  bool returns = false;
 };
 
 class Program {
@@ -89,6 +91,7 @@ public:
 
   SmallPtrSet<const Function *, 16> active;
   bool recursive = false;
+  bool changed = false;
   SmallVector<const GlobalVariable *, 4> globals;
   DenseMap<const Function *, std::unique_ptr<FunctionState>> functions;
 };
@@ -156,6 +159,12 @@ public:
           out.push_back({b, {{&phi, APInt(it->second.getBitWidth(), 1)}}, {it->second}});
     }
     return out;
+  }
+
+  bool canReturn() const {
+    return any_of(order, [&](const BasicBlock *b) {
+      return isa<ReturnInst>(b->getTerminator()) && out.contains(b);
+    });
   }
 
   // Return blocks join both cells and an integer result. A function key
@@ -339,8 +348,6 @@ private:
   bool pass(bool ascending) {
     bool changed = false;
     for (const BasicBlock *b : order) {
-      if (program.recursive)
-        return false;
       bool header = headers.contains(b);
       SmallVector<std::pair<const BasicBlock *, Env>, 2> edges;
       SmallPtrSet<const BasicBlock *, 4> seen;
@@ -401,7 +408,7 @@ private:
           // iteration narrowed the same call instruction on a branch.
           e.erase(&i);
           const Function *callee = ir::calledFunction(*call);
-          if (callee && !callee->isDeclaration() && !program.active.contains(callee)) {
+          if (callee && !callee->isDeclaration()) {
             Env seed;
             for (const GlobalVariable *g : globals)
               seed.insert_or_assign(g, get(e, g));
@@ -411,9 +418,12 @@ private:
                 seed.insert_or_assign(&arg, actual ? get(e, actual)
                     : ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
               }
-            const Env &returned = program.analyse(*callee, std::move(seed)).returned;
-            if (program.recursive)
-              return false;
+            const FunctionState &summary = program.analyse(*callee, std::move(seed));
+            if (!summary.returns) {
+              reached = false;
+              break;
+            }
+            const Env &returned = summary.returned;
             for (const GlobalVariable *g : globals) {
               auto r = returned.find(g);
               e.insert_or_assign(g, r == returned.end()
@@ -427,8 +437,6 @@ private:
             }
             followed = true;
           } else {
-            if (callee && program.active.contains(callee))
-              program.recursive = true;
             bool builtin = callee && callee->isDeclaration() &&
                 (callee->getName().starts_with("__VERIFIER_nondet_") ||
                  callee->getName() == "__VERIFIER_assume" ||
@@ -493,13 +501,16 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     slot->thresholds = thresholds(f);
   }
   FunctionState &state = *slot;
-  if (state.ready && all_of(seed, [&](const auto &item) {
-        return state.input.find(item.first)->second.contains(item.second);
-      }))
+  bool covered = state.initialized && all_of(seed, [&](const auto &item) {
+    return state.input.find(item.first)->second.contains(item.second);
+  });
+  if (state.ready && covered)
     return state;
-  if (!state.ready) {
+  if (!state.initialized) {
+    state.initialized = true;
     state.input = std::move(seed);
-  } else {
+    changed = true;
+  } else if (!covered) {
     // Two joins keep nearby entry constants precise. Subsequent growth uses
     // the same finite threshold widening as headers, so inputs converge.
     bool widening = state.growths == 2;
@@ -508,13 +519,32 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     for (const auto &[v, r] : seed) {
       auto old = state.input.find(v);
       ConstantRange joined = old->second.unionWith(r);
-      old->second = widening ? widen(old->second, joined, state.thresholds) : joined;
+      ConstantRange next = widening ? widen(old->second, joined, state.thresholds) : joined;
+      changed |= next != old->second;
+      old->second = next;
     }
   }
+  if (active.contains(&f)) {
+    recursive = true;
+    return state;
+  }
+  state.ready = false;
   active.insert(&f);
   Intervals run(f, state.input, *this, state.thresholds);
   active.erase(&f);
-  state.returned = run.returns();
+  Env returned = run.returns();
+  if (recursive) {
+    // Summary ranges only ascend. Widening bounds recursive cycles even when
+    // calls inside a loop repeatedly grow a callee's input or return values.
+    for (auto &[v, r] : returned)
+      if (auto old = state.returned.find(v); old != state.returned.end())
+        r = widen(old->second, old->second.unionWith(r), state.thresholds);
+    if (!run.canReturn())
+      returned = state.returned;
+  }
+  changed |= state.returned != returned || (!state.returns && run.canReturn());
+  state.returned = std::move(returned);
+  state.returns |= run.canReturn();
   state.candidates = run.results();
   state.ready = true;
   return state;
@@ -531,11 +561,15 @@ std::vector<Candidate> intervalCandidates(const Function &f) {
     if (g->hasInitializer())
       if (auto *c = dyn_cast<ConstantInt>(g->getInitializer()))
         seed.try_emplace(g, ConstantRange(c->getValue()));
-  program.analyse(f, std::move(seed));
-  // An active recursive call leaves only partial summaries. None of their
-  // interval candidates are used; recurrence candidates remain independent.
-  if (program.recursive)
-    return {};
+  program.analyse(f, seed);
+  // Revisit callers after recursive summaries grow. Each round keeps joined
+  // inputs and widened returns, starting unseen recursive returns at bottom.
+  while (program.recursive && program.changed) {
+    program.changed = false;
+    for (auto &[g, state] : program.functions)
+      state->ready = false;
+    program.analyse(f, seed);
+  }
   std::vector<Candidate> out;
   // Module order, not the map's pointer order, keeps the output deterministic.
   for (const Function &g : *f.getParent())

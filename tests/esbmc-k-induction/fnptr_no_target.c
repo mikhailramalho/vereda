@@ -17,8 +17,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/fnptr_no_target
-// Needs: --max-inductive-step 5
 // RUN: --k-induction --max-inductive-step 5 --ub-pointer-check=false
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

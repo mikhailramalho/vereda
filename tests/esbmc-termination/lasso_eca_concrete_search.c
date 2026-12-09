@@ -900,7 +900,7 @@ int main()
 }
 
 // Imported from ESBMC regression/termination/lasso_eca_concrete_search
-// Needs: --termination --max-inductive-step 3
+// Needs: --termination
 // RUN: --ub-div-by-zero-check=false --k-step 2 --unlimited-k-steps --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
 // EXPECT: ^Recurrent set shows a non-terminating execution$
 // EXPECT: ^VERIFICATION FAILED$

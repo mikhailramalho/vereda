@@ -25,9 +25,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_5593_nondet_memory_heap
-// Needs: --max-inductive-step 3
 // RUN: --k-induction --max-inductive-step 3 --force-malloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: cannot generalise the memory __VERIFIER_nondet_memory havocs
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL
