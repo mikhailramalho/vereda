@@ -1,4 +1,5 @@
 #include "walker/ranking.h"
+#include "ir/callee.h"
 #include "analysis/loops.h"
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -34,7 +35,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
       return false;
     if (auto *call = dyn_cast<CallBase>(&inst)) {
-      Function *f = call->getCalledFunction();
+      Function *f = ir::calledFunction(*call);
       bool builtin = f && f->isDeclaration() && isa<CallInst>(call) &&
           !call->hasOperandBundles() && !f->isVarArg() &&
           call->getFunctionType() == f->getFunctionType() &&
