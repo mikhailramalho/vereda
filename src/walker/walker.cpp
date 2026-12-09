@@ -1844,6 +1844,34 @@ private:
 
   // Whether the walk can evaluate c at l's header (analysis/candidates.h).
   static bool evaluable(const analysis::Candidate &c, Loop *l, FunctionInfo &fi) {
+    if (c.predicate) {
+      if (c.header != l->getHeader() || !c.predicate->getType()->isIntegerTy(1))
+        return false;
+      SmallPtrSet<const Value *, 16> seen;
+      std::function<bool(const Value *)> valid = [&](const Value *v) {
+        if (!seen.insert(v).second)
+          return true;
+        if (isa<ConstantInt, Argument, GlobalVariable>(v))
+          return true;
+        auto *i = dyn_cast<Instruction>(v);
+        if (!i)
+          return false;
+        if (i->getParent() != c.header)
+          return fi.dt.dominates(i->getParent(), c.header);
+        if (isa<PHINode>(i))
+          return true;
+        if (auto *load = dyn_cast<LoadInst>(i)) {
+          if (load->isVolatile() || load->isAtomic())
+            return false;
+        } else if (!(isa<BinaryOperator, CastInst, ICmpInst, SelectInst>(i)))
+          return false;
+        for (const Value *op : i->operand_values())
+          if (!valid(op))
+            return false;
+        return true;
+      };
+      return valid(c.predicate);
+    }
     unsigned w = c.allowed.empty() ? 0 : c.allowed[0].getBitWidth();
     auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
     if (!w || c.terms.empty() || c.header != l->getHeader())
@@ -1873,6 +1901,35 @@ private:
 
   // Whether c holds at an arrival on its header.
   Term holds(const analysis::Candidate &c, Arrival &a) {
+    if (c.predicate) {
+      // Recompute the DAG from this arrival, including its phi values and
+      // memory. Bindings from a previous iteration must never be reused.
+      auto mark = enc.markBindings();
+      auto facts = enc.facts;
+      enc.facts = a.facts;
+      unsigned p = 0;
+      for (const PHINode &phi : c.header->phis())
+        enc.bind(&phi, a.phiValues[p++]);
+      SmallPtrSet<const Value *, 16> seen;
+      memory::State st = a.mem;
+      std::function<void(const Value *)> evaluate = [&](const Value *v) {
+        auto *i = dyn_cast<Instruction>(v);
+        if (!i || i->getParent() != c.header || isa<PHINode>(i) ||
+            !seen.insert(v).second)
+          return;
+        for (const Value *op : i->operand_values())
+          evaluate(op);
+        if (auto *load = dyn_cast<LoadInst>(i))
+          enc.bind(v, mem.load(st, enc.value(load->getPointerOperand()), load->getType()));
+        else
+          enc.encode(*const_cast<Instruction *>(i));
+      };
+      evaluate(c.predicate);
+      Term result = enc.value(c.predicate);
+      enc.restoreBindings(mark);
+      enc.facts = facts;
+      return result;
+    }
     Term sum;
     for (const auto &[v, coefficient] : c.terms) {
       Term x;

@@ -225,10 +225,31 @@ def compile_and_link(args, flags, inputs, tmp, run):
                    "--emit=" + ("llvm-ir" if args.keep_ir else "llvm-bc"), source, "-o", ir]
         else:
             compiled, mapping = physical_lines(source, tmp)
+            original, original_mapping = compiled, mapping[:]
+            if args.invariant_witness:
+                from witness_input import read_invariants, splice_invariants
+                command = ([args.clang] + CLANG_FLAGS + flags + ["-I" + d for d in args.I]
+                           + ["-D" + d for d in args.D])
+                claims = read_invariants(args.invariant_witness)
+                if args.witness_uninit_check:
+                    print("[INFO] Skipped witness invariants: uninitialized-read checking "
+                          "would observe injected reads")
+                    claims = []
+                compiled, extra = splice_invariants(compiled, claims,
+                                                    command, tmp, source)
+                mapping += extra
             cmd = ([args.clang] + CLANG_FLAGS + flags + mapping + ["-I" + d for d in args.I]
                    + ["-D" + d for d in args.D] + textual + [compiled, "-o", ir])
         if run(cmd) != 0:
-            return None
+            if source.endswith((".c", ".i")) and args.invariant_witness and compiled != original:
+                print("[INFO] Skipped witness invariants: clang rejected the instrumented source")
+                cmd = ([args.clang] + CLANG_FLAGS + flags + original_mapping
+                       + ["-I" + d for d in args.I] + ["-D" + d for d in args.D]
+                       + textual + [original, "-o", ir])
+                if run(cmd) != 0:
+                    return None
+            else:
+                return None
         irs.append(ir)
     if len(irs) == 1:
         return irs[0]
@@ -259,6 +280,8 @@ def main():
                         help="write the IR handed to the binary next to the input as <input>.ll")
     parser.add_argument("--property-file",
                         help="SV-COMP property file: unreach-call, no-overflow or termination")
+    parser.add_argument("--invariant-witness",
+                        help="YAML 2.0/2.1 loop invariant candidates (requires PyYAML)")
     # Parsed below, since argparse takes no --flag=false; listed for -h.
     for flag, check in SANITIZERS.items():
         parser.add_argument(flag, action="store_true",
@@ -388,6 +411,7 @@ def main():
     alignment = False
     pointer_check = True
     multi_property = False
+    args.witness_uninit_check = False
     for flag in forwarded:
         name = flag.partition("=")[0]
         if name == "--ub-div-by-zero-check":
@@ -402,6 +426,8 @@ def main():
             alignment = boolean(flag)
         if name == "--multi-property":
             multi_property = boolean(flag)
+        if name == "--ub-uninit-check":
+            args.witness_uninit_check = boolean(flag)
     if any(i.endswith((".c", ".i")) for i in inputs) and selected.property == "all":
         if count_zero:
             flags += ["-fsanitize=builtin", "-fno-sanitize-recover=builtin",

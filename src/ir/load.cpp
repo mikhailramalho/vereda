@@ -3661,6 +3661,35 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   stripUBAssumptions(*module);
   dropUnusedNondetLocals(nondetValues);
+  // Keep the claim after the last optimizing pass, then drop the marker
+  // call. Local SSA values cannot be metadata operands, so name them in
+  // their function's symbol table; constants can be stored directly. No
+  // pass runs between this record and analysis reading the candidates.
+  if (Function *marker = module->getFunction("__VERIFIER_loop_invariant"))
+    for (User *u : make_early_inc_range(marker->users())) {
+      auto *call = dyn_cast<CallInst>(u);
+      if (!call || call->getCalledFunction() != marker ||
+          !call->getType()->isVoidTy() || call->arg_size() != 1 ||
+          !call->getArgOperand(0)->getType()->isIntegerTy(1))
+        continue;
+      Value *value = call->getArgOperand(0);
+      Metadata *claim;
+      if (auto *constant = dyn_cast<Constant>(value))
+        claim = ConstantAsMetadata::get(constant);
+      else {
+        if (!value->hasName())
+          value->setName("vereda.invariant");
+        claim = MDString::get(ctx, value->getName());
+      }
+      Instruction *header = call->getParent()->getTerminator();
+      SmallVector<Metadata *, 4> claims;
+      if (MDNode *old = header->getMetadata("vereda.loop.invariants"))
+        for (const MDOperand &operand : old->operands())
+          claims.push_back(operand.get());
+      claims.push_back(claim);
+      header->setMetadata("vereda.loop.invariants", MDNode::get(ctx, claims));
+      call->eraseFromParent();
+    }
   return module;
 }
 
