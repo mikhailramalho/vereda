@@ -80,7 +80,5 @@ The sweep's two probes, whose formulas differ in one global and the
 numbering it shifts, solve in 3.3 s and 11.4 s at N = 200. That difference is
 not from this code and was not looked into.
 
-Follow-up issues: none filed. Candidates: the remaining linear scan per
-allocation under `reuseFreed` (one term per dead object, and `ensureLayout` on
-each); the threefold solve-time gap between the sweep's `reuse` and `reuse0`
-probes, whose formulas differ in one global.
+Follow-up issues: #1255 (the remaining linear scan per allocation), #1256 (the gap
+between the `reuse` and `reuse0` probes).
