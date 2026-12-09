@@ -21,6 +21,15 @@ VERDICTS = {
 }
 
 
+# The lines the binary prints when it proves the program, and the proof
+# column's value for each.
+PROOFS = {
+    "Proved by k-induction": "k-induction",
+    "Proved by base case (complete unwinding)": "complete unwinding",
+    "Memory safety follows from fixed stack or local global objects": "memory objects",
+}
+
+
 class Tool(benchexec.tools.template.BaseTool2):
     """Vereda: bounded model checking of C through LLVM IR.
     https://github.com/mikhailramalho/vereda"""
@@ -55,9 +64,16 @@ class Tool(benchexec.tools.template.BaseTool2):
         return result.RESULT_ERROR
 
     def get_value_from_output(self, output, identifier):
-        """The reason column (identifier "reason"): why there is no verdict,
+        """The proof column (identifier "proof"): what proved a TRUE answer.
+        The reason column (identifier "reason"): why there is no verdict,
         the text after VERIFICATION UNKNOWN, the last error line, or the
         first error clang gave compiling the task."""
+        if identifier == "proof":
+            for line in output:
+                for text, proof in PROOFS.items():
+                    if text in line:
+                        return proof
+            return None
         if identifier != "reason":
             return None
         for line in reversed(output):
