@@ -11,6 +11,37 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Bounded tables retain each entry's pointer instead of reading symbolic
+  // address bytes and subtracting a symbolic object's base (#1220).
+  for (unsigned bits : {32u, 64u})
+    for (unsigned count : {16u, 32u, 64u, 128u}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::LLVMContext ctx;
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl);
+      auto st = mem.initial();
+      auto *ptr = llvm::PointerType::get(ctx, 0);
+      Term table = mem.allocate(t.bv(count * bits / 8, bits), bits / 8, t.boolean(true));
+      std::vector<Term> entries;
+      for (unsigned i = 0; i < count; ++i) {
+        Term entry = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
+        if (i == 0)
+          entry = mem.null();
+        else if (i == 1)
+          entry = mem.advance(entry, t.bv(4, bits)); // one past, still its own object
+        entries.push_back(entry);
+        mem.store(st, mem.advance(table, t.bv(i * bits / 8, bits)), entry, ptr);
+      }
+      Term index = t.bvand(t.symbol("index", (*solver)->mkBVSort(bits)), t.bv(count - 1, bits));
+      Term off = t.mul(index, t.bv(bits / 8, bits));
+      Term expected = entries.back();
+      for (unsigned i = count - 1; i > 0; --i)
+        expected = t.ite(t.eq(off, t.bv((i - 1) * bits / 8, bits)), entries[i - 1], expected);
+      Term loaded = mem.load(st, mem.advance(table, off), ptr);
+      assert(loaded == expected);
+    }
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
     assert(solver);

@@ -1,0 +1,18 @@
+// RUN: -m32 --k-induction --max-k-step 8 --no-summarize-array-loops
+// RUN: -m64 --k-induction --max-k-step 8 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION FAILED$
+extern void __VERIFIER_error(void);
+extern unsigned __VERIFIER_nondet_uint(void);
+unsigned value;
+int main(void) {
+  unsigned outer = 0;
+  while (__VERIFIER_nondet_uint() && outer < 5) {
+    unsigned n = outer;
+    for (unsigned j = 0; j < n; j += __VERIFIER_nondet_uint() ? 1 : 2) {
+      value += 2;
+      if (j == 3) __VERIFIER_error();
+    }
+    if (value % 2 != 0) __VERIFIER_error();
+    outer = (outer + __VERIFIER_nondet_uint()) % 5;
+  }
+}

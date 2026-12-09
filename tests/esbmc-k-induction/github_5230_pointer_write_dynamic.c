@@ -20,9 +20,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_5230_pointer_write_dynamic
-// Needs: --max-inductive-step 3
 // RUN: --k-induction --max-inductive-step 3 --force-malloc-success
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: cannot havoc what a loop writes through a pointer
-// Vereda: verdict none
+// Vereda: verdict SUCCESSFUL

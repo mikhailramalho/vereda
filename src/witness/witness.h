@@ -56,11 +56,16 @@ llvm::Error violationWitness(
     unsigned violated, const WitnessModuleInfo &info, llvm::StringRef entry,
     llvm::function_ref<void(llvm::function_ref<void(llvm::raw_ostream &)>)> emit);
 
+struct LoopInvariant {
+  ir::SourceLoc location;
+  std::string expression;
+};
+
 // A correctness witness for unreach-call from entry, YAML format 2.0: an
-// invariant_set with no invariants, which the format allows and which leaves
-// the proof to the validator. An error says why there is none: no input
+// invariant_set of proved source invariants. An error says why there is none: no input
 // file can be read for its hashes.
 llvm::Error correctnessWitness(const WitnessModuleInfo &info, llvm::StringRef entry,
-                               llvm::raw_ostream &os);
+                               llvm::raw_ostream &os,
+                               llvm::ArrayRef<LoopInvariant> invariants = {});
 
 } // namespace vereda::witness

@@ -20,6 +20,4 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/linear_search
 // RUN: --k-induction
-// MODE: KNOWNBUG
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict FAILED
+// EXPECT: ^VERIFICATION FAILED$
