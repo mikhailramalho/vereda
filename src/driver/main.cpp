@@ -1301,6 +1301,7 @@ static int run(int argc, char **argv) {
     stepHeaders.push_back(nullptr);
   std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   bool stepUnavailable = false;
+  bool additionalRecurrences = false;
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(*fn);
@@ -1323,42 +1324,65 @@ static int run(int argc, char **argv) {
     // check. A changed candidate list is shared with every step and restarts
     // the round. Lazy producers visit each header once; other changes drop a
     // candidate. Rejection history survives these restarts.
-    bool stepsHold = kInduction && k <= maxInductiveStep;
-    if (kInduction && !stepsHold)
-      for (auto &step : retainedSteps)
-        step.reset();
-    for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
-      auto before = stepCandidates[j].list;
-      auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
-                                 stepHeaders[j], j);
-      if (!holds) {
-        errs() << "vereda: " << toString(holds.takeError()) << "\n";
-        return finish(ErrorExit);
-      }
-      stepsHold = *holds;
-      auto sameCandidate = [](const auto &left, const auto &right) {
-        return left.header == right.header && left.terms == right.terms && left.allowed == right.allowed;
-      };
-      if (!std::equal(before.begin(), before.end(), stepCandidates[j].list.begin(),
-                      stepCandidates[j].list.end(), sameCandidate)) {
-        for (size_t i = 0; i < stepHeaders.size(); ++i)
-          if (i != j) {
-            stepCandidates[i].list = stepCandidates[j].list;
-            stepCandidates[i].checks.clear();
-            // Preserve local rejection history across another loop's update.
-            // Enclosing proposals are shared, so their history is shared too.
-            for (const BasicBlock *generated : stepCandidates[j].relationalOuterHeaders) {
-              if (!is_contained(stepCandidates[i].relationalHeaders, generated))
-                stepCandidates[i].relationalHeaders.push_back(generated);
-              if (!is_contained(stepCandidates[i].relationalOuterHeaders, generated))
-                stepCandidates[i].relationalOuterHeaders.push_back(generated);
+    bool stepsHold, retry;
+    do {
+      retry = false;
+      stepsHold = kInduction && k <= maxInductiveStep;
+      if (kInduction && !stepsHold)
+        for (auto &step : retainedSteps)
+          step.reset();
+      for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
+        auto before = stepCandidates[j].list;
+        auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
+                                   stepHeaders[j], j);
+        if (!holds) {
+          errs() << "vereda: " << toString(holds.takeError()) << "\n";
+          return finish(ErrorExit);
+        }
+        stepsHold = *holds;
+        auto sameCandidate = [](const auto &left, const auto &right) {
+          return left.header == right.header && left.terms == right.terms && left.allowed == right.allowed;
+        };
+        if (!std::equal(before.begin(), before.end(), stepCandidates[j].list.begin(),
+                        stepCandidates[j].list.end(), sameCandidate)) {
+          for (size_t i = 0; i < stepHeaders.size(); ++i)
+            if (i != j) {
+              stepCandidates[i].list = stepCandidates[j].list;
+              stepCandidates[i].checks.clear();
+              // Preserve local rejection history across another loop's update.
+              // Enclosing proposals are shared, so their history is shared too.
+              for (const BasicBlock *generated : stepCandidates[j].relationalOuterHeaders) {
+                if (!is_contained(stepCandidates[i].relationalHeaders, generated))
+                  stepCandidates[i].relationalHeaders.push_back(generated);
+                if (!is_contained(stepCandidates[i].relationalOuterHeaders, generated))
+                  stepCandidates[i].relationalOuterHeaders.push_back(generated);
+              }
+              retainedSteps[i].reset();
             }
-            retainedSteps[i].reset();
-          }
-        stepsHold = kInduction;
-        j = SIZE_MAX; // the loop's increment makes it 0
+          stepsHold = kInduction;
+          j = SIZE_MAX; // the loop's increment makes it 0
+        }
       }
-    }
+      if (!stepsHold && kInduction && k <= maxInductiveStep && !stepUnavailable &&
+          !additionalRecurrences &&
+          (property == Property::All || property == Property::UnreachCall ||
+           property == Property::NoOverflow)) {
+        additionalRecurrences = true;
+        auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        for (const auto &c : extra)
+          info() << "Loop invariant candidate " << c.describe() << "\n";
+        if (!extra.empty()) {
+          // A fresh walk checks the added claims before assuming any of them.
+          for (size_t j = 0; j < stepHeaders.size(); ++j) {
+            auto &list = stepCandidates[j].list;
+            list.insert(list.end(), extra.begin(), extra.end());
+            stepCandidates[j].checks.clear();
+            retainedSteps[j].reset();
+          }
+          retry = true;
+        }
+      }
+    } while (retry);
     if (stepsHold) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       std::vector<vereda::witness::LoopInvariant> invariants;

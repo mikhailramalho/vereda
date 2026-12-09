@@ -296,8 +296,9 @@ std::vector<Candidate> relationalCandidates(const BasicBlock &selected) {
   return out;
 }
 
-std::vector<Candidate> reachableCandidates(Function &entry) {
-  std::vector<Candidate> out = intervalCandidates(entry);
+std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences) {
+  std::vector<Candidate> out =
+      additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry);
   // A counting loop's phi reaches the object's size on its last test, so the
   // size bound would be wrong there and cost a restart; the intervals bound
   // such a phi already. Only a phi they leave unbounded gets a size bound.
@@ -311,15 +312,18 @@ std::vector<Candidate> reachableCandidates(Function &entry) {
     Function *f = work.pop_back_val();
     if (f->isDeclaration() || !seen.insert(f).second)
       continue;
-    for (auto &c : differenceCandidates(*f))
-      out.push_back(std::move(c));
-    for (auto &c : pathEqualityCandidates(*f))
-      out.push_back(std::move(c));
-    for (auto &c : recurrenceCandidates(*f))
-      out.push_back(std::move(c));
-    for (auto &c : sizeCandidates(*f))
-      if (!bounded.contains(c.terms.front().first))
+    if (!additionalRecurrences) {
+      for (auto &c : differenceCandidates(*f))
         out.push_back(std::move(c));
+      for (auto &c : pathEqualityCandidates(*f))
+        out.push_back(std::move(c));
+    }
+    for (auto &c : recurrenceCandidates(*f, additionalRecurrences))
+      out.push_back(std::move(c));
+    if (!additionalRecurrences)
+      for (auto &c : sizeCandidates(*f))
+        if (!bounded.contains(c.terms.front().first))
+          out.push_back(std::move(c));
     for (Instruction &i : instructions(f))
       if (auto *call = dyn_cast<CallBase>(&i))
         if (Function *callee = ir::calledFunction(*call))
