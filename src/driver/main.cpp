@@ -1185,12 +1185,14 @@ static int run(int argc, char **argv) {
     if (stepsHold) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       std::vector<vereda::witness::LoopInvariant> invariants;
-      if (witnessInfo && property == Property::UnreachCall) {
+      // Without a retained base walk (as with --k-step above 1) there is no
+      // reachability evidence, and the witness stays empty.
+      if (witnessInfo && property == Property::UnreachCall && retained) {
         // Each candidate needs both discharged step obligations and a feasible
         // visit in the reachable base walk. Later sequential steps can reach
         // a header that the bounded base case has not yet reached.
+        auto &state = *retained;
         for (auto &cs : stepCandidates) {
-          auto &state = *retained;
           for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n) {
             const auto &e = cs.evidence[n];
             if (!e.entryChecked || !e.stepChecked)
