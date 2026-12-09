@@ -2731,20 +2731,22 @@ Term Memory::load(State &st, Term p, Type *ty) {
         encode::Terms::Known bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
         if (std::optional<encode::Terms::Range> r = t.range(off, bounds)) {
           constexpr uint64_t MaxFoldDomain = 16;
-          // Larger uniform domains need no choice tree; bound their byte lookups.
+          // Bound both uniform scans and pointer choice trees by the bytes read.
           constexpr uint64_t MaxFoldBytes = MinSeparate;
-          constexpr uint64_t MaxPtrChoices = 8;
+          constexpr unsigned InlinePtrChoices = 8;
           uint64_t count = r->lo == r->hi ? 1 : (r->hi - r->lo) / r->stride + 1;
           if (count >= 1 && (count <= MaxFoldDomain || count <= MaxFoldBytes / n)) {
-            bool needChoices = ty->isPointerTy() && count <= MaxPtrChoices;
+            // Reconstruct pointers before joining the entries. Joining address
+            // bytes first leaves a symbolic base subtraction in every load.
+            bool needChoices = ty->isPointerTy();
             auto concatBytes = [&](const SmallVectorImpl<Term> &bs) {
               Term bits = bs[0];
               for (unsigned b = 1; b < n; ++b)
                 bits = t.concat(bs[b], bits);
               return bits;
             };
-            SmallVector<State::Cell, MaxPtrChoices> choiceCells;
-            SmallVector<SmallVector<Term, 8>, MaxPtrChoices> choiceBytes;
+            SmallVector<State::Cell, InlinePtrChoices> choiceCells;
+            SmallVector<SmallVector<Term, 8>, InlinePtrChoices> choiceBytes;
             if (needChoices) {
               choiceCells.reserve(count);
               choiceBytes.reserve(count);
@@ -2806,7 +2808,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
                   return finishLoad(first0, bits0);
                 }
               } else {
-                SmallVector<Term, MaxPtrChoices> choiceBits;
+                SmallVector<Term, InlinePtrChoices> choiceBits;
                 choiceBits.reserve(count);
                 bits0 = concatBytes(choiceBytes[0]);
                 choiceBits.push_back(bits0);
@@ -3956,7 +3958,7 @@ void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound) {
     return State::Cell{t.select(bytes, d), t.bv(IntProvenance, ObjBits)};
   };
   const char *why = nullptr;
-  if ((!bound || *bound >= MinSeparate) && !(why = writeRange(st, p, len, "havoc", value, {})))
+  if ((!bound || *bound >= MinSeparate) && !(why = writeRange(st, p, len, "havoc", value, {}, true)))
     return;
   if (!bound || *bound > MaxBytes)
     throw Unsupported(std::string("nondet contents of a symbolic size ") + why);
@@ -4005,15 +4007,24 @@ void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_
 
 const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
                                const std::function<State::Cell(const Term &, bool)> &value,
-                               llvm::ArrayRef<ProvEdge> from) {
+                               llvm::ArrayRef<ProvEdge> from, bool elements) {
   std::vector<uint64_t> objs = candidates(dst);
   if (objs.empty())
     return "through a pointer into no known object";
-  if (any_of(objs, [&](uint64_t o) { return fieldStorage.count(o) || shifts.count(o); }))
-    return "into an object of elements or fields";
+  if (any_of(objs, [&](uint64_t o) { return fieldStorage.count(o); }))
+    return "into an object of fields";
+  Term dObj = object(dst), dOff = offset(dst), intProv = t.bv(IntProvenance, ObjBits);
+  // An element is replaced only when every byte of it is in the range.
+  // Validate all destinations before flushing or changing any of them.
+  for (uint64_t o : objs) {
+    unsigned shift = shifts.lookup(o);
+    if (shift && (!elements || !owned.count(o) || !st.separate.find({o, 0}) || !from.empty() ||
+                  !t.isTrue(t.eq(t.extract(dOff, shift - 1, 0), t.bv(0, shift))) ||
+                  !t.isTrue(t.eq(t.extract(len, shift - 1, 0), t.bv(0, shift)))))
+      return "into an unaligned or mixed-size object of elements";
+  }
   for (uint64_t o : objs)
     flush(st, o);
-  Term dObj = object(dst), dOff = offset(dst), intProv = t.bv(IntProvenance, ObjBits);
   // below with byte d of the range replaced by value(d): below holds the
   // bytes of object o, indexed by offset if own() gave o its arrays, or
   // (no o) the shared arrays. Each wrap names its lambdas apart: one name
@@ -4021,12 +4032,14 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
   auto wrap = [&](const State::Cell &below, std::optional<uint64_t> o) {
     std::string id = std::to_string(fresh++);
     bool byOffset = o && owned.count(*o);
-    SMTSortRef index = byOffset ? s.mkBVSort(ptrBits) : pointerSort();
+    unsigned shift = byOffset ? shifts.lookup(*o) : 0;
+    SMTSortRef index = byOffset ? s.mkBVSort(ptrBits - shift) : pointerSort();
     auto inRange = [=, this](const Term &j) -> std::pair<Term, Term> {
       Term in = t.eq(byOffset ? t.bv(*o, ObjBits) : object(j), dObj);
       if (t.isFalse(in))
         return {in, {}};
-      Term d = t.sub(byOffset ? j : offset(j), dOff);
+      Term off = !byOffset ? offset(j) : shift ? t.concat(j, t.bv(0, shift)) : j;
+      Term d = t.sub(off, dOff);
       return {t.land(in, t.ult(d, len)), d};
     };
     auto misses = [=, this](const Term &j) { return t.isFalse(inRange(j).first); };
@@ -4037,13 +4050,21 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
         if (t.isFalse(in))
           return old;
         State::Cell c = value(d, prov);
+        if (!prov)
+          for (unsigned b = 1; b < (1u << shift); ++b)
+            c.data = t.concat(value(t.add(d, t.bv(b, ptrBits)), false).data, c.data);
         return t.ite(in, prov ? c.prov : c.data, old);
       };
     };
-    State::Cell after{t.lambda(s.mkArraySort(index, s.mkBVSort(8)), name + ("#" + id),
-                               def(false), below.data, misses),
-                      below.prov};
-    if (!from.empty() || t.filledWith(below.prov) != intProv) {
+    // Aligned integer havoc needs only to preserve elements outside the
+    // range. The array itself supplies independent values inside it.
+    Term data = elements && shift
+        ? t.havoc(s.mkArraySort(index, s.mkBVSort(8u << shift)), name + ("#" + id),
+                  below.data, [=](const Term &j) { return inRange(j).first; })
+        : t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)), name + ("#" + id),
+                   def(false), below.data, misses);
+    State::Cell after{data, below.prov};
+    if (!shift && (!from.empty() || t.filledWith(below.prov) != intProv)) {
       after.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)),
                             name + ("_provenance#" + id), def(true), below.prov, misses);
       // The shared arrays' pointers go to the objects of their indices,

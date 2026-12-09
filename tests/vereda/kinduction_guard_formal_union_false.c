@@ -1,0 +1,14 @@
+// RUN: --k-induction --max-k-step 8 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT-NOT: VERIFICATION SUCCESSFUL
+// A destination must survive lifting through more than one callee formal.
+extern void __VERIFIER_error(void);
+static volatile unsigned value;
+static void advance(volatile unsigned *p) { ++*p; }
+static void relay(volatile unsigned *p) { advance(p); }
+int main(void) {
+  for (unsigned i = 0; i < 100; ++i) {
+    relay(&value);
+    if (value == 6) __VERIFIER_error();
+  }
+}

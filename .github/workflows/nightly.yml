@@ -1,15 +1,13 @@
-# Starts a full BenchExec run on main, every SV-COMP C category, every
-# night at 00:00 UTC-3 (03:00 UTC) when main's head has no BenchExec run
-# yet, so each morning has a baseline to compare pull requests against
-# (benchexec.yml's compare input).
+# Starts a full BenchExec run on main, every SV-COMP C category, when
+# main's head has no BenchExec run yet, as a baseline to compare pull
+# requests against (benchexec.yml's compare input). Started by hand:
+# GitHub ran the schedule it had up to 17 hours late.
 # The run compares itself with the last finished run on main that has
 # results, listing the tasks gained and lost since. A GITHUB_TOKEN may start
 # a workflow_dispatch run, unlike other events.
 name: Nightly BenchExec
 
 on:
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
 
 permissions:

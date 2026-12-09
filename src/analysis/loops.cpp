@@ -1,4 +1,5 @@
 #include "analysis/loops.h"
+#include "ir/callee.h"
 #include "util/assert.h"
 
 #include <llvm/Analysis/CFG.h>
@@ -68,7 +69,7 @@ static bool floating(const Instruction &inst) {
 // mismatched type, which only the cast hides.
 static const Function *callee(const Instruction *inst) {
   auto *c = dyn_cast_or_null<CallBase>(inst);
-  return c ? dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts()) : nullptr;
+  return c ? ir::calledFunction(*c) : nullptr;
 }
 
 static bool isErrorCall(const Instruction *inst) {

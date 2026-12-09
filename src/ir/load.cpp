@@ -1,4 +1,5 @@
 #include "ir/load.h"
+#include "ir/callee.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
@@ -223,7 +224,7 @@ static void checkDereferences(Module &m) {
       // a program compiled so call them: bodyless or a model, without debug
       // info. A program's own memcpy is walked as written.
       auto *c = dyn_cast<CallInst>(&i);
-      Function *callee = c ? c->getCalledFunction() : nullptr;
+      Function *callee = c ? calledFunction(*c) : nullptr;
       if (!callee || (!callee->isDeclaration() && callee->getSubprogram()) || c->arg_size() != 3 ||
           !c->getArgOperand(2)->getType()->isIntegerTy())
         continue;
@@ -649,7 +650,7 @@ static bool hasUbsanFloatCastGuard(const CastInst &cast, const APFloat &loVal,
   bool callsHandler = false;
   for (const Instruction &i : *br->getSuccessor(1))
     if (auto *call = dyn_cast<CallBase>(&i))
-      if (const Function *f = call->getCalledFunction())
+      if (const Function *f = calledFunction(*call))
         if (f->getName() == "__ubsan_handle_float_cast_overflow_abort") {
           callsHandler = true;
           break;
@@ -880,7 +881,7 @@ static void dropSanitizerChecks(Module &m, const std::set<std::string> &off) {
   for (Function &f : m)
     for (Instruction &i : instructions(f)) {
       auto *c = dyn_cast<CallBase>(&i);
-      Function *callee = c ? c->getCalledFunction() : nullptr;
+      Function *callee = c ? calledFunction(*c) : nullptr;
       if (!callee || callee->getName() != "llvm.ubsantrap")
         continue;
       for (BasicBlock *pred : predecessors(c->getParent())) {
@@ -921,7 +922,7 @@ static void recordSanitizers(Module &m) {
   for (Function &f : m)
     for (Instruction &i : instructions(f)) {
       auto *c = dyn_cast<CallBase>(&i);
-      Function *callee = c ? c->getCalledFunction() : nullptr;
+      Function *callee = c ? calledFunction(*c) : nullptr;
       if (!callee || callee->getName() != "llvm.ubsantrap")
         continue;
       for (BasicBlock *pred : predecessors(c->getParent())) {
@@ -947,11 +948,11 @@ static void nameSanitizerChecks(Module &m) {
   for (Function &f : m)
     for (Instruction &i : instructions(f))
       if (auto *c = dyn_cast<CallBase>(&i))
-        if (Function *callee = c->getCalledFunction())
+        if (Function *callee = calledFunction(*c))
           if (isSanitizerTrap(callee->getName()))
             calls.push_back(c);
   for (CallBase *c : calls) {
-    StringRef callee = c->getCalledFunction()->getName();
+    StringRef callee = calledFunction(*c)->getName();
     auto *code = callee == "llvm.ubsantrap" ? cast<ConstantInt>(c->getArgOperand(0)) : nullptr;
     if (code && code->equalsInt(13) && guardsAbs(*c)) { // NegateOverflow
       nameCheck(*c, "arithmetic overflow on abs");
@@ -1117,7 +1118,7 @@ static Function *keepSanitizerContinuations(Module &m) {
   for (Function &f : m)
     for (Instruction &i : instructions(f))
       if (auto *c = dyn_cast<CallBase>(&i))
-        if (Function *callee = c->getCalledFunction())
+        if (Function *callee = calledFunction(*c))
           if (isSanitizerTrap(callee->getName()))
             traps.insert(c->getParent());
   // nameSanitizerChecks splits a signed shl's trap into a branch between two.
@@ -1190,7 +1191,7 @@ static bool guardsMemoryOperation(const CallInst &handler) {
       auto *c = dyn_cast<CallBase>(&i);
       if (!c)
         continue;
-      const Function *f = c->getCalledFunction();
+      const Function *f = calledFunction(*c);
       if (f && f->getName() == "__ubsan_handle_nonnull_arg")
         continue;
       const DILocation *at = handler.getDebugLoc().get(),
@@ -1214,7 +1215,7 @@ static bool guardsMemoryOperation(const CallInst &handler) {
     }
     if (callFound)
       continue;
-    if (!isa<BranchInst>(bb->getTerminator()))
+    if (!isa<UncondBrInst, CondBrInst>(bb->getTerminator()))
       return false;
     for (const BasicBlock *next : successors(bb))
       todo.push_back(next);
@@ -1230,7 +1231,7 @@ static void checkNonnullArguments(Module &m, bool enabled) {
   for (Function &f : m)
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *c = dyn_cast<CallInst>(&i);
-      Function *callee = c ? c->getCalledFunction() : nullptr;
+      Function *callee = c ? calledFunction(*c) : nullptr;
       if (!c)
         continue;
       if (callee && callee->getName() == "__ubsan_handle_nonnull_arg") {
@@ -1481,6 +1482,41 @@ static std::pair<CallInst *, Value *> callAs(IRBuilder<> &b, CallInst &c, Functi
   return {direct, convert(b, direct, c.getType(), dl)};
 }
 
+// InstCombine supplies zero for a missing actual when it adapts a direct
+// call's signature. Hide that target until the pass finishes so the walker
+// can bind the absent formal to a fresh value instead.
+static SmallVector<Function *, 2> keepMissingArguments(Module &m) {
+  DenseMap<Type *, Function *> keepers;
+  SmallVector<Function *, 2> saved;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      auto *call = dyn_cast<CallBase>(&i);
+      Function *callee = call ? calledFunction(*call) : nullptr;
+      if (!callee || callee->isDeclaration() || call->arg_size() >= callee->arg_size())
+        continue;
+      Value *target = call->getCalledOperand();
+      Function *&keep = keepers[target->getType()];
+      if (!keep) {
+        keep = Function::Create(FunctionType::get(target->getType(), {target->getType()}, false),
+                                GlobalValue::ExternalLinkage, "__vereda_keep_missing_arguments", m);
+        saved.push_back(keep);
+      }
+      call->setCalledOperand(IRBuilder<>(call).CreateCall(keep, {target}));
+    }
+  return saved;
+}
+
+static void restoreMissingArguments(ArrayRef<Function *> saved) {
+  for (Function *keep : saved) {
+    for (User *u : make_early_inc_range(keep->users())) {
+      auto *call = cast<CallInst>(u);
+      call->replaceAllUsesWith(call->getArgOperand(0));
+      call->eraseFromParent();
+    }
+    keep->eraseFromParent();
+  }
+}
+
 // Indirect calls become direct ones, as CBMC's remove_function_pointers
 // pass: p(args) becomes a chain of p == @f tests, one per address-taken
 // function the call may run (see compatible), each calling f directly, and a
@@ -1517,7 +1553,7 @@ static void lowerCalls(Module &m, bool checkTargets) {
                });
   for (CallInst *c : calls) {
     IRBuilder<> b(c);
-    if (auto *f = dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts())) {
+    if (auto *f = calledFunction(*c)) {
       if (f->isDeclaration() || !compatible(*c, *f, dl))
         continue; // bodyless ones go by name; the walker rejects the others
       Value *r = callAs(b, *c, *f, dl).second;
@@ -2358,7 +2394,7 @@ static bool recurrentRegisterInput(Function &f) {
       break;
     case Instruction::Call: {
       auto &c = cast<CallInst>(inst);
-      Function *callee = c.getCalledFunction();
+      Function *callee = calledFunction(c);
       if (!callee || !callee->isDeclaration() || c.hasOperandBundles())
         return false;
       if (c.isLifetimeStartOrEnd()) {
@@ -2504,7 +2540,7 @@ static void dropUnusedNondetLocals(ArrayRef<WeakVH> generated) {
     if (!call || !call->getType()->isIntegerTy() || !call->use_empty() ||
         call->getDebugLoc() || call->hasOperandBundles())
       continue;
-    Function *callee = call->getCalledFunction();
+    Function *callee = calledFunction(*call);
     if (!callee || !callee->getName().starts_with("__VERIFIER_nondet_uninitialised.") ||
         !callee->isDeclaration() || callee->isVarArg() ||
         !callee->arg_empty() || callee->getFunctionType() != call->getFunctionType() ||
@@ -2552,7 +2588,7 @@ static void lowerLongjmp(Module &m, bool checkTargets) {
   lowerCalls(m, checkTargets); // a longjmp through a pointer becomes a direct call
   auto callee = [](Instruction &inst) -> Function * {
     auto *c = dyn_cast<CallInst>(&inst);
-    return c ? dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts()) : nullptr;
+    return c ? calledFunction(*c) : nullptr;
   };
   // The setjmps and longjmps this pass can lower; any other is left to the
   // walker, which refuses it when reached.
@@ -2844,7 +2880,7 @@ static SmallVector<GlobalVariable *, 4> unconstantWritten(Module &m) {
       } else if (auto *mi = dyn_cast<MemIntrinsic>(&i)) {
         mark(mi->getRawDest());
       } else if (auto *cb = dyn_cast<CallBase>(&i)) {
-        int dst = libCallWriteArg(cb->getCalledFunction());
+        int dst = libCallWriteArg(calledFunction(*cb));
         if (dst >= 0 && static_cast<unsigned>(dst) < cb->arg_size() &&
             cb->getArgOperand(dst)->getType()->isPointerTy())
           mark(cb->getArgOperand(dst));
@@ -2872,7 +2908,7 @@ static void keepModelledCalls(Module &m, const StringSet<> &models) {
     f.removeFnAttrs(fn);
     f.removeRetAttrs(ret);
     for (User *u : f.users())
-      if (auto *c = dyn_cast<CallBase>(u); c && c->getCalledFunction() == &f) {
+      if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f) {
         c->removeFnAttrs(fn);
         c->removeRetAttrs(ret);
       }
@@ -2916,7 +2952,7 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
       continue;
     for (User *u : f.users()) {
       auto *c = dyn_cast<CallBase>(u);
-      if (!c || c->getCalledFunction() != &f)
+      if (!c || calledFunction(*c) != &f)
         continue;
       for (Use &arg : c->args())
         if (arg->getType()->isPointerTy() && maybeNull(arg)) {
@@ -2978,7 +3014,7 @@ static void keepAddressCompares(Module &m, bool keep) {
     Type *ty = pi->getType();
     FunctionCallee k = m.getOrInsertFunction(
         ("__vereda_keep_address." + Twine(ty->getIntegerBitWidth())).str(), ty, ty);
-    auto *c = CallInst::Create(k, {pi}, "", pi->getNextNode());
+    auto *c = CallInst::Create(k, {pi}, "", std::next(pi->getIterator()));
     pi->replaceUsesWithIf(c, [c](Use &u) { return u.getUser() != c; });
   }
   if (!kept.empty())
@@ -3115,7 +3151,7 @@ static void runAtexitHandlers(Module &m, StringRef entry) {
   for (Function &g : m)
     for (Instruction &i : instructions(g)) {
       auto *c = dyn_cast<CallInst>(&i);
-      Function *callee = c ? c->getCalledFunction() : nullptr;
+      Function *callee = c ? calledFunction(*c) : nullptr;
       if ((callee && callee->isDeclaration() && callee->getName() == "exit") ||
           (&g == f && isa<ReturnInst>(i)))
         at.push_back(&i);
@@ -3570,6 +3606,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
   lowerCalls(*module, derefCheck); // before InstCombine, which folds tests of constants
+  auto missingArguments = keepMissingArguments(*module);
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
   lowerInlineAsm(*module);
@@ -3585,6 +3622,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
   if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)"))
     return std::move(e);
+  restoreMissingArguments(missingArguments);
   // Each combining pass can infer poison-generating flags again. Do not let
   // the next pass use them to discard behaviour the walker must check.
   stripUBAssumptions(*module);

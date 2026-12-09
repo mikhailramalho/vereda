@@ -22,9 +22,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction/github_5224_pointer_write
-// Needs: --max-inductive-step 3
 // RUN: --k-induction --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: Checking inductive step
-// Vereda: verdict none
+// Vereda: verdict FAILED

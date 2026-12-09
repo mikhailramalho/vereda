@@ -1,6 +1,7 @@
 // Stage analysis: exhaustive concrete reachability for finite-input reactive
 // loops.
 #include "analysis/explicit_state.h"
+#include "ir/callee.h"
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
@@ -211,7 +212,7 @@ class Search {
           }
           values[&i] = ConstantInt::get(i.getContext(), a);
         } else if (auto *call = dyn_cast<CallInst>(&i)) {
-          Function *callee = call->getCalledFunction();
+          Function *callee = ir::calledFunction(*call);
           if (!callee)
             throw NotConcrete{};
           auto name = callee->getName();
@@ -234,11 +235,16 @@ class Search {
             return {End::Stopped};
           } else {
             if (callee->isDeclaration() || callee->isVarArg() ||
-                callee->arg_size() != call->arg_size())
+                callee->arg_size() > call->arg_size() ||
+                callee->getReturnType() != call->getType())
               throw NotConcrete{};
             Values args;
-            for (auto &arg : callee->args())
-              args[&arg] = get(call->getArgOperand(arg.getArgNo()), values);
+            for (auto &arg : callee->args()) {
+              Value *actual = ir::calledArgument(*call, arg);
+              if (!actual)
+                throw NotConcrete{};
+              args[&arg] = get(actual, values);
+            }
             auto r = run(*callee, args, &callee->getEntryBlock(), nullptr);
             if (r.end != End::Returned)
               return r;
@@ -267,7 +273,7 @@ public:
     for (auto &bb : entry)
       for (auto &i : bb)
         if (auto *c = dyn_cast<CallInst>(&i))
-          if (auto *f = c->getCalledFunction();
+          if (auto *f = ir::calledFunction(*c);
               f && f->getName().starts_with("__VERIFIER_nondet_")) {
             if (input || !loop.contains(&bb) || !c->getType()->isIntegerTy() ||
                 c->arg_size() ||

@@ -1,4 +1,5 @@
 #include "analysis/termination.h"
+#include "ir/callee.h"
 #include "analysis/loops.h"
 #include "ir/debug.h"
 #include "ir/load.h"
@@ -86,7 +87,7 @@ static bool jumps(StringRef name) {
 
 // Only this verifier builtin has blocking, rather than C undefined, failure.
 static bool verifierAssume(const CallBase &call) {
-  const Function *callee = call.getCalledFunction();
+  const Function *callee = ir::calledFunction(call);
   return isa<CallInst>(call) && callee && callee->isDeclaration() &&
          callee->getName() == "__VERIFIER_assume" &&
          call.getType()->isVoidTy() && call.arg_size() == 1 &&
@@ -130,8 +131,9 @@ static unsigned paths(const BasicBlock &b, DenseMap<const BasicBlock *, unsigned
     auto *call = dyn_cast<CallInst>(&inst);
     if (!call)
       continue;
-    const Function *callee = call->getCalledFunction();
-    if (!callee || call->hasOperandBundles())
+    const Function *callee = ir::calledFunction(*call);
+    if (!callee || call->hasOperandBundles() ||
+        (!callee->isDeclaration() && call->getFunctionType() != callee->getFunctionType()))
       return memo[&b] = Unknown;
     StringRef name = callee->getName();
     if (callee->isDeclaration() && (is_contained({"abort", "exit", "_Exit"}, name) ||
@@ -239,7 +241,7 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin,
     }
     case Instruction::Call: {
       auto &call = cast<CallInst>(inst);
-      const Function *callee = call.getCalledFunction();
+      const Function *callee = ir::calledFunction(call);
       bool nondet = callee && callee->isDeclaration() &&
                     callee->getName().starts_with("__VERIFIER_nondet_") &&
                     call.arg_empty() && call.getType()->isIntegerTy() &&
@@ -298,8 +300,8 @@ static bool promoteProofCells(Function &f) {
         stores.push_back(store);
         continue;
       } else if (auto *call = dyn_cast<CallInst>(u);
-                 call && call->getCalledFunction() && call->getCalledFunction()->isDeclaration() &&
-                 call->getCalledFunction()->getName() == "__vereda_uninitialised" &&
+                 call && ir::calledFunction(*call) && ir::calledFunction(*call)->isDeclaration() &&
+                 ir::calledFunction(*call)->getName() == "__vereda_uninitialised" &&
                  call->getType()->isVoidTy() && call->arg_size() == 1 &&
                  call->getArgOperand(0) == a && !call->hasOperandBundles()) {
         inert.push_back(call); // The walker treats this preservation marker as a no-op.
@@ -414,7 +416,7 @@ static bool promoteLoopCells(Function &f, bool &copyValid) {
           p = store->getPointerOperand();
           t = store->getValueOperand()->getType();
         } else if (auto *call = dyn_cast<CallInst>(&inst)) {
-          Function *callee = call->getCalledFunction();
+          Function *callee = ir::calledFunction(*call);
           StringRef name = callee ? callee->getName() : StringRef();
           // These declarations cannot write the program's memory. In
           // particular, callsNothing is insufficient: it includes free.
@@ -496,7 +498,7 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
     inst.dropPoisonGeneratingFlags();
     if (auto *call = dyn_cast<CallBase>(&inst)) {
       call->setAttributes(AttributeList{});
-      if (Function *callee = call->getCalledFunction())
+      if (Function *callee = ir::calledFunction(*call))
         callee->setAttributes(callee->isIntrinsic()
                                  ? Intrinsic::getAttributes(f.getContext(), callee->getIntrinsicID(),
                                                             callee->getFunctionType())
@@ -530,7 +532,7 @@ static bool removeDescendingRecursion(Function &entry,
     for (Function *f : component)
       for (Instruction &inst : instructions(*f))
         if (auto *call = dyn_cast<CallInst>(&inst))
-          if (Function *g = call->getCalledFunction(); g && component.contains(g))
+          if (Function *g = ir::calledFunction(*call); g && component.contains(g))
             edges.push_back(call);
     if (edges.empty())
       continue;
@@ -550,7 +552,7 @@ static bool removeDescendingRecursion(Function &entry,
         Function *f = call->getFunction();
         Value *parent = f->getArg(index), *child = call->getArgOperand(index);
         if (child == parent) {
-          neutral[f].push_back(call->getCalledFunction());
+          neutral[f].push_back(ir::calledFunction(*call));
           continue;
         }
         auto *sub = dyn_cast<BinaryOperator>(child);
@@ -566,7 +568,7 @@ static bool removeDescendingRecursion(Function &entry,
         if (sub->getOpcode() == Instruction::Add)
           delta.negate();
         if (delta.isZero()) {
-          neutral[f].push_back(call->getCalledFunction());
+          neutral[f].push_back(ir::calledFunction(*call));
           continue;
         }
         DominatorTree dt(*f);
@@ -629,13 +631,14 @@ static bool removeDescendingRecursion(Function &entry,
 }
 
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
-  auto *callee = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+  auto *callee = ir::calledFunction(c);
   std::string at = " at " + ir::location(c).display();
   // ir lowers indirect calls to direct ones and the inline assembly it knows.
   if (!callee)
     return note(result.unseen, "indirect call or inline assembly" + at);
-  // The walker refuses both, so it cannot vouch for them either.
-  if (isa<InvokeInst>(c) || (!c.getCalledFunction() && !callee->isDeclaration()))
+  // This certificate needs an ordinary call with a matching signature.
+  // The walker also models absent formals, but this proof does not bind them.
+  if (isa<InvokeInst>(c) || (c.getFunctionType() != callee->getFunctionType() && !callee->isDeclaration()))
     return note(result.unseen, "invoke or call with a mismatched signature" + at);
   if (jumps(callee->getName()))
     return note(result.unseen, "non-local jump" + at);
@@ -700,7 +703,7 @@ static bool walksNarrowObject(Value *p, const Loop &l, ScalarEvolution &se) {
   // allocators, derive the extent from the standard's argument semantics
   // instead of treating such an annotation as an object-size upper bound.
   if (auto *allocation = dyn_cast<CallBase>(object)) {
-    Function *callee = allocation->getCalledFunction();
+    Function *callee = ir::calledFunction(*allocation);
     LibFunc function;
     if (!callee || !callee->isDeclaration() || !isa<CallInst>(allocation) ||
         allocation->hasOperandBundles() ||
@@ -973,7 +976,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
     for (Function *f : functions)
       for (Instruction &inst : instructions(*f))
         if (auto *call = dyn_cast<CallInst>(&inst))
-          if (Function *callee = call->getCalledFunction();
+          if (Function *callee = ir::calledFunction(*call);
               callee && !callee->isDeclaration() && totalIntegerSSA(*callee, origin) &&
               LoopInfo(DominatorTree(*callee)).empty())
             calls.push_back(call);
@@ -988,7 +991,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
   for (size_t i = 0; i < reached.size(); ++i)
     for (Instruction &inst : instructions(*reached[i]))
       if (auto *call = dyn_cast<CallInst>(&inst))
-        if (Function *callee = call->getCalledFunction();
+        if (Function *callee = ir::calledFunction(*call);
             callee && !callee->isDeclaration() && seen.insert(callee).second)
           reached.push_back(callee);
   bool trusted = any_of(reached, [&](Function *f) {
