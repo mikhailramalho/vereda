@@ -1399,14 +1399,18 @@ static int run(int argc, char **argv) {
         }
       }
     } while (retiredMore);
+    // No step checks a candidate at a retired loop's header, so none may
+    // stay there to be assumed: not those from before its retirement, nor
+    // ones a step or the extra recurrences propose later.
+    auto atRetired = [&](const auto &c) {
+      for (size_t j = 0; j < stepHeaders.size(); ++j)
+        if (retired[j] && c.header == stepHeaders[j])
+          return true;
+      return false;
+    };
     if (changed) {
       for (auto &cs : stepCandidates) {
-        llvm::erase_if(cs.list, [&](const auto &c) {
-          for (size_t j = 0; j < stepHeaders.size(); ++j)
-            if (retired[j] && c.header == stepHeaders[j])
-              return true;
-          return false;
-        });
+        llvm::erase_if(cs.list, atRetired);
         cs.checks.clear();
         cs.evidence.clear();
       }
@@ -1443,8 +1447,17 @@ static int run(int argc, char **argv) {
           errs() << "vereda: " << toString(holds.takeError()) << "\n";
           return finish(ErrorExit);
         }
-        solvedDepth[j] = depth;
-        stepHolds[j] = stepsHold = *holds;
+        // A step may have assumed what it proposed at a retired header: its
+        // result does not count, and it runs again without the claim.
+        size_t proposed = stepCandidates[j].list.size();
+        llvm::erase_if(stepCandidates[j].list, atRetired);
+        bool assumedRetired = stepCandidates[j].list.size() != proposed;
+        if (assumedRetired) {
+          stepCandidates[j].checks.clear();
+          retainedSteps[j].reset();
+        }
+        solvedDepth[j] = assumedRetired ? 0 : depth;
+        stepHolds[j] = stepsHold = *holds && !assumedRetired;
         auto sameCandidate = [](const auto &left, const auto &right) {
           return left.header == right.header && left.terms == right.terms && left.allowed == right.allowed;
         };
@@ -1475,6 +1488,7 @@ static int run(int argc, char **argv) {
            property == Property::NoOverflow)) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        llvm::erase_if(extra, atRetired);
         for (const auto &c : extra)
           info() << "Loop invariant candidate " << c.describe() << "\n";
         if (!extra.empty()) {
