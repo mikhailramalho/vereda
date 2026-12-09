@@ -3360,10 +3360,11 @@ private:
         hull->lo = std::min(hull->lo, range->lo);
         hull->hi = std::max(hull->hi, range->hi);
       }
+      // range() supports at most 64 bits. A full-width interval adds no
+      // fact, and no later arrival narrows it.
+      if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
+        return;
     }
-    // range() supports at most 64 bits. A full-width interval adds no fact.
-    if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
-      return;
     enc.learn(t.land(t.ule(t.bv(hull->lo, result.width()), result),
                      t.ule(result, t.bv(hull->hi, result.width()))), enc.facts);
   }
