@@ -1808,7 +1808,8 @@ private:
       }
       if (callee->isDeclaration()) {
         SmallVector<const Value *, 2> targets;
-        if (analysis::printfWrites(*c, targets))
+        SmallVector<const Value *, 2> strings;
+        if (analysis::printfWrites(*c, targets) || analysis::scanfWrites(*c, targets, strings))
           continue;
         if (inside)
           throw Unsupported("k-induction with an external call in the loop");
@@ -2545,11 +2546,13 @@ private:
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    // External havoc initializes bytes. A conditional printf may leave
+    // External havoc initializes bytes. Conditional formatted I/O may leave
     // them uninitialized, so it cannot supply the pre-state's init flags.
-    if (writes.printfEffects && opts.uninitCheck)
-      throw Unsupported("a loop transition with printf under --ub-uninit-check");
-    bool extended = writes.printfEffects || writes.usesMappedRoots || !writes.pointerRoots.empty();
+    if ((writes.printfEffects || writes.scanfEffects) && opts.uninitCheck)
+      throw Unsupported(writes.scanfEffects ? "a loop transition with scanf under --ub-uninit-check"
+                                           : "a loop transition with printf under --ub-uninit-check");
+    bool extended = writes.printfEffects || writes.scanfEffects || writes.usesMappedRoots ||
+                    !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -2792,7 +2795,7 @@ private:
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
     }
-    if (writes.printfEffects) {
+    if (writes.printfEffects || writes.scanfEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's
       // closure includes the pointers it can retain across later iterations,
       // just as in the actual bodyless-call summary. No stdout object is
