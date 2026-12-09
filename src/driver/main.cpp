@@ -3,6 +3,7 @@
 #include "analysis/explicit_state.h"
 #include "analysis/candidates.h"
 #include "analysis/source_invariant.h"
+#include "analysis/recurrences.h"
 #include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
@@ -434,8 +435,9 @@ struct BMCState {
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
-// step is walked again at the same bound without it, until none fails: each
-// round drops one, so the rounds are at most the candidates.
+// step is walked again at the same bound without it, until none fails.
+// During this invocation replacements and hypothesis refinements select each
+// inner header at most once. Other retries drop a candidate from a finite family.
 static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
                                     bool &unavailable, vereda::walker::Candidates &candidates,
                                     const BasicBlock *header = nullptr, size_t loop = 0) {
@@ -447,6 +449,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       property != Property::NoOverflow)
     return false;
   std::vector<const BasicBlock *> abstractInner;
+  std::vector<const BasicBlock *> candidateInner;
   try {
     for (;;) {
       if (!retained || !retained->resumable()) {
@@ -459,6 +462,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         }
         retained = std::make_unique<BMCState>(std::move(*created), fn,
                                             ubUninitCheck && property == Property::All);
+        candidates.checks.clear();
+        candidates.innerChecks.clear();
       }
       auto &state = *retained;
       state.terms.abstractDivisions();
@@ -481,6 +486,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.candidates = &candidates;
       opts.inductionHeader = header;
       opts.abstractInner = abstractInner;
+      opts.candidateInner = candidateInner;
       opts.innerCuts = &state.innerCuts;
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
@@ -522,8 +528,36 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       info() << "Solving inductive step k = " << k << "\n";
       outs().flush();
       vereda::util::Stopwatch solveTime;
-      auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
-          [](const vereda::checks::Check &, vereda::solver::Model &) {});
+      auto decideStep = [&]() {
+        auto ignore = [](const vereda::checks::Check &, vereda::solver::Model &) {};
+        if (candidateInner.empty())
+          return vereda::solver::decide(state.terms, state.checks, false, false, ignore);
+        // A failing property already makes the abstract step inconclusive.
+        // Avoid proving hypotheses it cannot use. A successful step still
+        // discharges every candidate before accepting its unwinding cuts.
+        vereda::solver::Verdict result;
+        for (unsigned phase : {0u, 1u, 2u}) {
+          vereda::checks::Checks selected;
+          std::vector<size_t> indices;
+          for (size_t i = 0; i < state.checks.size(); ++i) {
+            bool candidate = is_contained(candidates.checks, i) ||
+                             is_contained(candidates.innerChecks, i);
+            unsigned group = candidate ? 1 : state.checks[i].isUnwinding() ? 2 : 0;
+            if (group == phase) {
+              selected.push_back(state.checks[i]);
+              indices.push_back(i);
+            }
+          }
+          result = vereda::solver::decide(state.terms, selected, false, false, ignore);
+          if (result.kind != vereda::solver::Verdict::Safe) {
+            if (result.check)
+              result.check = &state.checks[indices[result.check - selected.data()]];
+            return result;
+          }
+        }
+        return result;
+      };
+      auto verdict = decideStep();
       if (state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint()) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
           info() << (state.terms.hasAbstractFloatingPoint()
@@ -533,8 +567,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           state.solver->push();
           state.terms.constrainDivisions();
           state.terms.constrainFloatingPoint();
-          verdict = vereda::solver::decide(state.terms, state.checks, false, false,
-              [](const vereda::checks::Check &, vereda::solver::Model &) {});
+          verdict = decideStep();
           state.solver->pop();
         } else if (verdict.kind == vereda::solver::Verdict::Safe) {
           info() << (state.terms.hasAbstractFloatingPoint()
@@ -558,6 +591,17 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         retained.reset();
         continue;
       }
+      auto innerFailed = verdict.kind == vereda::solver::Verdict::Violated
+                             ? find(candidates.innerChecks, size_t(verdict.check - state.checks.data()))
+                             : candidates.innerChecks.end();
+      if (innerFailed != candidates.innerChecks.end()) {
+        auto dropped = candidates.innerBounds.begin() + (innerFailed - candidates.innerChecks.begin());
+        info() << "Dropped loop invariant candidate " << dropped->describe() << "\n";
+        candidates.innerBounds.erase(dropped);
+        candidates.innerChecks.clear();
+        retained.reset();
+        continue;
+      }
       bool holds = verdict.kind == vereda::solver::Verdict::Safe;
       // decide checks ordinary properties before cuts. A failing inner cut
       // therefore means they all hold, and identifies the next loop to
@@ -569,6 +613,29 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           abstractInner.push_back(cut->second);
           info() << "Reachable inner cut; retrying with its transition in "
                  << cut->second->getParent()->getName() << ":" << cut->second->getName() << "\n";
+          retained.reset();
+          continue;
+        }
+      }
+      // Start with the unrestricted transition. Add checked hypotheses only
+      // when its obligations need precision. Each retry refines one header;
+      // no failed abstract obligation supplies a program counterexample.
+      if (verdict.kind == vereda::solver::Verdict::Violated) {
+        auto refine = find_if(abstractInner, [&](const auto *inner) {
+          if (is_contained(candidateInner, inner))
+            return false;
+          if (!is_contained(candidates.boundHeaders, inner)) {
+            candidates.boundHeaders.push_back(inner);
+            for (auto &c : vereda::analysis::recurrenceBoundCandidates(*inner))
+              candidates.innerBounds.push_back(std::move(c));
+          }
+          auto atHeader = [&](const auto &c) { return c.header == inner; };
+          return any_of(candidates.list, atHeader) || any_of(candidates.innerBounds, atHeader);
+        });
+        if (refine != abstractInner.end()) {
+          candidateInner.push_back(*refine);
+          info() << "Inconclusive inner transition; retrying with header candidates in "
+                 << (*refine)->getParent()->getName() << ":" << (*refine)->getName() << "\n";
           retained.reset();
           continue;
         }
