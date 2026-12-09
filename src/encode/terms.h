@@ -99,6 +99,14 @@ public:
   bool hasAbstractDivisions() const { return !divisions.empty(); }
   // Assert exact equations in the caller's temporary solver scope.
   void constrainDivisions();
+  // Enable only on the inductive step. Each function has its own operation,
+  // argument sorts and result sort; rounding modes are arguments too.
+  void abstractFloatingPoint() { fpAbstraction = true; }
+  enum class FPOp { Div, Mul, ToSigned, ToUnsigned, FromSigned, FromUnsigned, Convert };
+  camada::SMTExprRef floatingPoint(FPOp op, const std::vector<camada::SMTExprRef> &args,
+                                  const camada::SMTExprRef &exact);
+  bool hasAbstractFloatingPoint() const { return !fpDefinitions.empty(); }
+  void constrainFloatingPoint();
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
   // Swaps the solver's instance for a fresh one over the same terms and
@@ -517,6 +525,15 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<const camada::SMTExpr *, Ref> made;
   Ref bools[2];
   unsigned joinDepth = 0; // nesting of the concat join, bounded
+  bool fpAbstraction = false;
+  struct FPFunction {
+    FPOp op;
+    std::vector<camada::SMTSortRef> domain;
+    camada::SMTSortRef range;
+    camada::SMTExprRef function;
+  };
+  std::vector<FPFunction> fpFunctions;
+  std::vector<std::pair<camada::SMTExprRef, camada::SMTExprRef>> fpDefinitions;
   bool divisionAbstraction = false;
   llvm::DenseMap<unsigned, camada::SMTExprRef> divisionFunctions;
   struct Division {

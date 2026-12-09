@@ -454,6 +454,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       }
       auto &state = *retained;
       state.terms.abstractDivisions();
+      state.terms.abstractFloatingPoint();
       if (state.resumable())
         info() << "Resuming inductive step at bound " << k << "\n";
       vereda::walker::Options opts;
@@ -488,10 +489,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         auto bad = state.terms.boolean(false);
         for (const auto &check : state.checks)
           bad = state.terms.lor(bad, check.violated);
-        // Build the query first, so the exact equations cover its divisions.
+        // Build the query first, so the exact equations cover every abstracted term.
         auto query = state.terms.solverTerm(bad);
         state.solver->push();
         state.terms.constrainDivisions();
+        state.terms.constrainFloatingPoint();
         state.solver->addConstraint(query);
         std::string formula;
         state.solver->dump(formula);
@@ -510,17 +512,22 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       vereda::util::Stopwatch solveTime;
       auto verdict = vereda::solver::decide(state.terms, state.checks, false, false,
           [](const vereda::checks::Check &, vereda::solver::Model &) {});
-      if (state.terms.hasAbstractDivisions()) {
+      if (state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint()) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
-          info() << "Inductive step division abstraction SAT; solving exact step\n";
+          info() << (state.terms.hasAbstractFloatingPoint()
+              ? "Inductive step FP abstraction SAT; solving exact step\n"
+              : "Inductive step division abstraction SAT; solving exact step\n");
           // Keep exact equations out of the next bound's abstract query.
           state.solver->push();
           state.terms.constrainDivisions();
+          state.terms.constrainFloatingPoint();
           verdict = vereda::solver::decide(state.terms, state.checks, false, false,
               [](const vereda::checks::Check &, vereda::solver::Model &) {});
           state.solver->pop();
         } else if (verdict.kind == vereda::solver::Verdict::Safe) {
-          info() << "Inductive step division abstraction UNSAT\n";
+          info() << (state.terms.hasAbstractFloatingPoint()
+              ? "Inductive step FP abstraction UNSAT\n"
+              : "Inductive step division abstraction UNSAT\n");
         }
       }
       info() << "Inductive step solving time: " << solveTime.elapsed()
