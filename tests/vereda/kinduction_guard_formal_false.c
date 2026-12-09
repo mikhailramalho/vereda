@@ -1,0 +1,13 @@
+// RUN: --k-induction --max-k-step 8 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT-NOT: VERIFICATION SUCCESSFUL
+// The destination written through this effect must belong to the havoc plan.
+extern void __VERIFIER_error(void);
+static volatile unsigned value;
+static void advance(volatile unsigned *p) { ++*p; }
+int main(void) {
+  for (unsigned i = 0; i < 100; ++i) {
+    advance(&value);
+    if (value == 6) __VERIFIER_error();
+  }
+}

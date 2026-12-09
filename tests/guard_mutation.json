@@ -1,0 +1,597 @@
+[
+  {
+    "name": "call-refusal-01",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        !l->getSubLoops().empty())\n      throw Unsupported(\"k-induction needs at most two loop levels\");",
+    "replacement": "        !l->getSubLoops().empty())\n      (void)0;",
+    "test": "tests/vereda/kinduction_nested_bounded_body_false.c"
+  },
+  {
+    "name": "call-refusal-02",
+    "file": "src/walker/walker.cpp",
+    "anchor": "      throw Unsupported(\"k-induction needs a constant bound for the inner loop\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_nested_bounded_inner_false.c"
+  },
+  {
+    "name": "call-refusal-03",
+    "file": "src/walker/walker.cpp",
+    "anchor": "      throw Unsupported(\"k-induction through recursion\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "call-refusal-04",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"k-induction needs one unnested loop, entered once\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "call-refusal-05",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"k-induction needs at most two loop levels\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_nested_bounded_body_false.c"
+  },
+  {
+    "name": "call-refusal-06",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"k-induction needs one outer loop, entered once\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "call-refusal-07",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"k-induction with allocation in the loop or its calls\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_check_lifetime_false.c"
+  },
+  {
+    "name": "call-refusal-08",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"k-induction with an indirect call\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "call-refusal-09",
+    "file": "src/walker/walker.cpp",
+    "anchor": "            n.starts_with(\"llvm.stackrestore\"))\n          throw Unsupported(\"k-induction with a lifetime-changing intrinsic\");",
+    "replacement": "            n.starts_with(\"llvm.stackrestore\"))\n          (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "call-refusal-10",
+    "file": "src/walker/walker.cpp",
+    "anchor": "            throw Unsupported(\"k-induction with an implicit argument allocation\");",
+    "replacement": "            (void)0;",
+    "test": "tests/vereda/kinduction_check_lifetime_false.c"
+  },
+  {
+    "name": "call-refusal-11",
+    "file": "src/walker/walker.cpp",
+    "anchor": "                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume))\n          throw Unsupported(\"k-induction with a lifetime-changing intrinsic\");",
+    "replacement": "                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume))\n          (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "call-refusal-12",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"k-induction with an external call in the loop\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "havoc-refusal-01",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition with an aggregate or address-space pointer phi\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-02",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())\n          throw Unsupported(\"a loop transition with an unexplained pointer phi\");",
+    "replacement": "        if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())\n          (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-03",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        else\n          throw Unsupported(\"a loop transition with an unexplained pointer phi\");",
+    "replacement": "        else\n          (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-04",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition with an unrooted pointer phi\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-05",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"a loop transition with an unbound pointer phi object\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-06",
+    "file": "src/walker/walker.cpp",
+    "anchor": "              throw Unsupported(\"a loop transition with a pointer phi and an indirect call\");",
+    "replacement": "              (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-07",
+    "file": "src/walker/walker.cpp",
+    "anchor": "            if (name == \"free\" || name == \"realloc\" || name.starts_with(\"llvm.stackrestore\"))\n              throw Unsupported(\"a loop transition with a pointer phi and lifetime effects\");",
+    "replacement": "            if (name == \"free\" || name == \"realloc\" || name.starts_with(\"llvm.stackrestore\"))\n              (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-08",
+    "file": "src/walker/walker.cpp",
+    "anchor": "                throw Unsupported(\"a loop transition with a pointer phi and lifetime effects\");",
+    "replacement": "                (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-09",
+    "file": "src/walker/walker.cpp",
+    "anchor": "      throw Unsupported(\"a loop transition with a pointer phi copying uninitialised bytes\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "havoc-refusal-10",
+    "file": "src/walker/walker.cpp",
+    "anchor": "      throw Unsupported(\"a loop transition with printf under --ub-uninit-check\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_printf_uninit_unknown.c"
+  },
+  {
+    "name": "havoc-refusal-11",
+    "file": "src/walker/walker.cpp",
+    "anchor": "      throw Unsupported(\"a loop transition copying or storing pointers through an unplaced root\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "havoc-refusal-12",
+    "file": "src/walker/walker.cpp",
+    "anchor": "      throw Unsupported(\"a loop transition that may copy uninitialised bytes\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "havoc-refusal-13",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition writing an alloca made in another loop\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "havoc-refusal-14",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition writing an object that may hold pointers\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "havoc-refusal-15",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition writing an unbound object\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "havoc-refusal-16",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"a loop transition over a large object under --ub-uninit-check\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "havoc-refusal-17",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"a loop transition loading a pointer from a varying slot\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_direct_slot_written_false.c"
+  },
+  {
+    "name": "havoc-refusal-18",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"a loop transition loading a pointer from an unplaced slot\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_root_select_false.c"
+  },
+  {
+    "name": "havoc-refusal-19",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition with a varying or unbound pointer root\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_root_argument_false.c"
+  },
+  {
+    "name": "havoc-refusal-20",
+    "file": "src/walker/walker.cpp",
+    "anchor": "          throw Unsupported(\"a loop transition writing an object with garbage provenance\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_scalar_false.c"
+  },
+  {
+    "name": "havoc-refusal-21",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition writing a loaded pointer's slot\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_direct_slot_written_false.c"
+  },
+  {
+    "name": "havoc-refusal-22",
+    "file": "src/walker/walker.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition changing a loaded pointer's slot\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_direct_slot_written_false.c"
+  },
+  {
+    "name": "writes-refusal-01",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "      throw Unsupported(\"a loop transition over \" + std::string(inst.getOpcodeName()));",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-02",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "      throw Unsupported(\"a loop transition over an indirect call\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-03",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "      throw Unsupported(\"a loop transition over a call to \" + name.str());",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-04",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "        if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())\n          throw Unsupported(\"a loop transition mapping a non-default address space\");",
+    "replacement": "        if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())\n          (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-05",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "            i && i->getFunction() != owner && isa<LoadInst, CallBase, PHINode, FreezeInst>(i))\n          throw Unsupported(\"a loop transition mapping a foreign instruction root\");",
+    "replacement": "            i && i->getFunction() != owner && isa<LoadInst, CallBase, PHINode, FreezeInst>(i))\n          (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-06",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "      if (!type || type->getAddressSpace())\n        throw Unsupported(\"a loop transition mapping a non-default address space\");",
+    "replacement": "      if (!type || type->getAddressSpace())\n        (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-07",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition with an unmapped callee argument\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-08",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "          throw Unsupported(\"a loop transition with incompatible callee arguments\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-09",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "          throw Unsupported(\"a loop transition mapping an unexplained pointer root\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_root_argument_false.c"
+  },
+  {
+    "name": "writes-refusal-10",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "            throw Unsupported(\"a loop transition mapping a non-default address space\");",
+    "replacement": "            (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-11",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "              throw Unsupported(\"a loop transition mapping a foreign instruction root\");",
+    "replacement": "              (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-12",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "          throw Unsupported(\"a loop transition through recursive calls\");",
+    "replacement": "          (void)0;",
+    "test": "tests/vereda/kinduction_callee_loop_false.c"
+  },
+  {
+    "name": "writes-refusal-13",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "      throw Unsupported(w.extendedError);",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "writes-refusal-14",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "        throw Unsupported(\"a loop transition with an allocation in its body\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_check_lifetime_false.c"
+  },
+  {
+    "name": "candidate-entry",
+    "file": "src/walker/walker.cpp",
+    "anchor": "candidates(l, fi, arrivals, true, false);",
+    "replacement": "candidates(l, fi, arrivals, false, false);",
+    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+  },
+  {
+    "name": "candidate-after-havoc",
+    "file": "src/walker/walker.cpp",
+    "anchor": "candidates(l, fi, frame.arrivals[header], i == 1, true);",
+    "replacement": "candidates(l, fi, frame.arrivals[header], false, true);",
+    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+  },
+  {
+    "name": "candidate-ordinary-obligation",
+    "file": "src/walker/walker.cpp",
+    "anchor": "bool assuming = std::exchange(assumingIteration, false);",
+    "replacement": "bool assuming = assumingIteration;",
+    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+  },
+  {
+    "name": "claim-unwinding",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (assumingIteration && property != checks::Property::Unwinding &&\n        property != checks::Property::Recursion) {",
+    "replacement": "if (assumingIteration && property != checks::Property::Recursion) {",
+    "test": "tests/vereda/kinduction_guard_unwinding_false.c"
+  },
+  {
+    "name": "claim-recursion",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (assumingIteration && property != checks::Property::Unwinding &&\n        property != checks::Property::Recursion) {",
+    "replacement": "if (assumingIteration && property != checks::Property::Unwinding) {",
+    "test": "tests/vereda/kinduction_callee_loop_false.c"
+  },
+  {
+    "name": "cross-step-drop",
+    "file": "src/driver/main.cpp",
+    "anchor": "if (stepCandidates[j].list.size() != before) {",
+    "replacement": "if (false) {",
+    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+  },
+  {
+    "name": "division-sat-refinement",
+    "file": "src/driver/main.cpp",
+    "anchor": "if (verdict.kind == vereda::solver::Verdict::Violated) {\n          info() << \"Inductive step division abstraction SAT; solving exact step\\n\";",
+    "replacement": "if (false) {\n          info() << \"Inductive step division abstraction SAT; solving exact step\\n\";",
+    "test": "tests/vereda/kinduction_division_exact_safe.c"
+  },
+  {
+    "name": "store-destination",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "targets.push_back(s->getPointerOperand());",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_store_false.c"
+  },
+  {
+    "name": "atomic-rmw-destination",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "targets.push_back(a->getPointerOperand());",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_atomic_rmw_false.c"
+  },
+  {
+    "name": "cmpxchg-destination",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "targets.push_back(x->getPointerOperand());",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_cmpxchg_false.c"
+  },
+  {
+    "name": "memintrinsic-destination",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "targets.push_back(c.getArgOperand(0));",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_memcpy_false.c"
+  },
+  {
+    "name": "printf-n-destination",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "targets.push_back(a);",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_printf_n_false.c"
+  },
+  {
+    "name": "callee-scan",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "w.instruction(inst, true);",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_callee_false.c"
+  },
+  {
+    "name": "formal-mapping",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "w.mapFormals();",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "copied-init",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_checks_false.c"
+  },
+  {
+    "name": "scalar-store",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||\n                           s->getValueOperand()->getType()->isFloatingPointTy();",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+  },
+  {
+    "name": "extended-policy-02",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "        rejectExtended(\"a loop transition with an allocation in its body\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "extended-policy-03",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "            rejectExtended(\"a loop transition writing through a foreign callee pointer\");",
+    "replacement": "            (void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "extended-policy-04",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "      rejectExtended(\"a loop transition over an indirect or exceptional call\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "extended-policy-05",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "      rejectExtended(\"a loop transition with allocation or lifetime effects\");",
+    "replacement": "      (void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "extended-policy-06",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "        rejectExtended(\"a loop transition with an implicit argument allocation\");",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "extended-policy-07",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "        rejectExtended(\"a loop transition over a call to \" + name.str());",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "extended-policy-08",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "      throw Unsupported(\"a loop transition over a call to \" + name.str());\n    rejectExtended(\"a loop transition over a call to \" + name.str());",
+    "replacement": "      throw Unsupported(\"a loop transition over a call to \" + name.str());\n    (void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "printf-unknown-directive",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "if (!StringRef(\"diouxXfFeEgGaAcspnmCS\").contains(format[i]))",
+    "replacement": "if (false)",
+    "test": "tests/vereda/kinduction_printf_format_unknown.c"
+  },
+  {
+    "name": "printf-external-effect",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "result.printfEffects = true;",
+    "replacement": "result.printfEffects = false;",
+    "test": "tests/vereda/kinduction_printf_late_false.c"
+  },
+  {
+    "name": "memory-copy-scalarity",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "result.scalarOnly &= !copy;",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_memcpy_false.c"
+  },
+  {
+    "name": "memory-copy-init",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "result.mayCopyInitialisation |= copy;",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_memcpy_false.c"
+  },
+  {
+    "name": "mapped-root-policy",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "result.usesMappedRoots = true;",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_false.c"
+  },
+  {
+    "name": "formal-union",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "f.roots.insert(found->second.begin(), found->second.end());",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_formal_union_false.c"
+  },
+  {
+    "name": "global-root",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "result.objects.insert(o);",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_store_false.c"
+  },
+  {
+    "name": "entry-once",
+    "file": "src/walker/walker.cpp",
+    "anchor": "!enteredOnce(f, inductionLoop->getHeader()->getParent(), done))",
+    "replacement": "false)",
+    "test": "tests/vereda/kinduction_callee_twice_false.c"
+  },
+  {
+    "name": "prefix-no-assume",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (!extended && writes.directStoresOnly && !assumes) {",
+    "replacement": "if (!extended && writes.directStoresOnly) {",
+    "test": "tests/vereda/kinduction_rebuild_false.c"
+  },
+  {
+    "name": "prefix-first-iteration",
+    "file": "src/walker/walker.cpp",
+    "anchor": "t.ule(t.bv(first, 64), k)",
+    "replacement": "t.boolean(true)",
+    "test": "tests/vereda/kinduction_resume_false.c"
+  },
+  {
+    "name": "prefix-fit-fallback",
+    "file": "src/walker/walker.cpp",
+    "anchor": "after = mem.ite(fits, partial, whole);",
+    "replacement": "after = std::move(partial);",
+    "test": "tests/vereda/kinduction_check_index_false.c"
+  },
+  {
+    "name": "prefix-completeness",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (!complete)\n            prefixes[p].clear();",
+    "replacement": "if (false)\n            prefixes[p].clear();",
+    "test": "tests/vereda/kinduction_guard_prefix_false.c"
+  },
+  {
+    "name": "havoc-init-flags",
+    "file": "src/walker/walker.cpp",
+    "anchor": "b = t.lor(b, enc.fresh(flag, \"pre.init\"));",
+    "replacement": "b = t.boolean(true);",
+    "test": "tests/vereda/kinduction_checks_false.c"
+  },
+  {
+    "name": "nondet-memory-exclusion",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "(name.starts_with(\"__VERIFIER_nondet_\") && name != \"__VERIFIER_nondet_memory\")",
+    "replacement": "name.starts_with(\"__VERIFIER_nondet_\")",
+    "test": "tests/vereda/kinduction_guard_nondet_memory_false.c"
+  }
+]

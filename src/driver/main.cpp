@@ -422,6 +422,7 @@ struct BMCState {
   std::unique_ptr<vereda::memory::Memory> memory;
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
+  std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
 
   BMCState(camada::SMTSolverRef solver, Function &fn, bool trackInit = false)
       : solver(std::move(solver)), terms(*this->solver),
@@ -447,6 +448,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
   if (property != Property::All && property != Property::UnreachCall &&
       property != Property::NoOverflow)
     return false;
+  std::vector<const BasicBlock *> abstractInner;
   try {
     for (;;) {
       if (!retained || !retained->resumable()) {
@@ -480,12 +482,14 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.induction = k;
       opts.candidates = &candidates;
       opts.inductionHeader = header;
+      opts.abstractInner = abstractInner;
+      opts.innerCuts = &state.innerCuts;
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
             fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
       vereda::util::Stopwatch walkTime;
       if (Error e = state.walk->advance(k)) {
-        unavailable = true;
+        unavailable = abstractInner.empty();
         info() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
         retained.reset();
         return false;
@@ -509,6 +513,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         std::string name = "step-k" + std::to_string(k);
         if (header)
           name += "-loop" + std::to_string(loop + 1);
+        if (!abstractInner.empty())
+          name += "-inner" + std::to_string(abstractInner.size());
         if (!dump(name + ".smt2",
                   [&](raw_ostream &os) { os << formula; }))
           return createStringError(inconvertibleErrorCode(), "cannot write inductive step formula");
@@ -555,11 +561,25 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         continue;
       }
       bool holds = verdict.kind == vereda::solver::Verdict::Safe;
+      // decide checks ordinary properties before cuts. A failing inner cut
+      // therefore means they all hold, and identifies the next loop to
+      // replace. No SAT abstract step is a program counterexample.
+      if (verdict.kind == vereda::solver::Verdict::Violated && verdict.check->isUnwinding()) {
+        size_t index = verdict.check - state.checks.data();
+        auto cut = find_if(state.innerCuts, [&](const auto &c) { return c.first == index; });
+        if (cut != state.innerCuts.end() && !is_contained(abstractInner, cut->second)) {
+          abstractInner.push_back(cut->second);
+          info() << "Reachable inner cut; retrying with its transition in "
+                 << cut->second->getParent()->getName() << ":" << cut->second->getName() << "\n";
+          retained.reset();
+          continue;
+        }
+      }
       info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
       return holds;
     }
   } catch (const vereda::Unsupported &e) {
-    unavailable = true;
+    unavailable = abstractInner.empty();
     retained.reset();
     info() << "Inductive step unavailable: " << e.what() << "\n";
     return false;
