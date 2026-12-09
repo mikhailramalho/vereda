@@ -159,8 +159,14 @@ std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
 bool deltas(Loop &loop, ArrayRef<PHINode *> phis,
             std::vector<std::vector<APInt>> &rows) {
   unsigned w = phis.front()->getType()->getIntegerBitWidth();
+  // Each branch or select doubles the paths. Give up on a loop past this
+  // many block visits rather than enumerate an exponential number of them.
+  unsigned visits = 0;
+  constexpr unsigned MaxVisits = 4096;
   std::function<bool(BasicBlock *, BasicBlock::iterator, Path)> visit;
   visit = [&](BasicBlock *block, BasicBlock::iterator it, Path path) {
+    if (++visits > MaxVisits)
+      return false;
     for (; it != block->end(); ++it) {
       if (auto *s = dyn_cast<SelectInst>(&*it)) {
         Value *condition = s->getCondition();
