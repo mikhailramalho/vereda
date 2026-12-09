@@ -18,6 +18,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Config/llvm-config.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
@@ -164,8 +165,8 @@ static cl::opt<bool> unlimitedKSteps("unlimited-k-steps",
                                               "--dump-smt-only still stops at --max-k-step"));
 static cl::opt<unsigned> maxInductiveStep(
     "max-inductive-step",
-    cl::desc("Under --k-induction, run the inductive step only at bounds up to this; "
-             "later bounds run the base case alone (default: every bound)"),
+    cl::desc("Under --k-induction, cap the inductive step depth at this; "
+             "retry when loops finish or candidates change (default: every bound)"),
     cl::init(std::numeric_limits<unsigned>::max()));
 static cl::opt<unsigned> kStep("k-step", cl::desc("Raise the bound of incremental BMC by this"),
                                cl::init(1));
@@ -412,6 +413,7 @@ static std::string checkFamilies(const Module &m) {
 }
 
 struct BMCState {
+  std::set<const BasicBlock *> finishedLoops;
   std::map<const BasicBlock *, vereda::encode::Term> reachedHeaders;
   camada::SMTSolverRef solver;
   vereda::encode::Terms terms;
@@ -573,7 +575,10 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
 // memory down.
 // retained keeps a resumable prefix and its solver alive between bounds.
 static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseModule = nullptr,
-               unsigned *unwindsAt = nullptr, std::unique_ptr<BMCState> *retained = nullptr) {
+               unsigned *unwindsAt = nullptr, std::unique_ptr<BMCState> *retained = nullptr,
+               std::vector<const BasicBlock *> *finishedLoops = nullptr) {
+  if (finishedLoops)
+    finishedLoops->clear();
   std::unique_ptr<BMCState> local;
   auto &state = retained ? *retained : local;
   bool checkUninit = ubUninitCheck && property == Property::All;
@@ -637,6 +642,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     walkOpts.memoryLeakCheck = memoryLeakCheck;
     walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
+    if (finishedLoops)
+      walkOpts.finishedLoops = &state->finishedLoops;
     if (kInduction && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     if (retained && !state->walk)
@@ -808,6 +815,23 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
 
   if (verdict.kind == vereda::solver::Verdict::Unknown)
     return finish(unknown(verdict.detail));
+
+  // An absent or unchecked obligation is not evidence that a loop finished.
+  // Use the base solver's report, including every merged claim for a header.
+  if (finishedLoops) {
+    std::map<const BasicBlock *, bool> discharged;
+    for (const auto *header : state->finishedLoops)
+      discharged.emplace(header, true);
+    for (size_t i = 0; i < checks.size(); ++i) {
+      if (const auto *header = static_cast<const BasicBlock *>(checks[i].loopHeader)) {
+        auto [it, inserted] = discharged.emplace(header, true);
+        it->second &= verdict.status[i] == Status::Holds;
+      }
+    }
+    for (auto [header, holds] : discharged)
+      if (holds)
+        finishedLoops->push_back(header);
+  }
 
   bool bug = false;
   for (size_t i = 0; i < checks.size(); ++i)
@@ -1156,6 +1180,27 @@ static int run(int argc, char **argv) {
   if (stepHeaders.empty())
     stepHeaders.push_back(nullptr);
   std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
+  // LoopInfo's order is not program order. A completed loop can lose its
+  // step only after every loop that can lead into it has been retired.
+  std::vector<std::vector<size_t>> stepPredecessors(stepHeaders.size());
+  for (size_t i = 0; i < stepHeaders.size(); ++i) {
+    if (!stepHeaders[i])
+      continue;
+    std::set<const BasicBlock *> reached;
+    std::vector<const BasicBlock *> pending{stepHeaders[i]};
+    while (!pending.empty()) {
+      const BasicBlock *bb = pending.back();
+      pending.pop_back();
+      if (reached.insert(bb).second)
+        for (const BasicBlock *next : successors(bb))
+          pending.push_back(next);
+    }
+    for (size_t j = 0; j < stepHeaders.size(); ++j)
+      if (i != j && reached.contains(stepHeaders[j]))
+        stepPredecessors[j].push_back(i);
+  }
+  std::vector<bool> retired(stepHeaders.size(), false), stepHolds(stepHeaders.size(), false);
+  std::vector<unsigned> solvedDepth(stepHeaders.size(), 0);
   bool stepUnavailable = false;
   vereda::walker::Candidates candidates;
   if (kInduction)
@@ -1171,32 +1216,68 @@ static int run(int argc, char **argv) {
     // Extend the prefix stopped at the cut loop or recursive call when the walk
     // kept one (see walker::Incremental); otherwise start afresh.
     progress("Checking bound k = " + std::to_string(k));
-    if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained); r != BoundTooSmall)
+    std::vector<const BasicBlock *> finishedLoops;
+    if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
+                    kInduction ? &finishedLoops : nullptr); r != BoundTooSmall)
       return r;
-    // The proof needs every loop's step, so the first inconclusive one ends
-    // the round; the later steps resume from their own last bound. A step
-    // assumes the candidates of the loops before its own, which their steps
-    // check, so a candidate one step drops is dropped from all of them and
-    // the round starts again; each restart drops one.
-    bool stepsHold = kInduction && k <= maxInductiveStep;
-    if (kInduction && !stepsHold)
+    bool changed = false, retiredMore;
+    do {
+      retiredMore = false;
+      for (size_t j = 0; j < stepHeaders.size(); ++j) {
+        if (!retired[j] && stepHeaders[j] &&
+            llvm::is_contained(finishedLoops, stepHeaders[j]) &&
+            llvm::all_of(stepPredecessors[j], [&](size_t i) { return retired[i]; })) {
+          retired[j] = true;
+          changed = retiredMore = true;
+          info() << "Loop " << j << " finished by base case at bound " << k << "\n";
+        }
+      }
+    } while (retiredMore);
+    if (changed) {
+      for (auto &cs : stepCandidates) {
+        llvm::erase_if(cs.list, [&](const auto &c) {
+          for (size_t j = 0; j < stepHeaders.size(); ++j)
+            if (retired[j] && c.header == stepHeaders[j])
+              return true;
+          return false;
+        });
+        cs.checks.clear();
+        cs.evidence.clear();
+      }
       for (auto &step : retainedSteps)
         step.reset();
+      std::fill(solvedDepth.begin(), solvedDepth.end(), 0);
+    }
+    // Candidate removal invalidates all dependent steps. Otherwise a capped
+    // depth has the same formula and its last result stands.
+    unsigned depth = std::min(k, unsigned(maxInductiveStep));
+    // If every loop retired, the base case must give the verdict: it may
+    // still have an open recursion obligation, which loop retirement cannot prove.
+    bool stepsHold = kInduction && depth != 0 &&
+                     llvm::any_of(retired, [](bool done) { return !done; });
     for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
+      if (retired[j])
+        continue;
+      if (solvedDepth[j] == depth) {
+        stepsHold = stepHolds[j];
+        continue;
+      }
       size_t before = stepCandidates[j].list.size();
-      auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
+      auto holds = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable, stepCandidates[j],
                                  stepHeaders[j], j);
       if (!holds) {
         errs() << "vereda: " << toString(holds.takeError()) << "\n";
         return finish(ErrorExit);
       }
-      stepsHold = *holds;
+      solvedDepth[j] = depth;
+      stepHolds[j] = stepsHold = *holds;
       if (stepCandidates[j].list.size() != before) {
         for (size_t i = 0; i < stepHeaders.size(); ++i)
           if (i != j) {
             stepCandidates[i] = {stepCandidates[j].list, {}};
             retainedSteps[i].reset();
           }
+        std::fill(solvedDepth.begin(), solvedDepth.end(), 0);
         stepsHold = kInduction;
         j = SIZE_MAX; // the loop's increment makes it 0
       }

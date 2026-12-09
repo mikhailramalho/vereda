@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace vereda::walker {
@@ -97,6 +98,8 @@ struct Options {
   Candidates *candidates = nullptr;
   // Header entry guards from the reachable base walk, for witness provenance.
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;
+  // Reached loop cuts with no remaining body arrival. Retained with the base prefix.
+  std::set<const llvm::BasicBlock *> *finishedLoops = nullptr;
 };
 
 // Headers of entry loops, in a stable order. The induction walk audits shape

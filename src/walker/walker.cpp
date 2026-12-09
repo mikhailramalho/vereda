@@ -1240,15 +1240,19 @@ private:
       bool ownsCheckpoint = cut->second.second;
       frame.cutAfterTests.erase(cut);
       frame.iteration.erase(l);
+      bool finished = true;
       auto in = frame.arrivals.find(body);
       if (in != frame.arrivals.end()) {
         Term reached = anyGuard(in->second);
         if (!t.isFalse(reached)) {
+          finished = false;
           unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
           boundUnwinding(fi, l);
         }
         frame.arrivals.erase(in);
       }
+      if (finished && opts.finishedLoops)
+        opts.finishedLoops->insert(l->getHeader());
       // A header that exits leaves no truncated prefix to resume. Keep
       // its live effects, but let later loops save their own checkpoint.
       // An earlier/outer stop belongs to somebody else and must remain;
@@ -2119,8 +2123,13 @@ private:
     Term entryGuard = t.boolean(false);
     for (unsigned i = start;; ++i) {
       auto it = frame.arrivals.find(header);
-      if (it == frame.arrivals.end() || it->second.empty())
+      if (it == frame.arrivals.end() || it->second.empty()) {
+        // This iteration reached the cut after the last back edge vanished.
+        // An unvisited loop (i == 0) supplies no completion evidence.
+        if (i > 0 && unwind && i >= unwind && opts.finishedLoops)
+          opts.finishedLoops->insert(header);
         return;
+      }
       if (recurrent)
         recurrentVisit(frame, l, i, it->second);
       if (i == start)
@@ -2161,6 +2170,8 @@ private:
           } else if (!checkpointable && !stopped && !t.isFalse(reached)) {
             truncatedInner = true;
           }
+          if (t.isFalse(reached) && opts.finishedLoops)
+            opts.finishedLoops->insert(header);
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max
           // backedge-taken count bounds how far incremental BMC needs to grow
@@ -3045,6 +3056,9 @@ private:
                                  : "recursion unwinding assertion";
     claim(isLoop ? checks::Property::Unwinding : checks::Property::Recursion, loc, comment, "",
           number, reached, {key, nullptr});
+    if (isLoop)
+      checks[claims.lookup({key, nullptr})].loopHeader =
+          static_cast<const Loop *>(key)->getHeader();
   }
 
   static ir::SourceLoc loopLocation(Loop *l) {
