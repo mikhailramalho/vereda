@@ -1,5 +1,5 @@
 // Stage analysis: loop-header invariant candidates, the one interface between
-// whatever proposes an invariant (intervals.h, recurrences.h) and the
+// whatever proposes an invariant (intervals.h, recurrences.h, differences.h) and the
 // k-induction step that uses it (walker::Options::candidates). A candidate is
 // a claim, never a fact: the step checks it where the loop is entered and one
 // iteration after its havoc, and drops one that either check refutes, so a
