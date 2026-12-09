@@ -9,8 +9,9 @@
 // constrains the value the symbol held before the havoc and says nothing about
 // the fresh `i`.
 //
-// Bounded k keeps this fast: the false alarm lands at k=3, so UNKNOWN here
-// means "did not claim a bug", which is the property under test.
+// Bounded k keeps this fast: the false alarm landed at k=3. The task is safe
+// (expected_verdict: true), and replacing the inner loop by its transition
+// (#1156) proves it within the bound.
 extern int __VERIFIER_nondet_int(void);
 extern void abort(void);
 void reach_error(void) { abort(); }
@@ -67,6 +68,5 @@ ELSE:
 }
 // Imported from ESBMC regression/esbmc/gcse_kinduction_loop_guard
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --k-induction --max-inductive-step 3 --max-k-step 6
-// MODE: FUTURE
-// EXPECT: ^VERIFICATION UNKNOWN$
-// Vereda: verdict UNKNOWN
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: VERIFICATION FAILED
