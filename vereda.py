@@ -319,13 +319,6 @@ def main():
         incremental = "--incremental-bmc" in names or not off & names
         if incremental and not {"--max-k-step", "--unlimited-k-steps"} & names:
             rest += ["--unlimited-k-steps"] + ([] if "--k-step" in names else ["--k-step", "2"])
-        # The inductive step only at the first bounds, as ESBMC's wrapper
-        # (--max-inductive-step 3): a step with no invariant to find grows
-        # with the bound and would hold back the base case's complete
-        # unwinding (loop-acceleration/array_4 is proved at bound 1025 in
-        # 4.6 s without it, and times out with a step at every bound).
-        if "--k-induction" in names and "--max-inductive-step" not in names:
-            rest += ["--max-inductive-step", "3"]
         # SV-COMP wants a violation witness with a FALSE answer and a
         # correctness witness with a TRUE one. The binary writes them only for
         # unreach-call: a violation one for a call to reach_error.
