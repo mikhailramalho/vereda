@@ -235,7 +235,12 @@ public:
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
-        inductionLoop = info(f).li.getLoopFor(opts.inductionHeader);
+        for (const Function *callee : done)
+          if (!info(*const_cast<Function *>(callee)).li.empty() &&
+              !enteredOnce(f, callee, done))
+            throw Unsupported("k-induction needs one unnested loop, entered once");
+        auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
+        inductionLoop = info(selected).li.getLoopFor(opts.inductionHeader);
         if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
           throw Unsupported("invalid induction loop header");
         assumingIteration = true;
@@ -1730,8 +1735,8 @@ private:
   }
 
   // Admit one outer loop across the reachable functions, with at most one
-  // bounded inner loop (inductionInner), or several unnested loops in the
-  // entry function (inductionHeaders). Other calls from a loop body reach
+  // bounded inner loop (inductionInner), or several unnested loops across
+  // functions entered once (inductionHeaders). Other calls from a loop body reach
   // only loop-free functions.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, unsigned body) {
@@ -1742,9 +1747,10 @@ private:
     active.insert(&f);
     for (Loop *l : info(f).li) {
       if (opts.inductionHeader) {
-        if (&f != opts.inductionHeader->getParent() || body || !l->getSubLoops().empty())
+        if (body || !l->getSubLoops().empty())
           throw Unsupported("k-induction needs one unnested loop, entered once");
-        inductionLoop = l;
+        if (l->getHeader() == opts.inductionHeader)
+          inductionLoop = l;
       } else if (body) {
         if (body != 1)
           throw Unsupported("k-induction needs at most two loop levels");
@@ -6003,11 +6009,32 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
 }
 
 std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
-  DominatorTree dt(entry);
-  LoopInfo li(dt);
   std::vector<const BasicBlock *> headers;
-  for (Loop *l : li)
-    headers.push_back(l->getHeader());
+  DenseSet<const Function *> seen;
+  SmallVector<Function *, 8> pending{&entry};
+  while (!pending.empty()) {
+    Function &f = *pending.pop_back_val();
+    if (!seen.insert(&f).second)
+      continue;
+    DominatorTree dt(f);
+    LoopInfo li(dt);
+    for (Loop *l : li)
+      headers.push_back(l->getHeader());
+    // A loop called from a loop body belongs to the existing nested-loop
+    // audit, rather than adding a sequential step of its own.
+    SmallVector<Function *, 8> callees;
+    for (Instruction &i : instructions(f)) {
+      if (li.getLoopFor(i.getParent()))
+        continue;
+      if (auto *c = dyn_cast<CallBase>(&i))
+        if (auto *callee = dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts());
+            callee && !callee->isDeclaration())
+          callees.push_back(callee);
+    }
+    // The stack visits the callees in call order.
+    for (Function *callee : reverse(callees))
+      pending.push_back(callee);
+  }
   return headers.size() > 1 ? headers : std::vector<const BasicBlock *>{};
 }
 

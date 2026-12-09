@@ -1,7 +1,8 @@
 // A resumed step has the same check formula as a fresh step at that bound,
 // for a loop in the entry function, a callee, and each of two sequential
-// loops, with and without loop-header candidates (analysis/candidates.h). A
-// candidate's check fails where the candidate is wrong: on the entry arrival,
+// loops across either one or two functions, with and without loop-header
+// candidates (analysis/candidates.h). A candidate's check fails where the
+// candidate is wrong: on the entry arrival,
 // or one iteration after a havoc that satisfies all of them.
 #undef NDEBUG
 #include "encode/encoder.h"
@@ -84,6 +85,8 @@ secondexit:
   ret i32 0
 }
 )";
+  if (sequential && callee)
+    ir.replace(ir.find("[0, %exit]"), 10, "[0, %entry]");
   // Keep the arrival walk alive through bound 7 in the unsafe variant too.
   if (sequential)
     ir.replace(ir.find("[0, %entry]"), 11, "[10, %entry]");
@@ -161,7 +164,8 @@ int main() {
       compare(safe, callee, {{"x", 0, 2, false}, {"x", 0, 1, true}});
       compare(safe, callee, {{"x", 1, 2, true}});
     }
-  for (unsigned target : {0u, 1u})
-    for (bool safe : {true, false})
-      compare(safe, false, {}, true, target);
+  for (bool callee : {false, true})
+    for (unsigned target : {0u, 1u})
+      for (bool safe : {true, false})
+        compare(safe, callee, {}, true, target);
 }
