@@ -47,4 +47,4 @@ A direct recursive example at bound 1 still reports k-induction through
 recursion as unsupported and returns UNKNOWN.
 All verifier launches used gnutimeout -s KILL and at most 4 verifier processes.
 
-Follow-up issues: Recursion and unnested-entry proofs for loops called from loop bodies remain outside this change. No new issue was filed because this job forbids gh.
+Follow-up issues: #1207 (recursion, and loops entered from loop bodies or by several paths).

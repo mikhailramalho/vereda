@@ -58,4 +58,5 @@ Neither suite had failures or timeouts. The interval-context safe test proves at
 k=1. A recursive example at k=1 still reports unsupported recursion and UNKNOWN.
 Runs used at most 2 verifiers, gnutimeout -s KILL, and CPUs 50-59.
 
-Follow-up issues: Investigate the depth-10 SMT query with accumulated bounded loop results; recursion and loops entered from loop bodies remain outside the new route. This job forbids gh, so no issue was filed.
+Follow-up issues: #1207 (recursion, and loops entered from loop bodies or by several paths).
+The depth-10 timeout belongs to the combined route, which was not adopted, so it has no issue.
