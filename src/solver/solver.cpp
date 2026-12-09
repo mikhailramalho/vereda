@@ -147,7 +147,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
     DenseMap<const void *, size_t> byId;
     for (size_t i = 0; i < checks.size(); ++i) {
       const checks::Check &check = checks[i];
-      if (check.isUnwinding() != unwinding)
+      if (check.baseCandidate != SIZE_MAX || check.isUnwinding() != unwinding)
         continue;
       if (t.isFalse(check.violated)) {
         v.status[i] = Status::Holds;
@@ -310,7 +310,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
 
     std::vector<size_t> pending;
     for (size_t i = 0; i < checks.size(); ++i) {
-      if (checks[i].isUnwinding() != unwinding)
+      if (checks[i].baseCandidate != SIZE_MAX || checks[i].isUnwinding() != unwinding)
         continue;
       if (t.isFalse(checks[i].violated)) {
         v.status[i] = Status::Holds;

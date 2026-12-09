@@ -1939,6 +1939,8 @@ private:
             violated, key);
       assumingIteration = assuming;
       indices[n] = claims.lookup(key);
+      if (!opts.induction)
+        checks[indices[n]].baseCandidate = n;
       if (assume)
         evidence[n].stepChecked = true;
       else
@@ -1947,6 +1949,21 @@ private:
     if (assume)
       for (auto [a, h] : zip(arrivals, all))
         a.guard = t.land(a.guard, h);
+  }
+
+  // A summary skips header visits. A constant failed internal obligation
+  // conservatively prevents exporting any prefix-only candidate evidence.
+  void uncheckedCandidates(Loop *l) {
+    if (opts.induction || !opts.candidates)
+      return;
+    auto &list = opts.candidates->list;
+    for (size_t n = 0; n < list.size(); ++n)
+      if (list[n].header == l->getHeader()) {
+        ClaimKey key{&list[n], l};
+        claim(checks::Property::Assertion, loopLocation(l), "unchecked loop invariant candidate",
+              "", 0, t.boolean(true), key);
+        checks[claims.lookup(key)].baseCandidate = n;
+      }
   }
 
   void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
@@ -2096,9 +2113,14 @@ private:
       if (!pragma && getBooleanLoopAttribute(l, "llvm.loop.unroll.enable"))
         pragma = 0;
     }
+    // Only explicit header visits supply base candidate evidence.
+    bool baseCandidates = !opts.induction && opts.candidates &&
+        llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
     if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start))
+        !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start)) {
+      uncheckedCandidates(l);
       return;
+    }
     unsigned number = fi.loopNumber.lookup(l);
     auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -2139,6 +2161,8 @@ private:
           opts.finishedLoops->insert(header);
         return;
       }
+      if (baseCandidates)
+        candidates(l, fi, it->second, true, false);
       if (recurrent)
         recurrentVisit(frame, l, i, it->second);
       if (i == start)
@@ -2146,8 +2170,10 @@ private:
       if (i > 0) {
         Term reached = anyGuard(it->second);
         if (unwind && i >= unwind) {
-          if (iterateRest(frame, fi, l, i))
+          if (iterateRest(frame, fi, l, i)) {
+            uncheckedCandidates(l);
             return;
+          }
           if (BasicBlock *body = incremental ? testedBody(l) : nullptr) {
             // Save the state before the header: a deeper bound replays it
             // from the same memory and bindings. At this bound its exit paths
@@ -2471,7 +2497,7 @@ private:
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
     // A loop before the sequential step's loop: its candidates hold at every
-    // header a run reaches, since its own step checks them.
+    // header a run reaches, justified by its step or its completed base walk.
     if (opts.inductionHeader)
       candidates(l, fi, frame.arrivals[header], false, true);
     iterating = &tr;
