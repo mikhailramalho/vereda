@@ -162,9 +162,10 @@ Term Memory::size(Term obj) {
   };
   // Through every choice down to constant IDs, as a pointer loaded from a
   // table at an unknown index has: the size is then the same choice of the
-  // objects' sizes, which folds where they agree and reads the sizes array
-  // at no symbolic index. A worklist, as garbage(): the choices can chain
-  // deeply. An ID that is neither keeps its one read of the array.
+  // objects' constant sizes, which folds where they agree. Foreign constant
+  // IDs keep their array rows as leaves. A worklist, as garbage(): the
+  // choices can chain deeply. A real object of symbolic size, or an ID
+  // that is neither constant nor a choice, keeps the one array read.
   DenseMap<const void *, Term> memo;
   SmallVector<std::pair<Term, bool>, 16> work{{obj, false}};
   while (!work.empty()) {
@@ -172,9 +173,12 @@ Term Memory::size(Term obj) {
     if (memo.contains(o.id()))
       continue;
     Term c, x, y;
-    if (t.constant(o)) {
+    if (const APInt *id = t.constant(o)) {
       Term size = row(o);
-      if (!t.constant(size))
+      // A foreign constant ID has no allocation size to distribute: its
+      // constant-index array read stays shared, even inside the choice.
+      // Real symbolic allocation sizes retain the original array read.
+      if (!t.constant(size) && id->ult(objects.size()))
         return row(obj);
       memo[o.id()] = size;
     } else if (!t.projectedChoice(o, c, x, y)) {

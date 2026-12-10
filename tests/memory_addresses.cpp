@@ -34,6 +34,36 @@ int main() {
            camada::CheckResult::UNSAT);
     Term unknown = t.symbol("unknown_object", (*solver)->mkBVSort(mem.object(p).width()));
     assert(!t.constant(mem.size(unknown)));
+
+    // Unknown constant provenance keeps its array row, without preventing
+    // the real constant-size leaves of the surrounding choice from folding.
+    Term foreign = t.bv(-1, 32);
+    Term foreignSize = mem.size(foreign);
+    Term withForeign = t.ite(choose, mem.object(larger), foreign);
+    assert(mem.size(withForeign) == t.ite(choose, t.bv(8, bits), foreignSize));
+    Term withNull = t.ite(choose, mem.object(larger), t.bv(0, 32));
+    assert(mem.size(withNull) == t.ite(choose, t.bv(8, bits), t.bv(0, bits)));
+
+    // A real symbolic allocation retains the shared array read instead of
+    // distributing its size into every pointer choice.
+    Term symbolicSize = t.symbol("symbolic_size", (*solver)->mkBVSort(bits));
+    Term dynamic = mem.allocate(symbolicSize, 4, t.boolean(true));
+    Term withDynamic = t.ite(choose, mem.object(dynamic), mem.object(larger));
+    Term array, index;
+    assert(t.selected(mem.size(withDynamic), array, index));
+    assert(index == withDynamic);
+    Term expectedDynamic = t.ite(choose, symbolicSize, t.bv(8, bits));
+    assert((*solver)->checkSatAssuming({t.solverTerm(
+        t.lnot(t.eq(mem.size(withDynamic), expectedDynamic)))}) == camada::CheckResult::UNSAT);
+
+    // A row outside the current object table can be published later. Its
+    // earlier choice must still see that constraint through the same array.
+    Term future = t.bv(mem.objectCount(), 32);
+    Term before = mem.size(t.ite(choose, future, mem.object(larger)));
+    mem.allocate(t.bv(16, bits), 4, t.boolean(true));
+    Term after = t.ite(choose, t.bv(16, bits), t.bv(8, bits));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(before, after)))}) ==
+           camada::CheckResult::UNSAT);
   }
   for (unsigned bits : {32u, 64u})
     for (uint64_t align : {1u, 2u, 4u, 16u, 64u})
