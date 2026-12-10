@@ -239,6 +239,10 @@ def header(origin, mode, args, expected, test_dir, builtins):
     sources call the __ESBMC_ and __CPROVER_ functions in builtins."""
     flags, files, missing = translate(args, test_dir)
     regexes = [r for r in expected if r.split()[0] not in DIRECTIVES]
+    # EOF leaves these buffers uninitialized before printf reads them.
+    if origin in {"cstd/scanf", "cstd/scanf_malloc_2"}:
+        regexes = [r.replace("VERIFICATION SUCCESSFUL", "VERIFICATION FAILED") for r in regexes]
+        mode = "CORE"
     # These pointer-relation tests rely on ESBMC assuming the symbolic size bound.
     if origin in {"esbmc/ptr_rel_huge_object_alloca", "esbmc/ptr_rel_huge_object_vla"}:
         if "--vla-size-check=false" not in flags:

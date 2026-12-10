@@ -3568,6 +3568,41 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
   stripUBAssumptions(*module);
+  // Keep string conversions visible to their read checker: InstCombine
+  // otherwise replaces printf("%s\n", p) with puts(p). Leave other calls
+  // and the separately modelled sprintf family available to LLVM's folds.
+  if (derefCheck)
+    for (Function &f : *module)
+      for (BasicBlock &b : f)
+        for (Instruction &i : b) {
+          auto *call = dyn_cast<CallBase>(&i);
+          Function *to = call ? call->getCalledFunction() : nullptr;
+          if (!to || !to->isDeclaration() ||
+              (to->getName() != "printf" && to->getName() != "fprintf" &&
+               to->getName() != "dprintf"))
+            continue;
+          unsigned params = call->getFunctionType()->getNumParams();
+          StringRef format;
+          if (!params)
+            continue;
+          if (!getConstantStringInfo(call->getArgOperand(params - 1), format)) {
+            // Promotion may reveal a constant format later in this pipeline.
+            call->addFnAttr(Attribute::NoBuiltin);
+            continue;
+          }
+          if (format.contains('$'))
+            continue;
+          for (size_t n = 0; n < format.size(); ++n) {
+            if (format[n] != '%' || ++n == format.size() || format[n] == '%')
+              continue;
+            while (n < format.size() && StringRef("-+ #0'123456789.*hljztLq").contains(format[n]))
+              ++n;
+            if (n < format.size() && (format[n] == 's' || format[n] == 'S')) {
+              call->addFnAttr(Attribute::NoBuiltin);
+              break;
+            }
+          }
+        }
   dropSanitizerChecks(*module, uncheckedSanitizers);
   recordSanitizers(*module);
   nameSanitizerChecks(*module);

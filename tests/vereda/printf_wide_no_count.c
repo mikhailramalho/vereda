@@ -4,9 +4,9 @@
 #include <stdio.h>
 #include <wchar.h>
 #include <assert.h>
-extern void *__VERIFIER_nondet_pointer(void);
+extern int __VERIFIER_nondet_int(void);
 int main(void) {
-  wchar_t *p = __VERIFIER_nondet_pointer();
+  wchar_t p[] = {__VERIFIER_nondet_int(), 0};
   // These strings contain literal n, an escaped %n, or a wide suffix after
   // the last actual %n. None requires wide-input analysis for count effects.
   printf("literal n %%n %ls", p);
