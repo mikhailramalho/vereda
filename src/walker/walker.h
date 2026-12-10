@@ -52,6 +52,11 @@ struct Candidates {
   std::vector<size_t> innerChecks;
   std::vector<const llvm::BasicBlock *> boundHeaders;
   std::vector<const llvm::BasicBlock *> comparisonHeaders;
+  std::vector<const llvm::BasicBlock *> relationalHeaders;
+  std::vector<const llvm::BasicBlock *> relationalOuterHeaders;
+  // The headers at which the walk evaluated list, checked or assumed. Its
+  // formula reads no other candidate of list.
+  std::vector<const llvm::BasicBlock *> headers;
 };
 
 struct Options {

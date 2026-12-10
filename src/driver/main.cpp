@@ -450,10 +450,25 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     return false;
   std::vector<const BasicBlock *> abstractInner;
   std::vector<const BasicBlock *> candidateInner;
+  // A candidate refuted while an inner loop is replaced by its transition
+  // may fail only against that overapproximation. If the step still does
+  // not hold, the next bound gets it back and checks it again, now with the
+  // inner loop perhaps unrolled; a candidate is never assumed unchecked.
+  std::vector<std::pair<size_t, vereda::analysis::Candidate>> suspended;
+  auto restore = [&] {
+    if (suspended.empty())
+      return;
+    for (auto &[index, c] : reverse(suspended))
+      candidates.list.insert(candidates.list.begin() + index, std::move(c));
+    suspended.clear();
+    candidates.checks.clear();
+    retained.reset();
+  };
   try {
     for (;;) {
       if (!retained || !retained->resumable()) {
         candidates.evidence.clear();
+        candidates.headers.clear();
         auto created = vereda::solver::create(solverKind, true);
         if (!created) {
           consumeError(created.takeError());
@@ -528,8 +543,24 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       info() << "Solving inductive step k = " << k << "\n";
       outs().flush();
       vereda::util::Stopwatch solveTime;
+      // Positions in candidates.list of every candidate whose check is true
+      // in the model of the first failing check. Each is refuted under the
+      // same hypotheses, and fewer hypotheses never rescue it, so they are
+      // dropped together. Only while no inner loop is replaced: a refined
+      // transition can keep a candidate that its unrefined one refutes
+      // (docs/survey/2026-12-09-batch-candidate-drop.md).
+      std::vector<size_t> refuted;
       auto decideStep = [&]() {
         auto ignore = [](const vereda::checks::Check &, vereda::solver::Model &) {};
+        refuted.clear();
+        auto collect = [&](const vereda::checks::Check &, vereda::solver::Model &model) {
+          for (size_t n = 0; n < candidates.checks.size(); ++n)
+            if (size_t i = candidates.checks[n]; i != SIZE_MAX)
+              if (const APInt *v = model.value(state.checks[i].violated); v && v->isOne())
+                refuted.push_back(n);
+        };
+        if (abstractInner.empty())
+          return vereda::solver::decide(state.terms, state.checks, false, false, collect);
         if (candidateInner.empty())
           return vereda::solver::decide(state.terms, state.checks, false, false, ignore);
         // A failing property already makes the abstract step inconclusive.
@@ -581,12 +612,16 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                         ? find(candidates.checks, size_t(verdict.check - state.checks.data()))
                         : candidates.checks.end();
       if (failed != candidates.checks.end()) {
-        auto dropped = candidates.list.begin() + (failed - candidates.checks.begin());
-        info() << "Dropped loop invariant candidate " << dropped->describe() << "\n";
-        size_t droppedIndex = dropped - candidates.list.begin();
-        candidates.list.erase(dropped);
-        if (droppedIndex < candidates.evidence.size())
-          candidates.evidence.erase(candidates.evidence.begin() + droppedIndex);
+        if (size_t n = failed - candidates.checks.begin(); !is_contained(refuted, n))
+          refuted = {n};
+        for (size_t n : reverse(refuted)) {
+          info() << "Dropped loop invariant candidate " << candidates.list[n].describe() << "\n";
+          if (!abstractInner.empty())
+            suspended.push_back({n, candidates.list[n]});
+          candidates.list.erase(candidates.list.begin() + n);
+          if (n < candidates.evidence.size())
+            candidates.evidence.erase(candidates.evidence.begin() + n);
+        }
         candidates.checks.clear();
         retained.reset();
         continue;
@@ -660,8 +695,46 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           retained.reset();
           continue;
         }
+        // Relations across nested exits also need the enclosing headers.
+        // Keep their rejection history separate, and try them only after the
+        // existing inner refinements fail. The usual entry and back-edge
+        // obligations check every proposal before the step can prove safety.
+        bool relations = false;
+        for (const BasicBlock *inner : abstractInner) {
+          if (is_contained(candidates.relationalHeaders, inner))
+            continue;
+          auto proposals = vereda::analysis::relationalCandidates(*inner);
+          std::vector<const BasicBlock *> generated{inner};
+          for (auto &c : proposals) {
+            if (is_contained(candidates.relationalHeaders, c.header))
+              continue;
+            if (!is_contained(generated, c.header))
+              generated.push_back(c.header);
+            auto &list = is_contained(abstractInner, c.header) ? candidates.innerBounds : candidates.list;
+            if (none_of(list, [&](const auto &old) {
+                  return old.header == c.header && old.terms == c.terms && old.allowed == c.allowed;
+                })) {
+              list.push_back(std::move(c));
+              relations = true;
+            }
+          }
+          for (const BasicBlock *generatedHeader : generated) {
+            candidates.relationalHeaders.push_back(generatedHeader);
+            if (!is_contained(abstractInner, generatedHeader))
+              candidates.relationalOuterHeaders.push_back(generatedHeader);
+            if (is_contained(abstractInner, generatedHeader) && !is_contained(candidateInner, generatedHeader))
+              candidateInner.push_back(generatedHeader);
+          }
+        }
+        if (relations) {
+          info() << "Inconclusive inner transition; retrying with relational candidates\n";
+          retained.reset();
+          continue;
+        }
       }
       info() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
+      if (!holds)
+        restore();
       return holds;
     }
   } catch (const vereda::Unsupported &e) {
@@ -1152,10 +1225,22 @@ static int run(int argc, char **argv) {
       BMCState rank(std::move(*created), *loop.getHeader()->getParent());
       vereda::walker::Options options;
       bool proven = vereda::walker::ranking(loop, options, *rank.encoder, *rank.memory,
-          [&](vereda::encode::Term bad) {
-            return vereda::encode::checked(*rank.solver,
-                rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)})) ==
-                   camada::CheckResult::UNSAT;
+          [&](vereda::encode::Term bad, ArrayRef<vereda::encode::Term> watch,
+              std::vector<APInt> &values) {
+            auto answer = vereda::encode::checked(*rank.solver,
+                rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)}));
+            if (answer == camada::CheckResult::SAT) {
+              vereda::solver::Model model(*rank.solver, rank.terms);
+              for (vereda::encode::Term term : watch) {
+                const APInt *value = model.value(term);
+                if (!value) {
+                  values.clear();
+                  break;
+                }
+                values.push_back(*value);
+              }
+            }
+            return answer == camada::CheckResult::UNSAT;
           });
       ranked |= proven;
       return proven;
@@ -1265,6 +1350,7 @@ static int run(int argc, char **argv) {
     stepHeaders.push_back(nullptr);
   std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   bool stepUnavailable = false;
+  bool additionalRecurrences = false;
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(*fn);
@@ -1284,31 +1370,101 @@ static int run(int argc, char **argv) {
     // The proof needs every loop's step, so the first inconclusive one ends
     // the round; the later steps resume from their own last bound. A step
     // assumes the candidates of the loops before its own, which their steps
-    // check, so a candidate one step drops is dropped from all of them and
-    // the round starts again; each restart drops one.
-    bool stepsHold = kInduction && k <= maxInductiveStep;
-    if (kInduction && !stepsHold)
-      for (auto &step : retainedSteps)
-        step.reset();
-    for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
-      size_t before = stepCandidates[j].list.size();
-      auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
-                                 stepHeaders[j], j);
-      if (!holds) {
-        errs() << "vereda: " << toString(holds.takeError()) << "\n";
-        return finish(ErrorExit);
+    // check. A changed candidate list is shared with every step and restarts
+    // the round, but a step that held at this bound stays settled unless the
+    // list changed at a header its walk evaluated: its formula reads no other
+    // candidate, so solving it again could only repeat its answer. Lazy
+    // producers visit each header once; other changes drop a candidate.
+    // Rejection history survives these restarts.
+    bool stepsHold, retry;
+    do {
+      retry = false;
+      stepsHold = kInduction && k <= maxInductiveStep;
+      if (kInduction && !stepsHold)
+        for (auto &step : retainedSteps)
+          step.reset();
+      std::vector<bool> settled(stepHeaders.size());
+      for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
+        if (settled[j])
+          continue;
+        auto before = stepCandidates[j].list;
+        auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
+                                   stepHeaders[j], j);
+        if (!holds) {
+          errs() << "vereda: " << toString(holds.takeError()) << "\n";
+          return finish(ErrorExit);
+        }
+        stepsHold = settled[j] = *holds;
+        auto sameCandidate = [](const auto &left, const auto &right) {
+          return left.header == right.header && left.terms == right.terms && left.allowed == right.allowed;
+        };
+        const auto &after = stepCandidates[j].list;
+        if (!std::equal(before.begin(), before.end(), after.begin(), after.end(), sameCandidate)) {
+          // Pair each candidate of after with one of before; the unpaired
+          // ones on either side are the change.
+          std::vector<size_t> from(after.size(), SIZE_MAX);
+          std::vector<bool> paired(before.size());
+          for (size_t m = 0; m < after.size(); ++m)
+            for (size_t n = 0; n < before.size(); ++n)
+              if (!paired[n] && sameCandidate(before[n], after[m])) {
+                paired[n] = true;
+                from[m] = n;
+                break;
+              }
+          std::vector<const BasicBlock *> changed;
+          for (size_t n = 0; n < before.size(); ++n)
+            if (!paired[n])
+              changed.push_back(before[n].header);
+          for (size_t m = 0; m < after.size(); ++m)
+            if (from[m] == SIZE_MAX)
+              changed.push_back(after[m].header);
+          for (size_t i = 0; i < stepHeaders.size(); ++i)
+            if (i != j) {
+              auto &cs = stepCandidates[i];
+              // A settled step keeps its evidence, now by position in after.
+              decltype(cs.evidence) evidence(after.size());
+              for (size_t m = 0; m < after.size(); ++m)
+                if (from[m] < cs.evidence.size())
+                  evidence[m] = cs.evidence[from[m]];
+              cs.evidence = std::move(evidence);
+              cs.list = after;
+              cs.checks.clear();
+              // Preserve local rejection history across another loop's update.
+              // Enclosing proposals are shared, so their history is shared too.
+              for (const BasicBlock *generated : stepCandidates[j].relationalOuterHeaders) {
+                if (!is_contained(stepCandidates[i].relationalHeaders, generated))
+                  stepCandidates[i].relationalHeaders.push_back(generated);
+                if (!is_contained(stepCandidates[i].relationalOuterHeaders, generated))
+                  stepCandidates[i].relationalOuterHeaders.push_back(generated);
+              }
+              retainedSteps[i].reset();
+              if (any_of(changed, [&](const BasicBlock *h) { return is_contained(cs.headers, h); }))
+                settled[i] = false;
+            }
+          stepsHold = kInduction;
+          j = SIZE_MAX; // the loop's increment makes it 0
+        }
       }
-      stepsHold = *holds;
-      if (stepCandidates[j].list.size() != before) {
-        for (size_t i = 0; i < stepHeaders.size(); ++i)
-          if (i != j) {
-            stepCandidates[i] = {stepCandidates[j].list, {}};
-            retainedSteps[i].reset();
+      if (!stepsHold && kInduction && k <= maxInductiveStep && !stepUnavailable &&
+          !additionalRecurrences &&
+          (property == Property::All || property == Property::UnreachCall ||
+           property == Property::NoOverflow)) {
+        additionalRecurrences = true;
+        auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        for (const auto &c : extra)
+          info() << "Loop invariant candidate " << c.describe() << "\n";
+        if (!extra.empty()) {
+          // A fresh walk checks the added claims before assuming any of them.
+          for (size_t j = 0; j < stepHeaders.size(); ++j) {
+            auto &list = stepCandidates[j].list;
+            list.insert(list.end(), extra.begin(), extra.end());
+            stepCandidates[j].checks.clear();
+            retainedSteps[j].reset();
           }
-        stepsHold = kInduction;
-        j = SIZE_MAX; // the loop's increment makes it 0
+          retry = true;
+        }
       }
-    }
+    } while (retry);
     if (stepsHold) {
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       std::vector<vereda::witness::LoopInvariant> invariants;

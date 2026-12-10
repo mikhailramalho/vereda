@@ -56,11 +56,16 @@ struct FunctionInfo {
       for (BasicBlock *succ : successors(bb))
         if (index.lookup(succ) <= index.lookup(bb) && !dt.dominates(succ, bb))
           throw Unsupported("irreducible control flow in " + llvm::demangle(f.getName().str()));
+    auto add = [&](const Loop *region, BasicBlock *bb) {
+      auto &blocks = regionBlocks[region];
+      regionIndex[{region, bb}] = blocks.size();
+      blocks.push_back(bb);
+    };
     for (BasicBlock *bb : rpo) {
       Loop *in = li.getLoopFor(bb);
-      regionBlocks[in].push_back(bb);
+      add(in, bb);
       if (in && in->getHeader() == bb)
-        regionBlocks[in->getParentLoop()].push_back(bb);
+        add(in->getParentLoop(), bb);
     }
     // ESBMC numbers a function's loops in the order of their back edges: an
     // inner loop before the loop around it, siblings in program order.
@@ -73,6 +78,9 @@ struct FunctionInfo {
   LoopInfo li;
   std::unique_ptr<analysis::Loops> loops;
   DenseMap<const Loop *, SmallVector<BasicBlock *, 8>> regionBlocks;
+  // Where each block sits in its region's list, for region() to resume
+  // after it without scanning the list.
+  DenseMap<std::pair<const Loop *, const BasicBlock *>, unsigned> regionIndex;
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
   DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
@@ -1278,12 +1286,14 @@ private:
     auto it = fi.regionBlocks.find(l);
     if (it == fi.regionBlocks.end())
       return;
-    for (BasicBlock *bb : it->second) {
-      if (after) {
-        if (bb == after)
-          after = nullptr;
-        continue;
-      }
+    size_t first = 0;
+    if (after) {
+      auto at = fi.regionIndex.find({l, after});
+      if (at == fi.regionIndex.end())
+        return;
+      first = at->second + 1;
+    }
+    for (BasicBlock *bb : drop_begin(it->second, first)) {
       if (l && cutAtBody(bb))
         return;
       Loop *inner = fi.li.getLoopFor(bb);
@@ -1853,6 +1863,8 @@ private:
     auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
     if (!w || c.terms.empty() || c.header != l->getHeader())
       return false;
+    if (c.modulus && (c.modulus->getBitWidth() != w || c.modulus->isZero()))
+      return false;
     for (const ConstantRange &r : c.allowed)
       if (r.getBitWidth() != w)
         return false;
@@ -1900,6 +1912,8 @@ private:
         x = t.mul(t.bv(coefficient), x);
       sum = sum ? t.add(sum, x) : x;
     }
+    if (c.modulus)
+      sum = t.urem(sum, t.bv(*c.modulus));
     Term in = t.boolean(false);
     for (const ConstantRange &r : c.allowed)
       in = t.lor(in, r.isFullSet() ? t.boolean(true)
@@ -1919,6 +1933,8 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
+    if (!is_contained(opts.candidates->headers, l->getHeader()))
+      opts.candidates->headers.push_back(l->getHeader());
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
     // Only the ordinary candidates keep evidence, for witness invariants.
     auto collect = [&](const auto &list, auto &indices,
@@ -3143,10 +3159,12 @@ private:
     return unsat;
   }
 
+  // False when nothing arrives: a loop header no path reaches still gets a
+  // loop() call, which asks for its guard (#1229).
   Term anyGuard(ArrayRef<Arrival> arrivals) {
-    Term g = arrivals[0].guard;
-    for (unsigned i = 1; i < arrivals.size(); ++i)
-      g = t.lor(g, arrivals[i].guard);
+    Term g = t.boolean(false);
+    for (const Arrival &a : arrivals)
+      g = t.lor(g, a.guard);
     return g;
   }
 
@@ -3350,10 +3368,11 @@ private:
         hull->lo = std::min(hull->lo, range->lo);
         hull->hi = std::max(hull->hi, range->hi);
       }
+      // range() supports at most 64 bits. A full-width interval adds no
+      // fact, and no later arrival narrows it.
+      if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
+        return;
     }
-    // range() supports at most 64 bits. A full-width interval adds no fact.
-    if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
-      return;
     enc.learn(t.land(t.ule(t.bv(hull->lo, result.width()), result),
                      t.ule(result, t.bv(hull->hi, result.width()))), enc.facts);
   }
@@ -4958,7 +4977,9 @@ private:
   // every frame is gone, so only globals and the heap hold pointers; at exit
   // or abort the active frames' locals and registers do too. Abnormal ends
   // count for the flags and valid-memcleanup, but not valid-memsafety, whose
-  // ESBMC SV-COMP wrapper passes --no-abnormal-memory-leak.
+  // ESBMC SV-COMP wrapper passes --no-abnormal-memory-leak. Until the walk
+  // allocates its first heap object no path can lose one, so valid-memsafety
+  // makes no claim and collects no roots.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
@@ -4966,7 +4987,7 @@ private:
     Term lost;
     if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck))
+    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap())
       lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     else
       return;
@@ -5044,16 +5065,21 @@ private:
         at.push_back(&inst);
       else
         at.push_back(callStack[k].state.call);
+      // Reachability is searched only once a bound, unnamed value asks.
       SmallPtrSet<const BasicBlock *, 16> reach;
-      SmallVector<const BasicBlock *, 16> work;
-      for (const Instruction *i : at)
-        append_range(work, successors(i->getParent()));
-      while (!work.empty())
-        if (const BasicBlock *b = work.pop_back_val(); reach.insert(b).second)
-          append_range(work, successors(b));
+      bool searched = false;
       auto usedAfter = [&](const Value &v) {
         if (at.empty())
           return true;
+        if (!searched) {
+          searched = true;
+          SmallVector<const BasicBlock *, 16> work;
+          for (const Instruction *i : at)
+            append_range(work, successors(i->getParent()));
+          while (!work.empty())
+            if (const BasicBlock *b = work.pop_back_val(); reach.insert(b).second)
+              append_range(work, successors(b));
+        }
         return any_of(v.uses(), [&](const Use &u) {
           auto *user = cast<Instruction>(u.getUser());
           const BasicBlock *b = user->getParent();
@@ -5064,39 +5090,56 @@ private:
                  });
         });
       };
+      const RootValues &values = rootValues(*f);
       SmallPtrSet<const Value *, 16> named;
       const auto &precise = preciseRootVariables(*f);
-      for (const Instruction &i : instructions(*f))
-        for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
-          if (auto r = ir::debugRootRecord(d);
-              r && (!precise.lookup(r->variable) || active.coarseRoots.contains(r->variable)))
-            for (Value *v : d.location_ops())
-              named.insert(v);
+      for (const auto &[variable, v] : values.named)
+        if (!precise.lookup(variable) || active.coarseRoots.contains(variable))
+          named.insert(v);
       // A value not bound yet (such as the result of a call still running)
       // holds nothing; a struct's roots are its pointer fields.
-      auto add = [&](const Value &v) {
-        Type *ty = v.getType();
-        if (!hasPointer(ty))
-          return true;
-        Term p = enc.bound(&v);
-        if (!p || !(named.count(&v) || usedAfter(v)))
-          return true;
+      for (const Value *v : values.pointers) {
+        Type *ty = v->getType();
+        Term p = enc.bound(v);
+        if (!p || !(named.count(v) || usedAfter(*v)))
+          continue;
         if (ty->isPointerTy())
           roots.push_back(p);
         else if (ty->isStructTy())
           append_range(roots, mem.valueRoots(p, ty));
         else
-          return false;
-        return true;
-      };
-      for (const Argument &a : f->args())
-        if (!add(a))
           return t.boolean(false);
-      for (const Instruction &i : instructions(*f))
-        if (!add(i))
-          return t.boolean(false);
+      }
     }
     return capture(roots, stackRoots);
+  }
+
+  // A function's values that can hold a pointer, in order, and the ones its
+  // debug root records name, each with its variable.
+  struct RootValues {
+    std::vector<const Value *> pointers;
+    std::vector<std::pair<ir::DebugRootVariable, const Value *>> named;
+  };
+
+  // What untracked reads from f's IR at every return and exit, read once.
+  const RootValues &rootValues(const Function &f) {
+    auto [it, inserted] = rootValueCache.try_emplace(&f);
+    if (inserted) {
+      RootValues &values = it->second;
+      for (const Argument &a : f.args())
+        if (hasPointer(a.getType()))
+          values.pointers.push_back(&a);
+      for (const Instruction &i : instructions(f)) {
+        for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
+          if (auto r = ir::debugRootRecord(d))
+            for (Value *v : d.location_ops())
+              if (hasPointer(v->getType()))
+                values.named.push_back({r->variable, v});
+        if (hasPointer(i.getType()))
+          values.pointers.push_back(&i);
+      }
+    }
+    return it->second;
   }
 
   const DenseMap<ir::DebugRootVariable, bool> &preciseRootVariables(const Function &f) {
@@ -5985,6 +6028,7 @@ private:
   DenseMap<std::pair<const DILocation *, const Function *>, uint32_t> locIds;
   DenseMap<const DbgRecord *, std::optional<CachedDbgAssign>> dbgAssigns;
   DenseMap<const Function *, DenseMap<ir::DebugRootVariable, bool>> rootVariables;
+  DenseMap<const Function *, RootValues> rootValueCache;
   DenseMap<const CondBrInst *, std::optional<CachedBranchSite>> branchSites;
   DenseMap<const CallBase *, CachedNondetSite> nondetSites;
   SmallVector<Function *, 8> stack;

@@ -1,10 +1,12 @@
 #include "analysis/differences.h"
+#include "analysis/recurrences.h"
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/Dominators.h>
+#include <numeric>
 #include <set>
 
 using namespace llvm;
@@ -64,6 +66,32 @@ std::vector<Candidate> differenceCandidates(Function &f) {
     for (PHINode &phi : loop->getHeader()->phis())
       if (phi.getType()->isIntegerTy())
         phis.push_back(&phi);
+    auto propose = [&](PHINode *a, PHINode *b) {
+      unsigned width = a->getType()->getIntegerBitWidth();
+      APInt one(width, 1);
+      Candidate c{loop->getHeader(), {}, {ConstantRange(APInt(width, 0))}};
+      c.terms = {{a, one}, {b, -one},
+                 {a->getIncomingValueForBlock(entry), -one},
+                 {b->getIncomingValueForBlock(entry), one}};
+      out.push_back(std::move(c));
+    };
+    // Phis that add the same constant on every path keep their differences
+    // whatever else is assumed, so the step never refutes one of these
+    // equalities, and n such phis need only the n - 1 that tie each to the
+    // first: they imply the rest. Uninitialized starts are left out, as the
+    // step ignores a candidate over one (docs/survey/2026-12-10-difference-classes.md).
+    SmallVector<std::optional<APInt>> steps;
+    for (PHINode *phi : phis)
+      steps.push_back(isa<Instruction, Argument, ConstantInt>(phi->getIncomingValueForBlock(entry))
+                          ? constantStep(*phi, *loop)
+                          : std::nullopt);
+    SmallVector<unsigned> parent(phis.size());
+    std::iota(parent.begin(), parent.end(), 0);
+    auto root = [&](unsigned i) {
+      while (parent[i] != i)
+        i = parent[i];
+      return i;
+    };
     for (unsigned i = 0; i < phis.size(); ++i) {
       for (unsigned j = i + 1; j < phis.size(); ++j) {
         PHINode *a = phis[i], *b = phis[j];
@@ -84,15 +112,16 @@ std::vector<Candidate> differenceCandidates(Function &f) {
         }
         if (!holds)
           continue;
-        unsigned width = a->getType()->getIntegerBitWidth();
-        APInt one(width, 1);
-        Candidate c{loop->getHeader(), {}, {ConstantRange(APInt(width, 0))}};
-        c.terms = {{a, one}, {b, -one},
-                   {a->getIncomingValueForBlock(entry), -one},
-                   {b->getIncomingValueForBlock(entry), one}};
-        out.push_back(std::move(c));
+        if (steps[i] && steps[j] && *steps[i] == *steps[j]) {
+          unsigned x = root(i), y = root(j);
+          parent[std::max(x, y)] = std::min(x, y);
+        } else
+          propose(a, b);
       }
     }
+    for (unsigned j = 0; j < phis.size(); ++j)
+      if (unsigned i = root(j); i != j)
+        propose(phis[i], phis[j]);
   }
   return out;
 }

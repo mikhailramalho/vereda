@@ -326,10 +326,14 @@ public:
   // hold, so it is never cached here; e itself when nothing folds. A caller
   // that asks under one known and truth again and again passes a memo to
   // keep between its calls: it holds the nodes the budget did not cut, which
-  // a later walk takes from it at no cost to its budget.
+  // a later walk takes from it at no cost to its budget. keep, which a caller
+  // passes when its known is that of the last walk and scratchClears has not
+  // changed since, keeps the ranges that walk found.
   using Assumed = llvm::DenseMap<const void *, Ref>;
   Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {},
-               Assumed *memo = nullptr);
+               Assumed *memo = nullptr, bool keep = false);
+  // How many times the ranges found under a known have been dropped.
+  uint64_t scratchClears = 0;
   // e where cond holds (or fails, when !holds), as assuming rebuilds it
   // under the bounds narrow finds in cond; e itself inside an assuming walk,
   // whose range queries share one cache.
@@ -599,9 +603,10 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // DenseMap shrinks when it clears, so a large query leaves no cost).
   llvm::DenseMap<const void *, std::optional<Range>> scratch;
   void clearScratch() {
+    ++scratchClears;
     scratch.clear();
     sscratch.clear();
-    knownItes = knownSItes = MaxKnownItes;
+    resetKnownBudgets();
   }
   // How many ites one query or comparison under known looks into, range's
   // walk and srange's each. Past them an ite has its range on every path,
@@ -609,11 +614,17 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // itself: a chain of ites a state variable is joined into is otherwise
   // walked again by every query under a path's facts (#594).
   static constexpr unsigned MaxKnownItes = 32;
-  unsigned knownItes = MaxKnownItes, knownSItes = MaxKnownItes;
+  // The same for terms of any kind, ites among them: a sum built in N steps
+  // is otherwise walked whole by every comparison on it (#1233).
+  static constexpr unsigned MaxKnownNodes = 256;
+  struct KnownBudget {
+    unsigned ites = MaxKnownItes, nodes = MaxKnownNodes;
+  } knownBudget, knownSBudget;
+  void resetKnownBudgets() { knownBudget = knownSBudget = {}; }
   // Whether a walk under known goes on into the operands of a term it has
-  // not seen: any but an ite past the budget, which this counts.
-  static bool lookInto(unsigned &budget, bool ite, Known known) {
-    return !ite || !known || (budget && budget--);
+  // not seen, which this counts: not past either budget.
+  static bool lookInto(KnownBudget &budget, bool ite, Known known) {
+    return !known || ((!ite || (budget.ites && budget.ites--)) && budget.nodes && budget.nodes--);
   }
   // How many low bits of e, a sum or product, are known to be zero.
   unsigned zeros(const Ref &e);

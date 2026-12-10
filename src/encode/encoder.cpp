@@ -155,7 +155,8 @@ std::optional<Terms::Bounds> Encoder::known(const Facts &facts, const Term &x) {
 Term Encoder::assuming(Term e) {
   if (!facts.size() || t.constant(e))
     return e;
-  if (!assumedFacts.same(facts)) {
+  bool same = assumedFacts.same(facts);
+  if (!same) {
     assumedCache.clear();
     assumedNodes.clear();
     assumedFacts = facts;
@@ -171,9 +172,14 @@ Term Encoder::assuming(Term e) {
     Term v = root(facts, x);
     return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : decideFloat(x);
   };
+  // The ranges the last walk found under these facts hold here too: a
+  // value built over many steps is then walked one step per query instead
+  // of to the node budget, so a fact far below it still folds (#1258).
+  bool keep = same && t.scratchClears == assumedClears;
   auto bounds = [&](const Term &x) { return known(facts, x); };
-  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth)
-                      : t.assuming(e, bounds, 256, {}, &assumedNodes);
+  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, nullptr, keep)
+                      : t.assuming(e, bounds, 256, {}, &assumedNodes, keep);
+  assumedClears = t.scratchClears;
   assumedCache[e.id()] = r;
   return r;
 }
