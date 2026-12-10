@@ -323,8 +323,13 @@ public:
   // equal to (or always is) reads below it (or the value stored), through
   // not, and, or, ite, concat, extract, extensions and a select's index,
   // over at most a budget of nodes. Equal to e only where known's bounds
-  // hold, so it is never cached here; e itself when nothing folds.
-  Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {});
+  // hold, so it is never cached here; e itself when nothing folds. A caller
+  // that asks under one known and truth again and again passes a memo to
+  // keep between its calls: it holds the nodes the budget did not cut, which
+  // a later walk takes from it at no cost to its budget.
+  using Assumed = llvm::DenseMap<const void *, Ref>;
+  Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {},
+               Assumed *memo = nullptr);
   // e where cond holds (or fails, when !holds), as assuming rebuilds it
   // under the bounds narrow finds in cond; e itself inside an assuming walk,
   // whose range queries share one cache.
@@ -397,8 +402,7 @@ private:
   int decided(const Ref &cmp, Known known, KnownBool truth = {}, unsigned depth = 0);
   unsigned decisionBudget = 64;
   // One node of assuming's walk, memoised in memo, over budget nodes.
-  Ref assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
-              unsigned &budget, KnownBool truth);
+  Ref assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, KnownBool truth);
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,

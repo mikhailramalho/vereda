@@ -3122,12 +3122,11 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
   });
 }
 
-Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
-                   unsigned &budget, KnownBool truth) {
-  if (!budget)
-    return x;
+Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, KnownBool truth) {
   if (auto it = memo.find(x.id()); it != memo.end())
     return it->second;
+  if (!budget)
+    return x;
   if (truth && x.isBool() && !constant(x))
     if (int d = truth(x); d >= 0) {
       --budget;
@@ -3249,16 +3248,19 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
     break;
   }
   }
-  memo[x.id()] = r;
+  // With no budget left, the walk below x may have been cut: a memo kept
+  // between walks must not give that result to one that could go further.
+  if (budget)
+    memo[x.id()] = r;
   return r;
 }
 
-Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth) {
-  llvm::DenseMap<const void *, Ref> memo;
+Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth, Assumed *memo) {
+  Assumed local;
   clearScratch(); // known stays as it is through the walk
   bool outer = inAssuming;
   inAssuming = true;
-  Ref r = assumed(e, known, memo, budget, truth);
+  Ref r = assumed(e, known, memo ? *memo : local, budget, truth);
   inAssuming = outer;
   return r;
 }

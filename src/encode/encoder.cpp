@@ -157,6 +157,7 @@ Term Encoder::assuming(Term e) {
     return e;
   if (!assumedFacts.same(facts)) {
     assumedCache.clear();
+    assumedNodes.clear();
     assumedFacts = facts;
   }
   if (auto it = assumedCache.find(e.id()); it != assumedCache.end())
@@ -170,8 +171,9 @@ Term Encoder::assuming(Term e) {
     Term v = root(facts, x);
     return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : decideFloat(x);
   };
-  Term r = e.isBool() ? t.assuming(e, [&](const Term &x) { return known(facts, x); }, 256, truth)
-                      : t.assuming(e, [&](const Term &x) { return known(facts, x); });
+  auto bounds = [&](const Term &x) { return known(facts, x); };
+  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth)
+                      : t.assuming(e, bounds, 256, {}, &assumedNodes);
   assumedCache[e.id()] = r;
   return r;
 }

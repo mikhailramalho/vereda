@@ -412,9 +412,15 @@ private:
     Term x, sign; // sign: copysign's second operand
   };
   llvm::DenseMap<const void *, SignOp> signOps;
-  // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id.
+  // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id,
+  // and the nodes its walks of data folded in full (Terms::assuming's memo):
+  // a value built from an earlier one is walked down to that one only.
+  // Boolean values, which Boolean facts fold too, get a new memo per walk:
+  // with a shared one their walks reach further, and lib_glob_append's
+  // formula grew by 9% and took a quarter longer to solve.
   Facts assumedFacts;
   llvm::DenseMap<const void *, Term> assumedCache;
+  Terms::Assumed assumedNodes;
   // The symbols fresh() made; per name, the next number it gives, the
   // numbers at the active checkpoint, and how many it has made.
   unsigned freshCount = 0;
