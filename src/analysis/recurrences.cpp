@@ -223,11 +223,53 @@ static bool offsets(Value *v, PHINode &phi, Loop &loop, const APInt &offset,
   return valid;
 }
 
+struct ExitCounter {
+  PHINode *phi;
+  APInt start;
+  APInt step;
+};
+
+// Find an unsigned affine counter in the header's exit test. Its bounds,
+// and every relation proposed from it below, still need induction checks.
+static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
+  auto *branch = dyn_cast<CondBrInst>(loop.getHeader()->getTerminator());
+  if (!branch || loop.contains(branch->getSuccessor(0)) ==
+                     loop.contains(branch->getSuccessor(1)))
+    return std::nullopt;
+  auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
+  if (!cmp)
+    return std::nullopt;
+  auto predicate = cmp->getPredicate();
+  auto *phi = dyn_cast<PHINode>(cmp->getOperand(0));
+  Value *limit = cmp->getOperand(1);
+  if (!phi) {
+    phi = dyn_cast<PHINode>(limit);
+    limit = cmp->getOperand(0);
+    predicate = ICmpInst::getSwappedPredicate(predicate);
+  }
+  if (!loop.contains(branch->getSuccessor(0)))
+    predicate = ICmpInst::getInversePredicate(predicate);
+  if (!phi || phi->getParent() != loop.getHeader() || !phi->getType()->isIntegerTy() ||
+      !loop.isLoopInvariant(limit) ||
+      (predicate != ICmpInst::ICMP_ULT && predicate != ICmpInst::ICMP_ULE))
+    return std::nullopt;
+  auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(phi));
+  if (!rec || rec->getLoop() != &loop || !rec->isAffine())
+    return std::nullopt;
+  auto *start = dyn_cast<SCEVConstant>(rec->getStart());
+  auto *step = dyn_cast<SCEVConstant>(rec->getStepRecurrence(se));
+  if (!start || !step || start->getAPInt().isNegative() ||
+      !step->getAPInt().isStrictlyPositive())
+    return std::nullopt;
+  return ExitCounter{phi, start->getAPInt(), step->getAPInt()};
+}
+
 // Remainders are checked claims, including for unsigned updates that can wrap.
 // Signed source values use the same integer IR types. Their unsigned view can
 // lose a congruence at zero or on wrapping; the preservation check must reject
 // it.
-static void remainderCandidates(std::vector<Candidate> &out, Loop &loop) {
+static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarEvolution &se) {
+  auto counter = exitCounter(loop, se);
   for (PHINode &phi : loop.getHeader()->phis()) {
     if (!phi.getType()->isIntegerTy())
       continue;
@@ -282,6 +324,22 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop) {
       c.allowed.push_back(ConstantRange(remainder));
       out.push_back(std::move(c));
     }
+    auto *initial = dyn_cast<ConstantInt>(start);
+    if (!moduli.empty() && counter && &phi != counter->phi && w > 1 &&
+        counter->step.getBitWidth() == w && initial &&
+        initial->getValue() == counter->start &&
+        llvm::any_of(deltas, [](const APInt &d) { return d.isZero(); }) &&
+        llvm::any_of(deltas, [](const APInt &d) { return !d.isZero(); }) &&
+        llvm::all_of(deltas, [&](const APInt &d) {
+          return !d.isNegative() && d.ule(counter->step);
+        })) {
+      // Conditional counters can otherwise admit high-bit modular aliases.
+      // Propose both ranges together, but assume neither without checking it.
+      ConstantRange nonnegative(APInt(w, 0), APInt::getSignedMinValue(w));
+      APInt one(w, 1);
+      out.push_back({loop.getHeader(), {{&phi, one}}, {nonnegative}});
+      out.push_back({loop.getHeader(), {{counter->phi, one}, {&phi, -one}}, {nonnegative}});
+    }
   }
 }
 
@@ -297,7 +355,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   std::vector<Candidate> out;
   for (Loop *l : li.getLoopsInPreorder()) {
     if (additional)
-      remainderCandidates(out, *l);
+      remainderCandidates(out, *l, se);
     struct Recurrence {
       Value *value;
       const SCEV *start;
