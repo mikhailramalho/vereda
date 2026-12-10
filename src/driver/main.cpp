@@ -542,8 +542,24 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       info() << "Solving inductive step k = " << k << "\n";
       outs().flush();
       vereda::util::Stopwatch solveTime;
+      // Positions in candidates.list of every candidate whose check is true
+      // in the model of the first failing check. Each is refuted under the
+      // same hypotheses, and fewer hypotheses never rescue it, so they are
+      // dropped together. Only while no inner loop is replaced: a refined
+      // transition can keep a candidate that its unrefined one refutes
+      // (docs/survey/2026-12-09-batch-candidate-drop.md).
+      std::vector<size_t> refuted;
       auto decideStep = [&]() {
         auto ignore = [](const vereda::checks::Check &, vereda::solver::Model &) {};
+        refuted.clear();
+        auto collect = [&](const vereda::checks::Check &, vereda::solver::Model &model) {
+          for (size_t n = 0; n < candidates.checks.size(); ++n)
+            if (size_t i = candidates.checks[n]; i != SIZE_MAX)
+              if (const APInt *v = model.value(state.checks[i].violated); v && v->isOne())
+                refuted.push_back(n);
+        };
+        if (abstractInner.empty())
+          return vereda::solver::decide(state.terms, state.checks, false, false, collect);
         if (candidateInner.empty())
           return vereda::solver::decide(state.terms, state.checks, false, false, ignore);
         // A failing property already makes the abstract step inconclusive.
@@ -595,14 +611,16 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                         ? find(candidates.checks, size_t(verdict.check - state.checks.data()))
                         : candidates.checks.end();
       if (failed != candidates.checks.end()) {
-        auto dropped = candidates.list.begin() + (failed - candidates.checks.begin());
-        info() << "Dropped loop invariant candidate " << dropped->describe() << "\n";
-        size_t droppedIndex = dropped - candidates.list.begin();
-        if (!abstractInner.empty())
-          suspended.push_back({droppedIndex, *dropped});
-        candidates.list.erase(dropped);
-        if (droppedIndex < candidates.evidence.size())
-          candidates.evidence.erase(candidates.evidence.begin() + droppedIndex);
+        if (size_t n = failed - candidates.checks.begin(); !is_contained(refuted, n))
+          refuted = {n};
+        for (size_t n : reverse(refuted)) {
+          info() << "Dropped loop invariant candidate " << candidates.list[n].describe() << "\n";
+          if (!abstractInner.empty())
+            suspended.push_back({n, candidates.list[n]});
+          candidates.list.erase(candidates.list.begin() + n);
+          if (n < candidates.evidence.size())
+            candidates.evidence.erase(candidates.evidence.begin() + n);
+        }
         candidates.checks.clear();
         retained.reset();
         continue;
