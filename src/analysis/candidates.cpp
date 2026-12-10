@@ -315,6 +315,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
     if (!additionalRecurrences) {
       for (auto &c : differenceCandidates(*f))
         out.push_back(std::move(c));
+    } else {
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
     }
@@ -329,9 +330,32 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
         if (Function *callee = ir::calledFunction(*call))
           work.push_back(callee);
   }
-  // Producers can propose the same claim; the step would check it twice.
+  // Producers can propose the same claim; the step would check it twice. They
+  // can also write it in two forms: the differences keep constant starts as
+  // terms where the recurrences fold them into the allowed values. So compare
+  // candidates with constant terms of the sum's width folded into the allowed
+  // values (exact under wrapping, but not under a remainder) and the terms
+  // sorted. The first form proposed stays.
+  auto normal = [](Candidate c) {
+    unsigned w = c.allowed.empty() ? 1 : c.allowed.front().getBitWidth();
+    if (!c.modulus &&
+        all_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() == w; })) {
+      APInt offset(w, 0);
+      erase_if(c.terms, [&](const auto &term) {
+        auto *constant = dyn_cast<ConstantInt>(term.first);
+        if (!constant || constant->getBitWidth() != w || term.second.getBitWidth() != w)
+          return false;
+        offset += term.second * constant->getValue();
+        return true;
+      });
+      for (ConstantRange &r : c.allowed)
+        r = r.subtract(offset);
+    }
+    stable_sort(c.terms, [](const auto &l, const auto &r) { return l.first < r.first; });
+    return c.describe();
+  };
   std::set<std::pair<const BasicBlock *, std::string>> unique;
-  erase_if(out, [&](const Candidate &c) { return !unique.emplace(c.header, c.describe()).second; });
+  erase_if(out, [&](const Candidate &c) { return !unique.emplace(c.header, normal(c)).second; });
   return out;
 }
 

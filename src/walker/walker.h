@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace vereda::walker {
@@ -35,7 +36,7 @@ enum class Property {
   Termination,
 };
 
-// The inductive step's loop-header candidates (analysis/candidates.h). The
+// The base walk's or inductive step's loop-header candidates (analysis/candidates.h). The
 // walk records in checks, by position in list, the index of each one's
 // check; SIZE_MAX for one it did not check. Evidence distinguishes the entry
 // obligation from the step obligation when exporting proved candidates.
@@ -54,6 +55,9 @@ struct Candidates {
   std::vector<const llvm::BasicBlock *> comparisonHeaders;
   std::vector<const llvm::BasicBlock *> relationalHeaders;
   std::vector<const llvm::BasicBlock *> relationalOuterHeaders;
+  // The headers at which the walk evaluated list, checked or assumed. Its
+  // formula reads no other candidate of list.
+  std::vector<const llvm::BasicBlock *> headers;
 };
 
 struct Options {
@@ -85,7 +89,9 @@ struct Options {
   bool uninitCheck = false;   // check reads of uninitialised local/heap memory
   // Maximum SCEV constant max backedge-taken count for which a non-summarised
   // loop unrolls to completion in one walk (and skips per-iteration solver
-  // feasibility queries), 0 when explicit --unwind N is active.
+  // feasibility queries), 0 when explicit --unwind N is active. Under
+  // incremental BMC, also how many iterations past the bound the loops whose
+  // exit tests fold get in all, over the walk.
   unsigned maxBoundedUnroll = 0;
   // --unwindsetname: the bound of some loops, by function and loop number,
   // in place of unwind.
@@ -106,10 +112,13 @@ struct Options {
   std::vector<const llvm::BasicBlock *> candidateInner;
   // Check indices and headers of inner unwinding obligations in this walk.
   std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
-  // The step's header candidates, or none.
+  // Header candidates: checked without assumptions at every base visit,
+  // or checked/assumed by the inductive step. None outside k-induction.
   Candidates *candidates = nullptr;
   // Header entry guards from the reachable base walk, for witness provenance.
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;
+  // Reached loop cuts with no remaining body arrival. Retained with the base prefix.
+  std::set<const llvm::BasicBlock *> *finishedLoops = nullptr;
 };
 
 // Headers of reachable outer loops, in a stable order. The induction walk audits shape
@@ -153,12 +162,15 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
 
 // A prefix-free transition for a scalar loop without inner loops. Integer
 // inputs defined outside it are fresh roots, including enclosing-loop phis;
-// total scalar SSA identities between those roots are retained. The
-// client must audit the body as total integer SSA with nondet/assume calls;
-// no entry assumptions or effects of a truncated inner loop are used.
+// total scalar SSA identities between those roots are retained. With
+// entryGuards, genuine dominating edges outside every loop also constrain
+// those same roots. The client must then audit the entire function as total
+// integer SSA and require a top-level loop. It must always audit the body as
+// total integer SSA with nondet/assume calls;
+// no prefix execution or effects of a truncated inner loop are used.
 llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
-    Trace &trace, std::vector<Transition> &out);
+    Trace &trace, std::vector<Transition> &out, bool entryGuards = false);
 
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the

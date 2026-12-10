@@ -5,6 +5,7 @@
 // candidate is wrong: on the entry arrival,
 // or one iteration after a havoc that satisfies all of them.
 #undef NDEBUG
+#include "analysis/recurrences.h"
 #include "encode/encoder.h"
 #include "solver/solver.h"
 #include "walker/walker.h"
@@ -21,6 +22,8 @@ struct Claim {
   const char *value;
   unsigned lo, hi;
   bool fails; // its check
+  enum Guard { None, True, False, HeaderPhi, Global, WrongWidth, ForeignArgument } guard = None;
+  bool ignored = false;
 };
 
 static void compare(bool safe, bool callee, std::vector<Claim> claims,
@@ -109,6 +112,25 @@ secondexit:
                                            : static_cast<const llvm::Value *>(&header->front());
     candidates.list.push_back({header, {{v, llvm::APInt(32, 1)}},
                                {llvm::ConstantRange(llvm::APInt(32, c.lo), llvm::APInt(32, c.hi))}});
+    auto zero = llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 0);
+    auto minusOne = llvm::ConstantInt::getSigned(llvm::Type::getInt32Ty(ctx), -1);
+    auto &candidate = candidates.list.back();
+    if (c.guard == Claim::True)
+      candidate.ifSignedLE = std::make_pair(minusOne, zero);
+    else if (c.guard == Claim::False)
+      candidate.ifSignedLE = std::make_pair(zero, minusOne);
+    else if (c.guard == Claim::HeaderPhi)
+      candidate.ifSignedLE = std::make_pair(&header->front(), zero);
+    else if (c.guard == Claim::Global)
+      candidate.ifSignedLE = std::make_pair(module->getNamedGlobal("g"), zero);
+    else if (c.guard == Claim::WrongWidth)
+      candidate.ifSignedLE = std::make_pair(llvm::ConstantInt::getTrue(ctx), zero);
+    else if (c.guard == Claim::ForeignArgument) {
+      auto *other = llvm::Function::Create(
+          llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {llvm::Type::getInt32Ty(ctx)}, false),
+          llvm::GlobalValue::ExternalLinkage, "other", *module);
+      candidate.ifSignedLE = std::make_pair(other->getArg(0), zero);
+    }
   }
   walker::Options opts;
   opts.candidates = &candidates;
@@ -143,6 +165,10 @@ secondexit:
     }
     assert(candidates.checks == freshCandidates.checks);
     for (size_t n = 0; n < claims.size(); ++n) {
+      if (claims[n].ignored) {
+        assert(candidates.checks[n] == SIZE_MAX);
+        continue;
+      }
       auto violated = terms.solverTerm(checks[candidates.checks[n]].violated);
       assert(solver->checkSatAssuming({violated}) ==
              (claims[n].fails ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
@@ -152,7 +178,185 @@ secondexit:
   }
 }
 
+// Each extra range is a real entry and preservation obligation, even when
+// another candidate also holds. Both are refuted by legitimate wrapping states.
+static void conditionalCandidateChecks() {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(R"IR(target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+target triple = "x86_64-unknown-linux-gnu"
+declare void @reach_error()
+declare i8 @__VERIFIER_nondet_uchar()
+declare void @__VERIFIER_assume(i32)
+define i32 @main() {
+entry:
+ %n = call i8 @__VERIFIER_nondet_uchar()
+ %large = icmp uge i8 %n, -2
+ %a = zext i1 %large to i32
+ call void @__VERIFIER_assume(i32 %a)
+ br label %head
+head:
+ %i = phi i8 [ 0, %entry ], [ %inext, %head2 ]
+ %j = phi i8 [ 0, %entry ], [ %jnext, %head2 ]
+ %more = icmp ult i8 %i, %n
+ br i1 %more, label %body, label %exit
+body:
+ %inext = add i8 %i, 4
+ %odd = and i8 %inext, 4
+ %choose = icmp ne i8 %odd, 0
+ %added = add i8 %j, 3
+ %jnext = select i1 %choose, i8 %added, i8 %j
+ %rem = urem i8 %jnext, 3
+ %bad = icmp ne i8 %rem, 0
+ br i1 %bad, label %fail, label %head2
+head2:
+ br label %head
+fail:
+ call void @reach_error()
+ ret i32 0
+exit:
+ ret i32 0
+}
+)IR", diagnostic, ctx);
+  assert(module);
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto solver = std::move(*created);
+  encode::Terms terms(*solver);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  checks::Checks checks;
+  walker::Trace trace;
+  auto &entry = *module->getFunction("main");
+  walker::Candidates candidates;
+  candidates.list = analysis::recurrenceCandidates(entry, true);
+  walker::Options opts;
+  opts.candidates = &candidates;
+  opts.induction = 1;
+  opts.summarise = false;
+  opts.showIterations = false;
+  auto error = walker::walk(entry, opts, encoder, memory, checks, trace);
+  assert(!error);
+  unsigned refuted = 0;
+  llvm::ConstantRange nonnegative(llvm::APInt(8, 0), llvm::APInt::getSignedMinValue(8));
+  for (size_t n = 0; n < candidates.list.size(); ++n) {
+    const auto &candidate = candidates.list[n];
+    if (candidate.modulus || candidate.allowed.size() != 1 ||
+        candidate.allowed.front() != nonnegative)
+      continue;
+    assert(candidates.checks[n] != SIZE_MAX);
+    assert(candidates.evidence[n].entryChecked && candidates.evidence[n].stepChecked);
+    auto violated = terms.solverTerm(checks[candidates.checks[n]].violated);
+    assert(solver->checkSatAssuming({violated}) == camada::CheckResult::SAT);
+    ++refuted;
+  }
+  assert(refuted == 2);
+}
+
+// Base evidence must include intermediate headers and the exit header, and
+// must roll back and replay just like ordinary claims. An unevaluable
+// candidate supplies no evidence. Internal failures never become program bugs.
+static void baseCandidates(bool summarized = false) {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  std::string ir = R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %x = phi i32 [0, %entry], [%next, %body]
+  %more = icmp ult i32 %x, 3
+  br i1 %more, label %body, label %exit
+body:
+  %next = add i32 %x, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)";
+  if (summarized)
+    ir.replace(ir.find("icmp ult i32 %x, 3"), std::string("icmp ult i32 %x, 3").size(),
+               "icmp ult i32 %x, 300");
+  auto module = llvm::parseAssemblyString(ir, diagnostic, ctx);
+  assert(module);
+  auto &entry = *module->getFunction("main");
+  const auto *header = &*std::next(entry.begin());
+  auto range = [](unsigned lo, unsigned hi) {
+    return llvm::ConstantRange(llvm::APInt(32, lo), llvm::APInt(32, hi));
+  };
+  walker::Candidates candidates;
+  for (auto allowed : {llvm::SmallVector<llvm::ConstantRange, 1>{range(0, 4)},
+                       llvm::SmallVector<llvm::ConstantRange, 1>{range(0, 1), range(3, 4)},
+                       llvm::SmallVector<llvm::ConstantRange, 1>{range(0, 3)}})
+    candidates.list.push_back({header, {{&header->front(), llvm::APInt(32, 1)}}, allowed});
+  candidates.list.push_back({header, {{&header->front(), llvm::APInt(16, 1)}},
+                            {llvm::ConstantRange(llvm::APInt(16, 0), llvm::APInt(16, 4))}});
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto solver = std::move(*created);
+  encode::Terms terms(*solver);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  checks::Checks checks;
+  walker::Trace trace;
+  std::set<const llvm::BasicBlock *> finished;
+  walker::Options opts;
+  opts.unwind = 1;
+  opts.candidates = &candidates;
+  opts.finishedLoops = &finished;
+  opts.showIterations = false;
+  // The longer variant exercises missing header evidence through a summary.
+  opts.summarise = summarized;
+  walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
+  for (unsigned k : (summarized ? std::vector<unsigned>{1} : std::vector<unsigned>{1, 2, 4})) {
+    auto error = walk.advance(k);
+    assert(!error);
+    memory::Memory freshMemory(terms, module->getDataLayout());
+    encode::Encoder freshEncoder(terms, freshMemory);
+    checks::Checks freshChecks;
+    walker::Trace freshTrace;
+    walker::Candidates freshCandidates{candidates.list, {}};
+    auto freshOpts = opts;
+    freshOpts.unwind = k;
+    freshOpts.candidates = &freshCandidates;
+    error = walker::walk(entry, freshOpts, freshEncoder, freshMemory, freshChecks, freshTrace);
+    assert(!error);
+    assert(checks.size() == freshChecks.size());
+    unsigned seen = 0;
+    for (size_t i = 0; i < checks.size(); ++i) {
+      auto different = terms.lnot(terms.eq(checks[i].violated, freshChecks[i].violated));
+      assert(solver->checkSatAssuming({terms.solverTerm(different)}) == camada::CheckResult::UNSAT);
+      if (checks[i].baseCandidate == SIZE_MAX)
+        continue;
+      unsigned n = checks[i].baseCandidate;
+      ++seen;
+      bool fails = summarized || n == 1 || (n == 2 && k == 4);
+      assert(solver->checkSatAssuming({terms.solverTerm(checks[i].violated)}) ==
+             (fails ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
+    }
+    // A summary marks all candidates unchecked; explicit visits ignore the
+    // fourth, unevaluable candidate. Neither case can export its evidence.
+    assert(seen == (summarized ? 4u : 3u));
+    auto verdict = solver::decide(terms, checks, true, true, [](const auto &, auto &) {});
+    for (size_t i = 0; i < checks.size(); ++i)
+      if (checks[i].baseCandidate != SIZE_MAX)
+        assert(verdict.status[i] == solver::Status::NotChecked);
+    if (k == 4 || summarized) {
+      assert(summarized || finished.contains(header));
+      assert(verdict.kind == solver::Verdict::Safe);
+      bool used;
+      auto fresh = solver::decideNonIncremental(terms, checks, true, true,
+                                               [](const auto &, auto &) {}, used);
+      assert(fresh.kind == solver::Verdict::Safe);
+    }
+  }
+}
+
 int main() {
+  baseCandidates();
+  baseCandidates(true);
+  conditionalCandidateChecks();
   // x stays in {0,1} for the safe machine, and g holds the last x; the
   // false machine counts x up. Each check rests on the other candidates
   // assumed at the havoc: there g in [0,2) follows from x in [0,2), and x in
@@ -168,4 +372,10 @@ int main() {
     for (unsigned target : {0u, 1u})
       for (bool safe : {true, false})
         compare(safe, callee, {}, true, target);
+  // The condition is an antecedent, never an assumption on the state.
+  // Signed -1<=0 is true, whereas 0<=-1 is false.
+  compare(true, false, {{"x", 1, 2, true, Claim::True}});
+  compare(false, false, {{"x", 1, 2, false, Claim::False}});
+  for (auto guard : {Claim::HeaderPhi, Claim::Global, Claim::WrongWidth, Claim::ForeignArgument})
+    compare(false, false, {{"x", 1, 2, false, guard, true}});
 }

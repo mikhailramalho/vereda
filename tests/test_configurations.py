@@ -8,7 +8,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +25,16 @@ with open(os.environ["CONFIG_TEST_LOG"], "a") as log:
     log.write(json.dumps(dict(args=sys.argv[1:], cwd=os.getcwd())) + "\\n")
 if "--slow" in sys.argv:
     time.sleep(60)
+if "--error-tail-long" in sys.argv:
+    print("y" * 8000 + "tail-end")
+    sys.exit(6)
+if "--error-tail" in sys.argv:
+    print("omitted early output")
+    print("x" * 8000)
+    for i in range(20):
+        print("diagnostic line", i)
+    print("vereda.py: cannot run llvm-link: missing file")
+    sys.exit(6)
 if "--oom-verdict" in sys.argv:
     print("VERIFICATION SUCCESSFUL")
     print("out of memory")
@@ -208,7 +221,7 @@ class Configurations(unittest.TestCase):
                 "--list", str(names), "base-binary", "head-binary"]
         output = io.StringIO()
         with patch.object(bench, "ROOT", str(self.root)), patch.object(sys, "argv", argv), \
-             contextlib.redirect_stdout(output):
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             code = bench.main()
         return code, output.getvalue()
 
@@ -259,6 +272,47 @@ class Configurations(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("head gave no verdict", output)
 
+    def test_no_verdict_reports_bounded_base_and_head_output(self):
+        self.test.write_text("// RUN: --error-tail\n")
+        code, output = self.benchmark("suite/sample")
+        self.assertEqual(code, 1, output)
+        self.assertIn("base gave no verdict (ERROR 6)", output)
+        self.assertIn("head gave no verdict (ERROR 6)", output)
+        self.assertEqual(output.count("cannot run llvm-link: missing file"), 2)
+        self.assertNotIn("omitted early output", output)
+        self.assertNotIn("diagnostic line 0\n", output)
+        self.assertIn("diagnostic line 19", output)
+        self.assertLess(len(output), 2 * bench.ERROR_TAIL_CHARS + 1024)
+        self.assertIn("**head gave no verdict**", output)
+
+    def test_error_tail_bounds_a_single_long_line(self):
+        self.test.write_text("// RUN: --error-tail-long\n")
+        code, output = self.benchmark("suite/sample")
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count("tail-end"), 2)
+        self.assertLess(len(output), 2 * bench.ERROR_TAIL_CHARS + 1024)
+
+    def test_stopped_benchmarks_keep_their_classification(self):
+        for flag, expected in [("--slow", bench.TIMEOUT), ("--oom", bench.KILLED)]:
+            with self.subTest(flag=flag):
+                output = io.StringIO()
+                directory = self.root / expected
+                fixture = ([flag], [str(self.test)], None)
+                with contextlib.redirect_stderr(output), bench.started(
+                        str(self.root), "unused", "unused", fixture,
+                        str(directory), 4096) as started:
+                    limit = 0.1 if flag == "--slow" else 5
+                    result = bench.finish(started, time.monotonic() + limit, "head")
+                self.assertEqual(result[-1], expected)
+                self.assertNotIn("output tail", output.getvalue())
+
+    def test_successful_benchmark_does_not_dump_output(self):
+        self.test.write_text("// RUN:\n")
+        code, output = self.benchmark("suite/sample")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("output tail", output)
+        self.assertNotIn("[INFO] Walk time", output)
+
     def test_base_rejecting_new_fixture_is_reported(self):
         self.test.write_text("// RUN: --base-unsupported\n")
         code, output = self.benchmark("suite/sample")
@@ -291,7 +345,7 @@ class Configurations(unittest.TestCase):
         code, output = self.benchmark("suite/sample")
         self.assertEqual(code, 0, output)
         self.assertIn("No regressions.", output)
-        self.assertNotIn("head gave no verdict", output)
+        self.assertNotIn("**head gave no verdict**", output)
 
     def test_future_error_to_verdict_is_reported_as_improvement(self):
         base_suite = self.root / "base" / "tests" / "suite"
@@ -348,6 +402,152 @@ class Configurations(unittest.TestCase):
         self.test.write_text(self.test.read_text() + "// RUN: --unwind 3\n")
         command("cmake", "--build", str(build))
         self.assertIn("suite/sample@run3", registered())
+
+
+class WorkflowBaseline(unittest.TestCase):
+    """Run the workflow's actual cache-selection shell against a local history."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.base = self.root / "base"
+        self.base.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.main = self.commit("code.c", "int main(void) {}\n")
+        tools = self.root / "head/build"
+        tools.mkdir(parents=True)
+        for name in ("clang-path.txt", "rustc-path.txt"):
+            (tools / name).write_text("unused\n")
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        self.env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+                    "GITHUB_REPOSITORY": "test/repo", "GITHUB_OUTPUT": str(self.root / "output"),
+                    "CACHED_COMMIT": self.main, "TOOL_ARCHIVE": str(self.root / "artifact.tar")}
+        (self.root / "output").touch()
+        stub = bindir / "gh"
+        stub.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+            import json, os, shutil, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            with open("gh-calls.jsonl", "a") as log:
+                log.write(json.dumps(args) + "\\n")
+            if args[:2] == ["run", "list"]:
+                if args[args.index("--commit") + 1] == os.environ["CACHED_COMMIT"]:
+                    print("17")
+            elif args[:2] == ["run", "download"]:
+                name = args[args.index("-n") + 1]
+                if name == os.environ.get("MISSING_ARTIFACT"):
+                    sys.exit(1)
+                dest = Path(args[args.index("-D") + 1])
+                dest.mkdir(parents=True, exist_ok=True)
+                if name == "vereda":
+                    shutil.copyfile(os.environ["TOOL_ARCHIVE"], dest / "vereda.tar")
+                else:
+                    (dest / "sample.json").write_text("{}")
+            elif args[:2] != ["run", "watch"]:
+                sys.exit("unexpected gh command")
+            '''))
+        stub.chmod(0o755)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.base), *args],
+                                       text=True, stderr=subprocess.DEVNULL).strip()
+
+    def commit(self, name, contents):
+        (self.base / name).write_text(contents)
+        self.git("add", name)
+        self.git("commit", "-qm", name)
+        return self.git("rev-parse", "HEAD")
+
+    def merge(self, name):
+        self.git("checkout", "-qb", "feature")
+        self.commit(name, "new content\n")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "--no-ff", "-qm", "Merge feature", "feature")
+        return self.git("rev-parse", "HEAD")
+
+    def select(self):
+        binary = self.root / "vereda"
+        binary.write_text(self.env["CACHED_COMMIT"])
+        with tarfile.open(self.root / "artifact.tar", "w") as archive:
+            archive.add(binary, arcname="tool/vereda")
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml"
+        lines = workflow.read_text().splitlines()
+        start = lines.index("      - name: Get the base's numbers from main")
+        start = lines.index("        run: |", start) + 1
+        end = start
+        while end < len(lines) and (not lines[end] or lines[end].startswith("          ")):
+            end += 1
+        result = subprocess.run(["bash", "-e", "-c", textwrap.dedent("\n".join(lines[start:end]))],
+                                cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        output = (self.root / "output").read_text()
+        if "tool=true" in output:
+            self.assertEqual((self.base / "build/vereda").read_text(), self.env["CACHED_COMMIT"])
+            changed = self.git("diff", "--no-renames", "--name-only", self.env["CACHED_COMMIT"], "HEAD")
+            self.assertTrue(all(p.startswith("docs/") or p.endswith(".md")
+                                for p in changed.splitlines()), changed)
+        return output
+
+    def test_exact_main_run_is_reused(self):
+        self.assertEqual(self.select(), "found=true\ntool=true\n")
+
+    def test_linear_docs_commit_reuses_main(self):
+        self.commit("README.md", "documentation\n")
+        self.assertEqual(self.select(), "found=true\ntool=true\n")
+
+    def test_code_commit_without_run_falls_back(self):
+        self.commit("new-test.c", "int new_test;\n")
+        self.assertEqual(self.select(), "")
+
+    def test_code_renamed_to_documentation_is_not_skipped(self):
+        self.git("mv", "code.c", "README.md")
+        self.git("commit", "-qm", "Move code")
+        self.assertEqual(self.select(), "")
+
+    def test_code_merge_without_run_falls_back(self):
+        merge = self.merge("new-test.c")
+        # This is the issue: diff-tree hid the feature and its tests.
+        self.assertEqual(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", merge), "")
+        self.assertEqual(self.select(), "")
+        self.assertFalse((self.root / "base-stats").exists())
+        self.assertFalse((self.base / "build/vereda").exists())
+
+    def test_docs_merge_reuses_identical_code(self):
+        self.merge("README.md")
+        self.assertEqual(self.select(), "found=true\ntool=true\n")
+
+    def test_code_merge_with_exact_run_is_reused(self):
+        self.env["CACHED_COMMIT"] = self.merge("new-test.c")
+        self.assertEqual(self.select(), "found=true\ntool=true\n")
+
+    def test_shallow_parent_falls_back(self):
+        head = self.commit("README.md", "documentation\n")
+        (self.base / ".git/shallow").write_text(head + "\n")
+        self.assertEqual(self.select(), "")
+
+    def test_failed_diff_falls_back(self):
+        self.commit("README.md", "documentation\n")
+        real_git = shutil.which("git")
+        stub = self.root / "bin/git"
+        stub.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                        "if 'diff' in sys.argv:\n    sys.exit(1)\n"
+                        f"os.execv({real_git!r}, [{real_git!r}] + sys.argv[1:])\n")
+        stub.chmod(0o755)
+        self.assertEqual(self.select(), "")
+
+    def test_missing_stats_falls_back(self):
+        self.env["MISSING_ARTIFACT"] = "regress-stats"
+        self.assertEqual(self.select(), "")
+        self.assertFalse((self.root / "base-stats").exists())
+
+    def test_missing_binary_keeps_matching_stats_and_builds_base(self):
+        self.env["MISSING_ARTIFACT"] = "vereda"
+        self.assertEqual(self.select(), "found=true\n")
+        self.assertFalse((self.base / "build/vereda").exists())
 
 
 if __name__ == "__main__":

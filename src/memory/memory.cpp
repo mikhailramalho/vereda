@@ -69,7 +69,17 @@ Term Memory::mask(Term p, Term m) {
   return ptr(obj, t.sub(t.bvand(address(p), m), base(obj)));
 }
 Term Memory::bytePtr(Term p, uint64_t i) {
-  return i ? advance(p, t.bv(i, ptrBits)) : p;
+  if (!i)
+    return p;
+  // A choice of two constant pointers stays one: prepare leaves the known
+  // bytes of such a pointer in place, so each byte of the access must be read
+  // and written a side at a time too. advance may return an object and an
+  // offset that choose on opposite conditions, which split does not see as
+  // one choice (#1079).
+  Term c, x, y;
+  if (t.split(p, c, x, y))
+    return t.ite(c, bytePtr(x, i), bytePtr(y, i));
+  return advance(p, t.bv(i, ptrBits));
 }
 void Memory::ensureLayout(uint64_t id) {
   if (id == 0 || id >= objects.size() || objects[id].laidOut)
@@ -235,6 +245,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
       endBounded = false;
     }
   }
+  if (kind == Kind::Heap)
+    firstHeap = std::min<size_t>(firstHeap, id);
   Term obj = t.bv(id, ObjBits);
   if (sizes)
     t.addConstraint(t.eq(t.select(sizes, obj), size));
@@ -328,6 +340,8 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   }
   for (auto &[r, ts] : takers)
     llvm::erase_if(ts, [&](uint64_t y) { return y >= mark.objects; });
+  if (firstHeap >= mark.objects)
+    firstHeap = SIZE_MAX;
   objects.resize(mark.objects);
   codeAddresses.resize(mark.codeAddresses);
   reserved = mark.reserved;

@@ -223,11 +223,72 @@ static bool offsets(Value *v, PHINode &phi, Loop &loop, const APInt &offset,
   return valid;
 }
 
+struct ExitCounter {
+  PHINode *phi;
+  APInt start;
+  APInt step;
+};
+
+// Find an unsigned affine counter in the header's exit test. Its bounds,
+// and every relation proposed from it below, still need induction checks.
+static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
+  auto *branch = dyn_cast<CondBrInst>(loop.getHeader()->getTerminator());
+  if (!branch || loop.contains(branch->getSuccessor(0)) ==
+                     loop.contains(branch->getSuccessor(1)))
+    return std::nullopt;
+  auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
+  if (!cmp)
+    return std::nullopt;
+  auto predicate = cmp->getPredicate();
+  auto *phi = dyn_cast<PHINode>(cmp->getOperand(0));
+  Value *limit = cmp->getOperand(1);
+  if (!phi) {
+    phi = dyn_cast<PHINode>(limit);
+    limit = cmp->getOperand(0);
+    predicate = ICmpInst::getSwappedPredicate(predicate);
+  }
+  if (!loop.contains(branch->getSuccessor(0)))
+    predicate = ICmpInst::getInversePredicate(predicate);
+  if (!phi || phi->getParent() != loop.getHeader() || !phi->getType()->isIntegerTy() ||
+      !loop.isLoopInvariant(limit) ||
+      (predicate != ICmpInst::ICMP_ULT && predicate != ICmpInst::ICMP_ULE))
+    return std::nullopt;
+  auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(phi));
+  if (!rec || rec->getLoop() != &loop || !rec->isAffine())
+    return std::nullopt;
+  auto *start = dyn_cast<SCEVConstant>(rec->getStart());
+  auto *step = dyn_cast<SCEVConstant>(rec->getStepRecurrence(se));
+  if (!start || !step || start->getAPInt().isNegative() ||
+      !step->getAPInt().isStrictlyPositive())
+    return std::nullopt;
+  return ExitCounter{phi, start->getAPInt(), step->getAPInt()};
+}
+
+std::optional<APInt> constantStep(PHINode &phi, Loop &loop) {
+  std::optional<APInt> step;
+  for (unsigned n = 0; n < phi.getNumIncomingValues(); ++n) {
+    if (!loop.contains(phi.getIncomingBlock(n)))
+      continue;
+    SmallPtrSet<Value *, 16> active;
+    SmallVector<APInt, 4> deltas;
+    if (!offsets(phi.getIncomingValue(n), phi, loop,
+                 APInt(phi.getType()->getIntegerBitWidth(), 0), active, deltas))
+      return std::nullopt;
+    for (const APInt &delta : deltas) {
+      if (step && *step != delta)
+        return std::nullopt;
+      step = delta;
+    }
+  }
+  return step;
+}
+
 // Remainders are checked claims, including for unsigned updates that can wrap.
 // Signed source values use the same integer IR types. Their unsigned view can
 // lose a congruence at zero or on wrapping; the preservation check must reject
 // it.
-static void remainderCandidates(std::vector<Candidate> &out, Loop &loop) {
+static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarEvolution &se) {
+  auto counter = exitCounter(loop, se);
   for (PHINode &phi : loop.getHeader()->phis()) {
     if (!phi.getType()->isIntegerTy())
       continue;
@@ -282,8 +343,27 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop) {
       c.allowed.push_back(ConstantRange(remainder));
       out.push_back(std::move(c));
     }
+    auto *initial = dyn_cast<ConstantInt>(start);
+    if (!moduli.empty() && counter && &phi != counter->phi && w > 1 &&
+        counter->step.getBitWidth() == w && initial &&
+        initial->getValue() == counter->start &&
+        llvm::any_of(deltas, [](const APInt &d) { return d.isZero(); }) &&
+        llvm::any_of(deltas, [](const APInt &d) { return !d.isZero(); }) &&
+        llvm::all_of(deltas, [&](const APInt &d) {
+          return !d.isNegative() && d.ule(counter->step);
+        })) {
+      // Conditional counters can otherwise admit high-bit modular aliases.
+      // Propose both ranges together, but assume neither without checking it.
+      ConstantRange nonnegative(APInt(w, 0), APInt::getSignedMinValue(w));
+      APInt one(w, 1);
+      out.push_back({loop.getHeader(), {{&phi, one}}, {nonnegative}});
+      out.push_back({loop.getHeader(), {{counter->phi, one}, {&phi, -one}}, {nonnegative}});
+    }
   }
 }
+
+static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
+                              ScalarEvolution &se, bool guardEntry);
 
 std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   if (f.isDeclaration())
@@ -297,17 +377,28 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   std::vector<Candidate> out;
   for (Loop *l : li.getLoopsInPreorder()) {
     if (additional)
-      remainderCandidates(out, *l);
+      remainderCandidates(out, *l, se);
     struct Recurrence {
       Value *value;
       const SCEV *start;
       APInt step;
     };
     DenseMap<unsigned, Recurrence> first; // by width
+    std::vector<Candidate> distances;
     auto propose = [&](Value *value, const SCEV *start, const APInt &stride) {
       unsigned w = stride.getBitWidth();
       if (additional)
         congruence(out, l->getHeader(), value, start, stride);
+      if (additional && stride.isNegative() && !isa<GlobalVariable>(value)) {
+        Value *initial = isa<SCEVConstant>(start)
+                             ? cast<SCEVConstant>(start)->getValue()
+                             : cast<SCEVUnknown>(start)->getValue();
+        // The distance from a decreasing accumulator's start is nonnegative.
+        // This is a checked modular range; wrapping can refute the proposal.
+        APInt one(w, 1);
+        distances.push_back({l->getHeader(), {{initial, one}, {value, -one}},
+                              {ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w))}});
+      }
       auto [base, fresh] = first.try_emplace(w, Recurrence{value, start, stride});
       if (fresh || (additional && !isa<GlobalVariable>(value)))
         return;
@@ -336,6 +427,14 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
       if (!step || !isa<SCEVConstant, SCEVUnknown>(start))
         continue;
       propose(&phi, start, step->getAPInt());
+    }
+    if (!distances.empty()) {
+      std::vector<Candidate> bounds;
+      recurrenceBounds(bounds, *l, se, /*guardEntry=*/true);
+      if (!bounds.empty()) {
+        llvm::append_range(out, std::move(distances));
+        llvm::append_range(out, std::move(bounds));
+      }
     }
     if (!additional)
       continue;
@@ -369,6 +468,70 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   return out;
 }
 
+static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
+                              ScalarEvolution &se, bool guardEntry) {
+  Loop *l = &loop;
+  BasicBlock *header = l->getHeader();
+  auto *branch = dyn_cast<CondBrInst>(header->getTerminator());
+  if (!branch)
+    return;
+  auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
+  if (!cmp || l->contains(branch->getSuccessor(0)) ==
+                  l->contains(branch->getSuccessor(1)))
+    return;
+  for (PHINode &phi : header->phis()) {
+    if (!phi.getType()->isIntegerTy())
+      continue;
+    auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(&phi));
+    if (!rec || rec->getLoop() != l || !rec->isAffine())
+      continue;
+    auto *step = dyn_cast<SCEVConstant>(rec->getStepRecurrence(se));
+    if (!step || !step->getAPInt().isStrictlyPositive())
+      continue;
+    auto predicate = cmp->getPredicate();
+    Value *limit = cmp->getOperand(1);
+    if (cmp->getOperand(0) != &phi) {
+      if (limit != &phi)
+        continue;
+      limit = cmp->getOperand(0);
+      predicate = ICmpInst::getSwappedPredicate(predicate);
+    }
+    if (!l->contains(branch->getSuccessor(0)))
+      predicate = ICmpInst::getInversePredicate(predicate);
+    if (predicate != ICmpInst::ICMP_SLT && predicate != ICmpInst::ICMP_ULT &&
+        predicate != ICmpInst::ICMP_SLE && predicate != ICmpInst::ICMP_ULE &&
+        predicate != ICmpInst::ICMP_NE)
+      continue;
+    if (!l->isLoopInvariant(limit))
+      continue;
+    unsigned w = phi.getType()->getIntegerBitWidth();
+    BasicBlock *preheader = l->getLoopPreheader();
+    Value *initial = preheader ? phi.getIncomingValueForBlock(preheader) : nullptr;
+    if (guardEntry && (!initial || w == 1 ||
+                       (predicate != ICmpInst::ICMP_SLT && predicate != ICmpInst::ICMP_SLE)))
+      continue;
+    APInt one(w, 1);
+    auto propose = [&](Value *base, ConstantRange range) {
+      Candidate c{header, {{&phi, one}, {base, -one}}, {range}};
+      if (guardEntry)
+        c.ifSignedLE = std::pair<const Value *, const Value *>{initial, limit};
+      out.push_back(std::move(c));
+    };
+    // These are modular signed differences, not mathematical integers.
+    // Entry and preservation checks reject a range crossed by wrapping.
+    if (!guardEntry && preheader)
+      propose(phi.getIncomingValueForBlock(preheader),
+              ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w)));
+    // A disequality guard may jump past its limit. Preservation must
+    // reject the proposed upper bound in that case too.
+    APInt upper = step->getAPInt();
+    if (predicate == ICmpInst::ICMP_SLE || predicate == ICmpInst::ICMP_ULE)
+      ++upper;
+    if (upper.isStrictlyPositive())
+      propose(limit, ConstantRange(APInt::getSignedMinValue(w), upper));
+  }
+}
+
 std::vector<Candidate> recurrenceBoundCandidates(const BasicBlock &selected) {
   Function &f = *const_cast<Function *>(selected.getParent());
   DominatorTree dt(f);
@@ -378,61 +541,9 @@ std::vector<Candidate> recurrenceBoundCandidates(const BasicBlock &selected) {
   TargetLibraryInfo tli(tlii);
   ScalarEvolution se(f, tli, ac, dt, li);
   std::vector<Candidate> out;
-  for (Loop *l : li.getLoopsInPreorder()) {
-    BasicBlock *header = l->getHeader();
-    if (header != &selected)
-      continue;
-    auto *branch = dyn_cast<CondBrInst>(header->getTerminator());
-    if (!branch)
-      continue;
-    auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
-    if (!cmp || l->contains(branch->getSuccessor(0)) ==
-                    l->contains(branch->getSuccessor(1)))
-      continue;
-    for (PHINode &phi : header->phis()) {
-      if (!phi.getType()->isIntegerTy())
-        continue;
-      auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(&phi));
-      if (!rec || rec->getLoop() != l || !rec->isAffine())
-        continue;
-      auto *step = dyn_cast<SCEVConstant>(rec->getStepRecurrence(se));
-      if (!step || !step->getAPInt().isStrictlyPositive())
-        continue;
-      auto predicate = cmp->getPredicate();
-      Value *limit = cmp->getOperand(1);
-      if (cmp->getOperand(0) != &phi) {
-        if (limit != &phi)
-          continue;
-        limit = cmp->getOperand(0);
-        predicate = ICmpInst::getSwappedPredicate(predicate);
-      }
-      if (!l->contains(branch->getSuccessor(0)))
-        predicate = ICmpInst::getInversePredicate(predicate);
-      if (predicate != ICmpInst::ICMP_SLT && predicate != ICmpInst::ICMP_ULT &&
-          predicate != ICmpInst::ICMP_SLE && predicate != ICmpInst::ICMP_ULE &&
-          predicate != ICmpInst::ICMP_NE)
-        continue;
-      if (!l->isLoopInvariant(limit))
-        continue;
-      unsigned w = phi.getType()->getIntegerBitWidth();
-      APInt one(w, 1);
-      auto propose = [&](Value *base, ConstantRange range) {
-        out.push_back({header, {{&phi, one}, {base, -one}}, {range}});
-      };
-      // These are modular signed differences, not mathematical integers.
-      // Entry and preservation checks reject a range crossed by wrapping.
-      if (BasicBlock *preheader = l->getLoopPreheader())
-        propose(phi.getIncomingValueForBlock(preheader),
-                ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w)));
-      // A disequality guard may jump past its limit. Preservation must
-      // reject the proposed upper bound in that case too.
-      APInt upper = step->getAPInt();
-      if (predicate == ICmpInst::ICMP_SLE || predicate == ICmpInst::ICMP_ULE)
-        ++upper;
-      if (upper.isStrictlyPositive())
-        propose(limit, ConstantRange(APInt::getSignedMinValue(w), upper));
-    }
-  }
+  for (Loop *l : li.getLoopsInPreorder())
+    if (l->getHeader() == &selected)
+      recurrenceBounds(out, *l, se, /*guardEntry=*/false);
   return out;
 }
 
