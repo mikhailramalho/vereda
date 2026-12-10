@@ -314,7 +314,8 @@ public:
     transitions = &out;
   }
 
-  void scalarIteration(const BasicBlock &header, std::vector<Transition> &out) {
+  void scalarIteration(const BasicBlock &header, std::vector<Transition> &out,
+                       bool entryGuards) {
     Function &f = *const_cast<Function *>(header.getParent());
     FunctionInfo &fi = info(f);
     Loop *l = fi.li.getLoopFor(&header);
@@ -357,9 +358,26 @@ public:
       for (Instruction &i : *b)
         for (Value *operand : i.operands())
           expand(expand, operand);
+    Term guard = t.boolean(true);
+    if (entryGuards)
+      for (BasicBlock &block : f) {
+        // An acyclic branch is evaluated once per activation. Its genuine
+        // dominating edge constrains every entry, not just the first visit.
+        if (fi.li.getLoopFor(&block))
+          continue;
+        auto *branch = dyn_cast<CondBrInst>(block.getTerminator());
+        if (!branch || branch->getSuccessor(0) == branch->getSuccessor(1))
+          continue;
+        for (unsigned edge = 0; edge != 2; ++edge)
+          if (fi.dt.dominates(BasicBlockEdge(&block, branch->getSuccessor(edge)), &header)) {
+            expand(expand, branch->getCondition());
+            Term condition = enc.value(branch->getCondition());
+            guard = t.land(guard, edge ? t.lnot(condition) : condition);
+          }
+      }
     Frame frame;
     frame.traceInvocation = trace.nextInvocation();
-    frame.arrivals[&header].push_back({t.boolean(true), {}, mem.initial(), {}});
+    frame.arrivals[&header].push_back({guard, {}, mem.initial(), {}});
     transitions = &out;
     stack.push_back(&f);
     transition(frame, fi, l);
@@ -6237,10 +6255,10 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
 
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
-    Trace &trace, std::vector<Transition> &out) {
+    Trace &trace, std::vector<Transition> &out, bool entryGuards) {
   try {
     Walk w(*header.getModule(), opts, enc, mem, checks, trace);
-    w.scalarIteration(header, out);
+    w.scalarIteration(header, out, entryGuards);
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }
