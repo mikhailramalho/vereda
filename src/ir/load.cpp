@@ -2228,8 +2228,9 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
     auto *before = dyn_cast_or_null<CallInst>(c->getPrevNode());
     Function *modelled = before ? calledFunction(*before) : nullptr;
     bool indirect = false, outside = modelled && modelled->getName().starts_with("__vereda_unknown_target");
+    std::string text = asmText(*c);
     SmallVector<StringRef, 8> statements, names;
-    SplitString(ia->getAsmString(), statements, "\n\r;");
+    SplitString(text, statements, "\n\r;");
     for (StringRef statement : statements) {
       SmallVector<StringRef, 8> words;
       SplitString(statement, words, " \t,()+-@=");
@@ -2248,11 +2249,14 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
       }
       if (w.empty())
         continue;
-      // A return, or a call or jump to anything but one plain name, which in
-      // Intel syntax may be a register, goes where no name says.
+      // A return, or a call or jump to anything but a plain name and
+      // offsets, which in Intel syntax may be a register, goes where no name
+      // says.
       StringRef mn = glued.empty() ? w[0] : glued;
-      bool plain = ia->getDialect() == InlineAsm::AD_ATT && w.size() == 2 &&
-                   all_of(w[1], [](char ch) { return isAlnum(ch) || ch == '_' || ch == '.'; });
+      bool plain = ia->getDialect() == InlineAsm::AD_ATT && w.size() >= 2 &&
+                   all_of(w.drop_front(), [](StringRef word) {
+                     return all_of(word, [](char ch) { return isAlnum(ch) || ch == '_' || ch == '.'; });
+                   });
       indirect |= mn.starts_with("ret") || mn.starts_with("lret") || mn.starts_with("iret") ||
                   ((mn.starts_with("call") || mn.starts_with("jmp") || mn.starts_with("lcall") ||
                     mn.starts_with("ljmp")) &&
@@ -3606,9 +3610,10 @@ static void pruneUnreachable(Module &m, StringRef entry) {
           mark(u.get());
           // An inline asm names a global only in its text (call f): what it
           // names stays, so that what it calls is known to be defined.
-          if (auto *ia = dyn_cast<InlineAsm>(u.get())) {
+          if (isa<InlineAsm>(u.get())) {
+            std::string text = asmText(cast<CallBase>(inst));
             SmallVector<StringRef, 8> names;
-            SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
+            SplitString(text, names, " \t\n\r;,()*$%+-:{}@");
             for (StringRef name : names)
               if (const GlobalValue *named = m.getNamedValue(name))
                 mark(named);

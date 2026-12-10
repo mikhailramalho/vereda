@@ -685,7 +685,8 @@ static bool removeDescendingRecursion(Function &entry,
 // from the count register and the repeat ends at zero, so it ends after at
 // most 2^64 steps. The walker gives an asm's register outputs unknown values
 // and keeps memory as it is, so one that writes memory (ins, movs, stos)
-// passes only where the asm says it writes memory, which the walker refuses.
+// passes only where the asm says it writes memory, which the walker then
+// makes unknown, or refuses under memory-safety checking.
 // A call to a symbol the module does not define, as a call to a bodyless
 // function: it returns or blocks, unless it may call back into the program.
 // It may also write through what it is given, so it too passes only where

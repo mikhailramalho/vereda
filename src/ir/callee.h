@@ -3,7 +3,9 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/Support/Regex.h>
 
 namespace vereda::ir {
 
@@ -22,6 +24,44 @@ inline llvm::Value *calledArgument(const llvm::CallBase &call,
     return nullptr;
   llvm::Value *actual = call.getArgOperand(index);
   return actual->getType() == formal.getType() ? actual : nullptr;
+}
+
+// An inline asm call's text with each constant operand read as its value: an
+// integer, which may be part of a name (call __get_user_${3:P}) or an offset
+// (call hypercall_page+${3:c}), or the name of a global (call ${4:P}).
+inline std::string asmText(const llvm::CallBase &call) {
+  auto *ia = llvm::cast<llvm::InlineAsm>(call.getCalledOperand());
+  llvm::SmallVector<llvm::Value *, 8> operands; // by operand number; null: not an argument
+  unsigned arg = 0;
+  for (const llvm::InlineAsm::ConstraintInfo &ci : ia->ParseConstraints())
+    if (ci.Type != llvm::InlineAsm::isClobber)
+      operands.push_back(ci.isIndirect || ci.Type == llvm::InlineAsm::isInput
+                             ? call.getArgOperand(arg++)
+                             : nullptr);
+  std::string text;
+  llvm::StringRef rest = ia->getAsmString();
+  while (!rest.empty()) {
+    static const llvm::Regex operand("^\\$(\\{([0-9]+)(:[a-zA-Z]+)?\\}|([0-9]+))");
+    llvm::SmallVector<llvm::StringRef, 5> match;
+    unsigned n;
+    size_t taken = rest.starts_with("$$") ? 2 : 1;
+    const llvm::Value *v = nullptr;
+    if (taken == 1 && operand.match(rest, &match) &&
+        !(match[2].empty() ? match[4] : match[2]).getAsInteger(10, n) && n < operands.size() &&
+        operands[n])
+      v = operands[n]->stripPointerCasts();
+    if (auto *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(v)) {
+      text += llvm::toString(ci->getValue(), 10, false);
+      taken = match[0].size();
+    } else if (v && llvm::isa<llvm::GlobalValue>(v) && v->hasName()) {
+      text += v->getName();
+      taken = match[0].size();
+    } else {
+      text += rest.take_front(taken);
+    }
+    rest = rest.drop_front(taken);
+  }
+  return text;
 }
 
 // The names in an asm's text, which is where it refers to a symbol.
