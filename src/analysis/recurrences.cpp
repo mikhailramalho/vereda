@@ -148,6 +148,162 @@ static void congruence(std::vector<Candidate> &out, BasicBlock *header, Value *v
   out.push_back(std::move(c));
 }
 
+// A conditional increment can merge constants before adding to the phi.
+static bool constants(Value *v, SmallPtrSetImpl<Value *> &active,
+                      SmallVectorImpl<APInt> &out) {
+  if (auto *constant = dyn_cast<ConstantInt>(v)) {
+    out.push_back(constant->getValue());
+    return true;
+  }
+  if (!active.insert(v).second)
+    return false;
+  bool valid = false;
+  if (auto *phi = dyn_cast<PHINode>(v)) {
+    valid = true;
+    for (Value *incoming : phi->incoming_values())
+      if (!constants(incoming, active, out)) {
+        valid = false;
+        break;
+      }
+  } else if (auto *select = dyn_cast<SelectInst>(v)) {
+    valid = constants(select->getTrueValue(), active, out) &&
+            constants(select->getFalseValue(), active, out);
+  }
+  active.erase(v);
+  return valid;
+}
+
+// Enumerate constant offsets from the header phi through conditional merges.
+// An unknown update or a cycle other than the header phi rejects the proposal.
+static bool offsets(Value *v, PHINode &phi, Loop &loop, const APInt &offset,
+                    SmallPtrSetImpl<Value *> &active,
+                    SmallVectorImpl<APInt> &out) {
+  if (v == &phi) {
+    out.push_back(offset);
+    return true;
+  }
+  auto *i = dyn_cast<Instruction>(v);
+  if (!i || !loop.contains(i) || !active.insert(v).second)
+    return false;
+  bool valid = false;
+  if (auto *add = dyn_cast<BinaryOperator>(i)) {
+    Value *base = add->getOperand(0);
+    if (add->getOpcode() == Instruction::Add ||
+        add->getOpcode() == Instruction::Sub) {
+      SmallVector<APInt, 4> steps;
+      SmallPtrSet<Value *, 16> choices;
+      bool known = constants(add->getOperand(1), choices, steps);
+      if (!known && add->getOpcode() == Instruction::Add) {
+        steps.clear();
+        known = constants(base, choices, steps);
+        base = add->getOperand(1);
+      }
+      valid = known;
+      if (known)
+        for (const APInt &step : steps) {
+          APInt delta = add->getOpcode() == Instruction::Sub ? -step : step;
+          if (!offsets(base, phi, loop, offset + delta, active, out)) {
+            valid = false;
+            break;
+          }
+        }
+    }
+  } else if (auto *merge = dyn_cast<PHINode>(i)) {
+    valid = true;
+    for (Value *incoming : merge->incoming_values())
+      if (!offsets(incoming, phi, loop, offset, active, out)) {
+        valid = false;
+        break;
+      }
+  } else if (auto *select = dyn_cast<SelectInst>(i)) {
+    valid = offsets(select->getTrueValue(), phi, loop, offset, active, out) &&
+            offsets(select->getFalseValue(), phi, loop, offset, active, out);
+  }
+  active.erase(v);
+  return valid;
+}
+
+std::optional<APInt> constantStep(PHINode &phi, Loop &loop) {
+  std::optional<APInt> step;
+  for (unsigned n = 0; n < phi.getNumIncomingValues(); ++n) {
+    if (!loop.contains(phi.getIncomingBlock(n)))
+      continue;
+    SmallPtrSet<Value *, 16> active;
+    SmallVector<APInt, 4> deltas;
+    if (!offsets(phi.getIncomingValue(n), phi, loop,
+                 APInt(phi.getType()->getIntegerBitWidth(), 0), active, deltas))
+      return std::nullopt;
+    for (const APInt &delta : deltas) {
+      if (step && *step != delta)
+        return std::nullopt;
+      step = delta;
+    }
+  }
+  return step;
+}
+
+// Remainders are checked claims, including for unsigned updates that can wrap.
+// Signed source values use the same integer IR types. Their unsigned view can
+// lose a congruence at zero or on wrapping; the preservation check must reject
+// it.
+static void remainderCandidates(std::vector<Candidate> &out, Loop &loop) {
+  for (PHINode &phi : loop.getHeader()->phis()) {
+    if (!phi.getType()->isIntegerTy())
+      continue;
+    unsigned w = phi.getType()->getIntegerBitWidth();
+    Value *start = nullptr;
+    SmallVector<APInt, 4> deltas;
+    bool valid = true;
+    for (unsigned n = 0; n < phi.getNumIncomingValues(); ++n) {
+      Value *v = phi.getIncomingValue(n);
+      if (!loop.contains(phi.getIncomingBlock(n))) {
+        if (start && start != v)
+          valid = false;
+        start = v;
+      } else {
+        SmallPtrSet<Value *, 16> active;
+        if (!offsets(v, phi, loop, APInt(w, 0), active, deltas))
+          valid = false;
+      }
+    }
+    if (!valid || !start || deltas.empty())
+      continue;
+    APInt gcd(w, 0);
+    for (const APInt &delta : deltas)
+      gcd = APIntOps::GreatestCommonDivisor(gcd, delta.isNegative() ? -delta
+                                                                    : delta);
+    SmallVector<APInt, 4> moduli;
+    auto addModulus = [&](const APInt &m) {
+      if (m.ugt(1) &&
+          llvm::all_of(deltas,
+                       [&](const APInt &d) {
+                         return (d.isNegative() ? -d : d).urem(m).isZero();
+                       }) &&
+          !llvm::is_contained(moduli, m))
+        moduli.push_back(m);
+    };
+    addModulus(gcd);
+    for (BasicBlock *block : loop.blocks())
+      for (Instruction &i : *block)
+        if (i.getOpcode() == Instruction::URem ||
+            i.getOpcode() == Instruction::SRem)
+          if (auto *m = dyn_cast<ConstantInt>(i.getOperand(1));
+              m && m->getValue().getActiveBits() <= w)
+            addModulus(m->getValue().zextOrTrunc(w));
+    for (const APInt &m : moduli) {
+      Candidate c{loop.getHeader(), {{&phi, APInt(w, 1)}}, {}};
+      APInt remainder(w, 0);
+      if (auto *constant = dyn_cast<ConstantInt>(start))
+        remainder = constant->getValue().urem(m);
+      else
+        c.terms.push_back({start, APInt::getAllOnes(w)});
+      c.modulus = m;
+      c.allowed.push_back(ConstantRange(remainder));
+      out.push_back(std::move(c));
+    }
+  }
+}
+
 std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   if (f.isDeclaration())
     return {};
@@ -159,6 +315,8 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   ScalarEvolution se(f, tli, ac, dt, li);
   std::vector<Candidate> out;
   for (Loop *l : li.getLoopsInPreorder()) {
+    if (additional)
+      remainderCandidates(out, *l);
     struct Recurrence {
       Value *value;
       const SCEV *start;

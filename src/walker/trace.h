@@ -18,7 +18,9 @@ struct Step {
   // Call: the value a bodyless __VERIFIER_nondet_ function returned, for
   // the witness. Branch: a branch that decides a source condition (see
   // ir::branchSite) taken one way, for the witness.
-  enum Kind : uint8_t { Assignment, Assumption, Check, Call, Branch } kind;
+  // ScalarSummary: an unreplayed scalar loop precedes the remaining trace.
+  // Its guard says the loop executes, independently of its symbolic index.
+  enum Kind : uint8_t { Assignment, Assumption, Check, Call, Branch, ScalarSummary } kind;
   bool isUnsigned = false; // from the debug type; bitvectors carry no sign
   bool isFloat = false; // a half, float, double, x86 long double or fp128,
                         // printed from its bits

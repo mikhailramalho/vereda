@@ -314,7 +314,8 @@ public:
     transitions = &out;
   }
 
-  void scalarIteration(const BasicBlock &header, std::vector<Transition> &out) {
+  void scalarIteration(const BasicBlock &header, std::vector<Transition> &out,
+                       bool entryGuards) {
     Function &f = *const_cast<Function *>(header.getParent());
     FunctionInfo &fi = info(f);
     Loop *l = fi.li.getLoopFor(&header);
@@ -357,9 +358,26 @@ public:
       for (Instruction &i : *b)
         for (Value *operand : i.operands())
           expand(expand, operand);
+    Term guard = t.boolean(true);
+    if (entryGuards)
+      for (BasicBlock &block : f) {
+        // An acyclic branch is evaluated once per activation. Its genuine
+        // dominating edge constrains every entry, not just the first visit.
+        if (fi.li.getLoopFor(&block))
+          continue;
+        auto *branch = dyn_cast<CondBrInst>(block.getTerminator());
+        if (!branch || branch->getSuccessor(0) == branch->getSuccessor(1))
+          continue;
+        for (unsigned edge = 0; edge != 2; ++edge)
+          if (fi.dt.dominates(BasicBlockEdge(&block, branch->getSuccessor(edge)), &header)) {
+            expand(expand, branch->getCondition());
+            Term condition = enc.value(branch->getCondition());
+            guard = t.land(guard, edge ? t.lnot(condition) : condition);
+          }
+      }
     Frame frame;
     frame.traceInvocation = trace.nextInvocation();
-    frame.arrivals[&header].push_back({t.boolean(true), {}, mem.initial(), {}});
+    frame.arrivals[&header].push_back({guard, {}, mem.initial(), {}});
     transitions = &out;
     stack.push_back(&f);
     transition(frame, fi, l);
@@ -1867,6 +1885,8 @@ private:
     auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
     if (!w || c.terms.empty() || c.header != l->getHeader())
       return false;
+    if (c.modulus && (c.modulus->getBitWidth() != w || c.modulus->isZero()))
+      return false;
     for (const ConstantRange &r : c.allowed)
       if (r.getBitWidth() != w)
         return false;
@@ -1914,6 +1934,8 @@ private:
         x = t.mul(t.bv(coefficient), x);
       sum = sum ? t.add(sum, x) : x;
     }
+    if (c.modulus)
+      sum = t.urem(sum, t.bv(*c.modulus));
     Term in = t.boolean(false);
     for (const ConstantRange &r : c.allowed)
       in = t.lor(in, r.isFullSet() ? t.boolean(true)
@@ -1933,6 +1955,8 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
+    if (!is_contained(opts.candidates->headers, l->getHeader()))
+      opts.candidates->headers.push_back(l->getHeader());
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
     // Only the ordinary candidates keep evidence, for witness invariants.
     auto collect = [&](const auto &list, auto &indices,
@@ -2431,6 +2455,14 @@ private:
       // with n < remaining, so the same range holds there.
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
+    }
+    // Keep this separate from nondet ranges, whose witnesses can replay
+    // each iteration. A scalar model state is not a concrete prefix replay.
+    if (!sum.store && !sum.nondet) {
+      Term entered = t.land(guard, t.ult(lower, trips));
+      if (!t.isFalse(entered))
+        trace.add(Step::ScalarSummary, entered,
+                  ir::location(l->getStartLoc(), header->getParent()->getName()), "");
     }
     if (!t.isFalse(body)) {
       // Keep exits from the prefix separate from this iteration's exit.
@@ -3194,10 +3226,12 @@ private:
     return unsat;
   }
 
+  // False when nothing arrives: a loop header no path reaches still gets a
+  // loop() call, which asks for its guard (#1229).
   Term anyGuard(ArrayRef<Arrival> arrivals) {
-    Term g = arrivals[0].guard;
-    for (unsigned i = 1; i < arrivals.size(); ++i)
-      g = t.lor(g, arrivals[i].guard);
+    Term g = t.boolean(false);
+    for (const Arrival &a : arrivals)
+      g = t.lor(g, a.guard);
     return g;
   }
 
@@ -3401,10 +3435,11 @@ private:
         hull->lo = std::min(hull->lo, range->lo);
         hull->hi = std::max(hull->hi, range->hi);
       }
+      // range() supports at most 64 bits. A full-width interval adds no
+      // fact, and no later arrival narrows it.
+      if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
+        return;
     }
-    // range() supports at most 64 bits. A full-width interval adds no fact.
-    if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
-      return;
     enc.learn(t.land(t.ule(t.bv(hull->lo, result.width()), result),
                      t.ule(result, t.bv(hull->hi, result.width()))), enc.facts);
   }
@@ -4411,30 +4446,59 @@ private:
   // The %n conversions of a printf-family call with the constant format f
   // (C17 7.21.6.1): each stores the number of characters written so far in
   // the integer its argument points to, of the size its length modifier
-  // gives, checked as a store. The number is known while each conversion
-  // before it has a known output length (%c and %%), else nondet. A *
+  // gives, checked as a store. Literal text and %c give an exact count;
+  // bounded integer conversions give a range, and other lengths stay nondet. A *
   // width or precision takes an argument of its own, and glibc's %m none.
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
                memory::State &st, memory::State &input) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
+    LibFunc lib;
+    const Function *callee = c.getCalledFunction();
+    bool libc = callee && callee->isDeclaration() &&
+                callee->getCallingConv() == CallingConv::C && c.getCallingConv() == CallingConv::C &&
+                c.getFunctionType() == callee->getFunctionType() &&
+                callee->getReturnType()->isIntegerTy(32) && tlii.getLibFunc(*callee, lib);
     Term reached = t.boolean(true);
     SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
+    std::optional<uint64_t> upper = 0;
+    uint64_t lower = 0;
+    constexpr uint64_t limit = uint64_t(INT_MAX) + 1;
+    Term boundedCount;
+    bool integerOutput = false;
+    auto length = [&](uint64_t lo, std::optional<uint64_t> hi) {
+      lower = std::min(limit, lower + lo);
+      upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
+      boundedCount = {};
+    };
     for (size_t i = 0; i < f.size() && arg < c.arg_size(); ++i) {
       if (f[i] != '%' || i + 1 == f.size() || f[++i] == '%') {
         if (count)
           ++*count;
+        length(1, 1);
         continue;
       }
+      bool grouped = false, alternate = false;
       for (; i < f.size() && StringRef("-+ #0'").contains(f[i]); ++i)
-        ;
+        grouped |= f[i] == '\'', alternate |= f[i] == '#';
       bool star = i < f.size() && f[i] == '*';
+      std::optional<uint64_t> fieldWidth;
+      if (star && arg < c.arg_size() && c.getArgOperand(arg)->getType()->isIntegerTy(32)) {
+        if (const APInt *v = t.constant(enc.value(c.getArgOperand(arg)))) {
+          int64_t w = v->getSExtValue();
+          fieldWidth = w < 0 ? uint64_t(-w) : uint64_t(w);
+        }
+      }
       arg += star;
       i += star;
-      uint64_t width = 0;
-      for (; i < f.size() && isDigit(f[i]); ++i)
+      uint64_t width = 0, boundedWidth = 0;
+      for (; i < f.size() && isDigit(f[i]); ++i) {
         width = width * 10 + (f[i] - '0');
+        boundedWidth = std::min(limit, boundedWidth * 10 + (f[i] - '0'));
+      }
+      if (!star)
+        fieldWidth = boundedWidth;
       Term precision;
       if (i < f.size() && f[i] == '.') {
         ++i;
@@ -4458,6 +4522,7 @@ private:
       StringRef l = f.slice(from, i);
       if (f[i] == 'm') {
         count.reset();
+        length(0, std::nullopt);
         continue;
       }
       Value *a = c.getArgOperand(arg++);
@@ -4469,11 +4534,46 @@ private:
           *count += std::max<uint64_t>(width, 1);
         else
           count.reset();
+        if (f[i] == 'c' && l.empty() && !star) {
+          uint64_t n = std::max<uint64_t>(*fieldWidth, 1);
+          length(n, n);
+        } else if (libc && StringRef("diuoxX").contains(f[i]) && a->getType()->isIntegerTy() &&
+                   (ptr == 4 || ptr == 8) &&
+                   !grouped && fieldWidth &&
+                   (l.empty() || l == "hh" || l == "h" || l == "l" || l == "ll" ||
+                    l == "q" || l == "j" || l == "z" || l == "t")) {
+          const APInt *v = precision ? t.constant(precision) : nullptr;
+          if (precision && (!v || v->getBitWidth() != 32)) {
+            length(0, std::nullopt);
+          } else {
+            uint64_t prec = !v || v->isNegative() ? 1 : v->getZExtValue();
+            unsigned bits = l == "hh" ? 8 : l == "h" ? 16
+                            : l == "ll" || l == "q" || l == "j" ? 64
+                            : l.empty() ? 32 : 8 * ptr;
+            bool decimal = StringRef("diu").contains(f[i]);
+            uint64_t digits = decimal ? bits == 8 ? 3 : bits == 16 ? 5 : bits == 32 ? 10 : 20
+                              : f[i] == 'o' ? (bits + 2) / 3 : (bits + 3) / 4;
+            uint64_t prefix = f[i] == 'd' || f[i] == 'i' ? 1
+                              : alternate ? f[i] == 'o' ? 1 : 2 : 0;
+            uint64_t lo = prec || (alternate && f[i] == 'o') ? 1 : 0;
+            length(std::max(lo, *fieldWidth),
+                   std::max(*fieldWidth, std::max(digits, prec) + prefix));
+            integerOutput = true;
+          }
+        } else {
+          length(0, std::nullopt);
+        }
         continue;
       }
       for (auto [w, string, precision] : wide)
         reached = t.land(reached, widePrinted(c, w, string, precision, tag, input));
       wide.clear();
+      if (!count && upper && *upper <= INT_MAX && integerOutput) {
+        // A stream error can stop before %n, leaving even an initially
+        // negative target unchanged. Do not lose that path when bounding it.
+        reached = t.land(reached, enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".output_ok"));
+        integerOutput = false;
+      }
       if (t.isFalse(reached))
         break;
       if (!a->getType()->isPointerTy()) // undefined behaviour, not checked
@@ -4485,8 +4585,20 @@ private:
       storeChecks(c, t.land(guard, reached), p, n, st);
       // A count too large for the integer wraps, as glibc stores it. Preserve
       // the incoming bytes on paths where an earlier conversion failed.
-      Term value = count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
-                         : enc.fresh(ty, tag);
+      Term value;
+      if (count) {
+        value = t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true));
+      } else if (upper && *upper <= INT_MAX) {
+        if (!boundedCount) {
+          boundedCount = enc.fresh(Type::getInt32Ty(c.getContext()), tag);
+          t.addConstraint(t.land(t.uge(boundedCount, t.bv(lower, 32)),
+                                t.ule(boundedCount, t.bv(*upper, 32))));
+        }
+        value = n < 4 ? t.extract(boundedCount, 8 * n - 1, 0)
+                     : n > 4 ? t.zext(boundedCount, 8 * n - 32) : boundedCount;
+      } else {
+        value = enc.fresh(ty, tag);
+      }
       memory::State written = st, writtenInput = input;
       mem.store(written, p, value, ty);
       mem.store(writtenInput, p, value, ty);
@@ -5009,7 +5121,9 @@ private:
   // every frame is gone, so only globals and the heap hold pointers; at exit
   // or abort the active frames' locals and registers do too. Abnormal ends
   // count for the flags and valid-memcleanup, but not valid-memsafety, whose
-  // ESBMC SV-COMP wrapper passes --no-abnormal-memory-leak.
+  // ESBMC SV-COMP wrapper passes --no-abnormal-memory-leak. Until the walk
+  // allocates its first heap object no path can lose one, so valid-memsafety
+  // makes no claim and collects no roots.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
@@ -5017,7 +5131,7 @@ private:
     Term lost;
     if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck))
+    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap())
       lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     else
       return;
@@ -5095,16 +5209,21 @@ private:
         at.push_back(&inst);
       else
         at.push_back(callStack[k].state.call);
+      // Reachability is searched only once a bound, unnamed value asks.
       SmallPtrSet<const BasicBlock *, 16> reach;
-      SmallVector<const BasicBlock *, 16> work;
-      for (const Instruction *i : at)
-        append_range(work, successors(i->getParent()));
-      while (!work.empty())
-        if (const BasicBlock *b = work.pop_back_val(); reach.insert(b).second)
-          append_range(work, successors(b));
+      bool searched = false;
       auto usedAfter = [&](const Value &v) {
         if (at.empty())
           return true;
+        if (!searched) {
+          searched = true;
+          SmallVector<const BasicBlock *, 16> work;
+          for (const Instruction *i : at)
+            append_range(work, successors(i->getParent()));
+          while (!work.empty())
+            if (const BasicBlock *b = work.pop_back_val(); reach.insert(b).second)
+              append_range(work, successors(b));
+        }
         return any_of(v.uses(), [&](const Use &u) {
           auto *user = cast<Instruction>(u.getUser());
           const BasicBlock *b = user->getParent();
@@ -5115,39 +5234,56 @@ private:
                  });
         });
       };
+      const RootValues &values = rootValues(*f);
       SmallPtrSet<const Value *, 16> named;
       const auto &precise = preciseRootVariables(*f);
-      for (const Instruction &i : instructions(*f))
-        for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
-          if (auto r = ir::debugRootRecord(d);
-              r && (!precise.lookup(r->variable) || active.coarseRoots.contains(r->variable)))
-            for (Value *v : d.location_ops())
-              named.insert(v);
+      for (const auto &[variable, v] : values.named)
+        if (!precise.lookup(variable) || active.coarseRoots.contains(variable))
+          named.insert(v);
       // A value not bound yet (such as the result of a call still running)
       // holds nothing; a struct's roots are its pointer fields.
-      auto add = [&](const Value &v) {
-        Type *ty = v.getType();
-        if (!hasPointer(ty))
-          return true;
-        Term p = enc.bound(&v);
-        if (!p || !(named.count(&v) || usedAfter(v)))
-          return true;
+      for (const Value *v : values.pointers) {
+        Type *ty = v->getType();
+        Term p = enc.bound(v);
+        if (!p || !(named.count(v) || usedAfter(*v)))
+          continue;
         if (ty->isPointerTy())
           roots.push_back(p);
         else if (ty->isStructTy())
           append_range(roots, mem.valueRoots(p, ty));
         else
-          return false;
-        return true;
-      };
-      for (const Argument &a : f->args())
-        if (!add(a))
           return t.boolean(false);
-      for (const Instruction &i : instructions(*f))
-        if (!add(i))
-          return t.boolean(false);
+      }
     }
     return capture(roots, stackRoots);
+  }
+
+  // A function's values that can hold a pointer, in order, and the ones its
+  // debug root records name, each with its variable.
+  struct RootValues {
+    std::vector<const Value *> pointers;
+    std::vector<std::pair<ir::DebugRootVariable, const Value *>> named;
+  };
+
+  // What untracked reads from f's IR at every return and exit, read once.
+  const RootValues &rootValues(const Function &f) {
+    auto [it, inserted] = rootValueCache.try_emplace(&f);
+    if (inserted) {
+      RootValues &values = it->second;
+      for (const Argument &a : f.args())
+        if (hasPointer(a.getType()))
+          values.pointers.push_back(&a);
+      for (const Instruction &i : instructions(f)) {
+        for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
+          if (auto r = ir::debugRootRecord(d))
+            for (Value *v : d.location_ops())
+              if (hasPointer(v->getType()))
+                values.named.push_back({r->variable, v});
+        if (hasPointer(i.getType()))
+          values.pointers.push_back(&i);
+      }
+    }
+    return it->second;
   }
 
   const DenseMap<ir::DebugRootVariable, bool> &preciseRootVariables(const Function &f) {
@@ -6036,6 +6172,7 @@ private:
   DenseMap<std::pair<const DILocation *, const Function *>, uint32_t> locIds;
   DenseMap<const DbgRecord *, std::optional<CachedDbgAssign>> dbgAssigns;
   DenseMap<const Function *, DenseMap<ir::DebugRootVariable, bool>> rootVariables;
+  DenseMap<const Function *, RootValues> rootValueCache;
   DenseMap<const CondBrInst *, std::optional<CachedBranchSite>> branchSites;
   DenseMap<const CallBase *, CachedNondetSite> nondetSites;
   SmallVector<Function *, 8> stack;
@@ -6167,10 +6304,10 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
 
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
-    Trace &trace, std::vector<Transition> &out) {
+    Trace &trace, std::vector<Transition> &out, bool entryGuards) {
   try {
     Walk w(*header.getModule(), opts, enc, mem, checks, trace);
-    w.scalarIteration(header, out);
+    w.scalarIteration(header, out, entryGuards);
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }
