@@ -16,6 +16,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CaptureTracking.h>
+#include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -129,6 +130,10 @@ struct Frame {
   SmallVector<Return, 2> returns;
   // The iteration being walked of each loop being unrolled.
   DenseMap<const Loop *, unsigned> iteration;
+  // Of each loop being unrolled, the guard on which it was entered and the
+  // open claims before its latest iteration; loop() starts again at each
+  // iteration whose body suspends for a call.
+  DenseMap<const Loop *, std::pair<Term, size_t>> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
   DenseMap<const Loop *, std::pair<BasicBlock *, bool>> cutAfterTests;
 };
@@ -2158,6 +2163,26 @@ private:
     if (!pragma && opts.summarise && !opts.uninitCheck &&
         !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start))
       return;
+    // If every CFG exit is statically untaken, this loop cannot finish,
+    // regardless of changing registers, memory, or call results. Extra
+    // folding cannot complete it; keep the ordinary bound schedule, which
+    // still visits its checks and effects. Unlike endless(), this does not
+    // discard the path and therefore needs no audit of the body.
+    bool closed = true;
+    for (BasicBlock *bb : l->blocks()) {
+      for (BasicBlock *succ : successors(bb)) {
+        if (l->contains(succ))
+          continue;
+        auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+        Constant *condition = br ? dyn_cast<Constant>(br->getCondition()) : nullptr;
+        if (br && !condition)
+          if (auto *inst = dyn_cast<Instruction>(br->getCondition()))
+            condition = ConstantFoldInstruction(inst, mem.layout());
+        auto *c = dyn_cast_or_null<ConstantInt>(condition);
+        if (!c || !l->contains(br->getSuccessor(c->isZero())))
+          closed = false;
+      }
+    }
     unsigned number = fi.loopNumber.lookup(l);
     auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -2197,9 +2222,27 @@ private:
         recurrentVisit(frame, l, i, it->second);
       if (i == start)
         entryGuard = anyGuard(it->second);
+      if (i == 0)
+        frame.unrolled[l].first = entryGuard;
       if (i > 0) {
         Term reached = anyGuard(it->second);
-        if (unwind && i >= unwind) {
+        // Under incremental BMC, an iteration reached on every path that
+        // reached the loop, each exit test on the way having folded, does
+        // not need a larger bound: unrolling on is exact. When the previous
+        // iteration also left no claim open (no check, no cut inner loop),
+        // there is nothing for the solver to find in it either, so the loop
+        // goes past the bound (#1325), though never past the largest one,
+        // opts.maxBoundedUnroll, so a loop that folds forever stays cut. All
+        // loops of the walk also share one budget of that many iterations past
+        // the bound, as nested folded loops would multiply theirs. A bound
+        // --unwindset gives the loop stays a hard cap.
+        auto [entered, claimsBefore] = frame.unrolled.lookup(l);
+        bool folded = incremental && !closed && set == opts.loopBounds.end() &&
+                      i < opts.maxBoundedUnroll && foldBudget && reached == entered &&
+                      openClaims == claimsBefore;
+        if (unwind && i >= unwind && folded)
+          --foldBudget;
+        if (unwind && i >= unwind && !folded) {
           if (iterateRest(frame, fi, l, i))
             return;
           if (BasicBlock *body = incremental ? testedBody(l) : nullptr) {
@@ -2281,6 +2324,7 @@ private:
         }
       }
       frame.iteration[l] = i;
+      frame.unrolled[l].second = openClaims;
       region(frame, fi, l);
       if (pendingCall || (stopped && stopped->immediate))
         return;
@@ -5313,6 +5357,8 @@ private:
   void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
              std::string expr, unsigned index, Term violated, ClaimKey key) {
     auto [it, inserted] = claims.try_emplace(key, checks.size());
+    if (!t.isFalse(violated))
+      ++openClaims;
     bool viaReachError = reachError || comment == "reach_error";
     trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
               viaReachError ? "reach_error" : "", {}, false, it->second);
@@ -6096,6 +6142,9 @@ private:
   Trace &trace;
   TargetLibraryInfoImpl tlii;
   bool incremental;
+  size_t openClaims = 0; // claims made whose violation did not fold to false
+  // Iterations past the bound left for loops whose exit tests fold.
+  unsigned foldBudget = opts.maxBoundedUnroll;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
   struct Stopped {

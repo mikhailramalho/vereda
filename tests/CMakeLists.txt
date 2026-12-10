@@ -43,6 +43,16 @@ if(TARGET libvereda)
   target_link_libraries(vereda-memory-safety PRIVATE libvereda)
   add_test(NAME vereda/memory_safety COMMAND vereda-memory-safety)
   set_tests_properties(vereda/memory_safety PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-witness-specification witness_specification.cpp)
+  target_link_libraries(vereda-witness-specification PRIVATE libvereda)
+  add_test(NAME vereda/witness_specification COMMAND vereda-witness-specification
+    "${CMAKE_CURRENT_SOURCE_DIR}/vereda/witness_interval_safe.c")
+  set_tests_properties(vereda/witness_specification PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/no_overflow_witness
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/no_overflow_witness.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+            "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/no_overflow_witness PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/fnptr_check_policy
            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/fnptr_check_policy.py"
                    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
@@ -239,6 +249,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-analysis-ir-deep PRIVATE libvereda)
   add_test(NAME vereda/analysis_ir_deep COMMAND vereda-analysis-ir-deep)
   set_tests_properties(vereda/analysis_ir_deep PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-explicit-state-runtime explicit_state_runtime.cpp)
+  target_link_libraries(vereda-explicit-state-runtime PRIVATE libvereda)
+  add_test(NAME vereda/explicit_state_runtime COMMAND vereda-explicit-state-runtime)
+  set_tests_properties(vereda/explicit_state_runtime PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-encoder-constants encoder_constants.cpp)
   target_link_libraries(vereda-encoder-constants PRIVATE libvereda)
   add_test(NAME vereda/encoder_constants COMMAND vereda-encoder-constants)
