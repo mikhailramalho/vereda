@@ -36,7 +36,7 @@ enum class Property {
   Termination,
 };
 
-// The inductive step's loop-header candidates (analysis/candidates.h). The
+// The base walk's or inductive step's loop-header candidates (analysis/candidates.h). The
 // walk records in checks, by position in list, the index of each one's
 // check; SIZE_MAX for one it did not check. Evidence distinguishes the entry
 // obligation from the step obligation when exporting proved candidates.
@@ -112,7 +112,8 @@ struct Options {
   std::vector<const llvm::BasicBlock *> candidateInner;
   // Check indices and headers of inner unwinding obligations in this walk.
   std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
-  // The step's header candidates, or none.
+  // Header candidates: checked without assumptions at every base visit,
+  // or checked/assumed by the inductive step. None outside k-induction.
   Candidates *candidates = nullptr;
   // Header entry guards from the reachable base walk, for witness provenance.
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;

@@ -28,6 +28,11 @@ Any SAT or NotChecked claim overrides the walk's completion marker.
 
 ## Scheduling and candidates
 
+The later #1224 change described in
+[finished-loop-candidates](2026-12-09-finished-loop-candidates.md) supersedes
+the blanket candidate removal below: completely base-checked candidates
+can remain available after retirement.
+
 When a loop retires, its candidates are removed from every step's list,
 check indices and evidence are cleared, and retained steps and cached results
 are invalidated.
@@ -109,4 +114,5 @@ One skip hit the 300-second limit (is_pointer_invariant_list); the other
 204 are existing test-mode skips. Vereda had no timeout skips.
 No performance measurements were made yet.
 
-Follow-up issues: #1224 (keep a finished loop's candidates for the later steps).
+Follow-up issues: #1224 is addressed in the companion finished-loop-candidates survey;
+its remaining follow-ups are listed there.
