@@ -12,6 +12,29 @@ using vereda::encode::Term;
 using vereda::encode::Terms;
 
 int main() {
+  // Nested projected choices fold only when every possible object agrees.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    Term four = t.bv(4, bits);
+    Term p = mem.allocate(four, 4, t.boolean(true));
+    for (unsigned i = 1; i < 128; ++i) {
+      Term q = mem.allocate(four, 4, t.boolean(true));
+      p = t.ite(t.symbol("pick" + std::to_string(i), (*solver)->mkBoolSort()), p, q);
+    }
+    assert(mem.size(mem.object(p)) == four);
+    Term choose = t.symbol("different", (*solver)->mkBoolSort());
+    Term larger = mem.allocate(t.bv(8, bits), 4, t.boolean(true));
+    Term mixed = mem.size(mem.object(t.ite(choose, p, larger)));
+    Term expected = t.ite(choose, four, t.bv(8, bits));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(mixed, expected)))}) ==
+           camada::CheckResult::UNSAT);
+    Term unknown = t.symbol("unknown_object", (*solver)->mkBVSort(mem.object(p).width()));
+    assert(!t.constant(mem.size(unknown)));
+  }
   for (unsigned bits : {32u, 64u})
     for (uint64_t align : {1u, 2u, 4u, 16u, 64u})
       for (uint64_t size : {uint64_t(0), uint64_t(1), align - 1, align, align + 1}) {

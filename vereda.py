@@ -201,9 +201,10 @@ def physical_lines(source, tmp):
 
 
 def mentions(path, word):
-    """Whether the text of the file at path holds word."""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return word in f.read()
+    """Whether the text of the file at path holds word. Its bytes are searched:
+    decoding a large input first took longer than reading it."""
+    with open(path, "rb") as f:
+        return word.encode() in f.read()
 
 
 def compile_and_link(args, flags, inputs, tmp, run):

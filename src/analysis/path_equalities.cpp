@@ -96,34 +96,28 @@ struct Path {
   DenseMap<const Value *, bool> choices;
 };
 
+// The values with several uses already interpreted on one path.
+using Memo = DenseMap<const Value *, Affine>;
+std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
+                                 const Path &path, unsigned w, Memo &memo);
+
 // Only wrapping affine operations are interpreted. A merge uses this path's
 // incoming edge; selects are split on their condition just like CFG branches.
-std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
-                                 const Path &path, unsigned w) {
-  Affine out{std::vector<APInt>(phis.size(), APInt(w, 0)), APInt(w, 0)};
-  if (auto *c = dyn_cast<ConstantInt>(v)) {
-    if (c->getBitWidth() != w)
-      return std::nullopt;
-    out.constant = c->getValue();
-    return out;
-  }
-  for (unsigned i = 0; i < phis.size(); ++i)
-    if (v == phis[i]) {
-      out.coefficients[i] = APInt(w, 1);
-      return out;
-    }
+std::optional<Affine> interpret(Value *v, ArrayRef<PHINode *> phis,
+                                const Path &path, unsigned w, Memo &memo) {
   if (auto *p = dyn_cast<PHINode>(v)) {
     auto edge = path.predecessor.find(p->getParent());
     if (edge == path.predecessor.end())
       return std::nullopt;
-    return expression(p->getIncomingValueForBlock(edge->second), phis, path, w);
+    return expression(p->getIncomingValueForBlock(edge->second), phis, path, w,
+                      memo);
   }
   if (auto *s = dyn_cast<SelectInst>(v)) {
     auto choice = path.choices.find(s->getCondition());
     if (choice == path.choices.end())
       return std::nullopt;
     return expression(choice->second ? s->getTrueValue() : s->getFalseValue(),
-                      phis, path, w);
+                      phis, path, w, memo);
   }
   auto *b = dyn_cast<BinaryOperator>(v);
   if (!b || b->getType()->getIntegerBitWidth() != w ||
@@ -131,8 +125,8 @@ std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
        b->getOpcode() != Instruction::Sub &&
        b->getOpcode() != Instruction::Mul))
     return std::nullopt;
-  auto a = expression(b->getOperand(0), phis, path, w);
-  auto c = expression(b->getOperand(1), phis, path, w);
+  auto a = expression(b->getOperand(0), phis, path, w, memo);
+  auto c = expression(b->getOperand(1), phis, path, w, memo);
   if (!a || !c)
     return std::nullopt;
   if (b->getOpcode() == Instruction::Mul) {
@@ -154,6 +148,32 @@ std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
     a->constant += sub ? -c->constant : c->constant;
   }
   return a;
+}
+
+// A value used twice is interpreted once per path: a body such as
+// a += b; b += a; shares every sum, and its tree doubles with each line.
+std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
+                                 const Path &path, unsigned w, Memo &memo) {
+  Affine out{std::vector<APInt>(phis.size(), APInt(w, 0)), APInt(w, 0)};
+  if (auto *c = dyn_cast<ConstantInt>(v)) {
+    if (c->getBitWidth() != w)
+      return std::nullopt;
+    out.constant = c->getValue();
+    return out;
+  }
+  for (unsigned i = 0; i < phis.size(); ++i)
+    if (v == phis[i]) {
+      out.coefficients[i] = APInt(w, 1);
+      return out;
+    }
+  if (!isa<Instruction>(v) || v->hasOneUse())
+    return interpret(v, phis, path, w, memo);
+  if (auto known = memo.find(v); known != memo.end())
+    return known->second;
+  auto result = interpret(v, phis, path, w, memo);
+  if (result)
+    memo.try_emplace(v, *result);
+  return result;
 }
 
 bool deltas(Loop &loop, ArrayRef<PHINode *> phis,
@@ -196,9 +216,10 @@ bool deltas(Loop &loop, ArrayRef<PHINode *> phis,
       BasicBlock *succ = terminator->getSuccessor(edge);
       if (succ == loop.getHeader()) {
         std::vector<APInt> row;
+        Memo memo;
         for (unsigned i = 0; i < phis.size(); ++i) {
           auto x = expression(phis[i]->getIncomingValueForBlock(block), phis,
-                              next, w);
+                              next, w, memo);
           if (!x)
             return false;
           for (unsigned j = 0; j < phis.size(); ++j)

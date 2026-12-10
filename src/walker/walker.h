@@ -55,6 +55,9 @@ struct Candidates {
   std::vector<const llvm::BasicBlock *> comparisonHeaders;
   std::vector<const llvm::BasicBlock *> relationalHeaders;
   std::vector<const llvm::BasicBlock *> relationalOuterHeaders;
+  // The headers at which the walk evaluated list, checked or assumed. Its
+  // formula reads no other candidate of list.
+  std::vector<const llvm::BasicBlock *> headers;
 };
 
 struct Options {
@@ -156,12 +159,15 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
 
 // A prefix-free transition for a scalar loop without inner loops. Integer
 // inputs defined outside it are fresh roots, including enclosing-loop phis;
-// total scalar SSA identities between those roots are retained. The
-// client must audit the body as total integer SSA with nondet/assume calls;
-// no entry assumptions or effects of a truncated inner loop are used.
+// total scalar SSA identities between those roots are retained. With
+// entryGuards, genuine dominating edges outside every loop also constrain
+// those same roots. The client must then audit the entire function as total
+// integer SSA and require a top-level loop. It must always audit the body as
+// total integer SSA with nondet/assume calls;
+// no prefix execution or effects of a truncated inner loop are used.
 llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
-    Trace &trace, std::vector<Transition> &out);
+    Trace &trace, std::vector<Transition> &out, bool entryGuards = false);
 
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the

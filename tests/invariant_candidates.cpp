@@ -4,6 +4,8 @@
 #include "analysis/intervals.h"
 #include "analysis/recurrences.h"
 #include "analysis/differences.h"
+#include "analysis/path_equalities.h"
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Constants.h>
@@ -37,6 +39,39 @@ static std::vector<std::string> described(std::vector<Candidate> cs) {
 using Strings = std::vector<std::string>;
 
 int main() {
+  // Joint path equalities are optional refinements, not eager obligations.
+  auto conditional = parse(R"(
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %a = phi i32 [ 0, %entry ], [ %anext, %body ]
+  %b = phi i32 [ 0, %entry ], [ %bnext, %body ]
+  %i = phi i32 [ 0, %entry ], [ %inext, %body ]
+  %choice = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %choice, 0
+  br i1 %more, label %body, label %exit
+body:
+  %take = call i32 @__VERIFIER_nondet_uint()
+  %which = icmp ne i32 %take, 0
+  %aplus = add i32 %a, 1
+  %bplus = add i32 %b, 1
+  %anext = select i1 %which, i32 %aplus, i32 %a
+  %bnext = select i1 %which, i32 %b, i32 %bplus
+  %inext = add i32 %i, 1
+  br label %head
+exit:
+  ret i32 0
+}
+)");
+  auto &conditionalFunction = *conditional->getFunction("main");
+  auto paths = pathEqualityCandidates(conditionalFunction);
+  assert(paths.size() == 1);
+  auto eager = described(reachableCandidates(conditionalFunction));
+  auto retry = described(reachableCandidates(conditionalFunction, true));
+  assert(llvm::none_of(eager, [&](const auto &c) { return c == paths.front().describe(); }));
+  assert(llvm::is_contained(retry, paths.front().describe()));
+
   // A flag set only where it is already set stays 0 (const.c).
   auto flag = parse(R"(
 define i32 @main() {
