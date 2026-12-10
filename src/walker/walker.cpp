@@ -4371,30 +4371,59 @@ private:
   // The %n conversions of a printf-family call with the constant format f
   // (C17 7.21.6.1): each stores the number of characters written so far in
   // the integer its argument points to, of the size its length modifier
-  // gives, checked as a store. The number is known while each conversion
-  // before it has a known output length (%c and %%), else nondet. A *
+  // gives, checked as a store. Literal text and %c give an exact count;
+  // bounded integer conversions give a range, and other lengths stay nondet. A *
   // width or precision takes an argument of its own, and glibc's %m none.
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
                memory::State &st, memory::State &input) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
+    LibFunc lib;
+    const Function *callee = c.getCalledFunction();
+    bool libc = callee && callee->isDeclaration() &&
+                callee->getCallingConv() == CallingConv::C && c.getCallingConv() == CallingConv::C &&
+                c.getFunctionType() == callee->getFunctionType() &&
+                callee->getReturnType()->isIntegerTy(32) && tlii.getLibFunc(*callee, lib);
     Term reached = t.boolean(true);
     SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
+    std::optional<uint64_t> upper = 0;
+    uint64_t lower = 0;
+    constexpr uint64_t limit = uint64_t(INT_MAX) + 1;
+    Term boundedCount;
+    bool integerOutput = false;
+    auto length = [&](uint64_t lo, std::optional<uint64_t> hi) {
+      lower = std::min(limit, lower + lo);
+      upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
+      boundedCount = {};
+    };
     for (size_t i = 0; i < f.size() && arg < c.arg_size(); ++i) {
       if (f[i] != '%' || i + 1 == f.size() || f[++i] == '%') {
         if (count)
           ++*count;
+        length(1, 1);
         continue;
       }
+      bool grouped = false, alternate = false;
       for (; i < f.size() && StringRef("-+ #0'").contains(f[i]); ++i)
-        ;
+        grouped |= f[i] == '\'', alternate |= f[i] == '#';
       bool star = i < f.size() && f[i] == '*';
+      std::optional<uint64_t> fieldWidth;
+      if (star && arg < c.arg_size() && c.getArgOperand(arg)->getType()->isIntegerTy(32)) {
+        if (const APInt *v = t.constant(enc.value(c.getArgOperand(arg)))) {
+          int64_t w = v->getSExtValue();
+          fieldWidth = w < 0 ? uint64_t(-w) : uint64_t(w);
+        }
+      }
       arg += star;
       i += star;
-      uint64_t width = 0;
-      for (; i < f.size() && isDigit(f[i]); ++i)
+      uint64_t width = 0, boundedWidth = 0;
+      for (; i < f.size() && isDigit(f[i]); ++i) {
         width = width * 10 + (f[i] - '0');
+        boundedWidth = std::min(limit, boundedWidth * 10 + (f[i] - '0'));
+      }
+      if (!star)
+        fieldWidth = boundedWidth;
       Term precision;
       if (i < f.size() && f[i] == '.') {
         ++i;
@@ -4418,6 +4447,7 @@ private:
       StringRef l = f.slice(from, i);
       if (f[i] == 'm') {
         count.reset();
+        length(0, std::nullopt);
         continue;
       }
       Value *a = c.getArgOperand(arg++);
@@ -4429,11 +4459,46 @@ private:
           *count += std::max<uint64_t>(width, 1);
         else
           count.reset();
+        if (f[i] == 'c' && l.empty() && !star) {
+          uint64_t n = std::max<uint64_t>(*fieldWidth, 1);
+          length(n, n);
+        } else if (libc && StringRef("diuoxX").contains(f[i]) && a->getType()->isIntegerTy() &&
+                   (ptr == 4 || ptr == 8) &&
+                   !grouped && fieldWidth &&
+                   (l.empty() || l == "hh" || l == "h" || l == "l" || l == "ll" ||
+                    l == "q" || l == "j" || l == "z" || l == "t")) {
+          const APInt *v = precision ? t.constant(precision) : nullptr;
+          if (precision && (!v || v->getBitWidth() != 32)) {
+            length(0, std::nullopt);
+          } else {
+            uint64_t prec = !v || v->isNegative() ? 1 : v->getZExtValue();
+            unsigned bits = l == "hh" ? 8 : l == "h" ? 16
+                            : l == "ll" || l == "q" || l == "j" ? 64
+                            : l.empty() ? 32 : 8 * ptr;
+            bool decimal = StringRef("diu").contains(f[i]);
+            uint64_t digits = decimal ? bits == 8 ? 3 : bits == 16 ? 5 : bits == 32 ? 10 : 20
+                              : f[i] == 'o' ? (bits + 2) / 3 : (bits + 3) / 4;
+            uint64_t prefix = f[i] == 'd' || f[i] == 'i' ? 1
+                              : alternate ? f[i] == 'o' ? 1 : 2 : 0;
+            uint64_t lo = prec || (alternate && f[i] == 'o') ? 1 : 0;
+            length(std::max(lo, *fieldWidth),
+                   std::max(*fieldWidth, std::max(digits, prec) + prefix));
+            integerOutput = true;
+          }
+        } else {
+          length(0, std::nullopt);
+        }
         continue;
       }
       for (auto [w, string, precision] : wide)
         reached = t.land(reached, widePrinted(c, w, string, precision, tag, input));
       wide.clear();
+      if (!count && upper && *upper <= INT_MAX && integerOutput) {
+        // A stream error can stop before %n, leaving even an initially
+        // negative target unchanged. Do not lose that path when bounding it.
+        reached = t.land(reached, enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".output_ok"));
+        integerOutput = false;
+      }
       if (t.isFalse(reached))
         break;
       if (!a->getType()->isPointerTy()) // undefined behaviour, not checked
@@ -4445,8 +4510,20 @@ private:
       storeChecks(c, t.land(guard, reached), p, n, st);
       // A count too large for the integer wraps, as glibc stores it. Preserve
       // the incoming bytes on paths where an earlier conversion failed.
-      Term value = count ? t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true))
-                         : enc.fresh(ty, tag);
+      Term value;
+      if (count) {
+        value = t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true));
+      } else if (upper && *upper <= INT_MAX) {
+        if (!boundedCount) {
+          boundedCount = enc.fresh(Type::getInt32Ty(c.getContext()), tag);
+          t.addConstraint(t.land(t.uge(boundedCount, t.bv(lower, 32)),
+                                t.ule(boundedCount, t.bv(*upper, 32))));
+        }
+        value = n < 4 ? t.extract(boundedCount, 8 * n - 1, 0)
+                     : n > 4 ? t.zext(boundedCount, 8 * n - 32) : boundedCount;
+      } else {
+        value = enc.fresh(ty, tag);
+      }
       memory::State written = st, writtenInput = input;
       mem.store(written, p, value, ty);
       mem.store(writtenInput, p, value, ty);
