@@ -181,9 +181,7 @@ static SmallVector<Conversion, 4> conversions(StringRef f) {
 // Where a call to a variadic function left its arguments, for va_start.
 struct VarArgs {
   const Function *callee;
-  Term regs;  // x86-64: the register save area
   Term stack; // the first variadic argument on the stack
-  unsigned gp, fp;  // x86-64: the register save area offsets past the named arguments
 };
 
 // What enter() restores when a callee returns, including recursive bindings.
@@ -4888,14 +4886,21 @@ private:
     return bits == 64;
   }
 
-  // Lays out the arguments of c, a call to the variadic callee, where the
-  // caller leaves them, which is what clang's va_arg code in the callee
-  // reads. On x86-64 the first six integers and pointers go in general
-  // registers (an i128 in two, while two are free) and the first eight
-  // floats, doubles and vectors of up to 16 bytes in SSE registers, which
-  // the callee's prologue saves to its register save area; the rest, byval
-  // aggregates and long doubles go on the stack in slots of 8 bytes, each
-  // aligned to its type, a long double in 16. On i386 all go on the stack in
+  // Lays out the arguments of c, a call to the variadic callee, for clang's
+  // va_arg code in the callee to read. On x86-64 the first six named
+  // integers and pointers go in general registers (an i128 in two, while
+  // two are free) and the first eight named floats, doubles and vectors of
+  // up to 16 bytes in SSE registers; the rest, byval aggregates and long
+  // doubles go on the stack in slots of 8 bytes, each aligned to its type,
+  // a long double in 16. The variadic arguments all go on the stack, in the
+  // order passed, also those the ABI passes in registers: the callee would
+  // read those from a register save area of a fixed size, where reading an
+  // argument the call did not pass is inside the area (#1395). vaStart says
+  // the registers are used up, so va_arg reads each from the stack, whose
+  // area ends with the last argument passed, as on i386 (C17 7.16.1.1p2).
+  // Clang's code reads a struct of two registers from the stack as one
+  // object, and its two halves, passed one after the other, lie there as in
+  // the struct. On i386 all go on the stack in
   // slots of 4, each aligned to its type, a long double in 12. The stack area
   // is aligned to 16, or to the largest alignment of an argument in it (32 for
   // a 32-byte vector on i386), as clang's va_arg code assumes when it rounds
@@ -4911,9 +4916,9 @@ private:
     const DataLayout &dl = mem.layout();
     unsigned bits = mem.pointerBits(), slot = x64 ? 8 : 4, gp = 0, fp = 48;
     uint64_t onStack = 0, named = 0, areaAlign = 16;
-    VarArgs va{&callee, {}, {}, gp, fp};
-    // Per argument: in the register save area or on the stack, and where.
-    SmallVector<std::pair<bool, uint64_t>, 8> where;
+    VarArgs va{&callee, {}};
+    // Per argument: where on the stack, if there.
+    SmallVector<uint64_t, 8> where;
     for (unsigned i = 0; i < c.arg_size(); ++i) {
       Type *ty = c.getArgOperand(i)->getType();
       bool byval = c.isByValArgument(i), ld = ty->isX86_FP80Ty(),
@@ -4929,35 +4934,30 @@ private:
         throw Unsupported("variadic call with argument " + encode::describe(c.getArgOperand(i)) +
                           " at " + ir::location(c).display());
       unsigned gpSize = wide ? 16 : 8;
-      if (x64 && !byval && sse && fp < 176) {
-        where.push_back({true, fp});
+      bool inRegs = x64 && !byval && i < callee.arg_size();
+      if (inRegs && sse && fp < 176) {
+        where.push_back(0);
         fp += 16;
-      } else if (x64 && !byval && !sse && !ld && gp + gpSize <= 48) {
-        where.push_back({true, gp});
+      } else if (inRegs && !sse && !ld && gp + gpSize <= 48) {
+        where.push_back(0);
         gp += gpSize;
       } else {
         uint64_t size =
             byval ? dl.getTypeAllocSize(c.getParamByValType(i)) : dl.getTypeStoreSize(ty);
         uint64_t align = std::max<uint64_t>(slot, byval ? c.getParamAlign(i).valueOrOne().value()
                                                        : dl.getABITypeAlign(ty).value());
-        where.push_back({false, alignTo(onStack, align)});
-        onStack = alignTo(where.back().second + size, slot);
+        where.push_back(alignTo(onStack, align));
+        onStack = alignTo(where.back() + size, slot);
         areaAlign = std::max(areaAlign, align);
       }
-      if (i < callee.arg_size()) {
-        va.gp = gp;
-        va.fp = fp;
+      if (i < callee.arg_size())
         named = onStack;
-      }
     }
     Term stackArea = mem.allocate(t.bv(onStack, bits), areaAlign, guard);
     va.stack = mem.advance(stackArea, t.bv(named, bits));
-    if (x64)
-      va.regs = mem.allocate(t.bv(176, bits), 16, guard);
     for (unsigned i = callee.arg_size(); i < c.arg_size(); ++i) {
       Value *arg = c.getArgOperand(i);
-      Term at =
-          mem.advance(where[i].first ? va.regs : stackArea, t.bv(where[i].second, bits));
+      Term at = mem.advance(stackArea, t.bv(where[i], bits));
       if (c.isByValArgument(i))
         mem.copy(st, at, enc.value(arg), dl.getTypeAllocSize(c.getParamByValType(i)));
       else if (arg->getType()->isVectorTy()) // its elements' bits, the first lowest
@@ -4970,9 +4970,10 @@ private:
   }
 
   // va_start(ap) in the innermost variadic frame: on x86-64 ap is
-  // {gp_offset, fp_offset, overflow_arg_area, reg_save_area}, the offsets
-  // past the registers the named arguments took; on i386 it points to the
-  // first variadic argument on the stack.
+  // {gp_offset, fp_offset, overflow_arg_area, reg_save_area}, with the
+  // offsets of a save area used up and no such area, as passVarArgs left
+  // every variadic argument on the stack; on i386 it points to the first
+  // variadic argument on the stack.
   void vaStart(CallBase &c, memory::State &st) {
     if (varArgs.empty() || varArgs.back().callee != stack.back())
       throw Unsupported("va_start outside a variadic call at " + ir::location(c).display());
@@ -4984,10 +4985,10 @@ private:
       return;
     }
     unsigned bits = mem.pointerBits();
-    mem.store(st, ap, t.bv(va.gp, 32), i32);
-    mem.store(st, mem.advance(ap, t.bv(4, bits)), t.bv(va.fp, 32), i32);
+    mem.store(st, ap, t.bv(48, 32), i32);
+    mem.store(st, mem.advance(ap, t.bv(4, bits)), t.bv(176, 32), i32);
     mem.store(st, mem.advance(ap, t.bv(8, bits)), va.stack, ptr);
-    mem.store(st, mem.advance(ap, t.bv(16, bits)), va.regs, ptr);
+    mem.store(st, mem.advance(ap, t.bv(16, bits)), mem.null(), ptr);
   }
 
   // Whether every path from bb fails a sanitizer check that counts and ends
@@ -5211,11 +5212,8 @@ private:
       addLocals(frame);
     for (const Caller &caller : callStack)
       addLocals(caller.frame);
-    for (const VarArgs &va : varArgs) {
+    for (const VarArgs &va : varArgs)
       stackRoots.push_back(va.stack);
-      if (va.regs)
-        stackRoots.push_back(va.regs);
-    }
     SmallPtrSet<const Function *, 8> seen;
     for (size_t k = 0; k < stack.size() - (returning ? 1 : 0); ++k) {
       const Function *f = stack[k];
