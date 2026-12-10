@@ -2172,13 +2172,17 @@ private:
         // not need a larger bound: unrolling on is exact. When the previous
         // iteration also left no claim open (no check, no cut inner loop),
         // there is nothing for the solver to find in it either, so the loop
-        // goes past the bound, up to opts.maxBoundedUnroll, which keeps a
-        // loop that folds forever cut (#1325). A bound the user gave the
-        // loop stays a hard cap, as in ESBMC.
+        // goes past the bound (#1325), though never past the largest one,
+        // opts.maxBoundedUnroll, so a loop that folds forever stays cut. All
+        // loops of the walk also share one budget of that many iterations past
+        // the bound, as nested folded loops would multiply theirs. A bound
+        // --unwindset gives the loop stays a hard cap.
         auto [entered, claimsBefore] = frame.unrolled.lookup(l);
-        bool folded = incremental && !pragma && set == opts.loopBounds.end() &&
-                      i < opts.maxBoundedUnroll && reached == entered &&
+        bool folded = incremental && set == opts.loopBounds.end() &&
+                      i < opts.maxBoundedUnroll && foldBudget && reached == entered &&
                       openClaims == claimsBefore;
+        if (unwind && i >= unwind && folded)
+          --foldBudget;
         if (unwind && i >= unwind && !folded) {
           if (iterateRest(frame, fi, l, i))
             return;
@@ -5969,6 +5973,8 @@ private:
   TargetLibraryInfoImpl tlii;
   bool incremental;
   size_t openClaims = 0; // claims made whose violation did not fold to false
+  // Iterations past the bound left for loops whose exit tests fold.
+  unsigned foldBudget = opts.maxBoundedUnroll;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
   struct Stopped {

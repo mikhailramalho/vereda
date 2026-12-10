@@ -17,11 +17,15 @@ every exit test on the way folded, so the walk is exact and the cut can never
 be avoided by a larger bound. The second means the solver has nothing to find
 in those iterations, so walking on loses no early counterexample: a loop with
 a check, or with an inner loop cut at the bound, keeps the usual schedule and
-a bug in its third iteration is still found at bound 4. The fold stops at the
-largest bound (`maxBoundedUnroll`), so a loop that folds forever, such as
-`while (!g);`, is still cut and gives UNKNOWN as before. A bound given with
-`--unwindset` or a pragma stays a hard cap. Without incremental BMC nothing
-changes.
+a bug in its third iteration is still found at bound 4. All loops of a walk
+share one budget of `maxBoundedUnroll` iterations past the bound (383 by
+default, 1,024 with a property file), so a loop that folds forever, such as
+`while (!g);`, is still cut and gives UNKNOWN as before. A first version
+capped each loop alone; an independent review found that nested folded loops
+then multiply, and `if (nondet) reach_error();` before four nested loops of 64
+ran out of memory where main answers FAILED in 0.13 s. A bound given with
+`--unwindset` stays a hard cap (pragmas are off under incremental BMC).
+Without incremental BMC nothing changes.
 
 The entry guard and the open-claim count live in the frame, keyed by loop,
 because `loop()` starts again at each iteration whose body suspends for a
