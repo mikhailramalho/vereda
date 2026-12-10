@@ -59,8 +59,8 @@ static void writeQuoted(raw_ostream &os, StringRef s) {
   os << '"';
   size_t start = 0;
   for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '"' || s[i] == '\\') {
-      os << s.slice(start, i) << '\\' << s[i];
+    if (s[i] == '"' || s[i] == '\\' || s[i] == '\n') {
+      os << s.slice(start, i) << '\\' << (s[i] == '\n' ? 'n' : s[i]);
       start = i + 1;
     }
   }
@@ -288,9 +288,10 @@ static std::string constraint(solver::Model &model, const walker::Trace &trace,
   return "";
 }
 
-// An entry's type and metadata, format 2.0, for unreach-call from entry.
+// An entry's type and metadata, format 2.0, for the selected property.
 static void header(raw_ostream &w, StringRef entryType, const std::map<std::string, Source> &files,
-                   const WitnessModuleInfo &info, StringRef entry) {
+                   const WitnessModuleInfo &info, StringRef entry,
+                   Specification specification = Specification::UnreachCall) {
   char now[32];
   std::time_t t = std::time(nullptr);
   std::strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
@@ -325,8 +326,25 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
     writeQuoted(w, toHex(SHA256::hash(arrayRefFromStringRef(source.text())), /*LowerCase=*/true));
     w << "\n";
   }
+  // The property file's text: valid-memsafety has a CHECK line per formula.
+  SmallVector<StringRef, 3> formulas;
+  switch (specification) {
+  case Specification::UnreachCall: formulas = {"G ! call(reach_error())"}; break;
+  case Specification::NoOverflow: formulas = {"G ! overflow"}; break;
+  case Specification::Termination: formulas = {"F end"}; break;
+  case Specification::ValidMemSafety:
+    formulas = {"G valid-free", "G valid-deref", "G valid-memtrack"};
+    break;
+  case Specification::ValidMemCleanup: formulas = {"G valid-memcleanup"}; break;
+  }
+  std::string text;
+  for (StringRef formula : formulas) {
+    if (!text.empty())
+      text += '\n';
+    text += ("CHECK( init(" + entry + "()), LTL(" + formula + ") )").str();
+  }
   w << "      specification: ";
-  writeQuoted(w, "CHECK( init(" + entry.str() + "()), LTL(G ! call(reach_error())) )");
+  writeQuoted(w, text);
   w << "\n"
     << "      data_model: "
     << (info.pointerBitWidth == 32 ? "\"ILP32\"" : "\"LP64\"") << "\n"
@@ -538,11 +556,14 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
 }
 
 Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ostream &os,
-                         ArrayRef<LoopInvariant> invariants) {
+                         ArrayRef<LoopInvariant> invariants, Specification specification) {
   auto files = inputFiles(info);
   if (files.empty())
     return createStringError("no input file can be read");
-  header(os, "invariant_set", files, info, entry);
+  header(os, "invariant_set", files, info, entry, specification);
+  // Only unreach-call collects source annotations yet.
+  if (specification != Specification::UnreachCall)
+    invariants = {};
   std::string content;
   raw_string_ostream out(content);
   std::set<std::tuple<std::string, unsigned, unsigned, std::string>> seen;

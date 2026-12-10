@@ -149,7 +149,8 @@ public:
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
     Ref r(s.mkSymbol(name, sort));
     if (!walkDone)
-      symbols.try_emplace(r.id(), static_cast<uint32_t>(symbols.size()));
+      symbols.try_emplace(r.id(), Symbol{static_cast<uint32_t>(symbols.size()),
+                                         static_cast<uint32_t>(entries.size())});
     return r;
   }
 
@@ -405,6 +406,10 @@ private:
   // decide without clearing scratch, for queries under one known.
   int decided(const Ref &cmp, Known known, KnownBool truth = {}, unsigned depth = 0);
   unsigned decisionBudget = 64;
+  // The entry index plus one of the youngest comparison, overflow test or
+  // select at or below e, 0 for none; a select counts as younger than every
+  // term, as the walk compares its index with a new equality.
+  uint32_t youngestDecision(const Ref &e);
   // One node of assuming's walk, memoised in memo, over budget nodes.
   Ref assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, KnownBool truth);
   enum class Op : uint8_t {
@@ -521,14 +526,22 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
 
   camada::SMTSolver &s;
   // Pointer-stable storage for built nodes, indexed by memoBuckets (open-
-  // addressed hash-consing table) and nodes (id -> entry index).
+  // addressed hash-consing table) and nodes (id -> entry index, and
+  // youngestDecision's answer plus one once asked, in the bucket's padding).
   std::deque<Entry> entries;
   std::vector<MemoBucket> memoBuckets;
   uint32_t memoCount = 0;
-  llvm::DenseMap<const void *, uint32_t> nodes;
+  struct Slot {
+    uint32_t idx, decision = 0;
+  };
+  llvm::DenseMap<const void *, Slot> nodes;
   // The symbols made during the walk, in order: with nodes, the order linear
   // sorts rebuilt summands in, the same on every run (ids are addresses).
-  llvm::DenseMap<const void *, uint32_t> symbols;
+  // birth is the number of entries when the symbol was made.
+  struct Symbol {
+    uint32_t order, birth;
+  };
+  llvm::DenseMap<const void *, Symbol> symbols;
   // The constants' entries, which stay where they are, and each by value.
   std::deque<Term::Constant> constants;
   llvm::DenseMap<llvm::APInt, const Term::Constant *> bvs;
