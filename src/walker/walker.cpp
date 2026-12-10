@@ -5046,16 +5046,21 @@ private:
         at.push_back(&inst);
       else
         at.push_back(callStack[k].state.call);
+      // Reachability is searched only once a bound, unnamed value asks.
       SmallPtrSet<const BasicBlock *, 16> reach;
-      SmallVector<const BasicBlock *, 16> work;
-      for (const Instruction *i : at)
-        append_range(work, successors(i->getParent()));
-      while (!work.empty())
-        if (const BasicBlock *b = work.pop_back_val(); reach.insert(b).second)
-          append_range(work, successors(b));
+      bool searched = false;
       auto usedAfter = [&](const Value &v) {
         if (at.empty())
           return true;
+        if (!searched) {
+          searched = true;
+          SmallVector<const BasicBlock *, 16> work;
+          for (const Instruction *i : at)
+            append_range(work, successors(i->getParent()));
+          while (!work.empty())
+            if (const BasicBlock *b = work.pop_back_val(); reach.insert(b).second)
+              append_range(work, successors(b));
+        }
         return any_of(v.uses(), [&](const Use &u) {
           auto *user = cast<Instruction>(u.getUser());
           const BasicBlock *b = user->getParent();
@@ -5066,39 +5071,56 @@ private:
                  });
         });
       };
+      const RootValues &values = rootValues(*f);
       SmallPtrSet<const Value *, 16> named;
       const auto &precise = preciseRootVariables(*f);
-      for (const Instruction &i : instructions(*f))
-        for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
-          if (auto r = ir::debugRootRecord(d);
-              r && (!precise.lookup(r->variable) || active.coarseRoots.contains(r->variable)))
-            for (Value *v : d.location_ops())
-              named.insert(v);
+      for (const auto &[variable, v] : values.named)
+        if (!precise.lookup(variable) || active.coarseRoots.contains(variable))
+          named.insert(v);
       // A value not bound yet (such as the result of a call still running)
       // holds nothing; a struct's roots are its pointer fields.
-      auto add = [&](const Value &v) {
-        Type *ty = v.getType();
-        if (!hasPointer(ty))
-          return true;
-        Term p = enc.bound(&v);
-        if (!p || !(named.count(&v) || usedAfter(v)))
-          return true;
+      for (const Value *v : values.pointers) {
+        Type *ty = v->getType();
+        Term p = enc.bound(v);
+        if (!p || !(named.count(v) || usedAfter(*v)))
+          continue;
         if (ty->isPointerTy())
           roots.push_back(p);
         else if (ty->isStructTy())
           append_range(roots, mem.valueRoots(p, ty));
         else
-          return false;
-        return true;
-      };
-      for (const Argument &a : f->args())
-        if (!add(a))
           return t.boolean(false);
-      for (const Instruction &i : instructions(*f))
-        if (!add(i))
-          return t.boolean(false);
+      }
     }
     return capture(roots, stackRoots);
+  }
+
+  // A function's values that can hold a pointer, in order, and the ones its
+  // debug root records name, each with its variable.
+  struct RootValues {
+    std::vector<const Value *> pointers;
+    std::vector<std::pair<ir::DebugRootVariable, const Value *>> named;
+  };
+
+  // What untracked reads from f's IR at every return and exit, read once.
+  const RootValues &rootValues(const Function &f) {
+    auto [it, inserted] = rootValueCache.try_emplace(&f);
+    if (inserted) {
+      RootValues &values = it->second;
+      for (const Argument &a : f.args())
+        if (hasPointer(a.getType()))
+          values.pointers.push_back(&a);
+      for (const Instruction &i : instructions(f)) {
+        for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
+          if (auto r = ir::debugRootRecord(d))
+            for (Value *v : d.location_ops())
+              if (hasPointer(v->getType()))
+                values.named.push_back({r->variable, v});
+        if (hasPointer(i.getType()))
+          values.pointers.push_back(&i);
+      }
+    }
+    return it->second;
   }
 
   const DenseMap<ir::DebugRootVariable, bool> &preciseRootVariables(const Function &f) {
@@ -5987,6 +6009,7 @@ private:
   DenseMap<std::pair<const DILocation *, const Function *>, uint32_t> locIds;
   DenseMap<const DbgRecord *, std::optional<CachedDbgAssign>> dbgAssigns;
   DenseMap<const Function *, DenseMap<ir::DebugRootVariable, bool>> rootVariables;
+  DenseMap<const Function *, RootValues> rootValueCache;
   DenseMap<const CondBrInst *, std::optional<CachedBranchSite>> branchSites;
   DenseMap<const CallBase *, CachedNondetSite> nondetSites;
   SmallVector<Function *, 8> stack;
