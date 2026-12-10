@@ -2,6 +2,7 @@
 """Reach-only imports select their property without filtering real assertions."""
 from pathlib import Path
 import import_esbmc
+import os
 import subprocess
 import sys
 import tempfile
@@ -77,8 +78,12 @@ class ReachErrorImport(unittest.TestCase):
                  "int main(void) { CHECK(0); if (0) reach_error(); }",
                  "-DCHECK=__VERIFIER_assert")):
             entry = self.imported(source, flags=flags)
+            # These temporary fixtures are not independently rerunnable tests.
+            env = dict(os.environ)
+            env.pop("REGRESS_STATS", None)
             result = subprocess.run(COMMAND + [str(entry)], stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, timeout=30)
+                                    stderr=subprocess.STDOUT, text=True, timeout=30,
+                                    env=env)
             self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_private_wrapper_does_not_hide_another_unit_assertion(self):

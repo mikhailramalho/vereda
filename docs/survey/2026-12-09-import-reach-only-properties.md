@@ -27,3 +27,8 @@ Issue #1138 remains open. Six fixtures still require the ESBMC-only
 The ordinary assert-wrapper fixture
 `pointer_write_heap_root_reassigned_after_read_fail` also remains unchanged
 FUTURE; ordinary assert wrappers are deliberately outside this inference.
+
+The nested importer fixtures clear REGRESS_STATS before invoking the runner.
+Otherwise their temporary names enter CI statistics and the benchmark job tries
+to rerun deleted files. All eight tests pass with suite statistics enabled and
+produce no nested statistics entries.
