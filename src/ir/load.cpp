@@ -1507,7 +1507,11 @@ static void stripConstantUBAssumptions(Module &m) {
 // undefined behaviour; the walker must not. Strip them before and between
 // combining passes (which would fold checks with them), and after passes
 // which may infer them back, as inferattrs infers mustprogress.
-static void stripUBAssumptions(Module &m) {
+// An or's disjoint goes only from the input. After that only InstCombine
+// sets it, where it has shown the operands share no one bit, mostly on an
+// or it made of an add; no pass run later folds a check with it, the
+// encoder ignores it, and it lets SCEV read the or as that add again.
+static void stripUBAssumptions(Module &m, bool input = false) {
   stripConstantUBAssumptions(m);
   AttributeMask ubAttrs;
   for (auto k : {Attribute::NoUndef, Attribute::NonNull, Attribute::Dereferenceable,
@@ -1528,7 +1532,7 @@ static void stripUBAssumptions(Module &m) {
         inst.setIsExact(false);
       if (isa<PossiblyNonNegInst>(inst))
         inst.setNonNeg(false);
-      if (auto *d = dyn_cast<PossiblyDisjointInst>(&inst))
+      if (auto *d = dyn_cast<PossiblyDisjointInst>(&inst); d && input)
         d->setIsDisjoint(false);
       if (auto *c = dyn_cast<ICmpInst>(&inst))
         c->setSameSign(false);
@@ -3962,7 +3966,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
-  stripUBAssumptions(*module);
+  stripUBAssumptions(*module, /*input=*/true);
   dropSanitizerChecks(*module, uncheckedSanitizers);
   recordSanitizers(*module);
   nameSanitizerChecks(*module);
