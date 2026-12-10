@@ -107,12 +107,8 @@ before and after on the 526 runs of the tests matching
 `kinduction_shared_sums_safe.c` has k = 24: it timed out before and takes
 0.2 s now.
 
-Follow-up issues: intervals keep one full state per block, so time and memory
-stay quadratic in blocks times tracked globals (808 MB at 2000 by 6000), and
-need states that share structure; a cap on the explicit-state search's states
-(2^18 states take 31 s where k-induction takes 0.15 s) is a decision for the
-maintainer; path-equality rows are dense, n coefficients per counter per path;
-difference candidates test every pair of header phis; a chain of 16,000
-`if (nondet()) g = i;` statements on globals the optimiser removes takes 34 s,
-four times per doubling, with or without `--k-induction`, and was not
-attributed.
+Follow-up issues: #1317 (intervals stay quadratic: states that share structure
+are a redesign), #1318 (difference candidates and path-equality rows compare
+every pair of header phis), #1319 (a chain of 16,000 nondet global stores takes
+34 s, not attributed). No issue for an explicit-state cap: a cap is a
+heuristic, and those are parked.
