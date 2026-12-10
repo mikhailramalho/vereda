@@ -264,14 +264,21 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
 // __vereda_check_access(p, size), on which the walker makes a load's checks
 // and reads nothing. A volatile or atomic load stays, and so does one
 // LLVM knows is inside a live object (a local's field at a constant offset).
-static void checkUnusedLoads(Module &m) {
+//
+// A load still used may lose its last use later, when InstCombine or BDCE
+// removes a sum nothing reads, and die with it (#1137). With all set, after
+// SROA, which would keep in memory a local such a call takes and deletes
+// only loads inside their local (keepOverrunLocals), every load has the
+// call before it too; dropLoadChecks erases the ones whose load survived
+// the passes.
+static void checkUnusedLoads(Module &m, bool all) {
   LLVMContext &ctx = m.getContext();
   const DataLayout &dl = m.getDataLayout();
   Function *check = nullptr;
   for (Function &f : m)
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *l = dyn_cast<LoadInst>(&i);
-      if (!l || !l->use_empty() || !l->isSimple() ||
+      if (!l || !(all || l->use_empty()) || !l->isSimple() ||
           isDereferenceablePointer(l->getPointerOperand(), l->getType(), SimplifyQuery(dl, l)))
         continue;
       if (!check) {
@@ -286,8 +293,46 @@ static void checkUnusedLoads(Module &m) {
       IRBuilder<> b(l);
       b.CreateCall(check, {l->getPointerOperand(),
                            b.getInt64(dl.getTypeStoreSize(l->getType()).getFixedValue())});
-      l->eraseFromParent();
+      if (l->use_empty())
+        l->eraseFromParent();
     }
+}
+
+// Once no later pass deletes a load: a __vereda_check_access repeats the
+// checks of a load or store through its pointer, of at least its bytes, in
+// its block, when only instructions that are not calls lie between them,
+// so the object cannot have been freed or its life ended. That is the load
+// itself when it survived, or the access InstCombine forwarded its value
+// from. Other checks may lie between: a path the erased check fails on
+// still fails, there or at the access.
+static void dropLoadChecks(Module &m) {
+  Function *check = m.getFunction("__vereda_check_access");
+  if (!check)
+    return;
+  const DataLayout &dl = m.getDataLayout();
+  for (User *u : make_early_inc_range(check->users())) {
+    auto *c = dyn_cast<CallInst>(u);
+    if (!c)
+      continue;
+    auto repeats = [&](Instruction *i) {
+      Value *p = getLoadStorePointerOperand(i);
+      return p == c->getArgOperand(0) &&
+             dl.getTypeStoreSize(getLoadStoreType(i)).getFixedValue() >=
+                 cast<ConstantInt>(c->getArgOperand(1))->getZExtValue();
+    };
+    auto between = [](Instruction *i) {
+      auto *call = dyn_cast<CallBase>(i);
+      Function *f = call ? calledFunction(*call) : nullptr;
+      return !call || (f && f->getName().starts_with("__vereda_check_"));
+    };
+    Instruction *next = c->getNextNode(), *prev = c->getPrevNode();
+    while (next && !repeats(next) && between(next))
+      next = next->getNextNode();
+    while (prev && !repeats(prev) && between(prev))
+      prev = prev->getPrevNode();
+    if ((next && repeats(next)) || (prev && repeats(prev)))
+      c->eraseFromParent();
+  }
 }
 
 // After mem2reg, an access to a local where its life may have ended (a
@@ -3800,11 +3845,13 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   settleDerefChecks(*module);
   keepOverrunLocals(*module);
   if (derefCheck) {
-    checkUnusedLoads(*module);
+    checkUnusedLoads(*module, false);
     keepExpiredLocals(*module);
   }
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
+  if (derefCheck)
+    checkUnusedLoads(*module, true);
   lowerCalls(*module, derefCheck); // before InstCombine, which folds tests of constants
   auto missingArguments = keepMissingArguments(*module);
   libmToIntrinsics(*module);
@@ -3832,6 +3879,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module,
                             "function(scalarizer<load-store;variable-insert-extract>)"))
     return std::move(e);
+  dropLoadChecks(*module);
   if (sanitizerCondition) {
     for (User *u : make_early_inc_range(sanitizerCondition->users())) {
       auto *c = cast<CallInst>(u);
