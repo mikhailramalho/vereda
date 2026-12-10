@@ -70,7 +70,7 @@ const Terms::Node *Terms::node(const Ref &e) const {
   if (!e || e.entry())
     return nullptr;
   auto it = nodes.find(e.id());
-  return it == nodes.end() ? nullptr : &entries[it->second].n;
+  return it == nodes.end() ? nullptr : &entries[it->second.idx].n;
 }
 
 Ref Terms::bv(const APInt &v) {
@@ -416,7 +416,7 @@ Ref Terms::make(Node n) {
   // Constant stores cache a parent entry; this metadata is not part of the key.
   if (n.op == Op::Store && constant(n.b)) {
     auto it = nodes.find(n.a.id());
-    n.x = it == nodes.end() ? 0 : it->second + 1;
+    n.x = it == nodes.end() ? 0 : it->second.idx + 1;
   }
   if (!lambdas.empty() && (n.op == Op::Store || n.op == Op::Ite)) {
     llvm::SmallVector<Ref, 4> kids;
@@ -442,7 +442,7 @@ Ref Terms::make(Node n) {
   uint32_t idx = static_cast<uint32_t>(entries.size());
   entries.push_back(Entry{std::move(n), r});
   memoInsert(idx, h);
-  nodes.try_emplace(r.id(), idx);
+  nodes.try_emplace(r.id(), Slot{idx});
   return r;
 }
 
@@ -629,9 +629,9 @@ std::pair<unsigned, uint32_t> Terms::rank(const Ref &e) const {
   if (constant(e))
     return {3, 0};
   if (auto it = symbols.find(e.id()); it != symbols.end())
-    return {0, it->second};
+    return {0, it->second.order};
   if (auto it = nodes.find(e.id()); it != nodes.end())
-    return {1, it->second};
+    return {1, it->second.idx};
   return {2, 0};
 }
 
@@ -1753,7 +1753,7 @@ int Terms::conjunct(const Ref &g, const Ref &c) const {
     if (!e || (reinterpret_cast<uintptr_t>(e) & 1))
       return nullptr;
     auto it = nodes.find(e);
-    return it == nodes.end() ? nullptr : &entries[it->second].n;
+    return it == nodes.end() ? nullptr : &entries[it->second.idx].n;
   };
   const Node *nc = find(c.id());
   const void *e = g.id();
@@ -2304,7 +2304,7 @@ bool Terms::guardStrides(const Ref &e, bool guard, bool *hasArithmetic) {
     auto it = nodes.find(p);
     if (it == nodes.end())
       return nullptr;
-    const Node &n = entries[it->second].n;
+    const Node &n = entries[it->second.idx].n;
     return n.op == Op::Select ? nullptr : &n;
   };
   auto known = [&](const void *p) { return !inner(p) || strides.count(p); };
@@ -2370,7 +2370,7 @@ bool Terms::arithmetic(const Ref &e) {
     auto it = nodes.find(p);
     if (it == nodes.end())
       return nullptr;
-    const Node &n = entries[it->second].n;
+    const Node &n = entries[it->second.idx].n;
     return n.op == Op::Select ? nullptr : &n;
   };
   auto own = [](const Node &n) {
@@ -3280,11 +3280,76 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     it = givenBounds.try_emplace(key, std::move(got)).first;
   }
   const auto &got = it->second;
+  // The walk asks for bounds only below e's comparisons, overflow tests and
+  // selects, and a term is younger than every term below it: when each
+  // bounded term was made after all of those, no bound applies and the walk
+  // would give e back.
+  uint32_t young = youngestDecision(e);
+  if (llvm::all_of(got, [&](const auto &kv) {
+        if (auto n = nodes.find(kv.first); n != nodes.end())
+          return young <= n->second.idx;
+        auto x = symbols.find(kv.first);
+        return x != symbols.end() && young <= x->second.birth;
+      }))
+    return e;
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(it->second);
   };
   return assuming(e, known, 64);
+}
+
+uint32_t Terms::youngestDecision(const Ref &e) {
+  if (!node(e))
+    return 0;
+  // Iterative, as a sum can be deeper than the stack: each node after its
+  // operands. Nothing is inserted into nodes here, so its slots stay put.
+  llvm::SmallVector<Ref, 32> stack{e};
+  while (!stack.empty()) {
+    Ref x = stack.back();
+    Slot &slot = nodes.find(x.id())->second;
+    if (slot.decision) {
+      stack.pop_back();
+      continue;
+    }
+    const Node &n = entries[slot.idx].n;
+    uint32_t r = 0;
+    bool ready = true;
+    for (const Ref &k : {n.a, n.b, n.c})
+      if (node(k)) {
+        if (uint32_t d = nodes.find(k.id())->second.decision)
+          r = std::max(r, d - 1);
+        else {
+          stack.push_back(k);
+          ready = false;
+        }
+      }
+    if (!ready)
+      continue;
+    stack.pop_back();
+    switch (n.op) {
+    case Op::Select:
+      r = ~uint32_t(0) - 1;
+      break;
+    case Op::Eq:
+    case Op::Ult:
+    case Op::Ule:
+    case Op::Slt:
+    case Op::Sle:
+    case Op::UAddO:
+    case Op::SAddO:
+    case Op::USubO:
+    case Op::SSubO:
+    case Op::UMulO:
+    case Op::SMulO:
+      r = std::max(r, slot.idx + 1);
+      break;
+    default:
+      break;
+    }
+    slot.decision = r + 1;
+  }
+  return nodes.find(e.id())->second.decision - 1;
 }
 
 Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {
