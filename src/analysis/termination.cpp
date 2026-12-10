@@ -532,7 +532,8 @@ static void replaceByNondet(CallInst *call) {
 // rank for every recursive component. An unchanged argument is allowed only
 // on edges whose graph is acyclic: every call cycle must decrease the rank.
 // Guarding n - d by n >= d proves descent even with bitvector arithmetic;
-// no source or inferred signed-overflow promise is needed.
+// guarding n + d by n <= UMAX - d proves descent of UMAX - n. Neither
+// direction needs a source or inferred signed-overflow promise.
 static bool removeDescendingRecursion(Function &entry,
                                       SmallVectorImpl<Function *> &roots) {
   Module &m = *entry.getParent();
@@ -555,7 +556,10 @@ static bool removeDescendingRecursion(Function &entry,
       return false;
     bool ranked = false;
     unsigned arguments = (*component.begin())->arg_size();
-    for (unsigned index = 0; index < arguments && !ranked; ++index) {
+    // Keep every existing descending candidate first, then try complements.
+    for (unsigned attempt = 0; attempt < 2 * arguments && !ranked; ++attempt) {
+      unsigned index = attempt % arguments;
+      bool increasing = attempt >= arguments;
       Type *type = (*component.begin())->getArg(index)->getType();
       if (!type->isIntegerTy() || any_of(component, [&](Function *f) {
             return index >= f->arg_size() || f->getArg(index)->getType() != type;
@@ -580,16 +584,18 @@ static bool removeDescendingRecursion(Function &entry,
           break;
         }
         APInt delta = constant->getValue();
-        if (sub->getOpcode() == Instruction::Add)
+        if ((sub->getOpcode() == Instruction::Add) != increasing)
           delta.negate();
         if (delta.isZero()) {
           neutral[f].push_back(ir::calledFunction(*call));
           continue;
         }
         DominatorTree dt(*f);
-        Constant *bound = ConstantInt::get(type, delta);
+        APInt limit = increasing ? APInt::getMaxValue(delta.getBitWidth()) - delta : delta;
+        Constant *bound = ConstantInt::get(type, limit);
+        ICmpInst::Predicate predicate = increasing ? ICmpInst::ICMP_ULE : ICmpInst::ICMP_UGE;
         const DomTreeNode *node = dt.getNode(call->getParent());
-        while (node && isImpliedByDomCondition(ICmpInst::ICMP_UGE, parent, bound,
+        while (node && isImpliedByDomCondition(predicate, parent, bound,
                                                 node->getBlock()->getTerminator(),
                                                 m.getDataLayout()) != true)
           node = node->getIDom();
