@@ -178,6 +178,47 @@ static SmallVector<Conversion, 4> conversions(StringRef f) {
   return out;
 }
 
+// The number of arguments the printf (C17 7.21.6.1) or scanf (7.21.6.2)
+// format f consumes after it: one per conversion, none for %% or glibc's
+// %m in printf or an assignment a * suppresses in scanf, and one more for
+// each * width or precision in printf. None where a conversion is not one
+// of the standard's or glibc's, so that nothing is guessed.
+static std::optional<unsigned> formatArguments(StringRef f, bool scanf) {
+  unsigned n = 0;
+  if (scanf) {
+    for (const Conversion &cv : conversions(f)) {
+      if (!StringRef("diouxXaAeEfFgGcs[pn").contains(cv.conv))
+        return std::nullopt;
+      n += !cv.suppressed;
+    }
+    return n;
+  }
+  for (size_t i = 0; i < f.size(); ++i) {
+    if (f[i] != '%' || (i + 1 < f.size() && f[++i] == '%'))
+      continue;
+    auto number = [&] {
+      if (i < f.size() && f[i] == '*')
+        ++n, ++i;
+      else
+        while (i < f.size() && isDigit(f[i]))
+          ++i;
+    };
+    while (i < f.size() && StringRef("-+ #0'I").contains(f[i]))
+      ++i;
+    number();
+    if (i < f.size() && f[i] == '.') {
+      ++i;
+      number();
+    }
+    while (i < f.size() && StringRef("hljztLq").contains(f[i]))
+      ++i;
+    if (i == f.size() || !StringRef("diouxXeEfFgGaAcsCSpnm").contains(f[i]))
+      return std::nullopt;
+    n += f[i] != 'm';
+  }
+  return n;
+}
+
 // Where a call to a variadic function left its arguments, for va_start.
 struct VarArgs {
   const Function *callee;
@@ -677,7 +718,7 @@ private:
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
   static constexpr char callInvalidCheck = 0;
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -4336,6 +4377,21 @@ private:
     bool format = c.getFunctionType()->isVarArg() && params &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
     bool scanf = format && name.ends_with("scanf"), print = format && name.ends_with("printf");
+    // With fewer arguments than the format consumes the behaviour is
+    // undefined (C17 7.21.6.1p2, 7.21.6.2p2): the C library would read past
+    // those passed, as a function with a body does (#1398).
+    // Only for the C library's own: glibc's headers rename the scanf ones.
+    StringRef plain = name;
+    if (!plain.consume_front("__isoc99_"))
+      plain.consume_front("__isoc23_");
+    if (is_contained<StringRef>({"printf", "fprintf", "dprintf", "scanf", "fscanf", "sscanf"},
+                                plain) &&
+        (scanf || print) && opts.pointerCheck &&
+        (counts(false) || opts.property == Property::ValidMemSafety))
+      if (auto needs = formatArguments(f, scanf); needs && end - params < *needs)
+        assertion(c.getDebugLoc() || !site ? c : *site, guard,
+                  "dereference failure: array bounds violated by a format with too few arguments",
+                  "", &formatCheck, checks::Property::ArrayBounds);
     // These are modelled here, so they need no warning.
     if (!scanf && !print) {
       if (name.starts_with("__vereda_unknown_target")) {
