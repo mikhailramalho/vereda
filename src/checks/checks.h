@@ -26,6 +26,7 @@ struct Check {
   // An unwinding assertion of a loop whose maximum trip count SCEV knows:
   // the smallest bound that unwinds it; 0 otherwise.
   unsigned unwindsAt = 0;
+  const void *loopHeader = nullptr; // loop unwinding claims only
 
   bool isUnwinding() const {
     return property == Property::Unwinding || property == Property::Recursion;
