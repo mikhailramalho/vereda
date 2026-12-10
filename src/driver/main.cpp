@@ -503,6 +503,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       }
       auto &state = *retained;
       state.terms.abstractDivisions();
+      state.terms.abstractProducts();
       state.terms.abstractFloatingPoint();
       if (state.resumable())
         info() << "Resuming inductive step at bound " << k << "\n";
