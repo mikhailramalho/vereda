@@ -2,6 +2,9 @@
 // loops.
 #include "analysis/explicit_state.h"
 #include "ir/callee.h"
+#include "ir/load.h"
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
@@ -40,6 +43,72 @@ class Search {
   unsigned reads = 0;
   bool started = false;
   State next;
+  std::set<ConstantInt *> arithmeticDomain;
+  bool scalarArithmetic = false;
+
+  // Only a single literal-valued header phi may persist in this additional
+  // arithmetic mode. Union every initial and next value, ignoring conditions:
+  // phi/select nodes choose existing values rather than creating new ones.
+  bool finiteArithmetic() {
+    if (!objects.empty() || phis.size() != 1 ||
+        !phis.front()->getType()->isIntegerTy())
+      return false;
+    Module &m = *entry.getParent();
+    if (!m.getModuleInlineAsm().empty() || entry.hasPersonalityFn() ||
+        any_of(m.global_values(), [](GlobalValue &g) { return ir::runsAtLoad(g); }))
+      return false;
+    // Do not extend arithmetic through helpers, callbacks or caller-defined
+    // builtin bodies. Retain the old interpreter for all other programs.
+    for (BasicBlock &block : entry)
+      for (Instruction &inst : block)
+        if (auto *call = dyn_cast<CallBase>(&inst)) {
+          Function *f = ir::calledFunction(*call);
+          if (!f || !f->isDeclaration() || !isa<CallInst>(call) || f->isVarArg() ||
+              call->hasOperandBundles() || call->getFunctionType() != f->getFunctionType() ||
+              call->getCallingConv() != CallingConv::C || f->getCallingConv() != CallingConv::C)
+            return false;
+          StringRef name = f->getName();
+          bool nondet = name.starts_with("__VERIFIER_nondet_") && call->arg_empty() &&
+                        call->getType()->isIntegerTy();
+          bool condition = (name == "__VERIFIER_assert" || name == "__VERIFIER_assume") &&
+                           call->getType()->isVoidTy() && call->arg_size() == 1 &&
+                           call->getArgOperand(0)->getType()->isIntegerTy(32);
+          if ((nondet || condition) && (call->doesNotReturn() || f->doesNotReturn()))
+            return false;
+          bool stop = call->getType()->isVoidTy() &&
+              ((call->arg_empty() && (name == "abort" || name == "reach_error" ||
+                                      name == "__VERIFIER_error")) ||
+               (call->arg_size() == 1 && (name == "exit" || name == "_Exit") &&
+                call->getArgOperand(0)->getType()->isIntegerTy(32)));
+          if (!nondet && !condition && !stop)
+            return false;
+        }
+    PHINode *state = phis.front();
+    SmallVector<Value *, 16> work;
+    for (Value *incoming : state->incoming_values())
+      work.push_back(incoming);
+    SmallPtrSet<Value *, 32> seen;
+    while (!work.empty()) {
+      Value *v = work.pop_back_val();
+      if (v == state || !seen.insert(v).second)
+        continue;
+      if (v->getType() != state->getType())
+        return false;
+      if (auto *literal = dyn_cast<ConstantInt>(v)) {
+        arithmeticDomain.insert(literal);
+      } else if (auto *phi = dyn_cast<PHINode>(v)) {
+        for (Value *incoming : phi->incoming_values())
+          work.push_back(incoming);
+      } else if (auto *select = dyn_cast<SelectInst>(v)) {
+        work.push_back(select->getTrueValue());
+        work.push_back(select->getFalseValue());
+      } else {
+        // Includes arithmetic state updates, inputs, undef and poison.
+        return false;
+      }
+    }
+    return !arithmeticDomain.empty();
+  }
 
   ConstantInt *get(Value *v, const Values &values) {
     if (auto *c = dyn_cast<ConstantInt>(v))
@@ -64,6 +133,8 @@ class Search {
       s.push_back(globals.at(g));
     for (auto *p : phis)
       s.push_back(concrete(p, values));
+    if (scalarArithmetic && (s.size() != 1 || !arithmeticDomain.contains(s.front())))
+      throw NotConcrete{};
     return s;
   }
   // Phi assignments are simultaneous, including mutually dependent phis.
@@ -169,11 +240,17 @@ class Search {
         } else if (auto *b = dyn_cast<BinaryOperator>(&i)) {
           auto a = concrete(b->getOperand(0), values)->getValue();
           auto c = concrete(b->getOperand(1), values)->getValue();
-          // Arithmetic, poison-producing flags and shifts are deliberately
-          // left to BMC; bitwise operations are total over these bitvectors.
+          // A finite literal-state certificate admits only local concrete
+          // additions/subtractions. Other arithmetic stays with BMC.
           if (b->hasPoisonGeneratingFlags())
             throw NotConcrete{};
           switch (b->getOpcode()) {
+          case Instruction::Add:
+          case Instruction::Sub:
+            if (!scalarArithmetic)
+              throw NotConcrete{};
+            a = b->getOpcode() == Instruction::Add ? a + c : a - c;
+            break;
           case Instruction::And:
             a &= c;
             break;
@@ -312,6 +389,7 @@ public:
     }
     for (auto &p : header->phis())
       phis.push_back(&p);
+    scalarArithmetic = finiteArithmetic();
     Values initial;
     auto stem = run(entry, initial, &entry.getEntryBlock(), nullptr);
     if (stem.end != End::Header)
