@@ -26,8 +26,10 @@ using Thresholds = DenseMap<unsigned, std::vector<APInt>>;
 
 // Moves a bound that grew to the next threshold, or else to its signed
 // extreme, so that a header's ranges change only a few times. The result
-// contains both ranges.
-ConstantRange widen(const ConstantRange &old, const ConstantRange &now, const Thresholds &marks) {
+// contains both ranges. The thresholds are the function's of that width and
+// cell's, both sorted.
+ConstantRange widen(const ConstantRange &old, const ConstantRange &now, const Thresholds &marks,
+                    ArrayRef<APInt> cell) {
   if (old.contains(now))
     return old;
   unsigned w = old.getBitWidth();
@@ -37,17 +39,37 @@ ConstantRange widen(const ConstantRange &old, const ConstantRange &now, const Th
     sorted = it->second;
   if (APInt m = now.getSignedMin(); m.slt(lo)) {
     lo = APInt::getSignedMinValue(w);
-    for (const APInt &t : sorted)
-      if (t.sle(m))
-        lo = t;
+    for (ArrayRef<APInt> ts : {sorted, cell})
+      for (const APInt &t : ts)
+        if (t.sle(m) && t.sgt(lo))
+          lo = t;
   }
   if (APInt m = now.getSignedMax(); m.sgt(hi)) {
     hi = APInt::getSignedMaxValue(w);
-    for (const APInt &t : reverse(sorted))
-      if (t.sge(m))
-        hi = t;
+    for (ArrayRef<APInt> ts : {sorted, cell})
+      for (const APInt &t : reverse(ts))
+        if (t.sge(m) && t.slt(hi))
+          hi = t;
   }
   return ConstantRange::getNonEmpty(lo, hi + 1);
+}
+
+// The constants an instruction compares or switches with.
+SmallVector<const APInt *, 4> compared(const User *u) {
+  SmallVector<const APInt *, 4> cs;
+  if (auto *cmp = dyn_cast<ICmpInst>(u))
+    for (const Value *v : cmp->operands())
+      if (auto *c = dyn_cast<ConstantInt>(v))
+        cs.push_back(&c->getValue());
+  if (auto *sw = dyn_cast<SwitchInst>(u))
+    for (auto c : sw->cases())
+      cs.push_back(&c.getCaseValue()->getValue());
+  return cs;
+}
+
+void sortUnique(std::vector<APInt> &ts) {
+  sort(ts, [](const APInt &a, const APInt &b) { return a.slt(b); });
+  ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
 }
 
 // One input and one last result per function. Growing inputs are joined,
@@ -82,9 +104,25 @@ public:
           scalar = false;
         }
       }
-      if (scalar)
-        globals.push_back(&g);
+      if (!scalar)
+        continue;
+      globals.push_back(&g);
+      // The constants the program compares the cell with, and their
+      // neighbours: the function that loops over a cell, or passes it on,
+      // need not be the one that tests it.
+      std::vector<APInt> &ts = cells[&g];
+      for (const User *access : g.users())
+        for (const User *u : access->users())
+          for (const APInt *c : compared(u))
+            for (APInt t : {*c - 1, *c, *c + 1})
+              ts.push_back(t);
+      sortUnique(ts);
     }
+  }
+
+  ArrayRef<APInt> cell(const Value *v) const {
+    auto it = cells.find(v);
+    return it == cells.end() ? ArrayRef<APInt>() : ArrayRef<APInt>(it->second);
   }
 
   const FunctionState &analyse(const Function &f, Env seed);
@@ -93,29 +131,19 @@ public:
   bool recursive = false;
   bool changed = false;
   SmallVector<const GlobalVariable *, 4> globals;
+  DenseMap<const Value *, std::vector<APInt>> cells;
   DenseMap<const Function *, std::unique_ptr<FunctionState>> functions;
 };
 
 Thresholds thresholds(const Function &f) {
   Thresholds thresholds;
   for (const BasicBlock *b : ReversePostOrderTraversal<const Function *>(&f))
-    for (const Instruction &i : *b) {
-      SmallVector<const APInt *, 4> cs;
-      if (auto *cmp = dyn_cast<ICmpInst>(&i))
-        for (const Value *v : cmp->operands())
-          if (auto *c = dyn_cast<ConstantInt>(v))
-            cs.push_back(&c->getValue());
-      if (auto *sw = dyn_cast<SwitchInst>(&i))
-        for (auto c : sw->cases())
-          cs.push_back(&c.getCaseValue()->getValue());
-      for (const APInt *c : cs)
+    for (const Instruction &i : *b)
+      for (const APInt *c : compared(&i))
         for (APInt t : {*c - 1, *c, *c + 1})
           thresholds[c->getBitWidth()].push_back(t);
-    }
-  for (auto &[w, ts] : thresholds) {
-    sort(ts, [](const APInt &a, const APInt &b) { return a.slt(b); });
-    ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
-  }
+  for (auto &[w, ts] : thresholds)
+    sortUnique(ts);
   return thresholds;
 }
 
@@ -327,11 +355,11 @@ private:
   }
 
   // At a header, the new range widens the last (ascending) or narrows it.
-  ConstantRange update(const ConstantRange *old, const ConstantRange &now, bool header,
-                       bool ascending) const {
+  ConstantRange update(const Value *v, const ConstantRange *old, const ConstantRange &now,
+                       bool header, bool ascending) const {
     if (!header || !old)
       return now;
-    return ascending ? widen(*old, now, thresholds) : old->intersectWith(now);
+    return ascending ? widen(*old, now, thresholds, program.cell(v)) : old->intersectWith(now);
   }
 
   bool set(const Value *v, const ConstantRange &r) {
@@ -384,7 +412,7 @@ private:
         if (auto old = in.find(b); old != in.end())
           for (auto &[v, r] : e)
             if (auto was = old->second.find(v); was != old->second.end())
-              r = update(&was->second, r, true, ascending);
+              r = update(v, &was->second, r, true, ascending);
       if (header)
         in.insert_or_assign(b, e);
       for (const PHINode &phi : b->phis()) {
@@ -394,7 +422,7 @@ private:
         for (auto &[p, pe] : edges)
           r = r.unionWith(get(pe, phi.getIncomingValueForBlock(p)));
         auto old = values.find(&phi);
-        changed |= set(&phi, update(old == values.end() ? nullptr : &old->second, r, header,
+        changed |= set(&phi, update(&phi, old == values.end() ? nullptr : &old->second, r, header,
                                     ascending));
       }
       bool reached = true;
@@ -521,7 +549,7 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     for (const auto &[v, r] : seed) {
       auto old = state.input.find(v);
       ConstantRange joined = old->second.unionWith(r);
-      ConstantRange next = widening ? widen(old->second, joined, state.thresholds) : joined;
+      ConstantRange next = widening ? widen(old->second, joined, state.thresholds, cell(v)) : joined;
       changed |= next != old->second;
       old->second = next;
     }
@@ -540,7 +568,7 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     // calls inside a loop repeatedly grow a callee's input or return values.
     for (auto &[v, r] : returned)
       if (auto old = state.returned.find(v); old != state.returned.end())
-        r = widen(old->second, old->second.unionWith(r), state.thresholds);
+        r = widen(old->second, old->second.unionWith(r), state.thresholds, cell(v));
     if (!run.canReturn())
       returned = state.returned;
   }
