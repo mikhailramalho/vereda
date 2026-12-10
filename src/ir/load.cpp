@@ -2185,6 +2185,102 @@ static bool vmwareBalloonRegisters(CallInst *c, InlineAsm *ia) {
          (constant(1, 1) || constant(1, 4));
 }
 
+// An inline asm whose operands name a function of the program, or a symbol
+// another asm of the module may define, may call or jump there, and one
+// that returns, or calls or jumps through a register, memory or an operand,
+// may go anywhere: code that runs where the asm stands and that the walker,
+// which gives an asm only unknown register outputs, does not run (#1400). A
+// marker before such an asm has the walker refuse it when reached. After
+// lowerInlineAsm, whose idioms are gone by now; definers is from before it. The first word of a statement
+// after its labels is the mnemonic, or a prefix and then the mnemonic, a
+// name after % is a register and $0 or ${0:c} an operand; none is a symbol.
+// What each inline asm of the module may define; the module-level asm goes
+// by null.
+using AsmDefiners = SmallVector<std::pair<const InlineAsm *, SmallVector<StringRef, 4>>, 4>;
+static AsmDefiners asmDefiners(Module &m) {
+  AsmDefiners definers;
+  SmallVector<StringRef, 4> defined;
+  for (const auto &fragment : m.getModuleInlineAsm())
+    asmDefinedSymbols(fragment.Asm, defined);
+  if (!defined.empty())
+    definers.emplace_back(nullptr, defined);
+  for (Function &f : m)
+    for (Instruction &inst : instructions(f))
+      if (auto *c = dyn_cast<CallInst>(&inst); c && c->isInlineAsm()) {
+        auto *ia = cast<InlineAsm>(c->getCalledOperand());
+        defined.clear();
+        asmDefinedSymbols(ia->getAsmString(), defined);
+        if (!defined.empty())
+          definers.emplace_back(ia, defined);
+      }
+  return definers;
+}
+
+static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
+  SmallVector<CallInst *, 8> asms;
+  for (Function &f : m)
+    for (Instruction &inst : instructions(f))
+      if (auto *c = dyn_cast<CallInst>(&inst); c && c->isInlineAsm())
+        asms.push_back(c);
+  for (CallInst *c : asms) {
+    auto *ia = cast<InlineAsm>(c->getCalledOperand());
+    // lowerInlineAsm has modelled this one's call (callsOutside).
+    auto *before = dyn_cast_or_null<CallInst>(c->getPrevNode());
+    Function *modelled = before ? calledFunction(*before) : nullptr;
+    bool indirect = false, outside = modelled && modelled->getName().starts_with("__vereda_unknown_target");
+    SmallVector<StringRef, 8> statements, names;
+    SplitString(ia->getAsmString(), statements, "\n\r;");
+    for (StringRef statement : statements) {
+      SmallVector<StringRef, 8> words;
+      SplitString(statement, words, " \t,()+-@=");
+      ArrayRef<StringRef> w(words);
+      // A label may be glued to what follows it (1:call f).
+      StringRef glued;
+      while (!w.empty() && glued.empty() && w[0].contains(':')) {
+        glued = w[0].substr(w[0].rfind(':') + 1);
+        if (glued.empty())
+          w = w.drop_front();
+      }
+      if (!w.empty() && is_contained<StringRef>({"lock", "rep", "repe", "repz", "repne", "repnz"},
+                                                glued.empty() ? w[0] : glued)) {
+        w = w.drop_front();
+        glued = "";
+      }
+      if (w.empty())
+        continue;
+      // A return, or a call or jump to anything but one plain name, which in
+      // Intel syntax may be a register, goes where no name says.
+      StringRef mn = glued.empty() ? w[0] : glued;
+      bool plain = ia->getDialect() == InlineAsm::AD_ATT && w.size() == 2 &&
+                   all_of(w[1], [](char ch) { return isAlnum(ch) || ch == '_' || ch == '.'; });
+      indirect |= mn.starts_with("ret") || mn.starts_with("lret") || mn.starts_with("iret") ||
+                  ((mn.starts_with("call") || mn.starts_with("jmp") || mn.starts_with("lcall") ||
+                    mn.starts_with("ljmp")) &&
+                   !plain);
+      for (StringRef word : w.drop_front()) {
+        // $0 and ${0:c} are operands; a literal $ is written $$.
+        size_t dollar = word.find('$');
+        bool operand = dollar != StringRef::npos && dollar + 1 < word.size() &&
+                       (isDigit(word[dollar + 1]) || word[dollar + 1] == '{');
+        if (!operand && !word.starts_with("%"))
+          SplitString(word, names, ":$*");
+      }
+    }
+    if (!(indirect && !outside) && none_of(names, [&](StringRef name) {
+          const GlobalValue *g = m.getNamedValue(name);
+          return (g && !g->isDeclaration() && g->getValueType()->isFunctionTy()) ||
+                 any_of(definers, [&](const auto &definer) {
+                   return definer.first != ia && is_contained(definer.second, name);
+                 });
+        }))
+      continue;
+    auto unsupported = m.getOrInsertFunction(
+        "__vereda_unsupported_asm_transfer", FunctionType::get(Type::getVoidTy(m.getContext()), false));
+    auto *marker = IRBuilder<>(c).CreateCall(unsupported);
+    marker->setDebugLoc(c->getDebugLoc());
+  }
+}
+
 // Inline asm (issue #19). The idioms of the kernel headers in SV-COMP's LDV
 // tasks that are exact in IR become IR: one that runs nothing inline or only
 // a fence or pause (a compiler barrier, nothing in one thread) goes when it
@@ -3828,7 +3924,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto missingArguments = keepMissingArguments(*module);
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
+  AsmDefiners definers = asmDefiners(*module); // lowerInlineAsm drops an asm of labels only
   lowerInlineAsm(*module);
+  refuseAsmTransfers(*module, definers);
   // Plain instcombine; the plan wants a "careful" one that folds
   // nothing on undefined behaviour. Revisit when a folded check shows up.
   // no-verify-fixpoint, as LLVM's own pipelines run it: a textual pipeline

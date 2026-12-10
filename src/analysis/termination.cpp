@@ -798,6 +798,10 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
     return note(result.unseen, "invoke or call with a mismatched signature" + at);
   if (jumps(callee->getName()))
     return note(result.unseen, "non-local jump" + at);
+  // ir's mark for an asm that may call or jump into the program, which it
+  // sets from the asms it has before it lowers any (a bare label goes).
+  if (callee->getName() == "__vereda_unsupported_asm_transfer")
+    return note(result.unseen, "inline assembly" + at);
   // SCEV would take the condition as known, which C leaves undefined when false.
   if (callee->getIntrinsicID() == Intrinsic::assume &&
       (!verifierOrigin || c.getMetadata("vereda.verifier.assume") != verifierOrigin))

@@ -24,35 +24,50 @@ inline llvm::Value *calledArgument(const llvm::CallBase &call,
   return actual->getType() == formal.getType() ? actual : nullptr;
 }
 
-// Whether an inline asm's text may define a symbol that another asm can call
-// by name: a named label, an assignment, or a directive other than the
-// section and data ones the kernel's idioms use. A numeric label (1:) has no
-// name to call.
-inline bool asmMayDefineSymbol(const llvm::InlineAsm &ia) {
+// The names in an asm's text, which is where it refers to a symbol.
+inline void asmNames(llvm::StringRef text, llvm::SmallVectorImpl<llvm::StringRef> &names) {
+  llvm::SplitString(text, names, " \t\n\r;,()*$%+-:{}@=");
+}
+
+// The symbols an asm's text may define, which another asm can call or jump to
+// by name: a named label, and every name in an assignment or in a directive
+// other than the section and data ones the kernel's idioms use. A numeric
+// label (1:) has no name to call.
+inline void asmDefinedSymbols(llvm::StringRef text, llvm::SmallVectorImpl<llvm::StringRef> &names) {
   llvm::SmallVector<llvm::StringRef, 8> statements;
-  llvm::SplitString(ia.getAsmString(), statements, "\n\r;");
+  llvm::SplitString(text, statements, "\n\r;");
   for (llvm::StringRef statement : statements) {
-    if (statement.contains('='))
-      return true;
     llvm::SmallVector<llvm::StringRef, 4> words;
     llvm::SplitString(statement, words, " \t");
-    for (llvm::StringRef word : words) {
-      if (word.contains(':')) { // a label, which an instruction may follow
-        if (word.size() < 2 || !word.ends_with(":") ||
-            !llvm::all_of(word.drop_back(), llvm::isDigit))
-          return true;
+    bool all = statement.contains('=');
+    for (size_t i = 0; i < words.size() && !all; ++i) {
+      llvm::StringRef word = words[i];
+      // A label, which an instruction may follow; blanks may precede its colon.
+      bool spaced = i + 1 < words.size() && words[i + 1].starts_with(":");
+      if (word.contains(':') || spaced) {
+        llvm::StringRef name = word.take_until([](char ch) { return ch == ':'; });
+        if (!name.empty() && !llvm::all_of(name, llvm::isDigit))
+          names.push_back(name);
+        all = !spaced && !word.ends_with(":"); // a:b, or what follows the colon
         continue;
       }
-      if (word.starts_with(".") &&
-          !llvm::is_contained<llvm::StringRef>(
-              {".section", ".pushsection", ".popsection", ".previous", ".text", ".balign",
-               ".align", ".byte", ".word", ".long", ".quad", ".org"},
-              word))
-        return true;
+      all = word.starts_with(".") &&
+            !llvm::is_contained<llvm::StringRef>(
+                {".section", ".pushsection", ".popsection", ".previous", ".text", ".balign",
+                 ".align", ".p2align", ".byte", ".word", ".short", ".int", ".long", ".quad",
+                 ".skip", ".org"},
+                word);
       break;
     }
+    if (all)
+      asmNames(statement, names);
   }
-  return false;
+}
+
+inline bool asmMayDefineSymbol(const llvm::InlineAsm &ia) {
+  llvm::SmallVector<llvm::StringRef, 4> names;
+  asmDefinedSymbols(ia.getAsmString(), names);
+  return !names.empty();
 }
 
 } // namespace vereda::ir
