@@ -1152,10 +1152,22 @@ static int run(int argc, char **argv) {
       BMCState rank(std::move(*created), *loop.getHeader()->getParent());
       vereda::walker::Options options;
       bool proven = vereda::walker::ranking(loop, options, *rank.encoder, *rank.memory,
-          [&](vereda::encode::Term bad) {
-            return vereda::encode::checked(*rank.solver,
-                rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)})) ==
-                   camada::CheckResult::UNSAT;
+          [&](vereda::encode::Term bad, ArrayRef<vereda::encode::Term> watch,
+              std::vector<APInt> &values) {
+            auto answer = vereda::encode::checked(*rank.solver,
+                rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)}));
+            if (answer == camada::CheckResult::SAT) {
+              vereda::solver::Model model(*rank.solver, rank.terms);
+              for (vereda::encode::Term term : watch) {
+                const APInt *value = model.value(term);
+                if (!value) {
+                  values.clear();
+                  break;
+                }
+                values.push_back(*value);
+              }
+            }
+            return answer == camada::CheckResult::UNSAT;
           });
       ranked |= proven;
       return proven;
