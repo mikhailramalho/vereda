@@ -524,6 +524,14 @@ camada::SMTExprRef Terms::build(const Node &n) {
     }
     auto result = s.mkApply(function, {a, b});
     divisions.push_back({n.op, a, b, result});
+    if (n.op == Op::UDiv)
+      if (const APInt *divisor = constant(n.b); divisor && !divisor->isZero()) {
+        // The quotient bound prevents its product with the divisor wrapping.
+        // A true unsigned quotient's product never exceeds its dividend.
+        auto maximum = solverTerm(bv(APInt::getMaxValue(n.a.width()).udiv(*divisor)));
+        addConstraint(fromSolver(s.mkBVUle(result, maximum)));
+        addConstraint(fromSolver(s.mkBVUle(s.mkBVMul(result, b), a)));
+      }
     return result;
   }
   switch (n.op) {
@@ -2456,10 +2464,10 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
       continue;
     }
     const Node *n = node(x);
-    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul || n->op == Op::Concat;
+    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
+               n->op == Op::Concat || n->op == Op::URem;
     bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
-    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv ||
-                    n->op == Op::URem) &&
+    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv) &&
                    constant(n->b);
     bool bvand = n->op == Op::BVAnd;
     bool ite = n->op == Op::Ite;
@@ -2550,8 +2558,8 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::URem:
-    if (const APInt *c = constant(n.b); c && !c->isZero()) {
-      uint64_t lim = c->getZExtValue() - 1;
+    if ((b = get(n.b)) && b->lo > 0 && b->lo <= b->hi) {
+      uint64_t lim = b->hi - 1;
       a = get(n.a);
       r = make(0, a ? std::min(a->hi, lim) : lim, 1);
     }
@@ -3253,9 +3261,10 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
   return r;
 }
 
-Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth) {
+Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth, bool keep) {
   llvm::DenseMap<const void *, Ref> memo;
-  clearScratch(); // known stays as it is through the walk
+  if (!keep)
+    clearScratch(); // known stays as it is through the walk
   bool outer = inAssuming;
   inAssuming = true;
   Ref r = assumed(e, known, memo, budget, truth);
