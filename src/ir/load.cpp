@@ -1585,16 +1585,51 @@ static void restoreMissingArguments(ArrayRef<Function *> saved) {
   }
 }
 
+// Whether p holds only functions, collected into targets: it is one, a phi
+// or select of such values, or a parameter of a function other than the
+// entry that only direct calls of its own type run, at least one, each
+// passing such a value. As everywhere in Vereda, code outside the program
+// is taken not to call a function whose address the program never takes. A
+// null, loaded or otherwise unknown value gives false.
+static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 4> &targets,
+                          SmallPtrSetImpl<Value *> &seen) {
+  p = p->stripPointerCasts();
+  if (!seen.insert(p).second)
+    return true;
+  if (auto *f = dyn_cast<Function>(p))
+    return targets.insert(f), true;
+  auto all = [&](auto &&values) {
+    return all_of(values, [&](Value *v) { return onlyFunctions(v, entry, targets, seen); });
+  };
+  if (auto *phi = dyn_cast<PHINode>(p))
+    return all(phi->incoming_values());
+  if (auto *select = dyn_cast<SelectInst>(p))
+    return all(ArrayRef<Value *>{select->getTrueValue(), select->getFalseValue()});
+  auto *a = dyn_cast<Argument>(p);
+  if (!a || a->getParent()->getName() == entry || a->getParent()->use_empty() ||
+      a->getParent()->hasAddressTaken())
+    return false;
+  // Its address is not taken, so each use is a call's callee.
+  return all_of(a->getParent()->users(), [&](User *u) {
+    auto *c = dyn_cast<CallBase>(u);
+    return c && c->getCalledOperand() == a->getParent() &&
+           c->getFunctionType() == a->getParent()->getFunctionType() &&
+           onlyFunctions(c->getArgOperand(a->getArgNo()), entry, targets, seen);
+  });
+}
+
 // Indirect calls become direct ones, as CBMC's remove_function_pointers
 // pass: p(args) becomes a chain of p == @f tests, one per address-taken
 // function the call may run (see compatible), each calling f directly, and a
 // phi for the result. A p that is none of them is a function this program
 // does not define, as ESBMC's open world has it: the call goes to a function
-// without a body, so its result is unconstrained. The walker folds the
+// without a body, so its result is unconstrained. A p that holds only
+// functions the call may run (onlyFunctions) is tested against those alone,
+// and is the last of them when it is none of the others. The walker folds the
 // tests: a pointer known to be one of a few functions walks only those.
 // A direct call to a defined function of another type is converted the same
 // way.
-static void lowerCalls(Module &m, bool checkTargets) {
+static void lowerCalls(Module &m, bool checkTargets, StringRef entry) {
   const DataLayout &dl = m.getDataLayout();
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> calls;
@@ -1661,7 +1696,15 @@ static void lowerCalls(Module &m, bool checkTargets) {
     LLVMContext &ctx = m.getContext();
     bool onlyHandlers = named && head->getParent()->getName() == "__vereda_atexit_run" &&
                         all_of(handlers, [&](Function *f) { return compatible(*c, *f, dl); });
-    for (Function *f : onlyHandlers ? handlers.getArrayRef() : ArrayRef<Function *>(addressTaken)) {
+    SmallSetVector<Function *, 4> only;
+    SmallPtrSet<Value *, 8> seen;
+    bool onlyThese = !onlyHandlers && onlyFunctions(c->getCalledOperand(), entry, only, seen) &&
+                     !only.empty() &&
+                     all_of(only, [&](Function *f) { return compatible(*c, *f, dl); });
+    Function *last = onlyThese ? only.pop_back_val() : nullptr;
+    for (Function *f : onlyHandlers ? handlers.getArrayRef()
+                       : onlyThese  ? only.getArrayRef()
+                                    : ArrayRef<Function *>(addressTaken)) {
       if (!compatible(*c, *f, dl))
         continue;
       BasicBlock *call = BasicBlock::Create(ctx, "call." + f->getName(), head->getParent(), tail);
@@ -1672,6 +1715,8 @@ static void lowerCalls(Module &m, bool checkTargets) {
     }
     if (onlyHandlers) {
       b.CreateUnreachable();
+    } else if (last) {
+      branch(*last, b.GetInsertBlock());
     } else {
       Function *&none = unknown[c->getFunctionType()];
       if (!none)
@@ -2752,10 +2797,10 @@ static bool isLongjmp(StringRef n) {
 // those changed since the setjmp indeterminate; the value they had is the
 // one a program compiled at -O0 sees, and sv-benchmarks' longjmp tasks
 // expect it (42-poison-reduced_true).
-static void lowerLongjmp(Module &m, bool checkTargets) {
+static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
   if (none_of(m, [](Function &f) { return isSetjmp(f.getName()) || isLongjmp(f.getName()); }))
     return;
-  lowerCalls(m, checkTargets); // a longjmp through a pointer becomes a direct call
+  lowerCalls(m, checkTargets, entry); // a longjmp through a pointer becomes a direct call
   auto callee = [](Instruction &inst) -> Function * {
     auto *c = dyn_cast<CallInst>(&inst);
     return c ? calledFunction(*c) : nullptr;
@@ -3286,7 +3331,8 @@ static void eliminateTailRecursion(Module &m) {
 // models went through the same passes when built; calls into them whose
 // type differs from the definition are converted as lowerCalls does.
 static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool countZeroCheck,
-                        bool floatCastOverflowCheck, bool alignmentCheck, bool derefCheck) {
+                        bool floatCastOverflowCheck, bool alignmentCheck, bool derefCheck,
+                        StringRef entry) {
   SmallString<128> path(dir);
   sys::path::append(path, "models-" + std::to_string(m.getDataLayout().getPointerSizeInBits()) +
                               ".bc");
@@ -3332,7 +3378,7 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
     checkAlignments(m, false, &linked);
   if (derefCheck)
     checkDereferences(m, &linked);
-  lowerCalls(m, derefCheck);
+  lowerCalls(m, derefCheck, entry);
   stripUBAssumptions(m);
   return Error::success();
 }
@@ -3779,7 +3825,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (alignmentCheck)
     checkAlignments(*module, compiledByClang(*module));
   auto nondetValues = nondetLocals(*module, uninitCheck);
-  lowerLongjmp(*module, derefCheck);
+  lowerLongjmp(*module, derefCheck, entry);
   if (divByZeroCheck)
     checkDivisors(*module);
   if (countZeroCheck)
@@ -3805,7 +3851,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   }
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
-  lowerCalls(*module, derefCheck); // before InstCombine, which folds tests of constants
+  lowerCalls(*module, derefCheck, entry); // before InstCombine, which folds tests of constants
   auto missingArguments = keepMissingArguments(*module);
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
@@ -3873,7 +3919,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   runAtexitHandlers(*module, entry);
   redirectIoctl(*module);
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
-                           alignmentCheck, derefCheck))
+                           alignmentCheck, derefCheck, entry))
     return std::move(e);
   if (promoteEntryGlobals(*module, entry, memtrack))
     if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))
