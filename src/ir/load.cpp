@@ -9,7 +9,9 @@
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/CycleAnalysis.h>
+#include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/SimplifyQuery.h>
@@ -47,6 +49,7 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Scalar/TailRecursionElimination.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 
@@ -1206,6 +1209,87 @@ static Function *keepSanitizerContinuations(Module &m) {
     br->setCondition(b.CreateCall(identity, {br->getCondition()}));
   }
   return identity;
+}
+
+// An overflow check is settled when the ranges its operands have at the call,
+// as the branch conditions on the way bound them (a counter under its loop's
+// guard, say), cannot overflow: its overflow bit is then false, and the trap
+// it guards goes. A loop no bound unrolls is otherwise walked again and again
+// for a check that holds in every iteration for a reason within the iteration
+// (#1383). Run last, on registers (a promoted global counter is one only
+// then) and after the last stripUBAssumptions, so that the ranges rest on
+// values only; a range that may include undef is not used.
+static void settleOverflowChecks(Module &m) {
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    // LazyValueInfo takes an llvm.assume as known; the walker does not. Its
+    // range for a division, a shift or a count leaves out the results LLVM
+    // calls poison (a zero divisor, INT_MIN / -1, an oversized shift, abs of
+    // INT_MIN, a count of zero), which the walker goes on with when their
+    // own check is off. A function with one that can be poison is left alone.
+    AssumptionCache ac(f);
+    if (!ac.assumptions().empty() || any_of(instructions(f), [](const Instruction &i) {
+          auto *amount = i.getNumOperands() > 1 ? dyn_cast<ConstantInt>(i.getOperand(1)) : nullptr;
+          switch (i.getOpcode()) {
+          case Instruction::SDiv:
+          case Instruction::SRem:
+            if (amount && amount->isMinusOne())
+              return true;
+            [[fallthrough]];
+          case Instruction::UDiv:
+          case Instruction::URem:
+            return !amount || amount->isZero();
+          case Instruction::Shl:
+          case Instruction::LShr:
+          case Instruction::AShr:
+            return !amount || amount->getValue().uge(amount->getBitWidth());
+          case Instruction::Call:
+            if (auto *ii = dyn_cast<IntrinsicInst>(&i))
+              switch (ii->getIntrinsicID()) {
+              case Intrinsic::abs:
+              case Intrinsic::ctlz:
+              case Intrinsic::cttz:
+                return !amount || !amount->isZero();
+              default:
+                break;
+              }
+            return false;
+          default:
+            return false;
+          }
+        }))
+      continue;
+    LazyValueInfo lvi(&f, &ac);
+    SmallVector<WeakVH, 8> settled;
+    for (Instruction &i : make_early_inc_range(instructions(f))) {
+      auto *bit = dyn_cast<ExtractValueInst>(&i);
+      auto *wo = bit ? dyn_cast<WithOverflowInst>(bit->getAggregateOperand()) : nullptr;
+      if (!wo || bit->getIndices()[0] != 1 || !bit->getType()->isIntegerTy())
+        continue;
+      ConstantRange left = lvi.getConstantRangeAtUse(wo->getArgOperandUse(0), false);
+      ConstantRange right = lvi.getConstantRangeAtUse(wo->getArgOperandUse(1), false);
+      // An empty range is code LazyValueInfo holds unreachable; leave it.
+      if (left.isEmptySet() || right.isEmptySet() ||
+          !ConstantRange::makeGuaranteedNoWrapRegion(wo->getBinaryOp(), right, wo->getNoWrapKind())
+               .contains(left))
+        continue;
+      for (User *u : bit->users())
+        if (auto *br = dyn_cast<CondBrInst>(u))
+          settled.push_back(br);
+      bit->replaceAllUsesWith(ConstantInt::getFalse(m.getContext()));
+      bit->eraseFromParent();
+    }
+    for (WeakVH &handle : settled) {
+      auto *br = cast_or_null<CondBrInst>(handle);
+      if (!br) // in a trap block deleted below
+        continue;
+      BasicBlock *trap = br->getSuccessor(0);
+      ConstantFoldTerminator(br->getParent());
+      if (pred_empty(trap))
+        DeleteDeadBlock(trap);
+    }
+  }
 }
 
 static void dropSafeChecks(Module &m, StringRef name) {
@@ -4012,6 +4096,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = runPipeline(*module, "cgscc(function-attrs)"))
     return std::move(e);
   stripUBAssumptions(*module);
+  // Not under --multi-property, where a run goes on past a failed check and
+  // the branch into its trap bounds nothing.
+  if (!multiProperty)
+    settleOverflowChecks(*module);
   dropUnusedNondetLocals(nondetValues);
   return module;
 }
