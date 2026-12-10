@@ -288,9 +288,10 @@ static std::string constraint(solver::Model &model, const walker::Trace &trace,
   return "";
 }
 
-// An entry's type and metadata, format 2.0, for unreach-call from entry.
+// An entry's type and metadata, format 2.0, for the selected property.
 static void header(raw_ostream &w, StringRef entryType, const std::map<std::string, Source> &files,
-                   const WitnessModuleInfo &info, StringRef entry) {
+                   const WitnessModuleInfo &info, StringRef entry,
+                   Specification specification = Specification::UnreachCall) {
   char now[32];
   std::time_t t = std::time(nullptr);
   std::strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
@@ -326,7 +327,9 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
     w << "\n";
   }
   w << "      specification: ";
-  writeQuoted(w, "CHECK( init(" + entry.str() + "()), LTL(G ! call(reach_error())) )");
+  StringRef formula = specification == Specification::NoOverflow
+                          ? "G ! overflow" : "G ! call(reach_error())";
+  writeQuoted(w, "CHECK( init(" + entry.str() + "()), LTL(" + formula.str() + ") )");
   w << "\n"
     << "      data_model: "
     << (info.pointerBitWidth == 32 ? "\"ILP32\"" : "\"LP64\"") << "\n"
@@ -525,11 +528,14 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
 }
 
 Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ostream &os,
-                         ArrayRef<LoopInvariant> invariants) {
+                         ArrayRef<LoopInvariant> invariants, Specification specification) {
   auto files = inputFiles(info);
   if (files.empty())
     return createStringError("no input file can be read");
-  header(os, "invariant_set", files, info, entry);
+  header(os, "invariant_set", files, info, entry, specification);
+  // No-overflow does not collect source annotations yet.
+  if (specification == Specification::NoOverflow)
+    invariants = {};
   std::string content;
   raw_string_ostream out(content);
   std::set<std::tuple<std::string, unsigned, unsigned, std::string>> seen;

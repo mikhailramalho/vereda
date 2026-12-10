@@ -20,6 +20,8 @@ class Module;
 
 namespace vereda::witness {
 
+enum class Specification { UnreachCall, NoOverflow };
+
 // What violationWitness needs from the LLVM module, extracted before the
 // module is freed ahead of solving: compile-unit file paths, pointer
 // bitwidth, and each nondet declaration's return type and sign attributes.
@@ -61,11 +63,12 @@ struct LoopInvariant {
   std::string expression;
 };
 
-// A correctness witness for unreach-call from entry, YAML format 2.0: an
-// invariant_set of proved source invariants. An error says why there is none: no input
-// file can be read for its hashes.
+// A correctness witness from entry, YAML format 2.0. No-overflow currently
+// emits an empty invariant_set; only unreach-call exports source invariants.
+// An error says why there is none: no input file can be read for its hashes.
 llvm::Error correctnessWitness(const WitnessModuleInfo &info, llvm::StringRef entry,
                                llvm::raw_ostream &os,
-                               llvm::ArrayRef<LoopInvariant> invariants = {});
+                               llvm::ArrayRef<LoopInvariant> invariants = {},
+                               Specification specification = Specification::UnreachCall);
 
 } // namespace vereda::witness

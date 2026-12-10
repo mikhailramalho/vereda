@@ -189,8 +189,8 @@ static cl::opt<bool> fp2bv("fp2bv",
 static cl::opt<std::string> witnessFile(
     "witness", cl::desc("Write the first counterexample that reaches reach_error to this file "
                         "as an SV-COMP violation witness (YAML, format 2.0), and under "
-                        "--property unreach-call a TRUE answer as a correctness witness; - is "
-                        "standard output"),
+                        "--property unreach-call or no-overflow a TRUE answer as a "
+                        "correctness witness; - is standard output"),
     cl::value_desc("file"));
 static cl::list<std::string> sanitized(
     "sanitized", cl::Hidden, cl::CommaSeparated,
@@ -293,17 +293,24 @@ static int unknown(const Twine &reason) {
 // set under --witness.
 static std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;
 
-// A TRUE answer under unreach-call comes with a correctness witness. Without
+// TRUE under unreach-call or no-overflow gets a correctness witness. Without
 // unwinding assertions the answer holds only up to the bound, so it gets none.
 static void successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants = {}) {
-  if (witnessInfo && property == Property::UnreachCall && !noUnwindingAssertions) {
+  if (witnessInfo && (property == Property::UnreachCall || property == Property::NoOverflow) &&
+      !noUnwindingAssertions) {
     outs().flush(); // the file may be standard output too
     std::error_code ec;
     raw_fd_ostream os(witnessFile, ec);
     if (ec)
       errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
-    else if (Error err = vereda::witness::correctnessWitness(*witnessInfo, entry, os, invariants))
-      errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
+    else {
+      auto specification = property == Property::NoOverflow
+                               ? vereda::witness::Specification::NoOverflow
+                               : vereda::witness::Specification::UnreachCall;
+      if (Error err = vereda::witness::correctnessWitness(*witnessInfo, entry, os,
+                                                        invariants, specification))
+        errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
+    }
   }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
   outs() << "\n";
@@ -939,7 +946,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                            showLibraryStates);
     if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
       errs() << "vereda: no witness: non-termination needs a lasso witness\n";
-    if (witnessInfo && !witnessWritten &&
+    if (witnessInfo && property == Property::NoOverflow && !c.isUnwinding())
+      errs() << "vereda: no witness: no-overflow violation targets need full-expression "
+                "source locations\n";
+    if (witnessInfo && property != Property::NoOverflow && !witnessWritten &&
         c.property != vereda::checks::Property::NonTermination) {
       outs().flush(); // the file may be standard output too
       Error err = vereda::witness::violationWitness(

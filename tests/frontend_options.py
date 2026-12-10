@@ -61,7 +61,10 @@ with tempfile.TemporaryDirectory() as directory:
                                            str(bug)], cwd=run, capture_output=True,
                                 text=True, check=False, timeout=30)
         assert verdict in result.stdout.split(), result.stdout + result.stderr
-        assert "no witness" not in result.stderr, result.stderr
+        if prp == "no-overflow":
+            assert "no-overflow violation targets need full-expression" in result.stderr
+        else:
+            assert "no witness" not in result.stderr, result.stderr
         witness = run / "witness.yml"
         assert witness.exists() == written, prp
         assert not written or 'type: "target"' in witness.read_text()
