@@ -10,6 +10,10 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_executable(vereda-explicit-input-classes explicit_input_classes.cpp)
+  target_link_libraries(vereda-explicit-input-classes PRIVATE libvereda)
+  add_test(NAME vereda/explicit_input_classes COMMAND vereda-explicit-input-classes)
+  set_tests_properties(vereda/explicit_input_classes PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-explicit-input-provider explicit_input_provider.cpp)
   target_link_libraries(vereda-explicit-input-provider PRIVATE libvereda)
   add_test(NAME vereda/explicit_input_provider COMMAND vereda-explicit-input-provider)
