@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <glob.h>
+#include <float.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <netdb.h>
@@ -427,40 +428,159 @@ unsigned long long strtoull(const char *s, char **end, int base) {
   return strto(s, end, base, ULLONG_MAX, 0);
 }
 
-// C17 7.22.1.3: read the string and leave the end within it, including
-// its terminator. The subject sequence and converted value are not parsed;
-// a range error may set errno to ERANGE, and success leaves it alone.
-static void strtofp(const char *nptr, char **endptr) {
-  size_t len = 0;
-  while (nptr[len])
-    ++len;
-  size_t n = __VERIFIER_nondet_ulong();
-  __VERIFIER_assume(n <= len);
+// C17 7.22.1.3, in the C locale. Counters saturate beyond every supported
+// floating format's range, but scanning always continues to the exact end.
+struct fp_subject {
+  unsigned long long n;
+  int neg, kind, hex, digits, exponent, over;
+};
+
+static int fp_word(const char *s, const char *word) {
+  while (*word) {
+    if ((*s | 32) != *word++)
+      return 0;
+    ++s;
+  }
+  return 1;
+}
+
+static struct fp_subject strtofp(const char *nptr, char **endptr) {
+  struct fp_subject r = {0};
+  const char *s = nptr;
+  while (*s == ' ' || (*s >= '\t' && *s <= '\r'))
+    ++s;
+  r.neg = *s == '-';
+  if (*s == '-' || *s == '+')
+    ++s;
+  if (fp_word(s, "inf")) {
+    s += 3;
+    if (fp_word(s, "inity"))
+      s += 5;
+    r.kind = 2;
+  } else if (fp_word(s, "nan")) {
+    s += 3;
+    r.kind = 3;
+    if (*s == '(') {
+      const char *p = s + 1;
+      while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') ||
+             (*p >= 'A' && *p <= 'Z') || *p == '_')
+        ++p;
+      if (*p == ')')
+        s = p + 1;
+    }
+  } else {
+    if (s[0] == '0' && (s[1] | 32) == 'x' &&
+        (digit(s[2]) < 16 || (s[2] == '.' && digit(s[3]) < 16))) {
+      r.hex = 1;
+      s += 2;
+    }
+    int base = r.hex ? 16 : 10, fraction = 0;
+    for (;;) {
+      int d = digit(*s);
+      if (d < base) {
+        r.kind = 1;
+        if (r.n || d) {
+          if (r.digits < 100000)
+            ++r.digits;
+          if (r.n > (ULLONG_MAX - d) / base)
+            r.over = 1;
+          else
+            r.n = r.n * base + d;
+        }
+        if (fraction) {
+          if (r.exponent > -100000)
+            r.exponent -= r.hex ? 4 : 1;
+          else
+            r.over = 1;
+        }
+        ++s;
+      } else if (*s == '.' && !fraction) {
+        fraction = 1;
+        ++s;
+      } else
+        break;
+    }
+    if (r.kind && (*s | 32) == (r.hex ? 'p' : 'e')) {
+      const char *p = s + 1;
+      int neg = *p == '-', e = 0;
+      if (*p == '-' || *p == '+')
+        ++p;
+      if (digit(*p) < 10) {
+        do {
+          if (e < 200000)
+            e = e * 10 + digit(*p);
+          ++p;
+        } while (digit(*p) < 10);
+        r.exponent += neg ? -e : e;
+        s = p;
+      }
+    }
+  }
   if (endptr)
-    *endptr = (char *)nptr + n;
-  if (__VERIFIER_nondet_int())
-    errno = ERANGE;
+    *endptr = (char *)(r.kind ? s : nptr);
+  return r;
 }
 
 float __VERIFIER_nondet_float(void);
 double __VERIFIER_nondet_double(void);
 long double __VERIFIER_nondet_long_double(void);
 
-float strtof(const char *s, char **end) {
-  strtofp(s, end);
-  return __VERIFIER_nondet_float();
-}
-double strtod(const char *s, char **end) {
-  strtofp(s, end);
-  return __VERIFIER_nondet_double();
-}
-long double strtold(const char *s, char **end) {
-  strtofp(s, end);
-  return __VERIFIER_nondet_long_double();
+// The integer and scale must both be exact in the destination format. One
+// multiplication/division then rounds once, including for strtof. Outside
+// this range a wrong rounding would be a wrong answer; nondeterminism is not.
+// Powers 10^10, 10^22 and 10^27 fit binary significands of 24, 53 and
+// 64 bits exactly. Hexadecimal scaling uses an exact power of two, including
+// subnormal powers, and the same single rounding.
+#define FP_MODEL(NAME, TYPE, NONDET, MANT, DEC, POW, MINEXP, MAXEXP, INF, NAN) \
+TYPE NAME(const char *s, char **end) { \
+  struct fp_subject r = strtofp(s, end); \
+  TYPE v; \
+  if (!r.kind) return 0; \
+  if (r.kind == 2) v = INF; \
+  else if (r.kind == 3) v = NAN; \
+  else if (!r.over && !r.n) v = 0; \
+  else { \
+    int exact = !r.over; \
+    unsigned long long significant = r.n; \
+    while (significant && !(significant & 1)) significant >>= 1; \
+    if (MANT < 64 && significant > (ULLONG_MAX >> (64 - MANT))) exact = 0; \
+    if (!r.hex && (r.digits > DEC || r.exponent < -POW || r.exponent > POW)) exact = 0; \
+    if (r.hex && (r.exponent < MINEXP - MANT || r.exponent > MAXEXP - 1)) exact = 0; \
+    if (exact) { \
+      TYPE scale = 1; \
+      int e = r.exponent < 0 ? -r.exponent : r.exponent; \
+      if (r.hex) { \
+        TYPE factor = r.exponent < 0 ? (TYPE)0.5 : (TYPE)2; \
+        while (e) { \
+          if (e & 1) scale *= factor; \
+          e /= 2; \
+          if (e) factor *= factor; \
+        } \
+      } else { \
+        for (int i = 0; i < e; ++i) scale *= 10; \
+      } \
+      v = (TYPE)r.n; \
+      if (!r.hex && r.exponent < 0) v /= scale; else v *= scale; \
+      if (v == INF) errno = ERANGE; /* a hexadecimal value past the largest */ \
+    } else { \
+      v = NONDET(); \
+      __VERIFIER_assume(v >= 0); \
+      if (v == 0) v = 0; \
+      if (__VERIFIER_nondet_int()) errno = ERANGE; \
+    } \
+  } \
+  return r.neg ? -v : v; \
 }
 
-// glibc's internal entry points take a digit grouping flag. Any grouping
-// still leaves the end within the string, so the same abstraction applies.
+FP_MODEL(strtof, float, __VERIFIER_nondet_float, FLT_MANT_DIG, 15, 10,
+         FLT_MIN_EXP, FLT_MAX_EXP, __builtin_inff(), __builtin_nanf(""))
+FP_MODEL(strtod, double, __VERIFIER_nondet_double, DBL_MANT_DIG, 15, 22,
+         DBL_MIN_EXP, DBL_MAX_EXP, __builtin_inf(), __builtin_nan(""))
+FP_MODEL(strtold, long double, __VERIFIER_nondet_long_double, LDBL_MANT_DIG,
+         19, 27, LDBL_MIN_EXP, LDBL_MAX_EXP, __builtin_infl(), __builtin_nanl(""))
+#undef FP_MODEL
+
+// glibc's internal entry points; grouping is ignored in the C locale.
 float __strtof_internal(const char *s, char **end, int group) {
   (void)group;
   return strtof(s, end);
