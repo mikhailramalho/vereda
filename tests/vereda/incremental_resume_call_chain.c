@@ -13,8 +13,12 @@ extern void __VERIFIER_assert(int);
 
 static int inner(int step) {
   int result = 0;
-  for (int i = 0; i < SIZE; i += step)
+  // A nondet n keeps the loop's exit test from folding (#1325); assuming
+  // n >= SIZE after the loop keeps its trip count.
+  int n = __VERIFIER_nondet_int();
+  for (int i = 0; i < SIZE && i < n; i += step)
     ++result;
+  __VERIFIER_assume(n >= SIZE);
   return result;
 }
 
@@ -26,7 +30,11 @@ int main(void) {
   int step = __VERIFIER_nondet_int();
   __VERIFIER_assume(step == 1);
   int sum = 0;
-  for (int i = 0; i < 3; ++i)
+  // A nondet n keeps the loop's exit test from folding (#1325); assuming
+  // n >= 3 after the loop keeps its trip count.
+  int n = __VERIFIER_nondet_int();
+  for (int i = 0; i < 3 && i < n; ++i)
     sum += middle(i, step) + i;
+  __VERIFIER_assume(n >= 3);
   __VERIFIER_assert(sum == 3 * SIZE + 12);
 }

@@ -6,13 +6,19 @@
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // An inner reset breaks the entry equality and derived lower bound.
 extern int __VERIFIER_nondet_int(void);
+extern unsigned __VERIFIER_nondet_uint(void);
+extern void __VERIFIER_assert(int);
 extern void __VERIFIER_error(void);
 int main(void) {
   int n = __VERIFIER_nondet_int();
   if (n >= 1000) return 0;
   int k = n;
+  // u * u != 2 always holds, but the walker cannot fold it: the j loop's
+  // iterations keep an open check, so the loop stays cut at the bound (#1325).
+  unsigned u = __VERIFIER_nondet_uint();
   for (int i = 0; i < n; ++i) {
     for (int j = 2*i; j < n; ++j) {
+      __VERIFIER_assert(u * u != 2);
       if (__VERIFIER_nondet_int()) {
         for (k = j; k < n; ++k)
           if (k < 2*i) __VERIFIER_error();
