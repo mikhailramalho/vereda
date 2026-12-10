@@ -1602,8 +1602,38 @@ private:
         !f.arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
         l->getParentLoop() || !l->getSubLoops().empty())
       return false;
+    // Only the entry function gets here, and a call in the loop re-enters
+    // loop() every iteration, so the audit of the unchanging IR is kept.
+    if (!recurrentAudit) {
+      DenseMap<Function *, bool> audited;
+      recurrentAudit = recurrentFunction(f, audited);
+    }
+    return *recurrentAudit;
+  }
+  std::optional<bool> recurrentAudit;
+
+  // The same audit for the entry and each function it calls, which must have
+  // no loop and not recurse (audited[g] is false while g is being audited):
+  // a callee's registers die when it returns, so the loop's state is still
+  // its header phis and the global bytes stored to. A call to abort, exit or
+  // the libc assertion failure ends the path, as it ends the run.
+  bool recurrentFunction(Function &f, DenseMap<Function *, bool> &audited) {
+    auto [it, fresh] = audited.try_emplace(&f, false);
+    if (!fresh)
+      return it->second;
+    for (Argument &a : f.args())
+      if (!a.getType()->isIntegerTy())
+        return false;
     const DataLayout &dl = f.getParent()->getDataLayout();
     for (Instruction &inst : instructions(f)) {
+      auto ends = [&](Instruction *i) {
+        auto *c = dyn_cast_or_null<CallInst>(i);
+        Function *callee = c ? ir::calledFunction(*c) : nullptr;
+        return callee && !c->hasOperandBundles() && ir::recurrentEnd(*callee, c->arg_size()) &&
+               !(opts.multiProperty && isAssertFail(callee->getName(), c->arg_size()));
+      };
+      if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
+        continue;
       for (Value *v : inst.operands())
         if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
@@ -1662,14 +1692,25 @@ private:
       case Instruction::Xor:
       case Instruction::CondBr:
       case Instruction::UncondBr:
+      case Instruction::Switch:
       case Instruction::Ret:
         break;
       case Instruction::Call: {
         auto &c = cast<CallInst>(inst);
         Function *callee = ir::calledFunction(c);
-        if (!callee || !callee->isDeclaration() || c.hasOperandBundles())
+        if (!callee || c.hasOperandBundles())
           return false;
         StringRef name = callee->getName();
+        if (!callee->isDeclaration()) {
+          // call() must walk the body as written, not answer for it by name.
+          if (c.getFunctionType() != callee->getFunctionType() || !info(*callee).li.empty() ||
+              name.starts_with("_R") || name.starts_with("_ZN") || name.starts_with("__vereda_") ||
+              name.starts_with("__ubsan_") ||
+              is_contained({"memcmp", "bcmp", "memchr", "strlen"}, name) ||
+              !recurrentFunction(*callee, audited))
+            return false;
+          break;
+        }
         bool nondet = name.starts_with("__VERIFIER_nondet_") &&
                       c.arg_empty() && c.getType()->isIntegerTy() &&
                       c.getType() == callee->getReturnType();
@@ -1687,7 +1728,7 @@ private:
         return false;
       }
     }
-    return true;
+    return audited[&f] = true;
   }
 
   void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals) {
@@ -1705,9 +1746,9 @@ private:
       if (state.phis.size() < p)
         state.phis.push_back(t.bv(0, phi.getType()->getIntegerBitWidth()));
     }
-    // Between two header visits only the loop body runs, and the audit admits
-    // no calls with effects and only constant global addresses, so a byte no
-    // store in the loop writes keeps its value and initialisation at both
+    // Between two header visits only the loop body and the audited functions
+    // it calls run, storing only to constant global addresses, so a byte none
+    // of their stores writes keeps its value and initialisation at both
     // visits, and no admitted operation ends a global's lifetime. Compare only
     // the stored bytes, collected once per loop.
     if (!state.saved) {
@@ -1715,8 +1756,15 @@ private:
       Function &f = *l->getHeader()->getParent();
       const DataLayout &dl = f.getParent()->getDataLayout();
       DenseSet<std::pair<const GlobalVariable *, uint64_t>> seen;
-      for (BasicBlock *bb : l->blocks())
-        for (Instruction &inst : *bb) {
+      SmallVector<BasicBlock *, 32> blocks(l->blocks());
+      SmallPtrSet<Function *, 8> callees;
+      for (size_t b = 0; b < blocks.size(); ++b)
+        for (Instruction &inst : *blocks[b]) {
+          if (auto *c = dyn_cast<CallInst>(&inst))
+            if (Function *callee = ir::calledFunction(*c);
+                callee && !callee->isDeclaration() && callees.insert(callee).second)
+              for (BasicBlock &block : *callee)
+                blocks.push_back(&block);
           auto *st = dyn_cast<StoreInst>(&inst);
           if (!st)
             continue;
