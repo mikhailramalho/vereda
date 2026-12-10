@@ -12,8 +12,13 @@ void check(int c) { if (!c) reach_error(); }
 
 int main(void) {
   unsigned s = __VERIFIER_nondet_uint() & 1;
-  for (unsigned i = 0; i < 200; i++) // needs all 200 iterations: s ends at 1434212432 or 7670001
+  // Needs all 200 iterations: s ends at 1434212432 or 7670001. The check in
+  // the body keeps the loop cut at the bound, where its folded exit test
+  // would let it run to the end at bound 1 (#1325).
+  for (unsigned i = 0; i < 200; i++) {
     s = s * 3 + 1;
+    check(s != 5);
+  }
   check(s != 5);
   int y = 0;
   while (__VERIFIER_nondet_int()) // y in [0,1]: a step at k = 1 holds
