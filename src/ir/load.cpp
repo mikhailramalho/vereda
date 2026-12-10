@@ -10,8 +10,8 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CycleAnalysis.h>
-#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/Loads.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -2289,6 +2289,65 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
   });
 }
 
+// Whether, on every path, each store to a finds it live (past a
+// lifetime.start, with no lifetime.end since) and each load finds it written
+// since its latest lifetime.start: promotion then gives each load exactly the
+// value it reads. A block-scope local in a loop, ended and started again on
+// every iteration, qualifies when each iteration writes it before reading it.
+static bool liveWhenAccessed(AllocaInst &a) {
+  enum State : uint8_t { Dead, Live, Written };
+  // What each block with an access or marker does to each state it may be
+  // entered in, and whether its accesses are then defined.
+  struct Effect {
+    State out[3];
+    bool ok[3];
+  };
+  DenseMap<const BasicBlock *, SmallVector<Instruction *, 4>> uses;
+  for (User *u : a.users())
+    uses[cast<Instruction>(u)->getParent()].push_back(cast<Instruction>(u));
+  DenseMap<const BasicBlock *, Effect> effects;
+  for (auto &[bb, insts] : uses) {
+    sort(insts, [](Instruction *x, Instruction *y) { return x->comesBefore(y); });
+    Effect &e = effects[bb];
+    for (State from : {Dead, Live, Written}) {
+      State s = from;
+      bool ok = true;
+      for (Instruction *i : insts) {
+        if (auto *ii = dyn_cast<IntrinsicInst>(i)) {
+          s = ii->getIntrinsicID() == Intrinsic::lifetime_start ? Live : Dead;
+        } else if (isa<StoreInst>(i)) {
+          ok &= s != Dead;
+          s = Written;
+        } else {
+          ok &= s == Written;
+        }
+      }
+      e.out[from] = s;
+      e.ok[from] = ok;
+    }
+  }
+  // The weakest state each block is entered in; it only falls, so each
+  // block is visited at most three times.
+  const BasicBlock *entry = &a.getFunction()->getEntryBlock();
+  DenseMap<const BasicBlock *, State> in{{entry, Dead}};
+  SmallVector<const BasicBlock *, 16> work{entry};
+  while (!work.empty()) {
+    const BasicBlock *bb = work.pop_back_val();
+    State s = in.lookup(bb);
+    if (auto e = effects.find(bb); e != effects.end()) {
+      if (!e->second.ok[s])
+        return false;
+      s = e->second.out[s];
+    }
+    for (const BasicBlock *succ : successors(bb))
+      if (auto [it, inserted] = in.try_emplace(succ, s); inserted || s < it->second) {
+        it->second = s;
+        work.push_back(succ);
+      }
+  }
+  return true;
+}
+
 // A SAT cycle needs concrete reachability, unlike the overapproximation
 // sufficient for safety. Audit before any operation or promise can be
 // weakened or erased. Only initialized, private integer slots may disappear
@@ -2316,29 +2375,20 @@ static bool recurrentRegisterInput(Function &f) {
       if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
           !a.getAllocatedType()->isIntegerTy() || !writtenBeforeRead(&a, dt))
         return false;
-      SmallVector<Instruction *, 4> accesses;
-      SmallVector<IntrinsicInst *, 2> starts, ends;
+      bool marked = false;
       for (User *u : a.users()) {
         if (auto *ld = dyn_cast<LoadInst>(u)) {
           if (ld->getAlign() > a.getAlign())
             return false;
-          accesses.push_back(ld);
         } else if (auto *st = dyn_cast<StoreInst>(u)) {
           if (st->getAlign() > a.getAlign())
             return false;
-          accesses.push_back(st);
-        } else if (auto *ii = dyn_cast<IntrinsicInst>(u)) {
-          (ii->getIntrinsicID() == Intrinsic::lifetime_start ? starts : ends).push_back(ii);
+        } else {
+          marked = true;
         }
       }
-      if (!starts.empty() || !ends.empty())
-        for (Instruction *access : accesses) {
-          if (none_of(starts, [&](IntrinsicInst *start) { return dt.dominates(start, access); }))
-            return false;
-          for (IntrinsicInst *end : ends)
-            if (isPotentiallyReachable(end, access, nullptr, &dt))
-              return false;
-        }
+      if (marked && !liveWhenAccessed(a))
+        return false;
       break;
     }
     case Instruction::Load:
@@ -2424,6 +2474,28 @@ static bool recurrentRegisterInput(Function &f) {
     }
   }
   return true;
+}
+
+// loop-simplify turns a loop with several back edges, one of which keeps a
+// header phi as it is (a `continue`), into nested loops, which the
+// recurrent-state proof does not admit. In an audited entry, join the back
+// edges in one latch first, as loop-simplify does when it does not nest.
+static void joinLatches(Function &f) {
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  for (Loop *l : li.getLoopsInPreorder()) {
+    SmallVector<BasicBlock *, 4> latches;
+    l->getLoopLatches(latches);
+    if (latches.size() < 2)
+      continue;
+    MDNode *id = l->getLoopID();
+    DebugLoc loc = latches.front()->getTerminator()->getDebugLoc();
+    BasicBlock *latch = SplitBlockPredecessors(l->getHeader(), latches, ".latch");
+    latch->getTerminator()->setDebugLoc(loc);
+    latch->getTerminator()->setMetadata(LLVMContext::MD_loop, id);
+    for (BasicBlock *b : latches)
+      b->getTerminator()->setMetadata(LLVMContext::MD_loop, nullptr);
+  }
 }
 
 static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
@@ -3663,6 +3735,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
+  if (Function *f = module->getFunction(entry);
+      f && f->hasFnAttribute("vereda.recurrent.registers"))
+    joinLatches(*f);
   if (Error e = runPipeline(*module, "function(loop-simplify,lcssa),inferattrs"))
     return std::move(e);
   stripUBAssumptions(*module);
