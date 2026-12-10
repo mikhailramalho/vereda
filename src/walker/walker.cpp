@@ -1933,6 +1933,8 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
+    if (!is_contained(opts.candidates->headers, l->getHeader()))
+      opts.candidates->headers.push_back(l->getHeader());
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
     // Only the ordinary candidates keep evidence, for witness invariants.
     auto collect = [&](const auto &list, auto &indices,

@@ -468,6 +468,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     for (;;) {
       if (!retained || !retained->resumable()) {
         candidates.evidence.clear();
+        candidates.headers.clear();
         auto created = vereda::solver::create(solverKind, true);
         if (!created) {
           consumeError(created.takeError());
@@ -1370,8 +1371,11 @@ static int run(int argc, char **argv) {
     // the round; the later steps resume from their own last bound. A step
     // assumes the candidates of the loops before its own, which their steps
     // check. A changed candidate list is shared with every step and restarts
-    // the round. Lazy producers visit each header once; other changes drop a
-    // candidate. Rejection history survives these restarts.
+    // the round, but a step that held at this bound stays settled unless the
+    // list changed at a header its walk evaluated: its formula reads no other
+    // candidate, so solving it again could only repeat its answer. Lazy
+    // producers visit each header once; other changes drop a candidate.
+    // Rejection history survives these restarts.
     bool stepsHold, retry;
     do {
       retry = false;
@@ -1379,7 +1383,10 @@ static int run(int argc, char **argv) {
       if (kInduction && !stepsHold)
         for (auto &step : retainedSteps)
           step.reset();
+      std::vector<bool> settled(stepHeaders.size());
       for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
+        if (settled[j])
+          continue;
         auto before = stepCandidates[j].list;
         auto holds = inductiveStep(*fn, k, retainedSteps[j], stepUnavailable, stepCandidates[j],
                                    stepHeaders[j], j);
@@ -1387,16 +1394,41 @@ static int run(int argc, char **argv) {
           errs() << "vereda: " << toString(holds.takeError()) << "\n";
           return finish(ErrorExit);
         }
-        stepsHold = *holds;
+        stepsHold = settled[j] = *holds;
         auto sameCandidate = [](const auto &left, const auto &right) {
           return left.header == right.header && left.terms == right.terms && left.allowed == right.allowed;
         };
-        if (!std::equal(before.begin(), before.end(), stepCandidates[j].list.begin(),
-                        stepCandidates[j].list.end(), sameCandidate)) {
+        const auto &after = stepCandidates[j].list;
+        if (!std::equal(before.begin(), before.end(), after.begin(), after.end(), sameCandidate)) {
+          // Pair each candidate of after with one of before; the unpaired
+          // ones on either side are the change.
+          std::vector<size_t> from(after.size(), SIZE_MAX);
+          std::vector<bool> paired(before.size());
+          for (size_t m = 0; m < after.size(); ++m)
+            for (size_t n = 0; n < before.size(); ++n)
+              if (!paired[n] && sameCandidate(before[n], after[m])) {
+                paired[n] = true;
+                from[m] = n;
+                break;
+              }
+          std::vector<const BasicBlock *> changed;
+          for (size_t n = 0; n < before.size(); ++n)
+            if (!paired[n])
+              changed.push_back(before[n].header);
+          for (size_t m = 0; m < after.size(); ++m)
+            if (from[m] == SIZE_MAX)
+              changed.push_back(after[m].header);
           for (size_t i = 0; i < stepHeaders.size(); ++i)
             if (i != j) {
-              stepCandidates[i].list = stepCandidates[j].list;
-              stepCandidates[i].checks.clear();
+              auto &cs = stepCandidates[i];
+              // A settled step keeps its evidence, now by position in after.
+              decltype(cs.evidence) evidence(after.size());
+              for (size_t m = 0; m < after.size(); ++m)
+                if (from[m] < cs.evidence.size())
+                  evidence[m] = cs.evidence[from[m]];
+              cs.evidence = std::move(evidence);
+              cs.list = after;
+              cs.checks.clear();
               // Preserve local rejection history across another loop's update.
               // Enclosing proposals are shared, so their history is shared too.
               for (const BasicBlock *generated : stepCandidates[j].relationalOuterHeaders) {
@@ -1406,6 +1438,8 @@ static int run(int argc, char **argv) {
                   stepCandidates[i].relationalOuterHeaders.push_back(generated);
               }
               retainedSteps[i].reset();
+              if (any_of(changed, [&](const BasicBlock *h) { return is_contained(cs.headers, h); }))
+                settled[i] = false;
             }
           stepsHold = kInduction;
           j = SIZE_MAX; // the loop's increment makes it 0
