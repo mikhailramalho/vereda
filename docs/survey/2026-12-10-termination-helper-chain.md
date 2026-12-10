@@ -64,6 +64,6 @@ UBSan. It takes 0.24 s and 46 MB; the binary before the change ran out of its
 fails it with "SCEV cannot bound the loop", so it checks both halves of the
 rule.
 
-Follow-up issues: none filed. A chain whose result reaches a branch is still
-inlined in full, exponentially; making that cheaper needs SCEV to read a
-call's result without inlining it, which this change does not try.
+Follow-up issues: #1340 (a chain whose result reaches a branch is still inlined
+in full, which is exact; cheaper needs SCEV to read a call's result without
+inlining it).
