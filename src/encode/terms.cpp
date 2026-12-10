@@ -2464,10 +2464,10 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
       continue;
     }
     const Node *n = node(x);
-    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul || n->op == Op::Concat;
+    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
+               n->op == Op::Concat || n->op == Op::URem;
     bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
-    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv ||
-                    n->op == Op::URem) &&
+    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv) &&
                    constant(n->b);
     bool bvand = n->op == Op::BVAnd;
     bool ite = n->op == Op::Ite;
@@ -2558,8 +2558,8 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::URem:
-    if (const APInt *c = constant(n.b); c && !c->isZero()) {
-      uint64_t lim = c->getZExtValue() - 1;
+    if ((b = get(n.b)) && b->lo > 0 && b->lo <= b->hi) {
+      uint64_t lim = b->hi - 1;
       a = get(n.a);
       r = make(0, a ? std::min(a->hi, lim) : lim, 1);
     }
