@@ -12,7 +12,8 @@ namespace vereda::walker {
 
 bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
              memory::Memory &mem,
-             function_ref<bool(encode::Term)> unsatisfiable) {
+             function_ref<bool(encode::Term, ArrayRef<encode::Term>, std::vector<APInt> &)>
+                 unsatisfiable) {
   Function &entry = *target.getHeader()->getParent();
   // In particular, exclude main(argc, argv): the ordinary walker models
   // argc >= 1, whereas C also permits argc == 0. This new proof must not
@@ -20,8 +21,6 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   for (const Argument &arg : entry.args())
     if (!arg.getType()->isIntegerTy())
       return false;
-  DominatorTree dt(entry);
-  LoopInfo li(dt);
   // The transition walker truncates an inner loop while recording an
   // outer iteration. That is not its complete effect, so refuse outer ranks.
   if (!target.getSubLoops().empty())
@@ -67,6 +66,8 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   };
   if (!all_of(loop->blocks(), [&](BasicBlock *b) { return all_of(*b, total); }))
     return false;
+  DominatorTree dt(entry);
+  LoopInfo li(dt);
   TargetLibraryInfoImpl tli(entry.getParent()->getTargetTriple());
   analysis::Loops loops(entry, dt, li, tli, {}, false);
   std::vector<unsigned> candidates;
@@ -96,11 +97,13 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   // When this is the function's only loop and the whole function is total
   // integer code, every entry starts from arbitrary arguments, so the facts
   // its prefix establishes hold on each entry and may support the rank.
+  bool totalFunction = all_of(instructions(entry), total);
   bool prefix = li.getTopLevelLoops().size() == 1 &&
-                li.getTopLevelLoops().front()->getHeader() == loop->getHeader() &&
-                all_of(instructions(entry), total);
+                li.getTopLevelLoops().front()->getHeader() == loop->getHeader() && totalFunction;
+  bool entryGuards = !loop->getParentLoop() && totalFunction;
   if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace, relations)
-                       : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace, relations)) {
+                       : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace,
+                                              relations, entryGuards)) {
     consumeError(std::move(e));
     return false;
   }
@@ -108,6 +111,13 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     return false;
   auto &tr = relations.front();
   auto &t = enc.terms();
+  // The transitions that refuted earlier candidates: the values of every
+  // pre term, then of every post term. One that also fails a later candidate
+  // is a model of that candidate's query, so the solver is not asked. This
+  // only rejects; a candidate is still accepted by an unsatisfiable query.
+  std::vector<encode::Term> states = tr.pre;
+  states.insert(states.end(), tr.post.begin(), tr.post.end());
+  std::vector<std::vector<APInt>> refuting;
   // Signed and unsigned interpretations each have a finite lower bound.
   // Strict descent on integer-valued ranks is descent by at least one.
   // Extend BEFORE combining: the C updates retain their original modular
@@ -118,6 +128,17 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     if (b)
       width = std::max(width, tr.pre[*b].width());
     width += 2; // room for either sum or difference, including negation
+    auto rank = [&](const APInt *state) {
+      auto extend = [&](unsigned i) {
+        return signedValues ? state[i].sext(width) : state[i].zext(width);
+      };
+      return !b ? extend(a) : subtract ? extend(a) - extend(*b) : extend(a) + extend(*b);
+    };
+    for (const std::vector<APInt> &model : refuting) {
+      APInt before = rank(model.data()), after = rank(model.data() + tr.pre.size());
+      if (!(increasing ? before.slt(after) : after.slt(before)))
+        return false;
+    }
     auto extend = [&](encode::Term v) {
       return signedValues ? t.sext(v, width - v.width()) : t.zext(v, width - v.width());
     };
@@ -128,7 +149,12 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
       after = subtract ? t.sub(after, y) : t.add(after, y);
     }
     auto decreases = increasing ? t.slt(before, after) : t.slt(after, before);
-    return unsatisfiable(t.land(tr.next, t.lnot(decreases)));
+    std::vector<APInt> model;
+    if (unsatisfiable(t.land(tr.next, t.lnot(decreases)), states, model))
+      return true;
+    if (!model.empty())
+      refuting.push_back(std::move(model));
+    return false;
   };
   // The finite candidate family is every signed/unsigned integer header
   // phi (SCEV affine recurrences first), its negative, and every sum or

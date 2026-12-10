@@ -31,6 +31,13 @@ static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
 }
 
 int main() {
+  // There is no argument rank to try: in particular the direction/index
+  // iteration must not evaluate an argument-index remainder with divisor 0.
+  check(R"(
+    define i32 @main() {
+      %x = call i32 @main()
+      ret i32 %x
+    })", false);
   // Undef stored anew on every iteration is not an invariant bound, even
   // when mem2reg could collapse its memory phi to one undef constant.
   check(R"(
