@@ -12,6 +12,8 @@
 #include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/IR/ConstantRange.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -513,6 +515,39 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
   }
 }
 
+// Intersect only outcomes of edges that every arrival at the call crosses.
+// A branch that merely dominates the call can reconverge with either outcome.
+// ConstantRange may overapproximate a disjoint intersection, never omit it.
+static bool combinedLowerBound(Value *value, const APInt &bound, CallInst &call,
+                               const DominatorTree &dt) {
+  ConstantRange possible(bound.getBitWidth(), true);
+  BasicBlock *at = call.getParent();
+  for (const DomTreeNode *node = dt.getNode(at); node; node = node->getIDom()) {
+    auto *branch = dyn_cast<CondBrInst>(node->getBlock()->getTerminator());
+    auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+    if (!cmp)
+      continue;
+    Value *left = cmp->getOperand(0), *right = cmp->getOperand(1);
+    auto predicate = cmp->getPredicate();
+    if (right == value) {
+      std::swap(left, right);
+      predicate = ICmpInst::getSwappedPredicate(predicate);
+    }
+    auto *constant = dyn_cast<ConstantInt>(right);
+    if (left != value || !constant)
+      continue;
+    bool yes = dt.dominates(BasicBlockEdge(branch->getParent(), branch->getSuccessor(0)), at);
+    bool no = dt.dominates(BasicBlockEdge(branch->getParent(), branch->getSuccessor(1)), at);
+    if (yes == no)
+      continue;
+    if (no)
+      predicate = ICmpInst::getInversePredicate(predicate);
+    possible = possible.intersectWith(
+        ConstantRange::makeExactICmpRegion(predicate, constant->getValue()));
+  }
+  return ConstantRange::makeExactICmpRegion(ICmpInst::ICMP_UGE, bound).contains(possible);
+}
+
 // Replace pure recursive calls only after proving a finite unsigned argument
 // rank for every recursive component. An unchanged argument is allowed only
 // on edges whose graph is acyclic: every call cycle must decrease the rank.
@@ -578,7 +613,7 @@ static bool removeDescendingRecursion(Function &entry,
                                                 node->getBlock()->getTerminator(),
                                                 m.getDataLayout()) != true)
           node = node->getIDom();
-        if (!node) {
+        if (!node && !combinedLowerBound(parent, delta, *call, dt)) {
           valid = false;
           break;
         }
