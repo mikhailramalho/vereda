@@ -1865,9 +1865,25 @@ private:
       return false;
     if (c.modulus && (c.modulus->getBitWidth() != w || c.modulus->isZero()))
       return false;
+    if (c.ifSignedLE && w == 1)
+      return false;
     for (const ConstantRange &r : c.allowed)
       if (r.getBitWidth() != w)
         return false;
+    if (c.ifSignedLE)
+      for (const Value *v : {c.ifSignedLE->first, c.ifSignedLE->second}) {
+        if (!v || !fits(v->getType()) || !l->isLoopInvariant(v))
+          return false;
+        if (auto *i = dyn_cast<Instruction>(v)) {
+          if (i->getFunction() != c.header->getParent() || i->getParent() == c.header ||
+              !fi.dt.dominates(i->getParent(), c.header))
+            return false;
+        } else if (auto *argument = dyn_cast<Argument>(v)) {
+          if (argument->getParent() != c.header->getParent())
+            return false;
+        } else if (!isa<ConstantInt>(v))
+          return false;
+      }
     for (const auto &[v, coefficient] : c.terms) {
       if (coefficient.getBitWidth() != w)
         return false;
@@ -1919,6 +1935,8 @@ private:
       in = t.lor(in, r.isFullSet() ? t.boolean(true)
                                    : t.ult(t.sub(sum, t.bv(r.getLower())),
                                            t.bv(r.getUpper() - r.getLower())));
+    if (c.ifSignedLE)
+      in = t.lor(t.lnot(t.sle(enc.value(c.ifSignedLE->first), enc.value(c.ifSignedLE->second))), in);
     return in;
   }
 

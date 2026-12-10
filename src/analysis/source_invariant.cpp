@@ -130,7 +130,8 @@ std::string number(const APInt &x, bool uns) {
 }
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candidate &c) {
-  if (!c.header || c.allowed.empty() || c.terms.empty())
+  // The source exporter does not yet represent guarded implications.
+  if (!c.header || c.allowed.empty() || c.terms.empty() || c.ifSignedLE)
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();
   if (width != 8 && width != 16 && width != 32 && width != 64)

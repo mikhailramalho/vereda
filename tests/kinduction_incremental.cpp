@@ -21,6 +21,8 @@ struct Claim {
   const char *value;
   unsigned lo, hi;
   bool fails; // its check
+  enum Guard { None, True, False, HeaderPhi, Global, WrongWidth, ForeignArgument } guard = None;
+  bool ignored = false;
 };
 
 static void compare(bool safe, bool callee, std::vector<Claim> claims,
@@ -109,6 +111,25 @@ secondexit:
                                            : static_cast<const llvm::Value *>(&header->front());
     candidates.list.push_back({header, {{v, llvm::APInt(32, 1)}},
                                {llvm::ConstantRange(llvm::APInt(32, c.lo), llvm::APInt(32, c.hi))}});
+    auto zero = llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 0);
+    auto minusOne = llvm::ConstantInt::getSigned(llvm::Type::getInt32Ty(ctx), -1);
+    auto &candidate = candidates.list.back();
+    if (c.guard == Claim::True)
+      candidate.ifSignedLE = std::make_pair(minusOne, zero);
+    else if (c.guard == Claim::False)
+      candidate.ifSignedLE = std::make_pair(zero, minusOne);
+    else if (c.guard == Claim::HeaderPhi)
+      candidate.ifSignedLE = std::make_pair(&header->front(), zero);
+    else if (c.guard == Claim::Global)
+      candidate.ifSignedLE = std::make_pair(module->getNamedGlobal("g"), zero);
+    else if (c.guard == Claim::WrongWidth)
+      candidate.ifSignedLE = std::make_pair(llvm::ConstantInt::getTrue(ctx), zero);
+    else if (c.guard == Claim::ForeignArgument) {
+      auto *other = llvm::Function::Create(
+          llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {llvm::Type::getInt32Ty(ctx)}, false),
+          llvm::GlobalValue::ExternalLinkage, "other", *module);
+      candidate.ifSignedLE = std::make_pair(other->getArg(0), zero);
+    }
   }
   walker::Options opts;
   opts.candidates = &candidates;
@@ -143,6 +164,10 @@ secondexit:
     }
     assert(candidates.checks == freshCandidates.checks);
     for (size_t n = 0; n < claims.size(); ++n) {
+      if (claims[n].ignored) {
+        assert(candidates.checks[n] == SIZE_MAX);
+        continue;
+      }
       auto violated = terms.solverTerm(checks[candidates.checks[n]].violated);
       assert(solver->checkSatAssuming({violated}) ==
              (claims[n].fails ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
@@ -168,4 +193,10 @@ int main() {
     for (unsigned target : {0u, 1u})
       for (bool safe : {true, false})
         compare(safe, callee, {}, true, target);
+  // The condition is an antecedent, never an assumption on the state.
+  // Signed -1<=0 is true, whereas 0<=-1 is false.
+  compare(true, false, {{"x", 1, 2, true, Claim::True}});
+  compare(false, false, {{"x", 1, 2, false, Claim::False}});
+  for (auto guard : {Claim::HeaderPhi, Claim::Global, Claim::WrongWidth, Claim::ForeignArgument})
+    compare(false, false, {{"x", 1, 2, false, guard, true}});
 }
