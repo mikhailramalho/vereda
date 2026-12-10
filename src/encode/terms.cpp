@@ -2471,7 +2471,7 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
           !cache.count(k.id()))
         stack.push_back(k);
     if (stack.size() != before) {
-      if (!lookInto(knownItes, ite, known)) { // as on every path
+      if (!lookInto(knownBudget, ite, known)) { // as on every path
         stack.resize(before - 1);
         cache.try_emplace(x.id(), shapes(x, {}));
       }
@@ -2643,11 +2643,11 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
          {ite ? n->b : arith || ext || byConst ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
-    // Past the budget, an ite whose arms this query has not seen takes them
-    // as on every path.
+    // Past the budget, a term whose operands this query has not seen takes
+    // its range as on every path.
     bool cut = stack.size() != before;
     if (cut) {
-      if (lookInto(knownSItes, ite, known))
+      if (lookInto(knownSBudget, ite, known))
         continue;
       stack.resize(before);
     }
@@ -2759,7 +2759,7 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
     return 0;
   if (depth == 0) {
     decisionBudget = 64;
-    knownItes = knownSItes = MaxKnownItes;
+    resetKnownBudgets();
   }
   if (!decisionBudget)
     return -1;
