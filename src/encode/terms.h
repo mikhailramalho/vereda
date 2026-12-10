@@ -99,6 +99,10 @@ public:
   bool hasAbstractDivisions() const { return !divisions.empty(); }
   // Assert exact equations in the caller's temporary solver scope.
   void constrainDivisions();
+  // Enable only on the inductive step, before building any terms. A product
+  // of two non-constant terms, and its overflow test, become unknown functions
+  // of the operands. Nothing asserts their exact equations afterwards (#1363).
+  void abstractProducts() { productAbstraction = true; }
   // Enable only on the inductive step. Each function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -546,6 +550,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     camada::SMTExprRef a, b, result;
   };
   std::vector<Division> divisions;
+  bool productAbstraction = false;
+  llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat
   llvm::DenseMap<std::pair<const void *, const void *>, bool> implied;

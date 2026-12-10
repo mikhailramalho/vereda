@@ -534,6 +534,19 @@ camada::SMTExprRef Terms::build(const Node &n) {
       }
     return result;
   }
+  if (productAbstraction && (n.op == Op::Mul || n.op == Op::UMulO || n.op == Op::SMulO) &&
+      !constant(n.a) && !constant(n.b)) {
+    // One function per operation and width, as for divisions. Equal operands
+    // still give equal results; the operands of one node have one order.
+    unsigned key = n.a.width() * 3 + (n.op == Op::Mul ? 0 : n.op == Op::UMulO ? 1 : 2);
+    auto &function = productFunctions[key];
+    if (!function) {
+      auto sort = s.mkBVSort(n.a.width());
+      function = s.mkSymbol("step.product." + std::to_string(key),
+                           s.mkFunctionSort({sort, sort}, n.op == Op::Mul ? sort : s.mkBoolSort()));
+    }
+    return s.mkApply(function, {a, b});
+  }
   switch (n.op) {
   case Op::Add: return s.mkBVAdd(a, b);
   case Op::Sub: return s.mkBVSub(a, b);
