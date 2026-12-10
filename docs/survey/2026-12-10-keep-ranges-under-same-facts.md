@@ -61,8 +61,5 @@ facts change and nothing is kept: it is as before.
 natively under ASan and UBSan with the expected outcome. The whole Vereda
 suite (3,715 tests) passes.
 
-Follow-up issues: ranges are kept only while the facts are the same trie.
-A path that learns a fact each iteration (#1233's probe) still walks to the
-budget, though a range found under fewer facts of the same path still holds
-after a learn; keeping them across learns needs the encoder to know that the
-facts only grew since (no join or switch of path in between).
+Follow-up issues: #1342 (keep ranges while the facts only grow, as on #1233's
+probe, which learns a fact every iteration).
