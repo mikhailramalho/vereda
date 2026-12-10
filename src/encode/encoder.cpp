@@ -158,6 +158,7 @@ Term Encoder::assuming(Term e) {
   bool same = assumedFacts.same(facts);
   if (!same) {
     assumedCache.clear();
+    assumedNodes.clear();
     assumedFacts = facts;
   }
   if (auto it = assumedCache.find(e.id()); it != assumedCache.end())
@@ -175,9 +176,9 @@ Term Encoder::assuming(Term e) {
   // value built over many steps is then walked one step per query instead
   // of to the node budget, so a fact far below it still folds (#1258).
   bool keep = same && t.scratchClears == assumedClears;
-  auto known = [&](const Term &x) { return Encoder::known(facts, x); };
-  Term r = e.isBool() ? t.assuming(e, known, 256, truth, keep)
-                      : t.assuming(e, known, 256, {}, keep);
+  auto bounds = [&](const Term &x) { return known(facts, x); };
+  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, nullptr, keep)
+                      : t.assuming(e, bounds, 256, {}, &assumedNodes, keep);
   assumedClears = t.scratchClears;
   assumedCache[e.id()] = r;
   return r;
@@ -348,8 +349,15 @@ Term Encoder::value(const Value *v) {
       return r;
     }
     if (auto *ce = dyn_cast<ConstantExpr>(val)) {
-      if (auto *g = dyn_cast<GEPOperator>(ce))
-        return gep(*g);
+      if (auto *g = dyn_cast<GEPOperator>(ce)) {
+        if (!g->hasAllConstantIndices())
+          return gep(*g);
+        Term base = value(g->getPointerOperand());
+        auto it = constantGeps.find(ce);
+        if (it == constantGeps.end() || it->second.first != base)
+          it = constantGeps.insert_or_assign(ce, std::make_pair(base, gep(*g, base))).first;
+        return it->second.second;
+      }
       if (ce->isCast())
         return castTo(ce->getOpcode(), ce->getOperand(0), ce->getType());
       if (Instruction::isBinaryOp(ce->getOpcode()))
@@ -460,7 +468,7 @@ Term Encoder::resize(Term v, unsigned width, bool isSigned) {
   return from > width ? t.extract(v, width - 1, 0) : v;
 }
 
-Term Encoder::gep(const GEPOperator &g) {
+Term Encoder::gep(const GEPOperator &g, Term base) {
   unsigned bits = mem.pointerBits();
   APInt offset(bits, 0);
   SmallMapVector<Value *, APInt, 4> variable;
@@ -470,7 +478,7 @@ Term Encoder::gep(const GEPOperator &g) {
   Term delta = t.bv(offset);
   for (auto &[index, scale] : variable)
     delta = t.add(delta, t.mul(resize(value(index), bits, true), t.bv(scale)));
-  return mem.advance(value(g.getPointerOperand()), delta);
+  return mem.advance(base ? base : value(g.getPointerOperand()), delta);
 }
 
 // x86_fp80 stores an explicit integer bit at bit 63 (0 when the 15-bit biased
