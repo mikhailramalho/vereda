@@ -3774,6 +3774,7 @@ private:
                  isX86_64(c) ? 24 : 4);
         return guard;
       case Intrinsic::vaend:
+      case Intrinsic::experimental_noalias_scope_decl: // names a scope for !noalias metadata
       case Intrinsic::prefetch: return guard;
       default: break;
       }
