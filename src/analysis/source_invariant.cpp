@@ -130,10 +130,13 @@ std::string number(const APInt &x, bool uns) {
 }
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candidate &c) {
-  if (!c.header || c.allowed.empty() || c.terms.empty())
+  // The source exporter does not yet represent guarded implications.
+  if (!c.header || c.allowed.empty() || c.terms.empty() || c.ifSignedLE)
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();
   if (width != 8 && width != 16 && width != 32 && width != 64)
+    return std::nullopt;
+  if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
     return std::nullopt;
   Function &f = *const_cast<Function *>(c.header->getParent());
   DominatorTree dt(f);
@@ -159,7 +162,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
       if (!var)
         return std::nullopt;
       term = "((unsigned long long)" + var->name + ")";
-      if (c.terms.size() == 1 && coefficient.isOne())
+      if (!c.modulus && c.terms.size() == 1 && coefficient.isOne())
         single = var;
     }
     if (!coefficient.isOne())
@@ -174,6 +177,8 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
   const char *cast = width == 8 ? "unsigned char" : width == 16 ? "unsigned short" :
                      width == 32 ? "unsigned int" : "unsigned long long";
   sum = "((" + std::string(cast) + ")(" + sum + "))";
+  if (c.modulus)
+    sum = "(" + sum + " % " + number(*c.modulus, true) + ")";
   std::string expression;
   for (const ConstantRange &range : c.allowed) {
     if (range.getBitWidth() != width || range.isFullSet() || range.isEmptySet())

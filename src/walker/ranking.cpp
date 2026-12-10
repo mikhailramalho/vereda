@@ -97,11 +97,13 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   // When this is the function's only loop and the whole function is total
   // integer code, every entry starts from arbitrary arguments, so the facts
   // its prefix establishes hold on each entry and may support the rank.
+  bool totalFunction = all_of(instructions(entry), total);
   bool prefix = li.getTopLevelLoops().size() == 1 &&
-                li.getTopLevelLoops().front()->getHeader() == loop->getHeader() &&
-                all_of(instructions(entry), total);
+                li.getTopLevelLoops().front()->getHeader() == loop->getHeader() && totalFunction;
+  bool entryGuards = !loop->getParentLoop() && totalFunction;
   if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace, relations)
-                       : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace, relations)) {
+                       : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace,
+                                              relations, entryGuards)) {
     consumeError(std::move(e));
     return false;
   }

@@ -158,9 +158,8 @@ jobs:
     timeout-minutes: 150
     steps:
       # A pull request's head is the merge commit CI tests, and its first
-      # parent is main as it was then. The event's base.sha is not: it can
-      # stay at the main of an earlier push, whose numbers may be stale or
-      # missing.
+      # parent is its base branch as it was then (not necessarily main for
+      # a stacked PR). The event's base.sha can be from an earlier push.
       - uses: actions/checkout@v4
         with:
           path: head
@@ -177,7 +176,7 @@ jobs:
           # History to walk back past docs-only commits to numbers on main.
           fetch-depth: 50
 
-      # Only clang, for vereda.py, and gcc-multilib for -m32: the binaries
+      # clang and llvm-link for vereda.py, and gcc-multilib for -m32: the binaries
       # are the packed ones of the regression job and of main's Tests run.
       # Building base, when main has none, installs the rest. The step has
       # hung for hours (twice on 2026-11-24); fail it instead.
@@ -190,7 +189,7 @@ jobs:
           # nothing here comes from it.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-23 gcc-multilib
+          sudo apt-get install -y --no-install-recommends clang-23 llvm-23 gcc-multilib
 
       - uses: actions/download-artifact@v4
         with:
@@ -227,8 +226,11 @@ jobs:
             id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow tests.yml --commit "$c" \
                    --event push --json databaseId -q '.[0].databaseId')
             if [ -z "$id" ]; then
-              if git -C base diff-tree --no-commit-id --name-only -r "$c" |
-                   grep -qvE '^docs/|\.md$'; then
+              # diff-tree without -m hides a merge's changes. Compare its
+              # first parent explicitly, as the history walk does, and do
+              # not reuse older numbers when the diff cannot be read.
+              files=$(git -C base diff --no-renames --name-only "$c^1" "$c") || break
+              if [ -n "$files" ] && grep -qvE '^docs/|\.md$' <<< "$files"; then
                 echo "code commit $c has no Tests run"
                 break
               fi

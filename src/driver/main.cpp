@@ -1,6 +1,7 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
 #include "analysis/explicit_state.h"
+#include "driver/bounds.h"
 #include "analysis/candidates.h"
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
@@ -712,7 +713,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
               generated.push_back(c.header);
             auto &list = is_contained(abstractInner, c.header) ? candidates.innerBounds : candidates.list;
             if (none_of(list, [&](const auto &old) {
-                  return old.header == c.header && old.terms == c.terms && old.allowed == c.allowed;
+                  return old == c;
                 })) {
               list.push_back(std::move(c));
               relations = true;
@@ -1321,15 +1322,22 @@ static int run(int argc, char **argv) {
   }
   if (memoryProof())
     return finish(0);
+  unsigned initialBound = 1;
   if (explicitStateSearch && (property == Property::All || property == Property::UnreachCall) &&
       !dumpIRToo && !dumpSMTOnly && !dumpSMTToo && dumpDir.empty() &&
       vereda::solver::available(solverKind)) {
-    if (auto states = vereda::analysis::explicitStates(*fn)) {
+    std::optional<unsigned> failureBound;
+    if (auto states = vereda::analysis::explicitStates(
+            *fn, property == Property::UnreachCall ? &failureBound : nullptr)) {
       results();
       outs() << "\nExplicit-state search exhausted " << *states << " reachable states\n\n";
       successful();
       return finish(0);
     }
+    if (failureBound)
+      if (auto bound = vereda::driver::failureStartBound(*failureBound, kStep, maxKStep,
+                                                        unlimitedKSteps))
+        initialBound = *bound;
   }
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
@@ -1358,7 +1366,7 @@ static int run(int argc, char **argv) {
     info() << "Loop invariant candidate " << c.describe() << "\n";
   // One copy per loop's step: each records the indices of its own checks.
   std::vector<vereda::walker::Candidates> stepCandidates(stepHeaders.size(), candidates);
-  for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
+  for (unsigned k = initialBound; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
       continue;
     walked = k;
@@ -1395,9 +1403,7 @@ static int run(int argc, char **argv) {
           return finish(ErrorExit);
         }
         stepsHold = settled[j] = *holds;
-        auto sameCandidate = [](const auto &left, const auto &right) {
-          return left.header == right.header && left.terms == right.terms && left.allowed == right.allowed;
-        };
+        auto sameCandidate = [](const auto &left, const auto &right) { return left == right; };
         const auto &after = stepCandidates[j].list;
         if (!std::equal(before.begin(), before.end(), after.begin(), after.end(), sameCandidate)) {
           // Pair each candidate of after with one of before; the unpaired

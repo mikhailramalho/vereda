@@ -12,6 +12,8 @@
 #include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/IR/ConstantRange.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -513,6 +515,39 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
   }
 }
 
+// Intersect only outcomes of edges that every arrival at the call crosses.
+// A branch that merely dominates the call can reconverge with either outcome.
+// ConstantRange may overapproximate a disjoint intersection, never omit it.
+static bool combinedLowerBound(Value *value, const APInt &bound, CallInst &call,
+                               const DominatorTree &dt) {
+  ConstantRange possible(bound.getBitWidth(), true);
+  BasicBlock *at = call.getParent();
+  for (const DomTreeNode *node = dt.getNode(at); node; node = node->getIDom()) {
+    auto *branch = dyn_cast<CondBrInst>(node->getBlock()->getTerminator());
+    auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+    if (!cmp)
+      continue;
+    Value *left = cmp->getOperand(0), *right = cmp->getOperand(1);
+    auto predicate = cmp->getPredicate();
+    if (right == value) {
+      std::swap(left, right);
+      predicate = ICmpInst::getSwappedPredicate(predicate);
+    }
+    auto *constant = dyn_cast<ConstantInt>(right);
+    if (left != value || !constant)
+      continue;
+    bool yes = dt.dominates(BasicBlockEdge(branch->getParent(), branch->getSuccessor(0)), at);
+    bool no = dt.dominates(BasicBlockEdge(branch->getParent(), branch->getSuccessor(1)), at);
+    if (yes == no)
+      continue;
+    if (no)
+      predicate = ICmpInst::getInversePredicate(predicate);
+    possible = possible.intersectWith(
+        ConstantRange::makeExactICmpRegion(predicate, constant->getValue()));
+  }
+  return ConstantRange::makeExactICmpRegion(ICmpInst::ICMP_UGE, bound).contains(possible);
+}
+
 // Replace an integer or void call by a fresh nondet value of its type.
 static void replaceByNondet(CallInst *call) {
   if (!call->getType()->isVoidTy()) {
@@ -532,7 +567,8 @@ static void replaceByNondet(CallInst *call) {
 // rank for every recursive component. An unchanged argument is allowed only
 // on edges whose graph is acyclic: every call cycle must decrease the rank.
 // Guarding n - d by n >= d proves descent even with bitvector arithmetic;
-// no source or inferred signed-overflow promise is needed.
+// guarding n + d by n <= UMAX - d proves descent of UMAX - n. Neither
+// direction needs a source or inferred signed-overflow promise.
 static bool removeDescendingRecursion(Function &entry,
                                       SmallVectorImpl<Function *> &roots) {
   Module &m = *entry.getParent();
@@ -555,7 +591,10 @@ static bool removeDescendingRecursion(Function &entry,
       return false;
     bool ranked = false;
     unsigned arguments = (*component.begin())->arg_size();
-    for (unsigned index = 0; index < arguments && !ranked; ++index) {
+    // Keep every existing descending candidate first, then try complements.
+    for (unsigned attempt = 0; attempt < 2 * arguments && !ranked; ++attempt) {
+      unsigned index = attempt % arguments;
+      bool increasing = attempt >= arguments;
       Type *type = (*component.begin())->getArg(index)->getType();
       if (!type->isIntegerTy() || any_of(component, [&](Function *f) {
             return index >= f->arg_size() || f->getArg(index)->getType() != type;
@@ -580,20 +619,22 @@ static bool removeDescendingRecursion(Function &entry,
           break;
         }
         APInt delta = constant->getValue();
-        if (sub->getOpcode() == Instruction::Add)
+        if ((sub->getOpcode() == Instruction::Add) != increasing)
           delta.negate();
         if (delta.isZero()) {
           neutral[f].push_back(ir::calledFunction(*call));
           continue;
         }
         DominatorTree dt(*f);
-        Constant *bound = ConstantInt::get(type, delta);
+        APInt limit = increasing ? APInt::getMaxValue(delta.getBitWidth()) - delta : delta;
+        Constant *bound = ConstantInt::get(type, limit);
+        ICmpInst::Predicate predicate = increasing ? ICmpInst::ICMP_ULE : ICmpInst::ICMP_UGE;
         const DomTreeNode *node = dt.getNode(call->getParent());
-        while (node && isImpliedByDomCondition(ICmpInst::ICMP_UGE, parent, bound,
+        while (node && isImpliedByDomCondition(predicate, parent, bound,
                                                 node->getBlock()->getTerminator(),
                                                 m.getDataLayout()) != true)
           node = node->getIDom();
-        if (!node) {
+        if (!node && !combinedLowerBound(parent, delta, *call, dt)) {
           valid = false;
           break;
         }
