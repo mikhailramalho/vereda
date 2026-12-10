@@ -2392,7 +2392,8 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
 // since its latest lifetime.start: promotion then gives each load exactly the
 // value it reads. A block-scope local in a loop, ended and started again on
 // every iteration, qualifies when each iteration writes it before reading it.
-static bool liveWhenAccessed(AllocaInst &a) {
+// live says the slot has no marker and is live from the start.
+static bool liveWhenAccessed(AllocaInst &a, bool live) {
   enum State : uint8_t { Dead, Live, Written };
   // What each block with an access or marker does to each state it may be
   // entered in, and whether its accesses are then defined.
@@ -2427,7 +2428,7 @@ static bool liveWhenAccessed(AllocaInst &a) {
   // The weakest state each block is entered in; it only falls, so each
   // block is visited at most three times.
   const BasicBlock *entry = &a.getFunction()->getEntryBlock();
-  DenseMap<const BasicBlock *, State> in{{entry, Dead}};
+  DenseMap<const BasicBlock *, State> in{{entry, live ? Live : Dead}};
   SmallVector<const BasicBlock *, 16> work{entry};
   while (!work.empty()) {
     const BasicBlock *bb = work.pop_back_val();
@@ -2450,15 +2451,51 @@ static bool liveWhenAccessed(AllocaInst &a) {
 // sufficient for safety. Audit before any operation or promise can be
 // weakened or erased. Only initialized, private integer slots may disappear
 // during promotion; the walker separately audits the resulting registers.
-static bool recurrentRegisterInput(Function &f) {
-  if (f.isDeclaration() || !f.arg_empty())
+// A callee with a body is audited as the entry is, and so are its callees;
+// audited[g] is false while g is being audited, so recursion is refused. Its
+// integer parameters and result may only carry noundef and the extension
+// attributes, which no admitted value can break. abort, exit and the libc
+// assertion failure end the run where they are called. A function with a C
+// library name is refused, since InstCombine answers a call to it by that
+// name (toascii as x & 127) whatever its body does, and so is a call that
+// promises more than its callee (willreturn, memory effects), which a pass
+// may delete.
+static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited) {
+  auto [it, fresh] = audited.try_emplace(&f, false);
+  if (!fresh)
+    return it->second;
+  bool entry = audited.size() == 1;
+  AttributeMask plain;
+  plain.addAttribute(Attribute::NoUndef).addAttribute(Attribute::SExt).addAttribute(
+      Attribute::ZExt);
+  LibFunc lf;
+  if (f.isDeclaration() || f.isVarArg() || (entry && !f.arg_empty()) || f.doesNotReturn() ||
+      TargetLibraryInfoImpl(f.getParent()->getTargetTriple()).getLibFunc(f.getName(), lf) ||
+      f.hasFnAttribute(Attribute::WillReturn) ||
+      f.getMemoryEffects() != MemoryEffects::unknown() ||
+      f.getAttributes().getRetAttrs().removeAttributes(f.getContext(), plain).hasAttributes())
     return false;
+  for (Argument &a : f.args())
+    if (!a.getType()->isIntegerTy() ||
+        f.getAttributes()
+            .getParamAttrs(a.getArgNo())
+            .removeAttributes(f.getContext(), plain)
+            .hasAttributes())
+      return false;
   DominatorTree dt(f);
   const DataLayout &dl = f.getParent()->getDataLayout();
   for (Instruction &inst : instructions(f)) {
     if (inst.hasPoisonGeneratingAnnotations() &&
         !(isa<GetElementPtrInst>(inst) && ir::recurrentGlobal(&inst, dl)))
       return false;
+    auto ends = [](Instruction *i) {
+      auto *c = dyn_cast_or_null<CallInst>(i);
+      Function *callee = c ? calledFunction(*c) : nullptr;
+      return callee && !c->hasOperandBundles() && recurrentEnd(*callee, c->arg_size());
+    };
+    // unreachable is only what follows a call that ends the run.
+    if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
+      continue;
     for (Value *v : inst.operands())
       if (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
           !ir::recurrentGlobal(v, dl))
@@ -2471,21 +2508,29 @@ static bool recurrentRegisterInput(Function &f) {
       auto &a = cast<AllocaInst>(inst);
       auto *count = dyn_cast<ConstantInt>(a.getArraySize());
       if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
-          !a.getAllocatedType()->isIntegerTy() || !writtenBeforeRead(&a, dt))
+          !a.getAllocatedType()->isIntegerTy())
         return false;
-      bool marked = false;
+      bool marked = false, whole = true;
       for (User *u : a.users()) {
         if (auto *ld = dyn_cast<LoadInst>(u)) {
           if (ld->getAlign() > a.getAlign())
             return false;
+          whole &= ld->getType() == a.getAllocatedType();
         } else if (auto *st = dyn_cast<StoreInst>(u)) {
           if (st->getAlign() > a.getAlign())
             return false;
+          whole &= st->getPointerOperand() == &a &&
+                   st->getValueOperand()->getType() == a.getAllocatedType();
         } else {
           marked = true;
         }
       }
-      if (marked && !liveWhenAccessed(a))
+      // A slot with no lifetime marker is live throughout, so stores on
+      // every path to a load serve as one dominating store does (a result
+      // slot, or clang's cleanup destination, written in each branch).
+      bool dominated = writtenBeforeRead(&a, dt);
+      if (marked ? !dominated || !liveWhenAccessed(a, false)
+                 : !dominated && !(whole && liveWhenAccessed(a, true)))
         return false;
       break;
     }
@@ -2538,13 +2583,30 @@ static bool recurrentRegisterInput(Function &f) {
     case Instruction::Xor:
     case Instruction::CondBr:
     case Instruction::UncondBr:
+    case Instruction::Switch:
     case Instruction::Ret:
       break;
     case Instruction::Call: {
       auto &c = cast<CallInst>(inst);
       Function *callee = calledFunction(c);
-      if (!callee || !callee->isDeclaration() || c.hasOperandBundles())
+      if (!callee || c.hasOperandBundles())
         return false;
+      if (!callee->isDeclaration()) {
+        if (c.getFunctionType() != callee->getFunctionType() || c.doesNotReturn() ||
+            c.hasFnAttr(Attribute::WillReturn) ||
+            c.getMemoryEffects() != MemoryEffects::unknown() ||
+            c.getAttributes().getRetAttrs().removeAttributes(c.getContext(), plain).hasAttributes())
+          return false;
+        for (unsigned i = 0; i < c.arg_size(); ++i)
+          if (c.getAttributes()
+                  .getParamAttrs(i)
+                  .removeAttributes(c.getContext(), plain)
+                  .hasAttributes())
+            return false;
+        if (!recurrentRegisterInput(*callee, audited))
+          return false;
+        break;
+      }
       if (c.isLifetimeStartOrEnd()) {
         if (!isa<AllocaInst>(c.getArgOperand(0)))
           return false;
@@ -2571,7 +2633,7 @@ static bool recurrentRegisterInput(Function &f) {
       return false;
     }
   }
-  return true;
+  return audited[&f] = true;
 }
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
@@ -3763,8 +3825,11 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &f : *module)
     f.removeFnAttr("vereda.recurrent.registers");
   if (recurrentStates)
-    if (Function *f = module->getFunction(entry); f && recurrentRegisterInput(*f))
-      f->addFnAttr("vereda.recurrent.registers");
+    if (Function *f = module->getFunction(entry)) {
+      DenseMap<Function *, bool> audited;
+      if (recurrentRegisterInput(*f, audited))
+        f->addFnAttr("vereda.recurrent.registers");
+    }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
   stripUBAssumptions(*module);
