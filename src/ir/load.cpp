@@ -2986,17 +2986,35 @@ static void keepAddressCompares(Module &m, bool keep) {
     return;
   }
   SetVector<PtrToIntInst *> kept;
-  for (Function &f : m)
+  for (Function &f : m) {
+    // The values a converted pointer flows into. Only these can lead from a
+    // comparison back to one, so the walk below stays among them: without
+    // that, each comparison of a long integer computation walked all of it,
+    // which was quadratic in the size of a function with no conversion.
+    SmallPtrSet<Value *, 16> reached;
+    SmallVector<Value *, 8> work;
+    for (Instruction &i : instructions(f))
+      if (isa<PtrToIntInst>(i))
+        work.push_back(&i);
+    if (work.size() < 2)
+      continue;
+    while (!work.empty()) {
+      Value *v = work.pop_back_val();
+      if (reached.insert(v).second)
+        for (User *u : v->users())
+          if (isa<BinaryOperator, PHINode, CastInst, SelectInst, ICmpInst>(u))
+            work.push_back(u);
+    }
     for (Instruction &i : instructions(f)) {
       auto *cmp = dyn_cast<ICmpInst>(&i);
-      if (!cmp)
+      if (!cmp || !reached.contains(cmp))
         continue;
-      SmallVector<Value *, 8> work(cmp->operands());
+      work.assign(cmp->op_begin(), cmp->op_end());
       SmallPtrSet<Value *, 16> seen;
       SetVector<PtrToIntInst *> from;
       while (!work.empty()) {
         Value *v = work.pop_back_val();
-        if (!seen.insert(v).second)
+        if (!reached.contains(v) || !seen.insert(v).second)
           continue;
         if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
           if (pi->getType()->isIntegerTy())
@@ -3010,6 +3028,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       if (from.size() > 1)
         kept.insert(from.begin(), from.end());
     }
+  }
   for (PtrToIntInst *pi : kept) {
     Type *ty = pi->getType();
     FunctionCallee k = m.getOrInsertFunction(
