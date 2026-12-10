@@ -5,11 +5,17 @@
 // EXPECT-NOT: ^\[INFO\] Bound 5 too small
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern void __VERIFIER_assert(int);
+extern unsigned __VERIFIER_nondet_uint(void);
 
 int main(void) {
   int s = 0;
-  for (int i = 0; i < 4; ++i)
+  // u * u != 2 always holds, but the walker cannot fold it: the loop's
+  // iterations keep an open check, so the loop stays cut at the bound (#1325).
+  unsigned u = __VERIFIER_nondet_uint();
+  for (int i = 0; i < 4; ++i) {
+    __VERIFIER_assert(u * u != 2);
     s += i;
+  }
   __VERIFIER_assert(s == 6);
   return 0;
 }
