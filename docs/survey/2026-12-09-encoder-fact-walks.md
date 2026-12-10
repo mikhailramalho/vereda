@@ -130,10 +130,7 @@ memtrack_list_linked's also differs between two runs of the base:
 | mem_store_two_objects | 7.636 | 7.982 | 0.0 | 0.0 | SUCCESSFUL |
 | total | 20.82 | 21.14 | 299.7 | 298.9 | |
 
-Follow-up issues: `Terms::given` could skip its walk when the value holds
-none of the terms the condition bounds (a 64-node walk per arm, most of the
-walk on the `given` probe, never changing the arm). Under
-`--no-incremental-bmc` without `--unwind`, the `entail` probe goes from
-0.09 s at 1,000 iterations to 10.5 s at 1,200 and 37.8 s at 2,000, all of it
-in the solver during the walk, once the loop is past `MaxBoundedUnroll`
-(1,024).
+Follow-up issues: #1344 (`Terms::given` could skip its 64-node walk when the
+value holds none of the terms the condition bounds), #1345 (under
+`--no-incremental-bmc` the entail probe jumps from 0.09 s at 1,000 iterations
+to 37.8 s at 2,000, near `MaxBoundedUnroll`).
