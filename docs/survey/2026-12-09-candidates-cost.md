@@ -102,8 +102,8 @@ still have to be computed at each call, since it reads `objects`, which
 That is risk of a missed invalidation for a saving of under 2 percent on the
 probe built to show it and 0.2 percent over the suite.
 
-Follow-up issues: the table probe's real costs are not in `candidates` and
-are not tracked by #1242: filling `struct node *t[N]` with mallocs grows 2.6
-to 3.7 times per doubling of N (check against #1223 before filing), and each
-`t[i]->v++` at a nondet index costs time and memory linear in N (about 6 MB
-per access at N = 200), in `Terms::make`, `Terms::node` and `guardStrides`.
+Follow-up issues: the table probe's real costs are tracked elsewhere: filling
+`struct node *t[N]` with mallocs, which grows 2.6 to 3.7 times per doubling
+of N, by #1221 and #1222 (see #1223's survey); each `t[i]->v++` at a nondet
+index, linear in time and memory in N (about 6 MB per access at N = 200, in
+`Terms::make`, `Terms::node` and `guardStrides`), by #1254.
