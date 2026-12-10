@@ -315,6 +315,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
     if (!additionalRecurrences) {
       for (auto &c : differenceCandidates(*f))
         out.push_back(std::move(c));
+    } else {
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
     }
