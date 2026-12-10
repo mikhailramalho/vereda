@@ -10,6 +10,15 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_test(NAME vereda/explicit_failure_routing
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/explicit_failure_routing.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+            "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/explicit_failure_routing PROPERTIES LABELS vereda TIMEOUT 180)
+  add_executable(vereda-explicit-failure-hint explicit_failure_hint.cpp)
+  target_link_libraries(vereda-explicit-failure-hint PRIVATE libvereda)
+  add_test(NAME vereda/explicit_failure_hint COMMAND vereda-explicit-failure-hint)
+  set_tests_properties(vereda/explicit_failure_hint PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-memory-null-memo memory_null_memo.cpp)
   target_link_libraries(vereda-memory-null-memo PRIVATE libvereda)
   add_test(NAME vereda/memory_null_memo COMMAND vereda-memory-null-memo)

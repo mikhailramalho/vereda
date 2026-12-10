@@ -2,11 +2,13 @@
 // loops.
 #include "analysis/explicit_state.h"
 #include "ir/callee.h"
+#include "ir/load.h"
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <limits>
 #include <map>
 #include <set>
 #include <vector>
@@ -15,6 +17,7 @@ using namespace llvm;
 namespace vereda::analysis {
 namespace {
 struct NotConcrete {};
+struct FailureBound { unsigned bound; };
 using Values = std::map<const Value *, ConstantInt *>;
 using State = std::vector<ConstantInt *>;
 enum class End { Returned, Stopped, Header };
@@ -39,6 +42,9 @@ class Search {
   ConstantInt *choice = nullptr;
   unsigned reads = 0;
   bool started = false;
+  bool failureSearch;
+  bool otherNonempty = false;
+  unsigned depth = 0;
   State next;
 
   ConstantInt *get(Value *v, const Values &values) {
@@ -150,6 +156,8 @@ class Search {
             throw NotConcrete{};
           globals[g] = concrete(s->getValueOperand(), values);
         } else if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
+          if (failureSearch && cmp->hasPoisonGeneratingFlags())
+            throw NotConcrete{};
           auto *a = get(cmp->getOperand(0), values);
           auto *b = get(cmp->getOperand(1), values);
           bool answer;
@@ -218,6 +226,25 @@ class Search {
           if (!callee)
             throw NotConcrete{};
           auto name = callee->getName();
+          if (failureSearch) {
+            bool nondet = call == input;
+            bool unary = name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
+                         name == "exit" || name == "_Exit";
+            bool zero = name == "reach_error" || name == "__VERIFIER_error" || name == "abort";
+            if (call->hasOperandBundles() || (!nondet && !unary && !zero) ||
+                !callee->isDeclaration() || call->getCalledFunction() != callee ||
+                callee->isVarArg() || call->getCallingConv() != CallingConv::C ||
+                callee->getCallingConv() != CallingConv::C ||
+                call->getFunctionType() != callee->getFunctionType() ||
+                call->arg_size() != (unary ? 1u : 0u) ||
+                (!nondet && !call->getType()->isVoidTy()) ||
+                (unary && !call->getArgOperand(0)->getType()->isIntegerTy(32)) ||
+                ((nondet || name == "__VERIFIER_assume" || name == "__VERIFIER_assert") &&
+                 call->doesNotReturn()))
+              throw NotConcrete{};
+            if (name == "exit" || name == "_Exit")
+              concrete(call->getArgOperand(0), values);
+          }
           if (call == input) {
             if (!started || ++reads != 1)
               throw NotConcrete{};
@@ -232,6 +259,10 @@ class Search {
               throw NotConcrete{};
           } else if (name == "reach_error" || name == "__VERIFIER_error" ||
                      name == "__assert_fail" || name.starts_with("__ubsan_")) {
+            if (failureSearch && name == "reach_error" &&
+                (!started || choice || otherNonempty) &&
+                depth < std::numeric_limits<unsigned>::max())
+              throw FailureBound{depth + 1};
             throw NotConcrete{};
           } else if (name == "exit" || name == "_Exit" || name == "abort") {
             return {End::Stopped};
@@ -270,8 +301,15 @@ class Search {
   }
 
 public:
-  Search(Function &fn, BasicBlock *h) : entry(fn), header(h) {}
+  Search(Function &fn, BasicBlock *h, bool failureSearch = false)
+      : entry(fn), header(h), failureSearch(failureSearch) {}
   std::optional<size_t> prove(Loop &loop) {
+    if (failureSearch) {
+      auto &m = *entry.getParent();
+      if (!m.getModuleInlineAsm().empty() ||
+          llvm::any_of(m.global_values(), ir::runsAtLoad))
+        return std::nullopt;
+    }
     for (auto &bb : entry)
       for (auto &i : bb)
         if (auto *c = dyn_cast<CallInst>(&i))
@@ -299,6 +337,9 @@ public:
               if (c.getCaseValue()->getType() == input->getType())
                 literals.insert(c.getCaseValue());
         }
+    unsigned width = input->getType()->getIntegerBitWidth();
+    otherNonempty = width >= std::numeric_limits<size_t>::digits ||
+                    literals.size() < (size_t(1) << width);
     alphabet.assign(literals.begin(), literals.end());
     // The complement may be empty (e.g. a boolean input). Exploring it
     // anyway is conservative: inability to eliminate it only declines proof.
@@ -320,11 +361,18 @@ public:
       return std::nullopt;
     started = true;
     std::vector<State> pending{next};
+    std::vector<unsigned> depths;
+    if (failureSearch)
+      depths.push_back(0);
     std::set<State> seen{next};
     for (size_t n = 0; n < pending.size(); ++n) {
       // Copy: discovering a successor may reallocate pending.
       State state = pending[n];
+      if (failureSearch)
+        depth = depths[n];
       for (auto *letter : alphabet) {
+        if (failureSearch && !letter && !otherNonempty)
+          continue;
         choice = letter;
         reads = 0;
         Values values;
@@ -334,8 +382,14 @@ public:
         for (auto *p : phis)
           values[p] = state[k++];
         auto r = run(entry, values, header, nullptr, true);
-        if (r.end == End::Header && seen.insert(next).second)
+        if (r.end == End::Header && seen.insert(next).second) {
+          if (failureSearch) {
+            if (depth == std::numeric_limits<unsigned>::max())
+              throw NotConcrete{};
+            depths.push_back(depth + 1);
+          }
           pending.push_back(next);
+        }
       }
     }
     return seen.size();
@@ -343,7 +397,10 @@ public:
 };
 } // namespace
 
-std::optional<size_t> explicitStates(Function &entry) {
+std::optional<size_t> explicitStates(Function &entry,
+                                     std::optional<unsigned> *failureBound) {
+  if (failureBound)
+    failureBound->reset();
   DominatorTree dt(entry);
   LoopInfo loops(dt);
   if (std::distance(loops.begin(), loops.end()) != 1 ||
@@ -351,9 +408,18 @@ std::optional<size_t> explicitStates(Function &entry) {
     return std::nullopt;
   auto *loop = *loops.begin();
   try {
-    return Search(entry, loop->getHeader()).prove(*loop);
+    if (auto states = Search(entry, loop->getHeader()).prove(*loop))
+      return states;
   } catch (const NotConcrete &) {
-    return std::nullopt;
   }
+  if (failureBound) {
+    try {
+      Search(entry, loop->getHeader(), true).prove(*loop);
+    } catch (const FailureBound &failure) {
+      *failureBound = failure.bound;
+    } catch (const NotConcrete &) {
+    }
+  }
+  return std::nullopt;
 }
 } // namespace vereda::analysis
