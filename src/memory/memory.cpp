@@ -150,17 +150,44 @@ Term Memory::base(Term obj) {
 }
 
 Term Memory::size(Term obj) {
-  Term c, x, y;
-  if (t.split(obj, c, x, y))
-    return t.ite(c, size(x), size(y));
-  if (const APInt *id = t.constant(obj); id && id->ult(objects.size()))
-    return objects[id->getZExtValue()].size;
-  if (!sizes) {
-    sizes = t.symbol("sizes", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
-    for (unsigned id = 0; id < objects.size(); ++id)
-      t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), objects[id].size));
+  auto row = [this](Term o) {
+    if (const APInt *id = t.constant(o); id && id->ult(objects.size()))
+      return objects[id->getZExtValue()].size;
+    if (!sizes) {
+      sizes = t.symbol("sizes", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+      for (unsigned id = 0; id < objects.size(); ++id)
+        t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), objects[id].size));
+    }
+    return t.select(sizes, o);
+  };
+  // Through every choice down to constant IDs, as a pointer loaded from a
+  // table at an unknown index has: the size is then the same choice of the
+  // objects' sizes, which folds where they agree and reads the sizes array
+  // at no symbolic index. A worklist, as garbage(): the choices can chain
+  // deeply. An ID that is neither keeps its one read of the array.
+  DenseMap<const void *, Term> memo;
+  SmallVector<std::pair<Term, bool>, 16> work{{obj, false}};
+  while (!work.empty()) {
+    auto [o, ready] = work.pop_back_val();
+    if (memo.contains(o.id()))
+      continue;
+    Term c, x, y;
+    if (t.constant(o)) {
+      Term size = row(o);
+      if (!t.constant(size))
+        return row(obj);
+      memo[o.id()] = size;
+    } else if (!t.projectedChoice(o, c, x, y)) {
+      return row(obj);
+    } else if (!ready) {
+      work.push_back({o, true});
+      work.push_back({y, false});
+      work.push_back({x, false});
+    } else {
+      memo[o.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+    }
   }
-  return t.select(sizes, obj);
+  return memo.lookup(obj.id());
 }
 
 Term Memory::fits(Term size) {
@@ -213,30 +240,40 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     t.addConstraint(t.eq(t.select(sizes, obj), size));
   // Where it may start where a freed heap object d starts: no object still
   // live there, of those placed there (d's roots and the objects that may
-  // have taken their start since).
+  // have taken their start since). As this object starts where d does, an
+  // object placed there starts elsewhere iff it does not start at b, which
+  // makes the condition one term per root, shared by every d with that root
+  // (d itself is dead, so it passes): built per d it took a term for each
+  // pair of objects sharing a root (#1236).
   Term reused = t.boolean(false);
   llvm::SmallVector<uint64_t, 4> at;
-  if (freed && reuseFreed && kind == Kind::Heap && !t.isFalse(exists))
+  if (freed && reuseFreed && kind == Kind::Heap && !t.isFalse(exists)) {
+    auto dead = [&](uint64_t y) { return t.select(freed->dead, t.bv(y, ObjBits)); };
+    auto vacant = [&](uint64_t y) {
+      return t.lor(dead(y), t.lnot(t.eq(objects[y].base, b)));
+    };
+    llvm::DenseMap<uint64_t, Term> freeAt;
     for (uint64_t d = 1; d < id; ++d) {
-      auto dead = [&](uint64_t y) { return t.select(freed->dead, t.bv(y, ObjBits)); };
       if (objects[d].kind != Kind::Heap || t.isFalse(dead(d)))
         continue;
       ensureLayout(d);
-      Term start = objects[d].base;
-      Term here = t.land(dead(d), t.land(t.eq(b, start), t.ule(size, objects[d].size)));
+      Term here = t.land(dead(d), t.land(t.eq(b, objects[d].base), t.ule(size, objects[d].size)));
       auto it = roots.find(d);
       llvm::SmallVector<uint64_t, 2> rs = it == roots.end() ? llvm::SmallVector<uint64_t, 2>{d}
                                                             : it->second;
       for (uint64_t r : rs) {
-        at.push_back(r);
-        llvm::SmallVector<uint64_t, 4> there{r};
-        llvm::append_range(there, takers.lookup(r));
-        for (uint64_t y : there)
-          if (y != d)
-            here = t.land(here, t.lor(dead(y), t.lnot(t.eq(objects[y].base, start))));
+        Term &f = freeAt[r];
+        if (!f) {
+          at.push_back(r);
+          f = vacant(r);
+          for (uint64_t y : takers.lookup(r))
+            f = t.land(f, vacant(y));
+        }
+        here = t.land(here, f);
       }
       reused = t.lor(reused, here);
     }
+  }
   if (!t.isFalse(reused)) {
     Term layout = t.lor(reused, t.land(t.ugt(b, end), t.lnot(t.uaddo(b, size))));
     if (align > 1)

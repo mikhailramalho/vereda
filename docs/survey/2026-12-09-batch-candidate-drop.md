@@ -107,10 +107,6 @@ F = 16 goes from 1.75 s to 2.95 s and at F = 32 from 18.7 s to 35.2 s. The
 same argument makes it exact, so it can return once the cost of the
 holding candidates is dealt with.
 
-Follow-up issues: (1) independent refuted candidates still cost one step
-walk each; solve the remaining candidate checks after the first failure
-without the joined disjunction. (2) The producers propose an
-equality candidate per pair of header phis (about 500 for 32 counters) and
-the holding step spends 6 s on them. (3) A drop at loop j's header resets and
-solves again the steps of the loops before j, which never evaluate that
-candidate.
+Follow-up issues: #1304 (independent refuted candidates, one walk each), #1305
+(pairwise phi equality candidates), #1306 (re-solving the steps before the loop
+that dropped a candidate).

@@ -56,11 +56,16 @@ struct FunctionInfo {
       for (BasicBlock *succ : successors(bb))
         if (index.lookup(succ) <= index.lookup(bb) && !dt.dominates(succ, bb))
           throw Unsupported("irreducible control flow in " + llvm::demangle(f.getName().str()));
+    auto add = [&](const Loop *region, BasicBlock *bb) {
+      auto &blocks = regionBlocks[region];
+      regionIndex[{region, bb}] = blocks.size();
+      blocks.push_back(bb);
+    };
     for (BasicBlock *bb : rpo) {
       Loop *in = li.getLoopFor(bb);
-      regionBlocks[in].push_back(bb);
+      add(in, bb);
       if (in && in->getHeader() == bb)
-        regionBlocks[in->getParentLoop()].push_back(bb);
+        add(in->getParentLoop(), bb);
     }
     // ESBMC numbers a function's loops in the order of their back edges: an
     // inner loop before the loop around it, siblings in program order.
@@ -73,6 +78,9 @@ struct FunctionInfo {
   LoopInfo li;
   std::unique_ptr<analysis::Loops> loops;
   DenseMap<const Loop *, SmallVector<BasicBlock *, 8>> regionBlocks;
+  // Where each block sits in its region's list, for region() to resume
+  // after it without scanning the list.
+  DenseMap<std::pair<const Loop *, const BasicBlock *>, unsigned> regionIndex;
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
   DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
@@ -1278,12 +1286,14 @@ private:
     auto it = fi.regionBlocks.find(l);
     if (it == fi.regionBlocks.end())
       return;
-    for (BasicBlock *bb : it->second) {
-      if (after) {
-        if (bb == after)
-          after = nullptr;
-        continue;
-      }
+    size_t first = 0;
+    if (after) {
+      auto at = fi.regionIndex.find({l, after});
+      if (at == fi.regionIndex.end())
+        return;
+      first = at->second + 1;
+    }
+    for (BasicBlock *bb : drop_begin(it->second, first)) {
       if (l && cutAtBody(bb))
         return;
       Loop *inner = fi.li.getLoopFor(bb);
@@ -1853,6 +1863,8 @@ private:
     auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
     if (!w || c.terms.empty() || c.header != l->getHeader())
       return false;
+    if (c.modulus && (c.modulus->getBitWidth() != w || c.modulus->isZero()))
+      return false;
     for (const ConstantRange &r : c.allowed)
       if (r.getBitWidth() != w)
         return false;
@@ -1900,6 +1912,8 @@ private:
         x = t.mul(t.bv(coefficient), x);
       sum = sum ? t.add(sum, x) : x;
     }
+    if (c.modulus)
+      sum = t.urem(sum, t.bv(*c.modulus));
     Term in = t.boolean(false);
     for (const ConstantRange &r : c.allowed)
       in = t.lor(in, r.isFullSet() ? t.boolean(true)
@@ -3350,10 +3364,11 @@ private:
         hull->lo = std::min(hull->lo, range->lo);
         hull->hi = std::max(hull->hi, range->hi);
       }
+      // range() supports at most 64 bits. A full-width interval adds no
+      // fact, and no later arrival narrows it.
+      if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
+        return;
     }
-    // range() supports at most 64 bits. A full-width interval adds no fact.
-    if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
-      return;
     enc.learn(t.land(t.ule(t.bv(hull->lo, result.width()), result),
                      t.ule(result, t.bv(hull->hi, result.width()))), enc.facts);
   }
