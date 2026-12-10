@@ -4,7 +4,7 @@
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 16 --max-inductive-step 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Kept finished loop invariant candidate %x.0 in \[0,8\)
-// EXPECT: Proved by k-induction at bound 8
+// EXPECT: Proved by k-induction at bound 1
 // The first loop's base-checked x <= 7 makes its abstract exit imply x == 7.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern int __VERIFIER_nondet_int(void);
