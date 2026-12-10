@@ -4464,11 +4464,71 @@ private:
     return t.boolean(true);
   }
 
+  // The fewest and the most bytes glibc writes, before padding to the field
+  // width, for a %p, %s, %lc or floating conversion of the argument a; none
+  // when no bound is known: a string that is not a constant and has no
+  // constant precision, a precision that is not a constant, a type the
+  // conversion does not take. %p is implementation-defined (C17 7.21.6.1p8):
+  // glibc, which the models follow, writes (nil) or 0x and the hex digits,
+  // after a sign for the + and space flags. The decimal point counts as
+  // MB_LEN_MAX bytes (16), as the locale chooses it.
+  std::optional<std::pair<uint64_t, uint64_t>>
+  conversionLength(char conv, StringRef l, Value *a, Term precision, bool alternate, bool sign,
+                   uint64_t ptr) {
+    using Range = std::pair<uint64_t, uint64_t>;
+    const APInt *v = precision ? t.constant(precision) : nullptr;
+    if (precision && (!v || v->getBitWidth() != 32))
+      return std::nullopt;
+    // A negative precision counts as none (C17 7.21.6.1p5).
+    std::optional<uint64_t> prec;
+    if (v && !v->isNegative())
+      prec = v->getZExtValue();
+    Type *ty = a->getType();
+    if (conv == 'p' && l.empty() && !precision && ty->isPointerTy())
+      return Range(3, 2 + 2 * ptr + sign);
+    if (conv == 's' && l.empty() && ty->isPointerTy()) {
+      StringRef s;
+      if (getConstantStringInfo(a, s)) {
+        uint64_t n = std::min<uint64_t>(s.size(), prec.value_or(UINT64_MAX));
+        return Range(n, n);
+      }
+      return prec ? std::optional(Range(0, *prec)) : std::nullopt;
+    }
+    if ((conv == 'c' && l == "l") || conv == 'C')
+      return Range(0, 16);
+    bool extended = ty->isX86_FP80Ty() || ty->isFP128Ty();
+    if (!StringRef("fFeEgGaA").contains(conv) ||
+        !(ty->isDoubleTy() ? l.empty() || l == "l" : extended && l == "L"))
+      return std::nullopt;
+    // A sign, then for f the integer digits of the largest value (DBL_MAX
+    // has 309, LDBL_MAX 4933), for e one digit and e+ddd (four digits for
+    // long double), for g the longer of both styles, for a 0xh and p+dddd
+    // (five digits for long double), each with the point and the precision.
+    bool hex = conv == 'a' || conv == 'A';
+    uint64_t p = prec.value_or(!hex ? 6 : ty->isDoubleTy() ? 13 : ty->isX86_FP80Ty() ? 15 : 28);
+    uint64_t point = p || alternate ? 16 : 0, exponent = extended ? 6 : 5;
+    switch (conv) {
+    case 'f':
+    case 'F':
+      return Range(1, 1 + (extended ? 4933 : 309) + point + p);
+    case 'e':
+    case 'E':
+      return Range(1, 2 + point + p + exponent);
+    case 'g':
+    case 'G':
+      return Range(1, 1 + std::max<uint64_t>(p, 1) + 16 + exponent);
+    default:
+      return Range(1, 4 + point + p + 1 + exponent);
+    }
+  }
+
   // The %n conversions of a printf-family call with the constant format f
   // (C17 7.21.6.1): each stores the number of characters written so far in
   // the integer its argument points to, of the size its length modifier
   // gives, checked as a store. Literal text and %c give an exact count;
-  // bounded integer conversions give a range, and other lengths stay nondet. A *
+  // bounded conversions (integers, and those conversionLength knows) give a
+  // range, and other lengths stay nondet, as they may pass INT_MAX, where
+  // glibc stores -1. A *
   // width or precision takes an argument of its own, and glibc's %m none.
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
                memory::State &st, memory::State &input) {
@@ -4487,7 +4547,7 @@ private:
     uint64_t lower = 0;
     constexpr uint64_t limit = uint64_t(INT_MAX) + 1;
     Term boundedCount;
-    bool integerOutput = false;
+    bool boundedOutput = false;
     auto length = [&](uint64_t lo, std::optional<uint64_t> hi) {
       lower = std::min(limit, lower + lo);
       upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
@@ -4500,9 +4560,9 @@ private:
         length(1, 1);
         continue;
       }
-      bool grouped = false, alternate = false;
+      bool grouped = false, alternate = false, sign = false;
       for (; i < f.size() && StringRef("-+ #0'").contains(f[i]); ++i)
-        grouped |= f[i] == '\'', alternate |= f[i] == '#';
+        grouped |= f[i] == '\'', alternate |= f[i] == '#', sign |= f[i] == '+' || f[i] == ' ';
       bool star = i < f.size() && f[i] == '*';
       std::optional<uint64_t> fieldWidth;
       if (star && arg < c.arg_size() && c.getArgOperand(arg)->getType()->isIntegerTy(32)) {
@@ -4579,8 +4639,13 @@ private:
             uint64_t lo = prec || (alternate && f[i] == 'o') ? 1 : 0;
             length(std::max(lo, *fieldWidth),
                    std::max(*fieldWidth, std::max(digits, prec) + prefix));
-            integerOutput = true;
+            boundedOutput = true;
           }
+        } else if (auto n = libc && !grouped && fieldWidth
+                                ? conversionLength(f[i], l, a, precision, alternate, sign, ptr)
+                                : std::nullopt) {
+          length(std::max(n->first, *fieldWidth), std::max(n->second, *fieldWidth));
+          boundedOutput = true;
         } else {
           length(0, std::nullopt);
         }
@@ -4589,11 +4654,11 @@ private:
       for (auto [w, string, precision] : wide)
         reached = t.land(reached, widePrinted(c, w, string, precision, tag, input));
       wide.clear();
-      if (!count && upper && *upper <= INT_MAX && integerOutput) {
+      if (!count && upper && *upper <= INT_MAX && boundedOutput) {
         // A stream error can stop before %n, leaving even an initially
         // negative target unchanged. Do not lose that path when bounding it.
         reached = t.land(reached, enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".output_ok"));
-        integerOutput = false;
+        boundedOutput = false;
       }
       if (t.isFalse(reached))
         break;
