@@ -397,10 +397,13 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
         PAD(' ', fill);
     } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' ||
                conv == 'G' || conv == 'a' || conv == 'A') {
-      if (size == 'L')
-        (void)va_arg(ap, long double);
-      else
-        (void)va_arg(ap, double);
+      // Kept in a volatile local: the value is not used, and InstCombine
+      // would delete the read with its check that the argument was passed.
+      if (size == 'L') {
+        volatile long double unused = va_arg(ap, long double);
+      } else {
+        volatile double unused = va_arg(ap, double);
+      }
       // The longest text: sign, digits, point, exponent. %f has as many
       // integer digits as the largest value, 309 for double and 4933 for
       // long double; the exponents have up to 4 digits; %a's mantissa has
