@@ -3157,10 +3157,12 @@ private:
     return unsat;
   }
 
+  // False when nothing arrives: a loop header no path reaches still gets a
+  // loop() call, which asks for its guard (#1229).
   Term anyGuard(ArrayRef<Arrival> arrivals) {
-    Term g = arrivals[0].guard;
-    for (unsigned i = 1; i < arrivals.size(); ++i)
-      g = t.lor(g, arrivals[i].guard);
+    Term g = t.boolean(false);
+    for (const Arrival &a : arrivals)
+      g = t.lor(g, a.guard);
     return g;
   }
 
