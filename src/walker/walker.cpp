@@ -129,6 +129,10 @@ struct Frame {
   SmallVector<Return, 2> returns;
   // The iteration being walked of each loop being unrolled.
   DenseMap<const Loop *, unsigned> iteration;
+  // Of each loop being unrolled, the guard on which it was entered and the
+  // open claims before its latest iteration; loop() starts again at each
+  // iteration whose body suspends for a call.
+  DenseMap<const Loop *, std::pair<Term, size_t>> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
   DenseMap<const Loop *, std::pair<BasicBlock *, bool>> cutAfterTests;
 };
@@ -2159,9 +2163,23 @@ private:
         recurrentVisit(frame, l, i, it->second);
       if (i == start)
         entryGuard = anyGuard(it->second);
+      if (i == 0)
+        frame.unrolled[l].first = entryGuard;
       if (i > 0) {
         Term reached = anyGuard(it->second);
-        if (unwind && i >= unwind) {
+        // Under incremental BMC, an iteration reached on every path that
+        // reached the loop, each exit test on the way having folded, does
+        // not need a larger bound: unrolling on is exact. When the previous
+        // iteration also left no claim open (no check, no cut inner loop),
+        // there is nothing for the solver to find in it either, so the loop
+        // goes past the bound, up to opts.maxBoundedUnroll, which keeps a
+        // loop that folds forever cut (#1325). A bound the user gave the
+        // loop stays a hard cap, as in ESBMC.
+        auto [entered, claimsBefore] = frame.unrolled.lookup(l);
+        bool folded = incremental && !pragma && set == opts.loopBounds.end() &&
+                      i < opts.maxBoundedUnroll && reached == entered &&
+                      openClaims == claimsBefore;
+        if (unwind && i >= unwind && !folded) {
           if (iterateRest(frame, fi, l, i))
             return;
           if (BasicBlock *body = incremental ? testedBody(l) : nullptr) {
@@ -2243,6 +2261,7 @@ private:
         }
       }
       frame.iteration[l] = i;
+      frame.unrolled[l].second = openClaims;
       region(frame, fi, l);
       if (pendingCall || (stopped && stopped->immediate))
         return;
@@ -5164,6 +5183,8 @@ private:
   void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
              std::string expr, unsigned index, Term violated, ClaimKey key) {
     auto [it, inserted] = claims.try_emplace(key, checks.size());
+    if (!t.isFalse(violated))
+      ++openClaims;
     bool viaReachError = reachError || comment == "reach_error";
     trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
               viaReachError ? "reach_error" : "", {}, false, it->second);
@@ -5947,6 +5968,7 @@ private:
   Trace &trace;
   TargetLibraryInfoImpl tlii;
   bool incremental;
+  size_t openClaims = 0; // claims made whose violation did not fold to false
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
   struct Stopped {

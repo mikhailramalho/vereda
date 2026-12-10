@@ -1,0 +1,97 @@
+# Incremental BMC: loops whose exit tests fold run past the bound (#1325)
+
+Under incremental BMC a loop whose trip count is a constant once the walk
+reaches it, but which SCEV cannot bound, made Vereda raise the bound to that
+count. The library models' loops over string literals are the common case:
+strlen over a 64-character literal needed 65 bounds, snprintf with a
+64-character format and a `%5d` 66, wcschr and wcsrchr in `model_wmem.c` 4.
+Every one of those bounds walked the program again and asked the solver about
+a cut that every path reached.
+
+## The change
+
+In `loop()`, an iteration past the bound is still walked, not cut, when it is
+reached on the guard the loop was entered on and the iteration before it made
+no claim whose violation did not fold to false. The first condition means
+every exit test on the way folded, so the walk is exact and the cut can never
+be avoided by a larger bound. The second means the solver has nothing to find
+in those iterations, so walking on loses no early counterexample: a loop with
+a check, or with an inner loop cut at the bound, keeps the usual schedule and
+a bug in its third iteration is still found at bound 4. The fold stops at the
+largest bound (`maxBoundedUnroll`), so a loop that folds forever, such as
+`while (!g);`, is still cut and gives UNKNOWN as before. A bound given with
+`--unwindset` or a pragma stays a hard cap. Without incremental BMC nothing
+changes.
+
+The entry guard and the open-claim count live in the frame, keyed by loop,
+because `loop()` starts again at each iteration whose body suspends for a
+call. A first version kept the entry guard in a local, which reset at every
+call, and let wcsrchr's loop run to the largest bound.
+
+## Numbers
+
+Bounds checked and wall time (main's binary vs this change, three pinned cores):
+
+| probe | 16 | 64 | 256 |
+|---|---|---|---|
+| snprintf literal + `%5d` | 18 → 1 | 66 → 1 | 258 → 1 |
+| strlen of a literal | 17 → 1 | 65 → 1 | 257 → 1 |
+| two counting loops over `int n = N` | 6 → 1 | 8 → 1 | 10 → 1 |
+| factoring 65521 + strlen | 17 → 1 (0.21 → 0.18 s) | 65 → 1 (0.26 → 0.19 s) | 257 → 1 (0.46 → 0.19 s) |
+
+Verdicts are unchanged. Over the Vereda suite (3,651 runs) no verdict changed.
+The bounds checked dropped from 10,061 to 9,247 and the summed wall time from
+1,832 s to 1,196 s. 228 runs need fewer bounds and 3 need more.
+
+The 3 that need more are `incremental_resume_recursive_prefix`. Its third run
+went from 81 bounds to 201. There, `sum` recurses 200 deep and runs a
+128-iteration loop in each frame. On main that loop was the cut that decided
+the bound, and with its SCEV trip count known the bound doubled (1, 2, 4, ...,
+128). The recursion then needed 129 to 201 one by one. Now the loop folds at
+bound 1 and only the recursion is cut. The recursion bound has no known depth,
+so it rises one step at a time from 1 to 201. Wall time went from 0.16 s to
+0.24 s.
+
+## Tests
+
+New: `incremental_folded_loop` (strlen of a 200-character literal reaches
+the error at bound 1), `incremental_folded_forever` (a loop that folds
+forever still ends UNKNOWN at `--max-k-step`) and
+`incremental_folded_loop_call` (a loop calling a function, with a nondet
+exit, is still cut at each bound).
+
+37 tests used loops of constant trip count to make incremental BMC need
+several bounds: to resume, retire checkpoints, defer unwinding-only solves,
+dump one formula per bound, or reach the k-induction inner-cut paths. Those
+loops now finish at bound 1. 31 of them now take their trip count from a
+nondet `n`: `i < K && i < n`, with `__VERIFIER_assume(n >= K)` after the
+loop. The exit test then depends on the path, the trip count stays K, and the
+`i < K` half keeps the SCEV bound that bound skipping and deferral need.
+`assume(n == K)` does not work: the walker substitutes K for `n`, on main
+too. Neither does `assume(n <= K)` alone, which drops the SCEV bound and
+makes `s += i` loops summarisable. The walk sequence of each rewrite
+(bounds, resumes, summaries) matches main's on the original test. The one
+difference is that the last "Bound k too small" before a loop is fully
+unwound often becomes "Deferring unwinding-only solve until bound k+1", since
+the unwinding claim no longer folds to true.
+
+`incremental_defer_unwind_limit` gives its first loop no SCEV bound
+(`assume(n <= 2)` before, `n == 2` after), so that the deferral it checks is
+not taken for that loop. Five tests keep their constant loop and add a check
+the walker cannot fold, `__VERIFIER_assert(u * u != 2)`, to keep the loop cut:
+
+- `incremental_bmc`, `incremental_bmc_locations` and
+  `incremental_bmc_location_fallback` check the "Bound k too small" line, which a nondet exit turns into a deferral or, without
+  `--no-summarize-array-loops`, a summary.
+- `kinduction_nested_relational_reset_false`'s loops already run on a nondet
+  `n`. Its inner loop's first exit test is the outer loop's, so the first
+  iteration folds.
+- `cex_heap_pointer_resume` needs its callee's loop cut. With a nondet exit
+  there, the counterexample loses the `copy = holder;` steps after the loop,
+  on main too.
+
+Follow-up issues: the recursion bound rises one step at a time when no loop
+decides the bound (incremental_resume_recursive_prefix, 81 → 201 bounds);
+after an incremental resume, the counterexample drops the assignments after
+a callee loop whose exit depends on a nondet value (`copy = holder;` in
+cex_heap_pointer_resume, on main too). Neither is filed yet.
