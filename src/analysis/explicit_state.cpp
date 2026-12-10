@@ -2,11 +2,13 @@
 // loops.
 #include "analysis/explicit_state.h"
 #include "ir/callee.h"
+#include "ir/load.h"
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <algorithm>
 #include <map>
 #include <set>
 #include <vector>
@@ -23,10 +25,10 @@ struct Result {
   ConstantInt *value = nullptr;
 };
 
-// nullptr denotes the single abstract input class outside all the literal
-// constants compared in the module. It is usable only in equality tests
-// and switches against those literals. Every member of that class therefore
-// follows the same path. It must leave the program before the next loop header.
+// nullptr denotes an abstract input class, whose members agree on every
+// comparison with a literal in the module. Relational classes carry a separate
+// representative used only for those comparisons. Abstract values cannot be
+// stored, computed on or retained at the next loop header.
 class Search {
   Function &entry;
   BasicBlock *header;
@@ -34,7 +36,11 @@ class Search {
   Values globals, prefix;
   std::vector<GlobalVariable *> objects;
   std::vector<PHINode *> phis;
-  std::vector<ConstantInt *> alphabet;
+  struct Letter { ConstantInt *value, *representative; };
+  std::vector<Letter> alphabet;
+  ConstantInt *representative = nullptr;
+  std::optional<bool> signedOrder;
+  bool relational;
   std::set<Function *> active;
   ConstantInt *choice = nullptr;
   unsigned reads = 0;
@@ -148,6 +154,8 @@ class Search {
             throw NotConcrete{};
           globals[g] = concrete(s->getValueOperand(), values);
         } else if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
+          if (signedOrder && cmp->hasPoisonGeneratingFlags())
+            throw NotConcrete{};
           auto *a = get(cmp->getOperand(0), values);
           auto *b = get(cmp->getOperand(1), values);
           bool answer;
@@ -156,10 +164,18 @@ class Search {
             // partitioning the input domain, so it cannot refine this class.
             Value *literal = cmp->getOperand(!a ? 1 : 0);
             if ((!a && !b) || !isa<ConstantInt>(literal) ||
-                (cmp->getPredicate() != ICmpInst::ICMP_EQ &&
+                (!signedOrder && cmp->getPredicate() != ICmpInst::ICMP_EQ &&
                  cmp->getPredicate() != ICmpInst::ICMP_NE))
               throw NotConcrete{};
-            answer = cmp->getPredicate() == ICmpInst::ICMP_NE;
+            if (signedOrder) {
+              if (literal->getType() != representative->getType())
+                throw NotConcrete{};
+              answer = ICmpInst::compare((a ? a : representative)->getValue(),
+                                         (b ? b : representative)->getValue(),
+                                         cmp->getPredicate());
+            } else {
+              answer = cmp->getPredicate() == ICmpInst::ICMP_NE;
+            }
           } else {
             answer = ICmpInst::compare(a->getValue(), b->getValue(),
                                        cmp->getPredicate());
@@ -216,6 +232,26 @@ class Search {
           if (!callee)
             throw NotConcrete{};
           auto name = callee->getName();
+          if (signedOrder) {
+            bool nondet = call == input;
+            bool unary = name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
+                         name == "exit" || name == "_Exit";
+            bool zero = name == "reach_error" || name == "__VERIFIER_error" ||
+                        name == "abort";
+            if (call->hasOperandBundles() || (!nondet && !unary && !zero) || !callee->isDeclaration() ||
+                call->getCalledFunction() != callee || callee->isVarArg() ||
+                call->getCallingConv() != CallingConv::C ||
+                callee->getCallingConv() != CallingConv::C ||
+                call->getFunctionType() != callee->getFunctionType() ||
+                call->arg_size() != (unary ? 1u : 0u) ||
+                (!nondet && !call->getType()->isVoidTy()) ||
+                (unary && !call->getArgOperand(0)->getType()->isIntegerTy(32)) ||
+                ((nondet || name == "__VERIFIER_assume" || name == "__VERIFIER_assert") &&
+                 call->doesNotReturn()))
+              throw NotConcrete{};
+            if (name == "exit" || name == "_Exit")
+              concrete(call->getArgOperand(0), values);
+          }
           if (call == input) {
             if (!started || ++reads != 1)
               throw NotConcrete{};
@@ -268,7 +304,8 @@ class Search {
   }
 
 public:
-  Search(Function &fn, BasicBlock *h) : entry(fn), header(h) {}
+  Search(Function &fn, BasicBlock *h, bool relational)
+      : entry(fn), header(h), relational(relational) {}
   std::optional<size_t> prove(Loop &loop) {
     for (auto &bb : entry)
       for (auto &i : bb)
@@ -297,10 +334,54 @@ public:
               if (c.getCaseValue()->getType() == input->getType())
                 literals.insert(c.getCaseValue());
         }
-    alphabet.assign(literals.begin(), literals.end());
-    // The complement may be empty (e.g. a boolean input). Exploring it
-    // anyway is conservative: inability to eliminate it only declines proof.
-    alphabet.push_back(nullptr);
+    if (relational)
+      for (auto &fn : *entry.getParent())
+        for (auto &bb : fn)
+          for (auto &i : bb)
+            if (auto *cmp = dyn_cast<ICmpInst>(&i);
+                cmp && cmp->getOperand(0)->getType() == input->getType() &&
+                !cmp->isEquality()) {
+              bool sign = cmp->isSigned();
+              if (signedOrder && *signedOrder != sign)
+                return std::nullopt;
+              signedOrder = sign;
+            }
+    if (relational && !signedOrder)
+      return std::nullopt;
+    if (!signedOrder) {
+      for (auto *c : literals)
+        alphabet.push_back({c, c});
+      alphabet.push_back({nullptr, nullptr});
+    } else {
+      auto &m = *entry.getParent();
+      if (!m.getModuleInlineAsm().empty() ||
+          llvm::any_of(m.global_values(), ir::runsAtLoad))
+        return std::nullopt;
+      std::vector<ConstantInt *> sorted(literals.begin(), literals.end());
+      std::sort(sorted.begin(), sorted.end(), [&](ConstantInt *a, ConstantInt *b) {
+        return *signedOrder ? a->getValue().slt(b->getValue())
+                            : a->getValue().ult(b->getValue());
+      });
+      unsigned width = input->getType()->getIntegerBitWidth();
+      APInt low = *signedOrder ? APInt::getSignedMinValue(width) : APInt::getMinValue(width);
+      APInt high = *signedOrder ? APInt::getSignedMaxValue(width) : APInt::getMaxValue(width);
+      auto less = [&](const APInt &a, const APInt &b) {
+        return *signedOrder ? a.slt(b) : a.ult(b);
+      };
+      bool remaining = true;
+      for (auto *c : sorted) {
+        if (less(low, c->getValue()))
+          alphabet.push_back({nullptr, ConstantInt::get(c->getContext(), low)});
+        alphabet.push_back({c, c});
+        if (c->getValue() == high) {
+          remaining = false;
+          break;
+        }
+        low = c->getValue() + 1;
+      }
+      if (remaining)
+        alphabet.push_back({nullptr, ConstantInt::get(input->getContext(), low)});
+    }
     for (auto &g : entry.getParent()->globals()) {
       if (auto *c = dyn_cast_or_null<ConstantInt>(
               g.hasInitializer() ? g.getInitializer() : nullptr)) {
@@ -322,8 +403,9 @@ public:
     for (size_t n = 0; n < pending.size(); ++n) {
       // Copy: discovering a successor may reallocate pending.
       State state = pending[n];
-      for (auto *letter : alphabet) {
-        choice = letter;
+      for (auto letter : alphabet) {
+        choice = letter.value;
+        representative = letter.representative;
         reads = 0;
         Values values = prefix;
         size_t k = 0;
@@ -348,10 +430,13 @@ std::optional<size_t> explicitStates(Function &entry) {
       !(*loops.begin())->getSubLoops().empty() || !entry.arg_empty())
     return std::nullopt;
   auto *loop = *loops.begin();
-  try {
-    return Search(entry, loop->getHeader()).prove(*loop);
-  } catch (const NotConcrete &) {
-    return std::nullopt;
+  for (bool relational : {false, true}) {
+    try {
+      if (auto result = Search(entry, loop->getHeader(), relational).prove(*loop))
+        return result;
+    } catch (const NotConcrete &) {
+    }
   }
+  return std::nullopt;
 }
 } // namespace vereda::analysis
