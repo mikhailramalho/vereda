@@ -1802,7 +1802,19 @@ private:
       Loop *local = info(f).li.getLoopFor(i.getParent());
       unsigned depth = body + (local ? local->getLoopDepth() : 0);
       bool inside = depth != 0;
-      if (inside && isa<AllocaInst>(i))
+      // A static local of a function called from the loop is made after the
+      // arbitrary header state and dies at the return. When neither its
+      // address nor its provenance leaves the call (no store of it, no
+      // return, no capturing call, no integer cast), no later header state
+      // can name it, so that state needs no object for it. Dynamic allocas,
+      // those of the loop's own function and captured ones remain refused.
+      auto privateLocal = [&](const Value *v) {
+        auto *a = dyn_cast<AllocaInst>(v);
+        return a && body && a->isStaticAlloca() &&
+               !capturesAnything(
+                   PointerMayBeCaptured(a, CaptureComponents::All, capturesAnything).WithRet);
+      };
+      if (inside && isa<AllocaInst>(i) && !privateLocal(&i))
         throw Unsupported("k-induction with allocation in the loop or its calls");
       auto *c = dyn_cast<CallBase>(&i);
       if (!c)
@@ -1817,6 +1829,9 @@ private:
         throw Unsupported("k-induction with an indirect call");
       StringRef n = callee->getName();
       if (inside) {
+        // Its markers change the life of that private object only.
+        if (isa<LifetimeIntrinsic>(c) && privateLocal(c->getArgOperand(0)))
+          continue;
         if (n.starts_with("llvm.lifetime") || n.starts_with("llvm.stacksave") ||
             n.starts_with("llvm.stackrestore"))
           throw Unsupported("k-induction with a lifetime-changing intrinsic");
@@ -1838,6 +1853,8 @@ private:
            n == "__vereda_check_divisor" || n == "__vereda_check_count_zero" ||
            n == "__vereda_check_memory_extent" || n == "__vereda_check_float_cast_overflow" ||
            n == "__vereda_check_free"))
+        continue;
+      if (n == "__vereda_uninitialised") // a no-op to the walk
         continue;
       if ((n == "reach_error" && opts.property == Property::UnreachCall) ||
           (callee->isDeclaration() &&
