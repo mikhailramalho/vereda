@@ -44,8 +44,10 @@ class Search {
   ConstantInt *get(Value *v, const Values &values) {
     if (auto *c = dyn_cast<ConstantInt>(v))
       return c;
+    // A value computed before the loop is read from the stem's frame, which
+    // no iteration copies; the loop cannot define it again.
     auto it = values.find(v);
-    if (it == values.end())
+    if (it == values.end() && (it = prefix.find(v)) == prefix.end())
       throw NotConcrete{};
     return it->second;
   }
@@ -325,7 +327,7 @@ public:
       for (auto *letter : alphabet) {
         choice = letter;
         reads = 0;
-        Values values = prefix;
+        Values values;
         size_t k = 0;
         for (auto *g : objects)
           globals[g] = state[k++];

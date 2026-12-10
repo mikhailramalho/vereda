@@ -524,6 +524,14 @@ camada::SMTExprRef Terms::build(const Node &n) {
     }
     auto result = s.mkApply(function, {a, b});
     divisions.push_back({n.op, a, b, result});
+    if (n.op == Op::UDiv)
+      if (const APInt *divisor = constant(n.b); divisor && !divisor->isZero()) {
+        // The quotient bound prevents its product with the divisor wrapping.
+        // A true unsigned quotient's product never exceeds its dividend.
+        auto maximum = solverTerm(bv(APInt::getMaxValue(n.a.width()).udiv(*divisor)));
+        addConstraint(fromSolver(s.mkBVUle(result, maximum)));
+        addConstraint(fromSolver(s.mkBVUle(s.mkBVMul(result, b), a)));
+      }
     return result;
   }
   switch (n.op) {
@@ -3253,9 +3261,10 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
   return r;
 }
 
-Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth) {
+Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth, bool keep) {
   llvm::DenseMap<const void *, Ref> memo;
-  clearScratch(); // known stays as it is through the walk
+  if (!keep)
+    clearScratch(); // known stays as it is through the walk
   bool outer = inAssuming;
   inAssuming = true;
   Ref r = assumed(e, known, memo, budget, truth);

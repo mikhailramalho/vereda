@@ -8,7 +8,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest.mock import patch
@@ -400,6 +402,152 @@ class Configurations(unittest.TestCase):
         self.test.write_text(self.test.read_text() + "// RUN: --unwind 3\n")
         command("cmake", "--build", str(build))
         self.assertIn("suite/sample@run3", registered())
+
+
+class WorkflowBaseline(unittest.TestCase):
+    """Run the workflow's actual cache-selection shell against a local history."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.base = self.root / "base"
+        self.base.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.main = self.commit("code.c", "int main(void) {}\n")
+        tools = self.root / "head/build"
+        tools.mkdir(parents=True)
+        for name in ("clang-path.txt", "rustc-path.txt"):
+            (tools / name).write_text("unused\n")
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        self.env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+                    "GITHUB_REPOSITORY": "test/repo", "GITHUB_OUTPUT": str(self.root / "output"),
+                    "CACHED_COMMIT": self.main, "TOOL_ARCHIVE": str(self.root / "artifact.tar")}
+        (self.root / "output").touch()
+        stub = bindir / "gh"
+        stub.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+            import json, os, shutil, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            with open("gh-calls.jsonl", "a") as log:
+                log.write(json.dumps(args) + "\\n")
+            if args[:2] == ["run", "list"]:
+                if args[args.index("--commit") + 1] == os.environ["CACHED_COMMIT"]:
+                    print("17")
+            elif args[:2] == ["run", "download"]:
+                name = args[args.index("-n") + 1]
+                if name == os.environ.get("MISSING_ARTIFACT"):
+                    sys.exit(1)
+                dest = Path(args[args.index("-D") + 1])
+                dest.mkdir(parents=True, exist_ok=True)
+                if name == "vereda":
+                    shutil.copyfile(os.environ["TOOL_ARCHIVE"], dest / "vereda.tar")
+                else:
+                    (dest / "sample.json").write_text("{}")
+            elif args[:2] != ["run", "watch"]:
+                sys.exit("unexpected gh command")
+            '''))
+        stub.chmod(0o755)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.base), *args],
+                                       text=True, stderr=subprocess.DEVNULL).strip()
+
+    def commit(self, name, contents):
+        (self.base / name).write_text(contents)
+        self.git("add", name)
+        self.git("commit", "-qm", name)
+        return self.git("rev-parse", "HEAD")
+
+    def merge(self, name):
+        self.git("checkout", "-qb", "feature")
+        self.commit(name, "new content\n")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "--no-ff", "-qm", "Merge feature", "feature")
+        return self.git("rev-parse", "HEAD")
+
+    def select(self):
+        binary = self.root / "vereda"
+        binary.write_text(self.env["CACHED_COMMIT"])
+        with tarfile.open(self.root / "artifact.tar", "w") as archive:
+            archive.add(binary, arcname="tool/vereda")
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml"
+        lines = workflow.read_text().splitlines()
+        start = lines.index("      - name: Get the base's numbers from main")
+        start = lines.index("        run: |", start) + 1
+        end = start
+        while end < len(lines) and (not lines[end] or lines[end].startswith("          ")):
+            end += 1
+        result = subprocess.run(["bash", "-e", "-c", textwrap.dedent("\n".join(lines[start:end]))],
+                                cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        output = (self.root / "output").read_text()
+        if "tool=true" in output:
+            self.assertEqual((self.base / "build/vereda").read_text(), self.env["CACHED_COMMIT"])
+            changed = self.git("diff", "--no-renames", "--name-only", self.env["CACHED_COMMIT"], "HEAD")
+            self.assertTrue(all(p.startswith("docs/") or p.endswith(".md")
+                                for p in changed.splitlines()), changed)
+        return output
+
+    def test_exact_main_run_is_reused(self):
+        self.assertEqual(self.select(), "found=true\ntool=true\n")
+
+    def test_linear_docs_commit_reuses_main(self):
+        self.commit("README.md", "documentation\n")
+        self.assertEqual(self.select(), "found=true\ntool=true\n")
+
+    def test_code_commit_without_run_falls_back(self):
+        self.commit("new-test.c", "int new_test;\n")
+        self.assertEqual(self.select(), "")
+
+    def test_code_renamed_to_documentation_is_not_skipped(self):
+        self.git("mv", "code.c", "README.md")
+        self.git("commit", "-qm", "Move code")
+        self.assertEqual(self.select(), "")
+
+    def test_code_merge_without_run_falls_back(self):
+        merge = self.merge("new-test.c")
+        # This is the issue: diff-tree hid the feature and its tests.
+        self.assertEqual(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", merge), "")
+        self.assertEqual(self.select(), "")
+        self.assertFalse((self.root / "base-stats").exists())
+        self.assertFalse((self.base / "build/vereda").exists())
+
+    def test_docs_merge_reuses_identical_code(self):
+        self.merge("README.md")
+        self.assertEqual(self.select(), "found=true\ntool=true\n")
+
+    def test_code_merge_with_exact_run_is_reused(self):
+        self.env["CACHED_COMMIT"] = self.merge("new-test.c")
+        self.assertEqual(self.select(), "found=true\ntool=true\n")
+
+    def test_shallow_parent_falls_back(self):
+        head = self.commit("README.md", "documentation\n")
+        (self.base / ".git/shallow").write_text(head + "\n")
+        self.assertEqual(self.select(), "")
+
+    def test_failed_diff_falls_back(self):
+        self.commit("README.md", "documentation\n")
+        real_git = shutil.which("git")
+        stub = self.root / "bin/git"
+        stub.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                        "if 'diff' in sys.argv:\n    sys.exit(1)\n"
+                        f"os.execv({real_git!r}, [{real_git!r}] + sys.argv[1:])\n")
+        stub.chmod(0o755)
+        self.assertEqual(self.select(), "")
+
+    def test_missing_stats_falls_back(self):
+        self.env["MISSING_ARTIFACT"] = "regress-stats"
+        self.assertEqual(self.select(), "")
+        self.assertFalse((self.root / "base-stats").exists())
+
+    def test_missing_binary_keeps_matching_stats_and_builds_base(self):
+        self.env["MISSING_ARTIFACT"] = "vereda"
+        self.assertEqual(self.select(), "found=true\n")
+        self.assertFalse((self.base / "build/vereda").exists())
 
 
 if __name__ == "__main__":
