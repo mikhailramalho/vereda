@@ -299,7 +299,8 @@ private:
   // op cast to dst; a conversion that rounds rounds in mode.
   Term castTo(unsigned opcode, const llvm::Value *op, llvm::Type *dst,
               std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
-  Term gep(const llvm::GEPOperator &g);
+  // g's address; from base, when given, in place of its pointer operand's value.
+  Term gep(const llvm::GEPOperator &g, Term base = {});
   camada::SMTSortRef fpSort(llvm::Type *ty);
   camada::SMTSortRef fpSort(llvm::Type *ty, camada::FPEncoding encoding);
   // v as a float of the theory or encoding, for camada's operations on floats.
@@ -385,6 +386,10 @@ private:
     llvm::DenseMap<const llvm::Value *, llvm::SmallVector<Term, 2>> undef;
   };
   ConstEval *constEval = nullptr;
+  // The address of each constant getelementptr with constant indices, and the
+  // value of its pointer operand it was made from: the same term at every use
+  // while that value is the same (an undef operand's never is).
+  llvm::DenseMap<const llvm::Value *, std::pair<Term, Term>> constantGeps;
   std::vector<std::pair<const llvm::Value *, Term>> undoLog;
   std::vector<std::pair<const llvm::Value *, Term>> suffixLog;
   llvm::DenseMap<const llvm::Value *, Term> checkpointSaved;
