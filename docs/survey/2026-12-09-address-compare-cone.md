@@ -74,7 +74,6 @@ needs one query per load and block with a store, or one walk up the dominator
 tree per load. It was left alone here because other work is touching that
 part of the file.
 
-Follow-up issues: `writtenBeforeRead` makes loads times stores dominance
-queries per scalar local, quadratic on a local assigned and read N times in
-one function (29% of the run on the `cmps` probe at N = 8000 after this
-change); not filed yet.
+Follow-up issues: #1245 (its second item: `writtenBeforeRead` makes loads times
+stores dominance queries per scalar local, 29% of the run on the `cmps` probe
+at N = 8000 after this change).
