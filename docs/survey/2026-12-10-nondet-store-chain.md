@@ -30,4 +30,8 @@ valid-memcleanup). The many-globals shape (`intervals`) is linear too without
 tracked. The 34 s figure was most likely measured on another binary or probe
 that no longer exists, so there is nothing to change.
 
+The #1246 scripts also ran the binary directly on the `.ll` that `--keep-ir` kept
+(`intervals1_16000.c.ll`, 13.9 MB); that route is linear too: 0.57 s at 4,000 and
+2.05 s at 16,000, with or without `--k-induction --explicit-state-search=false`.
+
 Follow-up issues: none.
