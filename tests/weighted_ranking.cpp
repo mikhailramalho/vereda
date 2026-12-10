@@ -113,7 +113,7 @@ body:
   assert(loops.getTopLevelLoops().size() == 1);
   walker::Options options;
   return walker::ranking(*loops.getTopLevelLoops().front(), options, encoder, memory,
-      [&](encode::Term query) {
+      [&](encode::Term query, llvm::ArrayRef<encode::Term>, std::vector<APInt> &) {
         if (queries) ++*queries;
         return solver.checkSatAssuming({terms.solverTerm(query)}) == camada::CheckResult::UNSAT;
       });
