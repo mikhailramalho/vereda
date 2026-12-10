@@ -1272,11 +1272,16 @@ static void checkNonnullArguments(Module &m, bool enabled) {
 static void stripConstantUBAssumptions(Module &m) {
   SmallVector<std::pair<Constant *, bool>, 32> work;
   SmallPtrSet<Constant *, 32> seen;
-  SmallVector<ConstantExpr *, 16> expressions;
+  // Globals and constants without operands (integers, nulls, data arrays)
+  // hold no expression: a table of a million entries would otherwise put
+  // each field of each entry on the list, on every call.
+  auto add = [&](Value *v) {
+    if (auto *c = dyn_cast_or_null<Constant>(v); c && !isa<GlobalValue>(c) && c->getNumOperands())
+      work.emplace_back(c, false);
+  };
   auto addOperands = [&](User &u) {
     for (Value *v : u.operand_values())
-      if (auto *c = dyn_cast_or_null<Constant>(v))
-        work.emplace_back(c, false);
+      add(v);
   };
   for (GlobalValue &g : m.global_values())
     addOperands(g);
@@ -1285,50 +1290,54 @@ static void stripConstantUBAssumptions(Module &m) {
       addOperands(i);
       for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange())) {
         for (Value *v : d.location_ops())
-          if (auto *c = dyn_cast_or_null<Constant>(v))
-            work.emplace_back(c, false);
+          add(v);
         if (d.isDbgAssign())
-          if (auto *c = dyn_cast_or_null<Constant>(d.getAddress()))
-            work.emplace_back(c, false);
+          add(d.getAddress());
       }
     }
+  // Only the constants that change, each after its operands: an initialiser
+  // none of whose expressions carries a promise is neither rebuilt nor
+  // recorded.
+  DenseMap<Constant *, Constant *> clean;
+  auto remap = [&](Constant *c) { return clean.lookup_or(c, c); };
   while (!work.empty()) {
     auto [c, ready] = work.pop_back_val();
-    if (ready) {
-      if (auto *e = dyn_cast<ConstantExpr>(c))
-        expressions.push_back(e);
+    if (!ready) {
+      if (seen.insert(c).second) {
+        work.emplace_back(c, true);
+        addOperands(*c);
+      }
       continue;
     }
-    if (isa<GlobalValue>(c) || !seen.insert(c).second)
-      continue;
-    work.emplace_back(c, true);
-    addOperands(*c);
-  }
-  ValueToValueMapTy clean;
-  auto remap = [&](Constant *c) -> Constant * {
-    if (isa<GlobalValue>(c) || !c->getNumOperands())
-      return c;
-    auto it = clean.find(c);
-    return it != clean.end() ? cast<Constant>(it->second) : MapValue(c, clean);
-  };
-  bool changed = false;
-  for (ConstantExpr *c : expressions) {
-    SmallVector<Constant *, 8> operands;
-    for (Value *op : c->operand_values())
-      operands.push_back(remap(cast<Constant>(op)));
     Constant *value;
-    if (auto *gep = dyn_cast<GEPOperator>(c))
-      value = ConstantExpr::getGetElementPtr(gep->getSourceElementType(), operands[0],
-                                            ArrayRef(operands).drop_front(),
-                                            GEPNoWrapFlags::none());
-    else if (Instruction::isBinaryOp(c->getOpcode()))
-      value = ConstantExpr::get(c->getOpcode(), operands[0], operands[1], /*Flags=*/0);
-    else
-      value = c->getWithOperands(operands);
-    clean[c] = value;
-    changed |= value != c;
+    if (auto *e = dyn_cast<ConstantExpr>(c)) {
+      SmallVector<Constant *, 8> operands;
+      for (Value *op : e->operand_values())
+        operands.push_back(remap(cast<Constant>(op)));
+      if (auto *gep = dyn_cast<GEPOperator>(e))
+        value = ConstantExpr::getGetElementPtr(gep->getSourceElementType(), operands[0],
+                                              ArrayRef(operands).drop_front(),
+                                              GEPNoWrapFlags::none());
+      else if (Instruction::isBinaryOp(e->getOpcode()))
+        value = ConstantExpr::get(e->getOpcode(), operands[0], operands[1], /*Flags=*/0);
+      else
+        value = e->getWithOperands(operands);
+    } else {
+      if (none_of(c->operand_values(), [&](Value *op) {
+            auto *o = dyn_cast<Constant>(op);
+            return o && clean.contains(o);
+          }))
+        continue;
+      ValueToValueMapTy operands; // all given, so that MapValue rebuilds c alone
+      for (Value *op : c->operand_values())
+        if (auto *o = dyn_cast<Constant>(op))
+          operands[o] = remap(o);
+      value = MapValue(c, operands);
+    }
+    if (value != c)
+      clean[c] = value;
   }
-  if (!changed)
+  if (clean.empty())
     return;
   auto remapOperands = [&](User &u) {
     for (Use &op : u.operands())
