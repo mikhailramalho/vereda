@@ -109,10 +109,8 @@ searches the bytes (64 ms, measured under load). The second read, in `physical_l
 is only for `.i` inputs and its cost is the linemarker regex (271 ms on 19 MB), which
 is needed.
 
-Follow-up issues: InstCombine's dominating-condition queries are quadratic in the
-number of branches on one value (62% of loading at 8,000 guarded call sites; a
-candidate for no upstream report without the user's OK). The two version runs of
-`vereda.py` cost 21 ms per run and need a design decision (see above). `modelled()`
-opens the models file a second time in its own context on every run; sharing one lazy
-module with `linkModels` would save about a millisecond. The binary's start-up (7 ms
-of static initialisers) is paid twice per run.
+Follow-up issues: #1321 (InstCombine's dominating-condition queries are
+quadratic in the number of branches on one value, 62% of loading at 8,000
+guarded call sites), #1322 (the two version runs of `vereda.py`, 21 ms per run
+and a design decision; `modelled()` reading the models file a second time; 7 ms
+of static initialisers paid twice per run).
