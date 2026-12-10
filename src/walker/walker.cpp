@@ -4388,9 +4388,9 @@ private:
   }
 
   // The same locale state serves bodyless and buffered output models.
-  Term cLocale(const Module &m, memory::State &st) {
+  Term cLocale(const Module &m, memory::State &st, StringRef category = "__vereda_c_ctype") {
     Term known = t.boolean(!localeUnknown);
-    if (const GlobalVariable *g = m.getNamedGlobal("__vereda_c_ctype"))
+    if (const GlobalVariable *g = m.getNamedGlobal(category))
       known = t.land(known, t.lnot(t.eq(mem.load(st, mem.global(g), g->getValueType()),
                                       t.bv(0, 32))));
     return known;
@@ -4470,11 +4470,13 @@ private:
   // constant precision, a precision that is not a constant, a type the
   // conversion does not take. %p is implementation-defined (C17 7.21.6.1p8):
   // glibc, which the models follow, writes (nil) or 0x and the hex digits,
-  // after a sign for the + and space flags. The decimal point counts as
-  // MB_LEN_MAX bytes (16), as the locale chooses it.
+  // after a sign for the + and space flags. The decimal point is one byte
+  // in the C locale and counts as MB_LEN_MAX bytes (16) in any other. With
+  // scan set, a string that is not a constant ends at the latest at the
+  // first byte of its object known to be zero in st.
   std::optional<std::pair<uint64_t, uint64_t>>
   conversionLength(char conv, StringRef l, Value *a, Term precision, bool alternate, bool sign,
-                   uint64_t ptr) {
+                   uint64_t ptr, bool cNumeric, bool scan, memory::State &st) {
     using Range = std::pair<uint64_t, uint64_t>;
     const APInt *v = precision ? t.constant(precision) : nullptr;
     if (precision && (!v || v->getBitWidth() != 32))
@@ -4492,7 +4494,26 @@ private:
         uint64_t n = std::min<uint64_t>(s.size(), prec.value_or(UINT64_MAX));
         return Range(n, n);
       }
-      return prec ? std::optional(Range(0, *prec)) : std::nullopt;
+      if (prec || !scan)
+        return prec ? std::optional(Range(0, *prec)) : std::nullopt;
+      // Only for a pointer into a live object, as strlenFunction requires:
+      // the bytes of any other say nothing about what printf reads.
+      Term q = enc.value(a);
+      const APInt *obj = t.constant(mem.object(q));
+      const APInt *size = t.constant(mem.size(mem.object(q)));
+      const APInt *off = t.constant(mem.offset(q));
+      std::vector<uint64_t> locals;
+      if (!obj || obj->isZero() || !size || !off || off->uge(*size) ||
+          (*size - *off).ugt(memory::Memory::MaxBytes) ||
+          !t.isFalse(enc.assuming(mem.freed(st, q))) || !t.isFalse(enc.assuming(mem.garbage(q))) ||
+          !t.isFalse(enc.assuming(mem.expired(st, q, locals))))
+        return std::nullopt;
+      Type *i8 = Type::getInt8Ty(a->getContext());
+      for (uint64_t i = 0, e = (*size - *off).getZExtValue(); i < e; ++i)
+        if (t.isTrue(t.eq(enc.assuming(mem.load(st, mem.advance(q, t.bv(i, mem.pointerBits())), i8)),
+                          t.bv(0, 8))))
+          return Range(0, i);
+      return std::nullopt;
     }
     if ((conv == 'c' && l == "l") || conv == 'C')
       return Range(0, 16);
@@ -4506,7 +4527,8 @@ private:
     // (five digits for long double), each with the point and the precision.
     bool hex = conv == 'a' || conv == 'A';
     uint64_t p = prec.value_or(!hex ? 6 : ty->isDoubleTy() ? 13 : ty->isX86_FP80Ty() ? 15 : 28);
-    uint64_t point = p || alternate ? 16 : 0, exponent = extended ? 6 : 5;
+    uint64_t radix = cNumeric ? 1 : 16;
+    uint64_t point = p || alternate ? radix : 0, exponent = extended ? 6 : 5;
     switch (conv) {
     case 'f':
     case 'F':
@@ -4516,7 +4538,7 @@ private:
       return Range(1, 2 + point + p + exponent);
     case 'g':
     case 'G':
-      return Range(1, 1 + std::max<uint64_t>(p, 1) + 16 + exponent);
+      return Range(1, 1 + std::max<uint64_t>(p, 1) + radix + exponent);
     default:
       return Range(1, 4 + point + p + 1 + exponent);
     }
@@ -4548,6 +4570,9 @@ private:
     constexpr uint64_t limit = uint64_t(INT_MAX) + 1;
     Term boundedCount;
     bool boundedOutput = false;
+    // The numeric locale chooses the decimal point and the separators of
+    // the grouping flag; the C locale has a one-byte point and no separator.
+    bool cNumeric = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_numeric"));
     auto length = [&](uint64_t lo, std::optional<uint64_t> hi) {
       lower = std::min(limit, lower + lo);
       upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
@@ -4620,7 +4645,7 @@ private:
           length(n, n);
         } else if (libc && StringRef("diuoxX").contains(f[i]) && a->getType()->isIntegerTy() &&
                    (ptr == 4 || ptr == 8) &&
-                   !grouped && fieldWidth &&
+                   (!grouped || cNumeric) && fieldWidth &&
                    (l.empty() || l == "hh" || l == "h" || l == "l" || l == "ll" ||
                     l == "q" || l == "j" || l == "z" || l == "t")) {
           const APInt *v = precision ? t.constant(precision) : nullptr;
@@ -4641,8 +4666,9 @@ private:
                    std::max(*fieldWidth, std::max(digits, prec) + prefix));
             boundedOutput = true;
           }
-        } else if (auto n = libc && !grouped && fieldWidth
-                                ? conversionLength(f[i], l, a, precision, alternate, sign, ptr)
+        } else if (auto n = libc && (!grouped || cNumeric) && fieldWidth
+                                ? conversionLength(f[i], l, a, precision, alternate, sign, ptr,
+                                                   cNumeric, f.substr(i).contains('%'), input)
                                 : std::nullopt) {
           length(std::max(n->first, *fieldWidth), std::max(n->second, *fieldWidth));
           boundedOutput = true;
