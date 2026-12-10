@@ -83,15 +83,14 @@ the models have always had: `%+p` and `% p` print a sign in glibc and none
 in the model, and glibc's `tolower` and `toupper` map -128..-2 to the
 unsigned byte where the model returns the argument.
 
-Follow-up issues: a loop whose count is concrete at walk time (the format
-loop of printf, one step per character of the format, 51 bounds for a
-50-character literal; its padding loops, `width` steps; any constant loop
-under a symbolic guard) still needs the bound raised to its count, one
-bound at a time when SCEV has no constant maximum, and the walker could end
-such a loop by folding without charging the bound. strlen, strcpy and the
-other single loops of `models/string.c` raise the bound to the string's
-length the same way. The division chain of a 64-bit decimal conversion is
-the solver's cost once the loop is gone (`"%ld:%5d:%x"` of nondet values
-three times in a loop, with the lengths asserted, does not finish in 200 s
-before or after). `%+p` and `% p` lack glibc's sign. `tolower` and `toupper`
-differ from glibc on -128..-2.
+Later: the qsort buffer was first declared before the length test, so
+`qsort(p, 0, SIZE_MAX, cmp)`, a valid call, failed Vereda's VLA size check;
+qsort now returns first when fewer than two elements exist
+(`qsort_short_huge_size.c`). The memcpy forms report no overlap: Vereda copies
+overlapping ranges as memmove does.
+
+Follow-up issues: #1325 (loops whose count is concrete during the walk still
+raise the bound one step at a time: printf's format and padding loops, strlen,
+strcpy and the other single loops of `models/string.c`), #1326 (the 64-bit
+decimal division chain is the solver's cost once the loop is gone), #1327 (`%+p`
+and `% p` print no sign; `tolower`/`toupper` of -128..-2).
