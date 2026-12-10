@@ -264,6 +264,25 @@ static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
   return ExitCounter{phi, start->getAPInt(), step->getAPInt()};
 }
 
+std::optional<APInt> constantStep(PHINode &phi, Loop &loop) {
+  std::optional<APInt> step;
+  for (unsigned n = 0; n < phi.getNumIncomingValues(); ++n) {
+    if (!loop.contains(phi.getIncomingBlock(n)))
+      continue;
+    SmallPtrSet<Value *, 16> active;
+    SmallVector<APInt, 4> deltas;
+    if (!offsets(phi.getIncomingValue(n), phi, loop,
+                 APInt(phi.getType()->getIntegerBitWidth(), 0), active, deltas))
+      return std::nullopt;
+    for (const APInt &delta : deltas) {
+      if (step && *step != delta)
+        return std::nullopt;
+      step = delta;
+    }
+  }
+  return step;
+}
+
 // Remainders are checked claims, including for unsigned updates that can wrap.
 // Signed source values use the same integer IR types. Their unsigned view can
 // lose a congruence at zero or on wrapping; the preservation check must reject
