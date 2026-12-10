@@ -239,7 +239,7 @@ class Search {
           if (!callee)
             throw NotConcrete{};
           auto name = callee->getName();
-          if (failureSearch) {
+          if (signedOrder || failureSearch) {
             bool nondet = call == input;
             bool unary = name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
                          name == "exit" || name == "_Exit";
