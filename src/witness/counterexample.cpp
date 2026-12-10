@@ -150,9 +150,23 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   StringMap<uint64_t> lengths;
   SmallString<128> keyBuf;
   std::string textBuf;
+  bool abstractSuffix = false;
   for (const walker::Step &step : trace) {
+    if (step.kind == walker::Step::ScalarSummary) {
+      const APInt *entered = model.value(step.guard);
+      if (!abstractSuffix && (!entered || !entered->isZero())) {
+        abstractSuffix = true;
+        os << "\n[ABSTRACT SUMMARY]\n  ";
+        writeLoc(trace.loc(step));
+        os << "\n  This scalar loop was not replayed; later variable states and "
+              "assumptions are omitted.\n";
+      }
+      continue;
+    }
     if (step.kind == walker::Step::Call || step.kind == walker::Step::Branch ||
         (step.kind == walker::Step::Check && step.check != violated))
+      continue;
+    if (abstractSuffix && step.kind != walker::Step::Check)
       continue;
     if (!model.reaches(step.guard))
       continue;

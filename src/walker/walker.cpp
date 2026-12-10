@@ -2398,6 +2398,14 @@ private:
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
     }
+    // Keep this separate from nondet ranges, whose witnesses can replay
+    // each iteration. A scalar model state is not a concrete prefix replay.
+    if (!sum.store && !sum.nondet) {
+      Term entered = t.land(guard, t.ult(lower, trips));
+      if (!t.isFalse(entered))
+        trace.add(Step::ScalarSummary, entered,
+                  ir::location(l->getStartLoc(), header->getParent()->getName()), "");
+    }
     if (!t.isFalse(body)) {
       // Keep exits from the prefix separate from this iteration's exit.
       SmallVector<Arrival, 2> prefixExits = std::move(frame.arrivals[sum.exit]);
