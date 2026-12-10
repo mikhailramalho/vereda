@@ -2171,6 +2171,7 @@ private:
     // operations and wrapping signed arithmetic in the proof itself.
     bool recurrent = opts.property == Property::Termination && recurrentRegisters(fi, l);
     Term entryGuard = t.boolean(false);
+    uint64_t nextQuery = 0;
     for (unsigned i = start;; ++i) {
       auto it = frame.arrivals.find(header);
       if (it == frame.arrivals.end() || it->second.empty())
@@ -2248,10 +2249,18 @@ private:
         // cannot count them. Defer repeated queries on their unchanged guard.
         bool unchanged = i <= SmallConstantLoop && reached == entryGuard;
         bool withinBounded = maxBackedges && i <= maxBackedges;
-        if (!unwind && i > knownBackedges && !unchanged && !withinBounded &&
-            unreachable(reached)) {
-          it->second.clear();
-          return;
+        // Each query costs the solver the whole guard, which grows with i, so
+        // one per iteration is quadratic (#1345). Past 16 iterations ask at
+        // steps of i / 16: an iteration is reachable only if the one before
+        // is, so the first query after the loop's end still stops it, at most
+        // a sixteenth later, and the iterations walked meanwhile add only
+        // paths no model takes.
+        if (!unwind && i > knownBackedges && !unchanged && !withinBounded && i >= nextQuery) {
+          nextQuery = i + 1 + i / 16;
+          if (unreachable(reached)) {
+            it->second.clear();
+            return;
+          }
         }
         if (opts.showIterations) {
           unsigned &shown = shownIterations[l];
