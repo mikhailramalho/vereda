@@ -109,5 +109,5 @@ locals of the loop's own function. Whether Vereda should model the reuse of a
 dead local's address at all (point 3, which bounded checking misses as well) is
 open.
 
-Follow-up issues: external calls in the loop and locals captured through an
-integer cast are filed under #1373.
+Follow-up issues: #1408 (external calls in the loop), #1407 (locals captured
+through an integer cast).
