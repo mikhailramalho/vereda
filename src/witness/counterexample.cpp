@@ -173,12 +173,6 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     if (step.kind == walker::Step::Check)
       break;
     const ir::SourceLoc &loc = trace.loc(step);
-    // A callee's locals cannot name a pointer in its caller, nor can a prior
-    // invocation's locals name one in a later invocation of the same function.
-    if (holderFrame != step.frame) {
-      holders.clear();
-      holderFrame = step.frame;
-    }
     StringRef file = loc.file;
     if (!showLibraryStates && file.consume_front("/rustc/")) {
       auto [hash, rest] = file.split('/');
@@ -258,6 +252,14 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     std::optional<std::string> holder;
     const APInt *pointerValue = nullptr;
     if (heapLocal) {
+      // A callee's locals cannot name a pointer in its caller, nor can a prior
+      // invocation's locals name one in a later invocation of the same function.
+      // Only another invocation's pointer local ends the bindings: an assumption
+      // or a store into memory carries no invocation and leaves them alone.
+      if (holderFrame != step.frame) {
+        holders.clear();
+        holderFrame = step.frame;
+      }
       holders.erase(text);
       pointerValue = model.value(step.value);
       if (pointerValue && pointerValue->getBitWidth() > trace.pointerBits) {

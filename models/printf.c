@@ -321,9 +321,10 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
       // base, whatever the value, and the steps are written out, not
       // looped over: a loop that ends on the value has to be unwound to its
       // longest text, 20 digits, before any bound proves it ended, and the
-      // program's own loops are then unwound that far too. nd counts up to
-      // the last non-zero digit. A value of 32 bits or fewer divides as 32
-      // bits, which the solver finds cheaper.
+      // program's own loops are then unwound that far too. nd counts the
+      // digits by comparing u with base^k, not by testing the quotients, so
+      // a length needs no division (#1326). A value of 32 bits or fewer
+      // divides as 32 bits, which the solver finds cheaper.
       char tmp[24];
       int wide = size == 'q' || size == 'L' || (size == 'l' && sizeof(long) > 4);
       int bits = size == 'H' ? 8 : size == 'h' ? 16 : wide ? 64 : 32;
@@ -331,6 +332,7 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
                  : base == 8 ? (bits + 2) / 3
                              : bits == 8 ? 3 : bits == 16 ? 5 : bits == 32 ? 10 : 20;
       int nd = 0;
+      unsigned long long pk = 1; // base^k at step k; no step needs it past 2^63
 // A 64-bit value has 22 digits in base 8, the most of any.
 #define UP(M)                                                                              \
   M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)    \
@@ -342,14 +344,28 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
   if (k < most) {                                                                          \
     unsigned d = v % base;                                                                 \
     tmp[sizeof tmp - 1 - k] = d < 10 ? '0' + d : ten + d - 10;                             \
-    if (v)                                                                                 \
+    if (u >= pk)                                                                           \
       nd = k + 1;                                                                          \
     v /= base;                                                                             \
+    pk *= base;                                                                            \
   }
 #define COPY(k)                                                                            \
   if (k < most && k < nd)                                                                  \
     PUT(tmp[sizeof tmp - 1 - k]);
-      if (wide) {
+      if (wide && base == 10) {
+        // Bitwuzla takes far longer on twenty 64-bit divisions by 10^k than
+        // on 32-bit ones (#1326), so the value is cut into three pieces
+        // below 10^9, with two 64-bit divisions, and each piece's digits
+        // are divided as 32 bits.
+        unsigned long long hi = u / 1000000000;
+        unsigned top = u / 1000000000000000000ull, mid = hi - top * 1000000000ull,
+                 v = u - hi * 1000000000;
+        DIGIT(0) DIGIT(1) DIGIT(2) DIGIT(3) DIGIT(4) DIGIT(5) DIGIT(6) DIGIT(7) DIGIT(8)
+        v = mid;
+        DIGIT(9) DIGIT(10) DIGIT(11) DIGIT(12) DIGIT(13) DIGIT(14) DIGIT(15) DIGIT(16) DIGIT(17)
+        v = top;
+        DIGIT(18) DIGIT(19)
+      } else if (wide) {
         unsigned long long v = u;
         UP(DIGIT)
       } else {
@@ -381,10 +397,13 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
         PAD(' ', fill);
     } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' ||
                conv == 'G' || conv == 'a' || conv == 'A') {
-      if (size == 'L')
-        (void)va_arg(ap, long double);
-      else
-        (void)va_arg(ap, double);
+      // Kept in a volatile local: the value is not used, and InstCombine
+      // would delete the read with its check that the argument was passed.
+      if (size == 'L') {
+        volatile long double unused = va_arg(ap, long double);
+      } else {
+        volatile double unused = va_arg(ap, double);
+      }
       // The longest text: sign, digits, point, exponent. %f has as many
       // integer digits as the largest value, 309 for double and 4933 for
       // long double; the exponents have up to 4 digits; %a's mantissa has
