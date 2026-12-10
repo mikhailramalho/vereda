@@ -82,11 +82,7 @@ is clean; this machine has no 32-bit ASan runtime, so -m32 was not run
 natively. The 308 memtrack, memcleanup, leak and memsafety tests pass with
 both changes (304 before the two new files), with no verdict changed.
 
-Follow-up issues: (1) after these changes the probe's time is IR preparation,
-4.4 s of 13.5 s at N 20,000 and most of the 13 s wall at N 40,000, with
-`DominatorTree::dominates(Value, Instruction)` at 53% of the patched run and
-`ir::writtenBeforeRead` (src/ir/load.cpp, a store-dominates-load test for every
-load of an alloca) the likely caller: one local stored and loaded N times in
-one block is quadratic there. Not confirmed with a call graph. (2) #1017's cost
-on floppy and lockfree is not this scan; it is solver time and the memory
-stage, as the 2026-12-06 entries say.
+Follow-up issues: #1245 (after these changes the probe's time is IR preparation,
+with `DominatorTree::dominates` at 53% of the run, likely from
+`ir::writtenBeforeRead`, its second item), #1017 (whose cost on floppy and
+lockfree is solver time and the memory stage, not this scan; it stays open).
