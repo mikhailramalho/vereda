@@ -350,6 +350,11 @@ void *bsearch(const void *key, const void *base, size_t nmemb, size_t size,
 // had to be unwound once per byte of an element.
 void qsort(void *base, size_t nmemb, size_t size,
            int (*compar)(const void *, const void *)) {
+  // An array of two or more elements is at least twice an element's size,
+  // so past this test the buffer stays within PTRDIFF_MAX; with fewer, size
+  // can be anything.
+  if (nmemb < 2)
+    return;
   char *b = base;
   char t[size ? size : 1];
   for (size_t i = 1; i < nmemb; ++i)
