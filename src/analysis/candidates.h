@@ -78,8 +78,8 @@ struct Candidate {
 
 // Propose candidates in the entry function and its reachable direct callees.
 // The walker separately audits whether their loop shape admits induction.
-// additionalRecurrences returns extra recurrence proposals for a retry after
-// the ordinary candidates leave a step inconclusive.
+// additionalRecurrences returns further equalities and recurrences for a
+// retry after the ordinary candidates leave a step inconclusive.
 std::vector<Candidate> reachableCandidates(llvm::Function &entry,
                                            bool additionalRecurrences = false);
 

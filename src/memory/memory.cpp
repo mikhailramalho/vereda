@@ -150,17 +150,44 @@ Term Memory::base(Term obj) {
 }
 
 Term Memory::size(Term obj) {
-  Term c, x, y;
-  if (t.split(obj, c, x, y))
-    return t.ite(c, size(x), size(y));
-  if (const APInt *id = t.constant(obj); id && id->ult(objects.size()))
-    return objects[id->getZExtValue()].size;
-  if (!sizes) {
-    sizes = t.symbol("sizes", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
-    for (unsigned id = 0; id < objects.size(); ++id)
-      t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), objects[id].size));
+  auto row = [this](Term o) {
+    if (const APInt *id = t.constant(o); id && id->ult(objects.size()))
+      return objects[id->getZExtValue()].size;
+    if (!sizes) {
+      sizes = t.symbol("sizes", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+      for (unsigned id = 0; id < objects.size(); ++id)
+        t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), objects[id].size));
+    }
+    return t.select(sizes, o);
+  };
+  // Through every choice down to constant IDs, as a pointer loaded from a
+  // table at an unknown index has: the size is then the same choice of the
+  // objects' sizes, which folds where they agree and reads the sizes array
+  // at no symbolic index. A worklist, as garbage(): the choices can chain
+  // deeply. An ID that is neither keeps its one read of the array.
+  DenseMap<const void *, Term> memo;
+  SmallVector<std::pair<Term, bool>, 16> work{{obj, false}};
+  while (!work.empty()) {
+    auto [o, ready] = work.pop_back_val();
+    if (memo.contains(o.id()))
+      continue;
+    Term c, x, y;
+    if (t.constant(o)) {
+      Term size = row(o);
+      if (!t.constant(size))
+        return row(obj);
+      memo[o.id()] = size;
+    } else if (!t.projectedChoice(o, c, x, y)) {
+      return row(obj);
+    } else if (!ready) {
+      work.push_back({o, true});
+      work.push_back({y, false});
+      work.push_back({x, false});
+    } else {
+      memo[o.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+    }
   }
-  return t.select(sizes, obj);
+  return memo.lookup(obj.id());
 }
 
 Term Memory::fits(Term size) {
@@ -208,6 +235,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
       endBounded = false;
     }
   }
+  if (kind == Kind::Heap)
+    firstHeap = std::min<size_t>(firstHeap, id);
   Term obj = t.bv(id, ObjBits);
   if (sizes)
     t.addConstraint(t.eq(t.select(sizes, obj), size));
@@ -301,6 +330,8 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   }
   for (auto &[r, ts] : takers)
     llvm::erase_if(ts, [&](uint64_t y) { return y >= mark.objects; });
+  if (firstHeap >= mark.objects)
+    firstHeap = SIZE_MAX;
   objects.resize(mark.objects);
   codeAddresses.resize(mark.codeAddresses);
   reserved = mark.reserved;
