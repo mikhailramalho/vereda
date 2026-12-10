@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""No-overflow TRUE witnesses, with conservative no-artifact controls."""
+"""Correctness witnesses under every SV-COMP property, with no-artifact controls."""
 from pathlib import Path
 import subprocess
 import hashlib
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert not witness.exists()
         result, witness = run("overflow", width, expected=1)
         assert "FALSE_OVERFLOW" in result.stdout and not witness.exists()
-        assert "no-overflow violation targets need full-expression" in result.stderr
+        assert "a violation witness needs a call to reach_error as its target" in result.stderr
         result, witness = run("unknown", width, expected=2)
         assert "VERIFICATION UNKNOWN" in result.stdout and not witness.exists()
         result, witness = run("safe", width, ["--no-unwinding-assertions"])
@@ -74,3 +74,20 @@ with tempfile.TemporaryDirectory() as directory:
                               property_flags=["--property", "unreach-call"])
         assert "G ! call(reach_error())" in witness.read_text()
         assert no_overflow not in witness.read_text()
+
+    # Every other SV-COMP property gets an empty correctness witness with its
+    # property file's text, valid-memsafety's three CHECK lines included.
+    (root / "plain.c").write_text("int main(void) { int a[2] = {0, 1}; return a[1]; }\n")
+    specifications = {
+        "termination": "CHECK( init(main()), LTL(F end) )",
+        "valid-memcleanup": "CHECK( init(main()), LTL(G valid-memcleanup) )",
+        "valid-memsafety": "CHECK( init(main()), LTL(G valid-free) )\\n"
+                           "CHECK( init(main()), LTL(G valid-deref) )\\n"
+                           "CHECK( init(main()), LTL(G valid-memtrack) )",
+    }
+    for prp, specification in specifications.items():
+        result, witness = run("plain", 64, property_flags=[
+            "--property-file", str(property_file.with_name(prp + ".prp"))])
+        text = witness.read_text()
+        assert f'specification: "{specification}"' in text, text
+        assert "content: []" in text, text

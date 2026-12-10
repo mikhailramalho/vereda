@@ -59,8 +59,8 @@ static void writeQuoted(raw_ostream &os, StringRef s) {
   os << '"';
   size_t start = 0;
   for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '"' || s[i] == '\\') {
-      os << s.slice(start, i) << '\\' << s[i];
+    if (s[i] == '"' || s[i] == '\\' || s[i] == '\n') {
+      os << s.slice(start, i) << '\\' << (s[i] == '\n' ? 'n' : s[i]);
       start = i + 1;
     }
   }
@@ -326,10 +326,25 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
     writeQuoted(w, toHex(SHA256::hash(arrayRefFromStringRef(source.text())), /*LowerCase=*/true));
     w << "\n";
   }
+  // The property file's text: valid-memsafety has a CHECK line per formula.
+  SmallVector<StringRef, 3> formulas;
+  switch (specification) {
+  case Specification::UnreachCall: formulas = {"G ! call(reach_error())"}; break;
+  case Specification::NoOverflow: formulas = {"G ! overflow"}; break;
+  case Specification::Termination: formulas = {"F end"}; break;
+  case Specification::ValidMemSafety:
+    formulas = {"G valid-free", "G valid-deref", "G valid-memtrack"};
+    break;
+  case Specification::ValidMemCleanup: formulas = {"G valid-memcleanup"}; break;
+  }
+  std::string text;
+  for (StringRef formula : formulas) {
+    if (!text.empty())
+      text += '\n';
+    text += ("CHECK( init(" + entry + "()), LTL(" + formula + ") )").str();
+  }
   w << "      specification: ";
-  StringRef formula = specification == Specification::NoOverflow
-                          ? "G ! overflow" : "G ! call(reach_error())";
-  writeQuoted(w, "CHECK( init(" + entry.str() + "()), LTL(" + formula.str() + ") )");
+  writeQuoted(w, text);
   w << "\n"
     << "      data_model: "
     << (info.pointerBitWidth == 32 ? "\"ILP32\"" : "\"LP64\"") << "\n"
@@ -533,8 +548,8 @@ Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ost
   if (files.empty())
     return createStringError("no input file can be read");
   header(os, "invariant_set", files, info, entry, specification);
-  // No-overflow does not collect source annotations yet.
-  if (specification == Specification::NoOverflow)
+  // Only unreach-call collects source annotations yet.
+  if (specification != Specification::UnreachCall)
     invariants = {};
   std::string content;
   raw_string_ostream out(content);

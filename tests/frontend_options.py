@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as directory:
               6, "Rust source does not support C sanitizer")
 
     # A property file asks for a witness in the run's directory, as SV-COMP
-    # wants, for unreach-call only: the binary writes none for the others.
+    # wants; a violation one only targets a call to reach_error.
     properties = Path(__file__).parent / "vereda" / "properties"
     bug = tmp / "bug.c"
     bug.write_text("extern void reach_error(void);\nextern int __VERIFIER_nondet_int(void);\n"
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as directory:
                                 text=True, check=False, timeout=30)
         assert verdict in result.stdout.split(), result.stdout + result.stderr
         if prp == "no-overflow":
-            assert "no-overflow violation targets need full-expression" in result.stderr
+            assert "a violation witness needs a call to reach_error as its target" in result.stderr
         else:
             assert "no witness" not in result.stderr, result.stderr
         witness = run / "witness.yml"

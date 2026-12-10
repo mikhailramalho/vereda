@@ -320,9 +320,10 @@ def main():
         if incremental and not {"--max-k-step", "--unlimited-k-steps"} & names:
             rest += ["--unlimited-k-steps"] + ([] if "--k-step" in names else ["--k-step", "2"])
         # SV-COMP wants a violation witness with a FALSE answer and a
-        # correctness witness with a TRUE one. No-overflow currently supports
-        # only TRUE; violation witnesses still require a call to reach_error.
-        if prop in {"unreach-call", "no-overflow"} and "--witness" not in names:
+        # correctness witness with a TRUE one. The binary writes a correctness
+        # witness for every property, empty but for unreach-call's invariants,
+        # and a violation witness only for a call to reach_error.
+        if "--witness" not in names:
             rest += ["--witness", "witness.yml"]
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
