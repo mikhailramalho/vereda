@@ -16,6 +16,7 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <cassert>
 #include <string>
+#include <tuple>
 
 using namespace llvm;
 using namespace vereda::analysis;
@@ -41,7 +42,56 @@ static std::vector<std::string> described(std::vector<Candidate> cs) {
 
 using Strings = std::vector<std::string>;
 
+static void conditionalCounterBounds() {
+  for (auto [predicate, edges, start, delta, expected] : {
+           std::tuple{"ult i32 %i, 100", "label %body, label %exit", "0", "3", 2u},
+           {"ugt i32 100, %i", "label %body, label %exit", "0", "3", 2u},
+           {"uge i32 %i, 100", "label %exit, label %body", "0", "3", 2u},
+           {"ule i32 %i, 100", "label %body, label %exit", "0", "3", 2u},
+           {"slt i32 %i, 100", "label %body, label %exit", "0", "3", 0u},
+           {"ult i32 %i, 2147483678", "label %body, label %exit", "2147483648", "3", 0u},
+           {"ult i32 %i, 100", "label %body, label %exit", "0", "6", 0u}}) {
+    std::string text = R"(
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %i = phi i32 [ START, %entry ], [ %inext, %body ]
+  %j = phi i32 [ START, %entry ], [ %jnext, %body ]
+  %more = icmp PREDICATE
+  br i1 %more, EDGES
+body:
+  %inext = add i32 %i, 3
+  %choice = call i32 @__VERIFIER_nondet_uint()
+  %choose = icmp ne i32 %choice, 0
+  %added = add i32 %j, DELTA
+  %jnext = select i1 %choose, i32 %added, i32 %j
+  br label %head
+exit:
+  ret i32 0
+}
+)";
+    auto replace = [&](StringRef from, StringRef to) {
+      size_t pos;
+      while ((pos = text.find(from.str())) != std::string::npos)
+        text.replace(pos, from.size(), to.str());
+    };
+    replace("START", start);
+    replace("PREDICATE", predicate);
+    replace("EDGES", edges);
+    replace("DELTA", delta);
+    auto module = parse(text);
+    auto cs = recurrenceCandidates(*module->getFunction("main"), true);
+    ConstantRange nonnegative(APInt(32, 0), APInt::getSignedMinValue(32));
+    unsigned ranges = 0;
+    for (const auto &c : cs)
+      ranges += !c.modulus && c.allowed.size() == 1 && c.allowed.front() == nonnegative;
+    assert(ranges == expected);
+  }
+}
+
 int main() {
+  conditionalCounterBounds();
   // Joint path equalities are optional refinements, not eager obligations.
   auto conditional = parse(R"(
 define i32 @main() {
