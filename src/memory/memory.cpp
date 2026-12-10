@@ -173,7 +173,10 @@ Term Memory::size(Term obj) {
       continue;
     Term c, x, y;
     if (t.constant(o)) {
-      memo[o.id()] = row(o);
+      Term size = row(o);
+      if (!t.constant(size))
+        return row(obj);
+      memo[o.id()] = size;
     } else if (!t.projectedChoice(o, c, x, y)) {
       return row(obj);
     } else if (!ready) {

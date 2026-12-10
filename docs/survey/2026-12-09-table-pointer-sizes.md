@@ -102,3 +102,13 @@ The Vereda suite: 3,679 scheduled, 3,674 passed, 5 skipped, none failed
 
 Follow-up issues: #1253 (pointer cells that keep choices the path has settled, with the
 two designs above), #1254 (walk time of this probe).
+
+Later: CI's bench found that the choice over sizes costs the tracker
+`tests/esbmc-unix2/27_exStbFb.c` dearly, at bound 8 278 s and 1,984 MB against
+67 s and 841 MB, with a formula of about the same size (43 fewer reads of the
+sizes array, 268 more ites). The objects there have symbolic sizes. So the
+choice is now built only when every object's size is a constant; any other
+pointer keeps its single read of the sizes array. The tracker then takes 70 s
+and 799 MB, and the obj probe of #1226 keeps its gain (33 s to 0.73 s at
+N = 128), but the table probe above, whose objects have nondet sizes, is back
+at 26 s at N = 32. Getting that back without the tracker's cost is #1274.
