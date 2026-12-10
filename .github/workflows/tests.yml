@@ -177,7 +177,7 @@ jobs:
           # History to walk back past docs-only commits to numbers on main.
           fetch-depth: 50
 
-      # Only clang, for vereda.py, and gcc-multilib for -m32: the binaries
+      # clang and llvm-link for vereda.py, and gcc-multilib for -m32: the binaries
       # are the packed ones of the regression job and of main's Tests run.
       # Building base, when main has none, installs the rest. The step has
       # hung for hours (twice on 2026-11-24); fail it instead.
@@ -190,7 +190,7 @@ jobs:
           # nothing here comes from it.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-23 gcc-multilib
+          sudo apt-get install -y --no-install-recommends clang-23 llvm-23 gcc-multilib
 
       - uses: actions/download-artifact@v4
         with:
