@@ -3486,6 +3486,15 @@ static void pruneUnreachable(Module &m, StringRef entry) {
   for (Function &f : m)
     if (!f.isDeclaration() && !f.hasLocalLinkage() && tlii.getLibFunc(f.getName(), lf))
       mark(&f);
+  // An inline asm that may define a symbol stays, reached or not, so that an
+  // asm calling a symbol by name can tell that the program may define it.
+  for (Function &f : m)
+    if (any_of(instructions(f), [](const Instruction &inst) {
+          auto *c = dyn_cast<CallBase>(&inst);
+          auto *ia = c ? dyn_cast<InlineAsm>(c->getCalledOperand()) : nullptr;
+          return ia && asmMayDefineSymbol(*ia);
+        }))
+      mark(&f);
 
   while (!work.empty()) {
     const GlobalValue *gv = work.pop_back_val();
@@ -3497,8 +3506,18 @@ static void pruneUnreachable(Module &m, StringRef entry) {
       if (f->hasPrologueData())
         mark(f->getPrologueData());
       for (const Instruction &inst : instructions(*f))
-        for (const Use &u : inst.operands())
+        for (const Use &u : inst.operands()) {
           mark(u.get());
+          // An inline asm names a global only in its text (call f): what it
+          // names stays, so that what it calls is known to be defined.
+          if (auto *ia = dyn_cast<InlineAsm>(u.get())) {
+            SmallVector<StringRef, 8> names;
+            SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
+            for (StringRef name : names)
+              if (const GlobalValue *named = m.getNamedValue(name))
+                mark(named);
+          }
+        }
     } else if (auto *g = dyn_cast<GlobalVariable>(gv)) {
       if (g->hasInitializer())
         mark(g->getInitializer());

@@ -676,31 +676,104 @@ static bool removeDescendingRecursion(Function &entry,
   return true;
 }
 
-// Whether an inline asm ir left in place runs to its end and goes on at the
-// next instruction: x86 AT&T code whose every statement is a move, a port
-// read or write, a bit test or a subtract with borrow. None of them jumps,
-// calls, loops or waits; one that faults ends the run. A label, a directive,
-// a prefix (lock, rep) or any other mnemonic is not on the list, so code in
-// another section, a jump to a label and a repeat count are all refused.
-// What such an asm writes is the walker's to decide: this proof takes no
-// fact about memory or a result across a call it does not know.
-static bool fallsThrough(const CallBase &c) {
+// Why an inline asm ir left in place may hide a loop from the proof and the
+// walk, or nothing when it runs to its end and goes on at the next
+// instruction: x86 AT&T code whose every statement is one of these.
+// A move, a port read or write, a bit test or a subtract with borrow: none of
+// them jumps, calls, loops or waits, and one that faults ends the run.
+// A string instruction, alone or under a repeat prefix: each step takes one
+// from the count register and the repeat ends at zero, so it ends after at
+// most 2^64 steps. The walker gives an asm's register outputs unknown values
+// and keeps memory as it is, so one that writes memory (ins, movs, stos)
+// passes only where the asm says it writes memory, which the walker refuses.
+// A call to a symbol the module does not define, as a call to a bodyless
+// function: it returns or blocks, unless it may call back into the program.
+// It may also write through what it is given, so it too passes only where
+// the asm says it writes memory, but for the kernel's __get_user_N, which
+// read user memory into registers and call nothing. No call passes while
+// any asm of the module, reached or not, may define a symbol, nor with
+// module-level asm. A label, a directive, any other prefix (lock) or
+// mnemonic and a control character are refused, so jumps and code in
+// another section stay refused.
+// This proof takes no fact about memory or a result across the asm.
+static std::string refusedAsm(const CallBase &c, bool callbacks) {
+  const std::string refused = "inline assembly";
   auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand());
   if (!ia || !isa<CallInst>(c) || c.doesNotReturn() || c.hasOperandBundles() || ia->canThrow() ||
       ia->getDialect() != InlineAsm::AD_ATT || !c.getModule()->getTargetTriple().isX86() ||
       // The assembler ends a statement at a carriage return too.
       any_of(ia->getAsmString(), [](char ch) { return !isPrint(ch) && ch != '\t' && ch != '\n'; }))
-    return false;
+    return refused;
+  // As the walker has it (ir::registerOnlyAsm, once #1393 lands).
+  bool writesMemory = any_of(ia->ParseConstraints(), [](const InlineAsm::ConstraintInfo &ci) {
+    return (ci.Type == InlineAsm::isOutput && ci.isIndirect) ||
+           (ci.Type == InlineAsm::isClobber && ci.Codes[0] == "{memory}");
+  });
+  bool repeat = false; // a repeat prefix waits for its string instruction
   SmallVector<StringRef, 8> statements;
   SplitString(ia->getAsmString(), statements, "\n;");
-  return all_of(statements, [](StringRef statement) {
-    StringRef mnemonic = statement.ltrim(" \t").split(' ').first.split('\t').first;
-    return mnemonic.empty() ||
-           is_contained<StringRef>({"mov", "movb", "movw", "movl", "movq", "inb", "inw", "inl",
-                                    "outb", "outw", "outl", "bt", "btw", "btl", "btq", "sbb",
-                                    "sbbb", "sbbw", "sbbl", "sbbq"},
-                                   mnemonic);
-  });
+  for (StringRef statement : statements) {
+    SmallVector<StringRef, 4> words;
+    SplitString(statement, words, " \t");
+    ArrayRef<StringRef> w(words);
+    if (w.empty())
+      continue;
+    if (is_contained<StringRef>({"rep", "repe", "repz", "repne", "repnz"}, w[0])) {
+      if (repeat)
+        return refused;
+      repeat = true;
+      w = w.drop_front();
+      if (w.empty())
+        continue;
+    }
+    StringRef mnemonic = w[0];
+    bool reads = is_contained<StringRef>({"outsb", "outsw", "outsl", "lodsb", "lodsw", "lodsl",
+                                          "lodsq", "cmpsb", "cmpsw", "cmpsl", "cmpsq", "scasb",
+                                          "scasw", "scasl", "scasq"},
+                                         mnemonic);
+    bool writes = is_contained<StringRef>({"insb", "insw", "insl", "movsb", "movsw", "movsl",
+                                           "movsq", "stosb", "stosw", "stosl", "stosq"},
+                                          mnemonic);
+    if (reads || writes) {
+      if (w.size() != 1 || (writes && !writesMemory))
+        return refused;
+      repeat = false;
+      continue;
+    }
+    if (repeat)
+      return refused;
+    if (mnemonic == "call") {
+      StringRef symbol = w.size() == 2 ? w[1] : "";
+      const GlobalValue *defined = c.getModule()->getNamedValue(symbol);
+      if (symbol.empty() || isDigit(symbol[0]) ||
+          !all_of(symbol, [](char ch) { return isAlnum(ch) || ch == '_'; }) ||
+          (defined && !defined->isDeclaration()) || jumps(symbol) ||
+          // ir keeps every asm that may define a symbol, reached or not.
+          any_of(*c.getModule(), [](const Function &f) {
+            return any_of(instructions(f), [](const Instruction &inst) {
+              auto *other = dyn_cast<CallBase>(&inst);
+              auto *text = other ? dyn_cast<InlineAsm>(other->getCalledOperand()) : nullptr;
+              return text && ir::asmMayDefineSymbol(*text);
+            });
+          }))
+        return refused;
+      if (is_contained<StringRef>({"__get_user_1", "__get_user_2", "__get_user_4",
+                                   "__get_user_8", "__get_user_X"},
+                                  symbol))
+        continue;
+      if (!writesMemory)
+        return refused;
+      if (callbacks && !callsNothing(symbol))
+        return "call to " + symbol.str() + " from inline assembly";
+      continue;
+    }
+    if (!is_contained<StringRef>({"mov", "movb", "movw", "movl", "movq", "inb", "inw", "inl",
+                                  "outb", "outw", "outl", "bt", "btw", "btl", "btq", "sbb",
+                                  "sbbb", "sbbw", "sbbl", "sbbq"},
+                                 mnemonic))
+      return refused;
+  }
+  return repeat ? refused : "";
 }
 
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
@@ -709,8 +782,11 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   // ir lowers the inline assembly it knows; the walker gives the outputs of
   // the rest unknown values, or refuses one that may write memory.
   if (c.isInlineAsm()) {
-    if (!fallsThrough(c))
-      note(result.unseen, "inline assembly" + at);
+    if (std::string why = refusedAsm(c, callbacks); !why.empty())
+      note(result.unseen, why + at +
+                              (why.starts_with("call to ")
+                                   ? ", which may call a function whose address is taken"
+                                   : ""));
     return;
   }
   // ir lowers indirect calls to direct ones.
