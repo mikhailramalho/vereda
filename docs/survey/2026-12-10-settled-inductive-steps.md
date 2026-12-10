@@ -87,10 +87,7 @@ main's invariants in the witness, which needs the evidence moved; without
 that move one invariant is lost. The program runs natively under ASan and
 UBSan without reaching the error. The Vereda suite passes.
 
-Follow-up issues: a step j that is inconclusive and changed the list is
-still solved again after the restart, with the same list, even when no step
-before it is affected (5.4 s of gen4.py's 23 s at F = 32); showing that its
-answer cannot change needs care with `restore()` and the rejection history,
-so it is left as is. Keeping a settled step's solver across a list change
-would also let the next bound resume it, but needs claims keyed by something
-other than the candidate's address.
+Follow-up issues: #1330 (an inconclusive step that changed the list is solved
+again with the same list, 5.4 s of gen4 at F = 32), #1331 (keep a settled step's
+solver across a list change, which needs claims keyed by something other than
+the candidate's address).
