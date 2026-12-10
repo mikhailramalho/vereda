@@ -1807,6 +1807,11 @@ private:
       auto *c = dyn_cast<CallBase>(&i);
       if (!c)
         continue;
+      if (c->isInlineAsm()) {
+        if (!ir::registerOnlyAsm(*c))
+          throw Unsupported("k-induction with inline assembly that may write memory or jump");
+        continue;
+      }
       Function *callee = ir::calledFunction(*c);
       if (!callee)
         throw Unsupported("k-induction with an indirect call");
@@ -3797,11 +3802,10 @@ private:
     // "memory". Its register outputs get nondet values; one that may write
     // memory is refused when reached, as nothing yet gives memory nondet
     // contents.
-    if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
-      for (const InlineAsm::ConstraintInfo &ci : ia->ParseConstraints())
-        if ((ci.Type == InlineAsm::isOutput && ci.isIndirect) ||
-            (ci.Type == InlineAsm::isClobber && ci.Codes[0] == "{memory}"))
-          throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
+    if (c.isInlineAsm()) {
+      if (!ir::registerOnlyAsm(c))
+        throw Unsupported("inline asm that may write memory at " +
+                          ir::location(c).display());
       if (!c.getType()->isVoidTy())
         enc.bind(&c, enc.fresh(c.getType(), "asm@" + ir::location(c).str()));
       return guard;

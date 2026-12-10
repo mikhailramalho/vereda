@@ -258,6 +258,11 @@ struct Writes {
   }
 
   void call(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
+    if (c.isInlineAsm()) {
+      if (!ir::registerOnlyAsm(c))
+        throw Unsupported("a loop transition over inline assembly that may write memory or jump");
+      return;
+    }
     auto *f = ir::calledFunction(c);
     if (!f)
       throw Unsupported("a loop transition over an indirect call");
