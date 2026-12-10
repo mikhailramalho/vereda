@@ -72,8 +72,6 @@ of constant size and the constraints name no symbol the rest of the formula
 reads, they are satisfiable whenever the objects fit, which the walk can
 decide. No code changes here, so the perf trackers were not measured.
 
-Follow-up issues: none filed, as this work files no issues. Two are open:
-keeping layout constraints out of the solver when no other term reads a base
-and the objects have constant sizes and fit; and the N = 256 regime past the
-table fold's budget, to measure on sv-benchmarks tasks before any change to
-the budget.
+Follow-up issues: #1334 (keep layout constraints out of the solver when no term
+reads a base and every object has a constant size that fits), #1335 (tables past
+the 1,024-byte fold budget, to be measured on sv-benchmarks before any change).
