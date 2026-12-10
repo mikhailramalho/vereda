@@ -128,6 +128,12 @@ if(TARGET libvereda)
   target_link_libraries(vereda-kinduction-incremental PRIVATE libvereda)
   add_test(NAME vereda/kinduction_incremental COMMAND vereda-kinduction-incremental)
   set_tests_properties(vereda/kinduction_incremental PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-source-invariants source_invariants.cpp)
+  target_link_libraries(vereda-source-invariants PRIVATE libvereda)
+  add_test(NAME vereda/source_invariants COMMAND python3
+    "${CMAKE_CURRENT_SOURCE_DIR}/source_invariants.py"
+    $<TARGET_FILE:vereda-source-invariants> "${CMAKE_C_COMPILER}")
+  set_tests_properties(vereda/source_invariants PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-invariant-candidates invariant_candidates.cpp)
   target_link_libraries(vereda-invariant-candidates PRIVATE libvereda)
   add_test(NAME vereda/invariant_candidates COMMAND vereda-invariant-candidates)
