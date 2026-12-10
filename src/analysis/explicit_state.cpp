@@ -408,6 +408,12 @@ std::optional<size_t> explicitStates(Function &entry,
                                      std::optional<unsigned> *failureBound) {
   if (failureBound)
     failureBound->reset();
+  Module &module = *entry.getParent();
+  // The interpreter starts at entry and cannot execute module startup/exit
+  // hooks, resolvers or callbacks registered by module-level assembly.
+  if (!module.getModuleInlineAsm().empty() ||
+      any_of(module.global_values(), [](GlobalValue &g) { return ir::runsAtLoad(g); }))
+    return std::nullopt;
   DominatorTree dt(entry);
   LoopInfo loops(dt);
   if (std::distance(loops.begin(), loops.end()) != 1 ||
