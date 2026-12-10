@@ -99,6 +99,10 @@ public:
   bool hasAbstractDivisions() const { return !divisions.empty(); }
   // Assert exact equations in the caller's temporary solver scope.
   void constrainDivisions();
+  // Enable only on the inductive step, before building any terms. A product
+  // of two non-constant terms, and its overflow test, become unknown functions
+  // of the operands. Nothing asserts their exact equations afterwards (#1363).
+  void abstractProducts() { productAbstraction = true; }
   // Enable only on the inductive step. Each function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -149,7 +153,8 @@ public:
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
     Ref r(s.mkSymbol(name, sort));
     if (!walkDone)
-      symbols.try_emplace(r.id(), static_cast<uint32_t>(symbols.size()));
+      symbols.try_emplace(r.id(), Symbol{static_cast<uint32_t>(symbols.size()),
+                                         static_cast<uint32_t>(entries.size())});
     return r;
   }
 
@@ -405,6 +410,10 @@ private:
   // decide without clearing scratch, for queries under one known.
   int decided(const Ref &cmp, Known known, KnownBool truth = {}, unsigned depth = 0);
   unsigned decisionBudget = 64;
+  // The entry index plus one of the youngest comparison, overflow test or
+  // select at or below e, 0 for none; a select counts as younger than every
+  // term, as the walk compares its index with a new equality.
+  uint32_t youngestDecision(const Ref &e);
   // One node of assuming's walk, memoised in memo, over budget nodes.
   Ref assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, KnownBool truth);
   enum class Op : uint8_t {
@@ -521,14 +530,22 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
 
   camada::SMTSolver &s;
   // Pointer-stable storage for built nodes, indexed by memoBuckets (open-
-  // addressed hash-consing table) and nodes (id -> entry index).
+  // addressed hash-consing table) and nodes (id -> entry index, and
+  // youngestDecision's answer plus one once asked, in the bucket's padding).
   std::deque<Entry> entries;
   std::vector<MemoBucket> memoBuckets;
   uint32_t memoCount = 0;
-  llvm::DenseMap<const void *, uint32_t> nodes;
+  struct Slot {
+    uint32_t idx, decision = 0;
+  };
+  llvm::DenseMap<const void *, Slot> nodes;
   // The symbols made during the walk, in order: with nodes, the order linear
   // sorts rebuilt summands in, the same on every run (ids are addresses).
-  llvm::DenseMap<const void *, uint32_t> symbols;
+  // birth is the number of entries when the symbol was made.
+  struct Symbol {
+    uint32_t order, birth;
+  };
+  llvm::DenseMap<const void *, Symbol> symbols;
   // The constants' entries, which stay where they are, and each by value.
   std::deque<Term::Constant> constants;
   llvm::DenseMap<llvm::APInt, const Term::Constant *> bvs;
@@ -552,6 +569,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     camada::SMTExprRef a, b, result;
   };
   std::vector<Division> divisions;
+  bool productAbstraction = false;
+  llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat
   llvm::DenseMap<std::pair<const void *, const void *>, bool> implied;
