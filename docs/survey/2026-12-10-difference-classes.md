@@ -78,11 +78,6 @@ symbolic starts and asserts relations between members other than the first
 `difference_classes_false.c` asserts one relation off by one and fails.
 Both agree with native runs under ASan and UBSan.
 
-Follow-up issues: none filed. Two gaps remain. Phis updated together but
-not by one constant (the same conditional increment on n counters) still
-give n(n-1)/2 pairs; grouping them exactly needs a test that a pair cannot
-be refuted, such as matching their updates path by path. And a tie that
-`recurrences.cpp` also proposes (each affine phi against the first of its
-width, constant starts folded to the right) is the same claim as the
-difference tie with the starts as terms, but `reachableCandidates` compares
-`describe()` strings, so the step checks both.
+Follow-up issues: #1337 (phis that move together but not by one constant still
+give every pair), #1338 (the same equality proposed in two written forms, which
+`describe()` deduplication misses).
