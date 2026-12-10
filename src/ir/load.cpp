@@ -302,6 +302,7 @@ static void keepExpiredLocals(Module &m) {
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
+    SmallVector<AllocaInst *, 8> expired;
     for (Instruction &i : f.getEntryBlock()) {
       auto *a = dyn_cast<AllocaInst>(&i);
       if (!a || none_of(a->users(), [](User *u) {
@@ -323,32 +324,81 @@ static void keepExpiredLocals(Module &m) {
                    ui && (getLoadStorePointerOperand(ui) ||
                           (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
             accesses.insert(ui); // a call may read or write through it too
-      // Whether a's life may have ended where each block starts: a forward
-      // may-analysis, growing to a fixpoint.
-      auto run = [&](BasicBlock *b, bool dead, bool *accessed) {
-        for (Instruction &i : *b) {
-          auto *ii = dyn_cast<IntrinsicInst>(&i);
-          if (ii && ii->isLifetimeStartOrEnd() && ii->getArgOperand(0) == a)
-            dead = ii->getIntrinsicID() == Intrinsic::lifetime_end;
-          else if (dead && accesses.count(&i))
-            *accessed = true;
-        }
+      // a's markers and accesses, by block and in the block's order, so that
+      // the analysis reads these and not every instruction of the function
+      // once per local (#1234).
+      DenseMap<BasicBlock *, SmallVector<Instruction *, 4>> events;
+      for (User *u : a->users())
+        if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd())
+          events[ii->getParent()].push_back(ii);
+      for (Instruction *access : accesses)
+        events[access->getParent()].push_back(access);
+      // Whether some access may come after a's life has ended, with no
+      // lifetime.start between. Two searches answer it, a step of each in
+      // turn, and the first to run out of blocks settles it: forwards, the
+      // blocks a may be dead at the start of, from the blocks that leave it
+      // dead; backwards, the blocks an access may follow with no marker
+      // between, from the blocks whose first event is an access. A local
+      // that dies where the function returns ends the first at once, and
+      // one that lives in a block scope ends the second at its start. A
+      // block without events passes on what it gets.
+      bool accessed = false;
+      auto ends = [](Instruction *e) -> std::optional<bool> {
+        auto *ii = dyn_cast<IntrinsicInst>(e);
+        if (!ii || !ii->isLifetimeStartOrEnd())
+          return std::nullopt;
+        return ii->getIntrinsicID() == Intrinsic::lifetime_end;
+      };
+      auto run = [&](ArrayRef<Instruction *> es, bool dead) {
+        for (Instruction *e : es)
+          if (auto end = ends(e))
+            dead = *end;
+          else if (dead)
+            accessed = true;
         return dead;
       };
-      SmallPtrSet<BasicBlock *, 16> deadIn;
-      SmallVector<BasicBlock *, 16> work;
-      for (BasicBlock &b : f)
-        work.push_back(&b);
-      bool accessed = false;
-      while (!work.empty()) {
-        BasicBlock *b = work.pop_back_val();
-        if (run(b, deadIn.contains(b), &accessed))
-          for (BasicBlock *next : successors(b))
-            if (deadIn.insert(next).second)
-              work.push_back(next);
+      SmallPtrSet<BasicBlock *, 16> deadIn, accessOut;
+      SmallVector<BasicBlock *, 16> forwards, backwards;
+      auto leave = [&](BasicBlock *b) {
+        for (BasicBlock *next : successors(b))
+          if (deadIn.insert(next).second)
+            forwards.push_back(next);
+      };
+      auto enter = [&](BasicBlock *b) {
+        for (BasicBlock *prev : predecessors(b))
+          if (accessOut.insert(prev).second)
+            backwards.push_back(prev);
+      };
+      for (auto &[b, es] : events) {
+        sort(es, [](Instruction *x, Instruction *y) { return x->comesBefore(y); });
+        if (run(es, false))
+          leave(b);
+        if (!ends(es.front()))
+          enter(b);
       }
-      if (!accessed)
-        continue;
+      while (!accessed && !forwards.empty() && !backwards.empty()) {
+        BasicBlock *b = forwards.pop_back_val();
+        auto it = events.find(b);
+        if (it == events.end() || run(it->second, true))
+          leave(b);
+        b = backwards.pop_back_val();
+        it = events.find(b);
+        if (it == events.end())
+          enter(b);
+        else // without a marker, b's first event is an access: entered above
+          for (Instruction *e : reverse(it->second))
+            if (auto end = ends(e)) {
+              accessed |= *end;
+              break;
+            }
+      }
+      if (accessed)
+        expired.push_back(a);
+    }
+    // Made once the function's locals are all known: a call put in a block
+    // makes LLVM number the block's instructions again for the next
+    // comesBefore.
+    for (AllocaInst *a : expired) {
       if (!check)
         check = derefCheckFunction(m);
       a->setMetadata(AccessedAfterEnd, MDNode::get(m.getContext(), {}));
