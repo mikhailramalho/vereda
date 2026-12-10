@@ -2439,6 +2439,9 @@ static uint64_t toUnsigned(int64_t v, unsigned w) { return uint64_t(v) & umax(w)
 static bool oneSide(uint64_t lo, uint64_t hi, unsigned w) { return lo >> (w - 1) == hi >> (w - 1); }
 
 std::optional<Terms::Range> Terms::rangeOf(const Ref &e, Known known) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   if (const APInt *c = constant(e))
@@ -2639,6 +2642,9 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
 }
 
 std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known known) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   auto &cache = known ? sscratch : sranges;
@@ -2753,6 +2759,9 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
 }
 
 int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   auto settle = [orEqual](auto xlo, auto xhi, auto ylo, auto yhi) {
     if (orEqual ? xhi <= ylo : xhi < ylo)
       return 1;
@@ -2774,6 +2783,9 @@ int Terms::decide(const Ref &cmp, Known known, KnownBool truth) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   if (isTrue(cmp))
     return 1;
   if (isFalse(cmp))
@@ -2932,6 +2944,9 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   // e's bounds under known as they are now.
   auto now = [&](const Ref &e) {
     unsigned w = e.width();
@@ -3145,6 +3160,9 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
 
 Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
                    unsigned &budget, KnownBool truth) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   if (!budget)
     return x;
   if (auto it = memo.find(x.id()); it != memo.end())
@@ -3276,8 +3294,10 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
 
 Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth, bool keep) {
   llvm::DenseMap<const void *, Ref> memo;
-  if (!keep)
+  if (!keep) {
+    assert(!rangeQueryDepth && "assuming would replace an open range query's scratch");
     clearScratch(); // known stays as it is through the walk
+  }
   bool outer = inAssuming;
   inAssuming = true;
   Ref r = assumed(e, known, memo, budget, truth);
@@ -3289,6 +3309,7 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   auto key = std::make_pair(cond.id(), unsigned(holds));
   if (inAssuming || constant(e) || !e.isBV() || noBounds.contains(key))
     return e;
+  assert(!rangeQueryDepth && "given would disturb an open range query");
   auto it = givenBounds.find(key);
   if (it == givenBounds.end()) {
     llvm::SmallDenseMap<const void *, Bounds, 4> got;

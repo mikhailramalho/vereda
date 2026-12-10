@@ -7,8 +7,8 @@
 // Even strides also propose wrapping congruences as affine equalities. Constant
 // updates through conditional merges propose unsigned remainders using their
 // gcd and the constant moduli used in the loop. Candidates only (candidates.h).
-// With additional set, return only the new congruences and equalities involving
-// globals; otherwise return the phi equalities.
+// With additional set, also propose decreasing-accumulator distances and
+// guarded signed-counter exit bounds; otherwise return the phi equalities.
 #pragma once
 #include "analysis/candidates.h"
 #include <llvm/Analysis/LoopInfo.h>
