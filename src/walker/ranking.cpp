@@ -1,11 +1,13 @@
 #include "walker/ranking.h"
 #include "ir/callee.h"
 #include "analysis/loops.h"
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <algorithm>
 #include <optional>
+#include <limits>
 
 using namespace llvm;
 namespace vereda::walker {
@@ -69,11 +71,13 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     return false;
   TargetLibraryInfoImpl tli(entry.getParent()->getTargetTriple());
   analysis::Loops loops(entry, dt, li, tli, {}, false);
+  DenseMap<const Value *, unsigned> phiIndex;
   std::vector<unsigned> candidates;
   std::vector<unsigned> otherPhis;
   unsigned index = 0;
   for (PHINode &phi : loop->getHeader()->phis()) {
     if (phi.getType()->isIntegerTy() && !phi.getType()->isIntegerTy(1)) {
+      phiIndex[&phi] = index;
       auto *ar = dyn_cast<SCEVAddRecExpr>(loops.scev().getSCEV(&phi));
       if (ar && ar->getLoop()->getHeader() == loop->getHeader() && ar->isAffine())
         candidates.push_back(index);
@@ -85,6 +89,54 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   candidates.insert(candidates.end(), otherPhis.begin(), otherPhis.end());
   if (candidates.empty())
     return false;
+  struct Weighted {
+    unsigned a, b;
+    APInt coefficient;
+    bool subtract;
+  };
+  std::vector<Weighted> weighted;
+  auto propose = [&](Value *scaled, Value *other, bool subtract) {
+    auto *mul = dyn_cast<BinaryOperator>(scaled);
+    if (!mul || mul->getOpcode() != Instruction::Mul)
+      return;
+    auto *coefficient = dyn_cast<ConstantInt>(mul->getOperand(1));
+    Value *value = mul->getOperand(0);
+    if (!coefficient) {
+      coefficient = dyn_cast<ConstantInt>(mul->getOperand(0));
+      value = mul->getOperand(1);
+    }
+    if (!coefficient || !coefficient->getValue().isStrictlyPositive() ||
+        coefficient->isOne())
+      return;
+    auto a = phiIndex.find(value), b = phiIndex.find(other);
+    if (a == phiIndex.end() || b == phiIndex.end() || a->second == b->second)
+      return;
+    if (!any_of(weighted, [&](const Weighted &w) {
+          return w.a == a->second && w.b == b->second && w.subtract == subtract &&
+                 w.coefficient == coefficient->getValue();
+        }))
+      weighted.push_back({a->second, b->second, coefficient->getValue(), subtract});
+  };
+  // Discover weights from existing exit comparisons, rather than multiplying
+  // the old candidate grid by a coefficient set. Other affine shapes wait.
+  for (BasicBlock *block : loop->blocks()) {
+    auto *branch = dyn_cast<CondBrInst>(block->getTerminator());
+    if (!branch || loop->contains(branch->getSuccessor(0)) ==
+                       loop->contains(branch->getSuccessor(1)))
+      continue;
+    auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
+    if (!cmp)
+      continue;
+    for (Value *operand : cmp->operands())
+      if (auto *sum = dyn_cast<BinaryOperator>(operand);
+          sum && (sum->getOpcode() == Instruction::Add ||
+                  sum->getOpcode() == Instruction::Sub)) {
+        bool subtract = sum->getOpcode() == Instruction::Sub;
+        propose(sum->getOperand(0), sum->getOperand(1), subtract);
+        // Reversing subtraction negates the rank; both directions are tried.
+        propose(sum->getOperand(1), sum->getOperand(0), subtract);
+      }
+  }
   checks::Checks checks;
   Trace trace;
   std::vector<Transition> relations;
@@ -113,15 +165,29 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   // Extend BEFORE combining: the C updates retain their original modular
   // arithmetic, while the ranking expression itself must never wrap.
   auto proves = [&](unsigned a, std::optional<unsigned> b, bool signedValues,
-                    bool subtract, bool increasing) {
+                    bool subtract, bool increasing, const APInt *coefficient = nullptr) {
     unsigned width = tr.pre[a].width();
     if (b)
       width = std::max(width, tr.pre[*b].width());
-    width += 2; // room for either sum or difference, including negation
+    unsigned extra = 2; // preserve the old sum/difference widths
+    if (coefficient) {
+      unsigned bits = coefficient->getActiveBits();
+      if (bits > std::numeric_limits<unsigned>::max() - 2)
+        return false;
+      extra = bits + 2; // product, other phi, and signed headroom
+    }
+    if (width > std::numeric_limits<unsigned>::max() - extra)
+      return false;
+    width += extra;
     auto extend = [&](encode::Term v) {
       return signedValues ? t.sext(v, width - v.width()) : t.zext(v, width - v.width());
     };
     auto before = extend(tr.pre[a]), after = extend(tr.post[a]);
+    if (coefficient) {
+      auto k = t.bv(coefficient->zextOrTrunc(width));
+      before = t.mul(before, k);
+      after = t.mul(after, k);
+    }
     if (b) {
       auto x = extend(tr.pre[*b]), y = extend(tr.post[*b]);
       before = subtract ? t.sub(before, x) : t.add(before, x);
@@ -145,6 +211,11 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
               if (proves(a, b, signedValues, subtract, increasing))
                 return true;
       }
+  for (const Weighted &w : weighted)
+    for (bool signedValues : {true, false})
+      for (bool increasing : {false, true})
+        if (proves(w.a, w.b, signedValues, w.subtract, increasing, &w.coefficient))
+          return true;
   return false;
 }
 } // namespace vereda::walker
