@@ -90,12 +90,8 @@ same result with the binary before and after: 207 SUCCESSFUL, 200 FAILED, 55
 UNKNOWN, and 150 without a verdict in both (skipped, timed out or an error
 exit).
 
-Follow-up issues: `ranking` on a total loop costs the whole function per
-loop (bind outside inputs on first read; share the prover's dominator tree
-and LoopInfo with `ranking` and the `Walk`; one solver for all loops of a
-function). `ir::writtenBeforeRead` with `DominatorTree::dominates` is 39% of
-a run with 8,000 call statements updating one local. The termination proof
-copy inlines a fan-out-2 helper chain into 2^d instructions; a limit needs a
-check that no SCEV bound is lost. `ranking_refuted_candidates_false.c` stays
-UNKNOWN: the walk does not report the repeated state of a `continue` branch
-as non-termination.
+Follow-up issues: #1313 (`ranking` on a total loop costs the whole function
+per loop), #1245 (`writtenBeforeRead`, 39% of the run with 8,000 call
+statements), #1314 (the proof copy inlines a fan-out-2 helper chain into 2^d
+instructions), #1315 (a `continue` branch that repeats the state is not
+reported as non-termination).
