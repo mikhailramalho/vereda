@@ -9,11 +9,16 @@
 // EXPECT: ^VERIFICATION FAILED$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
+extern void __VERIFIER_assume(int);
 int main(void) {
   unsigned x = __VERIFIER_nondet_uint();
   if (x == 7) {
-    for (unsigned i = 0; i < 3; ++i)
+    // A nondet n keeps the loop's exit test from folding (#1325); assuming
+    // n >= 3 after the loop keeps its trip count.
+    unsigned n = __VERIFIER_nondet_uint();
+    for (unsigned i = 0; i < 3 && i < n; ++i)
       x += __VERIFIER_nondet_uint();
+    __VERIFIER_assume(n >= 3);
     __VERIFIER_assert(x != 42);
   }
 }

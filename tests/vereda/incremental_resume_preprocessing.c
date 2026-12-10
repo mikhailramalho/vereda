@@ -7,12 +7,17 @@
 // EXPECT: \[PROGRESS\] Resuming main
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern int __VERIFIER_nondet_int(void);
+extern void __VERIFIER_assume(int);
 void reach_error(void);
 #define N 5
 int sum(int x[N]) {
   long long ret = 0;
-  for (int i = 0; i < N; i++)
+  // A nondet n keeps the loop's exit test from folding (#1325); assuming
+  // n >= N after the loop keeps its trip count.
+  int n = __VERIFIER_nondet_int();
+  for (int i = 0; i < N && i < n; i++)
     ret = ret + x[i];
+  __VERIFIER_assume(n >= N);
   return ret;
 }
 int main(void) {

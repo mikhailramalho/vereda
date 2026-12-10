@@ -8,10 +8,15 @@
 // EXPECT: VERIFICATION FAILED
 extern void __VERIFIER_assert(int);
 extern int nondet(void);
+extern void __VERIFIER_assume(int);
 int main(void) {
   int x = nondet();
-  for (int i = 0; i < 2; i++)
+  // A nondet n keeps the loop's exit test from folding (#1325); assuming
+  // n >= 2 after the loop keeps its trip count.
+  int n = nondet();
+  for (int i = 0; i < 2 && i < n; i++)
     x++;
+  __VERIFIER_assume(n >= 2);
   __VERIFIER_assert(x != 3);
   __VERIFIER_assert(x != 4);
   return 0;
