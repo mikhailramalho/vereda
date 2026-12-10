@@ -426,13 +426,14 @@ char *strsep(char **sp, const char *delim) {
   return tok;
 }
 
+// The length is known before any byte is copied, so each of these copies
+// with one memcpy, not a second loop over the characters.
 size_t strlcpy(char *dst, const char *src, size_t size) {
-  size_t i = 0;
   size_t srclen = strlen(src);
   if (size > 0) {
-    for (; i < size - 1 && src[i]; ++i)
-      dst[i] = src[i];
-    dst[i] = 0;
+    size_t n = srclen < size - 1 ? srclen : size - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
   }
   return srclen;
 }
@@ -445,10 +446,9 @@ size_t strlcat(char *dst, const char *src, size_t size) {
   while (dstlen < size && dst[dstlen])
     ++dstlen;
   if (dstlen != size) {
-    size_t i = 0;
-    for (; i < size - dstlen - 1 && i < srclen; ++i)
-      dst[dstlen + i] = src[i];
-    dst[dstlen + i] = 0;
+    size_t n = srclen < size - dstlen - 1 ? srclen : size - dstlen - 1;
+    memcpy(dst + dstlen, src, n);
+    dst[dstlen + n] = 0;
   }
   return dstlen + srclen;
 }
@@ -456,10 +456,9 @@ size_t strlcat(char *dst, const char *src, size_t size) {
 size_t wcslcpy(wchar_t *dst, const wchar_t *src, size_t size) {
   size_t srclen = wcslen(src);
   if (size > 0) {
-    size_t i = 0;
-    for (; i < size - 1 && src[i]; ++i)
-      dst[i] = src[i];
-    dst[i] = 0;
+    size_t n = srclen < size - 1 ? srclen : size - 1;
+    wmemcpy(dst, src, n);
+    dst[n] = 0;
   }
   return srclen;
 }
@@ -472,10 +471,9 @@ size_t wcslcat(wchar_t *dst, const wchar_t *src, size_t size) {
   while (dstlen < size && dst[dstlen])
     ++dstlen;
   if (dstlen != size) {
-    size_t i = 0;
-    for (; i < size - dstlen - 1 && i < srclen; ++i)
-      dst[dstlen + i] = src[i];
-    dst[dstlen + i] = 0;
+    size_t n = srclen < size - dstlen - 1 ? srclen : size - dstlen - 1;
+    wmemcpy(dst + dstlen, src, n);
+    dst[dstlen + n] = 0;
   }
   return dstlen + srclen;
 }
@@ -545,7 +543,7 @@ char *__strcpy_chk(char *dst, const char *src, size_t destlen) {
   size_t srclen = strlen(src);
   if (srclen >= destlen)
     __chk_fail();
-  return strcpy(dst, src);
+  return memcpy(dst, src, srclen + 1);
 }
 
 char *__stpcpy_chk(char *dst, const char *src, size_t destlen) {

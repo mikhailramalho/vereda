@@ -3253,9 +3253,10 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
   return r;
 }
 
-Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth) {
+Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth, bool keep) {
   llvm::DenseMap<const void *, Ref> memo;
-  clearScratch(); // known stays as it is through the walk
+  if (!keep)
+    clearScratch(); // known stays as it is through the walk
   bool outer = inAssuming;
   inAssuming = true;
   Ref r = assumed(e, known, memo, budget, truth);
