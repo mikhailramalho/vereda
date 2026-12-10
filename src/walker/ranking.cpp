@@ -21,8 +21,6 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   for (const Argument &arg : entry.args())
     if (!arg.getType()->isIntegerTy())
       return false;
-  DominatorTree dt(entry);
-  LoopInfo li(dt);
   // The transition walker truncates an inner loop while recording an
   // outer iteration. That is not its complete effect, so refuse outer ranks.
   if (!target.getSubLoops().empty())
@@ -68,6 +66,8 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   };
   if (!all_of(loop->blocks(), [&](BasicBlock *b) { return all_of(*b, total); }))
     return false;
+  DominatorTree dt(entry);
+  LoopInfo li(dt);
   TargetLibraryInfoImpl tli(entry.getParent()->getTargetTriple());
   analysis::Loops loops(entry, dt, li, tli, {}, false);
   std::vector<unsigned> candidates;
