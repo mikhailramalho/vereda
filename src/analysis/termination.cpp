@@ -513,6 +513,21 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
   }
 }
 
+// Replace an integer or void call by a fresh nondet value of its type.
+static void replaceByNondet(CallInst *call) {
+  if (!call->getType()->isVoidTy()) {
+    std::string name = "__VERIFIER_nondet_termination_i" +
+                       std::to_string(call->getType()->getIntegerBitWidth());
+    // Function::Create gives a fresh declaration even if the source used
+    // this name, so no existing definition or signature supplies behaviour.
+    auto *nondet = Function::Create(FunctionType::get(call->getType(), false),
+                                    GlobalValue::ExternalLinkage, name, call->getModule());
+    IRBuilder<> builder(call);
+    call->replaceAllUsesWith(builder.CreateCall(nondet));
+  }
+  call->eraseFromParent();
+}
+
 // Replace pure recursive calls only after proving a finite unsigned argument
 // rank for every recursive component. An unchanged argument is allowed only
 // on edges whose graph is acyclic: every call cycle must decrease the rank.
@@ -614,19 +629,8 @@ static bool removeDescendingRecursion(Function &entry,
   }
   if (remove.empty())
     return false;
-  for (CallInst *call : remove) {
-    if (!call->getType()->isVoidTy()) {
-      std::string name = "__VERIFIER_nondet_termination_i" +
-                         std::to_string(call->getType()->getIntegerBitWidth());
-      // Function::Create gives a fresh declaration even if the source used
-      // this name, so no existing definition or signature supplies behaviour.
-      auto *nondet = Function::Create(FunctionType::get(call->getType(), false),
-                                      GlobalValue::ExternalLinkage, name, m);
-      IRBuilder<> builder(call);
-      call->replaceAllUsesWith(builder.CreateCall(nondet));
-    }
-    call->eraseFromParent();
-  }
+  for (CallInst *call : remove)
+    replaceByNondet(call);
   return true;
 }
 
@@ -967,13 +971,79 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
   }
   if (!p.callbacks)
     assumeExits(functions, *main, origin);
+  // A helper is loop-free total integer code without an assumption once its
+  // own helper calls are inlined (totalIntegerSSA checks those calls as it
+  // checks a recursive component's). Inlining a call to one gives SCEV only
+  // its result. Where no branch, assumption, memory access, other call or
+  // return to a caller depends on that result, a fresh nondet value stands
+  // for it with the same counts, where inlining a chain of helpers each
+  // calling the next twice copies the last one exponentially often (#1314).
+  SmallPtrSet<Function *, 16> helpers;
+  {
+    SmallVector<Function *, 16> loopFree;
+    for (Function *f : functions)
+      if (LoopInfo(DominatorTree(*f)).empty())
+        loopFree.push_back(f);
+    for (bool grown = true; grown;) {
+      grown = false;
+      for (Function *f : loopFree)
+        if (!helpers.contains(f) && totalIntegerSSA(*f, nullptr, &helpers)) {
+          helpers.insert(f);
+          grown = true;
+        }
+    }
+  }
+  for (Function *f : functions) {
+    auto helperCall = [&](Instruction &inst) {
+      auto *call = dyn_cast<CallInst>(&inst);
+      Function *callee = call ? ir::calledFunction(*call) : nullptr;
+      return callee && helpers.contains(callee) &&
+             call->getFunctionType() == callee->getFunctionType() &&
+             !call->hasOperandBundles() && !call->isMustTailCall();
+    };
+    SmallPtrSet<Instruction *, 32> used;
+    SmallVector<Instruction *, 64> work;
+    for (Instruction &inst : instructions(*f))
+      if (!helperCall(inst) && !(isa<ReturnInst>(inst) && f == main) &&
+          !is_contained<unsigned>({Instruction::PHI, Instruction::Add, Instruction::Sub,
+                                   Instruction::Mul, Instruction::And, Instruction::Or,
+                                   Instruction::Xor, Instruction::Select, Instruction::Trunc,
+                                   Instruction::ZExt, Instruction::SExt, Instruction::ICmp,
+                                   Instruction::Shl, Instruction::LShr, Instruction::AShr},
+                                  inst.getOpcode()) &&
+          used.insert(&inst).second)
+        work.push_back(&inst);
+    while (!work.empty())
+      for (Value *operand : work.pop_back_val()->operands())
+        if (auto *inst = dyn_cast<Instruction>(operand); inst && used.insert(inst).second)
+          work.push_back(inst);
+    SmallVector<CallInst *, 8> unused;
+    for (Instruction &inst : instructions(*f))
+      if (helperCall(inst) && !used.contains(&inst))
+        unused.push_back(cast<CallInst>(&inst));
+    for (CallInst *call : unused)
+      replaceByNondet(call);
+  }
+  // The functions the copy's entry still reaches.
+  auto reach = [&] {
+    SmallVector<Function *, 16> reached{main};
+    SmallPtrSet<Function *, 16> seen{main};
+    for (size_t i = 0; i < reached.size(); ++i)
+      for (Instruction &inst : instructions(*reached[i]))
+        if (auto *call = dyn_cast<CallInst>(&inst))
+          if (Function *callee = ir::calledFunction(*call);
+              callee && !callee->isDeclaration() && seen.insert(callee).second)
+            reached.push_back(callee);
+    return reached;
+  };
+  SmallVector<Function *, 16> reached = reach();
   // Inline loop-free callees left with only total integer operations, such
   // as assume_abort_if_not, so their assumptions reach the caller's loops.
   // The audit above rules out recursion.
   for (bool inlined = true; inlined;) {
     inlined = false;
     SmallVector<CallInst *, 8> calls; // inlining splits blocks: collect first
-    for (Function *f : functions)
+    for (Function *f : reached)
       for (Instruction &inst : instructions(*f))
         if (auto *call = dyn_cast<CallInst>(&inst))
           if (Function *callee = ir::calledFunction(*call);
@@ -985,15 +1055,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
       inlined |= InlineFunction(*call, info).isSuccess();
     }
   }
-  // The functions the copy's entry still reaches.
-  SmallVector<Function *, 16> reached{main};
-  SmallPtrSet<Function *, 16> seen{main};
-  for (size_t i = 0; i < reached.size(); ++i)
-    for (Instruction &inst : instructions(*reached[i]))
-      if (auto *call = dyn_cast<CallInst>(&inst))
-        if (Function *callee = ir::calledFunction(*call);
-            callee && !callee->isDeclaration() && seen.insert(callee).second)
-          reached.push_back(callee);
+  reached = reach();
   bool trusted = any_of(reached, [&](Function *f) {
     return any_of(instructions(*f), [&](const Instruction &inst) {
       return inst.getMetadata("vereda.verifier.assume") == origin;
