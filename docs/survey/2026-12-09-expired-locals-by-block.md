@@ -55,5 +55,6 @@ of the samples at 8000 are in `DominatorTree::dominates`, called from
 whether some store dominates it: loads times stores of one local, here the
 24,000 of each of the accumulator `s`.
 
-Follow-up issues: `writtenBeforeRead` is quadratic in the loads and stores of
-one local (to be filed).
+Follow-up issues: #1245 (its second item: after this change 59% of the samples
+on the `locals_` probe at N = 8000 are in `DominatorTree::dominates`, called
+from `writtenBeforeRead`, loads times stores of one local).
