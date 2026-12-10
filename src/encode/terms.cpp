@@ -3201,9 +3201,16 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, K
     if (int d = decided(x, known, truth); d >= 0) {
       r = boolean(d);
     } else {
+      // Without truth the walk cannot tell a test the path's guards hold
+      // from any other, so one the bounds do not settle stays the term it
+      // is: rebuilt over its operands as the path sees them, it would be a
+      // second test of the same thing, and the solver would have to prove
+      // the two equal, through a multiplier when they compare products
+      // (#1382). With truth a test the guards hold was settled above.
       auto [p, q] = go2(a, b);
       if (p != a || q != b)
-        r = rebuild(*n, p, q, c);
+        if (Ref s = rebuild(*n, p, q, c); truth || isTrue(s) || isFalse(s))
+          r = s;
     }
     break;
   case Op::Not:
