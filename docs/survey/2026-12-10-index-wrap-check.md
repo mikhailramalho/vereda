@@ -107,5 +107,4 @@ being summarised, as `__vereda_check_deref` does. Under `unreach-call`,
   That is undefined in C, but under `valid-memsafety` it is reported as an
   invalid dereference.
 
-Follow-up issues: none filed yet; the four gaps above are listed in the pull
-request for #1378.
+Follow-up issues: #1404, #1405
