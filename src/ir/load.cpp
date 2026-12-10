@@ -57,8 +57,10 @@ using namespace llvm;
 namespace vereda::ir {
 
 // Keep the check even when mem2reg or InstCombine removes an unused division.
-static void checkDivisors(Module &m) {
+static void checkDivisors(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   for (Function &f : m) {
+    if (only && !only->contains(&f))
+      continue;
     SmallVector<Instruction *, 16> divisions;
     for (Instruction &i : instructions(f))
       if (i.getOpcode() == Instruction::SDiv || i.getOpcode() == Instruction::UDiv ||
@@ -189,7 +191,7 @@ static Function *derefCheckFunction(Module &m) {
   return fn;
 }
 
-static void checkDereferences(Module &m) {
+static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   LLVMContext &ctx = m.getContext();
   auto *ptr = PointerType::getUnqual(ctx);
   auto *i64 = Type::getInt64Ty(ctx);
@@ -200,6 +202,8 @@ static void checkDereferences(Module &m) {
     unsigned kind;
   };
   for (Function &f : m) {
+    if (only && !only->contains(&f))
+      continue;
     SmallVector<Access, 16> accesses;
     for (Instruction &i : instructions(f)) {
       Value *p = getLoadStorePointerOperand(&i);
@@ -471,8 +475,10 @@ static bool maskedCountZero(Value *root, Value *arg, unsigned budget) {
   return true;
 }
 
-static void checkCountZeros(Module &m) {
+static void checkCountZeros(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   for (Function &f : m) {
+    if (only && !only->contains(&f))
+      continue;
     SmallVector<IntrinsicInst *, 8> calls;
     for (Instruction &i : instructions(f))
       if (auto *c = dyn_cast<IntrinsicInst>(&i);
@@ -562,7 +568,8 @@ static bool compiledByClang(const Module &m) {
 // array ownership. fromClang: the module is clang's unoptimised IR, where a
 // load, store or aggregate copy through castFromDeclaration needs the
 // alignment clang dropped.
-static void checkAlignments(Module &m, bool fromClang) {
+static void checkAlignments(Module &m, bool fromClang,
+                            const SmallPtrSetImpl<Function *> *only = nullptr) {
   const DataLayout &dl = m.getDataLayout();
   Function *check = nullptr;
   auto getCheck = [&]() -> Function * {
@@ -580,7 +587,7 @@ static void checkAlignments(Module &m, bool fromClang) {
     return check;
   };
   for (Function &f : m) {
-    if (f.isDeclaration())
+    if (f.isDeclaration() || (only && !only->contains(&f)))
       continue;
     SmallVector<std::tuple<Instruction *, Value *, uint64_t>, 16> accesses;
     for (Instruction &i : instructions(f)) {
@@ -1035,8 +1042,10 @@ static void nameSanitizerChecks(Module &m) {
 // Instrument raw fptosi/fptoui instructions with exact C11 6.3.1.4p1 range
 // checks (open bounds on the truncated value, rejecting NaN and infinities)
 // without rounded floating-point limit constants.
-static void checkFloatCasts(Module &m) {
+static void checkFloatCasts(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   for (Function &f : m) {
+    if (only && !only->contains(&f))
+      continue;
     SmallVector<CastInst *, 8> casts;
     for (Instruction &i : instructions(f))
       if (auto *c = dyn_cast<CastInst>(&i);
@@ -3142,22 +3151,14 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
                               ".bc");
   if (dir.empty() || !sys::fs::exists(path))
     return Error::success();
+  // Read lazily: the linker reads the bodies of the few functions the
+  // program needs, not those of every model.
   SMDiagnostic diag;
-  std::unique_ptr<Module> models = parseIRFile(path, diag, m.getContext());
+  std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, m.getContext());
   if (!models)
     return createStringError(inconvertibleErrorCode(), "cannot read " + path);
   models->setTargetTriple(m.getTargetTriple());
   models->setDataLayout(m.getDataLayout());
-  if (divByZeroCheck)
-    checkDivisors(*models);
-  if (countZeroCheck)
-    checkCountZeros(*models);
-  if (floatCastOverflowCheck)
-    checkFloatCasts(*models);
-  if (alignmentCheck)
-    checkAlignments(*models, false);
-  if (derefCheck)
-    checkDereferences(*models);
   // A program calling a library function with a signature lowerCalls cannot
   // convert (double remainder(double), ESBMC's github_10007) calls a
   // function of its own, not the model, which stays unlinked so the call
@@ -3169,8 +3170,27 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
             return c && c->getCalledOperand() == d && !compatible(*c, f, m.getDataLayout());
           }))
         f.deleteBody();
+  SmallPtrSet<Function *, 16> own, linked;
+  for (Function &f : m)
+    if (!f.isDeclaration())
+      own.insert(&f);
   if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
     return createStringError(inconvertibleErrorCode(), "cannot link " + path);
+  // The program's functions have their checks; the models it now holds get
+  // theirs here, each once.
+  for (Function &f : m)
+    if (!f.isDeclaration() && !own.contains(&f))
+      linked.insert(&f);
+  if (divByZeroCheck)
+    checkDivisors(m, &linked);
+  if (countZeroCheck)
+    checkCountZeros(m, &linked);
+  if (floatCastOverflowCheck)
+    checkFloatCasts(m, &linked);
+  if (alignmentCheck)
+    checkAlignments(m, false, &linked);
+  if (derefCheck)
+    checkDereferences(m, &linked);
   lowerCalls(m, derefCheck);
   stripUBAssumptions(m);
   return Error::success();
