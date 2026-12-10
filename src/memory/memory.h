@@ -100,6 +100,8 @@ public:
 
   unsigned pointerBits() const { return ptrBits; }
   size_t objectCount() const { return objects.size(); }
+  // Whether the walk has allocated a heap object on any path so far.
+  bool anyHeap() const { return firstHeap < objects.size(); }
   // Snapshot of the object table for rolling back suffix-only allocations in
   // incremental BMC when no layout, bases, or sizes constraints were emitted.
   struct ObjectMark {
@@ -564,6 +566,7 @@ private:
   const llvm::DataLayout &dl;
   unsigned ptrBits;
   std::vector<Object> objects; // index = object id; 0 is null
+  size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
   bool allBaseRows = false;        // an opaque ID can also name future objects

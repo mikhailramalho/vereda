@@ -415,6 +415,9 @@ private:
   // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id.
   Facts assumedFacts;
   llvm::DenseMap<const void *, Term> assumedCache;
+  // Terms::scratchClears after the last assuming(): while it is unchanged,
+  // Terms' scratch holds ranges under assumedFacts only.
+  uint64_t assumedClears = 0;
   // The symbols fresh() made; per name, the next number it gives, the
   // numbers at the active checkpoint, and how many it has made.
   unsigned freshCount = 0;

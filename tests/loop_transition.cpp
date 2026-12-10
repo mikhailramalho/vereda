@@ -7,8 +7,12 @@
 #include "ir/load.h"
 #include "solver/solver.h"
 #include "walker/walker.h"
+#include "walker/ranking.h"
 #include <cassert>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 #include <string>
@@ -1160,7 +1164,64 @@ exit:
   }
 }
 
+static void rankingGuardDependencies() {
+  // Parse directly so preparation cannot fold away the dependency being
+  // audited. Only the first expression is total integer SSA.
+  for (const char *expression : {"add i32 %step, 0", "select i1 undef, i32 %step, i32 1",
+                                "select i1 poison, i32 %step, i32 1",
+                                "sdiv i32 %step, 2"}) {
+    llvm::LLVMContext ctx;
+    llvm::SMDiagnostic error;
+    std::string source = std::string(Header) + R"(
+define void @main(i32 %count, i32 %x, i32 %step) {
+entry: br label %prefix
+prefix:
+  %n = phi i32 [ %count, %entry ], [ %dec, %body ]
+  %more = icmp ugt i32 %n, 0
+  br i1 %more, label %body, label %guard
+body:
+  %dec = sub i32 %n, 1
+  br label %prefix
+guard:
+  %y = )" + expression + R"(
+  %positive = icmp sge i32 %y, 1
+  br i1 %positive, label %loop, label %done
+loop:
+  %i = phi i32 [ %x, %guard ], [ %next, %back ]
+  %go = icmp sge i32 %i, 0
+  br i1 %go, label %back, label %done
+back:
+  %next = sub i32 %i, %y
+  br label %loop
+done: ret void
+})";
+    auto m = llvm::parseAssemblyString(source, error, ctx);
+    assert(m);
+    llvm::Function &f = *m->getFunction("main");
+    llvm::DominatorTree dt(f);
+    llvm::LoopInfo li(dt);
+    llvm::Loop *target = nullptr;
+    for (llvm::BasicBlock &block : f)
+      if (block.getName() == "loop")
+        target = li.getLoopFor(&block);
+    assert(target);
+    auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+    assert(created);
+    auto &s = **created;
+    encode::Terms t(s);
+    memory::Memory mem(t, m->getDataLayout());
+    encode::Encoder enc(t, mem);
+    walker::Options opts;
+    bool ranked = walker::ranking(*target, opts, enc, mem,
+                                  [&](Term bad, llvm::ArrayRef<Term>, std::vector<llvm::APInt> &) {
+      return s.checkSatAssuming({t.solverTerm(bad)}) == camada::CheckResult::UNSAT;
+    });
+    assert(ranked == (llvm::StringRef(expression).starts_with("add")));
+  }
+}
+
 int main() {
+  rankingGuardDependencies();
   pointerPhiInitialisation();
   pointerPhiRefusals();
   pointerPhiFixedArgument();
