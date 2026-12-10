@@ -1212,7 +1212,8 @@ done: ret void
     memory::Memory mem(t, m->getDataLayout());
     encode::Encoder enc(t, mem);
     walker::Options opts;
-    bool ranked = walker::ranking(*target, opts, enc, mem, [&](Term bad) {
+    bool ranked = walker::ranking(*target, opts, enc, mem,
+                                  [&](Term bad, llvm::ArrayRef<Term>, std::vector<llvm::APInt> &) {
       return s.checkSatAssuming({t.solverTerm(bad)}) == camada::CheckResult::UNSAT;
     });
     assert(ranked == (llvm::StringRef(expression).starts_with("add")));
