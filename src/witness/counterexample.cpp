@@ -165,17 +165,20 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       holders.clear();
       holderFrame = step.frame;
     }
-    if (step.kind == walker::Step::Assumption) {
-      os << "\nAssumption:\n  ";
-      writeLoc(loc);
-      os << "\n  " << trace.text(step) << "\n";
-      continue;
-    }
     StringRef file = loc.file;
     if (!showLibraryStates && file.consume_front("/rustc/")) {
       auto [hash, rest] = file.split('/');
       if (!hash.empty() && rest.starts_with("library/"))
         continue;
+    }
+    if (step.kind == walker::Step::Assumption) {
+      // Library models have no source location; do not print their constraints.
+      if (loc.file.empty() || loc.file == "<unknown>" || !loc.line)
+        continue;
+      os << "\nAssumption ";
+      writeLoc(loc);
+      os << " thread 0\n  " << trace.text(step) << "\n";
+      continue;
     }
     StringRef text = trace.text(step);
     bool isUnsigned = step.isUnsigned;
