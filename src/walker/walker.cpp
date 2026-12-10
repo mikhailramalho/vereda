@@ -3928,6 +3928,10 @@ private:
       return guard;
     if (name == "strlen" && !callee->getSubprogram() && strlenFunction(c, guard, st))
       return guard;
+    // Their models read only the first byte, to cost no unwinding.
+    if ((name == "puts" || name == "fputs" || name == "perror") && !callee->getSubprogram() &&
+        !c.arg_empty())
+      stringRead(c, guard, c.getArgOperand(0), st);
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -4548,6 +4552,12 @@ private:
       }
       Value *a = c.getArgOperand(arg++);
       if (f[i] != 'n') {
+        // A string is read through its end or its precision, unless a wide
+        // conversion before it may have failed first.
+        const APInt *digits = precision ? t.constant(precision) : nullptr;
+        if (f[i] == 's' && l.empty() && wide.empty() && (!precision || digits))
+          stringRead(c, t.land(guard, reached), a, input,
+                     digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX);
         // Examined at the next %n, so none after the last.
         if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
           wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
@@ -5920,6 +5930,64 @@ private:
     return true;
   }
 
+  // The bytes of the string at p as terms, through the first known to be
+  // zero (terminated), else the first limit ones, else all that are left of
+  // its object (room). None unless p points into a known finite object with
+  // at most `most` bytes left and its validity and lifetime are settled.
+  struct StringBytes {
+    SmallVector<Term, 32> bytes;
+    uint64_t room;
+    bool terminated = false;
+  };
+  std::optional<StringBytes> stringBytes(LLVMContext &ctx, Term p, memory::State &st,
+                                         uint64_t limit = UINT64_MAX,
+                                         uint64_t most = memory::Memory::MaxBytes) {
+    const APInt *obj = t.constant(mem.object(p));
+    const APInt *size = t.constant(mem.size(mem.object(p)));
+    const APInt *off = t.constant(mem.offset(p));
+    if (!obj || obj->isZero() || !size || !off || off->uge(*size) || (*size - *off).ugt(most))
+      return std::nullopt;
+    std::vector<uint64_t> locals;
+    if (!t.isFalse(enc.assuming(mem.freed(st, p))) ||
+        !t.isFalse(enc.assuming(mem.garbage(p))) ||
+        !t.isFalse(enc.assuming(mem.expired(st, p, locals))))
+      return std::nullopt;
+    StringBytes s{{}, (*size - *off).getZExtValue()};
+    Type *i8 = Type::getInt8Ty(ctx);
+    for (uint64_t i = 0; i < std::min(s.room, limit) && !s.terminated; ++i) {
+      s.bytes.push_back(enc.assuming(mem.load(st, mem.advance(p, t.bv(i, mem.pointerBits())), i8)));
+      s.terminated = t.isTrue(t.eq(s.bytes.back(), t.bv(0, 8)));
+    }
+    return s;
+  }
+
+  // The string an output call reads at a: puts, fputs, perror, and a %s of
+  // a bodyless printf, which reads at most limit bytes for a precision (C17
+  // 7.21.6.1p8) and otherwise through a zero. When no byte left of the
+  // object can be the end, the read of the byte after the object is what
+  // fails, as in strlenFunction. Each byte left is a read term, so a string
+  // with more than MaxStringRead bytes left in its object is not checked:
+  // one printf of a string in a 250 KB struct took 3 s to walk.
+  static constexpr uint64_t MaxStringRead = 4096;
+  void stringRead(const Instruction &c, Term guard, Value *a, memory::State &st,
+                  uint64_t limit = UINT64_MAX) {
+    if (opts.uninitCheck || !a->getType()->isPointerTy())
+      return;
+    // Of a pointer that is null on one side, as an allocation that may fail
+    // gives, the other side: null has no string to read.
+    Term p = enc.value(a), ok, x, y;
+    if (t.choice(p, ok, x, y) && t.isTrue(mem.equal(y, mem.null())))
+      p = x, guard = t.land(guard, ok);
+    auto string = stringBytes(a->getContext(), p, st, limit, MaxStringRead);
+    if (!string || string->terminated || limit <= string->room)
+      return;
+    for (Term x : string->bytes)
+      guard = t.land(guard, t.lnot(t.eq(x, t.bv(0, 8))));
+    if (!t.isFalse(guard))
+      accessChecks(c, guard, mem.advance(p, t.bv(string->room, mem.pointerBits())),
+                   Type::getInt8Ty(a->getContext()), st);
+  }
+
   // A first-zero reduction over the remaining bytes of a finite object.
   // Reading terms is not executing reads. Interior reads are proved valid
   // by the constant object extent and lifetime; the remaining read check
@@ -5932,34 +6000,15 @@ private:
         !c.getArgOperand(0)->getType()->isPointerTy())
       return false;
     Term p = enc.value(c.getArgOperand(0));
-    const APInt *obj = t.constant(mem.object(p));
-    const APInt *size = t.constant(mem.size(mem.object(p)));
-    const APInt *off = t.constant(mem.offset(p));
-    if (!obj || obj->isZero() || !size || !off || off->uge(*size) ||
-        (*size - *off).ugt(memory::Memory::MaxBytes))
-      return false;
     // Let the model perform its dereference instrumentation for pointers
     // whose validity or lifetime is not already settled.
-    std::vector<uint64_t> locals;
-    if (!t.isFalse(enc.assuming(mem.freed(st, p))) ||
-        !t.isFalse(enc.assuming(mem.garbage(p))) ||
-        !t.isFalse(enc.assuming(mem.expired(st, p, locals))))
+    auto string = stringBytes(c.getContext(), p, st);
+    if (!string)
       return false;
     Type *i8 = Type::getInt8Ty(c.getContext());
-    SmallVector<Term, 32> bytes;
-    bool symbolic = false, terminated = false;
-    uint64_t bound = (*size - *off).getZExtValue();
-    for (uint64_t i = 0; i < bound; ++i) {
-      Term x = enc.assuming(mem.load(st, mem.advance(p, t.bv(i, mem.pointerBits())), i8));
-      symbolic |= !t.constant(x);
-      bytes.push_back(x);
-      if (t.isTrue(t.eq(x, t.bv(0, 8)))) {
-        terminated = true;
-        break;
-      }
-    }
+    auto &[bytes, bound, terminated] = *string;
     // Concrete strings keep their cheap, folding C model.
-    if (!symbolic)
+    if (all_of(bytes, [&](Term x) { return t.constant(x); }))
       return false;
     unsigned bits = c.getType()->getIntegerBitWidth();
     // The sentinel cannot be a defined result: every in-object index is
