@@ -328,8 +328,15 @@ public:
         if (auto *c = dyn_cast<CallInst>(&i))
           if (auto *f = ir::calledFunction(*c);
               f && f->getName().starts_with("__VERIFIER_nondet_")) {
+            // Replacing a call by an input choice must not skip program code.
             if (input || !loop.contains(&bb) || !c->getType()->isIntegerTy() ||
-                c->arg_size() ||
+                c->arg_size() || !f->isDeclaration() ||
+                c->getCalledFunction() != f || !f->arg_empty() ||
+                c->getFunctionType() != f->getFunctionType() ||
+                c->getCallingConv() != CallingConv::C ||
+                f->getCallingConv() != CallingConv::C ||
+                c->doesNotReturn() || f->doesNotReturn() ||
+                c->hasOperandBundles() ||
                 f->getName().starts_with("__VERIFIER_nondet_uninitialised"))
               return std::nullopt;
             input = c;
