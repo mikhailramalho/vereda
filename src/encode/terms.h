@@ -323,8 +323,13 @@ public:
   // equal to (or always is) reads below it (or the value stored), through
   // not, and, or, ite, concat, extract, extensions and a select's index,
   // over at most a budget of nodes. Equal to e only where known's bounds
-  // hold, so it is never cached here; e itself when nothing folds.
-  Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {});
+  // hold, so it is never cached here; e itself when nothing folds. keep,
+  // which a caller passes when its known is that of the last walk and
+  // scratchClears has not changed since, keeps the ranges that walk found.
+  Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {},
+               bool keep = false);
+  // How many times the ranges found under a known have been dropped.
+  uint64_t scratchClears = 0;
   // e where cond holds (or fails, when !holds), as assuming rebuilds it
   // under the bounds narrow finds in cond; e itself inside an assuming walk,
   // whose range queries share one cache.
@@ -595,6 +600,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // DenseMap shrinks when it clears, so a large query leaves no cost).
   llvm::DenseMap<const void *, std::optional<Range>> scratch;
   void clearScratch() {
+    ++scratchClears;
     scratch.clear();
     sscratch.clear();
     resetKnownBudgets();

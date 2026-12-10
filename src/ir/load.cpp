@@ -10,8 +10,8 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CycleAnalysis.h>
-#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/Loads.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -57,8 +57,10 @@ using namespace llvm;
 namespace vereda::ir {
 
 // Keep the check even when mem2reg or InstCombine removes an unused division.
-static void checkDivisors(Module &m) {
+static void checkDivisors(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   for (Function &f : m) {
+    if (only && !only->contains(&f))
+      continue;
     SmallVector<Instruction *, 16> divisions;
     for (Instruction &i : instructions(f))
       if (i.getOpcode() == Instruction::SDiv || i.getOpcode() == Instruction::UDiv ||
@@ -189,7 +191,7 @@ static Function *derefCheckFunction(Module &m) {
   return fn;
 }
 
-static void checkDereferences(Module &m) {
+static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   LLVMContext &ctx = m.getContext();
   auto *ptr = PointerType::getUnqual(ctx);
   auto *i64 = Type::getInt64Ty(ctx);
@@ -200,6 +202,8 @@ static void checkDereferences(Module &m) {
     unsigned kind;
   };
   for (Function &f : m) {
+    if (only && !only->contains(&f))
+      continue;
     SmallVector<Access, 16> accesses;
     for (Instruction &i : instructions(f)) {
       Value *p = getLoadStorePointerOperand(&i);
@@ -302,6 +306,7 @@ static void keepExpiredLocals(Module &m) {
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
+    SmallVector<AllocaInst *, 8> expired;
     for (Instruction &i : f.getEntryBlock()) {
       auto *a = dyn_cast<AllocaInst>(&i);
       if (!a || none_of(a->users(), [](User *u) {
@@ -323,32 +328,81 @@ static void keepExpiredLocals(Module &m) {
                    ui && (getLoadStorePointerOperand(ui) ||
                           (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
             accesses.insert(ui); // a call may read or write through it too
-      // Whether a's life may have ended where each block starts: a forward
-      // may-analysis, growing to a fixpoint.
-      auto run = [&](BasicBlock *b, bool dead, bool *accessed) {
-        for (Instruction &i : *b) {
-          auto *ii = dyn_cast<IntrinsicInst>(&i);
-          if (ii && ii->isLifetimeStartOrEnd() && ii->getArgOperand(0) == a)
-            dead = ii->getIntrinsicID() == Intrinsic::lifetime_end;
-          else if (dead && accesses.count(&i))
-            *accessed = true;
-        }
+      // a's markers and accesses, by block and in the block's order, so that
+      // the analysis reads these and not every instruction of the function
+      // once per local (#1234).
+      DenseMap<BasicBlock *, SmallVector<Instruction *, 4>> events;
+      for (User *u : a->users())
+        if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd())
+          events[ii->getParent()].push_back(ii);
+      for (Instruction *access : accesses)
+        events[access->getParent()].push_back(access);
+      // Whether some access may come after a's life has ended, with no
+      // lifetime.start between. Two searches answer it, a step of each in
+      // turn, and the first to run out of blocks settles it: forwards, the
+      // blocks a may be dead at the start of, from the blocks that leave it
+      // dead; backwards, the blocks an access may follow with no marker
+      // between, from the blocks whose first event is an access. A local
+      // that dies where the function returns ends the first at once, and
+      // one that lives in a block scope ends the second at its start. A
+      // block without events passes on what it gets.
+      bool accessed = false;
+      auto ends = [](Instruction *e) -> std::optional<bool> {
+        auto *ii = dyn_cast<IntrinsicInst>(e);
+        if (!ii || !ii->isLifetimeStartOrEnd())
+          return std::nullopt;
+        return ii->getIntrinsicID() == Intrinsic::lifetime_end;
+      };
+      auto run = [&](ArrayRef<Instruction *> es, bool dead) {
+        for (Instruction *e : es)
+          if (auto end = ends(e))
+            dead = *end;
+          else if (dead)
+            accessed = true;
         return dead;
       };
-      SmallPtrSet<BasicBlock *, 16> deadIn;
-      SmallVector<BasicBlock *, 16> work;
-      for (BasicBlock &b : f)
-        work.push_back(&b);
-      bool accessed = false;
-      while (!work.empty()) {
-        BasicBlock *b = work.pop_back_val();
-        if (run(b, deadIn.contains(b), &accessed))
-          for (BasicBlock *next : successors(b))
-            if (deadIn.insert(next).second)
-              work.push_back(next);
+      SmallPtrSet<BasicBlock *, 16> deadIn, accessOut;
+      SmallVector<BasicBlock *, 16> forwards, backwards;
+      auto leave = [&](BasicBlock *b) {
+        for (BasicBlock *next : successors(b))
+          if (deadIn.insert(next).second)
+            forwards.push_back(next);
+      };
+      auto enter = [&](BasicBlock *b) {
+        for (BasicBlock *prev : predecessors(b))
+          if (accessOut.insert(prev).second)
+            backwards.push_back(prev);
+      };
+      for (auto &[b, es] : events) {
+        sort(es, [](Instruction *x, Instruction *y) { return x->comesBefore(y); });
+        if (run(es, false))
+          leave(b);
+        if (!ends(es.front()))
+          enter(b);
       }
-      if (!accessed)
-        continue;
+      while (!accessed && !forwards.empty() && !backwards.empty()) {
+        BasicBlock *b = forwards.pop_back_val();
+        auto it = events.find(b);
+        if (it == events.end() || run(it->second, true))
+          leave(b);
+        b = backwards.pop_back_val();
+        it = events.find(b);
+        if (it == events.end())
+          enter(b);
+        else // without a marker, b's first event is an access: entered above
+          for (Instruction *e : reverse(it->second))
+            if (auto end = ends(e)) {
+              accessed |= *end;
+              break;
+            }
+      }
+      if (accessed)
+        expired.push_back(a);
+    }
+    // Made once the function's locals are all known: a call put in a block
+    // makes LLVM number the block's instructions again for the next
+    // comesBefore.
+    for (AllocaInst *a : expired) {
       if (!check)
         check = derefCheckFunction(m);
       a->setMetadata(AccessedAfterEnd, MDNode::get(m.getContext(), {}));
@@ -471,8 +525,10 @@ static bool maskedCountZero(Value *root, Value *arg, unsigned budget) {
   return true;
 }
 
-static void checkCountZeros(Module &m) {
+static void checkCountZeros(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   for (Function &f : m) {
+    if (only && !only->contains(&f))
+      continue;
     SmallVector<IntrinsicInst *, 8> calls;
     for (Instruction &i : instructions(f))
       if (auto *c = dyn_cast<IntrinsicInst>(&i);
@@ -562,7 +618,8 @@ static bool compiledByClang(const Module &m) {
 // array ownership. fromClang: the module is clang's unoptimised IR, where a
 // load, store or aggregate copy through castFromDeclaration needs the
 // alignment clang dropped.
-static void checkAlignments(Module &m, bool fromClang) {
+static void checkAlignments(Module &m, bool fromClang,
+                            const SmallPtrSetImpl<Function *> *only = nullptr) {
   const DataLayout &dl = m.getDataLayout();
   Function *check = nullptr;
   auto getCheck = [&]() -> Function * {
@@ -580,7 +637,7 @@ static void checkAlignments(Module &m, bool fromClang) {
     return check;
   };
   for (Function &f : m) {
-    if (f.isDeclaration())
+    if (f.isDeclaration() || (only && !only->contains(&f)))
       continue;
     SmallVector<std::tuple<Instruction *, Value *, uint64_t>, 16> accesses;
     for (Instruction &i : instructions(f)) {
@@ -1035,8 +1092,10 @@ static void nameSanitizerChecks(Module &m) {
 // Instrument raw fptosi/fptoui instructions with exact C11 6.3.1.4p1 range
 // checks (open bounds on the truncated value, rejecting NaN and infinities)
 // without rounded floating-point limit constants.
-static void checkFloatCasts(Module &m) {
+static void checkFloatCasts(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   for (Function &f : m) {
+    if (only && !only->contains(&f))
+      continue;
     SmallVector<CastInst *, 8> casts;
     for (Instruction &i : instructions(f))
       if (auto *c = dyn_cast<CastInst>(&i);
@@ -1272,11 +1331,16 @@ static void checkNonnullArguments(Module &m, bool enabled) {
 static void stripConstantUBAssumptions(Module &m) {
   SmallVector<std::pair<Constant *, bool>, 32> work;
   SmallPtrSet<Constant *, 32> seen;
-  SmallVector<ConstantExpr *, 16> expressions;
+  // Globals and constants without operands (integers, nulls, data arrays)
+  // hold no expression: a table of a million entries would otherwise put
+  // each field of each entry on the list, on every call.
+  auto add = [&](Value *v) {
+    if (auto *c = dyn_cast_or_null<Constant>(v); c && !isa<GlobalValue>(c) && c->getNumOperands())
+      work.emplace_back(c, false);
+  };
   auto addOperands = [&](User &u) {
     for (Value *v : u.operand_values())
-      if (auto *c = dyn_cast_or_null<Constant>(v))
-        work.emplace_back(c, false);
+      add(v);
   };
   for (GlobalValue &g : m.global_values())
     addOperands(g);
@@ -1285,50 +1349,54 @@ static void stripConstantUBAssumptions(Module &m) {
       addOperands(i);
       for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange())) {
         for (Value *v : d.location_ops())
-          if (auto *c = dyn_cast_or_null<Constant>(v))
-            work.emplace_back(c, false);
+          add(v);
         if (d.isDbgAssign())
-          if (auto *c = dyn_cast_or_null<Constant>(d.getAddress()))
-            work.emplace_back(c, false);
+          add(d.getAddress());
       }
     }
+  // Only the constants that change, each after its operands: an initialiser
+  // none of whose expressions carries a promise is neither rebuilt nor
+  // recorded.
+  DenseMap<Constant *, Constant *> clean;
+  auto remap = [&](Constant *c) { return clean.lookup_or(c, c); };
   while (!work.empty()) {
     auto [c, ready] = work.pop_back_val();
-    if (ready) {
-      if (auto *e = dyn_cast<ConstantExpr>(c))
-        expressions.push_back(e);
+    if (!ready) {
+      if (seen.insert(c).second) {
+        work.emplace_back(c, true);
+        addOperands(*c);
+      }
       continue;
     }
-    if (isa<GlobalValue>(c) || !seen.insert(c).second)
-      continue;
-    work.emplace_back(c, true);
-    addOperands(*c);
-  }
-  ValueToValueMapTy clean;
-  auto remap = [&](Constant *c) -> Constant * {
-    if (isa<GlobalValue>(c) || !c->getNumOperands())
-      return c;
-    auto it = clean.find(c);
-    return it != clean.end() ? cast<Constant>(it->second) : MapValue(c, clean);
-  };
-  bool changed = false;
-  for (ConstantExpr *c : expressions) {
-    SmallVector<Constant *, 8> operands;
-    for (Value *op : c->operand_values())
-      operands.push_back(remap(cast<Constant>(op)));
     Constant *value;
-    if (auto *gep = dyn_cast<GEPOperator>(c))
-      value = ConstantExpr::getGetElementPtr(gep->getSourceElementType(), operands[0],
-                                            ArrayRef(operands).drop_front(),
-                                            GEPNoWrapFlags::none());
-    else if (Instruction::isBinaryOp(c->getOpcode()))
-      value = ConstantExpr::get(c->getOpcode(), operands[0], operands[1], /*Flags=*/0);
-    else
-      value = c->getWithOperands(operands);
-    clean[c] = value;
-    changed |= value != c;
+    if (auto *e = dyn_cast<ConstantExpr>(c)) {
+      SmallVector<Constant *, 8> operands;
+      for (Value *op : e->operand_values())
+        operands.push_back(remap(cast<Constant>(op)));
+      if (auto *gep = dyn_cast<GEPOperator>(e))
+        value = ConstantExpr::getGetElementPtr(gep->getSourceElementType(), operands[0],
+                                              ArrayRef(operands).drop_front(),
+                                              GEPNoWrapFlags::none());
+      else if (Instruction::isBinaryOp(e->getOpcode()))
+        value = ConstantExpr::get(e->getOpcode(), operands[0], operands[1], /*Flags=*/0);
+      else
+        value = e->getWithOperands(operands);
+    } else {
+      if (none_of(c->operand_values(), [&](Value *op) {
+            auto *o = dyn_cast<Constant>(op);
+            return o && clean.contains(o);
+          }))
+        continue;
+      ValueToValueMapTy operands; // all given, so that MapValue rebuilds c alone
+      for (Value *op : c->operand_values())
+        if (auto *o = dyn_cast<Constant>(op))
+          operands[o] = remap(o);
+      value = MapValue(c, operands);
+    }
+    if (value != c)
+      clean[c] = value;
   }
-  if (!changed)
+  if (clean.empty())
     return;
   auto remapOperands = [&](User &u) {
     for (Use &op : u.operands())
@@ -1551,7 +1619,11 @@ static void lowerCalls(Module &m, bool checkTargets) {
                                : nullptr;
                  return f && (handlers.insert(f), true);
                });
-  for (CallInst *c : calls) {
+  // Back to front, so that each split moves only the instructions up to the
+  // call lowered before it, and every tail is named after the block the
+  // program has, not after the tail before it: front to back, K calls in one
+  // block moved K^2 instructions and made K^2 bytes of names.
+  for (CallInst *c : reverse(calls)) {
     IRBuilder<> b(c);
     if (auto *f = calledFunction(*c)) {
       if (f->isDeclaration() || !compatible(*c, *f, dl))
@@ -2284,9 +2356,94 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
     else if (auto *ii = dyn_cast<IntrinsicInst>(u); !ii || !ii->isLifetimeStartOrEnd())
       return false;
   }
+  // Whether some store dominates each load, without asking the tree about
+  // every pair, which is quadratic for a local written and read all over a
+  // function (the state of a switch-based machine). A store in the load's
+  // block decides by position; otherwise only another block's store can,
+  // and of the store blocks only the outermost matter, which are disjoint
+  // ranges of the tree's depth-first numbers.
+  DenseMap<const BasicBlock *, StoreInst *> first; // of each block
+  for (StoreInst *st : stores)
+    if (StoreInst *&f = first[st->getParent()]; !f || st->comesBefore(f))
+      f = st;
+  dt.updateDFSNumbers();
+  SmallVector<std::pair<unsigned, unsigned>, 2> ranges, outermost;
+  for (auto &[bb, st] : first)
+    if (const DomTreeNode *n = dt.getNode(bb)) // an unreachable store dominates nothing
+      ranges.emplace_back(n->getDFSNumIn(), n->getDFSNumOut());
+  sort(ranges);
+  for (auto &r : ranges)
+    if (outermost.empty() || r.first > outermost.back().second)
+      outermost.push_back(r);
   return all_of(loads, [&](LoadInst *ld) {
-    return any_of(stores, [&](StoreInst *st) { return dt.dominates(st, ld); });
+    const DomTreeNode *n = dt.getNode(ld->getParent());
+    if (!n) // every store dominates an unreachable load
+      return !stores.empty();
+    if (StoreInst *st = first.lookup(ld->getParent()); st && st->comesBefore(ld))
+      return true;
+    auto it = upper_bound(outermost, std::pair(n->getDFSNumIn(), ~0u));
+    return it != outermost.begin() && n->getDFSNumIn() != std::prev(it)->first &&
+           n->getDFSNumOut() <= std::prev(it)->second;
   });
+}
+
+// Whether, on every path, each store to a finds it live (past a
+// lifetime.start, with no lifetime.end since) and each load finds it written
+// since its latest lifetime.start: promotion then gives each load exactly the
+// value it reads. A block-scope local in a loop, ended and started again on
+// every iteration, qualifies when each iteration writes it before reading it.
+static bool liveWhenAccessed(AllocaInst &a) {
+  enum State : uint8_t { Dead, Live, Written };
+  // What each block with an access or marker does to each state it may be
+  // entered in, and whether its accesses are then defined.
+  struct Effect {
+    State out[3];
+    bool ok[3];
+  };
+  DenseMap<const BasicBlock *, SmallVector<Instruction *, 4>> uses;
+  for (User *u : a.users())
+    uses[cast<Instruction>(u)->getParent()].push_back(cast<Instruction>(u));
+  DenseMap<const BasicBlock *, Effect> effects;
+  for (auto &[bb, insts] : uses) {
+    sort(insts, [](Instruction *x, Instruction *y) { return x->comesBefore(y); });
+    Effect &e = effects[bb];
+    for (State from : {Dead, Live, Written}) {
+      State s = from;
+      bool ok = true;
+      for (Instruction *i : insts) {
+        if (auto *ii = dyn_cast<IntrinsicInst>(i)) {
+          s = ii->getIntrinsicID() == Intrinsic::lifetime_start ? Live : Dead;
+        } else if (isa<StoreInst>(i)) {
+          ok &= s != Dead;
+          s = Written;
+        } else {
+          ok &= s == Written;
+        }
+      }
+      e.out[from] = s;
+      e.ok[from] = ok;
+    }
+  }
+  // The weakest state each block is entered in; it only falls, so each
+  // block is visited at most three times.
+  const BasicBlock *entry = &a.getFunction()->getEntryBlock();
+  DenseMap<const BasicBlock *, State> in{{entry, Dead}};
+  SmallVector<const BasicBlock *, 16> work{entry};
+  while (!work.empty()) {
+    const BasicBlock *bb = work.pop_back_val();
+    State s = in.lookup(bb);
+    if (auto e = effects.find(bb); e != effects.end()) {
+      if (!e->second.ok[s])
+        return false;
+      s = e->second.out[s];
+    }
+    for (const BasicBlock *succ : successors(bb))
+      if (auto [it, inserted] = in.try_emplace(succ, s); inserted || s < it->second) {
+        it->second = s;
+        work.push_back(succ);
+      }
+  }
+  return true;
 }
 
 // A SAT cycle needs concrete reachability, unlike the overapproximation
@@ -2316,29 +2473,20 @@ static bool recurrentRegisterInput(Function &f) {
       if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
           !a.getAllocatedType()->isIntegerTy() || !writtenBeforeRead(&a, dt))
         return false;
-      SmallVector<Instruction *, 4> accesses;
-      SmallVector<IntrinsicInst *, 2> starts, ends;
+      bool marked = false;
       for (User *u : a.users()) {
         if (auto *ld = dyn_cast<LoadInst>(u)) {
           if (ld->getAlign() > a.getAlign())
             return false;
-          accesses.push_back(ld);
         } else if (auto *st = dyn_cast<StoreInst>(u)) {
           if (st->getAlign() > a.getAlign())
             return false;
-          accesses.push_back(st);
-        } else if (auto *ii = dyn_cast<IntrinsicInst>(u)) {
-          (ii->getIntrinsicID() == Intrinsic::lifetime_start ? starts : ends).push_back(ii);
+        } else {
+          marked = true;
         }
       }
-      if (!starts.empty() || !ends.empty())
-        for (Instruction *access : accesses) {
-          if (none_of(starts, [&](IntrinsicInst *start) { return dt.dominates(start, access); }))
-            return false;
-          for (IntrinsicInst *end : ends)
-            if (isPotentiallyReachable(end, access, nullptr, &dt))
-              return false;
-        }
+      if (marked && !liveWhenAccessed(a))
+        return false;
       break;
     }
     case Instruction::Load:
@@ -2424,6 +2572,28 @@ static bool recurrentRegisterInput(Function &f) {
     }
   }
   return true;
+}
+
+// loop-simplify turns a loop with several back edges, one of which keeps a
+// header phi as it is (a `continue`), into nested loops, which the
+// recurrent-state proof does not admit. In an audited entry, join the back
+// edges in one latch first, as loop-simplify does when it does not nest.
+static void joinLatches(Function &f) {
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  for (Loop *l : li.getLoopsInPreorder()) {
+    SmallVector<BasicBlock *, 4> latches;
+    l->getLoopLatches(latches);
+    if (latches.size() < 2)
+      continue;
+    MDNode *id = l->getLoopID();
+    DebugLoc loc = latches.front()->getTerminator()->getDebugLoc();
+    BasicBlock *latch = SplitBlockPredecessors(l->getHeader(), latches, ".latch");
+    latch->getTerminator()->setDebugLoc(loc);
+    latch->getTerminator()->setMetadata(LLVMContext::MD_loop, id);
+    for (BasicBlock *b : latches)
+      b->getTerminator()->setMetadata(LLVMContext::MD_loop, nullptr);
+  }
 }
 
 static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
@@ -2986,17 +3156,35 @@ static void keepAddressCompares(Module &m, bool keep) {
     return;
   }
   SetVector<PtrToIntInst *> kept;
-  for (Function &f : m)
+  for (Function &f : m) {
+    // The values a converted pointer flows into. Only these can lead from a
+    // comparison back to one, so the walk below stays among them: without
+    // that, each comparison of a long integer computation walked all of it,
+    // which was quadratic in the size of a function with no conversion.
+    SmallPtrSet<Value *, 16> reached;
+    SmallVector<Value *, 8> work;
+    for (Instruction &i : instructions(f))
+      if (isa<PtrToIntInst>(i))
+        work.push_back(&i);
+    if (work.size() < 2)
+      continue;
+    while (!work.empty()) {
+      Value *v = work.pop_back_val();
+      if (reached.insert(v).second)
+        for (User *u : v->users())
+          if (isa<BinaryOperator, PHINode, CastInst, SelectInst, ICmpInst>(u))
+            work.push_back(u);
+    }
     for (Instruction &i : instructions(f)) {
       auto *cmp = dyn_cast<ICmpInst>(&i);
-      if (!cmp)
+      if (!cmp || !reached.contains(cmp))
         continue;
-      SmallVector<Value *, 8> work(cmp->operands());
+      work.assign(cmp->op_begin(), cmp->op_end());
       SmallPtrSet<Value *, 16> seen;
       SetVector<PtrToIntInst *> from;
       while (!work.empty()) {
         Value *v = work.pop_back_val();
-        if (!seen.insert(v).second)
+        if (!reached.contains(v) || !seen.insert(v).second)
           continue;
         if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
           if (pi->getType()->isIntegerTy())
@@ -3010,6 +3198,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       if (from.size() > 1)
         kept.insert(from.begin(), from.end());
     }
+  }
   for (PtrToIntInst *pi : kept) {
     Type *ty = pi->getType();
     FunctionCallee k = m.getOrInsertFunction(
@@ -3103,22 +3292,14 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
                               ".bc");
   if (dir.empty() || !sys::fs::exists(path))
     return Error::success();
+  // Read lazily: the linker reads the bodies of the few functions the
+  // program needs, not those of every model.
   SMDiagnostic diag;
-  std::unique_ptr<Module> models = parseIRFile(path, diag, m.getContext());
+  std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, m.getContext());
   if (!models)
     return createStringError(inconvertibleErrorCode(), "cannot read " + path);
   models->setTargetTriple(m.getTargetTriple());
   models->setDataLayout(m.getDataLayout());
-  if (divByZeroCheck)
-    checkDivisors(*models);
-  if (countZeroCheck)
-    checkCountZeros(*models);
-  if (floatCastOverflowCheck)
-    checkFloatCasts(*models);
-  if (alignmentCheck)
-    checkAlignments(*models, false);
-  if (derefCheck)
-    checkDereferences(*models);
   // A program calling a library function with a signature lowerCalls cannot
   // convert (double remainder(double), ESBMC's github_10007) calls a
   // function of its own, not the model, which stays unlinked so the call
@@ -3130,8 +3311,27 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
             return c && c->getCalledOperand() == d && !compatible(*c, f, m.getDataLayout());
           }))
         f.deleteBody();
+  SmallPtrSet<Function *, 16> own, linked;
+  for (Function &f : m)
+    if (!f.isDeclaration())
+      own.insert(&f);
   if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
     return createStringError(inconvertibleErrorCode(), "cannot link " + path);
+  // The program's functions have their checks; the models it now holds get
+  // theirs here, each once.
+  for (Function &f : m)
+    if (!f.isDeclaration() && !own.contains(&f))
+      linked.insert(&f);
+  if (divByZeroCheck)
+    checkDivisors(m, &linked);
+  if (countZeroCheck)
+    checkCountZeros(m, &linked);
+  if (floatCastOverflowCheck)
+    checkFloatCasts(m, &linked);
+  if (alignmentCheck)
+    checkAlignments(m, false, &linked);
+  if (derefCheck)
+    checkDereferences(m, &linked);
   lowerCalls(m, derefCheck);
   stripUBAssumptions(m);
   return Error::success();
@@ -3663,6 +3863,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
+  if (Function *f = module->getFunction(entry);
+      f && f->hasFnAttribute("vereda.recurrent.registers"))
+    joinLatches(*f);
   if (Error e = runPipeline(*module, "function(loop-simplify,lcssa),inferattrs"))
     return std::move(e);
   stripUBAssumptions(*module);
