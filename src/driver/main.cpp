@@ -190,7 +190,7 @@ static cl::opt<bool> fp2bv("fp2bv",
 static cl::opt<std::string> witnessFile(
     "witness", cl::desc("Write the first counterexample that reaches reach_error to this file "
                         "as an SV-COMP violation witness (YAML, format 2.0), and under "
-                        "--property unreach-call a TRUE answer as a correctness witness; - is "
+                        "any SV-COMP --property a TRUE answer as a correctness witness; - is "
                         "standard output"),
     cl::value_desc("file"));
 static cl::list<std::string> sanitized(
@@ -294,16 +294,36 @@ static int unknown(const Twine &reason) {
 // set under --witness.
 static std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;
 
-// A TRUE answer under unreach-call comes with a correctness witness. Without
+// The SV-COMP property --property names, if it is one.
+static std::optional<vereda::witness::Specification> specification() {
+  using vereda::witness::Specification;
+  switch (property) {
+  case Property::UnreachCall: return Specification::UnreachCall;
+  case Property::NoOverflow: return Specification::NoOverflow;
+  case Property::Termination: return Specification::Termination;
+  case Property::ValidMemSafety: return Specification::ValidMemSafety;
+  case Property::ValidMemCleanup: return Specification::ValidMemCleanup;
+  default: return std::nullopt;
+  }
+}
+
+// Only a call to reach_error has a violation witness; under the default
+// property every check is on, reach_error's included.
+static bool violationWitnesses() {
+  return property == Property::All || property == Property::UnreachCall;
+}
+
+// TRUE under an SV-COMP property gets a correctness witness. Without
 // unwinding assertions the answer holds only up to the bound, so it gets none.
 static void successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants = {}) {
-  if (witnessInfo && property == Property::UnreachCall && !noUnwindingAssertions) {
+  if (witnessInfo && specification() && !noUnwindingAssertions) {
     outs().flush(); // the file may be standard output too
     std::error_code ec;
     raw_fd_ostream os(witnessFile, ec);
     if (ec)
       errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
-    else if (Error err = vereda::witness::correctnessWitness(*witnessInfo, entry, os, invariants))
+    else if (Error err = vereda::witness::correctnessWitness(*witnessInfo, entry, os,
+                                                             invariants, *specification()))
       errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
   }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
@@ -808,7 +828,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      property,
                                      !incrementalBMC,
                                      !noSummarizeArrayLoops,
-                                     !witnessFile.empty(),
+                                     // Waypoints serve violation witnesses only.
+                                     !witnessFile.empty() && violationWitnesses(),
                                      ubPointerCheck,
                                      vlaSizeCheck,
                                      !noAssertions,
@@ -959,7 +980,9 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                            showLibraryStates);
     if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
       errs() << "vereda: no witness: non-termination needs a lasso witness\n";
-    if (witnessInfo && !witnessWritten &&
+    else if (witnessInfo && !violationWitnesses() && !c.isUnwinding())
+      errs() << "vereda: no witness: a violation witness needs a call to reach_error as its target\n";
+    if (witnessInfo && violationWitnesses() && !witnessWritten &&
         c.property != vereda::checks::Property::NonTermination) {
       outs().flush(); // the file may be standard output too
       Error err = vereda::witness::violationWitness(
