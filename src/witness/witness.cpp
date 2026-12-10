@@ -401,6 +401,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   std::string content;
   raw_string_ostream os(content);
   std::optional<walker::Step> target;
+  std::optional<ir::SourceLoc> unreplayedScalar;
   size_t lastBranching = std::string::npos; // where the last waypoint starts, if branching
   // The input file of each interned location, or null.
   DenseMap<uint32_t, const Source *> sourceByLoc;
@@ -415,6 +416,14 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
            << ":" << loc.col << " (" << trace.text(step) << "): " << reason << "\n";
   };
   auto visit = [&](const walker::Step &step) {
+    if (step.kind == walker::Step::ScalarSummary) {
+      const APInt *entered = model.value(step.guard);
+      if (!entered || !entered->isZero()) {
+        unreplayedScalar = trace.loc(step);
+        return true;
+      }
+      return false;
+    }
     bool isCheck = step.kind == walker::Step::Check;
     if ((isCheck && step.check != violated) || step.kind == walker::Step::Assignment ||
         step.kind == walker::Step::Assumption)
@@ -466,7 +475,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     return false;
   };
   size_t range = 0;
-  for (size_t pos = 0; pos < trace.size() && !target;) {
+  for (size_t pos = 0; pos < trace.size() && !target && !unreplayedScalar;) {
     const auto &ranges = trace.summaryRanges();
     if (range >= ranges.size() || ranges[range].begin != pos) {
       visit(trace[pos++]);
@@ -478,7 +487,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     if (count) {
       // APInt keeps the loop's own width; no host-width trip-count limit.
       APInt iteration(count->getBitWidth(), 0), trips = *count;
-      for (; iteration.ult(trips) && !target; ++iteration)
+      for (; iteration.ult(trips) && !target && !unreplayedScalar; ++iteration)
         for (size_t i = summary.begin; i < summary.end; ++i) {
           walker::Step step = trace[i];
           // Assignment/assumption terms are irrelevant to violation witnesses.
@@ -500,6 +509,10 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     }
     pos = summary.end;
   }
+  if (unreplayedScalar)
+    return createStringError("cannot write a violation witness across an unreplayed "
+                             "scalar loop summary at " +
+                             unreplayedScalar->display());
   // The witness states unreach-call, which only a call to reach_error
   // violates.
   if (!target || trace.text(*target) != "reach_error")

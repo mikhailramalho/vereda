@@ -235,6 +235,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
       endBounded = false;
     }
   }
+  if (kind == Kind::Heap)
+    firstHeap = std::min<size_t>(firstHeap, id);
   Term obj = t.bv(id, ObjBits);
   if (sizes)
     t.addConstraint(t.eq(t.select(sizes, obj), size));
@@ -328,6 +330,8 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   }
   for (auto &[r, ts] : takers)
     llvm::erase_if(ts, [&](uint64_t y) { return y >= mark.objects; });
+  if (firstHeap >= mark.objects)
+    firstHeap = SIZE_MAX;
   objects.resize(mark.objects);
   codeAddresses.resize(mark.codeAddresses);
   reserved = mark.reserved;
