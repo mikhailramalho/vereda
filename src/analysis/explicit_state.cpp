@@ -220,12 +220,12 @@ class Search {
             if (!started || ++reads != 1)
               throw NotConcrete{};
             values[&i] = choice;
-          } else if (name == "__VERIFIER_assume") {
+          } else if (callee->isDeclaration() && name == "__VERIFIER_assume") {
             if (call->arg_size() != 1)
               throw NotConcrete{};
             if (!truth(call->getArgOperand(0), values))
               return {End::Stopped};
-          } else if (name == "__VERIFIER_assert") {
+          } else if (callee->isDeclaration() && name == "__VERIFIER_assert") {
             if (call->arg_size() != 1 || !truth(call->getArgOperand(0), values))
               throw NotConcrete{};
           } else if (name == "reach_error" || name == "__VERIFIER_error" ||
