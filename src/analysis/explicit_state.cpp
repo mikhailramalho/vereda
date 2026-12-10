@@ -2,6 +2,7 @@
 // loops.
 #include "analysis/explicit_state.h"
 #include "ir/callee.h"
+#include "ir/load.h"
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
@@ -342,6 +343,12 @@ public:
 } // namespace
 
 std::optional<size_t> explicitStates(Function &entry) {
+  Module &module = *entry.getParent();
+  // The interpreter starts at entry and cannot execute module startup/exit
+  // hooks, resolvers or callbacks registered by module-level assembly.
+  if (!module.getModuleInlineAsm().empty() ||
+      any_of(module.global_values(), [](GlobalValue &g) { return ir::runsAtLoad(g); }))
+    return std::nullopt;
   DominatorTree dt(entry);
   LoopInfo loops(dt);
   if (std::distance(loops.begin(), loops.end()) != 1 ||
