@@ -524,6 +524,14 @@ camada::SMTExprRef Terms::build(const Node &n) {
     }
     auto result = s.mkApply(function, {a, b});
     divisions.push_back({n.op, a, b, result});
+    if (n.op == Op::UDiv)
+      if (const APInt *divisor = constant(n.b); divisor && !divisor->isZero()) {
+        // The quotient bound prevents its product with the divisor wrapping.
+        // A true unsigned quotient's product never exceeds its dividend.
+        auto maximum = solverTerm(bv(APInt::getMaxValue(n.a.width()).udiv(*divisor)));
+        addConstraint(fromSolver(s.mkBVUle(result, maximum)));
+        addConstraint(fromSolver(s.mkBVUle(s.mkBVMul(result, b), a)));
+      }
     return result;
   }
   switch (n.op) {
