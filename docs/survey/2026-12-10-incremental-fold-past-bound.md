@@ -99,3 +99,71 @@ decides the bound (incremental_resume_recursive_prefix, 81 → 201 bounds);
 after an incremental resume, the counterexample drops the assignments after
 a callee loop whose exit depends on a nondet value (`copy = holder;` in
 cex_heap_pointer_resume, on main too). Neither is filed yet.
+
+## Removing the folds-forever cost regression (#1356)
+
+Do not fold past the bound when every CFG edge leaving the loop is
+statically untaken: each exiting block must have a conditional branch whose
+condition is a constant integer (directly or by LLVM ConstantFoldInstruction),
+and its selected successor must remain inside the loop. Unknown conditions,
+including poison, do not establish this. Such a loop cannot complete through
+an exit edge, regardless of how its memory, counters or call results change.
+Extra iterations cannot make folding finish it. Keep ordinary bounded
+walking, including its checks, calls, checkpoints and unwinding claims;
+do not discard the path as the existing, stronger `endless()` audit does.
+This rule has no work threshold and leaves genuine counting exits eligible.
+
+Repeated full state was considered first. Display::run calls gettimeofday,
+which havocs its output object and returns a fresh term on each visit.
+The timeout stores and the external stream calls also change memory.
+Header phis alone therefore do not form a closed state. A general comparison
+would need data/provenance arrays, known bytes, separate arrays, byte
+initialisation and dead/lifetime state, along with phis and allocation/object
+metadata; path facts and call/return state also affect walker replay. Trace
+history is an output, not a program input, and cannot simply be required to
+repeat. The heavy forever probe additionally has a changing counter. No
+general repeated-state machinery is needed for the rule above.
+
+Across bounds, foldBudget already lives in the retained Incremental::Impl's
+Walk and is not replenished by advance(). Its checkpoint retains the walked
+prefix. A nonresumable walk is rebuilt by the driver and loses this history,
+but remembering exhaustion there would not remove the first-walk regression.
+
+Measurements use the front end, CPUs 70–79, 120 s timeout and 4 GiB address
+space. Memory below is peak RSS in MiB; small timings are noisy. The main
+column is the task's supplied baseline, not a newly built main binary.
+
+| probe | main (bound; s; MiB where supplied) | branch before (bound; s; MiB) | after (bound; s; MiB) |
+|---|---|---|---|
+| nested4b | 1; ~0.13 | 1; 0.40; 44.1 | 1; 0.20; 44.1 |
+| cex3 | 16 | 1; 0.41; 45.3 | 1; 0.20; 45.3 |
+| twice | 32 | 1; 0.31; 44.1 | 1; 0.20; 44.1 |
+| rec | 21 | 1; 0.31; 44.1 | 1; 0.20; 44.7 |
+| factor_strlen | — | 1; 0.30; 47.8 | 1; 0.20; 48.0 |
+| strlen256 | — | 1; 0.31; 47.3 | 1; 0.20; 47.3 |
+| snprintf256 | — | 1; 0.31; 47.9 | 1; 0.20; 47.4 |
+| forever_heavy | 384; quick | 384; 0.31; 46.7 | 384; 0.70; 46.6 |
+| 10_bicycle_01, pointer checks off | ~2.3; ~88 MB | 1; 32.45; 935.0 | 1; 2.51; 86.2 |
+| 27_exStbFb | ~40 s | 1,2,4; 1.70; 116.5 | 1,2,4; 5.31; 215.7 |
+
+An isolated tracker repeat measured 1.70 s / 116.0 MiB before and 4.91 s /
+221.2 MiB after. This is a real tradeoff, not just timing noise: ordinary
+cutting changes the checks collected before solving (19 before, 6 after),
+and this solver query is slower. It still retains most of the reported
+~40 s main-to-branch gain; the imported performance tracker is unchanged.
+
+All verdicts stayed the same: the counterexample probes and 27_exStbFb FAILED,
+the string probes SUCCESSFUL, forever_heavy UNKNOWN through bound 384,
+and bicycle UNKNOWN for unsupported pthread_create. The two new tests
+incremental_folded_closed and incremental_folded_closed_twin exercise stores
+and a changing counter: the endless variant retains ordinary bounds through
+8, creating only one nondet store value in the first walk, while the finite
+twin reaches its error after 200 iterations at bound 1. The symbol-count
+expectation fails on the before binary (seven values at bound 1), so the
+test detects extra folding rather than merely checking the final verdict.
+
+Validation: `ctest -L vereda -j10 --output-on-failure` reported
+`100% tests passed, 0 tests failed out of 3867`, `Total Test time (real) =
+201.33 sec`; five existing cases were skipped. After strengthening the two
+new tests, their focused rerun also passed (2/2). No network or fresh main
+build was used; main numbers above are supplied measurements. No commits.

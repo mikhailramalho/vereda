@@ -16,6 +16,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CaptureTracking.h>
+#include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -2144,6 +2145,26 @@ private:
     if (!pragma && opts.summarise && !opts.uninitCheck &&
         !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start))
       return;
+    // If every CFG exit is statically untaken, this loop cannot finish,
+    // regardless of changing registers, memory, or call results. Extra
+    // folding cannot complete it; keep the ordinary bound schedule, which
+    // still visits its checks and effects. Unlike endless(), this does not
+    // discard the path and therefore needs no audit of the body.
+    bool closed = true;
+    for (BasicBlock *bb : l->blocks()) {
+      for (BasicBlock *succ : successors(bb)) {
+        if (l->contains(succ))
+          continue;
+        auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+        Constant *condition = br ? dyn_cast<Constant>(br->getCondition()) : nullptr;
+        if (br && !condition)
+          if (auto *inst = dyn_cast<Instruction>(br->getCondition()))
+            condition = ConstantFoldInstruction(inst, mem.layout());
+        auto *c = dyn_cast_or_null<ConstantInt>(condition);
+        if (!c || !l->contains(br->getSuccessor(c->isZero())))
+          closed = false;
+      }
+    }
     unsigned number = fi.loopNumber.lookup(l);
     auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -2198,7 +2219,7 @@ private:
         // the bound, as nested folded loops would multiply theirs. A bound
         // --unwindset gives the loop stays a hard cap.
         auto [entered, claimsBefore] = frame.unrolled.lookup(l);
-        bool folded = incremental && set == opts.loopBounds.end() &&
+        bool folded = incremental && !closed && set == opts.loopBounds.end() &&
                       i < opts.maxBoundedUnroll && foldBudget && reached == entered &&
                       openClaims == claimsBefore;
         if (unwind && i >= unwind && folded)
