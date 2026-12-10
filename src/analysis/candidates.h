@@ -22,8 +22,8 @@ namespace vereda::analysis {
 
 // At every visit of header, the sum of coefficient times value over terms,
 // wrapping at their one integer width, optionally reduced by an unsigned
-// remainder, lies in one of allowed: a range, a few single values (a finite
-// set), or one value (an affine equality or remainder equality).
+// remainder, lies in one of allowed when the optional comparison holds:
+// a range, a finite set, or one affine/remainder equality.
 struct Candidate {
   const llvm::BasicBlock *header;
   // A value is a phi of header, an integer global (a scalar cell: what it
@@ -35,12 +35,27 @@ struct Candidate {
   // When present, take the unsigned remainder of the wrapping linear sum
   // before testing allowed. The modulus has the sum's width and is nonzero.
   std::optional<llvm::APInt> modulus = std::nullopt;
+  // When present, claim the range only if the signed comparison holds.
+  // Both values must be loop-invariant integers available at the header.
+  std::optional<std::pair<const llvm::Value *, const llvm::Value *>> ifSignedLE = std::nullopt;
+
+  bool operator==(const Candidate &other) const {
+    return header == other.header && terms == other.terms && allowed == other.allowed &&
+           modulus == other.modulus && ifSignedLE == other.ifSignedLE;
+  }
 
   // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
   // where upper is below lower.
   std::string describe() const {
     std::string out;
     llvm::raw_string_ostream os(out);
+    if (ifSignedLE) {
+      os << "if ";
+      ifSignedLE->first->printAsOperand(os, false);
+      os << " <=s ";
+      ifSignedLE->second->printAsOperand(os, false);
+      os << " then ";
+    }
     for (const auto &[value, coefficient] : terms) {
       if (&value != &terms.front().first)
         os << " + ";

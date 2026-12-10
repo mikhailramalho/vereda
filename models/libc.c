@@ -42,8 +42,11 @@
 #define R64(f, c) R16(f, c), R16(f, (c) + 16), R16(f, (c) + 32), R16(f, (c) + 48)
 #define TABLE(f) {R64(f, -128), R64(f, -64), R64(f, 0), R64(f, 64), R64(f, 128), R64(f, 192)}
 #define CLASS(c) ((c) >= 0 && (c) < 128 ? CLASSES(c) : 0)
-#define TOLOWER(c) (UPPER(c) ? (c) + 32 : (c))
-#define TOUPPER(c) (LOWER(c) ? (c) - 32 : (c))
+// glibc's case tables hold, for -128 to -2, the entries of the same bytes
+// as unsigned char: a negative char other than EOF maps to itself plus 256.
+#define BYTE(c) ((c) < -1 ? (c) + 256 : (c))
+#define TOLOWER(c) (UPPER(c) ? (c) + 32 : BYTE(c))
+#define TOUPPER(c) (LOWER(c) ? (c) - 32 : BYTE(c))
 
 static const unsigned short ctype_b[384] = TABLE(CLASS);
 static const int32_t ctype_tolower[384] = TABLE(TOLOWER);

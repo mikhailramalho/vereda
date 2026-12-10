@@ -716,7 +716,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
               generated.push_back(c.header);
             auto &list = is_contained(abstractInner, c.header) ? candidates.innerBounds : candidates.list;
             if (none_of(list, [&](const auto &old) {
-                  return old.header == c.header && old.terms == c.terms && old.allowed == c.allowed;
+                  return old == c;
                 })) {
               list.push_back(std::move(c));
               relations = true;
@@ -1555,9 +1555,7 @@ static int run(int argc, char **argv) {
         }
         solvedDepth[j] = assumedRetired ? 0 : depth;
         stepHolds[j] = stepsHold = *holds && !assumedRetired;
-        auto sameCandidate = [](const auto &left, const auto &right) {
-          return left.header == right.header && left.terms == right.terms && left.allowed == right.allowed;
-        };
+        auto sameCandidate = [](const auto &left, const auto &right) { return left == right; };
         const auto &after = stepCandidates[j].list;
         if (!std::equal(before.begin(), before.end(), after.begin(), after.end(), sameCandidate)) {
           // Pair each candidate of after with one of before; the unpaired
