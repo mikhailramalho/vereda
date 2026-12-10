@@ -43,6 +43,16 @@ if(TARGET libvereda)
   target_link_libraries(vereda-memory-safety PRIVATE libvereda)
   add_test(NAME vereda/memory_safety COMMAND vereda-memory-safety)
   set_tests_properties(vereda/memory_safety PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-witness-specification witness_specification.cpp)
+  target_link_libraries(vereda-witness-specification PRIVATE libvereda)
+  add_test(NAME vereda/witness_specification COMMAND vereda-witness-specification
+    "${CMAKE_CURRENT_SOURCE_DIR}/vereda/witness_interval_safe.c")
+  set_tests_properties(vereda/witness_specification PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/no_overflow_witness
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/no_overflow_witness.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+            "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/no_overflow_witness PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/fnptr_check_policy
            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/fnptr_check_policy.py"
                    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
