@@ -150,9 +150,23 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   StringMap<uint64_t> lengths;
   SmallString<128> keyBuf;
   std::string textBuf;
+  bool abstractSuffix = false;
   for (const walker::Step &step : trace) {
+    if (step.kind == walker::Step::ScalarSummary) {
+      const APInt *entered = model.value(step.guard);
+      if (!abstractSuffix && (!entered || !entered->isZero())) {
+        abstractSuffix = true;
+        os << "\n[ABSTRACT SUMMARY]\n  ";
+        writeLoc(trace.loc(step));
+        os << "\n  This scalar loop was not replayed; later variable states and "
+              "assumptions are omitted.\n";
+      }
+      continue;
+    }
     if (step.kind == walker::Step::Call || step.kind == walker::Step::Branch ||
         (step.kind == walker::Step::Check && step.check != violated))
+      continue;
+    if (abstractSuffix && step.kind != walker::Step::Check)
       continue;
     if (!model.reaches(step.guard))
       continue;
@@ -165,17 +179,20 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       holders.clear();
       holderFrame = step.frame;
     }
-    if (step.kind == walker::Step::Assumption) {
-      os << "\nAssumption:\n  ";
-      writeLoc(loc);
-      os << "\n  " << trace.text(step) << "\n";
-      continue;
-    }
     StringRef file = loc.file;
     if (!showLibraryStates && file.consume_front("/rustc/")) {
       auto [hash, rest] = file.split('/');
       if (!hash.empty() && rest.starts_with("library/"))
         continue;
+    }
+    if (step.kind == walker::Step::Assumption) {
+      // Library models have no source location; do not print their constraints.
+      if (loc.file.empty() || loc.file == "<unknown>" || !loc.line)
+        continue;
+      os << "\nAssumption ";
+      writeLoc(loc);
+      os << " thread 0\n  " << trace.text(step) << "\n";
+      continue;
     }
     StringRef text = trace.text(step);
     bool isUnsigned = step.isUnsigned;

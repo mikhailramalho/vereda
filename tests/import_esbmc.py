@@ -19,8 +19,9 @@ __ESBMC_builtin_object_size and __ESBMC_alloca become clang's
 __builtin_object_size and __builtin_alloca, __ESBMC_bitcast(tgt, src)
 becomes __builtin_memcpy(tgt, src, sizeof *(tgt)), __ESBMC_unroll(N)
 right before a loop becomes #pragma unroll N+1, the bound ESBMC gives
-it, and --enable-unreachability-intrinsic is dropped: reach_error() is
-always an error in Vereda. Setting __ESBMC_rounding_mode becomes
+it, and --enable-unreachability-intrinsic is dropped. Tests reporting
+errors only through reach_error() select --property unreach-call; mixed
+assertion tests retain their checks. Setting __ESBMC_rounding_mode becomes
 fesetround() where that covers every use of it, and nondet_X becomes
 __VERIFIER_nondet_X. ESBMC flags with a Vereda equivalent are
 translated. Flags that only turn off a check Vereda does not have are
@@ -234,11 +235,22 @@ def output_mode(args):
     return any(token.partition("=")[0] in OUTPUT_MODES for token in shlex.split(args))
 
 
-def header(origin, mode, args, expected, test_dir, builtins):
+def header(origin, mode, args, expected, test_dir, builtins, reach_only=False):
     """The comment header Vereda's run.py reads, for one test.desc whose
     sources call the __ESBMC_ and __CPROVER_ functions in builtins."""
     flags, files, missing = translate(args, test_dir)
     regexes = [r for r in expected if r.split()[0] not in DIRECTIVES]
+    # A property filter must not override explicit check intent or macros
+    # whose expansion could hide another assertion API.
+    conflict = False
+    for flag in flags:
+        name, _, value = flag.partition("=")
+        check = name.startswith("--ub-") or name in {
+            "--unsigned-overflow-check", "--vla-size-check", "--memory-leak-check",
+            "--no-reachable-memory-leak", "--error-label"}
+        conflict |= flag.startswith("-D") or (check and value not in ("false", "0"))
+    if reach_only and not (missing or builtins or conflict):
+        flags += ["--property", "unreach-call"]
     # These pointer-relation tests rely on ESBMC assuming the symbolic size bound.
     if origin in {"esbmc/ptr_rel_huge_object_alloca", "esbmc/ptr_rel_huge_object_vla"}:
         if "--vla-size-check=false" not in flags:
@@ -508,8 +520,8 @@ RENAMES = {"__ESBMC_assert": "__VERIFIER_assert", "__ESBMC_assume": "__VERIFIER_
            "__ESBMC_alloca": "__builtin_alloca"}
 # Besides turning __ESBMC_unreachable() into a violation, which Vereda does
 # not support, this flag makes reach_error() and __VERIFIER_error() errors,
-# as they always are in Vereda; so it is dropped, and a test that uses the
-# intrinsic with it is skipped (ESBMC_ONLY).
+# under the unreach-call property; reach-only sources select that property.
+# The flag is dropped; tests using its intrinsic are skipped (ESBMC_ONLY).
 UNREACHABLE_FLAG = re.compile(r"(?<!\S)--enable-unreachability-intrinsic(?!\S)\s*")
 
 
@@ -780,6 +792,50 @@ def rename_builtins(path):
     return nondets, sorted(calls)
 
 
+# Only infer the reachability property when no assertion would be filtered out.
+ASSERTION_NAME = re.compile(r"\b(?:assert|__assert_fail|__assert_rtn|_assert|_wassert|"
+                            r"__(?:ESBMC|CPROVER)_assert)\b")
+REACH_CALL = re.compile(r"(?:\b(\w+)\s+|(\*)\s*)?\breach_error\s*\(")
+VERIFIER_ASSERT = re.compile(r"\b__VERIFIER_assert\s*\(")
+
+
+def reach_error_only(path):
+    """Whether copied sources call reach_error without an assertion builtin.
+    Defined __VERIFIER_assert wrappers are ordinary code, not builtin checks.
+    This conservative source hint does not expand macros or indirect calls."""
+    files = [path] if os.path.isfile(path) else [
+        os.path.join(root, n) for root, _, names in os.walk(path) for n in names
+        if n.endswith((".c", ".h", ".i"))]
+    calls, verifier_assert, defined_assert = False, False, False
+    for name in files:
+        with open(name, encoding="latin-1") as f:
+            code = "".join(chunk if is_code else " " * len(chunk)
+                           for is_code, chunk in segments(f.read()))
+        if ASSERTION_NAME.search(code) or re.search(r"\b(?:asm|__asm__?|alias|ifunc)\b", code) \
+                or re.search(r"^\s*#\s*define\b", code, re.MULTILINE):
+            return False
+        verifier_assert |= bool(re.search(r"\b__VERIFIER_assert\b", code))
+        for match in VERIFIER_ASSERT.finditer(code):
+            parsed = call_arguments(code, match.end() - 1)
+            prefix = code[:match.start()].rsplit("}", 1)[-1].rsplit(";", 1)[-1]
+            if parsed and code[parsed[1] + 1:].lstrip().startswith("{") \
+                    and code[:match.start()].count("{") == code[:match.start()].count("}") \
+                    and not re.search(r"\bstatic\b", prefix):
+                defined_assert = True
+        for match in REACH_CALL.finditer(code):
+            # Declarations and definitions at file scope are not calls. The
+            # prefix check also excludes block-scope declarations and pointers.
+            if match.group(1) not in (None, "return", "else", "do") or match.group(2):
+                continue
+            prefix = re.split(r"[;{}]", code[:match.start()])[-1]
+            prefix = re.sub(r"^\s*\w+\s*:\s*", "", prefix).strip()
+            if prefix and not re.match(r"(?:if|while|for|switch|return|else|do)\b", prefix):
+                continue
+            if code[:match.start()].count("{") > code[:match.start()].count("}"):
+                calls = True
+    return calls and (not verifier_assert or defined_assert)
+
+
 # Features ESBMC has for its own users that SV-COMP never uses, so Vereda
 # leaves them to ESBMC: (reason, flags, builtins, both). A test that names
 # any of them, or with both a flag and a builtin when both is set, is not
@@ -1015,7 +1071,11 @@ def import_test(src, dest, origin, tracked):
     entry = copy_files(src, dest, source, tracked)
     if not entry:
         return "a main.c besides the source"
-    nondets, builtins = rename_builtins(entry if entry == dest + ".c" else dest)
+    copied = entry if entry == dest + ".c" else dest
+    nondets, builtins = rename_builtins(copied)
+    explicit_property = any(t.partition("=")[0] in ("--property", "--property-file")
+                            for t in shlex.split(args))
+    reach_only = not explicit_property and reach_error_only(copied)
     # -Dldv_assume=__ESBMC_assume and the like name builtins too.
     args = rename(UNREACHABLE_FLAG.sub("", args).strip())
     for nondet in nondets:  # e.g. an assertion's text in the results list
@@ -1030,7 +1090,7 @@ def import_test(src, dest, origin, tracked):
     with open(entry, "rb") as f:
         newline = b"" if f.read().endswith(b"\n") else b"\n"
     with open(entry, "ab") as f:
-        lines = header(origin, mode, args, regexes, src, builtins)
+        lines = header(origin, mode, args, regexes, src, builtins, reach_only)
         if origin in KNOWN_BUGS:
             lines += [f"// Vereda: {KNOWN_BUGS[origin]}", "// MODE: KNOWNBUG"]
         f.write(newline + ("\n".join(lines) + "\n").encode())

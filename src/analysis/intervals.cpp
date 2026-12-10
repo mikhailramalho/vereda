@@ -200,7 +200,8 @@ private:
   Env initial;
   // Each integer instruction's range as last computed, phis included.
   DenseMap<const Value *, ConstantRange> values;
-  // Where a block starts and ends; a block without one is not reached.
+  // Where a header starts and a block ends; a block without an end is not
+  // reached. Only a header's start is read again, to widen or narrow it.
   DenseMap<const BasicBlock *, Env> in, out;
 
   ConstantRange get(const Env &e, const Value *v) const {
@@ -384,7 +385,8 @@ private:
           for (auto &[v, r] : e)
             if (auto was = old->second.find(v); was != old->second.end())
               r = update(&was->second, r, true, ascending);
-      in.insert_or_assign(b, e);
+      if (header)
+        in.insert_or_assign(b, e);
       for (const PHINode &phi : b->phis()) {
         if (!phi.getType()->isIntegerTy())
           continue;
@@ -477,12 +479,13 @@ private:
           changed |= out.erase(b);
         continue;
       }
-      auto [it, fresh] = out.try_emplace(b, e);
-      if (!fresh && !(it->second == e)) {
+      if (auto it = out.find(b); it == out.end()) {
+        out.try_emplace(b, std::move(e));
+        changed = true;
+      } else if (!(it->second == e)) {
         it->second = std::move(e);
         changed = true;
       }
-      changed |= fresh;
     }
     return changed;
   }
