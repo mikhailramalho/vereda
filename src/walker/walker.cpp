@@ -2052,7 +2052,7 @@ private:
       Term guard = anyGuard(arrivals);
       memory::State st = merged(arrivals, guard);
       mem.setContext(guard);
-      auto pre = anyIteration(frame, fi, l, st, guard);
+      auto pre = anyIteration(frame, fi, l, st, guard, common(arrivals));
       frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
     }
     Transition iteration;
@@ -2597,7 +2597,7 @@ private:
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
-    auto pre = anyIteration(frame, fi, l, st, guard);
+    auto pre = anyIteration(frame, fi, l, st, guard, common(arrivals));
     frame.arrivals[l->getHeader()].push_back({guard, pre, st, common(arrivals)});
     if (refine)
       candidates(l, fi, frame.arrivals[l->getHeader()], false, true);
@@ -2632,7 +2632,7 @@ private:
     Transition tr;
     tr.preMem = merged(arrivals, guard);
     mem.setContext(guard);
-    SmallVector<Term, 2> pre = anyIteration(frame, fi, l, tr.preMem, guard);
+    SmallVector<Term, 2> pre = anyIteration(frame, fi, l, tr.preMem, guard, common(arrivals));
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
@@ -2667,7 +2667,8 @@ private:
   // every earlier write. Bytes outside those prefixes keep their entry values.
   // Throws Unsupported when the existing whole-object policy cannot apply.
   SmallVector<Term, 2> anyIteration(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
-                                  Term &guard, unsigned first = 0) {
+                                  Term &guard, const encode::Encoder::Facts &facts,
+                                  unsigned first = 0) {
     BasicBlock *header = l->getHeader();
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
     SmallPtrSet<const Value *, 16> phiObjects;
@@ -2792,6 +2793,23 @@ private:
         plans.push_back({p, std::move(init)});
     };
     SmallVector<Term, 8> roots;
+    // A root that is a choice the arrivals' common facts settle is the arm
+    // they pick: malloc's result is null where the size does not fit, a test
+    // the walk folds under n < 100000 without adding it to the guard, which
+    // is all Memory::loopScalarObjects reads. The facts are about terms no
+    // iteration changes and the root is bound before the loop, so the arm
+    // holds at every header the pre-state covers (#1411).
+    auto settled = [&](Term p) {
+      auto saved = std::exchange(enc.facts, facts);
+      for (Term c, x, y; t.projectedChoice(p, c, x, y);) {
+        Term v = enc.assuming(c);
+        if (!t.constant(v))
+          break;
+        p = t.isTrue(v) ? x : y;
+      }
+      enc.facts = std::move(saved);
+      return p;
+    };
     struct LoadedSlot {
       Term pointer, value;
       Type *type;
@@ -2862,7 +2880,7 @@ private:
                     !l->contains(i) && fi.dt.dominates(i, header) && current(fi.li, i, l);
       if (!invariant || !enc.bound(v))
         throw Unsupported("a loop transition with a varying or unbound pointer root");
-      roots.push_back(enc.bound(v));
+      roots.push_back(settled(enc.bound(v)));
     }
     if (!roots.empty()) {
       auto objects = mem.loopScalarObjects(st, roots, guard);
@@ -3078,7 +3096,7 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre;
     try {
-      pre = anyIteration(frame, fi, l, st, guard, i);
+      pre = anyIteration(frame, fi, l, st, guard, common(arrivals), i);
     } catch (const Unsupported &) {
       known->second = false;
       return false;
