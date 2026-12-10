@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,16 @@ with open(os.environ["CONFIG_TEST_LOG"], "a") as log:
     log.write(json.dumps(dict(args=sys.argv[1:], cwd=os.getcwd())) + "\\n")
 if "--slow" in sys.argv:
     time.sleep(60)
+if "--error-tail-long" in sys.argv:
+    print("y" * 8000 + "tail-end")
+    sys.exit(6)
+if "--error-tail" in sys.argv:
+    print("omitted early output")
+    print("x" * 8000)
+    for i in range(20):
+        print("diagnostic line", i)
+    print("vereda.py: cannot run llvm-link: missing file")
+    sys.exit(6)
 if "--oom-verdict" in sys.argv:
     print("VERIFICATION SUCCESSFUL")
     print("out of memory")
@@ -210,7 +221,7 @@ class Configurations(unittest.TestCase):
                 "--list", str(names), "base-binary", "head-binary"]
         output = io.StringIO()
         with patch.object(bench, "ROOT", str(self.root)), patch.object(sys, "argv", argv), \
-             contextlib.redirect_stdout(output):
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             code = bench.main()
         return code, output.getvalue()
 
@@ -261,6 +272,47 @@ class Configurations(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("head gave no verdict", output)
 
+    def test_no_verdict_reports_bounded_base_and_head_output(self):
+        self.test.write_text("// RUN: --error-tail\n")
+        code, output = self.benchmark("suite/sample")
+        self.assertEqual(code, 1, output)
+        self.assertIn("base gave no verdict (ERROR 6)", output)
+        self.assertIn("head gave no verdict (ERROR 6)", output)
+        self.assertEqual(output.count("cannot run llvm-link: missing file"), 2)
+        self.assertNotIn("omitted early output", output)
+        self.assertNotIn("diagnostic line 0\n", output)
+        self.assertIn("diagnostic line 19", output)
+        self.assertLess(len(output), 2 * bench.ERROR_TAIL_CHARS + 1024)
+        self.assertIn("**head gave no verdict**", output)
+
+    def test_error_tail_bounds_a_single_long_line(self):
+        self.test.write_text("// RUN: --error-tail-long\n")
+        code, output = self.benchmark("suite/sample")
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count("tail-end"), 2)
+        self.assertLess(len(output), 2 * bench.ERROR_TAIL_CHARS + 1024)
+
+    def test_stopped_benchmarks_keep_their_classification(self):
+        for flag, expected in [("--slow", bench.TIMEOUT), ("--oom", bench.KILLED)]:
+            with self.subTest(flag=flag):
+                output = io.StringIO()
+                directory = self.root / expected
+                fixture = ([flag], [str(self.test)], None)
+                with contextlib.redirect_stderr(output), bench.started(
+                        str(self.root), "unused", "unused", fixture,
+                        str(directory), 4096) as started:
+                    limit = 0.1 if flag == "--slow" else 5
+                    result = bench.finish(started, time.monotonic() + limit, "head")
+                self.assertEqual(result[-1], expected)
+                self.assertNotIn("output tail", output.getvalue())
+
+    def test_successful_benchmark_does_not_dump_output(self):
+        self.test.write_text("// RUN:\n")
+        code, output = self.benchmark("suite/sample")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("output tail", output)
+        self.assertNotIn("[INFO] Walk time", output)
+
     def test_base_rejecting_new_fixture_is_reported(self):
         self.test.write_text("// RUN: --base-unsupported\n")
         code, output = self.benchmark("suite/sample")
@@ -293,7 +345,7 @@ class Configurations(unittest.TestCase):
         code, output = self.benchmark("suite/sample")
         self.assertEqual(code, 0, output)
         self.assertIn("No regressions.", output)
-        self.assertNotIn("head gave no verdict", output)
+        self.assertNotIn("**head gave no verdict**", output)
 
     def test_future_error_to_verdict_is_reported_as_improvement(self):
         base_suite = self.root / "base" / "tests" / "suite"

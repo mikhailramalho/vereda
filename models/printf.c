@@ -291,6 +291,7 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
       char sign = 0;
       if (conv == 'p') {
         u = (uintptr_t)p;
+        sign = plus ? '+' : space ? ' ' : 0; // glibc signs a non-null pointer
         alt = 1;
         conv = 'x';
         size = sizeof p > 4 ? 'q' : 0;
