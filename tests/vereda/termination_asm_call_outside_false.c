@@ -1,5 +1,6 @@
 // RUN: -m64 --property termination --unwind 4
-// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: unwinding assertion loop 0
 // Going past an asm that calls outside the program proves nothing about the
 // loop around it, which never ends (#1388).
 int main(void) {
