@@ -14,7 +14,7 @@ No verifier code or regression expectations were changed.
 Measured 2026-12-11, worktree main commit `4efb5fc4`, also the commit printed
 by the requested x-1386 baseline. Used its `vereda.py` and
 `build-codex/vereda`, LLVM 23 clang, each YAML's data model, and
-`--property-file /home/mgadelha/tools/sv-benchmarks/c/properties/no-overflow.prp
+`--property-file properties/no-overflow.prp
 --k-induction`. The baseline uses its default incremental BMC. Each of the
 12 subprocess groups had `gnutimeout -s KILL 30`; at most 12 ran together.
 Every launch and descendant was restricted to CPUs 0–19 with taskset.
@@ -36,7 +36,7 @@ k=31 step came from dump-only because the replay had not reached that step.
 Timing can move a run between the last base and step phases.
 
 The standalone solver is
-`/home/mgadelha/tools/camada/build/deps/install/bin/bitwuzla`, version 0.11.1,
+camada's bundled `bitwuzla`, version 0.11.1,
 run with `--bv-cnf-scope=permanent` and an external 60-second kill, at most
 12 at once. These are single wall-clock observations on a loaded machine,
 not controlled speedup claims. Some later ablations overlapped the build
