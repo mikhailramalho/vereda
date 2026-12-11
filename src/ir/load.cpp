@@ -51,6 +51,9 @@
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Scalar/TailRecursionElimination.h>
+#include <llvm/Transforms/Scalar/CorrelatedValuePropagation.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
@@ -1415,9 +1418,49 @@ static Function *keepSanitizerContinuations(Module &m) {
 // (#1383). Run last, on registers (a promoted global counter is one only
 // then) and after the last stripUBAssumptions, so that the ranges rest on
 // values only; a range that may include undef is not used.
+//
+// LLVM's passes then settle what these ranges alone miss (#1410): CVP turns
+// a proved operation into arithmetic with a no-wrap flag, from which
+// InstCombine bounds a counter from below and folds the checks that depend
+// on it, including the range comparison it makes of a doubling; SimplifyCFG
+// drops the traps left unreachable. The query loop still runs first: LVI
+// breaks a cycle where it first meets it, and CVP, asking at a loop header
+// before the checks inside, caches the header's counter as unbounded and
+// leaves a check this loop settles (bubblesort's j - 1).
 static void settleOverflowChecks(Module &m) {
+  LoopAnalysisManager lam;
+  FunctionAnalysisManager fam;
+  CGSCCAnalysisManager cgam;
+  ModuleAnalysisManager mam;
+  PassBuilder pb;
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  FunctionPassManager passes;
+  passes.addPass(CorrelatedValuePropagationPass());
+  passes.addPass(InstCombinePass(InstCombineOptions().setVerifyFixpoint(false)));
+  // InstCombine may expose a new range predicate (e.g. a bounded abs).
+  // Let CVP consume it before CFG folding hides the separate guard edges.
+  passes.addPass(CorrelatedValuePropagationPass());
+  passes.addPass(InstCombinePass(InstCombineOptions().setVerifyFixpoint(false)));
+  passes.addPass(SimplifyCFGPass());
   for (Function &f : m) {
     if (f.isDeclaration())
+      continue;
+    // Keep this a settling step, not a new optimizer for functions without
+    // integer overflow checks (including InstCombine's comparison form).
+    if (none_of(instructions(f), [](const Instruction &i) {
+          if (isa<WithOverflowInst>(i))
+            return true;
+          auto *ii = dyn_cast<IntrinsicInst>(&i);
+          if (!ii || ii->getIntrinsicID() != Intrinsic::ubsantrap)
+            return false;
+          auto *code = dyn_cast<ConstantInt>(ii->getArgOperand(0));
+          return code && (code->equalsInt(0) || code->equalsInt(12) ||
+                          code->equalsInt(13) || code->equalsInt(21));
+        }))
       continue;
     // LazyValueInfo takes an llvm.assume as known; the walker does not. Its
     // range for a division, a shift or a count leaves out the results LLVM
@@ -1485,6 +1528,7 @@ static void settleOverflowChecks(Module &m) {
       if (pred_empty(trap))
         DeleteDeadBlock(trap);
     }
+    passes.run(f, fam);
   }
 }
 
@@ -4305,8 +4349,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   stripUBAssumptions(*module);
   // Not under --multi-property, where a run goes on past a failed check and
   // the branch into its trap bounds nothing.
-  if (!multiProperty)
+  if (!multiProperty) {
     settleOverflowChecks(*module);
+    // InstCombine and SimplifyCFG can remove dedicated exits and LCSSA
+    // phis. Arrivals save phi operands, not every register from a loop:
+    // restore exit snapshots before the walker can rebind those registers.
+    if (Error e = runPipeline(*module, "function(loop-simplify,lcssa)"))
+      return std::move(e);
+  }
   dropUnusedNondetLocals(nondetValues);
   return module;
 }
