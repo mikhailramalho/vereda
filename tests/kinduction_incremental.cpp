@@ -253,7 +253,109 @@ exit:
   assert(refuted == 2);
 }
 
+// Base evidence must include intermediate headers and the exit header, and
+// must roll back and replay just like ordinary claims. An unevaluable
+// candidate supplies no evidence. Internal failures never become program bugs.
+static void baseCandidates(bool summarized = false) {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  std::string ir = R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %x = phi i32 [0, %entry], [%next, %body]
+  %more = icmp ult i32 %x, 3
+  br i1 %more, label %body, label %exit
+body:
+  %next = add i32 %x, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)";
+  if (summarized)
+    ir.replace(ir.find("icmp ult i32 %x, 3"), std::string("icmp ult i32 %x, 3").size(),
+               "icmp ult i32 %x, 300");
+  auto module = llvm::parseAssemblyString(ir, diagnostic, ctx);
+  assert(module);
+  auto &entry = *module->getFunction("main");
+  const auto *header = &*std::next(entry.begin());
+  auto range = [](unsigned lo, unsigned hi) {
+    return llvm::ConstantRange(llvm::APInt(32, lo), llvm::APInt(32, hi));
+  };
+  walker::Candidates candidates;
+  for (auto allowed : {llvm::SmallVector<llvm::ConstantRange, 1>{range(0, 4)},
+                       llvm::SmallVector<llvm::ConstantRange, 1>{range(0, 1), range(3, 4)},
+                       llvm::SmallVector<llvm::ConstantRange, 1>{range(0, 3)}})
+    candidates.list.push_back({header, {{&header->front(), llvm::APInt(32, 1)}}, allowed});
+  candidates.list.push_back({header, {{&header->front(), llvm::APInt(16, 1)}},
+                            {llvm::ConstantRange(llvm::APInt(16, 0), llvm::APInt(16, 4))}});
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto solver = std::move(*created);
+  encode::Terms terms(*solver);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  checks::Checks checks;
+  walker::Trace trace;
+  std::set<const llvm::BasicBlock *> finished;
+  walker::Options opts;
+  opts.unwind = 1;
+  opts.candidates = &candidates;
+  opts.finishedLoops = &finished;
+  opts.showIterations = false;
+  // The longer variant exercises missing header evidence through a summary.
+  opts.summarise = summarized;
+  walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
+  for (unsigned k : (summarized ? std::vector<unsigned>{1} : std::vector<unsigned>{1, 2, 4})) {
+    auto error = walk.advance(k);
+    assert(!error);
+    memory::Memory freshMemory(terms, module->getDataLayout());
+    encode::Encoder freshEncoder(terms, freshMemory);
+    checks::Checks freshChecks;
+    walker::Trace freshTrace;
+    walker::Candidates freshCandidates{candidates.list, {}};
+    auto freshOpts = opts;
+    freshOpts.unwind = k;
+    freshOpts.candidates = &freshCandidates;
+    error = walker::walk(entry, freshOpts, freshEncoder, freshMemory, freshChecks, freshTrace);
+    assert(!error);
+    assert(checks.size() == freshChecks.size());
+    unsigned seen = 0;
+    for (size_t i = 0; i < checks.size(); ++i) {
+      auto different = terms.lnot(terms.eq(checks[i].violated, freshChecks[i].violated));
+      assert(solver->checkSatAssuming({terms.solverTerm(different)}) == camada::CheckResult::UNSAT);
+      if (checks[i].baseCandidate == SIZE_MAX)
+        continue;
+      unsigned n = checks[i].baseCandidate;
+      ++seen;
+      bool fails = summarized || n == 1 || (n == 2 && k == 4);
+      assert(solver->checkSatAssuming({terms.solverTerm(checks[i].violated)}) ==
+             (fails ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
+    }
+    // A summary marks all candidates unchecked; explicit visits ignore the
+    // fourth, unevaluable candidate. Neither case can export its evidence.
+    assert(seen == (summarized ? 4u : 3u));
+    auto verdict = solver::decide(terms, checks, true, true, [](const auto &, auto &) {});
+    for (size_t i = 0; i < checks.size(); ++i)
+      if (checks[i].baseCandidate != SIZE_MAX)
+        assert(verdict.status[i] == solver::Status::NotChecked);
+    if (k == 4 || summarized) {
+      assert(summarized || finished.contains(header));
+      assert(verdict.kind == solver::Verdict::Safe);
+      bool used;
+      auto fresh = solver::decideNonIncremental(terms, checks, true, true,
+                                               [](const auto &, auto &) {}, used);
+      assert(fresh.kind == solver::Verdict::Safe);
+    }
+  }
+}
+
 int main() {
+  baseCandidates();
+  baseCandidates(true);
   conditionalCandidateChecks();
   // x stays in {0,1} for the safe machine, and g holds the last x; the
   // false machine counts x up. Each check rests on the other candidates

@@ -258,6 +258,11 @@ struct Writes {
   }
 
   void call(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
+    if (c.isInlineAsm()) {
+      if (!ir::registerOnlyAsm(c))
+        throw Unsupported("a loop transition over inline assembly that may write memory or jump");
+      return;
+    }
     auto *f = ir::calledFunction(c);
     if (!f)
       throw Unsupported("a loop transition over an indirect call");
@@ -265,6 +270,12 @@ struct Writes {
         (c.getFunctionType() != f->getFunctionType() && !f->isDeclaration()))
       rejectExtended("a loop transition over an indirect or exceptional call");
     StringRef name = f->getName();
+    // A marker on a callee's static local changes the life of that local
+    // only; scan() demands the capture proof of every such local.
+    if (isa<LifetimeIntrinsic>(c))
+      if (auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+          a && a->isStaticAlloca() && a->getFunction() != l.getHeader()->getParent())
+        return;
     if (name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
         name == "__vereda_library_held" || name.starts_with("llvm.lifetime") ||
         name.starts_with("llvm.stacksave") || name.starts_with("llvm.stackrestore"))
