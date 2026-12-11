@@ -81,12 +81,12 @@ inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
               "vwarnx", "remove", "system", "getenv", "unsetenv", "putenv", "open", "open64",
               "creat", "creat64", "access", "stat", "lstat", "chdir", "chmod", "chown", "mkdir",
               "rmdir", "unlink", "readlink", "truncate", "mkfifo", "opendir", "realpath", "execv",
-              "execvp", "execve", "dlopen", "openlog", "getpwnam", "getgrnam", "gethostbyname",
-              "inet_addr", "glob"},
+              "execvp", "execve", "execvpe", "dlopen", "openlog", "getpwnam", "getgrnam",
+              "gethostbyname", "inet_addr", "glob"},
              0b1)
       .Cases({"fprintf", "dprintf", "vfprintf", "vdprintf", "fscanf", "syslog", "vsyslog", "err",
               "errx", "verr", "verrx", "setlocale", "fdopen", "openat", "openat64", "faccessat",
-              "dlsym", "inet_pton", "regcomp"},
+              "dlsym", "inet_pton", "regcomp", "posix_spawn", "posix_spawnp"},
              0b10)
       .Cases({"sscanf", "fopen", "fopen64", "freopen", "freopen64", "popen", "rename", "link",
               "symlink", "setenv", "fnmatch", "getaddrinfo", "tempnam"},
@@ -102,6 +102,27 @@ inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
     if ((bits >> i & 1) && a->getType()->isPointerTy())
       out.push_back(i);
   }
+  return out;
+}
+
+// The operands of call c that the exec or posix_spawn function it calls
+// needs to be arrays of pointers to strings ending with a null pointer
+// (POSIX): argv, and envp where it takes one, execle's last.
+inline llvm::SmallVector<unsigned, 2> stringArrayOperands(const llvm::CallBase &c) {
+  const llvm::Function *f = calledFunction(c);
+  if (!f)
+    return {};
+  unsigned n = c.arg_size();
+  llvm::SmallVector<unsigned, 2> out =
+      llvm::StringSwitch<llvm::SmallVector<unsigned, 2>>(f->getName())
+          .Cases({"execv", "execvp"}, {1})
+          .Cases({"execve", "execvpe", "fexecve"}, {1, 2})
+          .Cases({"posix_spawn", "posix_spawnp"}, {4, 5})
+          .Case("execle", {n - 1})
+          .Default({});
+  llvm::erase_if(out, [&](unsigned i) {
+    return i == 0 || i >= n || !c.getArgOperand(i)->getType()->isPointerTy();
+  });
   return out;
 }
 

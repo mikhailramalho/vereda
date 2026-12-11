@@ -260,7 +260,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term reused = t.boolean(false);
   llvm::SmallVector<uint64_t, 4> at;
   if (freed && reuseFreed && kind == Kind::Heap && !t.isFalse(exists)) {
-    auto dead = [&](uint64_t y) { return t.select(freed->dead, t.bv(y, ObjBits)); };
+    auto dead = [&](uint64_t y) { return deadAt(*freed, y); };
     auto vacant = [&](uint64_t y) {
       return t.lor(dead(y), t.lnot(t.eq(objects[y].base, b)));
     };
@@ -1062,23 +1062,28 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
   return roots;
 }
 
+Term Memory::deadAt(const State &st, uint64_t id) {
+  return id > st.deadThrough ? t.boolean(false)
+                             : t.select(st.dead, t.bv(id, ObjBits));
+}
+
 Term Memory::freed(const State &st, Term p) {
   Term obj = object(p);
-  // For each heap candidate, the object is freed if the pointer's object
-  // matches that candidate and the dead array at the pointer's object ID
-  // is true. Using the pointer's object ID (rather than a constant) lets
-  // select fold through the store created by free when the pointer is
-  // concrete; when symbolic the term stays symbolic, which is correct.
+  // A lifetime store only affects the candidates of its pointer. IDs above
+  // their upper bound are untouched, even through nullable pointers and joins.
+  // Keep the original array read for candidates an earlier store may hit.
   Term anyHeap = t.boolean(false);
   for (uint64_t o : candidates(p)) {
     if (o == 0 || o >= objects.size())
       continue;
-    if (objects[o].kind != Kind::Heap)
+    if (objects[o].kind != Kind::Heap || o > st.deadThrough)
       continue;
     anyHeap = t.lor(anyHeap, t.eq(obj, t.bv(o, ObjBits)));
   }
   // anyHeap is false for null pointers and non-heap objects, which are
-  // never freed, so the result folds to false without consulting dead.
+  // never freed; neither they nor untouched IDs need an array read.
+  if (t.isFalse(anyHeap))
+    return anyHeap;
   return t.land(anyHeap, t.select(st.dead, obj));
 }
 
@@ -1086,7 +1091,7 @@ Term Memory::leaked(const State &st) {
   Term any = t.boolean(false);
   for (uint64_t o = 1; o < objects.size(); ++o)
     if (objects[o].kind == Kind::Heap)
-      any = t.lor(any, t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits)))));
+      any = t.lor(any, t.land(objects[o].exists, t.lnot(deadAt(st, o))));
   return any;
 }
 
@@ -1163,7 +1168,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     return t.assuming(p, {}, 256, truth);
   };
   auto live = [&](uint64_t o) {
-    return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
+    return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
   };
   // Where something off the heap (a static object, a local when stack is
   // active, a root) points to each heap object, and which heap objects may.
@@ -1317,15 +1322,23 @@ Term Memory::untracked(const LeakGraph &graph) {
 Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
   Term obj = object(p), any = t.boolean(false);
   for (uint64_t o : candidates(p)) {
-    if (o == 0 || o >= objects.size() || objects[o].kind != Kind::Stack)
+    if (o == 0 || o >= objects.size() || objects[o].kind != Kind::Stack ||
+        o > st.deadThrough)
       continue;
     any = t.lor(any, t.eq(obj, t.bv(o, ObjBits)));
     locals.push_back(o);
   }
+  if (t.isFalse(any))
+    return any;
   return t.land(any, t.select(st.dead, obj));
 }
 
 void Memory::setLive(State &st, Term p, bool live) {
+  // Ids past the last object are provenance markers (an integer's -1), not
+  // objects; freed() and expired() skip them, so they must not raise the bound.
+  for (uint64_t id : candidates(p))
+    if (id < objects.size())
+      st.deadThrough = std::max(st.deadThrough, id);
   st.dead = t.store(st.dead, object(p), t.boolean(!live));
 }
 
@@ -1334,7 +1347,7 @@ void Memory::free(State &st, Term p) {
   Term obj = object(p);
   if (const APInt *id = t.constant(obj); id && id->isZero())
     return;
-  st.dead = t.store(st.dead, obj, t.boolean(true));
+  setLive(st, p, false);
 }
 
 void Memory::markInitialisedObject(State &st, uint64_t o) {
@@ -2400,6 +2413,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
             mergeSeparate(c, a0, b0)};
     mergeInit(c, a0, b0, r);
     r.dead = t.ite(c, a0.dead, b0.dead);
+    r.deadThrough = std::max(a0.deadThrough, b0.deadThrough);
     return r;
   }
   // Arithmetic-bearing byte choices normally go to the arrays on both
@@ -2456,6 +2470,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
           mergeSeparate(c, a, b)};
   mergeInit(c, a, b, r);
   r.dead = t.ite(c, a.dead, b.dead);
+  r.deadThrough = std::max(a.deadThrough, b.deadThrough);
   trimKnown(r);
   return r;
 }
@@ -2480,6 +2495,7 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
   for (size_t i = 1; i < arms.size(); ++i) {
     const State &s = *arms[i].second;
     if (s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
+        s.deadThrough != base.deadThrough ||
         !s.separate.same(base.separate))
       return fallbackPairwise();
   }
