@@ -70,9 +70,13 @@ struct FunctionInfo {
     }
     // ESBMC numbers a function's loops in the order of their back edges: an
     // inner loop before the loop around it, siblings in program order.
+    // A loop inlined from a callee is numbered among the callee's.
     SmallVector<Loop *, 4> preorder = li.getLoopsInReverseSiblingPreorder();
-    for (Loop *l : reverse(preorder))
-      loopNumber[l] = loopNumber.size();
+    DenseMap<const DILocation *, unsigned> loops;
+    for (Loop *l : reverse(preorder)) {
+      DebugLoc at = l->getStartLoc();
+      loopNumber[l] = loops[at ? at->getInlinedAt() : nullptr]++;
+    }
   }
 
   DominatorTree dt;
@@ -2279,7 +2283,8 @@ private:
       }
     }
     unsigned number = fi.loopNumber.lookup(l);
-    auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
+    auto set = opts.loopBounds.find(
+        {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
                       : set != opts.loopBounds.end() ? set->second
                                                      : opts.unwind;
@@ -2493,7 +2498,8 @@ private:
             pragma = 0;
         }
         auto set = opts.loopBounds.find(
-            {header->getParent()->getName().str(), fi.loopNumber.lookup(sub)});
+            {ir::functionAt(sub->getStartLoc(), header->getParent()->getName()).str(),
+             fi.loopNumber.lookup(sub)});
         unsigned limit = pragma                         ? *pragma
                          : set != opts.loopBounds.end() ? set->second
                                                         : opts.unwind;
@@ -5690,9 +5696,13 @@ private:
                     ir::declaredVariable(a) ? ir::declaredVariable(a)->getType() : nullptr);
     if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
       mem.setScalar(p);
-    if (const DILocalVariable *var = ir::declaredVariable(a))
-      nameObject(p, {var->getName().str(), var->getType(), a.getFunction()->getName().str(),
-                     false});
+    if (const DILocalVariable *var = ir::declaredVariable(a)) {
+      // An inlined callee's variable is named in that callee, as its steps are.
+      const DISubprogram *sp = var->getScope()->getSubprogram();
+      StringRef fn = sp == a.getFunction()->getSubprogram() ? a.getFunction()->getName()
+                                                            : ir::subprogramName(sp);
+      nameObject(p, {var->getName().str(), var->getType(), fn.str(), false});
+    }
     ownObject(st, &a, p, a.getDataLayout());
     if (opts.uninitCheck)
       mem.markUninitialised(st, p);
