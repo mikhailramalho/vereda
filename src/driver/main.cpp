@@ -647,14 +647,17 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       info() << "Solving inductive step k = " << k << "\n";
       outs().flush();
       vereda::util::Stopwatch solveTime;
-      // Positions in candidates.list of every candidate whose check is true
-      // in the model of the first failing check. Each is refuted under the
-      // same hypotheses, and fewer hypotheses never rescue it, so they are
-      // dropped together. Only while no inner loop is replaced: a refined
-      // transition can keep a candidate that its unrefined one refutes
+      // Positions in candidates.list of every candidate refuted under the
+      // current hypotheses. Once a candidate check fails, the first model
+      // drops every candidate it violates, and any still-unchecked candidate
+      // is queried individually on the same solver (each SAT model sweeping
+      // the rest), avoiding a joined disjunction over holding candidates.
+      // Fewer hypotheses never rescue a refuted candidate, so all are dropped
+      // together. Only while no inner loop is replaced: a refined transition
+      // can keep a candidate that its unrefined one refutes
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
-      auto decideStep = [&]() {
+      auto decideStep = [&](bool batchRefute) {
         auto ignore = [](const vereda::checks::Check &, vereda::solver::Model &) {};
         refuted.clear();
         auto collect = [&](const vereda::checks::Check &, vereda::solver::Model &model) {
@@ -663,8 +666,22 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
               if (const APInt *v = model.value(state.checks[i].violated); v && v->isOne())
                 refuted.push_back(n);
         };
-        if (abstractInner.empty())
-          return vereda::solver::decide(state.terms, state.checks, false, false, collect);
+        if (abstractInner.empty()) {
+          auto result = vereda::solver::decide(state.terms, state.checks, false, false, collect);
+          if (batchRefute && result.kind == vereda::solver::Verdict::Violated &&
+              is_contained(candidates.checks, size_t(result.check - state.checks.data()))) {
+            for (size_t n : refuted)
+              if (size_t i = candidates.checks[n]; i != SIZE_MAX)
+                result.status[i] = vereda::solver::Status::Fails;
+            vereda::solver::refuteRemaining(state.terms, state.checks, result, candidates.checks);
+            refuted.clear();
+            for (size_t n = 0; n < candidates.checks.size(); ++n)
+              if (size_t i = candidates.checks[n];
+                  i != SIZE_MAX && result.status[i] == vereda::solver::Status::Fails)
+                refuted.push_back(n);
+          }
+          return result;
+        }
         if (candidateInner.empty())
           return vereda::solver::decide(state.terms, state.checks, false, false, ignore);
         // A failing property already makes the abstract step inconclusive.
@@ -692,8 +709,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         }
         return result;
       };
-      auto verdict = decideStep();
-      if (state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint()) {
+      bool hasAbstract = state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint();
+      auto verdict = decideStep(/*batchRefute=*/!hasAbstract);
+      if (hasAbstract) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
           info() << (state.terms.hasAbstractFloatingPoint()
               ? "Inductive step FP abstraction SAT; solving exact step\n"
@@ -702,7 +720,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           state.solver->push();
           state.terms.constrainDivisions();
           state.terms.constrainFloatingPoint();
-          verdict = decideStep();
+          verdict = decideStep(/*batchRefute=*/true);
           state.solver->pop();
         } else if (verdict.kind == vereda::solver::Verdict::Safe) {
           info() << (state.terms.hasAbstractFloatingPoint()

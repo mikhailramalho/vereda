@@ -300,4 +300,48 @@ int main() {
            v.status[2] == Status::Fails);
     assert(models.size() == 3 && models[0] == models[1] && models[1] == models[2]);
   }
+  // refuteRemaining refutes independent mutually exclusive checks individually,
+  // sweeps checks violated by the same model without extra queries, preserves
+  // holding checks, and never marks an UNKNOWN check Fails.
+  {
+    Counting s;
+    encode::Terms t(s);
+    encode::Term x = t.symbol("x", s.mkBVSort(32));
+    t.addConstraint(t.ult(x, t.bv(4, 32)));
+    checks::Checks checks;
+    checks.push_back({checks::Property::Assertion, {}, "", "", 1, t.eq(x, t.bv(1, 32))}); // 0: already Fails
+    checks.push_back({checks::Property::Assertion, {}, "", "", 2, t.eq(x, t.bv(2, 32))}); // 1: independent SAT
+    checks.push_back({checks::Property::Assertion, {}, "", "", 3, t.ugt(x, t.bv(0, 32))}); // 2: swept by model x==2
+    checks.push_back({checks::Property::Assertion, {}, "", "", 4, t.eq(x, t.bv(9, 32))}); // 3: holds (UNSAT)
+    checks.push_back({checks::Property::Assertion, {}, "", "", 5, t.eq(x, t.bv(3, 32))}); // 4: independent SAT
+    checks.push_back({checks::Property::Assertion, {}, "", "", 6, t.eq(x, t.bv(3, 32))}); // 5: duplicate of 4
+    checks.push_back({checks::Property::Assertion, {}, "", "", 7, t.boolean(false)});     // 6: constant false
+    Verdict v;
+    v.status.assign(checks.size(), Status::NotChecked);
+    v.status[0] = Status::Fails;
+    Counting::calls = 0;
+    std::vector<size_t> subset = {0, SIZE_MAX, 1, 2, 3, 4, 5, 6};
+    solver::refuteRemaining(t, checks, v, subset);
+    assert(v.status[0] == Status::Fails);
+    assert(v.status[1] == Status::Fails);
+    assert(v.status[2] == Status::Fails);
+    assert(v.status[3] == Status::Holds);
+    assert(v.status[4] == Status::Fails);
+    assert(v.status[5] == Status::Fails);
+    assert(v.status[6] == Status::Holds);
+    // Queries made: 1 (SAT, sweeps 2), 3 (UNSAT), 4 (SAT, sweeps 5).
+    assert(Counting::calls == 3);
+
+    // UNKNOWN never marks a check Fails.
+    Verdict u;
+    u.status.assign(checks.size(), Status::NotChecked);
+    s.unknown = true;
+    Counting::calls = 0;
+    solver::refuteRemaining(t, checks, u, {1, 4, 5});
+    assert(u.status[1] == Status::NotChecked);
+    assert(u.status[4] == Status::NotChecked);
+    assert(u.status[5] == Status::NotChecked);
+    // 5 shares 4's violated term, so only 1 and 4 are queried.
+    assert(Counting::calls == 2);
+  }
 }
