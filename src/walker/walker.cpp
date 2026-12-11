@@ -178,6 +178,47 @@ static SmallVector<Conversion, 4> conversions(StringRef f) {
   return out;
 }
 
+// The number of arguments the printf (C17 7.21.6.1) or scanf (7.21.6.2)
+// format f consumes after it: one per conversion, none for %% or glibc's
+// %m in printf or an assignment a * suppresses in scanf, and one more for
+// each * width or precision in printf. None where a conversion is not one
+// of the standard's or glibc's, so that nothing is guessed.
+static std::optional<unsigned> formatArguments(StringRef f, bool scanf) {
+  unsigned n = 0;
+  if (scanf) {
+    for (const Conversion &cv : conversions(f)) {
+      if (!StringRef("diouxXaAeEfFgGcs[pn").contains(cv.conv))
+        return std::nullopt;
+      n += !cv.suppressed;
+    }
+    return n;
+  }
+  for (size_t i = 0; i < f.size(); ++i) {
+    if (f[i] != '%' || (i + 1 < f.size() && f[++i] == '%'))
+      continue;
+    auto number = [&] {
+      if (i < f.size() && f[i] == '*')
+        ++n, ++i;
+      else
+        while (i < f.size() && isDigit(f[i]))
+          ++i;
+    };
+    while (i < f.size() && StringRef("-+ #0'I").contains(f[i]))
+      ++i;
+    number();
+    if (i < f.size() && f[i] == '.') {
+      ++i;
+      number();
+    }
+    while (i < f.size() && StringRef("hljztLq").contains(f[i]))
+      ++i;
+    if (i == f.size() || !StringRef("diouxXeEfFgGaAcsCSpnm").contains(f[i]))
+      return std::nullopt;
+    n += f[i] != 'm';
+  }
+  return n;
+}
+
 // Where a call to a variadic function left its arguments, for va_start.
 struct VarArgs {
   const Function *callee;
@@ -675,7 +716,7 @@ private:
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
   static constexpr char callInvalidCheck = 0;
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -1851,14 +1892,14 @@ private:
       // A static local of a function called from the loop is made after the
       // arbitrary header state and dies at the return. When neither its
       // address nor its provenance leaves the call (no store of it, no
-      // return, no capturing call, no integer cast), no later header state
-      // can name it, so that state needs no object for it. Dynamic allocas,
+      // return, no capturing call, only bounded frame-local integer casts),
+      // no later header state can name it, so that state needs no object for
+      // it. Dynamic allocas,
       // those of the loop's own function and captured ones remain refused.
       auto privateLocal = [&](const Value *v) {
         auto *a = dyn_cast<AllocaInst>(v);
         return a && body && a->isStaticAlloca() &&
-               !capturesAnything(
-                   PointerMayBeCaptured(a, CaptureComponents::All, capturesAnything).WithRet);
+               analysis::framePrivateLocal(a);
       };
       if (inside && isa<AllocaInst>(i) && !privateLocal(&i))
         throw Unsupported("k-induction with allocation in the loop or its calls");
@@ -1880,7 +1921,7 @@ private:
           continue;
         if (n.starts_with("llvm.lifetime") || n.starts_with("llvm.stacksave") ||
             n.starts_with("llvm.stackrestore"))
-          throw Unsupported("k-induction with a lifetime-changing intrinsic");
+          throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
         for (unsigned arg = 0; arg < c->arg_size(); ++arg)
           if (c->paramHasAttr(arg, Attribute::ByVal) ||
               c->paramHasAttr(arg, Attribute::InAlloca) ||
@@ -1911,8 +1952,11 @@ private:
         continue;
       if (callee->isIntrinsic()) {
         if (inside && !(c->doesNotAccessMemory() || isa<DbgInfoIntrinsic>(c) ||
-                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume))
-          throw Unsupported("k-induction with a lifetime-changing intrinsic");
+                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume ||
+                        // The walk emits a check and ends the trap path; LLVM
+                        // models its runtime effect as an inaccessible write.
+                        callee->getIntrinsicID() == Intrinsic::ubsantrap))
+          throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
         continue;
       }
       if (callee->isDeclaration()) {
@@ -2856,22 +2900,16 @@ private:
         plans.push_back({p, std::move(init)});
     };
     SmallVector<Term, 8> roots;
-    // A root that is a choice the arrivals' common facts settle is the arm
-    // they pick: malloc's result is null where the size does not fit, a test
-    // the walk folds under n < 100000 without adding it to the guard, which
-    // is all Memory::loopScalarObjects reads. The facts are about terms no
-    // iteration changes and the root is bound before the loop, so the arm
-    // holds at every header the pre-state covers (#1411).
-    auto settled = [&](Term p) {
+    // The arrivals' common facts settle allocation choices, including those
+    // nested in an invariant pointer slot's value. These facts concern terms
+    // fixed before the loop, not its fresh phis or havocked bytes. A null
+    // write is not checked under no-overflow, so only a proved condition may
+    // exclude the null arm; the base case cannot justify discarding it.
+    auto invariantCondition = [&](const Term &c) {
       auto saved = std::exchange(enc.facts, facts);
-      for (Term c, x, y; t.projectedChoice(p, c, x, y);) {
-        Term v = enc.assuming(c);
-        if (!t.constant(v))
-          break;
-        p = t.isTrue(v) ? x : y;
-      }
+      Term v = enc.assuming(c);
       enc.facts = std::move(saved);
-      return p;
+      return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
     };
     struct LoadedSlot {
       Term pointer, value;
@@ -2943,10 +2981,10 @@ private:
                     !l->contains(i) && fi.dt.dominates(i, header) && current(fi.li, i, l);
       if (!invariant || !enc.bound(v))
         throw Unsupported("a loop transition with a varying or unbound pointer root");
-      roots.push_back(settled(enc.bound(v)));
+      roots.push_back(enc.bound(v));
     }
     if (!roots.empty()) {
-      auto objects = mem.loopScalarObjects(st, roots, guard);
+      auto objects = mem.loopScalarObjects(st, roots, guard, invariantCondition);
       for (auto &object : objects) {
         if (object.garbage)
           throw Unsupported("a loop transition writing an object with garbage provenance");
@@ -3823,7 +3861,7 @@ private:
   }
 
   struct RustCallInfo {
-    enum class Kind : uint8_t { Normal, Exit, Panic, LibraryDeclPanic } kind = Kind::Normal;
+    enum class Kind : uint8_t { Normal, Exit, Panic, LibraryPanic } kind = Kind::Normal;
     enum class PanicKind : uint8_t { Assertion, Overflow, Bounds } panic = PanicKind::Assertion;
   };
 
@@ -3859,13 +3897,15 @@ private:
                            symbol.starts_with("std::panicking::rust_panic_with_hook") ||
                            symbol == "std::panicking::panic" ||
                            symbol.starts_with("std::panicking::panic::");
-      if (explicitPanic || (library && callee->isDeclaration())) {
-        info.kind =
-            explicitPanic ? RustCallInfo::Kind::Panic : RustCallInfo::Kind::LibraryDeclPanic;
-        bool overflow = symbol.contains("overflow");
-        bool bounds = symbol.contains("bounds_check") ||
-                      (symbol.contains("index") && symbol.contains("fail")) ||
-                      symbol.contains("slice_error_fail");
+      bool overflow = symbol.contains("overflow");
+      bool bounds = symbol.contains("bounds_check") ||
+                    (symbol.contains("index") && symbol.contains("fail")) ||
+                    symbol.contains("slice_error_fail");
+      // A library function that does not return is a panic. One named as an
+      // overflow or bounds failure stays that failure when the front end
+      // links its body in; any other with a body is walked.
+      if (explicitPanic || (library && (callee->isDeclaration() || overflow || bounds))) {
+        info.kind = explicitPanic ? RustCallInfo::Kind::Panic : RustCallInfo::Kind::LibraryPanic;
         info.panic = overflow ? RustCallInfo::PanicKind::Overflow
                      : bounds ? RustCallInfo::PanicKind::Bounds
                               : RustCallInfo::PanicKind::Assertion;
@@ -3971,6 +4011,7 @@ private:
                  isX86_64(c) ? 24 : 4);
         return guard;
       case Intrinsic::vaend:
+      case Intrinsic::experimental_noalias_scope_decl: // names a scope for !noalias metadata
       case Intrinsic::prefetch: return guard;
       default: break;
       }
@@ -4029,7 +4070,7 @@ private:
       RustCallInfo info = rustCallInfo(callee);
       if (info.kind == RustCallInfo::Kind::Exit)
         return t.boolean(false);
-      bool stops = info.kind == RustCallInfo::Kind::LibraryDeclPanic &&
+      bool stops = info.kind == RustCallInfo::Kind::LibraryPanic &&
                    (c.doesNotReturn() || isa_and_nonnull<UnreachableInst>(c.getNextNode()));
       if (info.kind == RustCallInfo::Kind::Panic || stops) {
         bool overflow = info.panic == RustCallInfo::PanicKind::Overflow;
@@ -4489,6 +4530,21 @@ private:
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
     bool scanf = format && name.ends_with("scanf");
     bool print = format && ir::printsFormat(name);
+    // With fewer arguments than the format consumes the behaviour is
+    // undefined (C17 7.21.6.1p2, 7.21.6.2p2): the C library would read past
+    // those passed, as a function with a body does (#1398).
+    // Only for the C library's own: glibc's headers rename the scanf ones.
+    StringRef plain = name;
+    if (!plain.consume_front("__isoc99_"))
+      plain.consume_front("__isoc23_");
+    if (is_contained<StringRef>({"printf", "fprintf", "dprintf", "scanf", "fscanf", "sscanf"},
+                                plain) &&
+        (scanf || print) && opts.pointerCheck &&
+        (counts(false) || opts.property == Property::ValidMemSafety))
+      if (auto needs = formatArguments(f, scanf); needs && end - params < *needs)
+        assertion(c.getDebugLoc() || !site ? c : *site, guard,
+                  "dereference failure: array bounds violated by a format with too few arguments",
+                  "", &formatCheck, checks::Property::ArrayBounds);
     // These are modelled here, so they need no warning.
     if (!scanf && !print) {
       if (name.starts_with("__vereda_unknown_target")) {

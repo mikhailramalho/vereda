@@ -146,6 +146,42 @@ gave sscanf an uninitialised buffer as its input, which may hold no zero,
 and became FAILED; it is about the variadic arguments, so its buffer now
 holds a string.
 
+## Calls that write a string first
+
+Checking the strings made one older gap show: a bodyless call that writes
+a string into the caller's buffer gives the whole buffer unknown bytes,
+terminator included, so a later unlink, access or inet_addr of it may find
+no end and fail where glibc runs clean. #1450 models gethostname, inet_ntop
+and strftime; with it, gethostname then access, and inet_ntop then
+inet_addr, are SUCCESSFUL (`library_string_hostname.c`), and a name too long
+for its buffer still fails at puts, as ASan sees natively
+(`library_string_hostname_false.c`). `models/tempname.c` now models
+mkstemp, mkostemp, mkstemps, mkostemps, mkdtemp, mktemp, tmpnam and
+tmpnam_r as glibc's `__gen_tempname` does: a template whose six bytes before
+the suffix are not XXXXXX fails with EINVAL, unchanged (mktemp then empties
+it); otherwise only those six become characters of [A-Za-z0-9], on failure
+too, and the terminator stays. The template is read with strlen, so one
+without a terminator is still a read past its end
+(`library_string_tempname_false.c`; ASan does not see that read inside
+glibc, but a template ending at a guard page faults natively). The loop
+over the six bytes indexes the template rather than comparing pointers:
+a comparison makes LLVM infer `captures(address)`, the template counts as
+exposed, and the next bodyless call would rewrite it. In the PR's table,
+only readlink writes a caller's buffer without a model, and it leaves the
+text unterminated, as POSIX says, so unknown bytes are right; gets has no
+model either, but any line may overflow it, so FAILED is right there too.
+mkstemp is called in 72 sv-benchmarks files, mktemp and tmpnam in 18 each.
+
+syslog below the setlogmask mask still fails: glibc returns before reading
+the format, but the walker reads the strings `stringOperands` names before
+it enters a model, and handles syslog's format and %n conversions only as a
+bodyless call with a constant format, so a model of setlogmask and syslog
+cannot gate the read without a change in the walker. strftime and inet_addr
+with an unterminated string stay FAILED: glibc stops early (strftime when
+the output is full, inet_addr at the first character that is not part of an
+address), but the standard and POSIX require a string; #1450's strftime
+model reads the whole format with strlen, so it does not change this.
+
 ## A gap left
 
 `stringRead` skips a string when its object's lifetime is not settled,

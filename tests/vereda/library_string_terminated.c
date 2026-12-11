@@ -49,7 +49,7 @@ int main(void) {
   char u[1] = {'#'};
   warnx("%d %.1s", 1, u);
   setlocale(LC_ALL, s);
-  char out[8];
+  char out[2];
   struct tm tm;
   memset(&tm, 0, sizeof tm);
   strftime(out, sizeof out, s, &tm);

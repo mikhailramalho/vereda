@@ -30,6 +30,13 @@ struct LoopWrites {
   bool mayCopyInitialisation = false;
 };
 
+// Recognize a full-width integer round trip bounded within one static local.
+// This proves its destination, not that the address stays private.
+const llvm::AllocaInst *frameLocalAddress(const llvm::Value *v);
+
+// Capture proof allowing only bounded integer round trips within this frame.
+bool framePrivateLocal(const llvm::AllocaInst *a);
+
 // Recognize the constant, non-positional printf form handled by the walker.
 // Append its %n destinations in format order. Other printf forms stay refused.
 bool printfWrites(const llvm::CallBase &c,
