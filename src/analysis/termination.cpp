@@ -14,6 +14,7 @@
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -675,12 +676,46 @@ static bool removeDescendingRecursion(Function &entry,
   return true;
 }
 
+// Whether an inline asm ir left in place runs to its end and goes on at the
+// next instruction: x86 AT&T code whose every statement is a move, a port
+// read or write, a bit test or a subtract with borrow. None of them jumps,
+// calls, loops or waits; one that faults ends the run. A label, a directive,
+// a prefix (lock, rep) or any other mnemonic is not on the list, so code in
+// another section, a jump to a label and a repeat count are all refused.
+// What such an asm writes is the walker's to decide: this proof takes no
+// fact about memory or a result across a call it does not know.
+static bool fallsThrough(const CallBase &c) {
+  auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand());
+  if (!ia || !isa<CallInst>(c) || c.doesNotReturn() || c.hasOperandBundles() || ia->canThrow() ||
+      ia->getDialect() != InlineAsm::AD_ATT || !c.getModule()->getTargetTriple().isX86() ||
+      // The assembler ends a statement at a carriage return too.
+      any_of(ia->getAsmString(), [](char ch) { return !isPrint(ch) && ch != '\t' && ch != '\n'; }))
+    return false;
+  SmallVector<StringRef, 8> statements;
+  SplitString(ia->getAsmString(), statements, "\n;");
+  return all_of(statements, [](StringRef statement) {
+    StringRef mnemonic = statement.ltrim(" \t").split(' ').first.split('\t').first;
+    return mnemonic.empty() ||
+           is_contained<StringRef>({"mov", "movb", "movw", "movl", "movq", "inb", "inw", "inl",
+                                    "outb", "outw", "outl", "bt", "btw", "btl", "btq", "sbb",
+                                    "sbbb", "sbbw", "sbbl", "sbbq"},
+                                   mnemonic);
+  });
+}
+
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   auto *callee = ir::calledFunction(c);
   std::string at = " at " + ir::location(c).display();
-  // ir lowers indirect calls to direct ones and the inline assembly it knows.
+  // ir lowers the inline assembly it knows; the walker gives the outputs of
+  // the rest unknown values, or refuses one that may write memory.
+  if (c.isInlineAsm()) {
+    if (!fallsThrough(c))
+      note(result.unseen, "inline assembly" + at);
+    return;
+  }
+  // ir lowers indirect calls to direct ones.
   if (!callee)
-    return note(result.unseen, "indirect call or inline assembly" + at);
+    return note(result.unseen, "indirect call" + at);
   // This certificate needs an ordinary call with a matching signature.
   // The walker also models absent formals, but this proof does not bind them.
   if (isa<InvokeInst>(c) || (c.getFunctionType() != callee->getFunctionType() && !callee->isDeclaration()))
