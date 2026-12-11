@@ -136,6 +136,14 @@ still be built on LLVM 23. Rust source currently targets the 64-bit host;
 `-m32`, C sanitizer flags, C property files, `-I` and `-D` are rejected.
 Cargo projects and external Rust crates are not built by this driver.
 
+A Rust program's IR only declares the standard library functions rustc did
+not instantiate in it (`Vec`'s growth path, for one). `vereda.py` links their
+bodies in from the bitcode the sysroot's rlibs carry: every crate but `std`,
+`compiler_builtins`, `panic_unwind`, `test` and `proc_macro`, merged once per
+compiler into `rust-std-<hash>.bc` beside the binary. This needs `llvm-ar`,
+`llvm-objcopy` and `llvm-link` beside clang; without them, or without bitcode
+in the rlibs, it warns and such calls stay bodyless.
+
 The main verifier flags:
 
 | Flag | Meaning |
