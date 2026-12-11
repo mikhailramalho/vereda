@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <glob.h>
 #include <float.h>
+#include <fenv.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <netdb.h>
@@ -432,7 +433,7 @@ unsigned long long strtoull(const char *s, char **end, int base) {
 // floating format's range, but scanning always continues to the exact end.
 struct fp_subject {
   unsigned long long n;
-  int neg, kind, hex, digits, exponent, over;
+  int neg, kind, hex, digits, exponent, over, range_unknown;
 };
 
 static int fp_word(const char *s, const char *word) {
@@ -444,7 +445,7 @@ static int fp_word(const char *s, const char *word) {
   return 1;
 }
 
-static struct fp_subject strtofp(const char *nptr, char **endptr) {
+static void strtofp(const char *nptr, char **endptr, struct fp_subject *out) {
   struct fp_subject r = {0};
   const char *s = nptr;
   while (*s == ' ' || (*s >= '\t' && *s <= '\r'))
@@ -475,6 +476,8 @@ static struct fp_subject strtofp(const char *nptr, char **endptr) {
       s += 2;
     }
     int base = r.hex ? 16 : 10, fraction = 0;
+    unsigned long long cutoff = r.hex ? ULLONG_MAX / 16 : ULLONG_MAX / 10;
+    int last = r.hex ? 15 : ULLONG_MAX % 10;
     for (;;) {
       int d = digit(*s);
       if (d < base) {
@@ -482,16 +485,20 @@ static struct fp_subject strtofp(const char *nptr, char **endptr) {
         if (r.n || d) {
           if (r.digits < 100000)
             ++r.digits;
-          if (r.n > (ULLONG_MAX - d) / base)
+          else
+            r.range_unknown = 1;
+          if (r.n > cutoff || (r.n == cutoff && d > last))
             r.over = 1;
           else
-            r.n = r.n * base + d;
+            r.n = (r.hex ? r.n << 4 : r.n * 10) + d;
         }
         if (fraction) {
           if (r.exponent > -100000)
             r.exponent -= r.hex ? 4 : 1;
-          else
+          else {
             r.over = 1;
+            r.range_unknown = 1;
+          }
         }
         ++s;
       } else if (*s == '.' && !fraction) {
@@ -509,6 +516,8 @@ static struct fp_subject strtofp(const char *nptr, char **endptr) {
         do {
           if (e < 200000)
             e = e * 10 + digit(*p);
+          else
+            r.range_unknown = 1;
           ++p;
         } while (digit(*p) < 10);
         r.exponent += neg ? -e : e;
@@ -518,66 +527,131 @@ static struct fp_subject strtofp(const char *nptr, char **endptr) {
   }
   if (endptr)
     *endptr = (char *)(r.kind ? s : nptr);
-  return r;
+  *out = r;
 }
 
 float __VERIFIER_nondet_float(void);
 double __VERIFIER_nondet_double(void);
 long double __VERIFIER_nondet_long_double(void);
 
+// Exact binary scales, built from the IEEE encodings used by our x86 targets.
+// This avoids symbolic floating operations for every step of exponentiation.
+static float fp_scale_f(int e) {
+  union { unsigned u; float f; } v;
+  v.u = e >= -126 ? (unsigned)(e + 127) << 23
+                  : 1u << (e + 149);
+  return v.f;
+}
+static double fp_scale_d(int e) {
+  union { unsigned long long u; double f; } v;
+  v.u = e >= -1022 ? (unsigned long long)(e + 1023) << 52
+                   : 1ull << (e + 1074);
+  return v.f;
+}
+static long double fp_scale_l(int e) {
+  union { struct { unsigned long long mant; unsigned short exp; } bits;
+          long double f; } v = {0};
+  v.bits.mant = e >= -16382 ? 1ull << 63 : 1ull << (e + 16445);
+  v.bits.exp = e >= -16382 ? e + 16383 : 0;
+  return v.f;
+}
+
 // The integer and scale must both be exact in the destination format. One
 // multiplication/division then rounds once, including for strtof. Outside
 // this range a wrong rounding would be a wrong answer; nondeterminism is not.
 // Powers 10^10, 10^22 and 10^27 fit binary significands of 24, 53 and
-// 64 bits exactly. Hexadecimal scaling uses an exact power of two, including
-// subnormal powers, and the same single rounding.
-#define FP_MODEL(NAME, TYPE, NONDET, MANT, DEC, POW, MINEXP, MAXEXP, INF, NAN) \
+// 64 bits exactly. Hexadecimal scaling includes subnormal powers of two.
+// SUB10 is the least integer k with 10^k >= the smallest subnormal:
+// -44 for binary32, -323 for binary64, and -4950 for x87 extended.
+#define FP_MODEL(NAME, TYPE, NONDET, SCALE, MANT, DEC, POW, MINEXP, MAXEXP, MIN10, MAX10, SUB10, MIN, MAX, INF, NAN) \
 TYPE NAME(const char *s, char **end) { \
-  struct fp_subject r = strtofp(s, end); \
+  struct fp_subject r; \
+  strtofp(s, end, &r); \
   TYPE v; \
   if (!r.kind) return 0; \
   if (r.kind == 2) v = INF; \
   else if (r.kind == 3) v = NAN; \
-  else if (!r.over && !r.n) v = 0; \
+  /* Accumulation never wraps: n == 0 still means all zero digits when \
+     an extremely long fraction has clipped the exponent counter. */ \
+  else if (!r.n) v = 0; \
   else { \
     int exact = !r.over; \
-    unsigned long long significant = r.n; \
-    while (significant && !(significant & 1)) significant >>= 1; \
-    if (MANT < 64 && significant > (ULLONG_MAX >> (64 - MANT))) exact = 0; \
+    /* n is exact iff its odd part has at most MANT bits: equivalently, \
+       n / 2^MANT is smaller than its lowest set bit. */ \
+    if (MANT < 64 && (r.n >> (MANT % 64)) >= (r.n & -r.n)) exact = 0; \
     if (!r.hex && (r.digits > DEC || r.exponent < -POW || r.exponent > POW)) exact = 0; \
     if (r.hex && (r.exponent < MINEXP - MANT || r.exponent > MAXEXP - 1)) exact = 0; \
     if (exact) { \
-      TYPE scale = 1; \
       int e = r.exponent < 0 ? -r.exponent : r.exponent; \
-      if (r.hex) { \
-        TYPE factor = r.exponent < 0 ? (TYPE)0.5 : (TYPE)2; \
-        while (e) { \
-          if (e & 1) scale *= factor; \
-          e /= 2; \
-          if (e) factor *= factor; \
-        } \
-      } else { \
-        for (int i = 0; i < e; ++i) scale *= 10; \
+      TYPE scale; \
+      if (r.hex) scale = SCALE(r.exponent); \
+      else switch (e) { \
+        case 0: scale = 1e0L; break; \
+        case 1: scale = 1e1L; break; \
+        case 2: scale = 1e2L; break; \
+        case 3: scale = 1e3L; break; \
+        case 4: scale = 1e4L; break; \
+        case 5: scale = 1e5L; break; \
+        case 6: scale = 1e6L; break; \
+        case 7: scale = 1e7L; break; \
+        case 8: scale = 1e8L; break; \
+        case 9: scale = 1e9L; break; \
+        case 10: scale = 1e10L; break; \
+        case 11: scale = 1e11L; break; \
+        case 12: scale = 1e12L; break; \
+        case 13: scale = 1e13L; break; \
+        case 14: scale = 1e14L; break; \
+        case 15: scale = 1e15L; break; \
+        case 16: scale = 1e16L; break; \
+        case 17: scale = 1e17L; break; \
+        case 18: scale = 1e18L; break; \
+        case 19: scale = 1e19L; break; \
+        case 20: scale = 1e20L; break; \
+        case 21: scale = 1e21L; break; \
+        case 22: scale = 1e22L; break; \
+        case 23: scale = 1e23L; break; \
+        case 24: scale = 1e24L; break; \
+        case 25: scale = 1e25L; break; \
+        case 26: scale = 1e26L; break; \
+        default: scale = 1e27L; break; \
       } \
       v = (TYPE)r.n; \
       if (!r.hex && r.exponent < 0) v /= scale; else v *= scale; \
-      if (v == INF) errno = ERANGE; /* a hexadecimal value past the largest */ \
+      if (v == INF) errno = ERANGE; \
     } else { \
+      /* Decimal magnitude lies in [10^order, 10^(order+1)); hex lies \
+         in [2^order, 2^(order+4)), since its leading digit has 1..4 bits. \
+         Clipped counters cannot justify either bound. */ \
+      int order = r.exponent + (r.hex ? 4 * (r.digits - 1) : r.digits - 1); \
+      int normal = r.hex ? order >= MINEXP - 1 : order >= MIN10; \
+      int nonzero = r.hex ? order >= MINEXP - MANT \
+                          : order >= SUB10; \
+      int finite = r.hex ? order + 4 <= MAXEXP - 1 : order < MAX10; \
       v = NONDET(); \
       __VERIFIER_assume(v >= 0); \
+      if (!r.range_unknown && normal) __VERIFIER_assume(v >= MIN); \
+      if (!r.range_unknown && nonzero) __VERIFIER_assume(v > 0); \
+      if (!r.range_unknown && finite) __VERIFIER_assume(v <= MAX); \
       if (v == 0) v = 0; \
-      if (__VERIFIER_nondet_int()) errno = ERANGE; \
+      /* glibc can report a tiny input rounded up to MIN, or overflow \
+         rounded to MAX instead of infinity in a directed mode. */ \
+      int endpoint = (v == MIN && (r.range_unknown || !normal)) || \
+          (v == MAX && (r.range_unknown || !finite) && fegetround() != FE_TONEAREST); \
+      if (v == INF || ((v < MIN || endpoint) && __VERIFIER_nondet_int())) errno = ERANGE; \
     } \
   } \
   return r.neg ? -v : v; \
 }
 
-FP_MODEL(strtof, float, __VERIFIER_nondet_float, FLT_MANT_DIG, 15, 10,
-         FLT_MIN_EXP, FLT_MAX_EXP, __builtin_inff(), __builtin_nanf(""))
-FP_MODEL(strtod, double, __VERIFIER_nondet_double, DBL_MANT_DIG, 15, 22,
-         DBL_MIN_EXP, DBL_MAX_EXP, __builtin_inf(), __builtin_nan(""))
-FP_MODEL(strtold, long double, __VERIFIER_nondet_long_double, LDBL_MANT_DIG,
-         19, 27, LDBL_MIN_EXP, LDBL_MAX_EXP, __builtin_infl(), __builtin_nanl(""))
+FP_MODEL(strtof, float, __VERIFIER_nondet_float, fp_scale_f, FLT_MANT_DIG, 15, 10,
+         FLT_MIN_EXP, FLT_MAX_EXP, FLT_MIN_10_EXP, FLT_MAX_10_EXP, -44,
+         FLT_MIN, FLT_MAX, __builtin_inff(), __builtin_nanf(""))
+FP_MODEL(strtod, double, __VERIFIER_nondet_double, fp_scale_d, DBL_MANT_DIG, 15, 22,
+         DBL_MIN_EXP, DBL_MAX_EXP, DBL_MIN_10_EXP, DBL_MAX_10_EXP, -323,
+         DBL_MIN, DBL_MAX, __builtin_inf(), __builtin_nan(""))
+FP_MODEL(strtold, long double, __VERIFIER_nondet_long_double, fp_scale_l, LDBL_MANT_DIG,
+         19, 27, LDBL_MIN_EXP, LDBL_MAX_EXP, LDBL_MIN_10_EXP, LDBL_MAX_10_EXP, -4950,
+         LDBL_MIN, LDBL_MAX, __builtin_infl(), __builtin_nanl(""))
 #undef FP_MODEL
 
 // glibc's internal entry points; grouping is ignored in the C locale.
