@@ -19,6 +19,24 @@ using namespace llvm;
 
 namespace vereda::analysis {
 
+bool inductionExternal(const CallBase &c) {
+  const Function *f = ir::calledFunction(c);
+  if (!f || !f->isDeclaration() || f->isIntrinsic())
+    return false;
+  StringRef n = f->getName();
+  if (n == "malloc" || n == "calloc" || n == "realloc" || n == "free" ||
+      (n.starts_with("__vereda_") && !n.starts_with("__vereda_unknown_target")))
+    return false;
+  return c.onlyReadsMemory() || llvm::all_of(c.args(), [](const Use &arg) {
+    if (!arg->getType()->isPointerTy() || isa<ConstantPointerNull>(arg.get()))
+      return true;
+    // A constant byte string cannot hold a pointer for the call to follow.
+    auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(arg.get()));
+    return g && g->isConstant() && g->hasInitializer() &&
+           isa<ConstantDataSequential>(g->getInitializer());
+  });
+}
+
 namespace {
 
 struct LocalInteger {
@@ -314,6 +332,28 @@ bool copiedInitialisation(const Value *root) {
   return false;
 }
 
+// A scalar type alone does not exclude provenance: an integer load or a
+// ptrtoint followed by arithmetic can carry an object ID into memory. Only
+// expressions built from literal scalars and SSA operations on them supply
+// a structural proof that stores cannot add edges to the external closure.
+bool storedProvenance(const Value *root) {
+  SmallVector<const Value *, 8> work{root};
+  SmallPtrSet<const Value *, 16> seen;
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!seen.insert(v).second || isa<BasicBlock, ConstantInt, ConstantFP>(v))
+      continue;
+    if (v->getType()->isPointerTy() || isa<LoadInst, Argument, CallBase>(v))
+      return true;
+    if (auto *i = dyn_cast<Instruction>(v)) {
+      for (const Value *op : i->operands())
+        work.push_back(op);
+    } else
+      return true;
+  }
+  return false;
+}
+
 struct Writes {
   const Loop &l;
   LoopWrites result;
@@ -348,15 +388,18 @@ struct Writes {
       result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
                            s->getValueOperand()->getType()->isFloatingPointTy();
       result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
+      result.mayStoreProvenance |= storedProvenance(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
     }
     else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
+      result.mayStoreProvenance = true;
       result.directStoresOnly = false;
       result.scalarOnly &= a->getValOperand()->getType()->isIntegerTy() ||
                            a->getValOperand()->getType()->isFloatingPointTy();
       targets.push_back(a->getPointerOperand());
     }
     else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst)) {
+      result.mayStoreProvenance = true;
       result.directStoresOnly = false;
       result.scalarOnly &= x->getNewValOperand()->getType()->isIntegerTy();
       targets.push_back(x->getPointerOperand());
@@ -464,6 +507,10 @@ struct Writes {
     }
     if (scanfWrites(c, targets, scanStrings)) {
       result.scanfEffects = true;
+      return;
+    }
+    if (inductionExternal(c)) {
+      result.externalEffects |= !c.onlyReadsMemory();
       return;
     }
     if (c.onlyReadsMemory()) {
@@ -629,7 +676,8 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  if (w.result.printfEffects || w.result.scanfEffects || w.result.usesMappedRoots ||
+  if (w.result.printfEffects || w.result.scanfEffects || w.result.externalEffects ||
+      w.result.usesMappedRoots ||
       !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);

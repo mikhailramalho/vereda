@@ -1958,8 +1958,10 @@ private:
         SmallVector<const Value *, 2> strings;
         if (analysis::printfWrites(*c, targets) || analysis::scanfWrites(*c, targets, strings))
           continue;
+        if (analysis::inductionExternal(*c))
+          continue;
         if (inside)
-          throw Unsupported("k-induction with an external call in the loop");
+          throw Unsupported("k-induction with an external call in the loop: " + n.str());
         continue;
       }
       inductionCalls(*callee, active, done, depth);
@@ -2867,17 +2869,21 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
+    if (writes.externalEffects && writes.mayStoreProvenance)
+      throw Unsupported("a loop transition storing possible pointer provenance with an external call");
     // The known-object havoc retains initialised-byte flags. Do not admit
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    // External havoc initializes bytes. Conditional formatted I/O may leave
-    // them uninitialized, so it cannot supply the pre-state's init flags.
-    if ((writes.printfEffects || writes.scanfEffects) && opts.uninitCheck)
+    // External havoc initializes bytes. Conditional calls may leave them
+    // uninitialized, so it cannot supply the pre-state's init flags.
+    if ((writes.printfEffects || writes.scanfEffects || writes.externalEffects) && opts.uninitCheck)
       throw Unsupported(writes.scanfEffects ? "a loop transition with scanf under --ub-uninit-check"
-                                           : "a loop transition with printf under --ub-uninit-check");
-    bool extended = writes.printfEffects || writes.scanfEffects || writes.usesMappedRoots ||
-                    !writes.pointerRoots.empty();
+                        : writes.printfEffects
+                            ? "a loop transition with printf under --ub-uninit-check"
+                            : "a loop transition with an external call under --ub-uninit-check");
+    bool extended = writes.printfEffects || writes.scanfEffects || writes.externalEffects ||
+                    writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -3131,7 +3137,7 @@ private:
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
     }
-    if (writes.printfEffects || writes.scanfEffects) {
+    if (writes.printfEffects || writes.scanfEffects || writes.externalEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's
       // closure includes the pointers it can retain across later iterations,
       // just as in the actual bodyless-call summary. No stdout object is
@@ -3142,6 +3148,10 @@ private:
       mem.havocCall(after, external, {}, true);
       if (errnoObject)
         mem.havoc(after, enc.value(errnoObject));
+      // An earlier generic call can have changed the locale before the
+      // arbitrary header too, not just when this iteration reaches it.
+      if (writes.externalEffects)
+        localeUnknown = true;
     }
     // Check the actual memory effect too: field storage can make distinct
     // object IDs share a containing object. Equality of the complete loaded
