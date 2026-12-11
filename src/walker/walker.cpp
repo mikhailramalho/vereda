@@ -3440,13 +3440,16 @@ private:
     }
     if (writes.printfEffects || writes.scanfEffects || writes.externalEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's
-      // closure includes the pointers it can retain across later iterations,
-      // just as in the actual bodyless-call summary. No stdout object is
-      // synthesized: only declared external globals and outside memory exist.
+      // closure includes scalar argument roots and the pointers it can retain
+      // across later iterations, just as in the actual bodyless-call summary.
+      // No stdout object is synthesized: only declared external globals and
+      // outside memory exist.
       SmallVector<Term, 8> external{mem.outside()};
+      if (writes.externalEffects)
+        external.append(roots.begin(), roots.end());
       for (GlobalVariable *g : externs)
         external.push_back(enc.value(g));
-      mem.havocCall(after, external, {}, true);
+      mem.havocCall(after, external, {}, true, true);
       if (errnoObject)
         mem.havoc(after, enc.value(errnoObject));
       // An earlier generic call can have changed the locale before the

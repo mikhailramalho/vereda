@@ -43,6 +43,23 @@ int main() {
         mem.store(st, target, t.bv(16 + i, 8), llvm::Type::getInt8Ty(ctx));
       }
       Term unrelated = mem.allocate(t.bv(16, bits), 8, t.boolean(true), false);
+      if (count >= 2) {
+        auto header = st;
+        mem.havocCall(header, {root}, {}, true, true);
+        Term first = mem.load(header, root, ptr);
+        Term second = mem.load(header, mem.advance(root, t.bv(bits / 8, bits)), ptr);
+        // Distinct earlier calls can leave distinct pointers in one object.
+        assert((*solver)->checkSatAssuming({
+                   t.solverTerm(targets[1].second),
+                   t.solverTerm(t.eq(mem.object(first), mem.object(root))),
+                   t.solverTerm(t.eq(mem.object(second), targets[1].first))}) ==
+               camada::CheckResult::SAT);
+        assert((*solver)->checkSatAssuming({t.solverTerm(
+                   t.eq(mem.object(first), mem.object(unrelated)))}) ==
+               camada::CheckResult::UNSAT);
+        // A later call can follow the independent byte provenance arrays.
+        mem.havocCall(header, {root}, {}, true);
+      }
       mem.havocCall(st, {root}, {}, true);
       uint64_t id = t.constant(mem.object(root))->getZExtValue();
       const auto *cell = st.separate.find({id, 0});

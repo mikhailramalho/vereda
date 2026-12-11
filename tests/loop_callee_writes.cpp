@@ -77,8 +77,10 @@ int main() {
   });
   inspect("declare i32 @external(ptr)", "%ignored = call i32 @external(ptr null)",
           [](auto &w, auto &, auto &) { assert(w.externalEffects); });
-  rejects("declare i32 @external(ptr)", "%ignored = call i32 @external(ptr %p)",
-          "a loop transition over a call to external");
+  inspect("declare i32 @external(ptr)", "%ignored = call i32 @external(ptr %p)",
+          [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && !w.pointerRoots.empty());
+  });
   inspect("declare void @external()", R"(call void @external()
     %address = ptrtoint ptr %p to i32
     %offset = add i32 %address, 1
