@@ -86,3 +86,10 @@ this change; a constant integer is an address outside the program, which is
 made unknown already. Making every object whose address the program took
 unknown would keep an answer, but nothing in the walker says which those
 are. An asm goto is refused here as in `ir::registerOnlyAsm` (#1393).
+
+Of the 13 tasks, 60 s again: two that ran past their asm to a timeout are
+refused once more, neither with a verdict before. sg stops at put_user's
+`.byte 0x66,0x66,0x90`, the three-byte nop the kernel patches to `stac`,
+which the transfer scan counts as bytes it cannot read; xen-pciback (4.2)
+stops at its hypercall, which has the clobber and integer arguments. The
+other 11 are as before (10 timeouts, one out of memory at 4 GB).

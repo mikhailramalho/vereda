@@ -77,6 +77,8 @@ inline std::string asmText(const llvm::CallBase &call) {
     rest = rest.drop_front(taken);
   }
   return text;
+}
+
 // The global an asm's text means by a name: the one of that name, or the one
 // clang names with a leading \1 for void f(void) asm("\1name") (#1444).
 inline llvm::GlobalValue *asmSymbol(const llvm::Module &m, llvm::StringRef name) {

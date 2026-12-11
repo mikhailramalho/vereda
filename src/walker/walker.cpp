@@ -3934,7 +3934,8 @@ private:
           SmallVector<StringRef, 8> names;
           ir::asmNames(ia->getAsmString(), names);
           for (StringRef name : names)
-            if (GlobalVariable *g = c.getModule()->getNamedGlobal(name); g && !g->isConstant())
+            if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(*c.getModule(), name));
+                g && !g->isConstant())
               written.push_back(enc.value(g));
           for (GlobalVariable *g : externs)
             written.push_back(enc.value(g));
