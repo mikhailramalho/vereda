@@ -145,7 +145,12 @@ static cl::opt<bool> deadlockCheck(
     "deadlock-check", cl::desc("Check for deadlocks (not implemented)"));
 static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
-    cl::desc("Check stack allocations above PTRDIFF_MAX (default on; =false disables)"),
+    cl::desc("Check non-positive VLA bounds and stack allocations above PTRDIFF_MAX "
+             "(default on; =false disables)"),
+    cl::init(true));
+static cl::opt<bool> unlimitedScanfCheck(
+    "unlimited-scanf-check",
+    cl::desc("Check that a scanf string of no width fits its object (default on; =false disables)"),
     cl::init(true));
 static cl::opt<bool> explicitStateSearch("explicit-state-search",
     cl::desc("Prove concrete finite-input reactive loops by exhaustive state search"),
@@ -419,6 +424,7 @@ static std::string checkFamilies(const Module &m) {
                            .Case("signed-integer-overflow", "signed-overflow")
                            .Case("unsigned-integer-overflow", "unsigned-overflow")
                            .Case("integer-divide-by-zero", "div-by-zero")
+                           .Case("vla-bound", "vla-size")
                            .Default(s);
       if (!is_contained(on, name))
         on.push_back(name);
@@ -518,6 +524,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.summarise = false;
       opts.pointerCheck = ubPointerCheck;
       opts.vlaSizeCheck = vlaSizeCheck;
+      opts.unlimitedScanfCheck = unlimitedScanfCheck;
       opts.assertions = !noAssertions;
       opts.multiProperty = multiProperty;
       opts.uninitCheck = ubUninitCheck && property == Property::All;
@@ -851,6 +858,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      boundedLimit,
                                      loopBounds};
     walkOpts.memoryLeakCheck = memoryLeakCheck;
+    walkOpts.unlimitedScanfCheck = unlimitedScanfCheck;
     walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
     if (candidates)
@@ -1018,14 +1026,18 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
     }
   };
+  auto selectViolation = [&](size_t solved, vereda::solver::Model &model) {
+    return vereda::witness::firstViolation(model, trace, checks, solved);
+  };
   bool solverUsed = false;
   if (renewBeforeSolve)
     terms.renew(/*force=*/freshSolver);
   vereda::solver::Verdict verdict =
       useIncremental
-          ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated)
+          ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
+                                   selectViolation)
           : vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
-                                                 onViolated, solverUsed);
+                                                 onViolated, solverUsed, selectViolation);
   if (!traced)
     solvingTime();
 
@@ -1255,6 +1267,8 @@ static int run(int argc, char **argv) {
     unchecked.insert("shift");
   if (!ubDivByZeroCheck)
     unchecked.insert("integer-divide-by-zero");
+  if (!vlaSizeCheck || property != Property::All)
+    unchecked.insert("vla-bound");
   Expected<std::unique_ptr<Module>> module =
       vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
@@ -1273,6 +1287,16 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
+  // Expansion removes frames. Leak roots and return checks depend on those
+  // frames, and only these safety properties have an inductive step at all.
+  if (kInduction && !memoryLeakCheck &&
+      (property == Property::All || property == Property::UnreachCall ||
+       (property == Property::NoOverflow && hasOverflowChecks(**module))))
+    if (Function *f = (*module)->getFunction(entry))
+      if (Error e = vereda::ir::separateInductionCalls(*f)) {
+        errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
+        return ErrorExit;
+      }
   info() << "Target: " << (*module)->getDataLayout().getPointerSizeInBits() << "-bit "
          << ((*module)->getDataLayout().isLittleEndian() ? "little" : "big") << "-endian "
          << (*module)->getTargetTriple().str() << "\n";
@@ -1301,15 +1325,25 @@ static int run(int argc, char **argv) {
 
   if (property == Property::Termination) {
     bool ranked = false;
-    auto proveLoop = [&](Loop &loop) {
+    // The prover visits each function once and calls its loop proofs together.
+    Function *rankingFunction = nullptr;
+    std::unique_ptr<vereda::walker::RankingAnalysis> rankingAnalysis;
+    auto proveLoop = [&](Loop &loop, DominatorTree &dt, LoopInfo &li,
+                         vereda::analysis::Loops &loops) {
+      Function *function = loop.getHeader()->getParent();
+      if (rankingFunction != function) {
+        rankingFunction = function;
+        rankingAnalysis = std::make_unique<vereda::walker::RankingAnalysis>(
+            *function, dt, li, loops);
+      }
       auto created = vereda::solver::create(solverKind, true);
       if (!created) {
         consumeError(created.takeError());
         return false;
       }
-      // Each proof has fresh solver state: obligations from another loop or
-      // a failed candidate must not become assumptions of this proof.
-      BMCState rank(std::move(*created), *loop.getHeader()->getParent());
+      // Keep each proof isolated. Reusing the backend with push/pop retained
+      // query state and regressed the sequential-loop probe (2026-12-11 survey).
+      BMCState rank(std::move(*created), *function);
       vereda::walker::Options options;
       bool proven = vereda::walker::ranking(loop, options, *rank.encoder, *rank.memory,
           [&](vereda::encode::Term bad, ArrayRef<vereda::encode::Term> watch,
@@ -1328,7 +1362,7 @@ static int run(int argc, char **argv) {
               }
             }
             return answer == camada::CheckResult::UNSAT;
-          });
+          }, rankingAnalysis.get());
       ranked |= proven;
       return proven;
     };

@@ -1,0 +1,31 @@
+// RUN: -m32 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction --max-k-step 7 --no-summarize-array-loops
+// RUN: -m64 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction --max-k-step 7 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: Solving inductive step
+// The fifth increment overflows even though the character object is safe
+// to havoc. Admitting the step must not turn an inconclusive step into a proof.
+extern int __VERIFIER_nondet_int(void);
+extern void __VERIFIER_assume(int);
+#ifdef NATIVE_TEST
+int __VERIFIER_nondet_int(void) { static int n; return ++n < 20; }
+void __VERIFIER_assume(int x) { while (!x) {} }
+#endif
+
+__attribute__((noinline)) static char *touch(char *s, unsigned i) {
+  s[i] = 1;
+  return s + i;
+}
+__attribute__((noinline)) static long distance(char *s) {
+  return touch(s, 1) - s;
+}
+int main(void) {
+  char s[4] = {0};
+  int counter = 2147483643;
+  while (__VERIFIER_nondet_int()) {
+    s[0] = 1;
+    ++counter;
+  }
+  long n = distance(s);
+  __VERIFIER_assume(n == 1);
+  return s[0] != 1;
+}

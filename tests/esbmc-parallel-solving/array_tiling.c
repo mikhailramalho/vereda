@@ -8,7 +8,7 @@ main()
     reach_error();
 }
 // Imported from ESBMC regression/parallel-solving/array_tiling
-// RUN: --k-induction --max-k-step 5
+// RUN: --k-induction --max-k-step 5 --property unreach-call
 // MODE: FUTURE
 // EXPECT: ^Bug found \(k = 1\)$
 // EXPECT: ^VERIFICATION FAILED$

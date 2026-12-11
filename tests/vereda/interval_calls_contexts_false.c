@@ -1,7 +1,8 @@
 // RUN: -m32 --k-induction --max-k-step 5
 // RUN: -m64 --k-induction --max-k-step 5
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Loop invariant candidate @status in \[0,4\)
+// EXPECT: Loop invariant candidate @status in \[0,3\)
+// EXPECT: Loop invariant candidate @status in \[3,4\)
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);
 int status;

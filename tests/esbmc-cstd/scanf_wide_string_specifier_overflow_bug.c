@@ -13,6 +13,3 @@ int main(void)
 // Imported from ESBMC regression/cstd/scanf_wide_string_specifier_overflow_bug
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check -m64
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

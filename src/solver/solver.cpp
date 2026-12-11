@@ -117,7 +117,8 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
-               function_ref<void(const checks::Check &, Model &)> violated) {
+               function_ref<void(const checks::Check &, Model &)> violated,
+               function_ref<size_t(size_t, Model &)> selectViolation) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
   // a bug within the bound is reported even where a loop is not unwound.
@@ -131,6 +132,10 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
 
   for (bool unwinding : {false, true}) {
     auto reportFirst = [&](size_t idx) {
+      Model model(s, t);
+      model.assumeTrue(checks[idx].violated);
+      if (selectViolation && !unwinding)
+        idx = selectViolation(idx, model);
       v.status[idx] = Status::Fails;
       v.kind = Verdict::Violated;
       v.check = &checks[idx];
@@ -139,7 +144,6 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       for (size_t j = idx + 1; j < checks.size(); ++j)
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
-      Model model(s, t);
       violated(checks[idx], model);
     };
 
@@ -284,7 +288,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
 Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, bool all,
                              bool skipUnwindModel,
                              function_ref<void(const checks::Check &, Model &)> violated,
-                             bool &solverUsed) {
+                             bool &solverUsed,
+                             function_ref<size_t(size_t, Model &)> selectViolation) {
   Verdict v;
   v.status.assign(checks.size(), Status::NotChecked);
   solverUsed = false;
@@ -296,16 +301,20 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
 
   for (bool unwinding : {false, true}) {
     auto reportFirst = [&](size_t idx, bool callViolated) {
+      Model model(t.solver(), t);
+      if (callViolated) {
+        model.assumeTrue(checks[idx].violated);
+        if (selectViolation && !unwinding)
+          idx = selectViolation(idx, model);
+      }
       v.status[idx] = Status::Fails;
       v.kind = Verdict::Violated;
       v.check = &checks[idx];
       for (size_t j = idx + 1; j < checks.size(); ++j)
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
-      if (callViolated) {
-        Model model(t.solver(), t);
+      if (callViolated)
         violated(checks[idx], model);
-      }
     };
 
     std::vector<size_t> pending;

@@ -17,6 +17,7 @@ using namespace llvm;
 struct Shape {
   bool subtract = false, reverse = false, duplicate = false, signedGuard = false;
   bool recognized = true, cycle = false;
+  unsigned descent = 1;
 };
 
 static bool provesRank(unsigned width, unsigned coefficient, bool unchanged, bool bounds,
@@ -90,10 +91,10 @@ body:
   replace("WIDTH", std::to_string(width));
   replace("BOUND", std::to_string(width == 8 ? 60 : coefficient * 4 + 200));
   replace("COEFFICIENT", std::to_string(coefficient));
-  replace("UP", (shape.subtract ? "-" : "") + std::to_string(coefficient - 1));
+  replace("UP", (shape.subtract ? "-" : "") + std::to_string(coefficient - shape.descent));
   replace("DX", unchanged ? "0" : "1");
   replace("DOWN", unchanged ? "0" : (shape.subtract ? "-" : "") +
-          std::to_string(shape.cycle ? coefficient - 1 : coefficient + 1));
+          std::to_string(shape.cycle ? coefficient - 1 : coefficient + shape.descent));
   if (!bounds) {
     replace("br i1 %xb, label %checky, label %exit", "br label %checky");
     replace("br i1 %yb, label %checkrank, label %exit", "br label %checkrank");
@@ -136,6 +137,11 @@ int main() {
     cases.push_back({width, 3, false, false, false, {.signedGuard = true}});
     cases.push_back({width, 3, false, true, false, {.recognized = false}});
   }
+  // The exit multiplies the i8 header phi directly. With coefficient 17,
+  // two extra bits cannot represent the reconstructed rank without wrapping.
+  // Descent by 16 crosses the signed i10 boundary: (30, 10) -> (29, 11)
+  // takes 520 to 504, while both modular i8 exit comparisons stay true.
+  cases.push_back({8, 17, false, true, true, {.descent = 16}});
   cases.push_back({32, 17, false, true, true, {}});
   cases.push_back({64, 17, false, true, true, {}});
   for (unsigned i = 0; i < cases.size(); ++i) {

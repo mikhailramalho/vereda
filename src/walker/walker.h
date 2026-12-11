@@ -14,6 +14,9 @@
 #include <set>
 #include <vector>
 
+namespace llvm { class DominatorTree; class LoopInfo; }
+namespace vereda::analysis { class Loops; }
+
 namespace vereda::walker {
 
 // Which failures count: every check, or only those of one SV-COMP
@@ -102,6 +105,9 @@ struct Options {
   // Add leak checking to Property::All; properties otherwise select their checks.
   bool memoryLeakCheck = false;
   bool noReachableMemoryLeak = false;
+  // Report a scanf or fscanf string of no width, which some input makes
+  // overflow, unless --unlimited-scanf-check=false.
+  bool unlimitedScanfCheck = true;
   // Prove the step from an arbitrary header: assume k iterations, check one.
   unsigned induction = 0;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
@@ -150,6 +156,12 @@ struct Transition {
   std::vector<std::pair<size_t, encode::Term>> checks;
 };
 
+// CFG metadata for repeated scalar proof walks of one unchanged function.
+// The supplied analyses must be alive during every walk using this cache.
+class TransitionAnalysis;
+std::shared_ptr<TransitionAnalysis> transitionAnalysis(
+    llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li, analysis::Loops &loops);
+
 // Walks entry as walk() does, but each time the walk reaches the loop headed
 // by header, walks one iteration of it as a Transition instead of unrolling
 // it, appends that to out, and goes on after the loop from the iteration's
@@ -158,7 +170,8 @@ struct Transition {
 // pre-state cannot havoc, is unsupported.
 llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         const Options &opts, encode::Encoder &enc, memory::Memory &mem,
-                        checks::Checks &checks, Trace &trace, std::vector<Transition> &out);
+                        checks::Checks &checks, Trace &trace, std::vector<Transition> &out,
+                        TransitionAnalysis *analysis = nullptr);
 
 // A prefix-free transition for a scalar loop without inner loops. Integer
 // inputs defined outside it are fresh roots, including enclosing-loop phis;
@@ -170,7 +183,8 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
 // no prefix execution or effects of a truncated inner loop are used.
 llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
-    Trace &trace, std::vector<Transition> &out, bool entryGuards = false);
+    Trace &trace, std::vector<Transition> &out, bool entryGuards = false,
+    TransitionAnalysis *analysis = nullptr);
 
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the

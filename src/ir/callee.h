@@ -1,10 +1,14 @@
-// Stage ir: identifies direct callees independently of the call's function type.
+// Stage ir: identifies direct callees independently of the call's function
+// type, and the C library calls' string arguments.
 #pragma once
+#include <llvm/ADT/StringSwitch.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Regex.h>
 
@@ -14,6 +18,20 @@ namespace vereda::ir {
 // function types. Resolving their target does not validate their signature.
 inline llvm::Function *calledFunction(const llvm::CallBase &call) {
   return llvm::dyn_cast<llvm::Function>(call.getCalledOperand()->stripPointerCasts());
+}
+
+// A loader proof excludes this arm of an indirect dispatch. Only termination
+// uses this certificate; the ordinary walker retains every arm and fallback.
+inline bool terminationExcludes(const llvm::CallBase &call) {
+  llvm::MDNode *closed = call.getMetadata("vereda.closed.targets");
+  llvm::Function *callee = calledFunction(call);
+  if (!closed || !callee)
+    return false;
+  for (const llvm::MDOperand &operand : closed->operands())
+    if (auto *v = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(operand.get());
+        v && v->getValue() == callee)
+      return false;
+  return true;
 }
 
 // The ordinary walk models these calls by fresh register outputs and no
@@ -79,6 +97,55 @@ inline std::string asmText(const llvm::CallBase &call) {
   return text;
 }
 
+// Whether the function called name prints its last named argument as a
+// printf format: the printf family, syslog, err, errx, warn and warnx.
+inline bool printsFormat(llvm::StringRef name) {
+  return name.ends_with("printf") ||
+         llvm::is_contained<llvm::StringRef>({"syslog", "err", "errx", "warn", "warnx"}, name);
+}
+
+// The operands of call c that the C library function it calls needs to be
+// strings (null where the function allows it): the formats of the output,
+// input and diagnostic calls, and the names, paths, modes, commands and
+// patterns C17 and POSIX say are strings; for execl, each argument up to
+// the null pointer ending its list. Each is const: the function only reads
+// it. The functions whose models read the string as glibc does (strtol,
+// atoi, sprintf, ...) are not listed.
+inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
+  const llvm::Function *f = calledFunction(c);
+  if (!f)
+    return {};
+  llvm::StringRef name = f->getName();
+  name.consume_front("__isoc99_") || name.consume_front("__isoc23_");
+  unsigned bits = llvm::StringSwitch<unsigned>(name)
+      .Cases({"puts", "fputs", "perror", "printf", "vprintf", "scanf", "warn", "warnx", "vwarn",
+              "vwarnx", "remove", "system", "getenv", "unsetenv", "putenv", "open", "open64",
+              "creat", "creat64", "access", "stat", "lstat", "chdir", "chmod", "chown", "mkdir",
+              "rmdir", "unlink", "readlink", "truncate", "mkfifo", "opendir", "realpath", "execv",
+              "execvp", "execve", "dlopen", "openlog", "getpwnam", "getgrnam", "gethostbyname",
+              "inet_addr", "glob"},
+             0b1)
+      .Cases({"fprintf", "dprintf", "vfprintf", "vdprintf", "fscanf", "syslog", "vsyslog", "err",
+              "errx", "verr", "verrx", "setlocale", "fdopen", "openat", "openat64", "faccessat",
+              "dlsym", "inet_pton", "regcomp"},
+             0b10)
+      .Cases({"sscanf", "fopen", "fopen64", "freopen", "freopen64", "popen", "rename", "link",
+              "symlink", "setenv", "fnmatch", "getaddrinfo", "tempnam"},
+             0b11)
+      .Case("strftime", 0b100)
+      .Cases({"execl", "execlp", "execle"}, ~0u)
+      .Default(0);
+  llvm::SmallVector<unsigned, 2> out;
+  for (unsigned i = 0; bits && i < c.arg_size() && i < 32; ++i) {
+    const llvm::Value *a = c.getArgOperand(i);
+    if (bits == ~0u && llvm::isa<llvm::ConstantPointerNull>(a))
+      break;
+    if ((bits >> i & 1) && a->getType()->isPointerTy())
+      out.push_back(i);
+  }
+  return out;
+}
+
 // The global an asm's text means by a name: the one of that name, or the one
 // clang names with a leading \1 for void f(void) asm("\1name") (#1444).
 inline llvm::GlobalValue *asmSymbol(const llvm::Module &m, llvm::StringRef name) {
@@ -122,6 +189,29 @@ inline void asmDefinedSymbols(llvm::StringRef text, llvm::SmallVectorImpl<llvm::
       break;
     }
     if (all)
+      asmNames(statement, names);
+  }
+}
+
+// Macro names can shadow even an instruction or directive that lowering
+// otherwise recognizes. Unlike labels and visibility directives, they change
+// what the mnemonic itself executes.
+inline void asmDefinedMacros(llvm::StringRef text,
+                             llvm::SmallVectorImpl<llvm::StringRef> &names) {
+  llvm::SmallVector<llvm::StringRef, 8> statements;
+  llvm::SplitString(text, statements, "\n\r;");
+  for (llvm::StringRef statement : statements) {
+    llvm::SmallVector<llvm::StringRef, 4> words;
+    llvm::SplitString(statement, words, " \t,");
+    llvm::ArrayRef<llvm::StringRef> w(words);
+    while (!w.empty() && w[0].ends_with(":"))
+      w = w.drop_front();
+    llvm::StringRef directive = w.empty() ? "" : w[0];
+    if (directive.contains(':'))
+      directive = directive.rsplit(':').second;
+    if (w.size() > 1 && directive.equals_insensitive(".macro"))
+      // Keep all possible names when parameters or comments obscure the
+      // definition, as asmDefinedSymbols does for the refusal scan.
       asmNames(statement, names);
   }
 }

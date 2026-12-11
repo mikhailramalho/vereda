@@ -7,6 +7,3 @@ int main(void) { int b[a]; return 0; }
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --solver z3
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: VLA array dimension must be greater than zero
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

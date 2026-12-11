@@ -44,7 +44,7 @@ struct Prover {
   Termination result{};
   bool countLoops = true;
   MDNode *verifierOrigin = nullptr;
-  function_ref<bool(Loop &)> proveLoop = {};
+  function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &)> proveLoop = {};
 
   void visit(Function &entry);
   static void boundInclusive(Loop &l, const DominatorTree &dt);
@@ -806,6 +806,12 @@ static std::string refusedAsm(const CallBase &c, bool callbacks) {
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   auto *callee = ir::calledFunction(c);
   std::string at = " at " + ir::location(c).display();
+  // The loader certifies the original pointer's possible functions, but
+  // leaves the walker's full dispatch chain intact. Other direct branches
+  // are unreachable; its unknown fallthrough can only be null, which has
+  // a safety property but cannot call back into a program function.
+  if (ir::terminationExcludes(c))
+    return;
   // ir lowers the inline assembly it knows; the walker gives the outputs of
   // the rest unknown values, or refuses one that may write memory.
   if (c.isInlineAsm()) {
@@ -1035,7 +1041,7 @@ void Prover::visit(Function &entry) {
       for (Loop *l : li.getLoopsInPreorder())
         if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)) &&
             !walksObject(*l, loops.scev(), dt) &&
-            !(proveLoop && proveLoop(*l)))
+            !(proveLoop && proveLoop(*l, dt, li, loops)))
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
     }
@@ -1048,7 +1054,7 @@ void Prover::visit(Function &entry) {
   }
 }
 
-Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
+Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &)> proveLoop) {
   Module &m = *entry.getParent();
   Prover p{TargetLibraryInfoImpl(m.getTargetTriple()), addressTaken(m)};
   // ir keeps them all, used or not.
