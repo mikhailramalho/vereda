@@ -31,14 +31,11 @@ Native clang ASan/UBSan runs of both C tests exit 1, with no sanitizer
 diagnostics, matching their failing reachability/assertion expectations.
 Temporary native implementations of the verifier builtins choose n = 3 and
 implement assumptions and assertions; the loop has no nondeterministic input.
-Leak detection was disabled: LeakSanitizer fails under the sandbox's ptrace
-setup even for the allocation-free loop test. The heap test also leaves its
-allocation live on exit.
+Leak detection was off; the heap test leaves its allocation live on exit.
 All 32 cex_* test invocations pass, including both new loop invocations.
 Both requested full-suite shards pass: 100% tests passed, 0 tests failed out
 of 2082 (66.46 seconds) for -I 1,,2, and out of 2081 (85.20 seconds) for
 -I 2,,2. Five invocations are skipped: both interval_calls_contexts_safe
 runs, path_facts_late_branch, and both termination_pointer_phi_list_safe runs.
-The build and all tests ran on CPUs 20-39.
 
 Follow-up issues: none.
