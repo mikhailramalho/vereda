@@ -116,15 +116,20 @@ public:
       if (!scalar)
         continue;
       globals.push_back(&g);
-      // The constants the program compares the cell with, and their
+      // The constants the program orders the cell against, and their
       // neighbours: the function that loops over a cell, or passes it on,
-      // need not be the one that tests it.
+      // need not be the one that bounds it. Equality and switch cases are
+      // omitted here: finite-state dispatch tables test a cell against every
+      // mode constant without bounding a numeric range, and tightening those
+      // discrete-state intervals adds harder candidate hypotheses to the
+      // inductive step without helping the proof.
       std::vector<APInt> &ts = cells[&g];
       for (const User *access : g.users())
         for (const User *u : access->users())
-          for (const APInt *c : compared(u))
-            for (APInt t : {*c - 1, *c, *c + 1})
-              ts.push_back(t);
+          if (auto *cmp = dyn_cast<ICmpInst>(u); cmp && !cmp->isEquality())
+            for (const APInt *c : compared(u))
+              for (APInt t : {*c - 1, *c, *c + 1})
+                ts.push_back(t);
       sortUnique(ts);
     }
   }
