@@ -6,10 +6,10 @@ int main(void)
   return y;
 }
 // Imported from ESBMC regression/esbmc/github_9687_fail
-// Needs: --witness-output-yaml
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness-output-yaml -
-// MODE: FUTURE
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness -
 // EXPECT: ^    format_version: "2\.1"$
 // EXPECT: ^              format: "ext_c_expression"$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^    format_version: "2\.1"$
+// MODE: FUTURE
+// Vereda: verdict FAILED

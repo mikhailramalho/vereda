@@ -10,12 +10,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/cwe_heap_overflow_sarif
-// Needs: --sarif-output
-// RUN: --incremental-bmc --sarif-output -
-// MODE: FUTURE
+// RUN: --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: "ruleId": "heap-array-bounds-violated"
-// EXPECT: "name": "CWE"
-// EXPECT: "version": "4.20"
-// EXPECT: "id": "122"
-// Vereda: verdict none

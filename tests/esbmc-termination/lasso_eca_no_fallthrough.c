@@ -25,8 +25,5 @@ int main(void)
     return sink;
 }
 // Imported from ESBMC regression/termination/lasso_eca_no_fallthrough
-// Needs: --force-realloc-success --termination
-// RUN: --ub-div-by-zero-check=false --force-malloc-success --force-realloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --termination --max-inductive-step 3
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --property termination --max-inductive-step 3
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

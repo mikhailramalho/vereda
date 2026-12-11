@@ -12,6 +12,7 @@ int main()
 // Imported from ESBMC regression/witnesses_validate/reachsafety-correctnesswitness/incremental_bmc_havoc_fail
 // Needs: --validate-correctness-witness --witness witness.yml
 // RUN: --incremental-bmc --validate-correctness-witness --witness witness.yml
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
 // Vereda: verdict none

@@ -17,11 +17,10 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10749_thread_target_witness_fail
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^    format_version: "2\.4"$
 // EXPECT: (?s)type: "function_enter"\s+action: "follow"\s+location:\s+file_name: "[^"]*github_10749_thread_target_witness_fail\.c"\s+line: 15\s+column: 30\s+function: "main"\s+- segment:
 // EXPECT: (?s)type: "target"(?:(?!waypoint:).)*function: "t"\s+thread_id: 1
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

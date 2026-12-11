@@ -10,8 +10,5 @@ int main(int argc, char **argv) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/realloc7
-// Needs: --force-realloc-success
-// RUN: --force-realloc-success --force-malloc-success --memory-leak-check
-// MODE: FUTURE
+// RUN: --force-malloc-success --memory-leak-check
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

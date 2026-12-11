@@ -13,11 +13,10 @@ int main(void)
   return dst[0];
 }
 // Imported from ESBMC regression/esbmc/github_7434_yaml_target_hoist
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "target"
 // EXPECT: file_name: "[^"]*github_7434_yaml_target_hoist\.c"
 // EXPECT: line: 12$
-// Vereda: verdict none
+// Vereda: verdict FAILED

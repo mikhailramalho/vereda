@@ -14,8 +14,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/github_6031-terminating
-// Needs: --termination --k-induction-parallel
-// RUN: --termination --k-induction-parallel
+// Needs: --k-induction-parallel
+// RUN: --property termination --k-induction-parallel
 // MODE: FUTURE
 // EXPECT: Both k-induction and --termination specified. Using --termination.
 // EXPECT: ^VERIFICATION SUCCESSFUL$

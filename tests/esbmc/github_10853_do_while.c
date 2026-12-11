@@ -10,8 +10,8 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_10853_do_while
 // Needs: __ESBMC_loop_invariant
-// Needs: --loop-invariant-check --witness-output-yaml
-// RUN: --loop-invariant-check --witness-output-yaml -
+// Needs: --loop-invariant-check
+// RUN: --loop-invariant-check --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: (?s)type: "loop_invariant"\s+location:\s+file_name: "[^"]*github_10853_do_while\.c"\s+line: 5\s+column: 3\s+function: "main"\s+value: "i <= 10"

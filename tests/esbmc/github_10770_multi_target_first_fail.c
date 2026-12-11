@@ -19,10 +19,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10770_multi_target_first_fail
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
-// MODE: FUTURE
+// RUN: --witness - --property unreach-call
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)\A(?:(?!function_return).)*(?:type: "function_return"(?:(?!function_return).)*){2}\Z
 // EXPECT: value: "\\\\result == 3"\n.*\n.*\n.*\n *line: 16\n
-// Vereda: verdict none

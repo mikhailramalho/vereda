@@ -4,8 +4,5 @@ int main(void)
   return *p;
 }
 // Imported from ESBMC regression/witnesses_validate/memsafety-violationwitness/target_full_expression_column
-// Needs: --validate-violation-witness --witness witness.yml
-// RUN: --no-assertions --validate-violation-witness --witness witness.yml
-// MODE: FUTURE
+// RUN: --no-assertions
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

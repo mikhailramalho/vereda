@@ -15,11 +15,10 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9883_ternary_waypoint
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "branching"
 // EXPECT: (?s)line: 9\s+column: 5
 // EXPECT: (?s)line: 12\s+column: 5
-// Vereda: verdict none
+// Vereda: verdict FAILED

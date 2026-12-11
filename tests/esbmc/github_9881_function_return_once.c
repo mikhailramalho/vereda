@@ -17,10 +17,9 @@ int main(void)
   __VERIFIER_assert(!(t && g == 3 && u == 7)); // u is 7
 }
 // Imported from ESBMC regression/esbmc/github_9881_function_return_once
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: value: "\\\\result == 7"\n.*\n.*\n.*\n *line: 16$
 // EXPECT: (?s)\A(?!.*result == 3")
-// Vereda: verdict none
+// Vereda: verdict FAILED

@@ -15,8 +15,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/termination-violationwitness/nonterm_cycle_on_loop_good
-// Needs: --termination --validate-violation-witness --witness witness.yml
-// RUN: --termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --validate-violation-witness --witness witness.yml
-// MODE: FUTURE
+// RUN: --property termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

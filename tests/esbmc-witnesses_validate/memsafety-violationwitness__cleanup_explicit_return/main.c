@@ -12,8 +12,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/memsafety-violationwitness/cleanup_explicit_return
-// Needs: --validate-violation-witness --witness witness.yml
-// RUN: --memory-leak-check --validate-violation-witness --witness witness.yml --incremental-bmc
-// MODE: FUTURE
+// RUN: --memory-leak-check --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

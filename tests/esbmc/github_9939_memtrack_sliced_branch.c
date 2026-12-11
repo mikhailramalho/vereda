@@ -11,10 +11,9 @@ int main(void)
   return x;
 }
 // Imported from ESBMC regression/esbmc/github_9939_memtrack_sliced_branch
-// Needs: --witness-output-yaml
-// RUN: --memory-leak-check --no-reachable-memory-leak --witness-output-yaml -
+// RUN: --memory-leak-check --no-reachable-memory-leak --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: forgotten memory
 // EXPECT: type: "target"\n.*\n.*\n.*\n\s*line: 11\n\s*column: 3$
-// Vereda: verdict none
+// Vereda: verdict FAILED

@@ -17,10 +17,10 @@ int main(void)
   return x + 1;
 }
 // Imported from ESBMC regression/esbmc/github_9884_sliced_cond_fail
-// Needs: --witness-output-yaml
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness-output-yaml -
-// MODE: FUTURE
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness -
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "target"
 // EXPECT: (?s)\A(?!.*type: "branching")
-// Vereda: verdict none
+// Vereda: unmet EXPECT: type: "target"
+// MODE: FUTURE
+// Vereda: verdict FAILED

@@ -20,8 +20,8 @@ int main(void) {
 }
 // Imported from ESBMC regression/esbmc/github_10853_split_claims
 // Needs: __ESBMC_loop_invariant
-// Needs: --loop-invariant-check --claim 2 --claim 3 --witness-output-yaml
-// RUN: --loop-invariant-check --claim 2 --claim 3 --witness-output-yaml -
+// Needs: --loop-invariant-check --claim 2 --claim 3
+// RUN: --loop-invariant-check --claim 2 --claim 3 --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^  content:\n    \[\]$

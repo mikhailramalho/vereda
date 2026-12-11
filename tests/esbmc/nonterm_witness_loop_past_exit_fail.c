@@ -23,8 +23,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/nonterm_witness_loop_past_exit_fail
-// Needs: --termination --witness-output-yaml
-// RUN: --termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --witness-output-yaml -
+// RUN: --property termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: non-terminating execution

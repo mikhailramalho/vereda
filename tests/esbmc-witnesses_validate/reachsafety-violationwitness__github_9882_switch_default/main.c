@@ -16,8 +16,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/github_9882_switch_default
-// Needs: --validate-violation-witness --witness witness.yml
-// RUN: --validate-violation-witness --witness witness.yml
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

@@ -18,8 +18,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/loop_invariant_witness_termination
-// Needs: --validate-correctness-witness --witness witness.yml --termination
-// RUN: --validate-correctness-witness --witness witness.yml --termination
+// Needs: --validate-correctness-witness --witness witness.yml
+// RUN: --validate-correctness-witness --witness witness.yml --property termination
 // MODE: FUTURE
 // EXPECT: ^Injecting loop invariant at line 12: s == i$
 // EXPECT: \A(?![\s\S]*cannot be combined with --termination)[\s\S]*\Z

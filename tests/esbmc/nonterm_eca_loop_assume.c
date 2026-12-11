@@ -25,8 +25,5 @@ int main(void)
   return sink;
 }
 // Imported from ESBMC regression/esbmc/nonterm_eca_loop_assume
-// Needs: --termination
-// RUN: --termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps
-// MODE: FUTURE
+// RUN: --property termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

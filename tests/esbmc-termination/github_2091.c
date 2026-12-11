@@ -7,8 +7,7 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/termination/github_2091
-// Needs: --termination
-// RUN: --termination
+// RUN: --property termination
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

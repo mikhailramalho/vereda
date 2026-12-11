@@ -7,8 +7,7 @@ int main(void)
   return check();
 }
 // Imported from ESBMC regression/esbmc/github_7434_multi_input_file_yaml_fail
-// Needs: --witness-output-yaml
-// RUN: first.c --witness-output-yaml -
+// RUN: --witness -
 // FILES: first.c
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
@@ -17,4 +16,4 @@ int main(void)
 // EXPECT: file_name: "[^"]*first\.c"
 // EXPECT: line: 12$
 // EXPECT: (?s)- "[^"]*first\.c".*- "[^"]*main\.c"
-// Vereda: verdict none
+// Vereda: verdict FAILED

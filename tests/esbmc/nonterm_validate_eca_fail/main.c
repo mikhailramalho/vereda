@@ -29,8 +29,8 @@ int main(void)
   }
 }
 // Imported from ESBMC regression/esbmc/nonterm_validate_eca_fail
-// Needs: --termination --validate-violation-witness --witness witness.yml
-// RUN: --termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --validate-violation-witness --witness witness.yml
+// Needs: --validate-violation-witness --witness witness.yml
+// RUN: --property termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --validate-violation-witness --witness witness.yml
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: Recurrent set shows a non-terminating execution

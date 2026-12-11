@@ -26,8 +26,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/k_induction_parallel_multi_property
-// Needs: --termination --k-induction-parallel
-// RUN: --termination --k-induction-parallel --multi-property
+// Needs: --k-induction-parallel
+// RUN: --property termination --k-induction-parallel --multi-property
 // MODE: FUTURE
 // EXPECT: Both k-induction and --termination specified. Using --termination.
 // EXPECT: ^VERIFICATION FAILED$

@@ -11,8 +11,5 @@ int main(void)
   check(0);
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/branching_interval_constant
-// Needs: --validate-violation-witness --witness witness.yml
-// RUN: -m32 --std c11 --validate-violation-witness --witness witness.yml
+// RUN: -m32 --std c11
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

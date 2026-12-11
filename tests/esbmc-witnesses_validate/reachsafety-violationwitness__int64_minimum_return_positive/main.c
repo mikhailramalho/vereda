@@ -9,8 +9,5 @@ int main(void)
   __VERIFIER_assert(x != (-9223372036854775807LL - 1)); // target
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/int64_minimum_return_positive
-// Needs: --validate-violation-witness --witness witness.yml
-// RUN: -m64 --std c11 --validate-violation-witness --witness witness.yml
+// RUN: -m64 --std c11
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

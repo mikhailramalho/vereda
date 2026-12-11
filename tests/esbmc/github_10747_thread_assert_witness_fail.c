@@ -15,11 +15,10 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10747_thread_assert_witness_fail
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
+// RUN: --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^    format_version: "2\.4"$
 // EXPECT: (?s)type: "function_enter"(?:(?!waypoint:).)*line: 12\s+column: 30
 // EXPECT: (?s)\A(?!.*thread_id)
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

@@ -11,9 +11,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/github_10856_fail
-// Needs: --termination
-// RUN: --termination --k-step 2 --max-k-step 40 --max-inductive-step 3
+// RUN: --property termination --k-step 2 --max-k-step 40 --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^Recurrent state shows a non-terminating execution.*$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

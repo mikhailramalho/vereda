@@ -14,10 +14,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/witness_sliced_nondet_waypoint_fail
-// Needs: --witness-output-yaml
-// RUN: --witness-output-yaml -
-// MODE: FUTURE
+// RUN: --witness -
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)\A(?:(?!function_return).)*(?:type: "function_return"(?:(?!function_return).)*){3}\Z
 // EXPECT: value: "\\\\result == 7"
-// Vereda: verdict none

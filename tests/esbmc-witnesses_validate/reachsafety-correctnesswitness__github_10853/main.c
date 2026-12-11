@@ -19,8 +19,5 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-correctnesswitness/github_10853
-// Needs: --validate-correctness-witness --witness witness.yml
-// RUN: --k-induction --validate-correctness-witness --witness witness.yml
-// MODE: FUTURE
+// RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

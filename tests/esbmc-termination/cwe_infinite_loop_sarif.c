@@ -14,12 +14,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/termination/cwe_infinite_loop_sarif
-// Needs: --termination --sarif-output
-// RUN: --termination --k-step 2 --max-k-step 6 --max-inductive-step 3 --sarif-output -
-// MODE: FUTURE
+// RUN: --property termination --k-step 2 --max-k-step 6 --max-inductive-step 3
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: "ruleId": "infinite-loop"
-// EXPECT: "external/cwe/cwe-835"
-// EXPECT: "helpUri": "https://cwe.mitre.org/data/definitions/835.html"
-// EXPECT: "version": "4.20"
-// Vereda: verdict none

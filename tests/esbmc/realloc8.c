@@ -34,9 +34,9 @@ int main(int argc, char **argv) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc/realloc8
-// Needs: --force-realloc-success
-// RUN: --force-realloc-success --force-malloc-success main.c --incremental-bmc --max-k-step 6
+// RUN: --force-malloc-success --incremental-bmc --max-k-step 6
 // FILES: main.c
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION UNKNOWN$
+// Vereda: unmet EXPECT: ^VERIFICATION UNKNOWN$
+// MODE: FUTURE
 // Vereda: verdict none

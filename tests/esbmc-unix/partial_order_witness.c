@@ -22,8 +22,8 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/partial_order_witness
-// Needs: --partial-order --witness-output-yaml
-// RUN: --partial-order --witness-output-yaml -
+// Needs: --partial-order
+// RUN: --partial-order --witness -
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^- entry_type: "invariant_set"$

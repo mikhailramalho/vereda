@@ -9,9 +9,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/termination/ranking_witness_fail
-// Needs: --termination --witness-output-yaml witness.yml
-// RUN: --termination --k-step 2 --max-k-step 6 --max-inductive-step 3 --no-assertions --ub-pointer-check=false --witness-output-yaml witness.yml
+// RUN: --property termination --k-step 2 --max-k-step 6 --max-inductive-step 3 --no-assertions --ub-pointer-check=false --witness witness.yml
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^Recurrent state shows a non-terminating execution.*$
-// Vereda: verdict none
+// Vereda: verdict FAILED

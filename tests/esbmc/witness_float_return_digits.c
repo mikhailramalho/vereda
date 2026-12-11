@@ -8,8 +8,5 @@ int main(void)
   __VERIFIER_assert(!(x == 0x1.400016p+3f && y == 0x1.0000000000001p+0)); // target
 }
 // Imported from ESBMC regression/esbmc/witness_float_return_digits
-// Needs: --witness-output-yaml w.yml
-// RUN: -m64 --witness-output-yaml w.yml
+// RUN: -m64 --witness w.yml
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none
