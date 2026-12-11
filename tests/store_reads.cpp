@@ -96,6 +96,32 @@ int main() {
   assert(read != value);
   equal(read, value);
 
+  // Unchanged reads do not expose a nonlinear guard, even below a join
+  // whose arms share the same array past unrelated stores.
+  Term common = t.store(original, t.bv(710, 64), v);
+  Term unchanged = t.ite(costly, t.store(common, t.bv(711, 64), w),
+                                  t.store(common, t.bv(712, 64), w));
+  Term envelope = t.ite(d, t.store(unchanged, t.bv(713, 64), w), unchanged);
+  assert(t.select(envelope, t.bv(710, 64)) == v);
+  equal(t.fromSolver((*solver)->mkArraySelect(t.solverTerm(envelope),
+                                            t.solverTerm(t.bv(710, 64)))), v);
+
+  // Shared tails below several joins must not consume the read budget
+  // exponentially. All stores here miss the requested index.
+  Term layered = envelope;
+  for (unsigned depth = 0; depth < 8; ++depth) {
+    Term guard = t.symbol("layer-" + std::to_string(depth), (*solver)->mkBoolSort());
+    layered = t.ite(guard, t.store(layered, t.bv(720 + depth, 64), w), layered);
+  }
+  assert(t.select(layered, t.bv(710, 64)) == v);
+
+  // A symbolic store can alias the byte and must remain a barrier.
+  Term barrier = t.store(common, k, w);
+  Term hidden = t.ite(d, t.store(barrier, t.bv(714, 64), v), barrier);
+  Term maybeChanged = t.select(hidden, t.bv(710, 64));
+  assert(maybeChanged != v);
+  equal(maybeChanged, t.ite(t.eq(k, t.bv(710, 64)), w, v));
+
   // Joined bytes recover the original word and its conditional assignment.
   auto byteArrays = (*solver)->mkArraySort(indexSort, (*solver)->mkBVSort(8));
   for (unsigned bits : {32u, 64u}) {
@@ -130,7 +156,7 @@ int main() {
     assert(read != t.extract(word, 7, 0));
   }
 
-  // Shared subtrees still consume one common read budget, not one per arm.
+  // Shared tails fit in the common budget when each is visited once.
   Term deep = t.store(original, t.bv(700, 64), v);
   for (unsigned i = 0; i < 32; ++i) {
     Term guard = t.symbol("nested-guard-" + std::to_string(i), (*solver)->mkBoolSort());
@@ -138,7 +164,7 @@ int main() {
                         t.store(deep, t.bv(702, 64), w));
   }
   Term bounded = t.select(deep, t.bv(700, 64));
-  assert(bounded != v);
+  assert(bounded == v);
   assert(t.select(deep, t.bv(700, 64)) == bounded);
 
   // Short byte-store suffixes resolve every byte, including modular wrap.

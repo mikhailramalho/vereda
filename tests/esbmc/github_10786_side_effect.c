@@ -2,12 +2,15 @@
 #include <assert.h>
 
 unsigned char __VERIFIER_nondet_uchar(void);
+void __VERIFIER_assume(int);
 
 int main()
 {
   int n = 1;
-  sizeof(int[0 * n++]);
-  sizeof(int[3][0 * n++]);
+  // Keep the dimensions positive while their values fold to constants:
+  // evaluating the VLA types must still preserve both side effects.
+  sizeof(int[1 + 0 * n++]);
+  sizeof(int[3][1 + 0 * n++]);
   assert(n == 3);
 
   unsigned char m = __VERIFIER_nondet_uchar();
