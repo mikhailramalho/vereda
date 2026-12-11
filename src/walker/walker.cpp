@@ -1907,7 +1907,16 @@ private:
       if (!a.getType()->isIntegerTy())
         return false;
     const DataLayout &dl = f.getParent()->getDataLayout();
+    // Preparation can leave disconnected blocks containing bare unreachable
+    // or poison. They cannot occur in a header-to-header execution. Audit the
+    // same entry-reachable CFG that the walk uses, including both successors
+    // of every conditional branch; do not infer reachability from UB.
+    SmallPtrSet<BasicBlock *, 32> reachable;
+    for (BasicBlock *bb : ReversePostOrderTraversal<Function *>(&f))
+      reachable.insert(bb);
     for (Instruction &inst : instructions(f)) {
+      if (!reachable.contains(inst.getParent()))
+        continue;
       auto ends = [&](Instruction *i) {
         auto *c = dyn_cast_or_null<CallInst>(i);
         Function *callee = c ? ir::calledFunction(*c) : nullptr;
