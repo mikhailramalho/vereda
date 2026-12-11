@@ -14,7 +14,7 @@ Main at 4efb5fc4 already contains the direct-call parameter proof described in
 longer have the unknown-target obstruction on that main. Consequently the
 current diagnostic filter cannot reproduce a set of 25: it produces 19.
 The historical set is recovered from that survey plus the current diagnostics,
-with all names checked against sweep-1423/tasks.txt.
+with all names checked against the termination task list.
 
 | Historical group | Tasks | Main's target information | Starting branch's target information |
 | --- | ---: | --- | --- |
