@@ -105,12 +105,13 @@ int main() {
       Term c = t.symbol("condition" + std::to_string(width), s.mkBoolSort());
       Term selected = t.ite(c, enc.toBits(a, ty), enc.toBits(b, ty));
       Term result = enc.fromBits(selected, ty);
-      assert(result == t.ite(c, a, b));
-      // Arbitrary inputs include every NaN bit pattern. The fold is at the
-      // FP value level; BV mode keeps the original payload bits as well.
+      // Preserve the bit-level choice and its conversion instead of pushing
+      // the conversion into the arms. Arbitrary inputs include every NaN
+      // pattern; check the equivalent FP choice semantically below.
       auto sort = width == 32 ? s.mkFP32Sort(camada::FPEncoding::Native)
                               : s.mkFP64Sort(camada::FPEncoding::Native);
       auto original = s.mkBVToIEEEFP(t.solverTerm(selected), sort);
+      assert(*t.solverTerm(result) == *(bv ? t.solverTerm(selected) : original));
       auto expected = s.mkIte(t.solverTerm(c),
           s.mkBVToIEEEFP(t.solverTerm(enc.toBits(a, ty)), sort),
           s.mkBVToIEEEFP(t.solverTerm(enc.toBits(b, ty)), sort));

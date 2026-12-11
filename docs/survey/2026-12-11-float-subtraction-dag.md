@@ -130,3 +130,18 @@ PR's roughly threefold slowdown; peak memory is close to main.
   structural and equivalence test was run locally.
 
 Follow-up issues: none new; the wrapper tasks and the integer-only functionizing task remain tracked by #1382.
+
+The float follow-up isolates the remaining regression to the choice round-trip
+fold: disabling only constant-subtrahend negation does not help, and disabling
+unary-negation cancellation leaves a byte-identical SMT dump. Removing the
+choice fold preserves the bit-level choice under its FP conversion; sinf's
+query grows from 260 to 261 distinct operations but becomes much easier.
+Two quiet runs average main/unchanged/fixed bench solve times of
+11.353/39.619/11.136 s, wall times of 5.820/19.955/5.705 s, and peaks of
+193/418/193 MB. Fixed sin has a byte-identical dump to main and averages
+8.000 versus 7.998 s bench solve; tanhf/atanhf and all three safe variants
+also remain within 20% of main with unchanged verdicts. The constant and unary
+arithmetic folds remain, the miter retains its symbolic equivalence checks
+with the preserved choice representation, and float_step_property still proves
+at bound 1 after correcting its RUN line to select unreach-call.prp explicitly. The native
+ASan/UBSan harness passes one million finite input pairs.

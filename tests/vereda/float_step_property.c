@@ -1,4 +1,4 @@
-// RUN: --incremental-bmc --k-induction --max-k-step 2
+// RUN: --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction at bound 1
 extern float __VERIFIER_nondet_float(void);

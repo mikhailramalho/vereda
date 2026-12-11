@@ -651,18 +651,9 @@ Term Encoder::fromBits(Term b, Type *ty) {
   const fltSemantics *sem = ieee(ty);
   if (auto it = bitsFloat.find({b.id(), sem}); it != bitsFloat.end())
     return it->second;
-  Term cond, left, right;
-  if (t.choice(b, cond, left, right)) {
-    auto a = bitsFloat.find({left.id(), sem});
-    auto c = bitsFloat.find({right.id(), sem});
-    // Conversion distributes over ite. Each arm is a recorded bits(a)
-    // round-trip, so its FP value is a, even for NaNs: native FP has one
-    // NaN value, independent of the payload chosen by bits(a). This folds
-    // back to FP values only, never reconstructs a NaN's original bits.
-    // BV floats bypass this code and retain their payloads unchanged.
-    if (a != bitsFloat.end() && c != bitsFloat.end())
-      return t.ite(cond, a->second, c->second);
-  }
+  // Keep a bit-level choice under the conversion. Distributing this
+  // round-trip into FP choices can make the solver's FP circuit much harder
+  // even when it removes a node (notably in the sinf/cosf kernels).
   const APInt *c = t.constant(b);
   Term ieeeBits = ty->isX86_FP80Ty() ? fp80ToIEEE79(b) : b;
   if (!c)
