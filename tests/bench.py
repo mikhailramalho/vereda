@@ -9,8 +9,9 @@ uses head's fixture with both binaries, including its extra source files.
 A test regresses when head's wall time is above RATIO times base's and at
 least MIN_SECONDS more, or above FAST_RATIO times and at least
 FAST_MIN_SECONDS more (a short test that gets much slower), when its peak
-memory is above RATIO times base's and at least MIN_MB more, when the verdicts differ, when head times out or is
-killed for lack of memory and base was not, or when head ends without a
+memory is above RATIO times base's and at least MIN_MB more, when the
+verdicts differ, when head times out or is killed for lack of memory and
+base was not, or when head ends without a
 verdict (a crash, a bad flag), except a FUTURE test that ends with the same
 error on both binaries. A test that regresses on time or memory runs
 once more and counts only if it regresses again, since shared CI machines
