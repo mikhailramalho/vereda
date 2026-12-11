@@ -717,12 +717,13 @@ private:
                               memory::Memory::Kind::Static);
       mem.store(st, mem.advance(arg, t.bv(MaxArgBytes - 1, bits)), t.bv(0, 8),
                 Type::getInt8Ty(ctx));
-      // argv[0] is always an argument: argc is at least 1.
-      Term index = t.bv(i, w);
+      // argv[0] is always an argument: argc is at least 1, so argv[1] is
+      // one or the null after them, never an entry past the object (an
+      // unknown pointer the string reads of github_1533 searched).
+      Term index = t.bv(i, w), past = i == 1 ? mem.null() : mem.load(st, at, ptrTy);
       mem.store(st, at,
                 i == 0 ? arg
-                       : t.ite(t.slt(index, argc), arg,
-                               t.ite(t.eq(index, argc), mem.null(), mem.load(st, at, ptrTy))),
+                       : t.ite(t.slt(index, argc), arg, t.ite(t.eq(index, argc), mem.null(), past)),
                 ptrTy);
     }
   }
@@ -4068,8 +4069,10 @@ private:
     // cost no unwinding, and the other calls are bodyless or their models
     // ignore the string. A declaration may have debug info, a model has none.
     if (callee->isDeclaration() || !callee->getSubprogram()) {
+      bool first = callee->isDeclaration() ||
+                   !is_contained<StringRef>({"puts", "fputs", "perror"}, name);
       for (unsigned i : ir::stringOperands(c))
-        stringRead(c, guard, enc.value(c.getArgOperand(i)), st);
+        stringRead(c, guard, enc.value(c.getArgOperand(i)), st, UINT64_MAX, first);
       for (unsigned i : ir::stringArrayOperands(c))
         stringArrayRead(c, guard, c.getArgOperand(i), st);
     }
@@ -6212,36 +6215,145 @@ private:
                               mem.expired(st, p, locals)));
   }
 
-  // The string an output call reads at p: puts, fputs, perror, and a %s of
-  // a bodyless printf, which reads at most limit bytes for a precision (C17
-  // 7.21.6.1p8) and otherwise through a zero. The first byte's read is
-  // checked here only for printf (first), as the models of the others read
-  // it; a dead object fails there. When no byte left of a live object can
-  // be the end, the read of the byte after the object is what fails, as in
-  // strlenFunction. Each byte left is a read term, so a string with more
-  // than MaxStringRead bytes left in its object is not checked: one printf
-  // of a string in a 250 KB struct took 3 s to walk.
-  static constexpr uint64_t MaxStringRead = 4096;
+  // The string a library call reads at p: puts, fputs, perror, a %s of a
+  // bodyless printf, which reads at most limit bytes for a precision (C17
+  // 7.21.6.1p8), and the strings of the other calls ir::stringOperands
+  // names, which read through a zero. The first byte's read is checked here
+  // when first, for the calls whose models do not read it; a dead object
+  // fails there. A choice of pointers is read on each side under its
+  // condition, and null, which glibc prints as (null), not at all.
+  //
+  // When no byte left of a live object can be the end, the read of the byte
+  // after the object is what fails, as in strlenFunction: at room bytes past
+  // p, room being the object's size less p's offset, a term when either is.
+  // Each byte is a read term, so only the first MaxStringRead bytes are
+  // searched where the object, its size and the offset are constants, and
+  // MaxSymbolicStringRead otherwise: the solver takes time quadratic in the
+  // bytes to refute the end check at a term offset (9 s for 1024), and a
+  // program printing in a loop makes one per step (memsafety-cve's json-c
+  // and stb took two and four times as long with 32 bytes, over the
+  // timeout with 64). Where
+  // the string may go on past the bytes searched, the walk is incomplete
+  // (Options::incomplete): the run ends UNKNOWN unless a check fails.
+  static constexpr uint64_t MaxStringRead = 4096, MaxSymbolicStringRead = 32;
+  static constexpr unsigned MaxStringChoices = 64;
   void stringRead(const Instruction &c, Term guard, Term p, memory::State &st,
                   uint64_t limit = UINT64_MAX, bool first = false) {
-    if (opts.uninitCheck)
-      return;
-    // Of a pointer that is null on one side, as an allocation that may fail
-    // gives, the other side: null has no string to read.
+    unsigned leaves = MaxStringChoices;
+    if (!opts.uninitCheck && limit)
+      stringRead(c, guard, p, st, limit, first, leaves);
+  }
+  void stringRead(const Instruction &c, Term guard, Term p, memory::State &st, uint64_t limit,
+                  bool first, unsigned &leaves) {
     Term ok, x, y;
-    if (t.choice(p, ok, x, y) && t.isTrue(mem.equal(y, mem.null())))
-      p = x, guard = t.land(guard, ok);
-    if (first && limit)
-      readChecks(c, guard, p, 1, st);
-    auto string = stringBytes(c.getContext(), p, st, limit, MaxStringRead);
-    if (!string || string->terminated || limit <= string->room)
+    if (t.isFalse(guard) || t.isTrue(mem.equal(p, mem.null())))
       return;
-    guard = t.land(guard, t.lnot(dead(p, st)));
-    for (Term x : string->bytes)
-      guard = t.land(guard, t.lnot(t.eq(x, t.bv(0, 8))));
-    if (!t.isFalse(guard))
-      accessChecks(c, guard, mem.advance(p, t.bv(string->room, mem.pointerBits())),
-                   Type::getInt8Ty(c.getContext()), st);
+    // A choice of offsets in one object is read as one symbolic offset:
+    // json-c's print of a pointer some loop moved made a leaf per step.
+    if (leaves > 1 && !t.constant(mem.object(p)) && pointerChoice(p, ok, x, y)) {
+      --leaves;
+      stringRead(c, t.land(guard, ok), x, st, limit, first, leaves);
+      stringRead(c, t.land(guard, t.lnot(ok)), y, st, limit, first, leaves);
+      return;
+    }
+    Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
+    const APInt *o = t.constant(off), *n = t.constant(size);
+    bool exact = t.constant(obj) && o && n;
+    // An object not known, as of a pointer into one of more objects than
+    // MaxStringChoices, would cost a search through all of them. Whether
+    // the path reaches it only matters while the run is still complete:
+    // json-c's prints, each of a choice of more pointers, made a query each.
+    if (!t.constant(obj) && !incomplete() && unreachable(guard))
+      return;
+    if (first)
+      readChecks(c, guard, p, 1, st);
+    if (!t.constant(obj))
+      return unchecked("a string read through a pointer into one of many objects at " +
+                       ir::location(c).display());
+    // all: p is in a live object and no byte searched before its end is
+    // zero. bounded: the search reached the end, or a byte known zero.
+    unsigned w = mem.pointerBits();
+    Term all = t.land(t.land(guard, t.lnot(dead(p, st))),
+                      enc.assuming(t.land(t.lnot(t.eq(obj, t.bv(0, obj.width()))),
+                                          t.ult(off, size))));
+    Term room = enc.assuming(t.sub(size, off)), rest = t.boolean(false);
+    Type *i8 = Type::getInt8Ty(c.getContext());
+    uint64_t i = 0, most = std::min(limit, exact ? MaxStringRead : MaxSymbolicStringRead);
+    // A string literal or an object defined const keeps its initialiser's
+    // bytes: a write into it fails a check of its own (writes), or is
+    // assumed away where that check does not count. Its bytes in memory
+    // may be choices of every write through an unknown pointer, which
+    // made 27_exStbFb's prints of literals too hard to solve, and a load at
+    // a term offset costs far more than comparing it with where the zero
+    // bytes are (26_exStbKey's key names).
+    std::optional<SmallVector<uint64_t, 1>> zeros;
+    if (opts.pointerCheck) {
+      auto ro = mem.readOnly(p);
+      auto *data = ro.size() == 1 && t.isTrue(ro[0].second) &&
+                           ro[0].first->hasDefinitiveInitializer()
+                       ? dyn_cast<ConstantDataSequential>(ro[0].first->getInitializer())
+                       : nullptr;
+      if (data && data->getElementType()->isIntegerTy(8)) {
+        zeros.emplace();
+        for (auto [k, byte] : enumerate(data->getRawDataValues()))
+          if (!byte)
+            zeros->push_back(k);
+      }
+    }
+    // An object of known size has no byte past it, wherever p is in it.
+    bool bounded = false;
+    for (; i < most && !t.isFalse(all) && !bounded; ++i) {
+      Term within = enc.assuming(t.ult(t.bv(i, w), room));
+      if ((bounded = t.isFalse(within) || (n && n->ule(i))))
+        break;
+      Term at = mem.advance(p, t.bv(i, w)), zero = t.boolean(false);
+      if (!zeros)
+        zero = t.eq(enc.assuming(mem.load(st, at, i8)), t.bv(0, 8));
+      for (uint64_t k : zeros ? *zeros : SmallVector<uint64_t, 1>())
+        zero = t.lor(zero, t.eq(mem.offset(at), t.bv(k, w)));
+      all = t.land(all, t.lor(t.lnot(within), t.lnot(zero)));
+      bounded = t.isTrue(zero);
+    }
+    Term end = all;
+    if (!bounded) {
+      end = t.land(end, t.ule(room, t.bv(i, w)));
+      if (i < limit)
+        rest = t.land(all, t.ugt(room, t.bv(i, w)));
+    }
+    if (limit != UINT64_MAX)
+      end = t.land(end, t.ult(room, t.bv(limit, w)));
+    if (!t.isFalse(end))
+      accessChecks(c, end, mem.advance(p, room), i8, st);
+    if (!incomplete() && !unreachable(rest))
+      unchecked("a string read with no end in the first " + std::to_string(i) +
+                " bytes searched at " + ir::location(c).display());
+  }
+
+  bool incomplete() const { return opts.incomplete && !opts.incomplete->empty(); }
+  // A check the walk cannot make exactly, where it would count: the run
+  // ends UNKNOWN unless a check fails (Options::incomplete).
+  void unchecked(const std::string &why) {
+    if (!accessChecked())
+      return;
+    if (!opts.incomplete)
+      throw Unsupported(why);
+    if (opts.incomplete->empty())
+      *opts.incomplete = why;
+  }
+
+  // p as ite(ok, x, y): a choice of pointers, or one of objects, with p's
+  // offset taken from the same choice where it is one.
+  bool pointerChoice(Term p, Term &ok, Term &x, Term &y) {
+    if (t.choice(p, ok, x, y))
+      return true;
+    Term off = mem.offset(p), c, a, b;
+    if (!t.projectedChoice(mem.object(p), ok, x, y))
+      return false;
+    if (!(t.projectedChoice(off, c, a, b) || t.sumChoice(off, c, a, b)) || c.id() != ok.id())
+      a = t.given(off, ok, true), b = t.given(off, ok, false);
+    x = mem.ptr(x, a);
+    y = mem.ptr(y, b);
+    return true;
   }
 
   // The array of strings an exec or posix_spawn call reads at a, its argv
@@ -6286,7 +6398,7 @@ private:
         throw Unsupported("an exec array of strings too long to read");
       Term e = enc.assuming(mem.load(st, at, ptrTy));
       guard = t.land(guard, enc.assuming(t.lnot(mem.equal(e, mem.null()))));
-      stringRead(c, guard, e, st);
+      stringRead(c, guard, e, st, UINT64_MAX, true);
     }
   }
 
