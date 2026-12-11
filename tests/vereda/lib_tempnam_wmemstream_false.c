@@ -2,8 +2,8 @@
 // either twice is a double free, each only where the call succeeds (#503).
 // RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  FAILED +\[main\.invalidated-dynamic-object-freed\.1\]
-// EXPECT: ^  FAILED +\[main\.invalidated-dynamic-object-freed\.5\]
+// EXPECT: ^  FAILED +\[main\.invalidated-dynamic-object-freed\.\d+\] +line 14\b
+// EXPECT: ^  FAILED +\[main\.invalidated-dynamic-object-freed\.\d+\] +line 22\b
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
