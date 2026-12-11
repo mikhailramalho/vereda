@@ -1,9 +1,6 @@
 # Read unchanged bytes through shared memory joins (#1430)
 
-Recorded 2026-12-11. Starting commit ca0e8d0f, the pointer-offset fold from
-unmerged PR #1458. PR #1474 is absent. All commands and children ran on CPUs
-60–79, following this task's explicit affinity instruction. No network,
-commits, pushes, or GitHub operations were used.
+Recorded 2026-12-11, on top of ca0e8d0f, the pointer-offset fold of #1458.
 
 ## Reproduction and the six tasks
 
@@ -22,9 +19,7 @@ The exact task names, relative to sv-benchmarks' `c` directory, are:
 | hardness/hardness_wrappers_wrapper_s_file-44.yml | timeout | 3.288 | Base 42.763 s, then k = 1 step |
 
 Every task uses ILP32. Each run used its `.yml` input file and data model,
-`unreach-call.prp`, `--incremental-bmc --k-induction`, a 60-second external
-KILL limit, and at most ten tasks at once. Times include compilation and are
-only guides on this shared machine; the final batch overlapped ctest. The claim that all six still time out
+`unreach-call.prp`, `--incremental-bmc --k-induction`, and a 60-second limit. Times include compilation. The claim that all six still time out
 is stale for this starting checkout: three already finish. The walkers take
 roughly 0.004–0.015 s; solving dominates. The final base/step solve times are
 0.227/0.238, 0.164/0.475, 0.094/0.055, 0.150/0.555, 2.813/0.475 and
