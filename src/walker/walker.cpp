@@ -1627,35 +1627,27 @@ private:
     return frontierEffects ? frontier : nullptr;
   }
 
-  // This recurrent-state proof admits only a closed, total integer
-  // transition system in the entry activation, with closed static globals.
-  // No calls with hidden state, partial arithmetic, nested loops or arbitrary
-  // LLVM assumptions.
-  // Auditing the prefix too is essential: an overapproximated reachable
-  // state would not establish an actual infinite execution.
-  // Inner-loop phis omit outer-loop live-ins, and saved visits survive
-  // separate activations. Only the sole top-level loop has a closed state.
+  // Audit the entire reachable prefix from the entry, including every caller.
+  // The candidate is one unnested loop in its function; visits and snapshots
+  // belong to one Frame, so distinct calls can never close a cycle together.
   bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
-    Function &f = *l->getHeader()->getParent();
-    if (!f.hasFnAttribute("vereda.recurrent.registers") || stack.size() != 1 ||
-        !f.arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
+    if (summary || iterating || transitions || opts.induction || stack.empty() ||
+        !stack.front()->hasFnAttribute("vereda.recurrent.registers") ||
+        !stack.front()->arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
         l->getParentLoop() || !l->getSubLoops().empty())
       return false;
-    // Only the entry function gets here, and a call in the loop re-enters
-    // loop() every iteration, so the audit of the unchanging IR is kept.
     if (!recurrentAudit) {
       DenseMap<Function *, bool> audited;
-      recurrentAudit = recurrentFunction(f, audited);
+      recurrentAudit = recurrentFunction(*stack.front(), audited);
     }
     return *recurrentAudit;
   }
   std::optional<bool> recurrentAudit;
 
-  // The same audit for the entry and each function it calls, which must have
-  // no loop and not recurse (audited[g] is false while g is being audited):
-  // a callee's registers die when it returns, so the loop's state is still
-  // its header phis and the global bytes stored to. A call to abort, exit or
-  // the libc assertion failure ends the path, as it ends the run.
+  // All reachable functions must have exact integer operations, closed static
+  // memory and no recursion (audited[g] is false while g is being audited).
+  // Other loops may occur in the prefix or in calls: only paths returning to
+  // the candidate header participate in its repeated-state claim.
   bool recurrentFunction(Function &f, DenseMap<Function *, bool> &audited) {
     auto [it, fresh] = audited.try_emplace(&f, false);
     if (!fresh)
@@ -1742,7 +1734,7 @@ private:
         StringRef name = callee->getName();
         if (!callee->isDeclaration()) {
           // call() must walk the body as written, not answer for it by name.
-          if (c.getFunctionType() != callee->getFunctionType() || !info(*callee).li.empty() ||
+          if (c.getFunctionType() != callee->getFunctionType() ||
               name.starts_with("_R") || name.starts_with("_ZN") || name.starts_with("__vereda_") ||
               name.starts_with("__ubsan_") ||
               is_contained({"memcmp", "bcmp", "memchr", "strlen"}, name) ||
@@ -1779,12 +1771,14 @@ private:
       return;
     state.lastVisit = iteration;
     SmallVector<Term, 2> phis;
+    // Only header phis can change among this activation's register live-ins.
+    // Arguments, other SSA live-ins and the suspended continuation are fixed;
+    // snapshots stay in this Frame, including across checkpoint resumes.
     unsigned p = 0;
-    for (PHINode &phi : l->getHeader()->phis()) {
+    for (PHINode &phi : l->getHeader()->phis())
       phis.push_back(balancedPhi(arrivals, reached, p++));
-      if (state.phis.size() < p)
-        state.phis.push_back(t.bv(0, phi.getType()->getIntegerBitWidth()));
-    }
+    if (state.phis.empty())
+      state.phis = phis;
     // Between two header visits only the loop body and the audited functions
     // it calls run, storing only to constant global addresses, so a byte none
     // of their stores writes keeps its value and initialisation at both
@@ -3177,6 +3171,11 @@ private:
   // possible, cost 62 uthash tasks their answer).
   bool iterateRest(Frame &frame, FunctionInfo &fi, Loop *l, unsigned i) {
     if (opts.property != Property::Termination || summary || iterating)
+      return false;
+    // anyIteration overapproximates the prefix, including caller registers
+    // and globals. A later callee lasso needs a genuinely reachable state,
+    // even after this loop has returned, so keep audited graphs concrete.
+    if (!stack.empty() && stack.front()->hasFnAttribute("vereda.recurrent.registers"))
       return false;
     BasicBlock *header = l->getHeader();
     Function &f = *header->getParent();
