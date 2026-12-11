@@ -3682,10 +3682,8 @@ Error separateInductionCalls(Function &entry) {
       if (!self(self, *g))
         return false;
       safe &= expandable[g];
-      if (!li.getLoopFor(i.getParent())) {
+      if (!li.getLoopFor(i.getParent()))
         calls[&f].push_back(c);
-        hasLoops[&f] |= hasLoops[g];
-      }
     }
     expandable[&f] = safe;
     active.erase(&f);
@@ -3709,23 +3707,20 @@ Error separateInductionCalls(Function &entry) {
       continue;
     DominatorTree dt(*f);
     LoopInfo li(dt);
-    if (!li.empty()) {
-      TargetLibraryInfoImpl tlii(f->getParent()->getTargetTriple());
-      TargetLibraryInfo tli(tlii, f);
-      AssumptionCache ac(*f);
-      ScalarEvolution se(*f, tli, ac, dt, li);
-      // The base can finish constant-trip callees exactly; duplicating them
-      // needlessly opens potentially inconclusive steps at every bound.
-      needsStep[f] = any_of(li, [&](Loop *l) {
-        return !isa<SCEVConstant>(se.getBackedgeTakenCount(l));
-      });
-    }
-    for (CallBase *c : calls[f])
-      needsStep[f] |= needsStep[calledFunction(*c)];
+    TargetLibraryInfoImpl tlii(f->getParent()->getTargetTriple());
+    TargetLibraryInfo tli(tlii, f);
+    AssumptionCache ac(*f);
+    ScalarEvolution se(*f, tli, ac, dt, li);
+    // The base can finish constant-trip callees exactly; duplicating them
+    // needlessly opens potentially inconclusive steps at every bound.
+    needsStep[f] = any_of(li, [&](Loop *l) {
+      return !isa<SCEVConstant>(se.getBackedgeTakenCount(l));
+    });
   }
   bool changed = false;
-  // Callees first: expanding a wrapper then copies its already separated
-  // loops. Calls inside loops stay in the nested-step audit and unrolling.
+  // Only a function with such a loop of its own is expanded, never a wrapper
+  // that only calls one: wrappers nested N deep would make 2^N copies. Calls
+  // inside loops stay in the nested-step audit and unrolling.
   for (Function *f : order)
     for (CallBase *c : calls[f]) {
       Function *g = calledFunction(*c);

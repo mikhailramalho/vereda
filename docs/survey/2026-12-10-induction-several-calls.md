@@ -14,7 +14,7 @@ The driver accepts only a base case together with every outstanding loop's step 
 
 A shared step would need a state covering **all** entries, including arguments, preheader computations, memory roots and layouts, and candidate initiation on every entry. Collecting only entries already reached by the bounded base is insufficient. Building a new arbitrary-function-entry representation would be a larger mechanism than reusing the sequential-loop proof.
 
-Instead, `ir::separateInductionCalls` expands repeated, acyclic direct call paths outside loops with LLVM's `InlineFunction`, only under `--k-induction`. It counts paths in topological order, saturating at two: zero, one and multiple are the only relevant cardinalities, not a resource heuristic. A function containing an outer loop, or leading to one through calls outside loops, is expanded when it has multiple entries. Callees are expanded before callers, so repeated wrappers with a single static loop call are handled too. A singly entered function stays separate. Calls inside loops retain the existing nested-loop audit and checked unrolling. Recursion and unresolved indirect calls leave the module untouched; failed or mismatched inline sites remain subject to the existing refusal. No new acceptance bypasses `enteredOnce`. Potentially intercepted definitions (`reach_error`, sanitizer/internal helpers, Rust-style mangled symbols and the no-debug string models) are not expanded: their bodies alone do not represent those checks.
+Instead, `ir::separateInductionCalls` expands repeated, acyclic direct call paths outside loops with LLVM's `InlineFunction`, only under `--k-induction`. It counts paths in topological order, saturating at two: zero, one and multiple are the only relevant cardinalities, not a resource heuristic. A function containing an outer loop of its own is expanded when it has multiple entries, counting paths through wrappers. A wrapper that only calls such a function is not expanded itself (see the last section), so a loop reached through a repeated wrapper stays entered several times and the step stays unavailable there, as before. A singly entered function stays separate. Calls inside loops retain the existing nested-loop audit and checked unrolling. Recursion and unresolved indirect calls leave the module untouched; failed or mismatched inline sites remain subject to the existing refusal. No new acceptance bypasses `enteredOnce`. Potentially intercepted definitions (`reach_error`, sanitizer/internal helpers, Rust-style mangled symbols and the no-debug string models) are not expanded: their bodies alone do not represent those checks.
 
 Inlining gives each call path different loop-header instructions, while preserving its actual parameters, preceding memory effects, early returns and suffix. The only subsequent passes restore loop-simplify/LCSSA form; no combining pass removes checks. UB assumptions are stripped again after the expansion. This happens before candidates, loop ordering, base walking, step walking and witness generation, so they all see the same program.
 
@@ -24,7 +24,7 @@ The cost is extra IR and one step per call path. A shared universal step could a
 
 ## Regression checks
 
-`kinduction_three_calls_safe` calls one loop function with three different inputs. Its negations are safe in every call. `kinduction_three_calls_false` uses three calls whose bounded nondeterministic loops increment their inputs; only the third input (`INT_MAX - 4`) overflows, on iteration five. A wrapper probe, `kinduction_call_paths_safe`, also checks path multiplicity inherited through an ancestor rather than only the number of direct call instructions. All three use the no-overflow property, incremental BMC and k-induction, on both 32- and 64-bit models. Safe probes change UNKNOWN to SUCCESSFUL (induction at bound one); the false probe stays FAILED (found at base bound seven before, five after; the overflow itself is on iteration five).
+`kinduction_three_calls_safe` calls one loop function with three different inputs. Its negations are safe in every call. `kinduction_three_calls_false` uses three calls whose bounded nondeterministic loops increment their inputs; only the third input (`INT_MAX - 4`) overflows, on iteration five. A wrapper probe, `kinduction_call_paths_safe`, checks that a loop reached through a wrapper called three times is still refused by the step (UNKNOWN, as on main). All three use the no-overflow property, incremental BMC and k-induction, on both 32- and 64-bit models. Safe probes change UNKNOWN to SUCCESSFUL (induction at bound one); the false probe stays FAILED (found at base bound seven before, five after; the overflow itself is on iteration five).
 
 Native Clang runs compile all three new C files with `-fsanitize=address,undefined -fno-sanitize-recover=all`, linking a temporary implementation of `__VERIFIER_nondet_int` that returns six ones then a zero, repeatedly. Both safe programs exit zero; the false program reports signed overflow in the third call and exits one. Leak detection is disabled because this sandbox prevents LeakSanitizer's ptrace operation; address and undefined behavior instrumentation remain enabled.
 
@@ -139,7 +139,7 @@ inlined variable's object is named in the callee; code that was not inlined
 keeps the LLVM function's name, so main's output is unchanged. One
 difference remains: a callee check reached in two copies is two properties
 (loop.assertion.2 and .3 in interval_calls_contexts_false.c), where main's
-one instruction gives one.
+one instruction gives one. Follow-up issues: #1533.
 
 Second, main calling one loop function N times took 0.6 s at N = 100,
 3.2 s at 200, 44 s at 500 and over 120 s at 1,000 (main's binary: 0.4 to
@@ -155,10 +155,11 @@ recurrence candidates' global steps. Over all kinduction, property_overflow
 and interval tests, candidates and verdicts are unchanged; only ids now name
 the callee.
 
-Nesting is still exponential: wrappers N deep, each calling the next twice,
-give 2^N copies. blow10 takes 11.5 s before and 4.7 s after (main 3.1 s);
-blow12 ran out of memory before and takes 75 s after (main 4.9 s); blow16
-does not finish in 120 s either way. Inlining only functions that have
-loops of their own, not wrappers that only reach them, or only calls from
-more than one site inside the region the step covers, would bound the
-copies; neither is implemented.
+Wrappers N deep, each calling the next twice, made 2^N copies: blow10 took
+11.5 s and blow12 ran out of memory (main: 3.1 and 4.9 s). Now only a
+function with a loop of its own is inlined, never a wrapper that only calls
+one, so these make two copies and the step stays unavailable for this
+shape, as on main. blow10 takes 1.6 s (main 1.6 s), blow12 7.5 s (main
+8.8 s); blow16 runs out of memory in the base case at bound 3 on both
+(69 and 53 s). flatN is unaffected by this: 1.1, 1.4 and 3.7 s at N = 100,
+500 and 1,000 against main's 0.4, 0.9 and 1.8 s.
