@@ -668,11 +668,20 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // Only split an ite address when at least one branch can fold (to null or a
     // known base); splitting purely symbolic branches would duplicate the
     // exposed-object scan for every leaf.
-    if (budget) {
+    {
       unsigned probe = budget;
       llvm::DenseSet<const void *> seen;
       Term c, left, right;
-      if (hasFoldableAddress(a, probe, seen) && t.sumChoice(a, c, left, right)) {
+      // A chain with a direct-base (or null) arm at each step needs only
+      // linear work. Keep splitting it after the speculative budget runs out;
+      // each leaf still has to pass the exact containment check above.
+      auto direct = [&](Term arm) {
+        const APInt *v = t.constant(arm);
+        return (v && v->isZero()) || bool(directBase(arm));
+      };
+      bool speculative = budget && hasFoldableAddress(a, probe, seen);
+      if (t.sumChoice(a, c, left, right) &&
+          (speculative || direct(left) || direct(right))) {
         if (int pick = addressSide(c); pick >= 0) {
           Term chosen = pick ? left : right;
           work.push_back({a, {}, chosen, {}, true, true});
@@ -680,7 +689,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
             work.push_back({chosen, {}, {}, {}, false, false});
           continue;
         }
-        --budget;
+        if (budget)
+          --budget;
         work.push_back({a, c, left, right, true, false});
         if (!memo.contains(right.id()))
           work.push_back({right, {}, {}, {}, false, false});
