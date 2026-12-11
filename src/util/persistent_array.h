@@ -4,6 +4,7 @@
 // Equality, allOf(), and idempotent combine() skip identical subtrees in O(1),
 // so states that differ at a few indices share structure and merge in O(k log n).
 #pragma once
+#include <cassert>
 #include <cstdint>
 #include <utility>
 
@@ -26,6 +27,7 @@ public:
   bool same(const PersistentArray &o) const { return count == o.count && root == o.root; }
 
   const V &get(uint32_t idx) const {
+    assert(idx < count);
     uint32_t lo = 0, hi = count;
     const Node *n = root.get();
     while (lo + 1 < hi) {
@@ -42,7 +44,10 @@ public:
     return asLeaf(n)->value;
   }
 
-  void set(uint32_t idx, const V &val) { setIn(root, 0, count, idx, val); }
+  void set(uint32_t idx, const V &val) {
+    assert(idx < count);
+    setIn(root, 0, count, idx, val);
+  }
 
   bool operator==(const PersistentArray &o) const {
     if (count != o.count)
@@ -64,6 +69,7 @@ public:
   template <class F>
   static PersistentArray combine(const PersistentArray &a, const PersistentArray &b, F &&f) {
     PersistentArray out;
+    assert(a.count == b.count);
     out.count = a.count;
     if (a.count > 0)
       out.root = combineNodes(a.root, b.root, 0, a.count, f);

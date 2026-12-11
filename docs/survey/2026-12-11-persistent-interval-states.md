@@ -71,3 +71,57 @@ identical subtrees cannot change any range.
   `PersistentArray` against `std::vector`, verifies `O(1)` subtree skipping in
   `combine`/`allOf`, and runs `intervalCandidates` on a 1,000-global branching
   module checking every generated candidate range.
+
+## Review correction: non-returning runs
+
+`returns()` formerly left `globals` at size zero when no return block was
+reached. A previous run could already have set the monotone `state.returns`
+flag, so a caller could consume that empty tree as a returning summary. Reads,
+writes and joins then violated the fixed-size tree invariant. In the old sparse
+map, absent globals read as full ranges instead.
+
+The fallback return environment now shares `program.fullGlobals`. The first
+reached return still replaces that tree, and only subsequent reached returns
+are unioned into it. Full is the fallback for zero reached returns, not the
+neutral element of a reached-return union: unioning full into the first return
+would erase precision. Non-recursive replacement therefore retains the old
+missing-entry-as-full behavior, including the absent integer result. Recursive
+runs retain an earlier returning summary when the current run cannot return;
+without an earlier return they keep the full-sized fallback rather than the
+uninitialized cached environment. Recursive widening only combines actual
+returning summaries. `PersistentArray` now asserts matching counts in `combine`
+and an in-bounds index in `get` and `set`.
+
+The unit test now really writes a global in its loop (the previous comment
+claimed a write that was absent), checks unknown-call clobbering and recovery
+by a later store, and checks recursive calls. A controlled cached input forces
+a returning analysis followed by a non-returning analysis, covering ordinary
+replacement, recursive retention, both combine operand orders, subsequent
+get/set, a fresh non-returning recursive summary, and recursive widening with
+different global trees. The test includes the analysis implementation to reach
+these private states without adding a production testing API.
+
+Normal function inputs accumulate by union and widening. Merely calling a
+function with a returning input and then a disjoint non-returning input does
+not force the second analysis to stop returning. No C reproducer for this
+transition was found; the unit regression deliberately controls the cached
+input and does not establish that the transition occurs from C. This is not a
+proof that all abstract transfer and narrowing combinations make it impossible.
+No C regression with an unexercised claim was added.
+
+Review validation:
+
+- `vereda/persistent_intervals` passes. Compiling the same expanded unit
+  checks with the original `intervals.cpp` reproduces the zero-sized second
+  non-recursive summary and the zero-sized fresh recursive no-return summary
+  as assertion failures. The loop, unknown-call and recursive-call candidate
+  checks pass with both implementations. Invalid get/set and both
+  unequal-count combine operand orders now assert; before, invalid get/set
+  silently succeeded, full/empty combine crashed, and empty/full combine
+  returned an empty array.
+- The candidates match main's byte for byte: the PR's probe, regenerated, at
+  n = 500 and 1000 (501 and 1001 candidate lines, SUCCESSFUL with
+  `--k-induction --max-k-step 1`), and all 32 `tests/vereda/*interval*.c`
+  under every RUN line (62 runs, 98 candidate lines, identical verdicts).
+- The full suite passes. The C probes also run natively under ASan and UBSan
+  without a diagnostic.

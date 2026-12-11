@@ -2,7 +2,9 @@
 // sharing / O(1) subtree skipping in combine and allOf, and intervalCandidates
 // scaling and exactness on n globals written under n branches.
 #undef NDEBUG // the checks are the test
-#include "analysis/intervals.h"
+// Include the implementation to exercise summary replacement with a controlled
+// second input, without exposing analysis internals in the public API.
+#include "../src/analysis/intervals.cpp"
 #include "util/persistent_array.h"
 #include <algorithm>
 #include <cassert>
@@ -172,6 +174,7 @@ static void testLargeGlobalsBranchesIntervals() {
 
   b.SetInsertPoint(body);
   Value *next = b.CreateAdd(x, ConstantInt::get(i32, 1));
+  b.CreateStore(next, globals[0]);
   x->addIncoming(next, body);
   b.CreateBr(header);
 
@@ -190,7 +193,8 @@ static void testLargeGlobalsBranchesIntervals() {
   for (uint32_t i = 0; i < N; ++i) {
     auto it = got.find(globals[i]);
     assert(it != got.end());
-    ConstantRange want(APInt(32, 0), APInt(32, static_cast<uint64_t>((i % 7) + 2)));
+    ConstantRange want(APInt(32, 0),
+                       APInt(32, i == 0 ? 11 : static_cast<uint64_t>((i % 7) + 2)));
     assert(it->second == want);
   }
   auto xIt = got.find(x);
@@ -198,9 +202,157 @@ static void testLargeGlobalsBranchesIntervals() {
   assert(xIt->second == ConstantRange(APInt(32, 0), APInt(32, 11)));
 }
 
+// A small loop after each call makes the returned global state observable in
+// candidates. Unknown calls must clobber both globals; a later store and a
+// recursive summary must recover precise ranges rather than losing all globals.
+static void testCalls(bool recursive) {
+  LLVMContext ctx;
+  Module mod("calls", ctx);
+  auto *i32 = Type::getInt32Ty(ctx);
+  auto *g = new GlobalVariable(mod, i32, false, GlobalValue::ExternalLinkage,
+                               ConstantInt::get(i32, 0), "g");
+  auto *h = new GlobalVariable(mod, i32, false, GlobalValue::ExternalLinkage,
+                               ConstantInt::get(i32, 0), "h");
+  auto *calleeTy = FunctionType::get(Type::getVoidTy(ctx), {i32}, false);
+  Function *callee = nullptr;
+  if (recursive) {
+    callee = Function::Create(calleeTy, Function::ExternalLinkage, "callee", mod);
+    auto *entry = BasicBlock::Create(ctx, "entry", callee);
+    auto *base = BasicBlock::Create(ctx, "base", callee);
+    auto *step = BasicBlock::Create(ctx, "step", callee);
+    IRBuilder<> b(entry);
+    b.CreateCondBr(b.CreateICmpEQ(callee->getArg(0), b.getInt32(0)), base, step);
+    b.SetInsertPoint(base);
+    b.CreateStore(b.getInt32(7), g);
+    b.CreateRetVoid();
+    b.SetInsertPoint(step);
+    b.CreateCall(callee, {b.CreateSub(callee->getArg(0), b.getInt32(1))});
+    b.CreateRetVoid();
+  }
+  auto *fn = Function::Create(FunctionType::get(i32, {PointerType::getUnqual(ctx)}, false),
+                              Function::ExternalLinkage, "main", mod);
+  auto *entry = BasicBlock::Create(ctx, "entry", fn);
+  auto *header = BasicBlock::Create(ctx, "header", fn);
+  auto *body = BasicBlock::Create(ctx, "body", fn);
+  auto *exit = BasicBlock::Create(ctx, "exit", fn);
+  IRBuilder<> b(entry);
+  if (recursive)
+    b.CreateCall(callee, {b.getInt32(2)});
+  else
+    b.CreateCall(calleeTy, fn->getArg(0), {b.getInt32(2)});
+  b.CreateStore(b.getInt32(9), h);
+  b.CreateBr(header);
+  b.SetInsertPoint(header);
+  auto *x = b.CreatePHI(i32, 2, "x");
+  x->addIncoming(b.getInt32(0), entry);
+  b.CreateCondBr(b.CreateICmpSLT(x, b.getInt32(3)), body, exit);
+  b.SetInsertPoint(body);
+  x->addIncoming(b.CreateAdd(x, b.getInt32(1)), body);
+  b.CreateBr(header);
+  b.SetInsertPoint(exit);
+  b.CreateRet(b.CreateAdd(b.CreateLoad(i32, g), b.CreateLoad(i32, h)));
+  auto candidates = vereda::analysis::intervalCandidates(*fn);
+  bool sawG = false, sawH = false, sawX = false;
+  for (const auto &c : candidates) {
+    assert(c.header == header && c.terms.size() == 1 && c.allowed.size() == 1);
+    const Value *v = c.terms[0].first;
+    if (v == g) {
+      sawG = true;
+      assert(c.allowed[0] == ConstantRange(APInt(32, 7)));
+    } else if (v == h) {
+      sawH = true;
+      assert(c.allowed[0] == ConstantRange(APInt(32, 9)));
+    } else {
+      assert(v == x);
+      sawX = true;
+      assert(c.allowed[0] == ConstantRange(APInt(32, 0), APInt(32, 4)));
+    }
+  }
+  assert(sawG == recursive && sawH && sawX);
+}
+
+static void testReturnBecomesUnreachable(bool recursive) {
+  using namespace vereda::analysis;
+  LLVMContext ctx;
+  Module mod("unreachable_return", ctx);
+  auto *i32 = Type::getInt32Ty(ctx);
+  auto *g = new GlobalVariable(mod, i32, false, GlobalValue::ExternalLinkage,
+                               ConstantInt::get(i32, 0), "g");
+  auto *h = new GlobalVariable(mod, i32, false, GlobalValue::ExternalLinkage,
+                               ConstantInt::get(i32, 0), "h");
+  auto *fn = Function::Create(FunctionType::get(i32, {i32}, false),
+                              Function::ExternalLinkage, "f", mod);
+  auto *entry = BasicBlock::Create(ctx, "entry", fn);
+  auto *ret = BasicBlock::Create(ctx, "return", fn);
+  auto *spin = BasicBlock::Create(ctx, "spin", fn);
+  IRBuilder<> b(entry);
+  b.CreateCondBr(b.CreateICmpEQ(fn->getArg(0), b.getInt32(0)), ret, spin);
+  b.SetInsertPoint(ret);
+  b.CreateStore(b.getInt32(7), g);
+  b.CreateRet(b.getInt32(3));
+  b.SetInsertPoint(spin);
+  b.CreateBr(spin);
+
+  Program program(mod);
+  program.recursive = recursive;
+  Env seed;
+  seed.globals = program.fullGlobals;
+  seed.locals.try_emplace(fn->getArg(0), ConstantRange(APInt(32, 0)));
+  const auto &first = program.analyse(*fn, seed);
+  assert(first.returns && first.returned.globals.size() == 2);
+  assert(first.returned.globals.get(*program.indexOf(g)) == ConstantRange(APInt(32, 7)));
+  assert(first.returned.locals.find(fn)->second == ConstantRange(APInt(32, 3)));
+
+  // Normal call inputs are accumulated, so a second disjoint seed alone does
+  // not force this case. Control the cached input to test the no-return run
+  // after a returning run, independently of transfer-function precision.
+  seed.locals.find(fn->getArg(0))->second = ConstantRange(APInt(32, 1));
+  auto &state = *program.functions.find(fn)->second;
+  state.input = seed;
+  state.ready = false;
+  const auto &second = program.analyse(*fn, seed);
+  assert(second.returns); // the flag is monotone, even though this run cannot return
+  assert(second.returned.globals.size() == 2);
+  assert(second.returned.globals.get(*program.indexOf(g)) ==
+         (recursive ? ConstantRange(APInt(32, 7)) : ConstantRange::getFull(32)));
+  assert(second.returned.globals.get(*program.indexOf(h)).isFullSet());
+  assert(recursive ? second.returned.locals.count(fn) == 1 : second.returned.locals.empty());
+  // Exercise both combine operand orders and a caller's subsequent get/set.
+  auto joined = GlobalMap::combine(program.fullGlobals, second.returned.globals,
+      [](uint32_t, const ConstantRange &a, const ConstantRange &b) { return a.unionWith(b); });
+  joined = GlobalMap::combine(second.returned.globals, joined,
+      [](uint32_t, const ConstantRange &a, const ConstantRange &b) { return a.unionWith(b); });
+  joined.set(*program.indexOf(g), ConstantRange(APInt(32, 11)));
+  assert(joined.get(*program.indexOf(g)) == ConstantRange(APInt(32, 11)));
+
+  // An unseen non-returning recursive function must also have a full-sized
+  // return environment, even though callers will not consume it yet.
+  Program fresh(mod);
+  fresh.recursive = recursive;
+  const auto &never = fresh.analyse(*fn, seed);
+  assert(!never.returns && never.returned.globals.size() == 2);
+  assert(never.returned.globals.get(*fresh.indexOf(g)).isFullSet());
+
+  // Revisit a returning recursive summary with a differing global tree, so
+  // recursive widening cannot take only the identical-subtree shortcut.
+  seed.locals.find(fn->getArg(0))->second = ConstantRange(APInt(32, 0));
+  seed.globals.set(*program.indexOf(h), ConstantRange(APInt(32, 5)));
+  state.input = seed;
+  state.ready = false;
+  const auto &third = program.analyse(*fn, seed);
+  assert(third.returns && third.returned.globals.size() == 2);
+  assert(third.returned.globals.get(*program.indexOf(g)) == ConstantRange(APInt(32, 7)));
+  assert(third.returned.globals.get(*program.indexOf(h)) ==
+         (recursive ? ConstantRange::getFull(32) : ConstantRange(APInt(32, 5))));
+}
+
 int main() {
   testPersistentArrayRandomized();
   testStructuralSharing();
   testLargeGlobalsBranchesIntervals();
+  testCalls(false);
+  testCalls(true);
+  testReturnBecomesUnreachable(false);
+  testReturnBecomesUnreachable(true);
   return 0;
 }

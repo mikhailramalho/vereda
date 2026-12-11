@@ -245,6 +245,10 @@ public:
   // names the result only in this temporary return environment.
   Env returns() const {
     Env joined;
+    // No reached return used to leave globals absent from the sparse map,
+    // which reads as full. The first reached return replaces this fallback;
+    // unioning it with full would discard all return-state precision.
+    joined.globals = program.fullGlobals;
     bool first = true;
     const Function *fn = entry->getParent();
     for (const BasicBlock *b : order)
@@ -682,7 +686,8 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
   if (recursive) {
     // Summary ranges only ascend. Widening bounds recursive cycles even when
     // calls inside a loop repeatedly grow a callee's input or return values.
-    if (!run.canReturn()) {
+    // With no earlier return, keep the full-sized fallback from returns().
+    if (!run.canReturn() && state.returns) {
       returned = state.returned;
     } else if (state.returns) {
       returned.globals = GlobalMap::combine(
