@@ -1880,7 +1880,7 @@ private:
           continue;
         if (n.starts_with("llvm.lifetime") || n.starts_with("llvm.stacksave") ||
             n.starts_with("llvm.stackrestore"))
-          throw Unsupported("k-induction with a lifetime-changing intrinsic");
+          throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
         for (unsigned arg = 0; arg < c->arg_size(); ++arg)
           if (c->paramHasAttr(arg, Attribute::ByVal) ||
               c->paramHasAttr(arg, Attribute::InAlloca) ||
@@ -1911,8 +1911,11 @@ private:
         continue;
       if (callee->isIntrinsic()) {
         if (inside && !(c->doesNotAccessMemory() || isa<DbgInfoIntrinsic>(c) ||
-                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume))
-          throw Unsupported("k-induction with a lifetime-changing intrinsic");
+                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume ||
+                        // The walk emits a check and ends the trap path; LLVM
+                        // models its runtime effect as an inaccessible write.
+                        callee->getIntrinsicID() == Intrinsic::ubsantrap))
+          throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
         continue;
       }
       if (callee->isDeclaration()) {
