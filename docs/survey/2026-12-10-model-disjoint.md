@@ -19,8 +19,7 @@ it prevents SCEV from relying on a model's untrusted no-overlap promise.
 
 ## Reproduction and validation
 
-Using `/home/mgadelha/tools/llvm-23/bin/llvm-dis build-codex/models-64.bc`
-and searching for `or disjoint` finds 104 instructions. Eleven belong to
+Disassembling `models-64.bc` with `llvm-dis` and searching for `or disjoint` finds 104 instructions. Eleven belong to
 `asctime_r`, for decimal digits combined with 48. The IR regression
 `tests/vereda/model_disjoint.ll` calls that model and adds a shifted i32
 to a masked i32, which program-side InstCombine turns into `or disjoint`.
@@ -34,14 +33,9 @@ one `or disjoint i32` in `main`; the regression passes. The existing
 `summary_disjoint_index` and `summary_disjoint_index_false` tests pass
 for both pointer widths (SUCCESSFUL and FAILED respectively).
 
-Build and tests run on CPUs 65–79. Configuration required explicitly
-selecting the installed Rust 1.100.0 compiler under `.rustup`, built on
-LLVM 23.1.5: the default snap path did not work here and the fallback
-attempted an unavailable dependency download. LLVM/Clang are 23.1.6.
-The requested odd/even ctest shards both exited zero: respectively
+The odd/even ctest shards both exited zero: respectively
 2,054 tests in 107.11 seconds (three skipped) and 2,053 tests in 123.07
 seconds (two skipped), with no failures. The five targeted regressions
-also passed. Full logs and limitations are recorded in `/tmp/1448-REPORT.md`;
-the requested report directory was read-only in the sandbox.
+also passed.
 
 Follow-up issues: none identified.
