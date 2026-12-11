@@ -26,8 +26,8 @@ struct LoopWrites {
   // Inline asm needs a pointer-closed header havoc, including external state.
   bool asmEffects = false;
   bool asmExternal = false;
-  // A generic bodyless call with no mutable argument roots has only the same
-  // external-memory effect as formatted I/O. Readonly calls need no havoc.
+  // A generic bodyless call also changes external memory. Its argument roots
+  // are validated separately. Readonly calls need no havoc.
   bool externalEffects = false;
   // Complete direct store destinations, when no other write can occur.
   llvm::SmallVector<const llvm::StoreInst *, 4> stores;
@@ -57,9 +57,9 @@ bool scanfWrites(const llvm::CallBase &c,
                  llvm::SmallVectorImpl<const llvm::Value *> &targets,
                  llvm::SmallVectorImpl<const llvm::Value *> &strings);
 
-// The generic bodyless-call summary needs no mutable argument-reachability
-// closure in the arbitrary header state. Allocation and special model helpers are
-// deliberately excluded, even if LLVM gives them readonly attributes.
+// Recognize calls using the generic bodyless-call summary. Argument roots
+// still require the arbitrary header state's structural validation. Allocation
+// and special model helpers are excluded, even with readonly attributes.
 bool inductionExternal(const llvm::CallBase &c);
 
 // Collect the complete write set before selecting the effect policy. With

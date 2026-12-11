@@ -71,6 +71,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Module.h>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -97,6 +98,16 @@ struct State {
   // false at first (issue #30). An object is live where it exists and is
   // not dead.
   encode::Term dead;
+  // No lifetime store can affect an object above this candidate-id bound.
+  // Copies and joins retain it alongside the array, including stack lifetimes.
+  uint64_t deadThrough = 0;
+  // Address -> largest size ever freed there, plus one (zero means none).
+  // The extra bit distinguishes a freed zero-byte block from no block.
+  encode::Term freedCapacity;
+  // Address -> number of existing, live heap objects starting there.
+  // Only lifetime transitions change it: a repeated free cannot vacate
+  // a newer object that took an older object's start.
+  encode::Term heapLive;
 };
 
 class Memory {
@@ -139,10 +150,11 @@ public:
   // address converted to a pointer may land in it only if exposed. Under
   // reuseFreed, a heap object may also start where a heap object freed in
   // *freed starts, as an allocator may hand a freed block back (#753): one
-  // at least as large, where no object still live starts.
+  // at least as large, where no object still live starts. In that mode a
+  // heap allocation requires the state and records its live start there.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
-                              Kind kind = Kind::Stack, const State *freed = nullptr);
+                              Kind kind = Kind::Stack, State *freed = nullptr);
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -333,8 +345,11 @@ public:
   // may point to it only there, as far as a stored pointer's provenance has
   // at most MaxReachCondition logical nodes (symbol-to-constant equalities
   // count as literals); past that, on every path (#505).
+  // Arbitrary headers need independent provenance choices for each byte:
+  // different earlier calls may have retained different pointers.
   void havocCall(State &st, llvm::ArrayRef<encode::Term> written,
-                 llvm::ArrayRef<encode::Term> read, bool reach);
+                 llvm::ArrayRef<encode::Term> read, bool reach,
+                 bool independentProvenance = false);
   // Where free(p) is undefined in st (C17 7.22.3.3p2), by ESBMC's reasons:
   // p made from an integer, into an object not from the heap, not at the
   // start of its heap object, or into one the path already freed. All are
@@ -427,6 +442,17 @@ private:
     std::vector<std::pair<encode::Term, bool>> entails;
     std::vector<std::pair<encode::Term, encode::Term>> heapSelectors;
   };
+  // Immutable store-chain facts, shared by reads at different indices. Base
+  // exposure is fixed for an allocation; rollback clears these classifications.
+  struct AddressTable {
+    encode::Term array, below;
+    std::vector<std::pair<encode::Term, encode::Term>> entries, choices, direct;
+    std::optional<std::pair<uint64_t, uint64_t>> interval;
+    bool distinct = false;
+    bool foldable = false, allBases = true;
+  };
+  llvm::DenseMap<const void *, std::unique_ptr<AddressTable>> addressTables;
+  const AddressTable &addressTable(encode::Term array);
   llvm::DenseMap<const void *, AddressRead> rootAddressReads;
   AddressRead *recordingAddress = nullptr;
   int addressSide(const encode::Term &condition);
@@ -436,7 +462,7 @@ private:
   llvm::DenseMap<const void *, encode::Term> *slotHeapSelectors = nullptr;
   encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
   encode::Term fromAddress(encode::Term a, unsigned &budget,
-                           llvm::DenseMap<const void *, encode::Term> &memo);
+                           llvm::DenseMap<const void *, encode::Term> &memo, bool splitTables = true);
   std::optional<uint64_t> directBase(encode::Term a, unsigned depth = 0) const;
   bool hasFoldableAddress(encode::Term a, unsigned &budget,
                           llvm::DenseSet<const void *> &seen) const;
@@ -616,9 +642,6 @@ private:
   };
   llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
   llvm::DenseMap<uint64_t, uint64_t> fieldOwners;
-  // A heap object placed after the others (a root) -> the later heap
-  // objects that may start where it starts, and each of those -> its roots.
-  llvm::DenseMap<uint64_t, llvm::SmallVector<uint64_t, 2>> takers, roots;
   // Provenance array source for a lambda provenance array: when fromObject is
   // set, only bytes belonging to *fromObject are read from array (indexed by
   // offset if byOffset, else by whole pointer); otherwise array is the same
@@ -633,6 +656,15 @@ private:
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
   llvm::DenseMap<const void *, std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>> provBelow;
+  // Constant-index stores above an array's first unexplained write. The
+  // immutable array is retained as the cache key; newer versions share the
+  // persistent byte map of a cached prefix. Offset arrays use object zero.
+  struct TableBytes {
+    encode::Term array, fill;
+    CellMap bytes;
+  };
+  llvm::DenseMap<const void *, TableBytes> tableByteCache;
+  TableBytes tableBytes(encode::Term array);
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
   // from. Null when done, else why it cannot be, having changed nothing: dst
@@ -670,6 +702,7 @@ private:
   void initRange(State &st, encode::Term p, encode::Term len, encode::Term val);
   void copyInitRange(State &st, encode::Term dst, encode::Term src, encode::Term len);
   void markInitialisedObject(State &st, uint64_t o);
+  encode::Term deadAt(const State &st, uint64_t id);
   void mergeInit(encode::Term c, const State &a0, const State &b0, State &out);
 };
 

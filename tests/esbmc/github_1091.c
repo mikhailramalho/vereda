@@ -99,6 +99,3 @@ int main() {
 // RUN: --force-malloc-success --multi-property
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*array bounds violated.*$
-// Vereda: unmet EXPECT: ^.*array bounds violated.*$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

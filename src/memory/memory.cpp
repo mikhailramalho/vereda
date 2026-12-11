@@ -208,7 +208,7 @@ Term Memory::fits(Term size) {
 }
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
-                      const State *freed) {
+                      State *freed) {
   rootAddressReads.clear();
   unsigned id = objects.size();
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
@@ -250,42 +250,29 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term obj = t.bv(id, ObjBits);
   if (sizes)
     t.addConstraint(t.eq(t.select(sizes, obj), size));
-  // Where it may start where a freed heap object d starts: no object still
-  // live there, of those placed there (d's roots and the objects that may
-  // have taken their start since). As this object starts where d does, an
-  // object placed there starts elsewhere iff it does not start at b, which
-  // makes the condition one term per root, shared by every d with that root
-  // (d itself is dead, so it passes): built per d it took a term for each
-  // pair of objects sharing a root (#1236).
+  // Keep the vacancy summary in the path state. Each free extends the
+  // capacity array once, rather than rebuilding an offer per old object at
+  // every allocation. A live occupant blocks all offers at its start.
+  bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists);
+  if (reuse && !freed)
+    throw Unsupported("address-reusing allocation without a lifetime state");
   Term reused = t.boolean(false);
-  llvm::SmallVector<uint64_t, 4> at;
-  if (freed && reuseFreed && kind == Kind::Heap && !t.isFalse(exists)) {
-    auto dead = [&](uint64_t y) { return t.select(freed->dead, t.bv(y, ObjBits)); };
-    auto vacant = [&](uint64_t y) {
-      return t.lor(dead(y), t.lnot(t.eq(objects[y].base, b)));
-    };
-    llvm::DenseMap<uint64_t, Term> freeAt;
-    for (uint64_t d = 1; d < id; ++d) {
-      if (objects[d].kind != Kind::Heap || t.isFalse(dead(d)))
-        continue;
-      ensureLayout(d);
-      Term here = t.land(dead(d), t.land(t.eq(b, objects[d].base), t.ule(size, objects[d].size)));
-      auto it = roots.find(d);
-      llvm::SmallVector<uint64_t, 2> rs = it == roots.end() ? llvm::SmallVector<uint64_t, 2>{d}
-                                                            : it->second;
-      for (uint64_t r : rs) {
-        Term &f = freeAt[r];
-        if (!f) {
-          at.push_back(r);
-          f = vacant(r);
-          for (uint64_t y : takers.lookup(r))
-            f = t.land(f, vacant(y));
-        }
-        here = t.land(here, f);
-      }
-      reused = t.lor(reused, here);
-    }
+  if (reuse) {
+    Term capacity = t.select(freed->freedCapacity, b);
+    Term need = t.add(t.zext(size, 1), t.bv(1, ptrBits + 1));
+    reused = t.land(t.ule(need, capacity),
+                    t.eq(t.select(freed->heapLive, b), t.bv(0, ObjBits)));
+    // The summary observes heap starts, including those of live objects.
+    // Bind their layouts before registering them as possible occupants.
+    defer = false;
   }
+  auto occupy = [&] {
+    if (reuse) {
+      Term old = t.select(freed->heapLive, b);
+      freed->heapLive = t.store(freed->heapLive, b,
+          t.ite(exists, t.add(old, t.bv(1, ObjBits)), old));
+    }
+  };
   if (!t.isFalse(reused)) {
     Term layout = t.lor(reused, t.land(t.ugt(b, end), t.lnot(t.uaddo(b, size))));
     if (align > 1)
@@ -294,13 +281,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     objects.push_back({b, size, exists, align, exposed, true, kind});
     if (allBaseRows)
       pinBase(id);
-    llvm::sort(at);
-    at.erase(std::unique(at.begin(), at.end()), at.end());
-    for (uint64_t r : at)
-      takers[r].push_back(id);
-    roots[id].assign(at.begin(), at.end());
     // One that takes a freed object's start takes no new space.
     end = t.ite(t.land(exists, t.ugt(b, end)), e, end);
+    occupy();
     return ptr(obj, t.bv(0, ptrBits));
   }
   if (defer && (!bases || !exposed)) {
@@ -320,11 +303,13 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   if (allBaseRows)
     pinBase(id);
   end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space
+  occupy();
   return ptr(obj, t.bv(0, ptrBits));
 }
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
+  addressTables.clear(); // base identities removed by rollback must be reclassified
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
   // entries. Add any new per-object map to this loop.
@@ -336,11 +321,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
     shifts.erase(id);
     fieldStorage.erase(id);
     fieldOwners.erase(id);
-    takers.erase(id);
-    roots.erase(id);
   }
-  for (auto &[r, ts] : takers)
-    llvm::erase_if(ts, [&](uint64_t y) { return y >= mark.objects; });
   if (firstHeap >= mark.objects)
     firstHeap = SIZE_MAX;
   objects.resize(mark.objects);
@@ -560,6 +541,47 @@ Term Memory::fromCodeAddress(Term a) {
   return fromAddress(a);
 }
 
+const Memory::AddressTable &Memory::addressTable(Term array) {
+  auto [it, inserted] = addressTables.try_emplace(array.id());
+  if (!inserted)
+    return *it->second;
+  auto table = std::make_unique<AddressTable>();
+  table->array = array; // keep the identity alive, including an empty store chain
+  SmallVector<uint64_t, 16> indices;
+  bool constantIndices = true;
+  Term below, at, value;
+  while (t.stored(array, below, at, value)) {
+    table->entries.push_back({at, value});
+    bool isBase = bool(directBase(value));
+    const APInt *literal = t.constant(value);
+    table->foldable |= isBase;
+    table->allBases &= isBase || (literal && literal->isZero());
+    if (isBase)
+      table->direct.push_back({at, value});
+    if (const APInt *k = t.constant(at); k && k->getActiveBits() <= 64)
+      indices.push_back(k->getZExtValue());
+    else
+      constantIndices = false;
+    array = below;
+  }
+  table->below = array;
+  if (constantIndices && !indices.empty()) {
+    llvm::sort(indices);
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    table->distinct = indices.size() == table->entries.size();
+    if (table->distinct)
+      for (const auto &entry : table->entries)
+        if (entry.second != table->entries.back().second)
+          table->choices.push_back(entry);
+    // Sorting makes subtraction safe; this span has no holes exactly when
+    // it has one fewer steps than distinct stored indices.
+    if (indices.back() - indices.front() == indices.size() - 1)
+      table->interval = {indices.front(), indices.back()};
+  }
+  it->second = std::move(table);
+  return *it->second;
+}
+
 Term Memory::fromAddress(Term a) {
   if (!slotAddresses) {
     unsigned budget = 32;
@@ -620,7 +642,7 @@ Term Memory::fromAddress(Term a) {
 }
 
 Term Memory::fromAddress(Term root, unsigned &budget,
-                         llvm::DenseMap<const void *, Term> &memo) {
+                         llvm::DenseMap<const void *, Term> &memo, bool splitTables) {
   struct Frame {
     Term a, cond, left, right;
     bool ready;
@@ -628,7 +650,9 @@ Term Memory::fromAddress(Term root, unsigned &budget,
   };
   // An object whose start a later one may share, after it was freed, does
   // not end the search: the later one, alive where both started, wins it.
-  auto alone = [&](uint64_t id) { return !takers.count(id) && !roots.count(id); };
+  auto alone = [&](uint64_t id) {
+    return !reuseFreed || objects[id].kind != Kind::Heap;
+  };
   SmallVector<Frame, 16> work;
   work.push_back({root, {}, {}, {}, false, false});
   while (!work.empty()) {
@@ -665,14 +689,60 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         continue;
       }
     }
+    // Distribute a table read over its stores before interpreting its integer
+    // entries as addresses. Keep the original range search for the underlying
+    // array unless constant stores cover every possible index of this read.
+    Term array, index;
+    if (splitTables && t.selected(a, array, index)) {
+      const AddressTable &table = addressTable(array);
+      if (table.foldable) {
+        bool covered = false;
+        if (table.interval) {
+          auto [lo, hi] = *table.interval;
+          Term within = t.land(t.ule(t.bv(lo, index.width()), index),
+                               t.ule(index, t.bv(hi, index.width())));
+          auto facts = [&](const Term &term) { return known ? known(term) : std::nullopt; };
+          covered = t.isTrue(within) || t.decide(within, facts) == 1 || addressEntails(within);
+        }
+        // At distinct constant indices, base entries can be peeled off while
+        // every other entry keeps one range test of the original select.
+        if (table.distinct && !table.allBases) {
+          Term result = fromAddress(a, budget, memo, false);
+          for (auto [at, value] : llvm::reverse(table.direct))
+            result = t.ite(t.eq(index, at), fromAddress(value, budget, memo), result);
+          memo[a.id()] = result;
+          continue;
+        }
+        // An unreachable default may reuse an entry, avoiding a spurious null
+        // arm in later pointer checks. It is never selected by a covered read.
+        Term result = fromAddress(covered ? table.entries.back().second : t.select(table.below, index),
+                                  budget, memo);
+        // Disjoint guards whose values equal the covered default add nothing.
+        // Otherwise preserve every store, oldest first, so the newest wins.
+        const auto &entries = covered && table.distinct ? table.choices : table.entries;
+        for (auto [at, value] : llvm::reverse(entries))
+          result = t.ite(t.eq(index, at), fromAddress(value, budget, memo), result);
+        memo[a.id()] = result;
+        continue;
+      }
+    }
     // Only split an ite address when at least one branch can fold (to null or a
     // known base); splitting purely symbolic branches would duplicate the
     // exposed-object scan for every leaf.
-    if (budget) {
+    {
       unsigned probe = budget;
       llvm::DenseSet<const void *> seen;
       Term c, left, right;
-      if (hasFoldableAddress(a, probe, seen) && t.sumChoice(a, c, left, right)) {
+      // A chain with a direct-base (or null) arm at each step needs only
+      // linear work. Keep splitting it after the speculative budget runs out;
+      // each leaf still has to pass the exact containment check above.
+      auto direct = [&](Term arm) {
+        const APInt *v = t.constant(arm);
+        return (v && v->isZero()) || bool(directBase(arm));
+      };
+      bool speculative = budget && hasFoldableAddress(a, probe, seen);
+      if (t.sumChoice(a, c, left, right) &&
+          (speculative || direct(left) || direct(right))) {
         if (int pick = addressSide(c); pick >= 0) {
           Term chosen = pick ? left : right;
           work.push_back({a, {}, chosen, {}, true, true});
@@ -680,7 +750,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
             work.push_back({chosen, {}, {}, {}, false, false});
           continue;
         }
-        --budget;
+        if (budget)
+          --budget;
         work.push_back({a, c, left, right, true, false});
         if (!memo.contains(right.id()))
           work.push_back({right, {}, {}, {}, false, false});
@@ -763,6 +834,8 @@ State Memory::initial() {
   if (trackInit)
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
+  st.freedCapacity = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ptrBits + 1));
+  st.heapLive = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ObjBits));
   return st;
 }
 
@@ -1062,23 +1135,28 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
   return roots;
 }
 
+Term Memory::deadAt(const State &st, uint64_t id) {
+  return id > st.deadThrough ? t.boolean(false)
+                             : t.select(st.dead, t.bv(id, ObjBits));
+}
+
 Term Memory::freed(const State &st, Term p) {
   Term obj = object(p);
-  // For each heap candidate, the object is freed if the pointer's object
-  // matches that candidate and the dead array at the pointer's object ID
-  // is true. Using the pointer's object ID (rather than a constant) lets
-  // select fold through the store created by free when the pointer is
-  // concrete; when symbolic the term stays symbolic, which is correct.
+  // A lifetime store only affects the candidates of its pointer. IDs above
+  // their upper bound are untouched, even through nullable pointers and joins.
+  // Keep the original array read for candidates an earlier store may hit.
   Term anyHeap = t.boolean(false);
   for (uint64_t o : candidates(p)) {
     if (o == 0 || o >= objects.size())
       continue;
-    if (objects[o].kind != Kind::Heap)
+    if (objects[o].kind != Kind::Heap || o > st.deadThrough)
       continue;
     anyHeap = t.lor(anyHeap, t.eq(obj, t.bv(o, ObjBits)));
   }
   // anyHeap is false for null pointers and non-heap objects, which are
-  // never freed, so the result folds to false without consulting dead.
+  // never freed; neither they nor untouched IDs need an array read.
+  if (t.isFalse(anyHeap))
+    return anyHeap;
   return t.land(anyHeap, t.select(st.dead, obj));
 }
 
@@ -1086,7 +1164,7 @@ Term Memory::leaked(const State &st) {
   Term any = t.boolean(false);
   for (uint64_t o = 1; o < objects.size(); ++o)
     if (objects[o].kind == Kind::Heap)
-      any = t.lor(any, t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits)))));
+      any = t.lor(any, t.land(objects[o].exists, t.lnot(deadAt(st, o))));
   return any;
 }
 
@@ -1163,7 +1241,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     return t.assuming(p, {}, 256, truth);
   };
   auto live = [&](uint64_t o) {
-    return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
+    return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
   };
   // Where something off the heap (a static object, a local when stack is
   // active, a root) points to each heap object, and which heap objects may.
@@ -1317,16 +1395,47 @@ Term Memory::untracked(const LeakGraph &graph) {
 Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
   Term obj = object(p), any = t.boolean(false);
   for (uint64_t o : candidates(p)) {
-    if (o == 0 || o >= objects.size() || objects[o].kind != Kind::Stack)
+    if (o == 0 || o >= objects.size() || objects[o].kind != Kind::Stack ||
+        o > st.deadThrough)
       continue;
     any = t.lor(any, t.eq(obj, t.bv(o, ObjBits)));
     locals.push_back(o);
   }
+  if (t.isFalse(any))
+    return any;
   return t.land(any, t.select(st.dead, obj));
 }
 
 void Memory::setLive(State &st, Term p, bool live) {
-  st.dead = t.store(st.dead, object(p), t.boolean(!live));
+  Term obj = object(p);
+  uint64_t through = st.deadThrough;
+  for (uint64_t id : candidates(p)) {
+    // Provenance markers neither raise the bound nor name heap objects.
+    if (id >= objects.size())
+      continue;
+    through = std::max(through, id);
+    if (!reuseFreed || objects[id].kind != Kind::Heap)
+      continue;
+    Term chosen = t.eq(obj, t.bv(id, ObjBits));
+    if (t.isFalse(chosen))
+      continue;
+    ensureLayout(id);
+    Term base = objects[id].base;
+    Term count = t.select(st.heapLive, base);
+    Term transition = t.land(chosen, t.land(objects[id].exists,
+        t.eq(deadAt(st, id), t.boolean(live))));
+    Term updated = live ? t.add(count, t.bv(1, ObjBits))
+                        : t.sub(count, t.bv(1, ObjBits));
+    st.heapLive = t.store(st.heapLive, base, t.ite(transition, updated, count));
+    if (live)
+      continue;
+    Term old = t.select(st.freedCapacity, base);
+    Term capacity = t.add(t.zext(objects[id].size, 1), t.bv(1, ptrBits + 1));
+    st.freedCapacity = t.store(st.freedCapacity, base,
+        t.ite(t.land(chosen, t.ugt(capacity, old)), capacity, old));
+  }
+  st.deadThrough = through;
+  st.dead = t.store(st.dead, obj, t.boolean(!live));
 }
 
 void Memory::free(State &st, Term p) {
@@ -1334,7 +1443,7 @@ void Memory::free(State &st, Term p) {
   Term obj = object(p);
   if (const APInt *id = t.constant(obj); id && id->isZero())
     return;
-  st.dead = t.store(st.dead, obj, t.boolean(true));
+  setLive(st, p, false);
 }
 
 void Memory::markInitialisedObject(State &st, uint64_t o) {
@@ -2403,6 +2512,9 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
             mergeSeparate(c, a0, b0)};
     mergeInit(c, a0, b0, r);
     r.dead = t.ite(c, a0.dead, b0.dead);
+    r.freedCapacity = t.ite(c, a0.freedCapacity, b0.freedCapacity);
+    r.heapLive = t.ite(c, a0.heapLive, b0.heapLive);
+    r.deadThrough = std::max(a0.deadThrough, b0.deadThrough);
     return r;
   }
   // Arithmetic-bearing byte choices normally go to the arrays on both
@@ -2459,6 +2571,9 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
           mergeSeparate(c, a, b)};
   mergeInit(c, a, b, r);
   r.dead = t.ite(c, a.dead, b.dead);
+  r.freedCapacity = t.ite(c, a.freedCapacity, b.freedCapacity);
+  r.heapLive = t.ite(c, a.heapLive, b.heapLive);
+  r.deadThrough = std::max(a.deadThrough, b.deadThrough);
   trimKnown(r);
   return r;
 }
@@ -2483,6 +2598,8 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
   for (size_t i = 1; i < arms.size(); ++i) {
     const State &s = *arms[i].second;
     if (s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
+        s.deadThrough != base.deadThrough ||
+        s.freedCapacity != base.freedCapacity || s.heapLive != base.heapLive ||
         !s.separate.same(base.separate))
       return fallbackPairwise();
   }
@@ -2705,8 +2822,103 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
   storeBytes(st, p, v, t.bv(IntProvenance, ObjBits));
 }
 
+Memory::TableBytes Memory::tableBytes(Term root) {
+  struct Store {
+    Key key;
+    Term value;
+  };
+  SmallVector<Store, 16> stores;
+  Term array = root;
+  TableBytes result;
+  while (true) {
+    if (auto it = tableByteCache.find(array.id()); it != tableByteCache.end()) {
+      result = it->second;
+      break;
+    }
+    Term below, at, value;
+    if (!t.stored(array, below, at, value)) {
+      result.fill = t.filledWith(array);
+      break;
+    }
+    std::optional<Key> k;
+    if (at.width() == ptrBits) {
+      if (const APInt *off = t.constant(at))
+        k = Key{0, off->getZExtValue()};
+    } else {
+      k = key(at);
+    }
+    if (!k)
+      break;
+    stores.push_back({*k, value});
+    array = below;
+  }
+  // Replay oldest first so the newest store wins. A symbolic store is a
+  // barrier, not a reason to discard the constant stores above it.
+  for (const Store &store : llvm::reverse(stores))
+    result.bytes.set(store.key, {store.value, {}});
+  result.array = root;
+  tableByteCache.try_emplace(root.id(), result);
+  return result;
+}
+
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
+  // Distribute only choices of slots in fixed objects. Other leaves can be
+  // pointers reconstructed from a previous load: distributing those again
+  // expands the address-decoding choices on every traversal of a list.
+  // Preflight the shared DAG before loading anything, leaving such loads
+  // to the byte-array join below. Fixed-object slots retain stored provenance
+  // even after their known bytes have been flushed.
+  Term c, x, y;
+  if (ty->isPointerTy() && t.choice(p, c, x, y)) {
+    SmallPtrSet<const void *, 32> seen;
+    SmallVector<Term, 16> pending{p};
+    bool concrete = true;
+    while (!pending.empty()) {
+      Term at = pending.pop_back_val();
+      if (!seen.insert(at.id()).second)
+        continue;
+      if (t.choice(at, c, x, y)) {
+        int pick = side(c);
+        if (pick != 0)
+          pending.push_back(x);
+        if (pick != 1)
+          pending.push_back(y);
+      } else if (!t.constant(object(at))) {
+        concrete = false;
+        break;
+      }
+    }
+    if (concrete) {
+      DenseMap<const void *, Term> memo;
+      SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
+      while (!work.empty()) {
+        auto [at, ready] = work.pop_back_val();
+        if (memo.contains(at.id()))
+          continue;
+        if (!t.choice(at, c, x, y)) {
+          memo[at.id()] = load(st, at, ty);
+        } else {
+          // Match readByte: a condition entailed by this load's context
+          // selects its arm before reading memory. Rejoining the other
+          // arm would retain unreachable byte/provenance decoding cones.
+          int pick = side(c);
+          if (!ready) {
+            work.push_back({at, true});
+            if (pick != 1)
+              work.push_back({y, false});
+            if (pick != 0)
+              work.push_back({x, false});
+          } else {
+            memo[at.id()] = pick == 1 ? memo.lookup(x.id())
+                           : pick == 0 ? memo.lookup(y.id())
+                                       : t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+          }
+        }
+      }
+      return memo.lookup(p.id());
+    }
+  }
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
     Term v = load(st, p, IntegerType::get(ty->getContext(), storeBits(dl, ty)));
     return t.extract(v, vt->getNumElements() - 1, 0);
@@ -2794,6 +3006,46 @@ Term Memory::load(State &st, Term p, Type *ty) {
     unsigned width = ty->getPrimitiveSizeInBits();
     return width < bits.width() ? t.extract(bits, width - 1, 0) : bits;
   };
+  // Read a finite choice of fully known constant pointers before prepare()
+  // flushes their bytes. Joining whole values preserves the pointer guards;
+  // dispatching each byte over separate object arrays loses that sharing.
+  Term choiceCond, choiceLeft, choiceRight;
+  if (!ty->isPointerTy() && t.choice(p, choiceCond, choiceLeft, choiceRight)) {
+    auto readKnownChoice = [&]() -> Term {
+      SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
+      llvm::DenseMap<const void *, Term> values;
+      while (!work.empty()) {
+        auto [at, ready] = work.pop_back_val();
+        if (values.contains(at.id()))
+          continue;
+        Term c, x, y;
+        if (t.choice(at, c, x, y)) {
+          if (ready)
+            values[at.id()] = t.ite(c, values.lookup(x.id()), values.lookup(y.id()));
+          else {
+            work.push_back({at, true});
+            work.push_back({y, false});
+            work.push_back({x, false});
+          }
+          continue;
+        }
+        auto k = key(at);
+        if (!k || nonPowerFields(at) || fieldPointer(at, n) != at)
+          return {};
+        Term bits;
+        for (unsigned i = 0; i < n; ++i) {
+          const State::Cell *cell = st.known.find({k->first, (k->second + i) & mask});
+          if (!cell)
+            return {};
+          bits = i ? t.concat(cell->data, bits) : cell->data;
+        }
+        values[at.id()] = bits;
+      }
+      return values.lookup(p.id());
+    };
+    if (Term bits = readKnownChoice())
+      return finishLoad({}, bits);
+  }
   // Fold loads from a known object whose symbolic offset is bounded to a
   // finite domain of known bytes (before prepare() flushes st.known): when all
   // candidates hold the same value (e.g. a pointer table pointing to one
@@ -2840,12 +3092,16 @@ Term Memory::load(State &st, Term p, Type *ty) {
                 allKnown = false;
                 break;
               }
+              if (needChoices && !t.constant(first->prov)) {
+                allKnown = false;
+                break;
+              }
               cur.clear();
               cur.push_back(first->data);
               bool bytesMatch = i > 0 && !needChoices && first->data == bytes0[0];
               for (unsigned b = 1; b < n; ++b) {
                 const State::Cell *c = st.known.find({objId, (pos + b) & mask});
-                if (!c) {
+                if (!c || (needChoices && c->prov != first->prov)) {
                   allKnown = false;
                   break;
                 }
@@ -2904,6 +3160,71 @@ Term Memory::load(State &st, Term p, Type *ty) {
                 return res;
               }
             }
+          }
+        }
+      }
+    }
+  }
+  // Recover a pointer table after its bytes moved to arrays. Collect only
+  // explicit constant-index stores, newest first; unexplained arrays and
+  // symbolic stores are barriers. A complete bounded domain is required,
+  // including every data byte and one constant provenance shared by all
+  // bytes of each entry. Mixed representations keep the original load.
+  // The domain cannot exceed the byte stores collected, so no size cutoff or
+  // enumeration of a large, sparsely covered offset range is needed.
+  if (ty->isPointerTy() && !key(p) && !nonPowerFields(p)) {
+    const APInt *owner = t.constant(object(p));
+    auto range = t.range(offset(p));
+    if (owner && range && range->hi <= mask - (n - 1)) {
+      uint64_t id = owner->getZExtValue();
+      const State::Cell *own = st.separate.find({id, 0});
+      bool byOffset = own && owned.count(id);
+      // Element arrays do not hold pointer bytes.
+      if (!shifts.lookup(id)) {
+        TableBytes data = tableBytes(own ? own->data : st.data);
+        TableBytes prov = tableBytes(own ? own->prov : st.prov);
+        uint64_t storage = byOffset ? 0 : id;
+        auto value = [&](const TableBytes &array, uint64_t pos) {
+          const Cell *cell = array.bytes.find({storage, pos});
+          return cell ? cell->data : array.fill;
+        };
+        uint64_t stride = range->stride ? range->stride : 1;
+        uint64_t last = (range->hi - range->lo) / stride;
+        // Known bytes overlay the arrays. Count them before enumerating.
+        uint64_t available = data.bytes.objectSize(storage) + st.known.objectSize(id);
+        if (last < available) {
+          SmallVector<std::pair<Term, Term>, 8> entries;
+          bool complete = true;
+          for (uint64_t i = 0; i <= last; ++i) {
+            uint64_t pos = range->lo + i * stride;
+            Term bits, provenance;
+            for (unsigned b = 0; b < n; ++b) {
+              const State::Cell *cell = st.known.find({id, pos + b});
+              Term byte = cell ? cell->data : value(data, pos + b);
+              Term byteProv = cell ? cell->prov : value(prov, pos + b);
+              if (!byte || !byteProv || !t.constant(byteProv) ||
+                  (b && byteProv != provenance)) {
+                complete = false;
+                break;
+              }
+              bits = b ? t.concat(byte, bits) : byte;
+              if (!b)
+                provenance = byteProv;
+            }
+            const APInt *obj = provenance ? t.constant(provenance) : nullptr;
+            if (!complete || !obj || obj->getSExtValue() == IntProvenance ||
+                obj->getSExtValue() == GarbageProvenance) {
+              complete = false;
+              break;
+            }
+            entries.emplace_back(t.eq(offset(p), t.bv(pos, ptrBits)),
+                                 finishLoad({{}, provenance}, bits));
+          }
+          if (complete) {
+            Term result = entries.back().second;
+            for (size_t i = entries.size() - 1; i > 0; --i)
+              result = t.ite(entries[i - 1].first, entries[i - 1].second, result);
+            return result;
           }
         }
       }
@@ -3443,7 +3764,7 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
 }
 
 void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
-                       llvm::ArrayRef<Term> read, bool reach) {
+                       llvm::ArrayRef<Term> read, bool reach, bool independentProvenance) {
   std::vector<Term> ps(written.begin(), written.end());
   ps.insert(ps.end(), read.begin(), read.end());
   // For each pointer, the objects it may point into, and each object
@@ -3498,32 +3819,52 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   }
   // Every object written may then hold a pointer to any of them, where the
   // call holds one, so that a later call reaches them again.
-  Term prov = t.bv(IntProvenance, ObjBits);
-  std::string id = std::to_string(fresh++);
-  // One selector gives the same values as independent Boolean choices:
-  // each held object where available. Zero, unused codes and choices whose
-  // availability guard is false all fall back to integer provenance.
-  // Keeping the guarded ID arms preserves private targets for candidates().
-  if (!held.empty()) {
+  auto provenance = [&] {
+    Term prov = t.bv(IntProvenance, ObjBits);
+    if (held.empty())
+      return prov;
+    std::string id = std::to_string(fresh++);
     unsigned width = std::max(1u, llvm::Log2_64_Ceil(held.size() + 1));
     Term pick = t.symbol("havoc_provenance#" + id, s.mkBVSort(width));
     uint64_t tag = 0;
     for (const auto &[x, where] : held)
       prov = t.ite(t.land(where, t.eq(pick, t.bv(++tag, width))),
                    t.bv(x, ObjBits), prov);
-  }
+    if (!independentProvenance)
+      return prov;
+    // Earlier iterations may have retained different pointers in different
+    // bytes and objects. One shared selector cannot represent their union.
+    Term choices = t.symbol("header_provenance_choices#" + id,
+                            s.mkArraySort(pointerSort(), s.mkBVSort(width)));
+    Term array = t.lambda(s.mkArraySort(pointerSort(), s.mkBVSort(ObjBits)),
+                          "header_provenance#" + id,
+                          [this, prov, pick, choices](Term j) {
+                            return t.substitute(prov, pick, t.select(choices, j));
+                          });
+    // Reachability may conservatively follow every held destination.
+    SmallVector<ProvEdge, 2> edges;
+    for (const auto &[x, where] : held)
+      edges.push_back({t.constArray(pointerSort(),
+                                    t.ite(where, t.bv(x, ObjBits),
+                                          t.bv(IntProvenance, ObjBits))),
+                       std::nullopt, false});
+    provBelow[array.id()] = {array, std::move(edges)};
+    return array;
+  };
+  Term prov = independentProvenance ? Term{} : provenance();
+  auto choice = [&] { return independentProvenance ? provenance() : prov; };
   for (size_t i = 0; i < ps.size(); ++i) {
     if (i < written.size())
-      havocWith(st, ps[i], std::nullopt, prov, false);
+      havocWith(st, ps[i], std::nullopt, choice(), false);
     for (const auto &[x, in] : from[i]) {
       if (objects[x].constant)
         continue;
       if (t.isTrue(in)) {
-        havocObject(st, x, prov);
+        havocObject(st, x, choice());
         continue;
       }
       State a = st;
-      havocObject(a, x, prov);
+      havocObject(a, x, choice());
       st = ite(in, a, st);
     }
   }
@@ -3605,9 +3946,21 @@ void Memory::havocObject(State &st, uint64_t o, Term prov) {
   SMTSortRef index = owned.count(o) ? s.mkBVSort(ptrBits - shift) : pointerSort();
   std::string id = std::to_string(fresh++);
   st.known.eraseObject(o);
+  // Element summaries have no per-byte provenance representation.
+  if (shift && !prov.isBV())
+    throw Unsupported("an arbitrary-header external havoc of an object of elements");
   // An object of elements holds no pointer.
+  Term bytes = shift ? t.bv(IntProvenance, ObjBits)
+                     : prov.isBV() ? t.constArray(index, prov) : prov;
+  if (!shift && !prov.isBV() && owned.count(o)) {
+    bytes = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)),
+                     "header_object_provenance#" + id, [this, prov, o](Term j) {
+                       return t.select(prov, ptr(t.bv(o, ObjBits), j));
+                     });
+    provBelow[bytes.id()] = {bytes, {{prov, std::nullopt, false}}};
+  }
   st.separate.set({o, 0}, {t.symbol("havoc#" + id, s.mkArraySort(index, s.mkBVSort(8 << shift))),
-                           shift ? t.bv(IntProvenance, ObjBits) : t.constArray(index, prov)});
+                           bytes});
 }
 
 llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {

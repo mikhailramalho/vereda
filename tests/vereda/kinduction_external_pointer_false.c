@@ -1,10 +1,9 @@
 // RUN: -m64 --k-induction --max-k-step 16 --property-file %S/properties/unreach-call.prp
 // RUN: -m32 --k-induction --max-k-step 16 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: k-induction with an external call in the loop: __vereda_unknown_target
+// EXPECT-NOT: Inductive step unavailable
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// Writable pointer arguments remain refused by the step; the base must
-// still find the delayed failure after the callback writes the local.
+// The arbitrary header must include writes retained from an earlier call.
 extern void *__VERIFIER_nondet_pointer(void);
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);

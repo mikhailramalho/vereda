@@ -27,14 +27,7 @@ bool inductionExternal(const CallBase &c) {
   if (n == "malloc" || n == "calloc" || n == "realloc" || n == "free" ||
       (n.starts_with("__vereda_") && !n.starts_with("__vereda_unknown_target")))
     return false;
-  return c.onlyReadsMemory() || llvm::all_of(c.args(), [](const Use &arg) {
-    if (!arg->getType()->isPointerTy() || isa<ConstantPointerNull>(arg.get()))
-      return true;
-    // A constant byte string cannot hold a pointer for the call to follow.
-    auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(arg.get()));
-    return g && g->isConstant() && g->hasInitializer() &&
-           isa<ConstantDataSequential>(g->getInitializer());
-  });
+  return true;
 }
 
 namespace {
@@ -548,6 +541,18 @@ struct Writes {
     }
     if (inductionExternal(c)) {
       result.externalEffects |= !c.onlyReadsMemory();
+      if (!c.onlyReadsMemory())
+        for (const Use &arg : c.args()) {
+          if (!arg->getType()->isPointerTy() || isa<ConstantPointerNull>(arg.get()))
+            continue;
+          auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(arg.get()));
+          // Constant byte strings contain no pointer edges to follow.
+          if (g && g->isConstant() && g->hasInitializer() &&
+              isa<ConstantDataSequential>(g->getInitializer()))
+            continue;
+          // Even a readonly argument may contain pointers the call follows.
+          targets.push_back(arg.get());
+        }
       return;
     }
     if (c.onlyReadsMemory()) {
