@@ -287,3 +287,16 @@ uint32_t ntohl(uint32_t x) { return __builtin_bswap32(x); }
 uint16_t ntohs(uint16_t x) { return __builtin_bswap16(x); }
 uint32_t htonl(uint32_t x) { return __builtin_bswap32(x); }
 uint16_t htons(uint16_t x) { return __builtin_bswap16(x); }
+
+// glibc's setlogmask: a zero mask leaves the mask as it is, and each call
+// returns the one before; every priority starts allowed. The walker reads
+// this to skip the format of a bodyless syslog or vsyslog whose priority
+// the mask excludes, as glibc returns before reading it.
+volatile int __vereda_log_mask = 0xff;
+
+int setlogmask(int mask) {
+  int old = __vereda_log_mask;
+  if (mask)
+    __vereda_log_mask = mask;
+  return old;
+}

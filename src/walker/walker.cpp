@@ -4108,9 +4108,11 @@ private:
     // them: the models of puts, fputs and perror read only the first byte, to
     // cost no unwinding, and the other calls are bodyless or their models
     // ignore the string. A declaration may have debug info, a model has none.
-    if (callee->isDeclaration() || !callee->getSubprogram())
+    if (callee->isDeclaration() || !callee->getSubprogram()) {
+      Term read = t.land(guard, logged(c, st));
       for (unsigned i : ir::stringOperands(c))
-        stringRead(c, guard, c.getArgOperand(i), st);
+        stringRead(c, read, c.getArgOperand(i), st);
+    }
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -4593,6 +4595,22 @@ private:
     return guard;
   }
 
+  // Whether glibc's syslog or vsyslog, bodyless at c, gets past its check of
+  // the priority against the mask setlogmask set (models/libc.c), which it
+  // makes before reading the format: LOG_MASK(LOG_PRI(pri)) & mask. Without
+  // a call to setlogmask every priority is allowed; other calls are true.
+  Term logged(const CallBase &c, memory::State &st) {
+    const Function *f = ir::calledFunction(c);
+    const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_log_mask");
+    if (!g || !f || !f->isDeclaration() ||
+        !is_contained<StringRef>({"syslog", "vsyslog"}, f->getName()) || !c.arg_size() ||
+        !c.getArgOperand(0)->getType()->isIntegerTy(32))
+      return t.boolean(true);
+    Term mask = mem.load(st, mem.global(g), g->getValueType());
+    Term pri = t.bvand(enc.value(c.getArgOperand(0)), t.bv(7, 32));
+    return t.eq(t.extract(t.lshr(mask, pri), 0, 0), t.bv(1, 1));
+  }
+
   // The same locale state serves bodyless and buffered output models.
   Term cLocale(const Module &m, memory::State &st, StringRef category = "__vereda_c_ctype") {
     Term known = t.boolean(!localeUnknown);
@@ -4768,7 +4786,7 @@ private:
                 callee->getCallingConv() == CallingConv::C && c.getCallingConv() == CallingConv::C &&
                 c.getFunctionType() == callee->getFunctionType() &&
                 callee->getReturnType()->isIntegerTy(32) && tlii.getLibFunc(*callee, lib);
-    Term reached = t.boolean(true);
+    Term reached = logged(c, input);
     SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
     std::optional<uint64_t> upper = 0;
