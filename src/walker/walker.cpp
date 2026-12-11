@@ -927,9 +927,9 @@ private:
     return isCopy || name.starts_with("llvm.memset") || name == "memset";
   }
 
-  // A difference may be observed as an integer, but must never reconstruct
-  // an address. Follow SSA integer computations; memory and unknown calls are
-  // deliberately excluded because they could hide a later inttoptr.
+  // A same-object difference may be observed as an integer, but must never
+  // reconstruct an address. Follow SSA integer computations; memory and
+  // unknown calls are excluded because they could hide a later inttoptr.
   static bool integerOnly(const Value *root) {
     SmallVector<const Value *, 8> work{root};
     SmallPtrSet<const Value *, 16> seen;
@@ -983,6 +983,54 @@ private:
     return true;
   }
 
+  // Resolve one object through pointer joins and defined pointer returns. A
+  // callee's formal is mapped at this call site; different formals are never
+  // assumed to alias. Recursive returns and returned local objects fail closed.
+  static const Value *differenceObject(const Value *v,
+                                      SmallPtrSetImpl<const Function *> &active) {
+    SmallVector<const Value *, 4> roots;
+    getUnderlyingObjects(v, roots, nullptr, 0);
+    const Value *object = nullptr;
+    for (const Value *root : roots) {
+      if (auto *call = dyn_cast<CallBase>(root)) {
+        const Function *f = ir::calledFunction(*call);
+        if (!f || f->isDeclaration() || !active.insert(f).second)
+          return nullptr;
+        const Value *returned = nullptr;
+        bool valid = true;
+        for (const BasicBlock &bb : *f) {
+          auto *ret = dyn_cast<ReturnInst>(bb.getTerminator());
+          if (!ret)
+            continue;
+          const Value *base = differenceObject(ret->getReturnValue(), active);
+          if (!base || (returned && returned != base)) {
+            valid = false;
+            break;
+          }
+          returned = base;
+        }
+        if (!valid || !returned)
+          return nullptr;
+        if (auto *arg = dyn_cast<Argument>(returned)) {
+          if (arg->getParent() != f || arg->getArgNo() >= call->arg_size() ||
+              call->paramHasAttr(arg->getArgNo(), Attribute::ByVal) ||
+              call->paramHasAttr(arg->getArgNo(), Attribute::InAlloca))
+            return nullptr;
+          root = differenceObject(call->getArgOperand(arg->getArgNo()), active);
+        } else if (isa<GlobalValue>(returned)) {
+          root = returned;
+        } else {
+          return nullptr;
+        }
+        active.erase(f);
+      }
+      if (!root || (object && object != root))
+        return nullptr;
+      object = root;
+    }
+    return object;
+  }
+
   static bool integerDifference(const User *u) {
     auto *cast = dyn_cast<PtrToIntInst>(u);
     if (!cast)
@@ -991,7 +1039,18 @@ private:
       auto *sub = dyn_cast<BinaryOperator>(use);
       if (!sub || sub->getOpcode() != Instruction::Sub ||
           !isa<PtrToIntInst>(sub->getOperand(0)) ||
-          !isa<PtrToIntInst>(sub->getOperand(1)) || !integerOnly(sub))
+          !isa<PtrToIntInst>(sub->getOperand(1)) ||
+          !integerOnly(sub))
+        return false;
+      SmallPtrSet<const Function *, 8> active;
+      const Value *left = differenceObject(
+          llvm::cast<PtrToIntInst>(sub->getOperand(0))->getPointerOperand(), active);
+      const Value *right = differenceObject(
+          llvm::cast<PtrToIntInst>(sub->getOperand(1))->getPointerOperand(), active);
+      // An integer difference between objects reveals their relative addresses,
+      // even when only an assume or branch observes it. Either address can then
+      // be rebuilt from the other and an independently constrained integer.
+      if (!left || left != right)
         return false;
     }
     return true;
