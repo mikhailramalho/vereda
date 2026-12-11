@@ -2742,6 +2742,62 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
 
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
+  // Distribute only choices of slots in fixed objects. Other leaves can be
+  // pointers reconstructed from a previous load: distributing those again
+  // expands the address-decoding choices on every traversal of a list.
+  // Preflight the shared DAG before loading anything, leaving such loads
+  // to the byte-array join below. Fixed-object slots retain stored provenance
+  // even after their known bytes have been flushed.
+  Term c, x, y;
+  if (ty->isPointerTy() && t.choice(p, c, x, y)) {
+    SmallPtrSet<const void *, 32> seen;
+    SmallVector<Term, 16> pending{p};
+    bool concrete = true;
+    while (!pending.empty()) {
+      Term at = pending.pop_back_val();
+      if (!seen.insert(at.id()).second)
+        continue;
+      if (t.choice(at, c, x, y)) {
+        int pick = side(c);
+        if (pick != 0)
+          pending.push_back(x);
+        if (pick != 1)
+          pending.push_back(y);
+      } else if (!t.constant(object(at))) {
+        concrete = false;
+        break;
+      }
+    }
+    if (concrete) {
+      DenseMap<const void *, Term> memo;
+      SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
+      while (!work.empty()) {
+        auto [at, ready] = work.pop_back_val();
+        if (memo.contains(at.id()))
+          continue;
+        if (!t.choice(at, c, x, y)) {
+          memo[at.id()] = load(st, at, ty);
+        } else {
+          // Match readByte: a condition entailed by this load's context
+          // selects its arm before reading memory. Rejoining the other
+          // arm would retain unreachable byte/provenance decoding cones.
+          int pick = side(c);
+          if (!ready) {
+            work.push_back({at, true});
+            if (pick != 1)
+              work.push_back({y, false});
+            if (pick != 0)
+              work.push_back({x, false});
+          } else {
+            memo[at.id()] = pick == 1 ? memo.lookup(x.id())
+                           : pick == 0 ? memo.lookup(y.id())
+                                       : t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+          }
+        }
+      }
+      return memo.lookup(p.id());
+    }
+  }
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
     Term v = load(st, p, IntegerType::get(ty->getContext(), storeBits(dl, ty)));
     return t.extract(v, vt->getNumElements() - 1, 0);
