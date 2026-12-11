@@ -47,14 +47,12 @@ assembly-transfer diagnostic and excludes SUCCESSFUL. Each compiles and
 aborts natively with address and undefined-behavior sanitizers. For the
 external-global cases the native build links the adjacent ops.c; verification
 intentionally leaves the declaration external, since that is the condition
-under test. All thirteen give SUCCESSFUL with both the original PR code and the supplied
-main comparison binary.
+under test. All thirteen give SUCCESSFUL with both the original PR code and main.
 
 A positive regression combines rdtsc, an exception table with unused fixup
 code and an alternative replacement section; it exits normally natively
-and must stay SUCCESSFUL. Leak detection is disabled for this native run
-because the sandbox cannot provide LeakSanitizer with its required process
-inspection; address and undefined-behavior instrumentation remain enabled.
+and must stay SUCCESSFUL. The native runs use ASan and UBSan without leak
+detection.
 
 The existing termination callback test keeps its expectation: termination
 reports the IR refusal marker as inline assembly, rather than the ordinary
@@ -66,4 +64,4 @@ suite finish with zero failures: 2,137 tests per half, with two and three
 skipped respectively. The existing paravirt, external get-user call, per-CPU
 and termination callback verdicts are preserved.
 
-Follow-up issues: none newly identified; broader assembly interpretation and benchmark sweeps remain outside this change.
+Follow-up issues: none.
