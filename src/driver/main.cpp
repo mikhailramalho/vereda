@@ -319,9 +319,19 @@ static bool violationWitnesses() {
   return property == Property::All || property == Property::UnreachCall;
 }
 
+// Set by a walk that left a check it could not make exactly
+// (walker::Options::incomplete): no violation then is UNKNOWN.
+static std::string incomplete;
+
 // TRUE under an SV-COMP property gets a correctness witness. Without
 // unwinding assertions the answer holds only up to the bound, so it gets none.
-static void successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants = {}) {
+// The exit code: 0, or 2 after an incomplete walk.
+static int successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants = {}) {
+  if (!incomplete.empty()) {
+    outs() << "\nVERIFICATION UNKNOWN: incomplete: " << incomplete << "\n";
+    svcomp("UNKNOWN");
+    return 2;
+  }
   if (witnessInfo && specification() && !noUnwindingAssertions) {
     outs().flush(); // the file may be standard output too
     std::error_code ec;
@@ -335,6 +345,7 @@ static void successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
   outs() << "\n";
   svcomp("TRUE");
+  return 0;
 }
 
 // Started before main, so the total covers the whole run.
@@ -867,6 +878,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       walkOpts.finishedLoops = &state->finishedLoops;
     if (kInduction && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
+    walkOpts.incomplete = &incomplete;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
@@ -1175,8 +1187,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   }
   if (kInduction)
     info() << "Proved by base case (complete unwinding) at bound " << bound << "\n";
-  successful();
-  return finish(0);
+  return finish(successful());
 }
 
 // Under no-overflow the walker checks only clang's sanitizer traps and
@@ -1719,8 +1730,7 @@ static int run(int argc, char **argv) {
           }
         }
       }
-      successful(invariants);
-      return finish(0);
+      return finish(successful(invariants));
     }
   }
   if (dumpSMTOnly) {

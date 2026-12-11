@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace llvm { class DominatorTree; class LoopInfo; }
@@ -125,6 +126,11 @@ struct Options {
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;
   // Reached loop cuts with no remaining body arrival. Retained with the base prefix.
   std::set<const llvm::BasicBlock *> *finishedLoops = nullptr;
+  // Why the walk left a check it could not make exactly (a string read past
+  // the bytes it searches, or through a choice of too many objects), the
+  // first time: a run that finds no violation then ends UNKNOWN. Without
+  // it, such a walk throws Unsupported.
+  std::string *incomplete = nullptr;
 };
 
 // Headers of reachable outer loops, in a stable order. The induction walk audits shape

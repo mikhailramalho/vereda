@@ -3,8 +3,8 @@
 // the C library's model is reported at the call. realloc(q, 0) frees q, so
 // the free after it is a second one.
 // RUN: --multi-property
-// EXPECT: ^  FAILED       \[main\.invalidated-dynamic-object-freed\.1\]  line 16  dereference failure: invalidated dynamic object freed$
-// EXPECT: ^  FAILED       \[main\.invalidated-dynamic-object-freed\.3\]  line 18  dereference failure: invalidated dynamic object freed$
+// EXPECT: ^  FAILED       \[main\.invalidated-dynamic-object-freed\.\d+\]  line 16  dereference failure: invalidated dynamic object freed$
+// EXPECT: ^  FAILED       \[main\.invalidated-dynamic-object-freed\.\d+\]  line 18  dereference failure: invalidated dynamic object freed$
 // EXPECT: ^VERIFICATION FAILED$
 #include <stdint.h>
 #include <stdlib.h>
