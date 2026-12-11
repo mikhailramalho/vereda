@@ -19,6 +19,4 @@ int main(void)
 // RUN: --multi-property
 // EXPECT: ^  FAILED .* dereference failure: array bounds violated$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^  FAILED .* dereference failure: array bounds violated$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// MODE: CORE
