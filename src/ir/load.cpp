@@ -1097,6 +1097,9 @@ static void trapSanitizers(const CallBase &trap, BasicBlock *pred,
                            std::set<std::string> &names) {
   auto *code = cast<ConstantInt>(trap.getArgOperand(0));
   switch (code->getZExtValue()) {
+  case 24: // VLABoundNotPositive
+    names.insert("vla-bound");
+    break;
   case 20: // ShiftOutOfBounds
     names.insert("shift");
     break;
