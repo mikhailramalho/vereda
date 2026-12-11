@@ -71,6 +71,3 @@ int main(){
 // Imported from ESBMC regression/esbmc/github_1293
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --multi-property
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

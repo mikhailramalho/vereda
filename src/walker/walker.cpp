@@ -70,9 +70,13 @@ struct FunctionInfo {
     }
     // ESBMC numbers a function's loops in the order of their back edges: an
     // inner loop before the loop around it, siblings in program order.
+    // A loop inlined from a callee is numbered among the callee's.
     SmallVector<Loop *, 4> preorder = li.getLoopsInReverseSiblingPreorder();
-    for (Loop *l : reverse(preorder))
-      loopNumber[l] = loopNumber.size();
+    DenseMap<const DILocation *, unsigned> loops;
+    for (Loop *l : reverse(preorder)) {
+      DebugLoc at = l->getStartLoc();
+      loopNumber[l] = loops[at ? at->getInlinedAt() : nullptr]++;
+    }
   }
 
   DominatorTree dt;
@@ -1999,8 +2003,10 @@ private:
         SmallVector<const Value *, 2> strings;
         if (analysis::printfWrites(*c, targets) || analysis::scanfWrites(*c, targets, strings))
           continue;
+        if (analysis::inductionExternal(*c))
+          continue;
         if (inside)
-          throw Unsupported("k-induction with an external call in the loop");
+          throw Unsupported("k-induction with an external call in the loop: " + n.str());
         continue;
       }
       inductionCalls(*callee, active, done, depth);
@@ -2358,7 +2364,8 @@ private:
       }
     }
     unsigned number = fi.loopNumber.lookup(l);
-    auto set = opts.loopBounds.find({header->getParent()->getName().str(), number});
+    auto set = opts.loopBounds.find(
+        {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
                       : set != opts.loopBounds.end() ? set->second
                                                      : opts.unwind;
@@ -2572,7 +2579,8 @@ private:
             pragma = 0;
         }
         auto set = opts.loopBounds.find(
-            {header->getParent()->getName().str(), fi.loopNumber.lookup(sub)});
+            {ir::functionAt(sub->getStartLoc(), header->getParent()->getName()).str(),
+             fi.loopNumber.lookup(sub)});
         unsigned limit = pragma                         ? *pragma
                          : set != opts.loopBounds.end() ? set->second
                                                         : opts.unwind;
@@ -2908,17 +2916,21 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
+    if (writes.externalEffects && writes.mayStoreProvenance)
+      throw Unsupported("a loop transition storing possible pointer provenance with an external call");
     // The known-object havoc retains initialised-byte flags. Do not admit
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    // External havoc initializes bytes. Conditional formatted I/O may leave
-    // them uninitialized, so it cannot supply the pre-state's init flags.
-    if ((writes.printfEffects || writes.scanfEffects) && opts.uninitCheck)
+    // External havoc initializes bytes. Conditional calls may leave them
+    // uninitialized, so it cannot supply the pre-state's init flags.
+    if ((writes.printfEffects || writes.scanfEffects || writes.externalEffects) && opts.uninitCheck)
       throw Unsupported(writes.scanfEffects ? "a loop transition with scanf under --ub-uninit-check"
-                                           : "a loop transition with printf under --ub-uninit-check");
-    bool extended = writes.printfEffects || writes.scanfEffects || writes.usesMappedRoots ||
-                    !writes.pointerRoots.empty();
+                        : writes.printfEffects
+                            ? "a loop transition with printf under --ub-uninit-check"
+                            : "a loop transition with an external call under --ub-uninit-check");
+    bool extended = writes.printfEffects || writes.scanfEffects || writes.externalEffects ||
+                    writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -3172,7 +3184,7 @@ private:
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
     }
-    if (writes.printfEffects || writes.scanfEffects) {
+    if (writes.printfEffects || writes.scanfEffects || writes.externalEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's
       // closure includes the pointers it can retain across later iterations,
       // just as in the actual bodyless-call summary. No stdout object is
@@ -3183,6 +3195,10 @@ private:
       mem.havocCall(after, external, {}, true);
       if (errnoObject)
         mem.havoc(after, enc.value(errnoObject));
+      // An earlier generic call can have changed the locale before the
+      // arbitrary header too, not just when this iteration reaches it.
+      if (writes.externalEffects)
+        localeUnknown = true;
     }
     // Check the actual memory effect too: field storage can make distinct
     // object IDs share a containing object. Equality of the complete loaded
@@ -4970,7 +4986,8 @@ private:
   // through the end of the object, an unknown conversion
   // the whole object, and the result r says how many were assigned: the
   // first r, or none for EOF. Each write is checked as a store of its size,
-  // of a byte for a string of no width or an unknown conversion. A %n is
+  // of a byte for a string of no width or an unknown conversion; such a
+  // string from a stream is checked to fit too, as some input will not. A %n is
   // written only when the conversions before it were, if any.
   Term scan(CallBase &c, StringRef f, StringRef name, const std::string &tag,
                   Term guard, memory::State &st) {
@@ -4979,6 +4996,8 @@ private:
     enc.bind(&c, r);
     const DataLayout &dl = c.getDataLayout();
     unsigned bits = r.width(), ptr = dl.getPointerSize(), assigned = 0;
+    bool unlimited = opts.unlimitedScanfCheck && !name.ends_with("sscanf") &&
+                     !name.ends_with("swscanf");
     for (const Conversion &cv : conversions(f)) {
       if (arg == c.arg_size())
         break;
@@ -5032,6 +5051,16 @@ private:
       // A string of no width, or an unknown conversion, writes at least a
       // byte, the string's null.
       storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
+      if (!n && (cv.conv == 's' || cv.conv == '[') && unlimited) {
+        // From a stream it takes as many characters as the input has, so
+        // some input overflows any object, as ESBMC's unlimited scanf
+        // check reports; sscanf's source bounds its count.
+        unsigned w = mem.pointerBits();
+        Term count = enc.fresh(IntegerType::get(c.getContext(), w), tag + "_length");
+        lengthCheck(c, t.land(guard, done), t.mul(t.add(count, t.bv(1, w)), t.bv(wide, w)), {p},
+                    "dereference failure: array bounds violated by scanf length",
+                    checks::Property::ArrayBounds);
+      }
       if (!n && (cv.conv == 's' || cv.conv == '['))
         n = single(t.sub(mem.size(mem.object(p)), mem.offset(p)), guard, true);
       if (t.isFalse(guard))
@@ -5786,9 +5815,13 @@ private:
                     ir::declaredVariable(a) ? ir::declaredVariable(a)->getType() : nullptr);
     if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
       mem.setScalar(p);
-    if (const DILocalVariable *var = ir::declaredVariable(a))
-      nameObject(p, {var->getName().str(), var->getType(), a.getFunction()->getName().str(),
-                     false});
+    if (const DILocalVariable *var = ir::declaredVariable(a)) {
+      // An inlined callee's variable is named in that callee, as its steps are.
+      const DISubprogram *sp = var->getScope()->getSubprogram();
+      StringRef fn = sp == a.getFunction()->getSubprogram() ? a.getFunction()->getName()
+                                                            : ir::subprogramName(sp);
+      nameObject(p, {var->getName().str(), var->getType(), fn.str(), false});
+    }
     ownObject(st, &a, p, a.getDataLayout());
     if (opts.uninitCheck)
       mem.markUninitialised(st, p);

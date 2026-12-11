@@ -71,10 +71,25 @@ inline const std::string &fileName(const llvm::DIFile *file, const llvm::DILocal
   return storage[it->second];
 }
 
+// A subprogram's name as its function's: the linkage name when it has one.
+inline llvm::StringRef subprogramName(const llvm::DISubprogram *sp) {
+  return sp->getLinkageName().empty() ? sp->getName() : sp->getLinkageName();
+}
+
+// The function code at loc belongs to: for code inlined into function, the
+// callee its scope is in, so that ids, traces and witnesses name the same
+// function whether or not a call was inlined.
+inline llvm::StringRef functionAt(const llvm::DILocation *loc, llvm::StringRef function) {
+  if (!loc || !loc->getInlinedAt())
+    return function;
+  return subprogramName(loc->getScope()->getSubprogram());
+}
+
 inline SourceLoc location(const llvm::DebugLoc &loc, llvm::StringRef function) {
   if (!loc)
     return {"<unknown>", 0, 0, function.str()};
-  return {fileName(loc->getFile(), loc->getScope()), loc.getLine(), loc.getCol(), function.str()};
+  return {fileName(loc->getFile(), loc->getScope()), loc.getLine(), loc.getCol(),
+          functionAt(loc, function).str()};
 }
 
 inline SourceLoc location(const llvm::Instruction &inst) {
@@ -163,7 +178,7 @@ inline std::optional<DbgAssign> dbgAssign(const llvm::DbgRecord &rec) {
   }
   // mem2reg leaves many records at line 0; the declaration is the next best place.
   const llvm::DILocalVariable *var = dvr->getVariable();
-  llvm::StringRef function = dvr->getFunction()->getName();
+  llvm::StringRef function = functionAt(dvr->getDebugLoc(), dvr->getFunction()->getName());
   SourceLoc loc = dvr->getDebugLoc() && dvr->getDebugLoc().getLine() != 0
                       ? location(dvr->getDebugLoc(), function)
                       : SourceLoc{fileName(var->getFile(), var->getScope()), var->getLine(), 0,

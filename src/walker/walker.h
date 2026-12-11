@@ -102,6 +102,9 @@ struct Options {
   // Add leak checking to Property::All; properties otherwise select their checks.
   bool memoryLeakCheck = false;
   bool noReachableMemoryLeak = false;
+  // Report a scanf or fscanf string of no width, which some input makes
+  // overflow, unless --unlimited-scanf-check=false.
+  bool unlimitedScanfCheck = true;
   // Prove the step from an arbitrary header: assume k iterations, check one.
   unsigned induction = 0;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.

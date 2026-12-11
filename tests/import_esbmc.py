@@ -100,7 +100,9 @@ RENAMED = {
     "--i386-macos": ["-m32"],
     "--no-pointer-check": ["--ub-pointer-check=false"],
     "--no-pointer-relation-check": ["--ub-pointer-relation-check=false"],
+    # Both non-positive dimensions and sizes above PTRDIFF_MAX.
     "--no-vla-size-check": ["--vla-size-check=false"],
+    "--no-unlimited-scanf-check": ["--unlimited-scanf-check=false"],
     "--no-standard-checks": NO_STANDARD, "--no-standard-check": NO_STANDARD,
     "--bitwuzla": ["--solver", "bitwuzla"], "--z3": ["--solver", "z3"],
     "--cvc": ["--solver", "cvc5"], "--cvc5": ["--solver", "cvc5"],
@@ -334,7 +336,7 @@ ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|SAME-OBJECT|properties failed.*, .*(?
 # Vereda prints none of them.
 ESBMC_LOG = re.compile(r"Field-sensitive SSA splits|Caching time:|Symex completed in"
                        r"|constant propagation gave up|No bug has been found in the base case"
-                       r"|not checking alignment|no definition for external symbol"
+                       r"|not checking alignment|no definition for external symbol|Disabling inductive step"
                        r"|No target candidate for function call|CWE: CWE-"
                        r"|Solution found by the inductive step|The program can start a thread"
                        r"|\bc:\S*@")  # the last, its interval dump
@@ -891,6 +893,7 @@ SAME_OBJECT_REWRITTEN = ("rewritten without __ESBMC_same_object and __ESBMC_POIN
                          "Vereda does not support: == and != tell objects apart, and a relational "
                          "comparison says two pointers share one")
 PRESERVED_TESTS = {
+    "esbmc/github_10786_side_effect": "zero VLA bounds corrected to positive constants while preserving sizeof's bound-expression side effects",
     "esbmc/github_8700_fail": VEREDA_EXPECTATIONS,
     "k-induction/github_7964_leave_entry": SAME_OBJECT_REWRITTEN,
     "esbmc/bitcast_pointer_to_pointer_fold": SAME_OBJECT_REWRITTEN,

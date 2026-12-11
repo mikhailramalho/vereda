@@ -21,4 +21,5 @@ int main()
 // EXPECT: ^\[INFO\] Summarised 1 array loop\(s\)$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
+// RUN: --property unreach-call
 // Vereda: verdict none
