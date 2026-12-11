@@ -8,7 +8,7 @@
 // RUN: -m64 --unwind 2 -DCASE=8
 // EXPECT: ^VERIFICATION FAILED$
 // The bounds of printf_locale_counts.c are reached, and do not hold once
-// the numeric locale may have changed or the string has no known end.
+// the numeric locale may have changed.
 #include <assert.h>
 #include <locale.h>
 #include <stdio.h>
@@ -24,12 +24,12 @@ int main(void) {
   printf("%s%n", s, &n);
   assert(n < 3);
 #elif CASE == 2
-  // The end is known only symbolically, which gives no bound yet.
+  // The end is known only symbolically: the object's size bounds it.
   s[3] = __VERIFIER_nondet_char();
   if (s[3])
     return 0;
   printf("%s%n", s, &n);
-  assert(n >= 0);
+  assert(n < 3);
 #elif CASE == 3
   printf("%f%n", d, &n);
   assert(n < 317);
@@ -42,15 +42,15 @@ int main(void) {
   printf("%f%n", d, &n);
   assert(n <= 317);
 #elif CASE == 6
-  // A locale may group digits with a separator of any length.
+  // A locale may group digits with separators.
   setlocale(LC_ALL, "");
   printf("%'d%n", x, &n);
-  assert(n >= 0);
+  assert(n <= 11);
 #elif CASE == 7
   if (x)
     setlocale(LC_NUMERIC, "");
   printf("%'d%n", x, &n);
-  assert(n >= 0);
+  assert(n <= 11);
 #else
   printf("%g%n", d, &n);
   assert(n < 13);
