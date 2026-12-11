@@ -5068,18 +5068,23 @@ private:
   }
 
   // The fewest and the most bytes glibc writes, before padding to the field
-  // width, for a %p, %s, %lc or floating conversion of the argument a; none
-  // when no bound is known: a string that is not a constant and has no
-  // constant precision, a precision that is not a constant, a type the
-  // conversion does not take. %p is implementation-defined (C17 7.21.6.1p8):
-  // glibc, which the models follow, writes (nil) or 0x and the hex digits,
-  // after a sign for the + and space flags. The decimal point is one byte
-  // in the C locale and counts as MB_LEN_MAX bytes (16) in any other. With
-  // scan set, a string that is not a constant ends at the latest at the
-  // first byte of its object known to be zero in st.
+  // width, for a %p, %s, %ls, %lc or floating conversion of the argument a;
+  // none when no bound is known: a string that is not a constant and has no
+  // constant precision or known end, a precision that is not a constant, a
+  // type the conversion does not take. %p is implementation-defined (C17
+  // 7.21.6.1p8): glibc, which the models follow, writes (nil) or 0x and the
+  // hex digits, after a sign for the + and space flags. The decimal point is
+  // one byte in the C locale and counts as MB_LEN_MAX bytes (16) in any
+  // other; so does each thousands separator the grouping flag puts there,
+  // a single character in a locale glibc's localedef builds, between groups
+  // of at least one digit. With checked set, the string of a %s is checked
+  // to end inside its object (stringRead), so it has at most the bytes left
+  // in it but one. With scan set, a string that is not a constant ends at
+  // the latest at the first character of its object known to be zero in st.
   std::optional<std::pair<uint64_t, uint64_t>>
   conversionLength(char conv, StringRef l, Value *a, Term precision, bool alternate, bool sign,
-                   uint64_t ptr, bool cNumeric, bool scan, memory::State &st) {
+                   bool grouped, uint64_t ptr, bool cNumeric, bool checked, bool scan,
+                   memory::State &st) {
     using Range = std::pair<uint64_t, uint64_t>;
     const APInt *v = precision ? t.constant(precision) : nullptr;
     if (precision && (!v || v->getBitWidth() != 32))
@@ -5091,28 +5096,39 @@ private:
     Type *ty = a->getType();
     if (conv == 'p' && l.empty() && !precision && ty->isPointerTy())
       return Range(3, 2 + 2 * ptr + sign);
-    if (conv == 's' && l.empty() && ty->isPointerTy()) {
+    // A wide string writes at most its precision in bytes (C17 7.21.6.1p8),
+    // and MB_LEN_MAX bytes per character before its null one.
+    bool wide = (conv == 's' && l == "l") || conv == 'S';
+    if ((conv == 's' && l.empty()) || wide) {
+      if (!ty->isPointerTy())
+        return std::nullopt;
       StringRef s;
-      if (getConstantStringInfo(a, s)) {
+      if (!wide && getConstantStringInfo(a, s)) {
         uint64_t n = std::min<uint64_t>(s.size(), prec.value_or(UINT64_MAX));
         return Range(n, n);
       }
-      if (prec || !scan)
-        return prec ? std::optional(Range(0, *prec)) : std::nullopt;
-      // Only for a pointer into a live object, as strlenFunction requires:
-      // the bytes of any other say nothing about what printf reads.
+      if (prec)
+        return Range(0, *prec);
       Term q = enc.value(a);
-      const APInt *obj = t.constant(mem.object(q));
       const APInt *size = t.constant(mem.size(mem.object(q)));
       const APInt *off = t.constant(mem.offset(q));
-      if (!obj || obj->isZero() || !size || !off || off->uge(*size) ||
-          (*size - *off).ugt(memory::Memory::MaxBytes) || !t.isFalse(dead(q, st)))
+      if (!size || !off || off->uge(*size))
         return std::nullopt;
-      Type *i8 = Type::getInt8Ty(a->getContext());
-      for (uint64_t i = 0, e = (*size - *off).getZExtValue(); i < e; ++i)
-        if (t.isTrue(t.eq(enc.assuming(mem.load(st, mem.advance(q, t.bv(i, mem.pointerBits())), i8)),
-                          t.bv(0, 8))))
-          return Range(0, i);
+      // Only for a pointer into a live object, as strlenFunction requires:
+      // the bytes of any other say nothing about what printf reads.
+      const APInt *obj = t.constant(mem.object(q));
+      if (scan && obj && !obj->isZero() && (*size - *off).ule(memory::Memory::MaxBytes) &&
+          t.isFalse(dead(q, st))) {
+        unsigned bytes = wide ? 4 : 1; // wchar_t on Linux
+        Type *ch = Type::getIntNTy(a->getContext(), 8 * bytes);
+        for (uint64_t i = 0, e = (*size - *off).getZExtValue() / bytes; i < e; ++i)
+          if (t.isTrue(t.eq(enc.assuming(mem.load(
+                                st, mem.advance(q, t.bv(i * bytes, mem.pointerBits())), ch)),
+                            t.bv(0, 8 * bytes))))
+            return Range(0, wide ? 16 * i : i);
+      }
+      if (checked && !wide)
+        return Range(0, (*size - *off).getZExtValue() - 1);
       return std::nullopt;
     }
     if ((conv == 'c' && l == "l") || conv == 'C')
@@ -5129,16 +5145,19 @@ private:
     uint64_t p = prec.value_or(!hex ? 6 : ty->isDoubleTy() ? 13 : ty->isX86_FP80Ty() ? 15 : 28);
     uint64_t radix = cNumeric ? 1 : 16;
     uint64_t point = p || alternate ? radix : 0, exponent = extended ? 6 : 5;
+    // The integer digits with a separator after each but the last; %e and
+    // %a have one.
+    auto digits = [&](uint64_t n) { return grouped && !cNumeric ? n + 16 * (n - 1) : n; };
     switch (conv) {
     case 'f':
     case 'F':
-      return Range(1, 1 + (extended ? 4933 : 309) + point + p);
+      return Range(1, 1 + digits(extended ? 4933 : 309) + point + p);
     case 'e':
     case 'E':
       return Range(1, 2 + point + p + exponent);
     case 'g':
     case 'G':
-      return Range(1, 1 + std::max<uint64_t>(p, 1) + radix + exponent);
+      return Range(1, 1 + digits(std::max<uint64_t>(p, 1)) + radix + exponent);
     default:
       return Range(1, 4 + point + p + 1 + exponent);
     }
@@ -5173,6 +5192,7 @@ private:
     // The numeric locale chooses the decimal point and the separators of
     // the grouping flag; the C locale has a one-byte point and no separator.
     bool cNumeric = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_numeric"));
+    bool cMessages = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_messages"));
     auto length = [&](uint64_t lo, std::optional<uint64_t> hi) {
       lower = std::min(limit, lower + lo);
       upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
@@ -5227,8 +5247,18 @@ private:
         break;
       StringRef l = f.slice(from, i);
       if (f[i] == 'm') {
+        // glibc writes strerror(errno) as %s would. The C locale leaves it
+        // untranslated: at most 49 bytes, "Invalid or incomplete multibyte
+        // or wide character" (2.42), and 25 for a number it does not know.
+        const APInt *v = precision ? t.constant(precision) : nullptr;
         count.reset();
-        length(0, std::nullopt);
+        if (libc && cMessages && fieldWidth && (!precision || (v && v->getBitWidth() == 32))) {
+          uint64_t most = v && !v->isNegative() ? std::min<uint64_t>(49, v->getZExtValue()) : 49;
+          length(*fieldWidth, std::max(most, *fieldWidth));
+          boundedOutput = true;
+        } else {
+          length(0, std::nullopt);
+        }
         continue;
       }
       Value *a = c.getArgOperand(arg++);
@@ -5236,10 +5266,14 @@ private:
         // A string is read through its end or its precision, unless a wide
         // conversion before it may have failed first.
         const APInt *digits = precision ? t.constant(precision) : nullptr;
-        if (f[i] == 's' && l.empty() && wide.empty() && (!precision || digits) &&
-            a->getType()->isPointerTy())
+        bool checked = f[i] == 's' && l.empty() && wide.empty() && (!precision || digits) &&
+                       a->getType()->isPointerTy();
+        if (checked)
           stringRead(c, t.land(guard, reached), enc.value(a), input,
                      digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX, true);
+        // Whether stringRead checks that the string ends inside its object,
+        // or makes the run incomplete where it cannot (unchecked).
+        checked &= !opts.uninitCheck && accessChecked();
         // Examined at the next %n, so none after the last.
         if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
           wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
@@ -5252,7 +5286,7 @@ private:
           length(n, n);
         } else if (libc && StringRef("diuoxX").contains(f[i]) && a->getType()->isIntegerTy() &&
                    (ptr == 4 || ptr == 8) &&
-                   (!grouped || cNumeric) && fieldWidth &&
+                   fieldWidth &&
                    (l.empty() || l == "hh" || l == "h" || l == "l" || l == "ll" ||
                     l == "q" || l == "j" || l == "z" || l == "t")) {
           const APInt *v = precision ? t.constant(precision) : nullptr;
@@ -5269,13 +5303,19 @@ private:
             uint64_t prefix = f[i] == 'd' || f[i] == 'i' ? 1
                               : alternate ? f[i] == 'o' ? 1 : 2 : 0;
             uint64_t lo = prec || (alternate && f[i] == 'o') ? 1 : 0;
-            length(std::max(lo, *fieldWidth),
-                   std::max(*fieldWidth, std::max(digits, prec) + prefix));
+            // Outside the C locale the grouping flag puts a separator of at
+            // most MB_LEN_MAX bytes after each digit but the last, as in
+            // conversionLength.
+            uint64_t most = std::max(digits, prec);
+            if (grouped && !cNumeric)
+              most += 16 * (most - 1);
+            length(std::max(lo, *fieldWidth), std::max(*fieldWidth, most + prefix));
             boundedOutput = true;
           }
-        } else if (auto n = libc && (!grouped || cNumeric) && fieldWidth
-                                ? conversionLength(f[i], l, a, precision, alternate, sign, ptr,
-                                                   cNumeric, f.substr(i).contains('%'), input)
+        } else if (auto n = libc && fieldWidth
+                                ? conversionLength(f[i], l, a, precision, alternate, sign,
+                                                   grouped, ptr, cNumeric, checked,
+                                                   f.substr(i).contains('%'), input)
                                 : std::nullopt) {
           length(std::max(n->first, *fieldWidth), std::max(n->second, *fieldWidth));
           boundedOutput = true;
