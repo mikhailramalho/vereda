@@ -122,6 +122,10 @@ struct Options {
   // Header candidates: checked without assumptions at every base visit,
   // or checked/assumed by the inductive step. None outside k-induction.
   Candidates *candidates = nullptr;
+  // Repeated states in an arithmetic-ineligible original graph are only
+  // requests for a checked proof, never NonTermination claims.
+  std::vector<encode::Term> *checkedLassoCandidates = nullptr;
+  bool *checkedLassoIncomplete = nullptr;
   // Header entry guards from the reachable base walk, for witness provenance.
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;
   // Reached loop cuts with no remaining body arrival. Retained with the base prefix.
