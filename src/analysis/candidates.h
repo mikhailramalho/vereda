@@ -13,12 +13,19 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Value.h>
 #include <llvm/Support/raw_ostream.h>
+#include <atomic>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace vereda::analysis {
+
+inline uint64_t nextCandidateId() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 // At every visit of header, the sum of coefficient times value over terms,
 // wrapping at their one integer width, optionally reduced by an unsigned
@@ -38,6 +45,8 @@ struct Candidate {
   // When present, claim the range only if the signed comparison holds.
   // Both values must be loop-invariant integers available at the header.
   std::optional<std::pair<const llvm::Value *, const llvm::Value *>> ifSignedLE = std::nullopt;
+  // Stable identity across candidate list edits, used to key retained claims.
+  uint64_t id = nextCandidateId();
 
   bool operator==(const Candidate &other) const {
     return header == other.header && terms == other.terms && allowed == other.allowed &&

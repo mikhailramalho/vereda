@@ -493,6 +493,7 @@ public:
       claims.erase({saved.loop, nullptr});
     } else {
       claims = std::move(saved.claims);
+      candidateClaims = std::move(saved.candidateClaims);
       recursionNumber = std::move(saved.recursionNumber);
       recursionsIn = std::move(saved.recursionsIn);
       summarised = std::move(saved.summarised);
@@ -555,6 +556,7 @@ private:
     for (const checks::Check &check : checks)
       cp.violated.push_back(check.violated);
     cp.claims = claims;
+    cp.candidateClaims = candidateClaims;
     cp.recursionNumber = recursionNumber;
     cp.recursionsIn = recursionsIn;
     cp.summarised = summarised;
@@ -2391,11 +2393,9 @@ private:
           continue;
         // An ordinary check even in an assumed iteration.
         bool assuming = std::exchange(assumingIteration, false);
-        ClaimKey key{&list[n], l};
-        claim(checks::Property::Assertion, loopLocation(l), "loop invariant candidate", "", 0,
-              violated, key);
+        indices[n] = claimCandidate(loopLocation(l), "loop invariant candidate", violated,
+                                    list[n], l);
         assumingIteration = assuming;
-        indices[n] = claims.lookup(key);
         if (evidence) {
           if (!opts.induction)
             checks[indices[n]].baseCandidate = n;
@@ -2419,10 +2419,9 @@ private:
     auto &list = opts.candidates->list;
     for (size_t n = 0; n < list.size(); ++n)
       if (list[n].header == l->getHeader()) {
-        ClaimKey key{&list[n], l};
-        claim(checks::Property::Assertion, loopLocation(l), "unchecked loop invariant candidate",
-              "", 0, t.boolean(true), key);
-        checks[claims.lookup(key)].baseCandidate = n;
+        unsigned idx = claimCandidate(loopLocation(l), "unchecked loop invariant candidate",
+                                      t.boolean(true), list[n], l);
+        checks[idx].baseCandidate = n;
       }
   }
 
@@ -6007,6 +6006,30 @@ private:
   }
 
   using ClaimKey = std::pair<const void *, const void *>;
+  using CandidateClaimKey = std::pair<uint64_t, const Loop *>;
+
+  unsigned recordClaim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
+                       std::string expr, unsigned index, Term violated, unsigned slot,
+                       bool inserted) {
+    if (!t.isFalse(violated))
+      ++openClaims;
+    bool viaReachError = reachError || comment == "reach_error";
+    trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
+              viaReachError ? "reach_error" : "", {}, false, slot);
+    if (iterating)
+      iterating->checks.push_back({slot, violated});
+    if (assumingIteration && property != checks::Property::Unwinding &&
+        property != checks::Property::Recursion) {
+      assumedViolations = t.lor(assumedViolations, violated);
+      violated = t.boolean(false);
+    }
+    if (!inserted) {
+      checks[slot].violated = t.lor(checks[slot].violated, violated);
+      return slot;
+    }
+    checks.push_back({property, loc, std::move(comment), std::move(expr), index, violated});
+    return slot;
+  }
 
   // One claim per source construct, keyed by its instruction or loop and
   // what it checks there: reaching it again, in another iteration or
@@ -6014,23 +6037,17 @@ private:
   void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
              std::string expr, unsigned index, Term violated, ClaimKey key) {
     auto [it, inserted] = claims.try_emplace(key, checks.size());
-    if (!t.isFalse(violated))
-      ++openClaims;
-    bool viaReachError = reachError || comment == "reach_error";
-    trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
-              viaReachError ? "reach_error" : "", {}, false, it->second);
-    if (iterating)
-      iterating->checks.push_back({it->second, violated});
-    if (assumingIteration && property != checks::Property::Unwinding &&
-        property != checks::Property::Recursion) {
-      assumedViolations = t.lor(assumedViolations, violated);
-      violated = t.boolean(false);
-    }
-    if (!inserted) {
-      checks[it->second].violated = t.lor(checks[it->second].violated, violated);
-      return;
-    }
-    checks.push_back({property, loc, std::move(comment), std::move(expr), index, violated});
+    recordClaim(property, loc, std::move(comment), std::move(expr), index, violated, it->second,
+                inserted);
+  }
+
+  // Keyed by the candidate's stable id rather than its address in the list,
+  // so an unaffected retained step can resume after another step edits the list.
+  unsigned claimCandidate(const ir::SourceLoc &loc, std::string comment, Term violated,
+                          const analysis::Candidate &c, const Loop *l) {
+    auto [it, inserted] = candidateClaims.try_emplace({c.id, l}, checks.size());
+    return recordClaim(checks::Property::Assertion, loc, std::move(comment), "", 0, violated,
+                       it->second, inserted);
   }
 
   // The one value v takes where guard holds (0 if it holds nowhere), when
@@ -7030,6 +7047,7 @@ private:
     size_t checks = 0, trace = 0;
     SmallVector<encode::Term, 16> violated;
     DenseMap<ClaimKey, unsigned> claims;
+    DenseMap<CandidateClaimKey, unsigned> candidateClaims;
     DenseMap<const CallBase *, unsigned> recursionNumber;
     DenseMap<const Function *, unsigned> recursionsIn;
     SmallPtrSet<const Loop *, 8> summarised;
@@ -7077,6 +7095,7 @@ private:
   // library model, which has none, is reported there.
   const CallBase *site = nullptr;
   DenseMap<ClaimKey, unsigned> claims; // source construct -> index in checks
+  DenseMap<CandidateClaimKey, unsigned> candidateClaims; // candidate id & loop -> index in checks
   const char literals = 0; // what the checks of writes into string literals check
   DenseMap<const CallBase *, unsigned> recursionNumber;
   DenseMap<const Function *, unsigned> recursionsIn;
