@@ -1,7 +1,8 @@
-// Float subtraction shares addition's form without changing IEEE values or bits.
+// Float addition of a negation shares subtraction without expanding its DAG.
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <cassert>
 
@@ -23,26 +24,20 @@ int main() {
                       camada::RM::ROUND_TO_PLUS_INF, camada::RM::ROUND_TO_MINUS_INF,
                       camada::RM::ROUND_TO_ZERO}) {
       auto rm = s.mkRM(mode, encoding);
-      auto folded = t.fpSubtract(a, b, rm);
-      if (native)
-        assert(folded->getKind() == camada::SMTExprKind::FPAdd);
-      assert(*folded == *(native ? s.mkFPAdd(a,
-          s.mkFPNeg(b, camada::FPNegBehavior::PreserveNaNPayload), rm) : s.mkFPSub(a, b, rm)));
+      auto folded = native ? s.mkFPAdd(a,
+          s.mkFPNeg(b, camada::FPNegBehavior::PreserveNaNPayload), rm) : s.mkFPSub(a, b, rm);
       assert(s.checkSatAssuming({s.mkNot(s.mkEqual(folded, s.mkFPSub(a, b, rm)))}) ==
              camada::CheckResult::UNSAT);
       for (unsigned width : {32, 64}) {
         auto full = width == 32 ? s.mkFP32Sort(encoding) : s.mkFP64Sort(encoding);
-        auto x = s.mkSymbol("x" + std::to_string(width), full);
-        auto y = s.mkSymbol("y" + std::to_string(width), full);
-        assert(*t.fpSubtract(x, y, rm) == *(native ? s.mkFPAdd(x,
-            s.mkFPNeg(y, camada::FPNegBehavior::PreserveNaNPayload), rm) : s.mkFPSub(x, y, rm)));
         // Both signs of zero, cancellation, infinities and signed NaNs.
         for (uint64_t bits : {uint64_t(0), uint64_t(1) << (width - 1),
                               width == 32 ? uint64_t(0x7f800000) : uint64_t(0x7ff0000000000000),
                               width == 32 ? uint64_t(0xff800001) : uint64_t(0xfff0000000000001)}) {
           auto v = s.mkBVToIEEEFP(t.solverTerm(t.bv(bits, width)), full);
-          assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.fpSubtract(v, v, rm),
-                                                      s.mkFPSub(v, v, rm)))}) ==
+          auto sum = native ? s.mkFPAdd(v,
+              s.mkFPNeg(v, camada::FPNegBehavior::PreserveNaNPayload), rm) : s.mkFPSub(v, v, rm);
+          assert(s.checkSatAssuming({s.mkNot(s.mkEqual(sum, s.mkFPSub(v, v, rm)))}) ==
                  camada::CheckResult::UNSAT);
         }
       }
@@ -61,6 +56,52 @@ int main() {
       unsigned width = ty->isFloatTy() ? 32 : 64;
       Term a = enc.fromBits(t.symbol("bits-a" + std::to_string(width), s.mkBVSort(width)), ty);
       Term b = enc.fromBits(t.symbol("bits-b" + std::to_string(width), s.mkBVSort(width)), ty);
+      // Keep primitive subtraction on arbitrary inputs. Canonicalize the
+      // matching addition instead, in every rounding mode. This also tests
+      // the ordinary/constrained path through the same fpBinary builder.
+      auto *input = new llvm::Argument(ty, "input");
+      enc.bind(input, b);
+      auto *neg = llvm::UnaryOperator::CreateFNeg(input);
+      enc.encode(*neg);
+      for (auto [mode, solverMode] : {
+               std::pair{llvm::RoundingMode::NearestTiesToEven, camada::RM::ROUND_TO_EVEN},
+               std::pair{llvm::RoundingMode::NearestTiesToAway, camada::RM::ROUND_TO_AWAY},
+               std::pair{llvm::RoundingMode::TowardPositive, camada::RM::ROUND_TO_PLUS_INF},
+               std::pair{llvm::RoundingMode::TowardNegative, camada::RM::ROUND_TO_MINUS_INF},
+               std::pair{llvm::RoundingMode::TowardZero, camada::RM::ROUND_TO_ZERO}}) {
+        Term sub = enc.fpBinary(llvm::Instruction::FSub, a, b, ty, mode);
+        auto encoding = bv ? camada::FPEncoding::BV : camada::FPEncoding::Native;
+        auto sort = width == 32 ? s.mkFP32Sort(encoding) : s.mkFP64Sort(encoding);
+        auto x = bv ? s.mkBVToIEEEFP(t.solverTerm(a), sort) : t.solverTerm(a);
+        auto y = bv ? s.mkBVToIEEEFP(t.solverTerm(b), sort) : t.solverTerm(b);
+        auto expected = s.mkFPSub(x, y, s.mkRM(solverMode, encoding));
+        if (bv)
+          expected = s.mkIEEEFPToBV(expected);
+        assert(*t.solverTerm(sub) == *expected);
+        if (!bv) {
+          assert(t.solverTerm(sub)->getKind() == camada::SMTExprKind::FPSub);
+          assert(*t.solverTerm(enc.fpBinary(llvm::Instruction::FAdd, a, enc.value(neg), ty, mode)) ==
+                 *t.solverTerm(sub));
+          assert(*t.solverTerm(enc.fpBinary(llvm::Instruction::FSub, a, enc.value(neg), ty, mode)) ==
+                 *t.solverTerm(enc.fpBinary(llvm::Instruction::FAdd, a, b, ty, mode)));
+        }
+        for (uint64_t raw : {uint64_t(0), uint64_t(1) << (width - 1),
+                             width == 32 ? uint64_t(0x43803333) : uint64_t(0x4070066666666666),
+                             width == 32 ? uint64_t(0x7f800000) : uint64_t(0x7ff0000000000000),
+                             width == 32 ? uint64_t(0xff800001) : uint64_t(0xfff0000000000001)}) {
+          llvm::APFloat f(ty->isFloatTy() ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble(),
+                          llvm::APInt(width, raw));
+          Term positive = enc.value(llvm::ConstantFP::get(context, f));
+          f.changeSign();
+          Term negative = enc.value(llvm::ConstantFP::get(context, f));
+          auto sum = enc.fpBinary(llvm::Instruction::FAdd, a, negative, ty, mode);
+          auto difference = enc.fpBinary(llvm::Instruction::FSub, a, positive, ty, mode);
+          if (!bv)
+            assert(*t.solverTerm(sum) == *t.solverTerm(difference));
+        }
+      }
+      neg->deleteValue();
+      delete input;
       Term c = t.symbol("condition" + std::to_string(width), s.mkBoolSort());
       Term selected = t.ite(c, enc.toBits(a, ty), enc.toBits(b, ty));
       Term result = enc.fromBits(selected, ty);

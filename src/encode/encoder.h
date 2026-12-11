@@ -258,8 +258,9 @@ public:
   Term toBits(Term v, llvm::Type *ty);
   Term fromBits(Term bits, llvm::Type *ty);
   // a + b (opcode FAdd) or a - b (FSub) on two values of the floating-point
-  // type ty, rounded to nearest even as the instructions round.
-  Term fpBinary(unsigned opcode, Term a, Term b, llvm::Type *ty);
+  // type ty, with the given rounding mode (nearest even by default).
+  Term fpBinary(unsigned opcode, Term a, Term b, llvm::Type *ty,
+                std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
   // minnum/maxnum and minimumnum/maximumnum (a NaN operand gives the other)
   // or minimum/maximum (a NaN operand gives NaN) of two values of the
   // floating-point type ty, ordering -0 below +0; id is the intrinsic's.

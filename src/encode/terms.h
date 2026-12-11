@@ -111,9 +111,6 @@ public:
                                   const camada::SMTExprRef &exact);
   bool hasAbstractFloatingPoint() const { return !fpDefinitions.empty(); }
   void constrainFloatingPoint();
-  camada::SMTExprRef fpSubtract(const camada::SMTExprRef &a,
-                               const camada::SMTExprRef &b,
-                               const camada::SMTExprRef &rounding);
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
   // Swaps the solver's instance for a fresh one over the same terms and

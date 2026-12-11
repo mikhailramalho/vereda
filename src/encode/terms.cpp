@@ -463,17 +463,6 @@ camada::SMTExprRef Terms::exactDivision(Op op, camada::SMTExprRef a,
   }
 }
 
-camada::SMTExprRef Terms::fpSubtract(const camada::SMTExprRef &a,
-    const camada::SMTExprRef &b, const camada::SMTExprRef &rounding) {
-  // IEEE 754 subtraction is addition with the second operand negated, in
-  // every rounding mode, including the signs of zero results. Negation is
-  // exact. Native FP has one abstract NaN. Leave BV subtraction alone:
-  // its observable NaN sign/payload convention is not this value identity.
-  if (a->Sort->isBVFPSort())
-    return s.mkFPSub(a, b, rounding);
-  return s.mkFPAdd(a, s.mkFPNeg(b, camada::FPNegBehavior::PreserveNaNPayload), rounding);
-}
-
 camada::SMTExprRef Terms::floatingPoint(FPOp op,
     const std::vector<camada::SMTExprRef> &args, const camada::SMTExprRef &exact) {
   if (!fpAbstraction)
