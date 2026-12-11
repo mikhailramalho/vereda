@@ -71,6 +71,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Module.h>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -434,6 +435,17 @@ private:
     std::vector<std::pair<encode::Term, bool>> entails;
     std::vector<std::pair<encode::Term, encode::Term>> heapSelectors;
   };
+  // Immutable store-chain facts, shared by reads at different indices. Base
+  // exposure is fixed for an allocation; rollback clears these classifications.
+  struct AddressTable {
+    encode::Term array, below;
+    std::vector<std::pair<encode::Term, encode::Term>> entries, choices, direct;
+    std::optional<std::pair<uint64_t, uint64_t>> interval;
+    bool distinct = false;
+    bool foldable = false, allBases = true;
+  };
+  llvm::DenseMap<const void *, std::unique_ptr<AddressTable>> addressTables;
+  const AddressTable &addressTable(encode::Term array);
   llvm::DenseMap<const void *, AddressRead> rootAddressReads;
   AddressRead *recordingAddress = nullptr;
   int addressSide(const encode::Term &condition);
@@ -443,7 +455,7 @@ private:
   llvm::DenseMap<const void *, encode::Term> *slotHeapSelectors = nullptr;
   encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
   encode::Term fromAddress(encode::Term a, unsigned &budget,
-                           llvm::DenseMap<const void *, encode::Term> &memo);
+                           llvm::DenseMap<const void *, encode::Term> &memo, bool splitTables = true);
   std::optional<uint64_t> directBase(encode::Term a, unsigned depth = 0) const;
   bool hasFoldableAddress(encode::Term a, unsigned &budget,
                           llvm::DenseSet<const void *> &seen) const;
