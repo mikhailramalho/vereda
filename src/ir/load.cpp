@@ -1703,10 +1703,12 @@ static void stripConstantUBAssumptions(Module &m) {
 // undefined behaviour; the walker must not. Strip them before and between
 // combining passes (which would fold checks with them), and after passes
 // which may infer them back, as inferattrs infers mustprogress.
-// An or's disjoint goes only from the input. After that only InstCombine
-// sets it, where it has shown the operands share no one bit, mostly on an
-// or it made of an add; no pass run later folds a check with it, the
-// encoder ignores it, and it lets SCEV read the or as that add again.
+// Strip an or's disjoint from input and newly linked model functions. The
+// models run InstCombine before their UB assumptions have been stripped,
+// so their disjoint flags may depend on those assumptions. In the program,
+// later InstCombine runs on stripped IR and proves the operands share no
+// one bit; keep those flags so SCEV can read the or as an add again. The
+// encoder ignores disjoint, and no later pass folds a check with it.
 static void stripUBAssumptions(Module &m, bool input = false) {
   stripConstantUBAssumptions(m);
   AttributeMask ubAttrs;
@@ -2967,7 +2969,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
 // header phi as it is (a `continue`), into nested loops, which the
-// recurrent-state proof does not admit. In an audited entry, join the back
+// recurrent-state proof does not admit. In an audited function, join the back
 // edges in one latch first, as loop-simplify does when it does not nest.
 static void joinLatches(Function &f) {
   DominatorTree dt(f);
@@ -3733,8 +3735,12 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   // The program's functions have their checks; the models it now holds get
   // theirs here, each once.
   for (Function &f : m)
-    if (!f.isDeclaration() && !own.contains(&f))
+    if (!f.isDeclaration() && !own.contains(&f)) {
       linked.insert(&f);
+      for (Instruction &inst : instructions(f))
+        if (auto *d = dyn_cast<PossiblyDisjointInst>(&inst))
+          d->setIsDisjoint(false);
+    }
   if (divByZeroCheck)
     checkDivisors(m, &linked);
   if (countZeroCheck)
@@ -4161,8 +4167,13 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
       for (User *u : g->users())
         if (auto *s = dyn_cast<StoreInst>(u)) {
           const DILocation *at = s->getDebugLoc() ? s->getDebugLoc().get() : declared;
+          // The assignment precedes any records already attached to the next
+          // instruction. A plain iterator inserts after those records, reversing
+          // this store and the following local assignment when mem2reg erases it.
+          auto next = std::next(s->getIterator());
+          next.setHeadBit(true);
           dib.insertDbgValueIntrinsic(s->getValueOperand(), local, dib.createExpression(), at,
-                                      std::next(s->getIterator()));
+                                      next);
         }
     }
     g->replaceAllUsesWith(a);
@@ -4198,7 +4209,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     if (Function *f = module->getFunction(entry)) {
       DenseMap<Function *, bool> audited;
       if (recurrentRegisterInput(*f, audited))
-        f->addFnAttr("vereda.recurrent.registers");
+        for (auto [function, admitted] : audited)
+          if (admitted)
+            function->addFnAttr("vereda.recurrent.registers");
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
@@ -4305,9 +4318,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
-  if (Function *f = module->getFunction(entry);
-      f && f->hasFnAttribute("vereda.recurrent.registers"))
-    joinLatches(*f);
+  for (Function &f : *module)
+    if (f.hasFnAttribute("vereda.recurrent.registers"))
+      joinLatches(f);
   if (Error e = runPipeline(*module, "function(loop-simplify,lcssa),inferattrs"))
     return std::move(e);
   stripUBAssumptions(*module);
