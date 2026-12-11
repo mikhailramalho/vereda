@@ -2967,7 +2967,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
 // header phi as it is (a `continue`), into nested loops, which the
-// recurrent-state proof does not admit. In an audited entry, join the back
+// recurrent-state proof does not admit. In an audited function, join the back
 // edges in one latch first, as loop-simplify does when it does not nest.
 static void joinLatches(Function &f) {
   DominatorTree dt(f);
@@ -4158,7 +4158,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     if (Function *f = module->getFunction(entry)) {
       DenseMap<Function *, bool> audited;
       if (recurrentRegisterInput(*f, audited))
-        f->addFnAttr("vereda.recurrent.registers");
+        for (auto [function, admitted] : audited)
+          if (admitted)
+            function->addFnAttr("vereda.recurrent.registers");
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
@@ -4265,9 +4267,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
-  if (Function *f = module->getFunction(entry);
-      f && f->hasFnAttribute("vereda.recurrent.registers"))
-    joinLatches(*f);
+  for (Function &f : *module)
+    if (f.hasFnAttribute("vereda.recurrent.registers"))
+      joinLatches(f);
   if (Error e = runPipeline(*module, "function(loop-simplify,lcssa),inferattrs"))
     return std::move(e);
   stripUBAssumptions(*module);
