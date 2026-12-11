@@ -9,4 +9,5 @@ int main(int argc, char *argv[])
 }
 // Imported from ESBMC regression/cstd/scanf
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check -m64
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^VERIFICATION FAILED$
+// Vereda: ESBMC expects SUCCESSFUL, but scanf may fail at the end of input and leave the buffer unset, which printf then reads past its end
