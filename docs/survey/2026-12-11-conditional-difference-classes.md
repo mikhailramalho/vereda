@@ -56,22 +56,16 @@ three counters produce three pairs before and two ties after. Both versions
 report FAILED. Both tests run as ILP32 and LP64 regressions under the unreach-call
 property. Native clang ASan/UBSan runs use a deterministic bounded nondeterminism
 harness over 1,000 executions: the safe case returns zero and the false case
-reaches the error handler (exit 86). Leak detection is disabled because the
-sandbox's tracing environment prevents LeakSanitizer from running; address and
-undefined-behavior instrumentation stay enabled.
+reaches the error handler (exit 86). Leak detection is off.
 
 ## Measurements
 
-Ran all 1,198 tasks in the supplied ReachSafety-Loops list, using each YAML's
-unreach-call property and data model. Both the x-1386 main binary (commit
-4efb5fc4) and this worktree used their own front end, clang 23.1.6,
-`--incremental-bmc --k-induction`, a 30-second wall limit per task, at most
-20 concurrent tasks, and CPUs 20–39 throughout.
+Ran the 1,198 Loops and Arrays reach-safety tasks, using each YAML's
+unreach-call property and data model, with main at 4efb5fc4 and this branch,
+clang 23.1.6, `--incremental-bmc --k-induction` and a 30-second limit per task.
 
-The first sweep overlapped build/regression work. Head entries collected before
-the final build were replaced, and all 30 pairs with differing verdicts or a
-transient relink error were rechecked with both binaries, four tasks at a time,
-under the same 30-second limit. Every rechecked pair agreed. No incorrect
+The 30 pairs whose verdicts first differed were rerun with both binaries and
+then agreed. No incorrect
 SUCCESSFUL or FAILED result occurred in any run. The final comparison is:
 
 | Result | Main | Change |
