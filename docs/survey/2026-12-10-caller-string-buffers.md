@@ -47,9 +47,7 @@ The only imported tests with actual calls (rather than declarations) are
 from FUTURE. The null-format test continues to fail as expected. Single paired walk measurements (sum across incremental bounds) were 0.001
 versus 0.009 seconds for the bounded test, 0.001 versus 0.001 for the null-format
 test, and 0.001 versus 0.002 for the one-byte failure test. These are millisecond
-measurements, not statistically robust performance conclusions. Complete test
-results are in `/tmp/1445-REPORT.md`; the requested report directory was
-read-only in this session.
+measurements, not statistically robust performance conclusions.
 
 The change adds 200 source lines and removes six obsolete test metadata lines.
 The requested configure initially failed because the shared dependency cache
