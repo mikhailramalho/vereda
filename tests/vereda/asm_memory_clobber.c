@@ -1,5 +1,5 @@
-// A "memory" clobber on an asm that runs something lets it write any memory:
-// unsupported when reached, but not where no path reaches it.
+// A "memory" clobber lets this asm write the global its text names. With
+// default memory-safety checks it is refused when reached, but not on a dead path.
 // RUN: -m64
 // EXPECT: ^VERIFICATION UNKNOWN: unsupported: inline asm that may write memory at
 extern int __VERIFIER_nondet_int(void);

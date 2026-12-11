@@ -2184,8 +2184,8 @@ private:
       if (!c)
         continue;
       if (c->isInlineAsm()) {
-        if (!ir::registerOnlyAsm(*c))
-          throw Unsupported("k-induction with inline assembly that may write memory or jump");
+        if (!isa<CallInst>(c))
+          throw Unsupported("k-induction with jumping inline assembly");
         continue;
       }
       Function *callee = ir::calledFunction(*c);
@@ -2324,7 +2324,9 @@ private:
 
   // Whether c holds at an arrival on its header.
   Term holds(const analysis::Candidate &c, Arrival &a) {
-    Term sum;
+    SmallVector<std::pair<Term, APInt>, 4> terms;
+    unsigned w = c.allowed[0].getBitWidth();
+    APInt constantSum(w, 0);
     for (const auto &[v, coefficient] : c.terms) {
       Term x;
       if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
@@ -2342,17 +2344,52 @@ private:
         x = enc.value(v);
       if (coefficient.getBitWidth() == 1) // a boolean term
         x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
-      if (!coefficient.isOne())
-        x = t.mul(t.bv(coefficient), x);
-      sum = sum ? t.add(sum, x) : x;
+      if (const APInt *k = t.constant(x)) {
+        constantSum += coefficient * (*k);
+        continue;
+      }
+      auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
+      if (it != terms.end())
+        it->second += coefficient;
+      else
+        terms.emplace_back(x, coefficient);
     }
-    if (c.modulus)
-      sum = t.urem(sum, t.bv(*c.modulus));
+    llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
     Term in = t.boolean(false);
-    for (const ConstantRange &r : c.allowed)
-      in = t.lor(in, r.isFullSet() ? t.boolean(true)
-                                   : t.ult(t.sub(sum, t.bv(r.getLower())),
-                                           t.bv(r.getUpper() - r.getLower())));
+    if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
+      APInt rhsConst = c.allowed[0].getLower() - constantSum;
+      auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
+      if (terms.empty()) {
+        in = t.boolean(rhsConst.isZero());
+      } else if (terms.size() == 1 && isUnit(terms[0].second)) {
+        APInt val = terms[0].second.isOne() ? rhsConst : -rhsConst;
+        in = t.eq(terms[0].first, t.bv(val));
+      } else if (terms.size() == 2 && rhsConst.isZero() && isUnit(terms[0].second) &&
+                 terms[0].second == -terms[1].second) {
+        in = t.eq(terms[0].first, terms[1].first);
+      } else {
+        Term sum;
+        for (const auto &[x, coeff] : terms) {
+          Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
+          sum = sum ? t.add(sum, term) : term;
+        }
+        in = t.ult(t.sub(sum, t.bv(rhsConst)), t.bv(1, w));
+      }
+    } else {
+      Term sum;
+      for (const auto &[x, coeff] : terms) {
+        Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
+        sum = sum ? t.add(sum, term) : term;
+      }
+      if (!constantSum.isZero() || !sum)
+        sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
+      if (c.modulus)
+        sum = t.urem(sum, t.bv(*c.modulus));
+      for (const ConstantRange &r : c.allowed)
+        in = t.lor(in, r.isFullSet() ? t.boolean(true)
+                                     : t.ult(t.sub(sum, t.bv(r.getLower())),
+                                             t.bv(r.getUpper() - r.getLower())));
+    }
     if (c.ifSignedLE)
       in = t.lor(t.lnot(t.sle(enc.value(c.ifSignedLE->first), enc.value(c.ifSignedLE->second))), in);
     return in;
@@ -2407,8 +2444,10 @@ private:
     if (is_contained(opts.candidateInner, l->getHeader()))
       collect(opts.candidates->innerBounds, opts.candidates->innerChecks, nullptr);
     if (assume)
-      for (auto [a, h] : zip(arrivals, all))
+      for (auto [a, h] : zip(arrivals, all)) {
         a.guard = t.land(a.guard, h);
+        enc.learn(h, a.facts);
+      }
   }
 
   // A summary skips header visits. A constant failed internal obligation
@@ -3176,14 +3215,18 @@ private:
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    // External havoc initializes bytes. Conditional calls may leave them
-    // uninitialized, so it cannot supply the pre-state's init flags.
-    if ((writes.printfEffects || writes.scanfEffects || writes.externalEffects) && opts.uninitCheck)
-      throw Unsupported(writes.scanfEffects ? "a loop transition with scanf under --ub-uninit-check"
-                        : writes.printfEffects
-                            ? "a loop transition with printf under --ub-uninit-check"
-                            : "a loop transition with an external call under --ub-uninit-check");
-    bool extended = writes.printfEffects || writes.scanfEffects || writes.externalEffects ||
+    // Opaque havoc initializes bytes. A conditional call or asm may leave
+    // them uninitialized, so it cannot supply the pre-state's init flags.
+    if ((writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
+         writes.externalEffects) && opts.uninitCheck) {
+      StringRef effect = writes.asmEffects    ? "inline asm"
+                         : writes.scanfEffects ? "scanf"
+                         : writes.printfEffects ? "printf"
+                                                : "an external call";
+      throw Unsupported("a loop transition with " + effect.str() + " under --ub-uninit-check");
+    }
+    bool extended = writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
+                    writes.externalEffects ||
                     writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
@@ -3284,7 +3327,21 @@ private:
         throw Unsupported("a loop transition with a varying or unbound pointer root");
       roots.push_back(enc.bound(v));
     }
-    if (!roots.empty()) {
+    if (writes.asmExternal || (writes.asmEffects && (writes.printfEffects || writes.scanfEffects ||
+                                                     writes.externalEffects))) {
+      roots.push_back(mem.outside());
+      for (GlobalVariable *g : externs)
+        roots.push_back(enc.value(g));
+      if (errnoObject)
+        roots.push_back(enc.value(errnoObject));
+    }
+    // Build the complete pointer closure before changing any bytes. Scalar
+    // stores cannot add edges, and asm havoc can only redistribute IDs in
+    // this set, so the same set covers every later header state.
+    SmallVector<Term, 8> asmObjects;
+    if (writes.asmEffects)
+      asmObjects = mem.loopCallObjects(st, roots);
+    if (!roots.empty() && !writes.asmEffects) {
       auto objects = mem.loopScalarObjects(st, roots, guard, invariantCondition);
       for (auto &object : objects) {
         if (object.garbage)
@@ -3437,6 +3494,11 @@ private:
           b = t.lor(b, enc.fresh(flag, "pre.init"));
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
+    }
+    if (writes.asmEffects) {
+      mem.havocLoopCall(after, asmObjects);
+      if (writes.asmExternal)
+        localeUnknown = true;
     }
     if (writes.printfEffects || writes.scanfEffects || writes.externalEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's
@@ -5068,18 +5130,23 @@ private:
   }
 
   // The fewest and the most bytes glibc writes, before padding to the field
-  // width, for a %p, %s, %lc or floating conversion of the argument a; none
-  // when no bound is known: a string that is not a constant and has no
-  // constant precision, a precision that is not a constant, a type the
-  // conversion does not take. %p is implementation-defined (C17 7.21.6.1p8):
-  // glibc, which the models follow, writes (nil) or 0x and the hex digits,
-  // after a sign for the + and space flags. The decimal point is one byte
-  // in the C locale and counts as MB_LEN_MAX bytes (16) in any other. With
-  // scan set, a string that is not a constant ends at the latest at the
-  // first byte of its object known to be zero in st.
+  // width, for a %p, %s, %ls, %lc or floating conversion of the argument a;
+  // none when no bound is known: a string that is not a constant and has no
+  // constant precision or known end, a precision that is not a constant, a
+  // type the conversion does not take. %p is implementation-defined (C17
+  // 7.21.6.1p8): glibc, which the models follow, writes (nil) or 0x and the
+  // hex digits, after a sign for the + and space flags. The decimal point is
+  // one byte in the C locale and counts as MB_LEN_MAX bytes (16) in any
+  // other; so does each thousands separator the grouping flag puts there,
+  // a single character in a locale glibc's localedef builds, between groups
+  // of at least one digit. With checked set, the string of a %s is checked
+  // to end inside its object (stringRead), so it has at most the bytes left
+  // in it but one. With scan set, a string that is not a constant ends at
+  // the latest at the first character of its object known to be zero in st.
   std::optional<std::pair<uint64_t, uint64_t>>
   conversionLength(char conv, StringRef l, Value *a, Term precision, bool alternate, bool sign,
-                   uint64_t ptr, bool cNumeric, bool scan, memory::State &st) {
+                   bool grouped, uint64_t ptr, bool cNumeric, bool checked, bool scan,
+                   memory::State &st) {
     using Range = std::pair<uint64_t, uint64_t>;
     const APInt *v = precision ? t.constant(precision) : nullptr;
     if (precision && (!v || v->getBitWidth() != 32))
@@ -5091,28 +5158,39 @@ private:
     Type *ty = a->getType();
     if (conv == 'p' && l.empty() && !precision && ty->isPointerTy())
       return Range(3, 2 + 2 * ptr + sign);
-    if (conv == 's' && l.empty() && ty->isPointerTy()) {
+    // A wide string writes at most its precision in bytes (C17 7.21.6.1p8),
+    // and MB_LEN_MAX bytes per character before its null one.
+    bool wide = (conv == 's' && l == "l") || conv == 'S';
+    if ((conv == 's' && l.empty()) || wide) {
+      if (!ty->isPointerTy())
+        return std::nullopt;
       StringRef s;
-      if (getConstantStringInfo(a, s)) {
+      if (!wide && getConstantStringInfo(a, s)) {
         uint64_t n = std::min<uint64_t>(s.size(), prec.value_or(UINT64_MAX));
         return Range(n, n);
       }
-      if (prec || !scan)
-        return prec ? std::optional(Range(0, *prec)) : std::nullopt;
-      // Only for a pointer into a live object, as strlenFunction requires:
-      // the bytes of any other say nothing about what printf reads.
+      if (prec)
+        return Range(0, *prec);
       Term q = enc.value(a);
-      const APInt *obj = t.constant(mem.object(q));
       const APInt *size = t.constant(mem.size(mem.object(q)));
       const APInt *off = t.constant(mem.offset(q));
-      if (!obj || obj->isZero() || !size || !off || off->uge(*size) ||
-          (*size - *off).ugt(memory::Memory::MaxBytes) || !t.isFalse(dead(q, st)))
+      if (!size || !off || off->uge(*size))
         return std::nullopt;
-      Type *i8 = Type::getInt8Ty(a->getContext());
-      for (uint64_t i = 0, e = (*size - *off).getZExtValue(); i < e; ++i)
-        if (t.isTrue(t.eq(enc.assuming(mem.load(st, mem.advance(q, t.bv(i, mem.pointerBits())), i8)),
-                          t.bv(0, 8))))
-          return Range(0, i);
+      // Only for a pointer into a live object, as strlenFunction requires:
+      // the bytes of any other say nothing about what printf reads.
+      const APInt *obj = t.constant(mem.object(q));
+      if (scan && obj && !obj->isZero() && (*size - *off).ule(memory::Memory::MaxBytes) &&
+          t.isFalse(dead(q, st))) {
+        unsigned bytes = wide ? 4 : 1; // wchar_t on Linux
+        Type *ch = Type::getIntNTy(a->getContext(), 8 * bytes);
+        for (uint64_t i = 0, e = (*size - *off).getZExtValue() / bytes; i < e; ++i)
+          if (t.isTrue(t.eq(enc.assuming(mem.load(
+                                st, mem.advance(q, t.bv(i * bytes, mem.pointerBits())), ch)),
+                            t.bv(0, 8 * bytes))))
+            return Range(0, wide ? 16 * i : i);
+      }
+      if (checked && !wide)
+        return Range(0, (*size - *off).getZExtValue() - 1);
       return std::nullopt;
     }
     if ((conv == 'c' && l == "l") || conv == 'C')
@@ -5129,16 +5207,19 @@ private:
     uint64_t p = prec.value_or(!hex ? 6 : ty->isDoubleTy() ? 13 : ty->isX86_FP80Ty() ? 15 : 28);
     uint64_t radix = cNumeric ? 1 : 16;
     uint64_t point = p || alternate ? radix : 0, exponent = extended ? 6 : 5;
+    // The integer digits with a separator after each but the last; %e and
+    // %a have one.
+    auto digits = [&](uint64_t n) { return grouped && !cNumeric ? n + 16 * (n - 1) : n; };
     switch (conv) {
     case 'f':
     case 'F':
-      return Range(1, 1 + (extended ? 4933 : 309) + point + p);
+      return Range(1, 1 + digits(extended ? 4933 : 309) + point + p);
     case 'e':
     case 'E':
       return Range(1, 2 + point + p + exponent);
     case 'g':
     case 'G':
-      return Range(1, 1 + std::max<uint64_t>(p, 1) + radix + exponent);
+      return Range(1, 1 + digits(std::max<uint64_t>(p, 1)) + radix + exponent);
     default:
       return Range(1, 4 + point + p + 1 + exponent);
     }
@@ -5173,6 +5254,7 @@ private:
     // The numeric locale chooses the decimal point and the separators of
     // the grouping flag; the C locale has a one-byte point and no separator.
     bool cNumeric = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_numeric"));
+    bool cMessages = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_messages"));
     auto length = [&](uint64_t lo, std::optional<uint64_t> hi) {
       lower = std::min(limit, lower + lo);
       upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
@@ -5227,8 +5309,18 @@ private:
         break;
       StringRef l = f.slice(from, i);
       if (f[i] == 'm') {
+        // glibc writes strerror(errno) as %s would. The C locale leaves it
+        // untranslated: at most 49 bytes, "Invalid or incomplete multibyte
+        // or wide character" (2.42), and 25 for a number it does not know.
+        const APInt *v = precision ? t.constant(precision) : nullptr;
         count.reset();
-        length(0, std::nullopt);
+        if (libc && cMessages && fieldWidth && (!precision || (v && v->getBitWidth() == 32))) {
+          uint64_t most = v && !v->isNegative() ? std::min<uint64_t>(49, v->getZExtValue()) : 49;
+          length(*fieldWidth, std::max(most, *fieldWidth));
+          boundedOutput = true;
+        } else {
+          length(0, std::nullopt);
+        }
         continue;
       }
       Value *a = c.getArgOperand(arg++);
@@ -5236,10 +5328,14 @@ private:
         // A string is read through its end or its precision, unless a wide
         // conversion before it may have failed first.
         const APInt *digits = precision ? t.constant(precision) : nullptr;
-        if (f[i] == 's' && l.empty() && wide.empty() && (!precision || digits) &&
-            a->getType()->isPointerTy())
+        bool checked = f[i] == 's' && l.empty() && wide.empty() && (!precision || digits) &&
+                       a->getType()->isPointerTy();
+        if (checked)
           stringRead(c, t.land(guard, reached), enc.value(a), input,
                      digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX, true);
+        // Whether stringRead checks that the string ends inside its object,
+        // or makes the run incomplete where it cannot (unchecked).
+        checked &= !opts.uninitCheck && accessChecked();
         // Examined at the next %n, so none after the last.
         if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
           wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
@@ -5252,7 +5348,7 @@ private:
           length(n, n);
         } else if (libc && StringRef("diuoxX").contains(f[i]) && a->getType()->isIntegerTy() &&
                    (ptr == 4 || ptr == 8) &&
-                   (!grouped || cNumeric) && fieldWidth &&
+                   fieldWidth &&
                    (l.empty() || l == "hh" || l == "h" || l == "l" || l == "ll" ||
                     l == "q" || l == "j" || l == "z" || l == "t")) {
           const APInt *v = precision ? t.constant(precision) : nullptr;
@@ -5269,13 +5365,19 @@ private:
             uint64_t prefix = f[i] == 'd' || f[i] == 'i' ? 1
                               : alternate ? f[i] == 'o' ? 1 : 2 : 0;
             uint64_t lo = prec || (alternate && f[i] == 'o') ? 1 : 0;
-            length(std::max(lo, *fieldWidth),
-                   std::max(*fieldWidth, std::max(digits, prec) + prefix));
+            // Outside the C locale the grouping flag puts a separator of at
+            // most MB_LEN_MAX bytes after each digit but the last, as in
+            // conversionLength.
+            uint64_t most = std::max(digits, prec);
+            if (grouped && !cNumeric)
+              most += 16 * (most - 1);
+            length(std::max(lo, *fieldWidth), std::max(*fieldWidth, most + prefix));
             boundedOutput = true;
           }
-        } else if (auto n = libc && (!grouped || cNumeric) && fieldWidth
-                                ? conversionLength(f[i], l, a, precision, alternate, sign, ptr,
-                                                   cNumeric, f.substr(i).contains('%'), input)
+        } else if (auto n = libc && fieldWidth
+                                ? conversionLength(f[i], l, a, precision, alternate, sign,
+                                                   grouped, ptr, cNumeric, checked,
+                                                   f.substr(i).contains('%'), input)
                                 : std::nullopt) {
           length(std::max(n->first, *fieldWidth), std::max(n->second, *fieldWidth));
           boundedOutput = true;

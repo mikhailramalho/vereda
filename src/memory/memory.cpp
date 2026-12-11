@@ -2300,7 +2300,6 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   std::vector<uint64_t> r;
   std::vector<Term> work{p};
   llvm::SmallVector<Term, 8> arrayWork;
-  unsigned arrays = 0;
   llvm::SmallPtrSet<const void *, 16> seen;
   bool fromMemory = false;
   while (!work.empty() || !arrayWork.empty()) {
@@ -2310,12 +2309,10 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
       if (!seen.insert(e.id()).second)
         continue;
       // Follow the possible values of a provenance read, independent of
-      // its index. Unexplained arrays and budget exhaustion retain a
-      // conservative fallback.
-      if (++arrays > 256) {
-        // Use the same exposed-object fallback as an unexplained array.
-        fromMemory = true;
-      } else if (Term value = t.filledWith(e)) {
+      // its index. Explained lambdas can name private objects, so neither
+      // a lambda leaf nor a long explained DAG may use the exposed-only
+      // fallback. The visited set bounds traversal without dropping IDs.
+      if (Term value = t.filledWith(e)) {
         work.push_back(value);
       } else if (t.stored(e, x, c, y)) {
         arrayWork.push_back(x);
@@ -2323,6 +2320,12 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
       } else if (t.choice(e, c, x, y)) {
         arrayWork.push_back(x);
         arrayWork.push_back(y);
+      } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
+        // The summaries include every pointer the lambda may contain.
+        // Ignoring copy-source/destination filters is conservative for a
+        // query independent of the selected index.
+        for (const ProvEdge &edge : it->second.second)
+          arrayWork.push_back(edge.array);
       } else {
         fromMemory = true;
       }
@@ -3693,6 +3696,85 @@ Term Memory::into(Term obj, uint64_t o, bool integers,
     return r;
   };
   return walk(obj);
+}
+
+llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Term> roots) {
+  auto edges = pointers(st);
+  llvm::DenseSet<uint64_t> seen;
+  SmallVector<uint64_t, 8> pending;
+  for (Term p : roots)
+    for (uint64_t id : candidates(p))
+      if (seen.insert(id).second)
+        pending.push_back(id);
+  SmallVector<Term, 8> result;
+  while (!pending.empty()) {
+    uint64_t id = pending.pop_back_val();
+    if (id >= objects.size())
+      throw Unsupported("a loop asm write into an unknown object");
+    // Field storage shares its containing object's pointer edges. Include
+    // the owner so forgetting a field cannot hide an edge in a later header.
+    if (auto owner = fieldOwners.find(id); owner != fieldOwners.end())
+      if (seen.insert(owner->second).second)
+        pending.push_back(owner->second);
+    // Constant objects can carry pointers too: follow before skipping writes.
+    auto found = edges.find(id);
+    if (found != edges.end())
+      for (const auto &[next, condition] : found->second)
+        if (seen.insert(next).second)
+          pending.push_back(next);
+    result.push_back(ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)));
+  }
+  return result;
+}
+
+void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
+  if (ps.empty())
+    return;
+  unsigned width = std::max(1u, llvm::Log2_64_Ceil(ps.size() + 1));
+  SmallVector<uint64_t, 8> pending;
+  for (Term p : ps) {
+    uint64_t id = t.constant(object(p))->getZExtValue();
+    if (!objects[id].constant) {
+      havocObject(st, id, t.bv(IntProvenance, ObjBits));
+      pending.push_back(id);
+    }
+  }
+  llvm::DenseSet<uint64_t> seen;
+  while (!pending.empty()) {
+    uint64_t id = pending.pop_back_val();
+    if (!seen.insert(id).second)
+      continue;
+    if (auto fields = fieldStorage.find(id); fields != fieldStorage.end())
+      for (const FieldStorage &field : fields->second.fields)
+        pending.push_back(field.object);
+    if (shifts.lookup(id))
+      continue; // Element arrays cannot contain pointers.
+    SMTSortRef index = owned.count(id) ? s.mkBVSort(ptrBits) : pointerSort();
+    std::string name = "loop_asm_provenance#" + std::to_string(fresh++);
+    Term selectors = t.symbol(name, s.mkArraySort(index, s.mkBVSort(width)));
+    State::Cell cell = *st.separate.find({id, 0});
+    // Independent choices per byte and object cover mixed pointers already
+    // present at the header, as well as different histories of asm calls.
+    cell.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)), name + ".ids",
+                         [this, selectors, targets = std::vector<Term>(ps.begin(), ps.end()),
+                          width](Term j) {
+                           Term pick = t.select(selectors, j);
+                           Term value = t.bv(IntProvenance, ObjBits);
+                           unsigned tag = 0;
+                           for (Term p : targets)
+                             value = t.ite(t.eq(pick, t.bv(++tag, width)), object(p), value);
+                           return value;
+                         });
+    // Each possible edge is unconditional in the conservative graph. A
+    // fresh selector here would be unrelated to the bytes' selectors and
+    // could incorrectly suppress a subsequent body call's writes.
+    auto &below = provBelow[cell.prov.id()];
+    below.first = cell.prov;
+    for (Term p : ps)
+      below.second.push_back({t.constArray(index, object(p)), std::nullopt,
+                              owned.count(id) != 0});
+    st.separate.set({id, 0}, cell);
+  }
 }
 
 void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,

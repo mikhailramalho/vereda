@@ -360,16 +360,30 @@ static int c_collation = 1;
 // The walker uses this for wide output conversions. A locale request may
 // fail, so leaving the C locale only permits non-ASCII conversion success.
 volatile int __vereda_c_ctype = 1;
-// The same for the decimal point and digit grouping of bodyless output.
+// The same for the decimal point and digit grouping of bodyless output,
 volatile int __vereda_c_numeric = 1;
+// and for the messages %m writes untranslated.
+volatile int __vereda_c_messages = 1;
+
+// "C" and "POSIX" name the C locale, which every implementation has (C17
+// 7.11.1.1p3, POSIX), so selecting it cannot fail; any other name, ""
+// included, may select another locale. Compared without a loop, so that
+// no bound is needed to unwind one.
+static int c_locale_name(const char *s) {
+  return (s[0] == 'C' && !s[1]) ||
+         (s[0] == 'P' && s[1] == 'O' && s[2] == 'S' && s[3] == 'I' && s[4] == 'X' && !s[5]);
+}
 
 char *setlocale(int category, const char *locale) {
   if (locale) {
+    int c = c_locale_name(locale);
     c_collation = 0;
     if (category == LC_CTYPE || category == LC_ALL)
-      __vereda_c_ctype = 0;
+      __vereda_c_ctype = c;
     if (category == LC_NUMERIC || category == LC_ALL)
-      __vereda_c_numeric = 0;
+      __vereda_c_numeric = c;
+    if (category == LC_MESSAGES || category == LC_ALL)
+      __vereda_c_messages = c;
   }
   return __VERIFIER_nondet_pointer();
 }
