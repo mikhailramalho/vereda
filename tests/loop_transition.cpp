@@ -999,12 +999,14 @@ entry:
   }
 }
 
-// A symbolic root may be any object, so a lifetime change in the loop is
-// refused even when its operand looks unrelated. A global root keeps it.
+// Arguments cannot name a current-frame local, even if it escapes. Other
+// symbolic roots require a private local; a known global stays disjoint.
 void pointerPhiSymbolicLifetime() {
-  for (const char *root : {"%root", "@g"}) {
-    Run r(std::string(R"(
+  for (bool captured : {false, true})
+    for (const char *root : {"%root", "@g", "%loaded", "%integer", "%selected"}) {
+      Run r(std::string(R"(
 @g = global [4 x i8] zeroinitializer
+@seed = global ptr @g
 declare void @llvm.lifetime.start.p0(ptr captures(none))
 declare void @llvm.lifetime.end.p0(ptr captures(none))
 define i32 @read(ptr captures(none) %p) memory(argmem: read) {
@@ -1014,9 +1016,16 @@ define i32 @read(ptr captures(none) %p) memory(argmem: read) {
 define i64 @walk(ptr %root) noinline {
 entry:
   %tmp = alloca i32
+)") + (captured ? "  store ptr %tmp, ptr @seed\n" : "") + R"(
+  %loaded = load volatile ptr, ptr @seed
+  %bits = call i32 @__VERIFIER_nondet_int()
+  %wide = zext i32 %bits to i64
+  %integer = inttoptr i64 %wide to ptr
+  %choose = icmp ne i32 %bits, 0
+  %selected = select i1 %choose, ptr %root, ptr %loaded
   br label %loop
 loop:
-  %p = phi ptr [)") + root + R"(, %entry], [%next, %body]
+  %p = phi ptr [)" + root + R"(, %entry], [%next, %body]
   %n = call i32 @__VERIFIER_nondet_int()
   %go = icmp ne i32 %n, 0
   br i1 %go, label %body, label %exit
@@ -1037,11 +1046,11 @@ entry:
   ret i32 %low
 }
 )", "loop", 0, false, "walk");
-    if (llvm::StringRef(root) == "%root")
-      assert(r.error.find("lifetime effects") != std::string::npos && r.out.empty());
-    else
-      assert(r.error.empty() && r.out.size() == 1);
-  }
+      if (captured && llvm::StringRef(root) != "%root" && llvm::StringRef(root) != "@g")
+        assert(r.error.find("lifetime effects") != std::string::npos && r.out.empty());
+      else
+        assert(r.error.empty() && r.out.size() == 1);
+    }
 }
 
 void pointerPhiUnion() {

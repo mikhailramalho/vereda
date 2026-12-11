@@ -1,0 +1,21 @@
+# Pointer-phi lifetime markers
+
+`anyIteration` used one symbolic-object flag to reject all lifetime markers in a loop containing pointer phis. That rejects a scoped local even when the pointer root cannot refer to its storage.
+
+The audit now also records whether every symbolic underlying root is an argument of the loop's function. Arguments predate the current activation, so they cannot name an alloca created by that activation. A marker on a current-frame alloca distinct from every known phi root is safe in that case. For any other symbolic root (including pre-loop loads, integer-derived pointers, or selections with non-argument symbolic underlying roots), LLVM's `PointerMayBeCaptured` must report no capture of any component of the alloca, including returns. Empty underlying-root sets fail the argument proof. The capture query uses LLVM's conservative default traversal limit.
+
+Known roots still exclude lifetime changes to their own objects. Foreign-frame markers, unexplained marker operands, and symbolic roots potentially naming globals remain refused. The independent free, realloc, stackrestore, and indirect-call refusals are unchanged. This only admits a transition to the existing memory/write audit; it does not relax that audit, manufacture a ranking argument, or constrain symbolic pointers to valid addresses.
+
+The original positive regression used a volatile store to its local. LLVM treats that use as capturing its address, so the independent `holdsNoPointers` audit still rejects the volatile object after lifetime admission. The original regression keeps its exact program and UNKNOWN expectation, with a corrected explanation. A new argument-root positive regression uses an ordinary scoped local. This avoids expanding this change into volatile capture semantics.
+
+Regressions cover current-function arguments, a volatile pre-loop loaded root with a private local, an address stored into memory reachable from a loaded root, and a cyclic successor walk with a scoped local. Both data models are checked. Native ASan/UBSan runs use deterministic definitions of the verifier builtins (n = 1000) and `-fno-finite-loops`; nonterminating cases are killed after two seconds. LeakSanitizer is disabled because the sandbox prevents its ptrace-based leak scan; ASan and UBSan remain enabled.
+
+The existing `pointerPhiSymbolicLifetime` unit had the old blanket-refusal expectation. It now checks argument, global, loaded, inttoptr and select roots with both private and escaped locals: arguments and the disjoint known global admit the marker in either case; the other roots admit only the private local. This catches capture-policy regressions independently of the later write audit.
+
+Both positive C regressions change UNKNOWN to TRUE in 32-bit and 64-bit models. The original volatile program, escaping-local negative, cyclic-list negative and existing lifetime negative remain UNKNOWN. Native ASan/UBSan runs exit normally for terminating programs and time out without diagnostics for nonterminating programs.
+
+The 2,657 termination tasks were run with main (4efb5fc4) and this change, with each task's data model, termination.prp, incremental BMC, k-induction, 30-second KILL limits and at most 20 tasks concurrently. Baseline: 1,296 TRUE, 171 FALSE_TERMINATION, 52 UNKNOWN, 1,138 timeouts. Candidate: 1,297 TRUE, 187 FALSE_TERMINATION, 52 UNKNOWN, 1,121 timeouts. No definitive answer was lost or became wrong. The only verdict changes were 16 timeouts becoming FALSE_TERMINATION and one becoming TRUE; timing-dependent gains are not attributed to this change. The manifest's 22 witness-validation entries were verified as programs using their source inputs and verification expectations, rather than witness-validity expectations.
+
+The final suite halves report `100% tests passed, 0 tests failed out of 2085` (93.92 seconds) and `100% tests passed, 0 tests failed out of 2084` (137.59 seconds), with five existing skips in total. The first half was rerun after correcting its stale transition-unit expectation. The pointer-phi group reports zero failures out of 60 tests (two existing skips), and the expanded transition unit passes.
+
+Follow-up issues: #1081 stays open for its original example, whose volatile access LLVM treats as capturing tmp's address, so the scalar-write audit still refuses it.
