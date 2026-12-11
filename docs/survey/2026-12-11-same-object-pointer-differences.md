@@ -67,4 +67,19 @@ modes, termination_pointer_phi_list_safe in both modes, and
 path_facts_late_branch. All new invocations run. The review directory is
 removed, and git diff --check passes.
 
+The 32_floppy regression comes from the first PR commit's callee exposure
+walk, rather than the same-object difference restriction: only the model's
+`__vereda_errno` changes from exposed to private when its accessor has no
+escaping caller. Its known-byte map is flushed five times instead of once;
+other objects' exposure decisions and flush counts are unchanged. The library
+can obtain errno independently of the program's call graph, so the shared
+exposure predicate now explicitly keeps that model object exposed. This keeps
+the callee proof and cross-object fixes. There is no serialized formula growth:
+the original PR's bound-1/2 dumps have 1,831,772/1,870,393 bytes and
+5,126/5,222 unique term nodes (resolving let aliases); main has
+1,857,814/1,896,504 bytes and 5,150/5,246 nodes. Fixed dumps are byte-for-byte
+identical to main at both bounds. Both give FAILED on 32_floppy, and with the formulas identical, main's time.
+The errno alias test fails natively and under Vereda, with or without this
+change; it guards the exposure, not the cost.
+
 Follow-up issues: none.

@@ -728,6 +728,10 @@ private:
   }
 
   bool exposed(const Value *v) {
+    // The library can obtain errno through its own accessor, even when the
+    // program never calls __errno_location or otherwise exposes its address.
+    if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
+      return true;
     struct Tracker : CaptureTracker {
       bool exposed = false;
       SmallVector<const Value *, 8> work;
