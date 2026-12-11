@@ -9,6 +9,7 @@
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/CycleAnalysis.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
@@ -2555,6 +2556,77 @@ static AsmDefiners asmDefiners(Module &m) {
   return definers;
 }
 
+// Read literal data in the target's little-endian order, then decode only
+// x86 NOPs. Keep operand punctuation: splitting expressions into words could
+// accidentally turn a relocation or arithmetic expression into accepted bytes.
+static bool asmDataNops(StringRef statement, const Triple &triple) {
+  if (!triple.isX86())
+    return false;
+  statement = statement.trim();
+  // Labels may be glued to the directive.
+  if (statement.contains(':'))
+    statement = statement.substr(statement.rfind(':') + 1).ltrim();
+  size_t blank = statement.find_first_of(" \t");
+  StringRef directive = statement.take_front(blank);
+  StringRef operands = blank == StringRef::npos ? StringRef() : statement.substr(blank);
+  unsigned width = StringSwitch<unsigned>(directive.lower())
+                       .Case(".byte", 1).Case(".word", 2).Case(".long", 4).Default(0);
+  if (!width)
+    return false;
+  SmallVector<uint8_t, 16> bytes;
+  do {
+    auto [operand, rest] = operands.split(',');
+    operand = operand.trim();
+    uint64_t value;
+    if (operand.empty() || !isDigit(operand.front()) || operand.getAsInteger(0, value) ||
+        value >= (uint64_t(1) << (width * 8)))
+      return false;
+    for (unsigned i = 0; i < width; ++i)
+      bytes.push_back(value >> (8 * i));
+    if (rest.empty()) {
+      if (operands.ends_with(","))
+        return false;
+      break;
+    }
+    operands = rest;
+  } while (true);
+  size_t i = 0;
+  while (i < bytes.size()) {
+    size_t start = i;
+    while (i < bytes.size() && bytes[i] == 0x66)
+      ++i;
+    if (i == bytes.size())
+      return false;
+    if (bytes[i] == 0x90) {
+      ++i;
+    } else {
+      if (bytes.size() - i < 3 || bytes[i] != 0x0f || bytes[i + 1] != 0x1f)
+        return false;
+      unsigned modrm = bytes[i + 2], mod = modrm >> 6, rm = modrm & 7;
+      if ((modrm & 0x38) != 0) // Only /0 is NOP.
+        return false;
+      i += 3;
+      unsigned displacement = mod == 1 ? 1 : mod == 2 ? 4 : 0;
+      if (mod != 3 && rm == 4) {
+        if (i == bytes.size())
+          return false;
+        unsigned base = bytes[i++] & 7;
+        if (mod == 0 && base == 5)
+          displacement = 4;
+      } else if (mod == 0 && rm == 5) {
+        displacement = 4;
+      }
+      if (bytes.size() - i < displacement)
+        return false;
+      i += displacement;
+    }
+    // Longer instructions fault, even if their opcode would otherwise be NOP.
+    if (i - start > 15)
+      return false;
+  }
+  return true;
+}
+
 static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
   SmallVector<CallInst *, 8> asms;
   for (Function &f : m)
@@ -2602,13 +2674,14 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
       if (w.empty())
         continue;
       std::string first = (glued.empty() ? w[0] : glued).lower();
-      // Data where the asm stands is code no one reads here (.byte 0xff,
-      // 0xd0 is call *%rax), and so is what any directive but these makes.
+      // Data where the asm stands is code (.byte 0xff, 0xd0 is call
+      // *%rax). Only literal x86 NOPs and these metadata directives pass.
       if (first == ".section" || first == ".pushsection")
         away = leavesCode(w, *c->getFunction());
       else if (first == ".previous" || first == ".popsection" || first == ".text")
         away = false;
       else if (first[0] == '.' && !away &&
+               !asmDataNops(statement, m.getTargetTriple()) &&
                !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
                                          ".global", ".type", ".size"},
                                         StringRef(first)))
