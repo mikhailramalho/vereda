@@ -12,10 +12,161 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/KnownBits.h>
 
 using namespace llvm;
 
 namespace vereda::analysis {
+
+namespace {
+
+struct LocalInteger {
+  const AllocaInst *object;
+  uint64_t low, high, size;
+};
+
+// A full-width address plus an offset that cannot leave its stack object.
+// Bound every intermediate offset too; never infer provenance from a use alone.
+std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
+  auto *i = dyn_cast<Instruction>(v);
+  if (!i || depth >= 16)
+    return std::nullopt;
+  const DataLayout &dl = i->getModule()->getDataLayout();
+  unsigned bits = dl.getPointerSizeInBits();
+  if (!v->getType()->isIntegerTy(bits) || bits > 64)
+    return std::nullopt;
+  if (auto *cast = dyn_cast<PtrToIntInst>(i)) {
+    if (cast->getPointerAddressSpace())
+      return std::nullopt;
+    APInt offset(bits, 0);
+    const Value *root = cast->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        dl, offset, /*AllowNonInbounds=*/true);
+    auto *a = dyn_cast<AllocaInst>(root);
+    if (!a || !a->isStaticAlloca() || a->getFunction() != i->getFunction() ||
+        offset.isNegative())
+      return std::nullopt;
+    auto size = a->getAllocationSize(dl);
+    if (!size || size->isScalable() || offset.ugt(size->getFixedValue()))
+      return std::nullopt;
+    return LocalInteger{a, offset.getZExtValue(), offset.getZExtValue(),
+                        size->getFixedValue()};
+  }
+  if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub)
+    return std::nullopt;
+  auto base = localInteger(i->getOperand(0), depth + 1);
+  const Value *delta = i->getOperand(1);
+  if (!base && i->getOpcode() == Instruction::Add) {
+    base = localInteger(i->getOperand(1), depth + 1);
+    delta = i->getOperand(0);
+  }
+  if (!base)
+    return std::nullopt;
+  KnownBits known = computeKnownBits(delta, dl, nullptr, nullptr, nullptr,
+                                    /*UseInstrInfo=*/false);
+  uint64_t low = known.getMinValue().getZExtValue();
+  uint64_t high = known.getMaxValue().getZExtValue();
+  if (i->getOpcode() == Instruction::Add) {
+    if (high > base->size - base->high)
+      return std::nullopt;
+    base->low += low;
+    base->high += high;
+  } else {
+    if (high > base->low)
+      return std::nullopt;
+    base->low -= high;
+    base->high -= low;
+  }
+  return base;
+}
+
+} // namespace
+
+const AllocaInst *frameLocalAddress(const Value *v) {
+  auto *cast = dyn_cast<IntToPtrInst>(v);
+  if (!cast || cast->getAddressSpace())
+    return nullptr;
+  auto local = localInteger(cast->getOperand(0));
+  return local && local->object->getFunction() == cast->getFunction()
+             ? local->object : nullptr;
+}
+
+bool framePrivateLocal(const AllocaInst *a) {
+  if (!a->isStaticAlloca())
+    return false;
+  if (!capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
+                                           capturesAnything).WithRet))
+    return true;
+  struct Tracker : CaptureTracker {
+    const AllocaInst *a;
+    SmallPtrSet<const Value *, 32> seen;
+    bool escaped = false;
+    explicit Tracker(const AllocaInst *a) : a(a) {}
+    void tooManyUses() override { escaped = true; }
+    bool addresses(const Value *root) {
+      SmallVector<const Value *, 8> work{root};
+      SmallPtrSet<const Value *, 16> pointers;
+      while (!work.empty()) {
+        const Value *v = work.pop_back_val();
+        if (!pointers.insert(v).second)
+          continue;
+        for (const Use &use : v->uses()) {
+          auto *i = dyn_cast<Instruction>(use.getUser());
+          if (!i || i->getFunction() != a->getFunction())
+            return false;
+          if (isa<GetElementPtrInst, BitCastInst>(i))
+            work.push_back(i);
+          else if (auto *load = dyn_cast<LoadInst>(i);
+                   load && &use == &load->getOperandUse(0))
+            continue;
+          else if (auto *store = dyn_cast<StoreInst>(i);
+                   store && &use == &store->getOperandUse(1))
+            continue;
+          else
+            return false;
+        }
+      }
+      return true;
+    }
+    bool integers(const Value *root) {
+      SmallVector<const Value *, 8> work{root};
+      while (!work.empty()) {
+        const Value *v = work.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        for (const User *u : v->users()) {
+          auto *i = dyn_cast<Instruction>(u);
+          if (!i || i->getFunction() != a->getFunction())
+            return false;
+          if (isa<IntToPtrInst>(i)) {
+            if (frameLocalAddress(i) != a || !addresses(i))
+              return false;
+          } else if (i->getOpcode() == Instruction::Add ||
+                     i->getOpcode() == Instruction::Sub) {
+            auto local = localInteger(i);
+            if (!local || local->object != a)
+              return false;
+            work.push_back(i);
+          } else {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    Action captured(const Use *u, UseCaptureInfo ci) override {
+      if (auto *cast = dyn_cast<PtrToIntInst>(u->getUser())) {
+        auto local = localInteger(cast);
+        escaped |= !local || local->object != a || !integers(cast);
+        return escaped ? Stop : ContinueIgnoringReturn;
+      }
+      escaped |= capturesAnything(ci.UseCC);
+      return escaped ? Stop : Continue;
+    }
+  } tracker(a);
+  PointerMayBeCaptured(a, &tracker);
+  return !tracker.escaped;
+}
 
 bool printfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
   auto *f = ir::calledFunction(c);
@@ -138,6 +289,8 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "free" || name.starts_with("__vereda_check_") ||
          name == "__vereda_uninitialised" || name == "__vereda_object_size" ||
          name == "__vereda_library_held" ||
+         // The walker turns this trap into a check, with no memory write.
+         name == "llvm.ubsantrap" ||
          name == "__ubsan_handle_divrem_overflow_abort" ||
          name == "__ubsan_handle_invalid_builtin_abort" ||
          name == "__ubsan_handle_float_cast_overflow_abort" || name.starts_with("llvm.lifetime") ||
@@ -221,6 +374,10 @@ struct Writes {
       getUnderlyingObjects(p, under);
       for (const Value *o : under) {
         auto *a = dyn_cast<AllocaInst>(o);
+        // Unlike an arbitrary inttoptr, this address provably stays in the
+        // callee's local range. The call audit separately proves no escape.
+        if (!a && inCallee)
+          a = frameLocalAddress(o);
         if (isa<GlobalVariable>(o) || (a && a->getFunction() == l.getHeader()->getParent() &&
                                      !l.contains(a)))
           result.objects.insert(o);
@@ -481,8 +638,7 @@ LoopWrites scan(const Loop &l) {
     // return. Only extended loops need this capture proof; known-only loops
     // keep their existing local handling without extra capture queries.
     for (const AllocaInst *a : w.calleeLocals)
-      if (capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
-                                                capturesAnything).WithRet))
+      if (!framePrivateLocal(a))
         throw Unsupported("a loop transition with an allocation in its body");
     if (w.result.usesMappedRoots)
       w.mapFormals();

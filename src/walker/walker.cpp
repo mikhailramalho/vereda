@@ -1892,14 +1892,14 @@ private:
       // A static local of a function called from the loop is made after the
       // arbitrary header state and dies at the return. When neither its
       // address nor its provenance leaves the call (no store of it, no
-      // return, no capturing call, no integer cast), no later header state
-      // can name it, so that state needs no object for it. Dynamic allocas,
+      // return, no capturing call, only bounded frame-local integer casts),
+      // no later header state can name it, so that state needs no object for
+      // it. Dynamic allocas,
       // those of the loop's own function and captured ones remain refused.
       auto privateLocal = [&](const Value *v) {
         auto *a = dyn_cast<AllocaInst>(v);
         return a && body && a->isStaticAlloca() &&
-               !capturesAnything(
-                   PointerMayBeCaptured(a, CaptureComponents::All, capturesAnything).WithRet);
+               analysis::framePrivateLocal(a);
       };
       if (inside && isa<AllocaInst>(i) && !privateLocal(&i))
         throw Unsupported("k-induction with allocation in the loop or its calls");
@@ -1921,7 +1921,7 @@ private:
           continue;
         if (n.starts_with("llvm.lifetime") || n.starts_with("llvm.stacksave") ||
             n.starts_with("llvm.stackrestore"))
-          throw Unsupported("k-induction with a lifetime-changing intrinsic");
+          throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
         for (unsigned arg = 0; arg < c->arg_size(); ++arg)
           if (c->paramHasAttr(arg, Attribute::ByVal) ||
               c->paramHasAttr(arg, Attribute::InAlloca) ||
@@ -1952,8 +1952,11 @@ private:
         continue;
       if (callee->isIntrinsic()) {
         if (inside && !(c->doesNotAccessMemory() || isa<DbgInfoIntrinsic>(c) ||
-                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume))
-          throw Unsupported("k-induction with a lifetime-changing intrinsic");
+                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume ||
+                        // The walk emits a check and ends the trap path; LLVM
+                        // models its runtime effect as an inaccessible write.
+                        callee->getIntrinsicID() == Intrinsic::ubsantrap))
+          throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
         continue;
       }
       if (callee->isDeclaration()) {
@@ -2897,22 +2900,16 @@ private:
         plans.push_back({p, std::move(init)});
     };
     SmallVector<Term, 8> roots;
-    // A root that is a choice the arrivals' common facts settle is the arm
-    // they pick: malloc's result is null where the size does not fit, a test
-    // the walk folds under n < 100000 without adding it to the guard, which
-    // is all Memory::loopScalarObjects reads. The facts are about terms no
-    // iteration changes and the root is bound before the loop, so the arm
-    // holds at every header the pre-state covers (#1411).
-    auto settled = [&](Term p) {
+    // The arrivals' common facts settle allocation choices, including those
+    // nested in an invariant pointer slot's value. These facts concern terms
+    // fixed before the loop, not its fresh phis or havocked bytes. A null
+    // write is not checked under no-overflow, so only a proved condition may
+    // exclude the null arm; the base case cannot justify discarding it.
+    auto invariantCondition = [&](const Term &c) {
       auto saved = std::exchange(enc.facts, facts);
-      for (Term c, x, y; t.projectedChoice(p, c, x, y);) {
-        Term v = enc.assuming(c);
-        if (!t.constant(v))
-          break;
-        p = t.isTrue(v) ? x : y;
-      }
+      Term v = enc.assuming(c);
       enc.facts = std::move(saved);
-      return p;
+      return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
     };
     struct LoadedSlot {
       Term pointer, value;
@@ -2984,10 +2981,10 @@ private:
                     !l->contains(i) && fi.dt.dominates(i, header) && current(fi.li, i, l);
       if (!invariant || !enc.bound(v))
         throw Unsupported("a loop transition with a varying or unbound pointer root");
-      roots.push_back(settled(enc.bound(v)));
+      roots.push_back(enc.bound(v));
     }
     if (!roots.empty()) {
-      auto objects = mem.loopScalarObjects(st, roots, guard);
+      auto objects = mem.loopScalarObjects(st, roots, guard, invariantCondition);
       for (auto &object : objects) {
         if (object.garbage)
           throw Unsupported("a loop transition writing an object with garbage provenance");
