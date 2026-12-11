@@ -1654,6 +1654,62 @@ bool Terms::negates(const Ref &c, const Ref &x, const Node *nx) const {
   return nc && nc->op == Op::Not && nc->a == x;
 }
 
+bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
+  auto unequal = [&](const Ref &term) -> const Node * {
+    const Node *n = node(term);
+    if (!n || n->op != Op::Not)
+      return nullptr;
+    n = node(n->a);
+    return n && n->op == Op::Eq && n->a.isBV() ? n : nullptr;
+  };
+  const Node *cmp = unequal(inequality);
+  if (!cmp)
+    return false;
+  // Either operand may be the choice. Never expand comparisons into a
+  // cross product of their arms: collect excluded values by term identity.
+  for (const Ref &value : {cmp->a, cmp->b}) {
+    const Node *root = node(value);
+    if (!root || root->op != Op::Ite)
+      continue;
+    llvm::DenseSet<const void *> excluded;
+    llvm::SmallVector<Ref, 16> work{guard, inequality};
+    llvm::DenseSet<const void *> seen;
+    while (!work.empty()) {
+      Ref at = work.pop_back_val();
+      if (!seen.insert(at.id()).second)
+        continue;
+      const Node *n = node(at);
+      if (n && n->op == Op::And) {
+        work.push_back(n->a);
+        work.push_back(n->b);
+      } else if (const Node *eq = unequal(at)) {
+        if (eq->a == value)
+          excluded.insert(eq->b.id());
+        if (eq->b == value)
+          excluded.insert(eq->a.id());
+      }
+    }
+    work.push_back(value);
+    seen.clear();
+    bool covered = true;
+    while (!work.empty()) {
+      Ref at = work.pop_back_val();
+      if (excluded.contains(at.id()) || !seen.insert(at.id()).second)
+        continue;
+      const Node *n = node(at);
+      if (!n || n->op != Op::Ite) {
+        covered = false;
+        break;
+      }
+      work.push_back(n->b);
+      work.push_back(n->c);
+    }
+    if (covered)
+      return true;
+  }
+  return false;
+}
+
 Ref Terms::land(const Ref &a, const Ref &b) {
   Ref lhs = a, rhs = b;
   for (;;) {
@@ -1687,6 +1743,8 @@ Ref Terms::land(const Ref &a, const Ref &b) {
     // false, which prunes the edge while it is walked.
     if (int k = settles(lhs, rhs))
       return k > 0 ? lhs : boolean(false);
+    if (excludesChoice(lhs, rhs) || excludesChoice(rhs, lhs))
+      return boolean(false);
     return make({Op::And, lhs, rhs});
   }
 }

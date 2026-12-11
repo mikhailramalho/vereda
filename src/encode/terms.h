@@ -525,6 +525,10 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // condition says something about the other side: cmp(s, ite(c, x, y)) is
   // ite(c, cmp(s given c, x), cmp(s given !c, y)). Null when it does not.
   Ref pushed(Op op, const Ref &a, const Ref &b);
+  // Whether conjuncts of guard exclude every leaf of an ite value compared
+  // by the new inequality. This is a finite-domain contradiction, independent
+  // of the choice guards and of whether different leaves can be equal.
+  bool excludesChoice(const Ref &guard, const Ref &inequality) const;
   // def(index) of the lambda l, once per index.
   Ref reduce(const Ref &l, const Ref &index);
 

@@ -3006,8 +3006,22 @@ Term Memory::load(State &st, Term p, Type *ty) {
   // Read a finite choice of fully known constant pointers before prepare()
   // flushes their bytes. Joining whole values preserves the pointer guards;
   // dispatching each byte over separate object arrays loses that sharing.
+  auto readChoice = [&](Term at, Term &c, Term &x, Term &y) {
+    if (t.choice(at, c, x, y))
+      return true;
+    // A field GEP can leave the object choice under an extract while its
+    // offset is constant. Project that choice without distributing a
+    // symbolic offset or separating correlated object/offset choices.
+    Term off = offset(at), obj = object(at);
+    if (t.constant(off) && t.projectedChoice(obj, c, x, y)) {
+      x = ptr(x, off);
+      y = ptr(y, off);
+      return true;
+    }
+    return false;
+  };
   Term choiceCond, choiceLeft, choiceRight;
-  if (!ty->isPointerTy() && t.choice(p, choiceCond, choiceLeft, choiceRight)) {
+  if (!ty->isPointerTy() && readChoice(p, choiceCond, choiceLeft, choiceRight)) {
     auto readKnownChoice = [&]() -> Term {
       SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
       llvm::DenseMap<const void *, Term> values;
@@ -3016,7 +3030,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
         if (values.contains(at.id()))
           continue;
         Term c, x, y;
-        if (t.choice(at, c, x, y)) {
+        if (readChoice(at, c, x, y)) {
           if (ready)
             values[at.id()] = t.ite(c, values.lookup(x.id()), values.lookup(y.id()));
           else {
