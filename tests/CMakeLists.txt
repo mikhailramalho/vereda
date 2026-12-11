@@ -10,6 +10,10 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_executable(vereda-float-miter float_miter.cpp)
+  target_link_libraries(vereda-float-miter PRIVATE libvereda)
+  add_test(NAME vereda/float_miter COMMAND vereda-float-miter)
+  set_tests_properties(vereda/float_miter PROPERTIES LABELS vereda TIMEOUT 120)
   add_executable(vereda-explicit-input-classes explicit_input_classes.cpp)
   target_link_libraries(vereda-explicit-input-classes PRIVATE libvereda)
   add_test(NAME vereda/explicit_input_classes COMMAND vereda-explicit-input-classes)
@@ -111,6 +115,11 @@ if(TARGET libvereda)
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/import_reach_error.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/import_reach_error PROPERTIES LABELS vereda TIMEOUT 30)
+  add_test(NAME vereda/model_dead_reads
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/model_dead_reads.py"
+            "${LLVM_TOOLS_BINARY_DIR}/clang" "${LLVM_TOOLS_BINARY_DIR}/opt" "${CMAKE_SOURCE_DIR}/models"
+            "${model_early_passes}" ${model_cflags})
+  set_tests_properties(vereda/model_dead_reads PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/test_configurations COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_configurations.py")
   set_tests_properties(vereda/test_configurations PROPERTIES LABELS vereda TIMEOUT 30)
   add_executable(vereda-scalar-summary-trace scalar_summary_trace.cpp)

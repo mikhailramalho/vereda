@@ -1,8 +1,13 @@
-// Stage ir: identifies direct callees independently of the call's function type.
+// Stage ir: identifies direct callees independently of the call's function
+// type, and the C library calls' string arguments.
 #pragma once
+#include <llvm/ADT/StringSwitch.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Metadata.h>
 
 namespace vereda::ir {
 
@@ -10,6 +15,20 @@ namespace vereda::ir {
 // function types. Resolving their target does not validate their signature.
 inline llvm::Function *calledFunction(const llvm::CallBase &call) {
   return llvm::dyn_cast<llvm::Function>(call.getCalledOperand()->stripPointerCasts());
+}
+
+// A loader proof excludes this arm of an indirect dispatch. Only termination
+// uses this certificate; the ordinary walker retains every arm and fallback.
+inline bool terminationExcludes(const llvm::CallBase &call) {
+  llvm::MDNode *closed = call.getMetadata("vereda.closed.targets");
+  llvm::Function *callee = calledFunction(call);
+  if (!closed || !callee)
+    return false;
+  for (const llvm::MDOperand &operand : closed->operands())
+    if (auto *v = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(operand.get());
+        v && v->getValue() == callee)
+      return false;
+  return true;
 }
 
 // The ordinary walk models these calls by fresh register outputs and no
@@ -35,6 +54,107 @@ inline llvm::Value *calledArgument(const llvm::CallBase &call,
     return nullptr;
   llvm::Value *actual = call.getArgOperand(index);
   return actual->getType() == formal.getType() ? actual : nullptr;
+}
+
+// Whether the function called name prints its last named argument as a
+// printf format: the printf family, syslog, err, errx, warn and warnx.
+inline bool printsFormat(llvm::StringRef name) {
+  return name.ends_with("printf") ||
+         llvm::is_contained<llvm::StringRef>({"syslog", "err", "errx", "warn", "warnx"}, name);
+}
+
+// The operands of call c that the C library function it calls needs to be
+// strings (null where the function allows it): the formats of the output,
+// input and diagnostic calls, and the names, paths, modes, commands and
+// patterns C17 and POSIX say are strings; for execl, each argument up to
+// the null pointer ending its list. Each is const: the function only reads
+// it. The functions whose models read the string as glibc does (strtol,
+// atoi, sprintf, ...) are not listed.
+inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
+  const llvm::Function *f = calledFunction(c);
+  if (!f)
+    return {};
+  llvm::StringRef name = f->getName();
+  name.consume_front("__isoc99_") || name.consume_front("__isoc23_");
+  unsigned bits = llvm::StringSwitch<unsigned>(name)
+      .Cases({"puts", "fputs", "perror", "printf", "vprintf", "scanf", "warn", "warnx", "vwarn",
+              "vwarnx", "remove", "system", "getenv", "unsetenv", "putenv", "open", "open64",
+              "creat", "creat64", "access", "stat", "lstat", "chdir", "chmod", "chown", "mkdir",
+              "rmdir", "unlink", "readlink", "truncate", "mkfifo", "opendir", "realpath", "execv",
+              "execvp", "execve", "execvpe", "dlopen", "openlog", "getpwnam", "getgrnam",
+              "gethostbyname", "inet_addr", "glob"},
+             0b1)
+      .Cases({"fprintf", "dprintf", "vfprintf", "vdprintf", "fscanf", "syslog", "vsyslog", "err",
+              "errx", "verr", "verrx", "setlocale", "fdopen", "openat", "openat64", "faccessat",
+              "dlsym", "inet_pton", "regcomp", "posix_spawn", "posix_spawnp"},
+             0b10)
+      .Cases({"sscanf", "fopen", "fopen64", "freopen", "freopen64", "popen", "rename", "link",
+              "symlink", "setenv", "fnmatch", "getaddrinfo", "tempnam"},
+             0b11)
+      .Case("strftime", 0b100)
+      .Cases({"execl", "execlp", "execle"}, ~0u)
+      .Default(0);
+  llvm::SmallVector<unsigned, 2> out;
+  for (unsigned i = 0; bits && i < c.arg_size() && i < 32; ++i) {
+    const llvm::Value *a = c.getArgOperand(i);
+    if (bits == ~0u && llvm::isa<llvm::ConstantPointerNull>(a))
+      break;
+    if ((bits >> i & 1) && a->getType()->isPointerTy())
+      out.push_back(i);
+  }
+  return out;
+}
+
+// The operands of call c that the exec or posix_spawn function it calls
+// needs to be arrays of pointers to strings ending with a null pointer
+// (POSIX): argv, and envp where it takes one, execle's last.
+inline llvm::SmallVector<unsigned, 2> stringArrayOperands(const llvm::CallBase &c) {
+  const llvm::Function *f = calledFunction(c);
+  if (!f)
+    return {};
+  unsigned n = c.arg_size();
+  llvm::SmallVector<unsigned, 2> out =
+      llvm::StringSwitch<llvm::SmallVector<unsigned, 2>>(f->getName())
+          .Cases({"execv", "execvp"}, {1})
+          .Cases({"execve", "execvpe", "fexecve"}, {1, 2})
+          .Cases({"posix_spawn", "posix_spawnp"}, {4, 5})
+          .Case("execle", {n - 1})
+          .Default({});
+  llvm::erase_if(out, [&](unsigned i) {
+    return i == 0 || i >= n || !c.getArgOperand(i)->getType()->isPointerTy();
+  });
+  return out;
+}
+
+// Whether an inline asm's text may define a symbol that another asm can call
+// by name: a named label, an assignment, or a directive other than the
+// section and data ones the kernel's idioms use. A numeric label (1:) has no
+// name to call.
+inline bool asmMayDefineSymbol(const llvm::InlineAsm &ia) {
+  llvm::SmallVector<llvm::StringRef, 8> statements;
+  llvm::SplitString(ia.getAsmString(), statements, "\n\r;");
+  for (llvm::StringRef statement : statements) {
+    if (statement.contains('='))
+      return true;
+    llvm::SmallVector<llvm::StringRef, 4> words;
+    llvm::SplitString(statement, words, " \t");
+    for (llvm::StringRef word : words) {
+      if (word.contains(':')) { // a label, which an instruction may follow
+        if (word.size() < 2 || !word.ends_with(":") ||
+            !llvm::all_of(word.drop_back(), llvm::isDigit))
+          return true;
+        continue;
+      }
+      if (word.starts_with(".") &&
+          !llvm::is_contained<llvm::StringRef>(
+              {".section", ".pushsection", ".popsection", ".previous", ".text", ".balign",
+               ".align", ".byte", ".word", ".long", ".quad", ".org"},
+              word))
+        return true;
+      break;
+    }
+  }
+  return false;
 }
 
 } // namespace vereda::ir

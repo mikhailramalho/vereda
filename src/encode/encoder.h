@@ -47,6 +47,8 @@
 #include <utility>
 #include <vector>
 
+namespace llvm { class Loop; }
+
 namespace vereda::encode {
 
 using vereda::Unsupported;
@@ -121,6 +123,8 @@ public:
   // poison are a fresh value per use.
   Term value(const llvm::Value *v);
   void bind(const llvm::Value *v, Term term) {
+    if (outsideInputs)
+      bindOutsideInput(v, term);
     if (!checkpointActive && logDepth == 0) {
       env[v] = std::move(term);
       return;
@@ -141,6 +145,13 @@ public:
   }
   // The term bound to v, or a null term.
   Term bound(const llvm::Value *v) const { return env.lookup(v); }
+  // Scalar proof reads must bind outside integers even through a nullable
+  // lookup (notably SCEV evaluation). Inside values remain nullable.
+  Term bound(const llvm::Value *v) {
+    if (outsideInputs && isOutsideInput(v))
+      return outsideValue(v);
+    return env.lookup(v);
+  }
   // Undo-log marks for recursive calls and incremental BMC checkpoints,
   // avoiding full env copies and per-instruction scans.
   struct BindingPosition {
@@ -258,13 +269,22 @@ public:
   Term toBits(Term v, llvm::Type *ty);
   Term fromBits(Term bits, llvm::Type *ty);
   // a + b (opcode FAdd) or a - b (FSub) on two values of the floating-point
-  // type ty, rounded to nearest even as the instructions round.
-  Term fpBinary(unsigned opcode, Term a, Term b, llvm::Type *ty);
+  // type ty, with the given rounding mode (nearest even by default).
+  Term fpBinary(unsigned opcode, Term a, Term b, llvm::Type *ty,
+                std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
   // minnum/maxnum and minimumnum/maximumnum (a NaN operand gives the other)
   // or minimum/maximum (a NaN operand gives NaN) of two values of the
   // floating-point type ty, ordering -0 below +0; id is the intrinsic's.
   // With nsz (minnum/maxnum only) two zeros give either, chosen freely.
   Term fpMinMax(unsigned id, Term a, Term b, llvm::Type *ty, bool nsz = false);
+  // Scalar proof transitions may read arbitrary outside integer inputs.
+  // Roots outlive path binding rollback, so all paths share each input.
+  struct OutsideInputs {
+    explicit OutsideInputs(const llvm::Loop &loop) : loop(loop) {}
+    const llvm::Loop &loop;
+    llvm::DenseMap<const llvm::Value *, Term> bindings;
+  };
+  OutsideInputs *outsideInputs = nullptr;
   // A fresh unconstrained term of v's type, named after its origin (nondet
   // calls, arguments); for a pointer, a fresh address converted to one.
   Term fresh(llvm::Type *ty, const std::string &name);
@@ -285,6 +305,9 @@ public:
   Term resize(Term v, unsigned width, bool isSigned);
 
 private:
+  bool isOutsideInput(const llvm::Value *v) const;
+  Term outsideValue(const llvm::Value *v);
+  void bindOutsideInput(const llvm::Value *v, const Term &term);
   Term dynamicRounding; // see setRounding
   unsigned vectorElementWidth(llvm::Type *ty);
   unsigned packedWidth(llvm::Type *ty);

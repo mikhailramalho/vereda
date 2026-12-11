@@ -605,8 +605,10 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<std::pair<const void *, const void *>, Ref> selects;
   // rangeOf: range, with each term also narrowed to the bounds known gives it.
   // Such a range holds only on known's path, so it is not kept, and nothing
-  // folds by it but decide.
-  std::optional<Range> rangeOf(const Ref &e, Known known);
+  // folds by it but decide. A supplied fact is reused, including nullopt;
+  // a null pointer asks known instead.
+  std::optional<Range> rangeOf(const Ref &e, Known known,
+                               const std::optional<Bounds> *fact = nullptr);
   // The shape of e, a node, after those of the operands shape reads,
   // each cached in ranges, or scratch under known, as it is found.
   std::optional<Range> shapes(const Ref &e, Known known);
@@ -615,10 +617,12 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   int order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known = {});
   // The least and greatest value of e as signed numbers: from its range
   // when that does not cross the sign bit, the bounds known gives it, the
-  // operand it sign-extends, and the least and greatest of an ite's arms';
+  // operand it sign-extends, and the least and greatest of an ite's arms'.
+  // A supplied fact belongs to e; descendants still ask known. The result is
   // null when there are none (a path no execution takes) or e is wider
   // than 64 bits.
-  std::optional<std::pair<int64_t, int64_t>> srange(const Ref &e, Known known);
+  std::optional<std::pair<int64_t, int64_t>> srange(const Ref &e, Known known,
+                                                    const std::optional<Bounds> *fact = nullptr);
   // The range of n, a term of width bits, from its operands' (range's work).
   std::optional<Range> shape(const Node &n, unsigned width, Known known);
   // range's results for one query under known, cleared per query (a

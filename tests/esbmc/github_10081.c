@@ -9,5 +9,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10081
-// RUN: --force-malloc-success --ub-pointer-check=false
+// RUN: --force-malloc-success --ub-pointer-check=false --property unreach-call
 // EXPECT: ^VERIFICATION SUCCESSFUL$

@@ -1,7 +1,7 @@
 // RUN: -m32 --property termination --unwind 3
 // RUN: -m64 --property termination --unwind 3
-// An argument root may be any object, so the lifetime markers of tmp in the
-// loop are refused although tmp is unrelated (#376); hence UNKNOWN.
+// Lifetime admission permits tmp, but LLVM conservatively treats its volatile
+// access as capturing the address; the scalar-write audit still refuses it.
 // EXPECT: ^UNKNOWN$
 // EXPECT-NOT: ^TRUE$
 extern unsigned __VERIFIER_nondet_uint(void);
