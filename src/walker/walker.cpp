@@ -4067,9 +4067,12 @@ private:
     // them: the models of puts, fputs and perror read only the first byte, to
     // cost no unwinding, and the other calls are bodyless or their models
     // ignore the string. A declaration may have debug info, a model has none.
-    if (callee->isDeclaration() || !callee->getSubprogram())
+    if (callee->isDeclaration() || !callee->getSubprogram()) {
       for (unsigned i : ir::stringOperands(c))
-        stringRead(c, guard, c.getArgOperand(i), st);
+        stringRead(c, guard, enc.value(c.getArgOperand(i)), st);
+      for (unsigned i : ir::stringArrayOperands(c))
+        stringArrayRead(c, guard, c.getArgOperand(i), st);
+    }
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -4786,8 +4789,9 @@ private:
         // A string is read through its end or its precision, unless a wide
         // conversion before it may have failed first.
         const APInt *digits = precision ? t.constant(precision) : nullptr;
-        if (f[i] == 's' && l.empty() && wide.empty() && (!precision || digits))
-          stringRead(c, t.land(guard, reached), a, input,
+        if (f[i] == 's' && l.empty() && wide.empty() && (!precision || digits) &&
+            a->getType()->isPointerTy())
+          stringRead(c, t.land(guard, reached), enc.value(a), input,
                      digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX);
         // Examined at the next %n, so none after the last.
         if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
@@ -6198,7 +6202,7 @@ private:
     return s;
   }
 
-  // The string an output call reads at a: puts, fputs, perror, and a %s of
+  // The string an output call reads at p: puts, fputs, perror, and a %s of
   // a bodyless printf, which reads at most limit bytes for a precision (C17
   // 7.21.6.1p8) and otherwise through a zero. When no byte left of the
   // object can be the end, the read of the byte after the object is what
@@ -6206,23 +6210,69 @@ private:
   // with more than MaxStringRead bytes left in its object is not checked:
   // one printf of a string in a 250 KB struct took 3 s to walk.
   static constexpr uint64_t MaxStringRead = 4096;
-  void stringRead(const Instruction &c, Term guard, Value *a, memory::State &st,
+  void stringRead(const Instruction &c, Term guard, Term p, memory::State &st,
                   uint64_t limit = UINT64_MAX) {
-    if (opts.uninitCheck || !a->getType()->isPointerTy())
+    if (opts.uninitCheck)
       return;
     // Of a pointer that is null on one side, as an allocation that may fail
     // gives, the other side: null has no string to read.
-    Term p = enc.value(a), ok, x, y;
+    Term ok, x, y;
     if (t.choice(p, ok, x, y) && t.isTrue(mem.equal(y, mem.null())))
       p = x, guard = t.land(guard, ok);
-    auto string = stringBytes(a->getContext(), p, st, limit, MaxStringRead);
+    auto string = stringBytes(c.getContext(), p, st, limit, MaxStringRead);
     if (!string || string->terminated || limit <= string->room)
       return;
     for (Term x : string->bytes)
       guard = t.land(guard, t.lnot(t.eq(x, t.bv(0, 8))));
     if (!t.isFalse(guard))
       accessChecks(c, guard, mem.advance(p, t.bv(string->room, mem.pointerBits())),
-                   Type::getInt8Ty(a->getContext()), st);
+                   Type::getInt8Ty(c.getContext()), st);
+  }
+
+  // The array of strings an exec or posix_spawn call reads at a, its argv
+  // or envp: POSIX makes each an array of pointers to strings ending with
+  // a null pointer. Each pointer is read, through the null one, with the
+  // checks storeChecks makes but the write's, so it must lie within the
+  // array's object, and each string through stringRead. A null array is
+  // not read: Linux takes it as empty. The walk must be exact, so an array
+  // whose object, size or offset is not known (main's argv, whose size
+  // follows argc), or with more than MaxStringRead bytes to walk, ends the
+  // run UNKNOWN.
+  void stringArrayRead(const Instruction &c, Term guard, Value *a, memory::State &st) {
+    if (opts.uninitCheck)
+      return;
+    Type *ptrTy = a->getType();
+    uint64_t w = mem.layout().getTypeStoreSize(ptrTy).getFixedValue();
+    // Of a pointer into the null object on one side, as an allocation that
+    // may fail gives (with an offset, as argv + 1 of it), the other side;
+    // that side is a null dereference unless it is null itself.
+    Term p = enc.value(a), ok, x, y;
+    const APInt *nullSide;
+    if (t.choice(p, ok, x, y) && (nullSide = t.constant(mem.object(y))) && nullSide->isZero()) {
+      if (accessChecked() && !t.isTrue(mem.equal(y, mem.null())))
+        assertion(c, t.land(guard, t.lnot(ok)), "dereference failure: NULL pointer", "",
+                  &nullCheck[0], checks::Property::NullDereference);
+      p = x, guard = t.land(guard, ok);
+    }
+    if (t.isFalse(guard) || t.isTrue(mem.equal(p, mem.null())))
+      return;
+    const APInt *obj = t.constant(mem.object(p));
+    const APInt *size = t.constant(mem.size(mem.object(p)));
+    const APInt *off = t.constant(mem.offset(p));
+    if (!obj || obj->isZero() || !size || !off)
+      throw Unsupported("an exec array of strings whose extent is not known");
+    uint64_t room = off->ult(*size) ? (*size - *off).getZExtValue() : 0;
+    for (uint64_t i = 0; !t.isFalse(guard); ++i) {
+      Term at = mem.advance(p, t.bv(i * w, mem.pointerBits()));
+      storeChecks(c, guard, at, w, st, false);
+      if (room < (i + 1) * w)
+        return;
+      if (i * w >= MaxStringRead)
+        throw Unsupported("an exec array of strings too long to read");
+      Term e = enc.assuming(mem.load(st, at, ptrTy));
+      guard = t.land(guard, enc.assuming(t.lnot(mem.equal(e, mem.null()))));
+      stringRead(c, guard, e, st);
+    }
   }
 
   // A first-zero reduction over the remaining bytes of a finite object.
