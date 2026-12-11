@@ -690,6 +690,9 @@ void __vereda_atexit_run(void) {
     atexit_handlers[--atexit_count]();
 }
 
+// POSIX _exit, like C's _Exit, does not run atexit handlers.
+void _exit(int status) { _Exit(status); }
+
 unsigned long __strtoul_internal(const char *s, char **end, int base, int group) {
   // The supported C locale has no thousands separator or digit grouping.
   (void)group;

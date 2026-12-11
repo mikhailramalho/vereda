@@ -21,6 +21,10 @@ void free(void *);
 char __VERIFIER_nondet_char(void);
 // Gives the whole object p points into nondet contents (the walker does).
 void __vereda_havoc(void *p);
+// A stream operation may also write the user buffer its FILE points to.
+void __vereda_havoc_stream(FILE *s);
+// fflush retains the wider fallback for all streams and external state.
+void __vereda_flush_stream(FILE *s);
 
 // The bytes from p to the end of its object; the walker computes it.
 size_t __vereda_object_size(const void *p);
@@ -94,8 +98,10 @@ static void memstream_finish(void) {
 // Each stream opened is a new object, or null when opening fails.
 static FILE *stream(void) {
   FILE *s = __VERIFIER_nondet_int() ? malloc(sizeof(FILE)) : NULL;
-  if (s)
+  if (s) {
+    __vereda_havoc(s);
     __vereda_library_held(s);
+  }
   return s;
 }
 FILE *fopen(const char *path, const char *mode) { return stream(); }
@@ -106,8 +112,10 @@ FILE *tmpfile(void) { return stream(); }
 // gets it, its size does not.
 FILE *popen(const char *command, const char *mode) {
   FILE *s = __VERIFIER_nondet_int() ? malloc(sizeof(FILE) + 1) : NULL;
-  if (s)
+  if (s) {
+    __vereda_havoc(s);
     __vereda_library_held(s);
+  }
   return s;
 }
 FILE *freopen(const char *path, const char *mode, FILE *s) {
@@ -305,16 +313,18 @@ char *tempnam(const char *dir, const char *pfx) {
 }
 
 // C17 7.21.5.2: fflush returns 0 or EOF. It writes nothing the program sees
-// but the buffer of an fmemopen or open_memstream stream, which the bodyless
-// fflush_unlocked writes as the other bodyless calls on such a stream do.
+// but the buffer of an fmemopen or open_memstream stream, which the shared
+// stream havoc writes. The unlocked entry calls this same model.
 // fflush(NULL) flushes the memstream too (glibc flushes all streams).
 int fflush(FILE *s) {
   if (memstream && (!s || s == memstream))
     memstream_sync(s ? s : memstream);
-  if (s)
-    fflush_unlocked(s);
+  // NULL still has the external-state effect: it flushes all open streams.
+  __vereda_flush_stream(s);
   return __VERIFIER_nondet_int() ? EOF : 0;
 }
+
+int fflush_unlocked(FILE *s) { return fflush(s); }
 
 // C17 7.21.5.1: fclose flushes the stream and closes it whether or not that
 // succeeds, so the object of an opened stream is freed and a second fclose
@@ -352,13 +362,98 @@ int puts(const char *s) {
 
 // C17 7.21.7.4: fputs writes a string to a stream, returning a nonnegative
 // value or EOF.  It reads the first byte of s the same way puts does, and
-// does nothing with stream.
+// may write the buffer the stream reaches.
+static void read_stream(FILE *s);
 int fputs(const char *s, FILE *stream) {
   (void)*(const volatile char *)s;
-  (void)stream;
+  read_stream(stream);
+  __vereda_havoc_stream(stream);
   int r = __VERIFIER_nondet_int();
   __VERIFIER_assume(r >= 0 || r == EOF);
   return r;
+}
+
+int fputs_unlocked(const char *s, FILE *stream) { return fputs(s, stream); }
+
+// These queries read a FILE but do not rewrite it or any of the program's
+// buffers. FILE contents and descriptor/offset state remain abstract: the
+// result ranges include every valid stream state, not just a newly opened
+// file. The reads retain null, expired and short-object checks.
+static void read_stream(FILE *s) {
+  (void)((const volatile FILE *)s)->_flags;
+  (void)((const volatile unsigned char *)s)[sizeof(FILE) - 1];
+}
+
+int ferror(FILE *s) {
+  read_stream(s);
+  int r = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= 0);
+  return r;
+}
+
+int ferror_unlocked(FILE *s) { return ferror(s); }
+
+int fileno(FILE *s) {
+  read_stream(s);
+  errno = __VERIFIER_nondet_int();
+  int r = __VERIFIER_nondet_int();
+  __VERIFIER_assume(r >= -1);
+  return r;
+}
+
+int __freading(FILE *s) {
+  read_stream(s);
+  return __VERIFIER_nondet_int() != 0;
+}
+
+size_t __fpending(FILE *s) {
+  read_stream(s);
+  return __VERIFIER_nondet_ulong();
+}
+
+// Seeks leave descriptor offsets abstract. In particular, do not assume a
+// successful lseek offset is nonnegative for every kind of device.
+off_t lseek(int fd, off_t offset, int whence) {
+  (void)offset;
+  (void)whence;
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  errno = __VERIFIER_nondet_int();
+  return __VERIFIER_nondet_long();
+}
+
+long long __VERIFIER_nondet_longlong(void);
+__off64_t lseek64(int fd, __off64_t offset, int whence) {
+  (void)offset;
+  (void)whence;
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  errno = __VERIFIER_nondet_int();
+  return __VERIFIER_nondet_longlong();
+}
+
+// A FILE seek may flush its output buffer. Preserve reachable buffer
+// writes with the narrow stream hook rather than the fflush fallback.
+int fseeko(FILE *s, off_t offset, int whence) {
+  (void)offset;
+  (void)whence;
+  read_stream(s);
+  __vereda_havoc_stream(s);
+  errno = __VERIFIER_nondet_int();
+  return __VERIFIER_nondet_int() ? -1 : 0;
+}
+
+int fseeko64(FILE *s, __off64_t offset, int whence) {
+  (void)offset;
+  (void)whence;
+  read_stream(s);
+  __vereda_havoc_stream(s);
+  errno = __VERIFIER_nondet_int();
+  return __VERIFIER_nondet_int() ? -1 : 0;
 }
 
 // C17 7.21.10.4: perror writes s, when not null, and errno's message to
