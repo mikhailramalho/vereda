@@ -30,9 +30,21 @@ bound 1, with a loop unwinding assertion in descend before the successful
 inductive step. The new IR regression combines a forwarding arm and an arm
 with a volatile store after recursion: both versions retain identical prepared
 IR, demonstrating that clone-only normalization does not leak on rejection.
-The C regression also passes native clang ASan/UBSan for inputs 0 through 999;
-leak detection is disabled because LeakSanitizer cannot operate in this
-execution environment.
+The C regression also passes native clang ASan/UBSan, with LeakSanitizer on,
+for inputs 0 through 999.
+
+When both arms of an if/else recurse, each call gets its own return and the
+inner join is left with no predecessors. That dead block still branched to the
+outer join, whose PHI kept the call as its incoming value from it, so
+TailCallElim erased a call that still had a use: later passes read the freed
+call, and Vereda crashed nondeterministically (always in an ASan build). After
+its rewrites, the normalization now deletes the blocks no longer reachable from
+the entry, with their PHI entries, before TailCallElim runs on the probe or
+the original. The tail_forward_both_arms tests cover the shape for
+unreach-call (true and a false twin twenty calls deep) and termination, in
+32 and 64 bits. An ASan build of Vereda reports the use-after-free on
+tail_forward_both_arms.c before the change and runs the new tests clean,
+leak detection included, after it.
 
 ## Paired SV-COMP measurement
 
@@ -74,8 +86,7 @@ lifetime and nested-loop induction admission would still need auditing.
 
 ## Build and regression validation
 
-The requested LLVM 23 CMake configuration and cached-dependency Ninja build
-succeed. Both final ctest halves include both new regressions and report:
+Both final ctest halves include both new regressions and report:
 
 - `100% tests passed, 0 tests failed out of 2082` (76.16 s, 3 skips).
 - `100% tests passed, 0 tests failed out of 2081` (100.23 s, 2 skips).
@@ -84,8 +95,7 @@ Together these are 4,158 passed and 5 skipped, with no failures. Existing
 recursion and witness regressions remain passing. An earlier second-half run
 under simultaneous benchmark load timed out test_configurations at its
 30-second deadline; its isolated rerun and the final full second-half rerun
-both pass. No test or timeout setting was changed. All build, test and
-benchmark processes inherit taskset -c 20-39. Changes remain uncommitted.
+both pass. No test or timeout setting was changed.
 
 Follow-up issues: none filed. The mutual-recursion dispatcher of #1485 stays
 undecided with no measured reach; egcd3 needs capture inference before tail

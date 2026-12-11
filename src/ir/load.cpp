@@ -3620,14 +3620,15 @@ static Error runPipeline(Module &m, StringRef pipeline) {
 }
 
 // Expose only exact returns hidden behind unconditional PHI forwarding.
-// Keep the forwarding blocks and all surviving instructions in place: witnesses
-// hold identities into this IR. Failed elimination probes never apply this edit
-// to the original function.
+// Keep the live forwarding blocks and all surviving instructions in place:
+// witnesses hold identities into this IR. Failed elimination probes never
+// apply this edit to the original function.
 static void normalizeRecursiveReturns(Function &f) {
   SmallVector<CallInst *, 8> calls;
   for (Instruction &i : instructions(f))
     if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() == &f)
       calls.push_back(c);
+  bool changed = false;
   for (CallInst *call : calls) {
     auto *branch = dyn_cast_or_null<BranchInst>(call->getNextNode());
     if (!branch || !branch->isUnconditional())
@@ -3673,7 +3674,12 @@ static void normalizeRecursiveReturns(Function &f) {
     ret->adoptDbgRecords(branch->getParent(), branch->getIterator(), false);
     successor->removePredecessor(call->getParent());
     branch->eraseFromParent();
+    changed = true;
   }
+  // A join whose every predecessor now returns is dead, yet its PHIs still
+  // use the calls TailCallElim is about to erase (#1485): drop such blocks.
+  if (changed)
+    EliminateUnreachableBlocks(f);
 }
 
 // Probe a clone first: partially eliminating a recursive function would
