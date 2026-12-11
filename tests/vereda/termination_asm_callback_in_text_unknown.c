@@ -1,7 +1,9 @@
 // RUN: -m64 --property termination
-// EXPECT: ^VERIFICATION UNKNOWN: call to atexit from inline assembly
+// EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // The asm passes spin to atexit by name in its text, where no IR use shows
-// the address taken; exit then runs spin, which never ends (#1388).
+// the address taken; exit then runs spin, which never ends (#1388). ir
+// refuses an asm that names a function of the program before the proof's
+// own check on the call to atexit would (#1444).
 void spin(void) {
   for (;;)
     ;

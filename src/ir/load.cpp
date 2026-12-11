@@ -2577,6 +2577,19 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
   }
 }
 
+// The section name, with optional quotes and flags removed.
+static StringRef asmSectionName(ArrayRef<StringRef> w) {
+  return w.size() > 1 ? w[1].ltrim('"').take_until([](char ch) {
+    return ch == ',' || ch == '"' || ch == '#' || ch == '/';
+  }) : "";
+}
+
+// Whether a section directive leaves the code at the asm site (#1444).
+static bool leavesCode(ArrayRef<StringRef> w, const Function &f) {
+  StringRef name = asmSectionName(w);
+  return !name.empty() && name != ".text" && !name.starts_with(".text.") && name != f.getSection();
+}
+
 // The instructions an inline asm runs where it stands, joined by " ; ":
 // without labels, lock prefixes (one thread), or what it puts in other
 // sections, as the kernel does for its bug table, exception table and lock
@@ -2586,14 +2599,14 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
 // modifier (${0:k}) gives it, else 0. modifiers, when given, gets each
 // operand modifier (operand, letter) the normalization drops.
 static std::string inlineInstructions(
-    StringRef s, unsigned &bits,
+    StringRef s, unsigned &bits, const Function &f,
     SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr) {
   static const Regex modifier("\\$\\{([0-9]+):([a-zA-Z]+)\\}");
   std::string out;
   bool away = false;
   bits = 0;
   SmallVector<StringRef, 8> stmts;
-  SplitString(s, stmts, "\n;");
+  SplitString(s, stmts, "\n\r;");
   for (StringRef stmt : stmts) {
     SmallVector<StringRef, 4> words;
     SplitString(stmt, words, " \t");
@@ -2603,7 +2616,7 @@ static std::string inlineInstructions(
     if (w.empty())
       continue;
     if (w[0] == ".section" || w[0] == ".pushsection") {
-      away = true;
+      away = leavesCode(w, f);
     } else if (w[0] == ".previous" || w[0] == ".popsection" || w[0] == ".text") {
       away = false;
     } else if (!away) {
@@ -2649,7 +2662,7 @@ static bool invalidLock(CallInst *c, InlineAsm *ia) {
   }
   bool away = false, pending = false;
   SmallVector<StringRef, 8> statements;
-  SplitString(ia->getAsmString(), statements, "\n;");
+  SplitString(ia->getAsmString(), statements, "\n\r;");
   for (StringRef statement : statements) {
     SmallVector<StringRef, 8> words;
     SplitString(statement, words, " \t");
@@ -2659,7 +2672,7 @@ static bool invalidLock(CallInst *c, InlineAsm *ia) {
     if (w.empty())
       continue;
     if (w.front() == ".section" || w.front() == ".pushsection") {
-      away = true;
+      away = leavesCode(w, *c->getFunction());
       continue;
     }
     if (w.front() == ".previous" || w.front() == ".popsection" || w.front() == ".text") {
@@ -2680,7 +2693,7 @@ static bool invalidLock(CallInst *c, InlineAsm *ia) {
       continue;
     pending = false;
     unsigned bits;
-    std::string normalized = inlineInstructions(join(w, " "), bits);
+    std::string normalized = inlineInstructions(join(w, " "), bits, *c->getFunction());
     StringRef code(normalized);
     auto [mn, operands] = code.split(' ');
     SmallVector<StringRef, 3> refs;
@@ -2867,7 +2880,66 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
   Value *p = c->getArgOperand(n - count(kinds.take_front(n), "=v"));
   auto *g = p->getType()->isPointerTy() ? dyn_cast<GlobalVariable>(getUnderlyingObject(p))
                                         : nullptr;
-  return g && g->isDeclaration();
+  if (!g || !g->isDeclaration())
+    return false;
+  // Assembly definitions and textual stores have no LLVM use of g.
+  auto namesGlobal = [&](ArrayRef<StringRef> names) {
+    return any_of(names, [&](StringRef name) { return asmSymbol(*c->getModule(), name) == g; });
+  };
+  for (const auto &fragment : c->getModule()->getModuleInlineAsm()) {
+    SmallVector<StringRef, 8> names;
+    asmDefinedSymbols(fragment.Asm, names);
+    if (namesGlobal(names))
+      return false;
+  }
+  for (Function &f : *c->getModule())
+    for (Instruction &inst : instructions(f))
+      if (auto *call = dyn_cast<CallInst>(&inst); call && call->isInlineAsm()) {
+        unsigned bits;
+        std::string code = inlineInstructions(
+            cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, f);
+        SmallVector<StringRef, 8> names;
+        asmNames(code, names);
+        if (namesGlobal(names))
+          return false;
+      }
+  // A declaration can still hold program code after a store or an escape.
+  SmallVector<const Value *, 8> pending{g};
+  SmallPtrSet<const Value *, 16> seen;
+  while (!pending.empty()) {
+    const Value *v = pending.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (const User *u : v->users()) {
+      if (isa<GEPOperator>(u) || isa<BitCastOperator>(u) || isa<PtrToIntOperator>(u))
+        pending.push_back(u);
+      else if (auto *load = dyn_cast<LoadInst>(u); load && load->getPointerOperand() == v)
+        continue;
+      else if (auto *call = dyn_cast<CallInst>(u); call && call->getMetadata("vereda.asm.outside"))
+        continue;
+      else if (auto *call = dyn_cast<CallInst>(u); call && call->isInlineAsm()) {
+        unsigned bits;
+        std::string other = inlineInstructions(
+            cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, *call->getFunction());
+        StringRef target(other);
+        unsigned operand;
+        if (!target.consume_front("call *$") || target.getAsInteger(10, operand))
+          return false;
+        SmallVector<StringRef, 8> constraints;
+        SplitString(cast<InlineAsm>(call->getCalledOperand())->getConstraintString(), constraints, ",");
+        if (operand >= constraints.size() || constraints[operand] != "i")
+          return false;
+        unsigned outputs = count_if(ArrayRef(constraints).take_front(operand), [](StringRef k) {
+          return k.starts_with("=") && !k.starts_with("=*");
+        });
+        if (operand < outputs || operand - outputs >= call->arg_size() ||
+            call->getArgOperand(operand - outputs) != v)
+          return false;
+      } else
+        return false;
+    }
+  }
+  return true;
 }
 
 // VMware's legacy balloon GET_TARGET and GUEST_ID exchange only register
@@ -2893,6 +2965,272 @@ static bool vmwareBalloonRegisters(CallInst *c, InlineAsm *ia) {
          (constant(1, 1) || constant(1, 4));
 }
 
+// An inline asm whose operands name a function of the program, or a symbol
+// another asm of the module may define, may call or jump there, and one
+// that returns, or calls or jumps through a register, memory or an operand,
+// may go anywhere: code that runs where the asm stands and that the walker,
+// which gives an asm only unknown register outputs, does not run (#1400). A
+// marker before such an asm has the walker refuse it when reached. After
+// lowerInlineAsm, whose idioms are gone by now; definers is from before it. A
+// name after % is a register and $0 or ${0:c} an operand; none is a symbol.
+// What the scan cannot read counts as a transfer (#1444).
+// What each inline asm of the module may define; the module-level asm goes
+// by null.
+using AsmDefiners = SmallVector<std::pair<const InlineAsm *, SmallVector<StringRef, 4>>, 4>;
+static AsmDefiners asmDefiners(Module &m) {
+  AsmDefiners definers;
+  SmallVector<StringRef, 4> defined;
+  for (const auto &fragment : m.getModuleInlineAsm())
+    asmDefinedSymbols(fragment.Asm, defined);
+  if (!defined.empty())
+    definers.emplace_back(nullptr, defined);
+  for (Function &f : m)
+    for (Instruction &inst : instructions(f))
+      if (auto *c = dyn_cast<CallInst>(&inst); c && c->isInlineAsm()) {
+        auto *ia = cast<InlineAsm>(c->getCalledOperand());
+        defined.clear();
+        asmDefinedSymbols(ia->getAsmString(), defined);
+        if (!defined.empty())
+          definers.emplace_back(ia, defined);
+      }
+  return definers;
+}
+
+// Consume plain leading labels, including whitespace before the colon.
+// Colons in operands and comments do not introduce labels.
+static StringRef asmWithoutLabels(StringRef statement,
+                                  SmallVectorImpl<StringRef> *labels = nullptr) {
+  statement = statement.ltrim();
+  while (statement.contains(':')) {
+    StringRef label = statement.split(':').first.trim();
+    if (label.empty() || !all_of(label, [](char ch) {
+          return isAlnum(ch) || ch == '_' || ch == '.' || ch == '$';
+        }))
+      break;
+    if (labels)
+      labels->push_back(label);
+    statement = statement.split(':').second.ltrim();
+  }
+  return statement;
+}
+
+// A .skip in code is safe padding only with an explicit x86 NOP fill.
+// Its count may use integer constants, operators and this asm's numeric
+// local label references. The assembler validates the expression grammar;
+// no symbol, operand, string or instruction can enter through this rule.
+static bool asmNopPadding(StringRef statement, ArrayRef<StringRef> labels,
+                          bool x86) {
+  if (!x86)
+    return false;
+  // Strip only leading numeric labels. A colon in a comment or operand
+  // must never hide the actual count or fill.
+  statement = statement.ltrim();
+  while (!statement.empty() && isDigit(statement.front())) {
+    StringRef label = statement.take_while(isDigit);
+    statement = statement.drop_front(label.size()).ltrim();
+    if (!statement.consume_front(":"))
+      return false;
+    statement = statement.ltrim();
+  }
+  if (!statement.take_front(5).equals_insensitive(".skip"))
+    return false;
+  StringRef args = statement.drop_front(5).trim();
+  auto [count, fill] = args.split(',');
+  unsigned byte;
+  if (fill.trim().getAsInteger(0, byte) || byte != 0x90 || count.trim().empty())
+    return false;
+  while (!count.empty()) {
+    if (isDigit(count.front())) {
+      StringRef number = count.take_while([](char ch) { return isAlnum(ch); });
+      uint64_t value;
+      if (number.size() > 1 && (number.back() == 'b' || number.back() == 'f') &&
+          all_of(number.drop_back(), isDigit)) {
+        if (!is_contained(labels, number.drop_back()))
+          return false;
+      } else if (number.getAsInteger(0, value)) {
+        return false;
+      }
+      count = count.drop_front(number.size());
+    } else {
+      if (!StringRef(" \t()+-*/%<>&|^~!").contains(count.front()))
+        return false;
+      count = count.drop_front();
+    }
+  }
+  return true;
+}
+
+// Section directives can nest. Alternative replacement and auxiliary code
+// can execute even though it is emitted away from the inline instruction.
+// Keep .previous separate from the push/pop stack, as GAS does.
+struct AsmTransferSection {
+  StringRef current, previous;
+  SmallVector<StringRef, 4> stack;
+
+  bool update(StringRef directive, ArrayRef<StringRef> words) {
+    if (directive == ".section" || directive == ".pushsection" || directive == ".text") {
+      if (directive == ".pushsection")
+        stack.push_back(current);
+      previous = current;
+      current = directive == ".text" ? ".text" : asmSectionName(words);
+    } else if (directive == ".popsection") {
+      if (stack.empty())
+        return false;
+      previous = current;
+      current = stack.pop_back_val();
+    } else if (directive == ".previous") {
+      std::swap(current, previous);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  bool alternative() const {
+    return current == ".altinstr_replacement" || current == ".altinstr_aux";
+  }
+
+  bool away(const Function &f) const {
+    return !current.empty() && current != ".text" &&
+           !current.starts_with(".text.") && current != f.getSection();
+  }
+};
+
+static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
+  SmallVector<CallInst *, 8> asms;
+  for (Function &f : m)
+    for (Instruction &inst : instructions(f))
+      if (auto *c = dyn_cast<CallInst>(&inst)) {
+        if (c->isInlineAsm())
+          asms.push_back(c);
+        else if (Function *target = calledFunction(*c); target && target->isDeclaration() &&
+                 any_of(definers, [&](const auto &d) {
+                   return any_of(d.second, [&](StringRef name) { return asmSymbol(m, name) == target; });
+                 })) {
+          auto marker = m.getOrInsertFunction("__vereda_unsupported_asm_transfer",
+              FunctionType::get(Type::getVoidTy(m.getContext()), false));
+          IRBuilder<>(c).CreateCall(marker)->setDebugLoc(c->getDebugLoc());
+        }
+      }
+  for (CallInst *c : asms) {
+    auto *ia = cast<InlineAsm>(c->getCalledOperand());
+    bool outside = c->getMetadata("vereda.asm.outside") != nullptr;
+    StringRef text = ia->getAsmString();
+    // Intel syntax and a choice of dialects ({att|intel}, $( $| $) here) are
+    // not read: such an asm may do anything.
+    // Nor is one with a comment, which may stand between any two words, or
+    // with a macro, a repeat, a condition or another file.
+    static const Regex unread("\\$[(|]|/\\*|\\.(intel_syntax|macro|altmacro|rept|irpc?|if[a-z]*|include)",
+                              Regex::IgnoreCase);
+    bool indirect = ia->getDialect() != InlineAsm::AD_ATT || unread.match(text);
+    SmallVector<StringRef, 8> statements, names, own, transferNames, operandNames;
+    SplitString(text, statements, "\n\r;");
+    // Only labels in the code at the asm site are local exemptions. A
+    // branch into a skipped section makes that section executable too.
+    AsmTransferSection labelSection;
+    SmallVector<StringRef, 4> awayLabels, numericLabels;
+    for (StringRef statement : statements) {
+      SmallVector<StringRef, 4> labels;
+      StringRef rest = asmWithoutLabels(statement, &labels);
+      for (StringRef label : labels) {
+        if (all_of(label, isDigit))
+          numericLabels.push_back(label);
+        if (labelSection.away(*c->getFunction()))
+          awayLabels.push_back(label);
+        else if (all_of(label, isDigit))
+          own.push_back(label);
+      }
+      SmallVector<StringRef, 4> words;
+      SplitString(rest, words, " \t");
+      if (!words.empty())
+        labelSection.update(words[0], words);
+    }
+    auto local = [&](StringRef target) {
+      return target.size() > 1 && (target.back() == 'b' || target.back() == 'f') &&
+             is_contained(own, target.drop_back()) &&
+             !is_contained(awayLabels, target.drop_back());
+    };
+    AsmTransferSection section;
+    for (StringRef statement : statements) {
+      SmallVector<StringRef, 8> words;
+      SplitString(asmWithoutLabels(statement), words, " \t,()+-@=");
+      ArrayRef<StringRef> w(words);
+      // A label may be glued to what follows it (1:call f).
+      StringRef glued;
+      while (!w.empty() && glued.empty() && w[0].contains(':')) {
+        glued = w[0].substr(w[0].rfind(':') + 1);
+        if (glued.empty())
+          w = w.drop_front();
+      }
+      if (w.empty())
+        continue;
+      std::string first = (glued.empty() ? w[0] : glued).lower();
+      // Data where the asm stands is code no one reads here (.byte 0xff,
+      // 0xd0 is call *%rax), and so is what any directive but these makes.
+      bool sectionDirective = section.update(first, w);
+      bool code = !section.away(*c->getFunction()) || section.alternative();
+      if (!sectionDirective && first[0] == '.' && code &&
+          !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
+                                    ".global", ".type", ".size"}, StringRef(first)) &&
+          !(first == ".skip" && asmNopPadding(statement, numericLabels,
+                                              m.getTargetTriple().isX86())))
+        indirect = true;
+      // A transfer is looked for at each word, whatever prefixes come before
+      // it (lock, notrack, bnd, a segment), in any case of letters. A return
+      // goes where no name says, and so does a call or jump to anything but
+      // plain names and offsets or a numeric label of this asm. A conditional
+      // jump, a loop or a transaction's start goes only to such a label.
+      static const Regex returns("^(l?ret[fqlw]?|iret[dqlw]?|sysret[lq]?|sysexit[lq]?)$"),
+          jumps("^l?(call|jmp)[qlw]?$"), branches("^(j[a-z]{1,4}|loop[a-z]{0,3}|xbegin)$");
+      for (size_t i = 0; i < w.size(); ++i) {
+        std::string word = (i || glued.empty() ? w[i] : glued).lower();
+        ArrayRef<StringRef> targets = w.drop_front(i + 1);
+        if (jumps.match(word) || branches.match(word))
+          for (StringRef target : targets)
+            asmNames(target, transferNames);
+        if (section.alternative() && (jumps.match(word) || branches.match(word)))
+          indirect = true;
+        if (returns.match(word))
+          indirect = true;
+        else if (jumps.match(word))
+          indirect |= targets.empty() || !all_of(targets, [&](StringRef target) {
+            return all_of(target, [](char ch) { return isAlnum(ch) || ch == '_' || ch == '.'; });
+          }) || (isDigit(targets[0][0]) && !local(targets[0])) ||
+                      any_of(targets, [&](StringRef target) {
+                        return is_contained(awayLabels, target);
+                      });
+        else if (branches.match(word))
+          indirect |= targets.size() != 1 || !local(targets[0]);
+      }
+      for (auto [index, word] : enumerate(w)) {
+        // $0 and ${0:c} are operands; a literal $ is written $$.
+        size_t dollar = word.find('$');
+        bool operand = dollar != StringRef::npos && dollar + 1 < word.size() &&
+                       (isDigit(word[dollar + 1]) || word[dollar + 1] == '{');
+        if (!operand && !word.starts_with("%")) {
+          SplitString(word, names, ":$*");
+          if (index)
+            SplitString(word, operandNames, ":$*");
+        }
+      }
+    }
+    if (!(indirect && !outside) && none_of(names, [&](StringRef name) {
+          const GlobalValue *g = asmSymbol(m, name);
+          return (g && !g->isDeclaration() &&
+                  ((g->getValueType()->isFunctionTy() && is_contained(operandNames, name)) ||
+                   is_contained(transferNames, name))) ||
+                 any_of(definers, [&](const auto &definer) {
+                   return definer.first != ia && is_contained(definer.second, name);
+                 });
+        }))
+      continue;
+    auto unsupported = m.getOrInsertFunction(
+        "__vereda_unsupported_asm_transfer", FunctionType::get(Type::getVoidTy(m.getContext()), false));
+    auto *marker = IRBuilder<>(c).CreateCall(unsupported);
+    marker->setDebugLoc(c->getDebugLoc());
+  }
+}
+
 // Inline asm (issue #19). The idioms of the kernel headers in SV-COMP's LDV
 // tasks that are exact in IR become IR: one that runs nothing inline or only
 // a fence or pause (a compiler barrier, nothing in one thread) goes when it
@@ -2915,12 +3253,17 @@ static bool vmwareBalloonRegisters(CallInst *c, InlineAsm *ia) {
 static void lowerInlineAsm(Module &m) {
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> asms;
+  SmallVector<StringRef, 4> macros;
+  for (const auto &fragment : m.getModuleInlineAsm())
+    asmDefinedMacros(fragment.Asm, macros);
   for (Function &f : m)
     for (Instruction &inst : instructions(f))
-      if (auto *c = dyn_cast<CallInst>(&inst); c && c->isInlineAsm())
-        if (auto *ia = cast<InlineAsm>(c->getCalledOperand());
-            ia->getDialect() == InlineAsm::AD_ATT && !ia->getAsmString().contains(".altinstr"))
+      if (auto *c = dyn_cast<CallInst>(&inst); c && c->isInlineAsm()) {
+        auto *ia = cast<InlineAsm>(c->getCalledOperand());
+        asmDefinedMacros(ia->getAsmString(), macros);
+        if (ia->getDialect() == InlineAsm::AD_ATT && !ia->getAsmString().contains(".altinstr"))
           asms.push_back(c);
+      }
   for (CallInst *c : asms) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
     if (invalidLock(c, ia)) {
@@ -2930,9 +3273,25 @@ static void lowerInlineAsm(Module &m) {
       marker->setDebugLoc(c->getDebugLoc());
       continue;
     }
+    // A macro may replace even a mnemonic we normally erase or model.
+    // Keep its invocation for the transfer scan instead of lowering it.
+    SmallVector<StringRef, 8> statements;
+    SplitString(ia->getAsmString(), statements, "\n\r;");
+    if (any_of(statements, [&](StringRef statement) {
+          SmallVector<StringRef, 4> words;
+          SplitString(statement, words, " \t");
+          ArrayRef<StringRef> w(words);
+          while (!w.empty() && w[0].ends_with(":"))
+            w = w.drop_front();
+          StringRef mnemonic = w.empty() ? "" : w[0];
+          if (mnemonic.contains(':'))
+            mnemonic = mnemonic.rsplit(':').second;
+          return !mnemonic.empty() && is_contained(macros, mnemonic);
+        }))
+      continue;
     unsigned bits;
     SmallVector<std::pair<std::string, std::string>, 2> modifiers;
-    std::string code = inlineInstructions(ia->getAsmString(), bits, &modifiers);
+    std::string code = inlineInstructions(ia->getAsmString(), bits, *c->getFunction(), &modifiers);
     bool byteRegister = modifiers.size() == 1 && modifiers[0].first == "1" &&
                         modifiers[0].second == "b";
     SmallVector<StringRef, 4> operands;
@@ -3008,7 +3367,10 @@ static void lowerInlineAsm(Module &m) {
       Function *&f = unknown[ft];
       if (!f)
         f = Function::Create(ft, GlobalValue::ExternalLinkage, "__vereda_unknown_target", m);
-      b.CreateCall(f, SmallVector<Value *, 8>(c->args()));
+      auto *modelled = b.CreateCall(f, SmallVector<Value *, 8>(c->args()));
+      auto *outside = MDNode::get(m.getContext(), {});
+      modelled->setMetadata("vereda.asm.outside", outside);
+      c->setMetadata("vereda.asm.outside", outside);
       if (ty->isVoidTy())
         r = PoisonValue::get(ty);
       else
@@ -4625,7 +4987,7 @@ static void pruneUnreachable(Module &m, StringRef entry) {
             SmallVector<StringRef, 8> names;
             SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
             for (StringRef name : names)
-              if (const GlobalValue *named = m.getNamedValue(name))
+              if (const GlobalValue *named = asmSymbol(m, name))
                 mark(named);
           }
         }
@@ -4968,7 +5330,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto missingArguments = keepMissingArguments(*module);
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
+  AsmDefiners definers = asmDefiners(*module); // lowerInlineAsm drops an asm of labels only
   lowerInlineAsm(*module);
+  refuseAsmTransfers(*module, definers);
   // Plain instcombine; the plan wants a "careful" one that folds
   // nothing on undefined behaviour. Revisit when a folded check shows up.
   // no-verify-fixpoint, as LLVM's own pipelines run it: a textual pipeline
