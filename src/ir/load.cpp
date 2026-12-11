@@ -4533,7 +4533,8 @@ Error separateInductionCalls(Function &entry) {
       StringRef name = g->getName();
       bool verifier = name.starts_with("__VERIFIER_nondet_") ||
                       name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
-                      name == "__VERIFIER_error" || name == "reach_error";
+                      name == "__VERIFIER_error" || name == "reach_error" ||
+                      name == "abort" || isAssertFail(name, c->arg_size());
       bool intrinsic = g->isIntrinsic() && !name.starts_with("llvm.lifetime") &&
                        !name.starts_with("llvm.stack") && !name.starts_with("llvm.va") &&
                        name != "llvm.returnaddress" && name != "llvm.frameaddress";
@@ -4587,16 +4588,24 @@ Error separateInductionCalls(Function &entry) {
       return !isa<SCEVConstant>(se.getBackedgeTakenCount(l));
     });
   }
-  bool changed = false;
+  bool changed = false, promote = false;
   // Only a function with such a loop of its own is expanded, never a wrapper
   // that only calls one: wrappers nested N deep would make 2^N copies. Calls
-  // inside loops stay in the nested-step audit and unrolling.
+  // inside loops stay in the nested-step audit and unrolling. Single-entry
+  // loop callees receiving a caller's alloca (e.g. tail-recursive loops over
+  // local arrays and counters) are inlined too so mem2reg and array summaries
+  // see the original local objects and scalar recurrences.
   for (Function *f : order)
     for (CallBase *c : calls[f]) {
       Function *g = calledFunction(*c);
-      if (!needsStep[g] || !expandable[g] || frameCalls.contains(c) || entries[g] < 2 ||
+      if (!hasLoops[g] || !expandable[g] || frameCalls.contains(c) ||
           c->getCalledFunction() != g ||
           c->getFunctionType() != g->getFunctionType())
+        continue;
+      bool singleAlloca = entries[g] == 1 && any_of(c->args(), [](const Use &u) {
+        return u->getType()->isPointerTy() && isa<AllocaInst>(getUnderlyingObject(u.get()));
+      });
+      if (!singleAlloca && (entries[g] < 2 || !needsStep[g]))
         continue;
       // The walker checks these call boundaries even when a body exists.
       // Inlining must not erase reach_error or a model's whole-range checks.
@@ -4608,14 +4617,18 @@ Error separateInductionCalls(Function &entry) {
            is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
         continue;
       InlineFunctionInfo info;
-      if (InlineFunction(*c, info).isSuccess())
+      if (InlineFunction(*c, info).isSuccess()) {
         changed = true;
+        promote |= singleAlloca;
+      }
     }
   if (!changed)
     return Error::success();
   // Restore the shape expected by LoopInfo, candidates and the walker;
   // no combining pass may discard the copied property checks.
-  if (Error e = runPipeline(*entry.getParent(), "function(loop-simplify,lcssa)"))
+  if (Error e = runPipeline(*entry.getParent(),
+                            promote ? "function(mem2reg,loop-simplify,lcssa)"
+                                    : "function(loop-simplify,lcssa)"))
     return e;
   stripUBAssumptions(*entry.getParent());
   return Error::success();
