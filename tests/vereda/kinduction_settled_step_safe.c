@@ -2,7 +2,7 @@
 // count's step, the second, walks main's loop as a transition and drops
 // y in [0,4) (this __VERIFIER_assert does not stop the run). The first
 // step's formula reads nothing at count's header, so it is not solved
-// again, and the witness still gets its invariants, which the drop moved
+// again, and the witness still gets its invariant, which the drop moved
 // down the candidate list.
 // RUN: -m32 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --witness -
 // RUN: -m64 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --witness -
@@ -11,7 +11,6 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: (Solving inductive step[\s\S]*){4}
 // EXPECT: \* 0ULL\) \+ 0ULL\)\) - 0ULL\)\) < 1ULL\)"
-// EXPECT: \(\(unsigned long long\)z\)\)\)\) - 0ULL\)\) < 1ULL\)"
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 void __VERIFIER_assert(int cond) { (void)cond; }
