@@ -2740,6 +2740,45 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
   storeBytes(st, p, v, t.bv(IntProvenance, ObjBits));
 }
 
+Memory::TableBytes Memory::tableBytes(Term root) {
+  struct Store {
+    Key key;
+    Term value;
+  };
+  SmallVector<Store, 16> stores;
+  Term array = root;
+  TableBytes result;
+  while (true) {
+    if (auto it = tableByteCache.find(array.id()); it != tableByteCache.end()) {
+      result = it->second;
+      break;
+    }
+    Term below, at, value;
+    if (!t.stored(array, below, at, value)) {
+      result.fill = t.filledWith(array);
+      break;
+    }
+    std::optional<Key> k;
+    if (at.width() == ptrBits) {
+      if (const APInt *off = t.constant(at))
+        k = Key{0, off->getZExtValue()};
+    } else {
+      k = key(at);
+    }
+    if (!k)
+      break;
+    stores.push_back({*k, value});
+    array = below;
+  }
+  // Replay oldest first so the newest store wins. A symbolic store is a
+  // barrier, not a reason to discard the constant stores above it.
+  for (const Store &store : llvm::reverse(stores))
+    result.bytes.set(store.key, {store.value, {}});
+  result.array = root;
+  tableByteCache.try_emplace(root.id(), result);
+  return result;
+}
+
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
   // Distribute only choices of slots in fixed objects. Other leaves can be
@@ -2931,12 +2970,16 @@ Term Memory::load(State &st, Term p, Type *ty) {
                 allKnown = false;
                 break;
               }
+              if (needChoices && !t.constant(first->prov)) {
+                allKnown = false;
+                break;
+              }
               cur.clear();
               cur.push_back(first->data);
               bool bytesMatch = i > 0 && !needChoices && first->data == bytes0[0];
               for (unsigned b = 1; b < n; ++b) {
                 const State::Cell *c = st.known.find({objId, (pos + b) & mask});
-                if (!c) {
+                if (!c || (needChoices && c->prov != first->prov)) {
                   allKnown = false;
                   break;
                 }
@@ -2995,6 +3038,71 @@ Term Memory::load(State &st, Term p, Type *ty) {
                 return res;
               }
             }
+          }
+        }
+      }
+    }
+  }
+  // Recover a pointer table after its bytes moved to arrays. Collect only
+  // explicit constant-index stores, newest first; unexplained arrays and
+  // symbolic stores are barriers. A complete bounded domain is required,
+  // including every data byte and one constant provenance shared by all
+  // bytes of each entry. Mixed representations keep the original load.
+  // The domain cannot exceed the byte stores collected, so no size cutoff or
+  // enumeration of a large, sparsely covered offset range is needed.
+  if (ty->isPointerTy() && !key(p) && !nonPowerFields(p)) {
+    const APInt *owner = t.constant(object(p));
+    auto range = t.range(offset(p));
+    if (owner && range && range->hi <= mask - (n - 1)) {
+      uint64_t id = owner->getZExtValue();
+      const State::Cell *own = st.separate.find({id, 0});
+      bool byOffset = own && owned.count(id);
+      // Element arrays do not hold pointer bytes.
+      if (!shifts.lookup(id)) {
+        TableBytes data = tableBytes(own ? own->data : st.data);
+        TableBytes prov = tableBytes(own ? own->prov : st.prov);
+        uint64_t storage = byOffset ? 0 : id;
+        auto value = [&](const TableBytes &array, uint64_t pos) {
+          const Cell *cell = array.bytes.find({storage, pos});
+          return cell ? cell->data : array.fill;
+        };
+        uint64_t stride = range->stride ? range->stride : 1;
+        uint64_t last = (range->hi - range->lo) / stride;
+        // Known bytes overlay the arrays. Count them before enumerating.
+        uint64_t available = data.bytes.objectSize(storage) + st.known.objectSize(id);
+        if (last < available) {
+          SmallVector<std::pair<Term, Term>, 8> entries;
+          bool complete = true;
+          for (uint64_t i = 0; i <= last; ++i) {
+            uint64_t pos = range->lo + i * stride;
+            Term bits, provenance;
+            for (unsigned b = 0; b < n; ++b) {
+              const State::Cell *cell = st.known.find({id, pos + b});
+              Term byte = cell ? cell->data : value(data, pos + b);
+              Term byteProv = cell ? cell->prov : value(prov, pos + b);
+              if (!byte || !byteProv || !t.constant(byteProv) ||
+                  (b && byteProv != provenance)) {
+                complete = false;
+                break;
+              }
+              bits = b ? t.concat(byte, bits) : byte;
+              if (!b)
+                provenance = byteProv;
+            }
+            const APInt *obj = provenance ? t.constant(provenance) : nullptr;
+            if (!complete || !obj || obj->getSExtValue() == IntProvenance ||
+                obj->getSExtValue() == GarbageProvenance) {
+              complete = false;
+              break;
+            }
+            entries.emplace_back(t.eq(offset(p), t.bv(pos, ptrBits)),
+                                 finishLoad({{}, provenance}, bits));
+          }
+          if (complete) {
+            Term result = entries.back().second;
+            for (size_t i = entries.size() - 1; i > 0; --i)
+              result = t.ite(entries[i - 1].first, entries[i - 1].second, result);
+            return result;
           }
         }
       }

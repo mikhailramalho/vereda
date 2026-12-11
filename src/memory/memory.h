@@ -633,6 +633,15 @@ private:
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
   llvm::DenseMap<const void *, std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>> provBelow;
+  // Constant-index stores above an array's first unexplained write. The
+  // immutable array is retained as the cache key; newer versions share the
+  // persistent byte map of a cached prefix. Offset arrays use object zero.
+  struct TableBytes {
+    encode::Term array, fill;
+    CellMap bytes;
+  };
+  llvm::DenseMap<const void *, TableBytes> tableByteCache;
+  TableBytes tableBytes(encode::Term array);
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
   // from. Null when done, else why it cannot be, having changed nothing: dst
