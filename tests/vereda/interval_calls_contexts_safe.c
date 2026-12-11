@@ -1,9 +1,9 @@
 // RUN: -m32 --k-induction --max-k-step 5
 // RUN: -m64 --k-induction --max-k-step 5
-// MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Proved by k-induction
 // EXPECT: Loop invariant candidate @status in \[0,3\)
-// The walker still refuses induction for a callee entered twice (#1134).
+// Each invocation keeps its own entry interval and inductive obligation.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);
 int status;

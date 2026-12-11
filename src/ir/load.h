@@ -50,6 +50,11 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    bool multiProperty = false,
                                                    bool recurrentStates = false);
 
+// Give multiply entered outer loops separate headers per call path before
+// building either the base case or the inductive steps. Acyclic direct calls
+// outside loops only; unsupported shapes retain the walker's refusal.
+llvm::Error separateInductionCalls(llvm::Function &entry);
+
 // Whether the loader runs code g names, outside the entry's calls: a
 // constructor or destructor list, a global placed in one of their sections,
 // or an ifunc, whose resolver runs.

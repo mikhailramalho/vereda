@@ -1273,6 +1273,16 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
+  // Expansion removes frames. Leak roots and return checks depend on those
+  // frames, and only these safety properties have an inductive step at all.
+  if (kInduction && !memoryLeakCheck &&
+      (property == Property::All || property == Property::UnreachCall ||
+       (property == Property::NoOverflow && hasOverflowChecks(**module))))
+    if (Function *f = (*module)->getFunction(entry))
+      if (Error e = vereda::ir::separateInductionCalls(*f)) {
+        errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
+        return ErrorExit;
+      }
   info() << "Target: " << (*module)->getDataLayout().getPointerSizeInBits() << "-bit "
          << ((*module)->getDataLayout().isLittleEndian() ? "little" : "big") << "-endian "
          << (*module)->getTargetTriple().str() << "\n";

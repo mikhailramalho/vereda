@@ -16,6 +16,7 @@
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -3616,6 +3617,142 @@ static Error runPipeline(Module &m, StringRef pipeline) {
   if (Error e = pb.parsePassPipeline(mpm, pipeline))
     return e;
   mpm.run(m, mam);
+  return Error::success();
+}
+
+// The step's arbitrary header covers iterations within one invocation: its
+// invariant inputs and object roots still belong to that invocation. Expand
+// repeated call paths instead of sharing that state or its candidate evidence.
+Error separateInductionCalls(Function &entry) {
+  SmallPtrSet<Function *, 16> active, done;
+  SmallVector<Function *, 16> order;
+  DenseMap<Function *, SmallVector<CallBase *, 4>> calls;
+  DenseMap<Function *, bool> hasLoops, needsStep, expandable;
+  DenseSet<const CallBase *> frameCalls;
+  for (GlobalVariable &g : entry.getParent()->globals())
+    if (g.getName().starts_with("__vereda_longjmp_"))
+      return Error::success();
+  auto visit = [&](auto &self, Function &f) -> bool {
+    if (active.contains(&f))
+      return false;
+    if (!done.insert(&f).second)
+      return true;
+    active.insert(&f);
+    DominatorTree dt(f);
+    LoopInfo li(dt);
+    hasLoops[&f] = !li.empty();
+    // A closed whitelist keeps frame-sensitive calls and models intact.
+    // Allocas (including implicit argument copies), varargs and lowered
+    // longjmp state cannot acquire a different enclosing invocation.
+    bool safe = !f.isVarArg();
+    for (Argument &arg : f.args())
+      safe &= !arg.hasByValAttr() && !arg.hasInAllocaAttr() &&
+              !arg.hasAttribute(Attribute::Preallocated);
+    for (Instruction &i : instructions(f)) {
+      safe &= !isa<AllocaInst, VAArgInst>(i);
+      auto *c = dyn_cast<CallBase>(&i);
+      if (!c)
+        continue;
+      if (c->isInlineAsm()) {
+        safe = false;
+        continue;
+      }
+      Function *g = calledFunction(*c);
+      if (!g)
+        return false;
+      StringRef name = g->getName();
+      bool verifier = name.starts_with("__VERIFIER_nondet_") ||
+                      name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
+                      name == "__VERIFIER_error" || name == "reach_error";
+      bool intrinsic = g->isIntrinsic() && !name.starts_with("llvm.lifetime") &&
+                       !name.starts_with("llvm.stack") && !name.starts_with("llvm.va") &&
+                       name != "llvm.returnaddress" && name != "llvm.frameaddress";
+      bool frameCall = c->hasFnAttr(Attribute::ReturnsTwice);
+      for (unsigned a = 0; a < c->arg_size(); ++a)
+        frameCall |= c->paramHasAttr(a, Attribute::ByVal) ||
+                     c->paramHasAttr(a, Attribute::InAlloca) ||
+                     c->paramHasAttr(a, Attribute::Preallocated);
+      if (frameCall)
+        frameCalls.insert(c);
+      safe &= !frameCall;
+      if (g->isDeclaration()) {
+        safe &= verifier || intrinsic;
+        continue;
+      }
+      if (!self(self, *g))
+        return false;
+      safe &= expandable[g];
+      if (!li.getLoopFor(i.getParent())) {
+        calls[&f].push_back(c);
+        hasLoops[&f] |= hasLoops[g];
+      }
+    }
+    expandable[&f] = safe;
+    active.erase(&f);
+    order.push_back(&f);
+    return true;
+  };
+  // Leave recursion and indirect calls to the existing induction audit.
+  if (!visit(visit, entry))
+    return Error::success();
+  DenseMap<Function *, unsigned> entries;
+  entries[&entry] = 1;
+  for (Function *f : reverse(order))
+    for (CallBase *c : calls[f]) {
+      Function *g = calledFunction(*c);
+      entries[g] = std::min(2u, entries[g] + entries[f]);
+    }
+  // Only inspect trip counts for paths that are actually expansion candidates.
+  // In particular, single-entry nonlinear loops keep their original analysis.
+  for (Function *f : order) {
+    if (entries[f] < 2 || !hasLoops[f] || !expandable[f])
+      continue;
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    if (!li.empty()) {
+      TargetLibraryInfoImpl tlii(f->getParent()->getTargetTriple());
+      TargetLibraryInfo tli(tlii, f);
+      AssumptionCache ac(*f);
+      ScalarEvolution se(*f, tli, ac, dt, li);
+      // The base can finish constant-trip callees exactly; duplicating them
+      // needlessly opens potentially inconclusive steps at every bound.
+      needsStep[f] = any_of(li, [&](Loop *l) {
+        return !isa<SCEVConstant>(se.getBackedgeTakenCount(l));
+      });
+    }
+    for (CallBase *c : calls[f])
+      needsStep[f] |= needsStep[calledFunction(*c)];
+  }
+  bool changed = false;
+  // Callees first: expanding a wrapper then copies its already separated
+  // loops. Calls inside loops stay in the nested-step audit and unrolling.
+  for (Function *f : order)
+    for (CallBase *c : calls[f]) {
+      Function *g = calledFunction(*c);
+      if (!needsStep[g] || !expandable[g] || frameCalls.contains(c) || entries[g] < 2 ||
+          c->getCalledFunction() != g ||
+          c->getFunctionType() != g->getFunctionType())
+        continue;
+      // The walker checks these call boundaries even when a body exists.
+      // Inlining must not erase reach_error or a model's whole-range checks.
+      StringRef name = g->getName();
+      if (name == "reach_error" || name.starts_with("__ubsan_") ||
+          name.starts_with("__vereda_") || name.starts_with("_R") ||
+          name.starts_with("_ZN") ||
+          (!g->getSubprogram() &&
+           is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
+        continue;
+      InlineFunctionInfo info;
+      if (InlineFunction(*c, info).isSuccess())
+        changed = true;
+    }
+  if (!changed)
+    return Error::success();
+  // Restore the shape expected by LoopInfo, candidates and the walker;
+  // no combining pass may discard the copied property checks.
+  if (Error e = runPipeline(*entry.getParent(), "function(loop-simplify,lcssa)"))
+    return e;
+  stripUBAssumptions(*entry.getParent());
   return Error::success();
 }
 
