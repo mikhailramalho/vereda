@@ -30,6 +30,10 @@
 // differ in many bytes, which one choice of arrays joins more cheaply than a
 // choice per byte.
 //
+// Backing writes to a known object give it arrays of its own. Unrelated
+// objects then do not inherit its stored arithmetic or lambda equations.
+// Joins with an unpartitioned state use that state's shared arrays; writes
+// through symbolic object IDs update every candidate partition too.
 // A fill that covers a whole object of at least MinSeparate bytes (memset,
 // calloc, a zeroed global) gives the object arrays of its own, constant
 // arrays of the fill byte, indexed like the shared ones (plan, section 4.4:
@@ -498,8 +502,11 @@ private:
   // The arrays' bytes at a pointer that is not a known byte.
   State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true,
                          bool projected = false);
-  // Stores c at at in the arrays that hold object's bytes in st: its own or
-  // the shared ones.
+  // Give a known object its own arrays before changing its backing bytes.
+  // A missing partition starts from this state's shared arrays, or the
+  // initial offset-indexed arrays of an object registered by own().
+  State::Cell partition(State &st, uint64_t object);
+  // Stores c at at in the arrays that hold object's bytes in st.
   void storeArrays(State &st, uint64_t object, encode::Term at, const State::Cell &c);
   CellMap mergeSeparate(encode::Term c, const State &a, const State &b);
   // Where object's own arrays index the pointer at: by offset for an object
