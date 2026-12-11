@@ -32,7 +32,9 @@ Rust uses `RUSTC_EXECUTABLE` when given, else the rustc on PATH if it is built o
 the dependency directory. CMake saves the selected path beside the binary;
 `vereda.py file.rs` uses it, or `--rustc`/`RUSTC` to override it. Rust compiles at
 opt-level 0 with debug info, overflow checks and panic=abort. Ordinary Rust main
-is called directly, bypassing runtime startup. Source verification currently
+is called directly, bypassing runtime startup. The front end links the standard
+library bodies a program calls from the sysroot rlibs' embedded bitcode (cached as
+`rust-std-<hash>.bc` beside the binary; all crates but `RUST_STD_SKIP` in `vereda.py`). Source verification currently
 supports the 64-bit host only; C sanitizer/property-file flags are rejected.
 
 Run the verifier through the front end, which compiles C with clang (and llvm-link for

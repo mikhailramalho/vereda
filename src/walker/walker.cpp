@@ -3823,7 +3823,7 @@ private:
   }
 
   struct RustCallInfo {
-    enum class Kind : uint8_t { Normal, Exit, Panic, LibraryDeclPanic } kind = Kind::Normal;
+    enum class Kind : uint8_t { Normal, Exit, Panic, LibraryPanic } kind = Kind::Normal;
     enum class PanicKind : uint8_t { Assertion, Overflow, Bounds } panic = PanicKind::Assertion;
   };
 
@@ -3859,13 +3859,15 @@ private:
                            symbol.starts_with("std::panicking::rust_panic_with_hook") ||
                            symbol == "std::panicking::panic" ||
                            symbol.starts_with("std::panicking::panic::");
-      if (explicitPanic || (library && callee->isDeclaration())) {
-        info.kind =
-            explicitPanic ? RustCallInfo::Kind::Panic : RustCallInfo::Kind::LibraryDeclPanic;
-        bool overflow = symbol.contains("overflow");
-        bool bounds = symbol.contains("bounds_check") ||
-                      (symbol.contains("index") && symbol.contains("fail")) ||
-                      symbol.contains("slice_error_fail");
+      bool overflow = symbol.contains("overflow");
+      bool bounds = symbol.contains("bounds_check") ||
+                    (symbol.contains("index") && symbol.contains("fail")) ||
+                    symbol.contains("slice_error_fail");
+      // A library function that does not return is a panic. One named as an
+      // overflow or bounds failure stays that failure when the front end
+      // links its body in; any other with a body is walked.
+      if (explicitPanic || (library && (callee->isDeclaration() || overflow || bounds))) {
+        info.kind = explicitPanic ? RustCallInfo::Kind::Panic : RustCallInfo::Kind::LibraryPanic;
         info.panic = overflow ? RustCallInfo::PanicKind::Overflow
                      : bounds ? RustCallInfo::PanicKind::Bounds
                               : RustCallInfo::PanicKind::Assertion;
@@ -3971,6 +3973,7 @@ private:
                  isX86_64(c) ? 24 : 4);
         return guard;
       case Intrinsic::vaend:
+      case Intrinsic::experimental_noalias_scope_decl: // names a scope for !noalias metadata
       case Intrinsic::prefetch: return guard;
       default: break;
       }
@@ -4029,7 +4032,7 @@ private:
       RustCallInfo info = rustCallInfo(callee);
       if (info.kind == RustCallInfo::Kind::Exit)
         return t.boolean(false);
-      bool stops = info.kind == RustCallInfo::Kind::LibraryDeclPanic &&
+      bool stops = info.kind == RustCallInfo::Kind::LibraryPanic &&
                    (c.doesNotReturn() || isa_and_nonnull<UnreachableInst>(c.getNextNode()));
       if (info.kind == RustCallInfo::Kind::Panic || stops) {
         bool overflow = info.panic == RustCallInfo::PanicKind::Overflow;
