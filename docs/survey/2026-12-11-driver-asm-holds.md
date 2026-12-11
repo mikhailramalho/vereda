@@ -14,7 +14,7 @@ The input is the 13 tasks of #1370 that stopped at inline asm. It already
 contains sg, so no task needed adding. All thirteen YAML files specify LP64;
 all runs use `-m64`, including filenames beginning `32_`. Task 11's original
 list annotation says valid-memsafety; this survey deliberately uses
-unreach-call for it too, as requested. Paths below are relative to
+unreach-call for it too. Paths below are relative to
 sv-benchmarks' `c` directory; replace `.yml` with `.i` for the input.
 
 | ID | Task YAML |
@@ -49,7 +49,7 @@ Prepared IR for diagnostics comes from `--dump-ir-too --dump-dir`.
 
 ## Per-bound timing
 
-Seconds printed by the verifier, not CPU seconds. `unfinished` means killed
+Seconds printed by the verifier. `unfinished` means killed
 in that phase at the 120-second process deadline; it does not mean zero time.
 `—` means not entered. The deadline also includes compilation and preparation.
 Walk times at later bounds are that bound's additional/repeated work.
@@ -233,8 +233,7 @@ profiling attempts. ptrace/gdb was unavailable.
    Once the asm is supported, task 12 still has #1408's external-call step
    refusal; task 13 still has allocation/capture restrictions (#1108/#1407).
 
-Issue matches above are inferred only from `rg` over `docs/survey`, as requested.
-No online issue-state check was possible. Refusal removal, timeout-based
+Issue matches above come from the earlier surveys. Refusal removal, timeout-based
 switches, narrowing nondeterminism and declaring loops irrelevant would not
 be justified by these measurements.
 
