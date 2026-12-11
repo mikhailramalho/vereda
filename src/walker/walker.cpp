@@ -2377,6 +2377,11 @@ private:
     // Only the ordinary candidates keep evidence, for witness invariants.
     auto collect = [&](const auto &list, auto &indices,
                        decltype(opts.candidates->evidence) *evidence) {
+#ifndef NDEBUG
+      DenseSet<uint64_t> ids;
+      for (const auto &candidate : list)
+        assert(ids.insert(candidate.id).second && "duplicate candidate id");
+#endif
       indices.resize(list.size(), SIZE_MAX);
       if (evidence)
         evidence->resize(list.size());

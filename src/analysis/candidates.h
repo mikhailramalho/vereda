@@ -46,6 +46,8 @@ struct Candidate {
   // Both values must be loop-invariant integers available at the header.
   std::optional<std::pair<const llvm::Value *, const llvm::Value *>> ifSignedLE = std::nullopt;
   // Stable identity across candidate list edits, used to key retained claims.
+  // Builders that copy and change a proposal must give the result a fresh id.
+  // Copies of the same claim between step lists preserve this identity.
   uint64_t id = nextCandidateId();
 
   bool operator==(const Candidate &other) const {
