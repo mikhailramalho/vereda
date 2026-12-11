@@ -1301,15 +1301,25 @@ static int run(int argc, char **argv) {
 
   if (property == Property::Termination) {
     bool ranked = false;
-    auto proveLoop = [&](Loop &loop) {
+    // The prover visits each function once and calls its loop proofs together.
+    Function *rankingFunction = nullptr;
+    std::unique_ptr<vereda::walker::RankingAnalysis> rankingAnalysis;
+    auto proveLoop = [&](Loop &loop, DominatorTree &dt, LoopInfo &li,
+                         vereda::analysis::Loops &loops) {
+      Function *function = loop.getHeader()->getParent();
+      if (rankingFunction != function) {
+        rankingFunction = function;
+        rankingAnalysis = std::make_unique<vereda::walker::RankingAnalysis>(
+            *function, dt, li, loops);
+      }
       auto created = vereda::solver::create(solverKind, true);
       if (!created) {
         consumeError(created.takeError());
         return false;
       }
-      // Each proof has fresh solver state: obligations from another loop or
-      // a failed candidate must not become assumptions of this proof.
-      BMCState rank(std::move(*created), *loop.getHeader()->getParent());
+      // Keep each proof isolated. Reusing the backend with push/pop retained
+      // query state and regressed the sequential-loop probe (2026-12-11 survey).
+      BMCState rank(std::move(*created), *function);
       vereda::walker::Options options;
       bool proven = vereda::walker::ranking(loop, options, *rank.encoder, *rank.memory,
           [&](vereda::encode::Term bad, ArrayRef<vereda::encode::Term> watch,
@@ -1328,7 +1338,7 @@ static int run(int argc, char **argv) {
               }
             }
             return answer == camada::CheckResult::UNSAT;
-          });
+          }, rankingAnalysis.get());
       ranked |= proven;
       return proven;
     };

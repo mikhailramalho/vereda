@@ -15,6 +15,8 @@
 
 namespace vereda::analysis {
 
+class Loops;
+
 struct Termination {
   // Why the per-loop proofs do not show every run ends; empty on success.
   std::string unbounded;
@@ -27,8 +29,10 @@ struct Termination {
 };
 
 // The optional client proves an otherwise unbounded loop on the original IR.
-// Analysis never depends on the walker or its symbolic terms.
+// Its CFG and SCEV analyses are shared with the client for this function visit;
+// the callback must not change the IR. Analysis never depends on symbolic terms.
 Termination termination(llvm::Function &entry,
-    llvm::function_ref<bool(llvm::Loop &)> proveLoop = {});
+    llvm::function_ref<bool(llvm::Loop &, llvm::DominatorTree &, llvm::LoopInfo &,
+                            Loops &)> proveLoop = {});
 
 } // namespace vereda::analysis

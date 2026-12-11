@@ -1217,10 +1217,89 @@ done: ret void
       return s.checkSatAssuming({t.solverTerm(bad)}) == camada::CheckResult::UNSAT;
     });
     assert(ranked == (llvm::StringRef(expression).starts_with("add")));
+    llvm::TargetLibraryInfoImpl tli(m->getTargetTriple());
+    analysis::Loops loops(f, dt, li, tli, {}, false);
+    walker::RankingAnalysis shared(f, dt, li, loops);
+    for (unsigned repeat = 0; repeat != 2; ++repeat) {
+      s.push();
+      {
+        encode::Terms terms(s);
+        memory::Memory memory(terms, m->getDataLayout());
+        encode::Encoder encoder(terms, memory);
+        bool reused = walker::ranking(*target, opts, encoder, memory,
+            [&](Term bad, llvm::ArrayRef<Term>, std::vector<llvm::APInt> &) {
+              return s.checkSatAssuming({terms.solverTerm(bad)}) == camada::CheckResult::UNSAT;
+            }, &shared);
+        assert(reused == ranked);
+        assert(!encoder.outsideInputs);
+      }
+      s.pop();
+    }
   }
 }
 
+// A transition can ask for SCEV inputs that no loop operand names. Every
+// outside integer read must get one stable unconstrained root; an inside
+// instruction must still be executed, rather than silently made arbitrary.
+void lazyOutsideReads() {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  auto m = llvm::parseAssemblyString(std::string(Header) + R"(
+define void @f(i32 %arg) {
+entry:
+  %unused = add i32 %arg, 7
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 10
+  br i1 %more, label %loop, label %exit
+exit: ret void
+})", diagnostic, ctx);
+  assert(m);
+  auto &f = *m->getFunction("f");
+  llvm::DominatorTree dt(f);
+  llvm::LoopInfo li(dt);
+  auto *loop = li.getTopLevelLoops().front();
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto &solver = **created;
+  encode::Terms terms(solver);
+  memory::Memory mem(terms, m->getDataLayout());
+  encode::Encoder enc(terms, mem);
+  auto *outside = &f.getEntryBlock().front();
+  enc.bind(outside, terms.bv(99, 32));
+  enc.bind(f.getArg(0), terms.bv(92, 32));
+  encode::Encoder::OutsideInputs inputs(*loop);
+  enc.outsideInputs = &inputs;
+  auto mark = enc.markBindings();
+  Term root = enc.bound(outside), arg = enc.bound(f.getArg(0));
+  assert(root && arg);
+  assert(!enc.bound(&loop->getHeader()->front()));
+  enc.restoreBindings(mark);
+  assert(solver.checkSatAssuming({terms.solverTerm(terms.lnot(terms.eq(root, terms.bv(99, 32))))})
+         == camada::CheckResult::SAT);
+  assert(solver.checkSatAssuming({terms.solverTerm(terms.lnot(terms.eq(arg, terms.bv(92, 32))))})
+         == camada::CheckResult::SAT);
+  assert(root == enc.value(outside) && arg == enc.value(f.getArg(0)));
+  // Binding an outside definition does not assume it executed: it may be an
+  // enclosing phi on re-entry. Only explicit expansion establishes identities.
+  assert(solver.checkSatAssuming({terms.solverTerm(terms.lnot(
+      terms.eq(root, terms.add(arg, terms.bv(7, 32)))))}) == camada::CheckResult::SAT);
+  enc.encode(*outside);
+  assert(solver.checkSatAssuming({terms.solverTerm(terms.lnot(
+      terms.eq(enc.value(outside), terms.add(arg, terms.bv(7, 32)))))}) == camada::CheckResult::UNSAT);
+  bool refused = false;
+  try {
+    enc.value(&loop->getHeader()->front());
+  } catch (const Unsupported &) {
+    refused = true;
+  }
+  assert(refused);
+}
+
 int main() {
+  lazyOutsideReads();
   rankingGuardDependencies();
   pointerPhiInitialisation();
   pointerPhiRefusals();

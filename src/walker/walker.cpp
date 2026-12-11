@@ -9,6 +9,7 @@
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
@@ -44,7 +45,12 @@ namespace {
 
 // Per-function CFG facts, computed once.
 struct FunctionInfo {
-  explicit FunctionInfo(Function &f) : dt(f), li(dt) {
+  explicit FunctionInfo(Function &f)
+      : ownedDT(f), ownedLI(ownedDT), dt(ownedDT), li(ownedLI) { build(f); }
+  FunctionInfo(Function &f, DominatorTree &dt, LoopInfo &li, analysis::Loops &loops)
+      : dt(dt), li(li), loops(&loops) { build(f); }
+
+  void build(Function &f) {
     SmallVector<BasicBlock *, 16> rpo;
     for (BasicBlock *bb : ReversePostOrderTraversal<Function *>(&f))
       rpo.push_back(bb);
@@ -68,6 +74,10 @@ struct FunctionInfo {
       if (in && in->getHeader() == bb)
         add(in->getParentLoop(), bb);
     }
+    // Preserve the original function order when collecting dominating guards.
+    for (BasicBlock &bb : f)
+      if (!li.getLoopFor(&bb) && isa<CondBrInst>(bb.getTerminator()))
+        entryBranches.push_back(&bb);
     // ESBMC numbers a function's loops in the order of their back edges: an
     // inner loop before the loop around it, siblings in program order.
     SmallVector<Loop *, 4> preorder = li.getLoopsInReverseSiblingPreorder();
@@ -75,9 +85,13 @@ struct FunctionInfo {
       loopNumber[l] = loopNumber.size();
   }
 
-  DominatorTree dt;
-  LoopInfo li;
-  std::unique_ptr<analysis::Loops> loops;
+  DominatorTree ownedDT;
+  LoopInfo ownedLI;
+  DominatorTree &dt;
+  LoopInfo &li;
+  std::unique_ptr<analysis::Loops> ownedLoops;
+  analysis::Loops *loops = nullptr;
+  SmallVector<BasicBlock *, 8> entryBranches;
   DenseMap<const Loop *, SmallVector<BasicBlock *, 8>> regionBlocks;
   // Where each block sits in its region's list, for region() to resume
   // after it without scanning the list.
@@ -317,6 +331,11 @@ public:
     transitions = &out;
   }
 
+  void useProofAnalysis(Function &f, FunctionInfo &fi) {
+    proofFunction = &f;
+    proofInfo = &fi;
+  }
+
   void scalarIteration(const BasicBlock &header, std::vector<Transition> &out,
                        bool entryGuards) {
     Function &f = *const_cast<Function *>(header.getParent());
@@ -326,12 +345,9 @@ public:
       throw Unsupported("a scalar transition requires a loop without inner loops");
     // No prefix is executed. Values that an outer iteration may change must
     // be arbitrary here, even when the first entry supplied a constant.
-    for (Argument &arg : f.args())
-      if (arg.getType()->isIntegerTy())
-        enc.bind(&arg, enc.fresh(arg.getType(), "input"));
-    for (Instruction &inst : instructions(f))
-      if (!l->contains(&inst) && inst.getType()->isIntegerTy())
-        enc.bind(&inst, enc.fresh(inst.getType(), "input"));
+    encode::Encoder::OutsideInputs inputs(*l);
+    auto *previousInputs = std::exchange(enc.outsideInputs, &inputs);
+    auto restoreInputs = scope_exit([&] { enc.outsideInputs = previousInputs; });
     // Preserve only total SSA identities outside the loop, never path facts.
     // Phis, loads and calls remain fresh roots; in particular an outer phi
     // is not replaced by its first incoming value on an inner-loop re-entry.
@@ -363,7 +379,8 @@ public:
           expand(expand, operand);
     Term guard = t.boolean(true);
     if (entryGuards)
-      for (BasicBlock &block : f) {
+      for (BasicBlock *blockPtr : fi.entryBranches) {
+        BasicBlock &block = *blockPtr;
         // An acyclic branch is evaluated once per activation. Its genuine
         // dominating edge constrains every entry, not just the first visit.
         if (fi.li.getLoopFor(&block))
@@ -1235,6 +1252,8 @@ private:
   }
 
   FunctionInfo &info(Function &f) {
+    if (proofInfo && proofFunction == &f)
+      return *proofInfo;
     std::unique_ptr<FunctionInfo> &fi = infos[&f];
     if (!fi)
       fi = std::make_unique<FunctionInfo>(f);
@@ -1242,12 +1261,14 @@ private:
   }
 
   analysis::Loops &loopsFor(FunctionInfo &fi, Function &f) {
-    if (!fi.loops)
-      fi.loops = std::make_unique<analysis::Loops>(
+    if (!fi.loops) {
+      fi.ownedLoops = std::make_unique<analysis::Loops>(
           f, fi.dt, fi.li, tlii,
           analysis::Counted{opts.assertions && counts(false), counts(true),
                             opts.property == Property::UnreachCall, counts(false)},
           threads);
+      fi.loops = fi.ownedLoops.get();
+    }
     return *fi.loops;
   }
 
@@ -6461,6 +6482,8 @@ private:
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
   bool trackExitRoots = false;
+  Function *proofFunction = nullptr;
+  FunctionInfo *proofInfo = nullptr;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
   DenseMap<const Value *, unsigned> owns;       // ownsArrays, per alloca and global
   DenseMap<const AllocaInst *, bool> mortals;   // mortal, per alloca
@@ -6538,6 +6561,19 @@ private:
 
 } // namespace
 
+class TransitionAnalysis {
+public:
+  Function &function;
+  FunctionInfo info;
+  TransitionAnalysis(Function &f, DominatorTree &dt, LoopInfo &li, analysis::Loops &loops)
+      : function(f), info(f, dt, li, loops) {}
+};
+
+std::shared_ptr<TransitionAnalysis> transitionAnalysis(
+    Function &f, DominatorTree &dt, LoopInfo &li, analysis::Loops &loops) {
+  return std::make_shared<TransitionAnalysis>(f, dt, li, loops);
+}
+
 struct Incremental::Impl {
   Function &entry;
   Walk walk;
@@ -6609,9 +6645,12 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
 
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
-    Trace &trace, std::vector<Transition> &out, bool entryGuards) {
+    Trace &trace, std::vector<Transition> &out, bool entryGuards,
+    TransitionAnalysis *analysis) {
   try {
     Walk w(*header.getModule(), opts, enc, mem, checks, trace);
+    if (analysis)
+      w.useProofAnalysis(analysis->function, analysis->info);
     w.scalarIteration(header, out, entryGuards);
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
@@ -6621,9 +6660,11 @@ Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
 
 Error transitions(Function &entry, const BasicBlock &header, const Options &opts,
                   encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks, Trace &trace,
-                  std::vector<Transition> &out) {
+                  std::vector<Transition> &out, TransitionAnalysis *analysis) {
   try {
     Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
+    if (analysis)
+      w.useProofAnalysis(analysis->function, analysis->info);
     w.iterate(header, out);
     w.entry(entry);
     w.finishLeaks();
