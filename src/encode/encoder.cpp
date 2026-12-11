@@ -536,7 +536,7 @@ Term Encoder::fpBinary(unsigned opcode, Term a, Term b, Type *ty) {
   camada::SMTExprRef x = fp(a, ty), y = fp(b, ty), even = rm(camada::RM::ROUND_TO_EVEN, ty);
   switch (opcode) {
   case Instruction::FAdd: return bits(s.mkFPAdd(x, y, even), ty);
-  case Instruction::FSub: return bits(s.mkFPSub(x, y, even), ty);
+  case Instruction::FSub: return bits(t.fpSubtract(x, y, even), ty);
   default: throw Unsupported(std::string("instruction ") + Instruction::getOpcodeName(opcode));
   }
 }
@@ -630,6 +630,18 @@ Term Encoder::fromBits(Term b, Type *ty) {
   const fltSemantics *sem = ieee(ty);
   if (auto it = bitsFloat.find({b.id(), sem}); it != bitsFloat.end())
     return it->second;
+  Term cond, left, right;
+  if (t.choice(b, cond, left, right)) {
+    auto a = bitsFloat.find({left.id(), sem});
+    auto c = bitsFloat.find({right.id(), sem});
+    // Conversion distributes over ite. Each arm is a recorded bits(a)
+    // round-trip, so its FP value is a, even for NaNs: native FP has one
+    // NaN value, independent of the payload chosen by bits(a). This folds
+    // back to FP values only, never reconstructs a NaN's original bits.
+    // BV floats bypass this code and retain their payloads unchanged.
+    if (a != bitsFloat.end() && c != bitsFloat.end())
+      return t.ite(cond, a->second, c->second);
+  }
   const APInt *c = t.constant(b);
   Term ieeeBits = ty->isX86_FP80Ty() ? fp80ToIEEE79(b) : b;
   if (!c)
@@ -1519,7 +1531,7 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
     Term result;
     switch (opcode) {
     case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, roundingFor(mode, ty)), ty); break;
-    case Instruction::FSub: result = bits(s.mkFPSub(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FSub: result = bits(t.fpSubtract(a, b, roundingFor(mode, ty)), ty); break;
     case Instruction::FMul:
     case Instruction::FDiv: {
       auto rounding = roundingFor(mode, ty);
@@ -1767,7 +1779,7 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     Term whole = integral(arg(0), RoundingMode::TowardZero);
     Term frac = t.ite(t.fromSolver(s.mkFPIsInfinite(fp(arg(0)))),
                       floatValue(APFloat::getZero(*ieee(ty)), ty),
-                      bits(s.mkFPSub(fp(arg(0)), fp(whole, ty),
+                      bits(t.fpSubtract(fp(arg(0)), fp(whole, ty),
                                      rm(camada::RM::ROUND_TO_EVEN, ty)),
                            ty));
     Term sign = t.bv(APInt::getSignMask(packedWidth(ty)));
