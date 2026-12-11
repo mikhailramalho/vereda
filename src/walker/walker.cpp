@@ -2324,7 +2324,9 @@ private:
 
   // Whether c holds at an arrival on its header.
   Term holds(const analysis::Candidate &c, Arrival &a) {
-    Term sum;
+    SmallVector<std::pair<Term, APInt>, 4> terms;
+    unsigned w = c.allowed[0].getBitWidth();
+    APInt constantSum(w, 0);
     for (const auto &[v, coefficient] : c.terms) {
       Term x;
       if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
@@ -2342,17 +2344,52 @@ private:
         x = enc.value(v);
       if (coefficient.getBitWidth() == 1) // a boolean term
         x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
-      if (!coefficient.isOne())
-        x = t.mul(t.bv(coefficient), x);
-      sum = sum ? t.add(sum, x) : x;
+      if (const APInt *k = t.constant(x)) {
+        constantSum += coefficient * (*k);
+        continue;
+      }
+      auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
+      if (it != terms.end())
+        it->second += coefficient;
+      else
+        terms.emplace_back(x, coefficient);
     }
-    if (c.modulus)
-      sum = t.urem(sum, t.bv(*c.modulus));
+    llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
     Term in = t.boolean(false);
-    for (const ConstantRange &r : c.allowed)
-      in = t.lor(in, r.isFullSet() ? t.boolean(true)
-                                   : t.ult(t.sub(sum, t.bv(r.getLower())),
-                                           t.bv(r.getUpper() - r.getLower())));
+    if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
+      APInt rhsConst = c.allowed[0].getLower() - constantSum;
+      auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
+      if (terms.empty()) {
+        in = t.boolean(rhsConst.isZero());
+      } else if (terms.size() == 1 && isUnit(terms[0].second)) {
+        APInt val = terms[0].second.isOne() ? rhsConst : -rhsConst;
+        in = t.eq(terms[0].first, t.bv(val));
+      } else if (terms.size() == 2 && rhsConst.isZero() && isUnit(terms[0].second) &&
+                 terms[0].second == -terms[1].second) {
+        in = t.eq(terms[0].first, terms[1].first);
+      } else {
+        Term sum;
+        for (const auto &[x, coeff] : terms) {
+          Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
+          sum = sum ? t.add(sum, term) : term;
+        }
+        in = t.ult(t.sub(sum, t.bv(rhsConst)), t.bv(1, w));
+      }
+    } else {
+      Term sum;
+      for (const auto &[x, coeff] : terms) {
+        Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
+        sum = sum ? t.add(sum, term) : term;
+      }
+      if (!constantSum.isZero() || !sum)
+        sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
+      if (c.modulus)
+        sum = t.urem(sum, t.bv(*c.modulus));
+      for (const ConstantRange &r : c.allowed)
+        in = t.lor(in, r.isFullSet() ? t.boolean(true)
+                                     : t.ult(t.sub(sum, t.bv(r.getLower())),
+                                             t.bv(r.getUpper() - r.getLower())));
+    }
     if (c.ifSignedLE)
       in = t.lor(t.lnot(t.sle(enc.value(c.ifSignedLE->first), enc.value(c.ifSignedLE->second))), in);
     return in;
@@ -2407,8 +2444,10 @@ private:
     if (is_contained(opts.candidateInner, l->getHeader()))
       collect(opts.candidates->innerBounds, opts.candidates->innerChecks, nullptr);
     if (assume)
-      for (auto [a, h] : zip(arrivals, all))
+      for (auto [a, h] : zip(arrivals, all)) {
         a.guard = t.land(a.guard, h);
+        enc.learn(h, a.facts);
+      }
   }
 
   // A summary skips header visits. A constant failed internal obligation
