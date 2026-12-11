@@ -4167,8 +4167,13 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
       for (User *u : g->users())
         if (auto *s = dyn_cast<StoreInst>(u)) {
           const DILocation *at = s->getDebugLoc() ? s->getDebugLoc().get() : declared;
+          // The assignment precedes any records already attached to the next
+          // instruction. A plain iterator inserts after those records, reversing
+          // this store and the following local assignment when mem2reg erases it.
+          auto next = std::next(s->getIterator());
+          next.setHeadBit(true);
           dib.insertDbgValueIntrinsic(s->getValueOperand(), local, dib.createExpression(), at,
-                                      std::next(s->getIterator()));
+                                      next);
         }
     }
     g->replaceAllUsesWith(a);
