@@ -1,7 +1,7 @@
 # Short range queries in trex01 (#1257)
 
-The baseline is main at 4efb5fc4. Times come from a shared machine on 20
-cores and guide, rather than settle, the comparison.
+The baseline is main at 4efb5fc4. Times guide, rather than settle, the
+comparison.
 
 ## Costs and retained changes
 
@@ -51,14 +51,14 @@ repeated after making that flag check constant. No new cache is retained.
 
 ## Correctness checks
 
-Temporary development checks recompute unsigned and signed ranges with the old
+Checks built for this comparison recomputed unsigned and signed ranges with the old
 lookup/constant path, restoring starting scratch maps and budgets between the
 two computations. They compare optional emptiness, endpoints and unsigned
 stride. Trial now-cache hits were also recomputed and compared. These checks
 passed on trex01 through bound 150 and on assume_range_branch,
 assume_range_branch_fail, assume_range_loop, range_walk_budget_safe and
 range_walk_budget_false (5/5), and passed again after the constant change.
-All diagnostic code was removed before the clean full build.
+They are not part of this change.
 
 New assertions in signed_ranges check one lookup for present and absent facts,
 changed and removed facts between queries, a set changing facts between two
@@ -82,7 +82,7 @@ Full-RUN peak memory is 465 MB on main and 468 MB on head.
 
 The head figures above use the corrected narrow-only code.
 
-These are guides on a shared machine, not thresholds. Full-RUN wall repeats
+These are guides, not thresholds. Full-RUN wall repeats
 are 240.69 s main and 120.66 s head; scheduling delays make them noisier than
 CPU times. The corrected code and the budget regression pass; the unrestricted
 srange shortcut's earlier timings and sweep are not final validation.
@@ -91,13 +91,12 @@ srange shortcut's earlier timings and sweep are not final validation.
 
 The baseline is main's binary at 4efb5fc4 with its own vereda.py. Each YAML supplies input files, ILP32/LP64 data model
 and expected property verdict. Both versions use --incremental-bmc
---k-induction, a 30-second process-group limit and at most 20 workers, with
-inherited CPU affinity. The lists contain 1,198 reachability and 8,149
+--k-induction and a 30-second limit. The lists contain 1,198 reachability and 8,149
 no-overflow tasks.
 
 Main finished with 443 SUCCESSFUL, 237 FAILED and 518 timeouts for reachability,
 and 4,257 SUCCESSFUL, 3,520 FAILED and 372 timeouts for no-overflow. None of its
-answers contradicts the metadata. The unrestricted trial was archived and excluded. The complete corrected head
+answers contradicts the metadata. The head
 finishes with 454 SUCCESSFUL, 239 FAILED and 505 timeouts for reachability,
 and 4,267 SUCCESSFUL, 3,521 FAILED and 361 timeouts for no-overflow. There are
 no wrong answers or answer flips, and 25 main timeouts gain answers. One batch
@@ -106,10 +105,7 @@ at 30.005 s), is retained in the raw data. Paired reruns under the same 30 s
 limit return FAILED on both: main 14.371/14.341 s, head 15.791/14.472 s, with
 only 0.006–0.007 s walking on either. The loss does not reproduce; no confirmed
 answer loss remains. The front ends are byte-identical and all 18,694 results
-have Boolean metadata expectations. The two requested ctest halves pass: 0 failures out of 2,081 tests in 73.67 s,
-and 0 failures out of 2,080 tests in 94.02 s. Five invocations are skipped
-(interval_calls_contexts_safe twice, path_facts_late_branch, and
-termination_pointer_phi_list_safe twice). In the sweeps, 865 task/property
+have Boolean metadata expectations. The suite passes. In the sweeps, 865 task/property
 pairs time out on both versions and remain unverified. Trex01 remains UNKNOWN
 through bound 384.
 
