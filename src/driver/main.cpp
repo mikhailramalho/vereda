@@ -147,6 +147,10 @@ static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
     cl::desc("Check stack allocations above PTRDIFF_MAX (default on; =false disables)"),
     cl::init(true));
+static cl::opt<bool> unlimitedScanfCheck(
+    "unlimited-scanf-check",
+    cl::desc("Check that a scanf string of no width fits its object (default on; =false disables)"),
+    cl::init(true));
 static cl::opt<bool> explicitStateSearch("explicit-state-search",
     cl::desc("Prove concrete finite-input reactive loops by exhaustive state search"),
     cl::init(true));
@@ -518,6 +522,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.summarise = false;
       opts.pointerCheck = ubPointerCheck;
       opts.vlaSizeCheck = vlaSizeCheck;
+      opts.unlimitedScanfCheck = unlimitedScanfCheck;
       opts.assertions = !noAssertions;
       opts.multiProperty = multiProperty;
       opts.uninitCheck = ubUninitCheck && property == Property::All;
@@ -851,6 +856,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      boundedLimit,
                                      loopBounds};
     walkOpts.memoryLeakCheck = memoryLeakCheck;
+    walkOpts.unlimitedScanfCheck = unlimitedScanfCheck;
     walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
     if (candidates)

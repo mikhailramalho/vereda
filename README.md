@@ -167,6 +167,7 @@ The main verifier flags:
 | `--ub-data-race-check` | Request data-race checking; currently errors because it is not implemented |
 | `--deadlock-check` | Request deadlock checking; currently errors because it is not implemented |
 | `--vla-size-check` | Report stack allocations above `PTRDIFF_MAX`, an implementation limit rather than undefined behaviour (default on; `=false` disables; their paths still end at the allocation) |
+| `--unlimited-scanf-check` | Report a `%s` or `%[` of no width that `scanf` or `fscanf` reads, since some input overflows any object (default on; `=false` disables) |
 | `--solver bitwuzla\|z3\|cvc5` | SMT solver |
 | `--incremental-solver` | Keep one incremental solver across checks and bounds (with `bv-cnf-scope=permanent` on Bitwuzla) instead of a fresh one per solving phase |
 | `--fresh-solver` | Force a fresh Bitwuzla instance for the first solve and each solving phase of resumed incremental-BMC bounds |
