@@ -4063,10 +4063,13 @@ private:
       return guard;
     if (name == "strlen" && !callee->getSubprogram() && strlenFunction(c, guard, st))
       return guard;
-    // Their models read only the first byte, to cost no unwinding.
-    if ((name == "puts" || name == "fputs" || name == "perror") && !callee->getSubprogram() &&
-        !c.arg_empty())
-      stringRead(c, guard, c.getArgOperand(0), st);
+    // The strings a library call reads where nothing the walker enters reads
+    // them: the models of puts, fputs and perror read only the first byte, to
+    // cost no unwinding, and the other calls are bodyless or their models
+    // ignore the string. A declaration may have debug info, a model has none.
+    if (callee->isDeclaration() || !callee->getSubprogram())
+      for (unsigned i : ir::stringOperands(c))
+        stringRead(c, guard, c.getArgOperand(i), st);
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -4458,9 +4461,12 @@ private:
     // An unknown external returns an unconstrained value and may write all
     // of each object it gets a pointer to (the bodyless ioctl the model
     // calls for requests outside its table), except a constant and what its
-    // attributes, which LLVM infers for the C library, say it only reads. With a constant format without positional
+    // attributes, which LLVM infers for the C library and ir gives the
+    // strings ir::stringOperands names, say it only reads. With a constant format without positional
     // arguments, scanf writes its variadic arguments as scan says, and
-    // printf only those of its %n conversions, as printed says. Unless its
+    // printf, syslog, err and warn only those of their %n conversions, as
+    // printed says (err and warn print their format with vfprintf after the
+    // program name, and syslog with vsnprintf after its header). Unless its
     // attributes say it writes only its arguments' memory, it may also
     // write errno, every global the program declares without defining
     // (optind, environ, a variable of a file not given) and the memory
@@ -4478,7 +4484,8 @@ private:
     StringRef f;
     bool format = c.getFunctionType()->isVarArg() && params &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
-    bool scanf = format && name.ends_with("scanf"), print = format && name.ends_with("printf");
+    bool scanf = format && name.ends_with("scanf");
+    bool print = format && ir::printsFormat(name);
     // These are modelled here, so they need no warning.
     if (!scanf && !print) {
       if (name.starts_with("__vereda_unknown_target")) {
