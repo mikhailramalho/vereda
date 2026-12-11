@@ -11,6 +11,40 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Loading through a join of known slots must retain the pointer values,
+  // including different objects and offsets, before joining address bytes.
+  for (unsigned bits : {32u, 64u})
+    for (unsigned count : {3u, 16u, 64u}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::LLVMContext ctx;
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl);
+      auto st = mem.initial();
+      auto *ptr = llvm::PointerType::get(ctx, 0);
+      Term slots, expected;
+      for (unsigned i = 0; i < count; ++i) {
+        Term slot = mem.allocate(t.bv(bits / 8, bits), bits / 8, t.boolean(true));
+        Term value = mem.allocate(t.bv(i + 2, bits), 1, t.boolean(true));
+        value = mem.advance(value, t.bv(i, bits));
+        if (i == 0)
+          value = mem.null();
+        mem.store(st, slot, value, ptr);
+        if (i == 0) {
+          slots = slot;
+          expected = value;
+        } else {
+          Term g = t.symbol("slot" + std::to_string(i), (*solver)->mkBoolSort());
+          slots = t.ite(g, slot, slots);
+          expected = t.ite(g, value, expected);
+        }
+      }
+      Term loaded = mem.load(st, slots, ptr);
+      assert(loaded == expected);
+      // Representation changes in one arm must preserve later reads too.
+      assert(mem.load(st, slots, ptr) == expected);
+    }
   // Bounded tables retain each entry's pointer instead of reading symbolic
   // address bytes and subtracting a symbolic object's base (#1220).
   for (unsigned bits : {32u, 64u})
