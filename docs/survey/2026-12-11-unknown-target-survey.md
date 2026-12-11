@@ -3,10 +3,10 @@
 This is a survey-only change. The starting commit is bf1a08c4, the head of
 origin/fix/1387-funcptr-table (PR #1481), rather than origin/main. No verifier
 or regression-test source was changed. The largest remaining group requires
-an open-world callback proof, which is a new mechanism; the issue's requested
-survey stop applies.
+an open-world callback proof, which is a new mechanism, so this stops at a
+survey.
 
-## Historical set and the supplied main binary
+## Historical set and main
 
 The issue's count of 25 describes the earlier BenchExec main at 7ce3aa8a.
 Main at 4efb5fc4 already contains the direct-call parameter proof described in
@@ -32,7 +32,7 @@ and seq-pthread/cs_stateful-1.
 
 ## Why the remaining pointers are open
 
-The following rows identify the first diagnostic on the supplied main. The
+The following rows identify the first diagnostic on main. The
 full task paths and before/after verdicts accompany the measurements below.
 Names beginning 32_1 or 43_1a are in ldv-linux-3.4-simple; the first two
 are in ldv-linux-3.0.
@@ -113,8 +113,7 @@ regressions run as part of the complete ctest suite.
 
 Each complete sweep uses the 2,657 termination task YAML files, their declared data model,
 termination.prp, --incremental-bmc --k-induction, the specified LLVM 23 clang,
-30 seconds per front-end invocation, and at most twenty concurrent tasks.
-The sweeps run sequentially and all owned commands inherit CPUs 0-19.
+and 30 seconds per front-end invocation.
 Twenty-two listed configurations also supply a validation witness. Those
 rows measure their C program, not witness validity: the witness is omitted
 from compiler inputs and the source expectation is taken from the task's
@@ -142,11 +141,6 @@ seven SUCCESSFUL, seventeen UNKNOWN and one timeout on both starting and
 final. The remaining timeout is flow_funcptr_table: it now walks and solves
 successive bounds in spin, without an unknown-target diagnostic, until the
 deadline. Resolving its target does not prove the callee's nontermination.
-
-Both requested ctest shards completed (2,086 cases each; five total skips).
-The first had no failures. The second had two test timeouts under concurrent
-benchmark load; a sequential retry of just test_configurations and
-constant_chains_bitwise passed both, without code or timeout changes.
 
 Follow-up issues: #1369 stays open for the 16 environment-owned callbacks,
 which need an open-world callback proof, a new mechanism; non-termination
