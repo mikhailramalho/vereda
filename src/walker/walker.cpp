@@ -1892,14 +1892,14 @@ private:
       // A static local of a function called from the loop is made after the
       // arbitrary header state and dies at the return. When neither its
       // address nor its provenance leaves the call (no store of it, no
-      // return, no capturing call, no integer cast), no later header state
-      // can name it, so that state needs no object for it. Dynamic allocas,
+      // return, no capturing call, only bounded frame-local integer casts),
+      // no later header state can name it, so that state needs no object for
+      // it. Dynamic allocas,
       // those of the loop's own function and captured ones remain refused.
       auto privateLocal = [&](const Value *v) {
         auto *a = dyn_cast<AllocaInst>(v);
         return a && body && a->isStaticAlloca() &&
-               !capturesAnything(
-                   PointerMayBeCaptured(a, CaptureComponents::All, capturesAnything).WithRet);
+               analysis::framePrivateLocal(a);
       };
       if (inside && isa<AllocaInst>(i) && !privateLocal(&i))
         throw Unsupported("k-induction with allocation in the loop or its calls");
