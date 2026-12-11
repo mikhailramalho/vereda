@@ -60,4 +60,4 @@ tests calling the scanf family, scanf-false and the three
 scanf_malloc_false, which need ESBMC's off switch, give their verdicts with
 it. All eight become CORE. No test gives a worse verdict.
 
-Follow-up issues: #1496 (a non-positive VLA size is not checked). An overflowing sscanf %s needs the source's string length in the model; not filed until a task needs it.
+Follow-up issues: #1496 (a non-positive VLA size is not checked). #1531 (an overflowing sscanf %s), #1532 (%ms gives an invalid free).
