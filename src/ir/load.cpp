@@ -5,10 +5,12 @@
 #include "ir/sanitizer.h"
 #include "util/assert.h"
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/CycleAnalysis.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
@@ -1591,16 +1593,21 @@ static void dropSafeChecks(Module &m, StringRef name) {
 // declare these arguments nonnull; use our length-aware access checks instead
 // of Clang's stronger header contract. Follow the recovering handler's paths
 // to the guarded call, through any sibling argument checks.
-static bool guardsMemoryOperation(const CallInst &handler) {
+// The argument a recovering nonnull handler checks: its block's single
+// predecessor branches on the argument's comparison with null.
+static const Value *nonnullHandlerArgument(const CallInst &handler) {
   const BasicBlock *pred = handler.getParent()->getSinglePredecessor();
   auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
   auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
   if (!cmp || !cmp->isEquality())
-    return false;
-  const Value *arg =
-      isa<ConstantPointerNull>(cmp->getOperand(1))   ? cmp->getOperand(0)
-      : isa<ConstantPointerNull>(cmp->getOperand(0)) ? cmp->getOperand(1)
-                                                     : nullptr;
+    return nullptr;
+  return isa<ConstantPointerNull>(cmp->getOperand(1))   ? cmp->getOperand(0)
+         : isa<ConstantPointerNull>(cmp->getOperand(0)) ? cmp->getOperand(1)
+                                                        : nullptr;
+}
+
+static bool guardsMemoryOperation(const CallInst &handler) {
+  const Value *arg = nonnullHandlerArgument(handler);
   if (!arg)
     return false;
   SmallVector<const BasicBlock *, 4> todo;
@@ -1649,11 +1656,55 @@ static bool guardsMemoryOperation(const CallInst &handler) {
   return found;
 }
 
+// The stream argument of the C library calls that dereference it, as glibc's
+// <stdio.h> and <wchar.h> declare them (nonnull, or for the wide calls, which
+// glibc leaves unmarked, C17 7.29.2 and 7.29.3), or -1. A program may declare
+// them itself without the attribute, as many .i files do (#1505); a null
+// stream is undefined either way, and glibc dereferences it. fflush is not
+// here: fflush(NULL) flushes every stream.
+static int streamArgument(StringRef name) {
+  return StringSwitch<int>(name)
+      .Cases({"fclose", "setbuf", "setvbuf", "setbuffer", "setlinebuf", "fprintf",
+              "vfprintf", "fscanf", "vfscanf", "__isoc99_fscanf", "__isoc99_vfscanf",
+              "__isoc23_fscanf", "__isoc23_vfscanf", "fgetc", "getc", "fgetc_unlocked",
+              "getc_unlocked", "_IO_getc", "getw", "fseek", "ftell", "rewind", "fseeko", "ftello",
+              "fgetpos", "fsetpos", "fseeko64", "ftello64", "fgetpos64", "fsetpos64",
+              "clearerr", "feof", "ferror", "clearerr_unlocked", "feof_unlocked",
+              "ferror_unlocked", "fileno", "fileno_unlocked", "pclose", "flockfile",
+              "ftrylockfile", "funlockfile", "__fprintf_chk", "__vfprintf_chk", "fgetwc",
+              "getwc", "fgetwc_unlocked", "getwc_unlocked", "fwide", "fwprintf", "vfwprintf", "fwscanf", "vfwscanf",
+              "__isoc99_fwscanf", "__isoc99_vfwscanf", "__isoc23_fwscanf",
+              "__isoc23_vfwscanf"},
+             0)
+      .Cases({"fputc", "putc", "fputc_unlocked", "putc_unlocked", "_IO_putc", "putw", "fputs",
+              "fputs_unlocked", "ungetc", "fputwc", "putwc", "fputws", "ungetwc",
+              "fputwc_unlocked", "putwc_unlocked", "fputws_unlocked"},
+             1)
+      .Cases({"freopen", "freopen64", "fgets", "fgets_unlocked", "getline", "fgetws",
+              "fgetws_unlocked"}, 2)
+      .Cases({"fread", "fwrite", "fread_unlocked", "fwrite_unlocked", "getdelim",
+              "__getdelim", "__fgets_chk", "__fgets_unlocked_chk"},
+             3)
+      .Cases({"__fread_chk", "__fread_unlocked_chk"}, 4)
+      .Default(-1);
+}
+
 // Clang's nonnull-attribute checks retain source declaration contracts that
 // are not represented by LLVM parameter attributes. Raw IR may instead carry
 // nonnull on a declaration or call. Preserve those contracts before stripping
 // UB assumptions, and leave definitions (including later library models) alone.
+// The stream of a stdio call (streamArgument) is checked whatever the
+// declaration says.
 static void checkNonnullArguments(Module &m, bool enabled) {
+  // The arguments clang's handlers check, by the location of their call: a
+  // stream so checked, declared nonnull by <stdio.h>, needs no second check.
+  DenseSet<std::pair<const DILocation *, const Value *>> handled;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallInst>(&i))
+        if (Function *callee = calledFunction(*c);
+            callee && callee->getName() == "__ubsan_handle_nonnull_arg")
+          handled.insert({c->getDebugLoc().get(), nonnullHandlerArgument(*c)});
   for (Function &f : m)
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *c = dyn_cast<CallInst>(&i);
@@ -1673,10 +1724,12 @@ static void checkNonnullArguments(Module &m, bool enabled) {
       if (!enabled ||
           (callee && (!callee->isDeclaration() || callee->isIntrinsic())))
         continue;
+      int stream = callee ? streamArgument(callee->getName()) : -1;
       for (unsigned n = 0; n < c->arg_size(); ++n) {
         Value *arg = c->getArgOperand(n);
         if (!arg->getType()->isPointerTy() ||
-            !c->paramHasAttr(n, Attribute::NonNull))
+            (!c->paramHasAttr(n, Attribute::NonNull) &&
+             (int(n) != stream || handled.contains({c->getDebugLoc().get(), arg}))))
           continue;
         IRBuilder<> b(c);
         b.SetCurrentDebugLocation(c->getDebugLoc());
