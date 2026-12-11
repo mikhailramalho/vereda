@@ -106,7 +106,7 @@ The requested six in the full 20-worker sweep are:
 These are fresh full-sweep totals. The prior #1422 survey had one more TRUE:
 argv-c/natsteven_sorts_mer (then 25.611 s), which times out with both binaries
 here. An isolated same-CPU paired replay also times out with both binaries
-(30.019 s starting, 30.016 s fixed);. The full table above keeps the
+(30.019 s starting, 30.016 s fixed). The full table above keeps the
 original measurements. The previous TRUE could not be reproduced in 30 s
 with either binary.
 
