@@ -5,6 +5,7 @@
 // RUN: -m32 --max-k-step 5 --force-malloc-success
 // EXPECT: \[PROGRESS\] Resuming main
 // EXPECT: (?s)  holder = p;.*  n >= 3\n.*  copy = holder;
+// EXPECT: (?s)  hits = 1;.*  copy = holder;
 // EXPECT: ^VERIFICATION FAILED$
 #include <stdlib.h>
 extern void __VERIFIER_assert(int);

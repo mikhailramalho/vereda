@@ -134,5 +134,4 @@ int main() {
 // RUN: --max-k-step 2
 // EXPECT: ^VERIFICATION FAILED$
 // ESBMC without a bound finds the non-positive VLA dimension at bound 1; Vereda does not.
-// MODE: FUTURE
 // Capped at bound 2 so it does not spend the test timeout climbing incremental BMC's bounds.

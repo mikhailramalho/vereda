@@ -73,7 +73,7 @@ inline std::string sanitizerCheck(unsigned code) {
       "arithmetic overflow on sub",         // SubOverflow
       "type mismatch",                      // TypeMismatch
       "alignment assumption violated",      // AlignmentAssumption
-      "VLA bound not positive",             // VLABoundNotPositive
+      "VLA array dimension must be greater than zero", // VLABoundNotPositive
       "bounds-safety check",                // BoundsSafety
   };
   if (code < sizeof(names) / sizeof(names[0]))
