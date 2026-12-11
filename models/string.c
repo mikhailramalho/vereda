@@ -360,12 +360,16 @@ static int c_collation = 1;
 // The walker uses this for wide output conversions. A locale request may
 // fail, so leaving the C locale only permits non-ASCII conversion success.
 volatile int __vereda_c_ctype = 1;
+// The same for the decimal point and digit grouping of bodyless output.
+volatile int __vereda_c_numeric = 1;
 
 char *setlocale(int category, const char *locale) {
   if (locale) {
     c_collation = 0;
     if (category == LC_CTYPE || category == LC_ALL)
       __vereda_c_ctype = 0;
+    if (category == LC_NUMERIC || category == LC_ALL)
+      __vereda_c_numeric = 0;
   }
   return __VERIFIER_nondet_pointer();
 }
