@@ -3517,6 +3517,107 @@ static bool liveWhenAccessed(AllocaInst &a, bool live) {
   return true;
 }
 
+static bool canCheckOverflow(const Instruction &i) {
+  auto *op = dyn_cast<BinaryOperator>(&i);
+  return op && op->getType()->isIntegerTy() &&
+         (op->getOpcode() == Instruction::Add || op->getOpcode() == Instruction::Sub ||
+          op->getOpcode() == Instruction::Mul) &&
+         (op->hasNoSignedWrap() || op->hasNoUnsignedWrap()) &&
+         !i.hasPoisonGeneratingAttributes() && !i.hasPoisonGeneratingMetadata();
+}
+
+// Materialise the promises before any pass can consume them. An overflow
+// ends this path; it must never be usable to close a recurrent-state cycle.
+static void endOverflowPaths(Module &m) {
+  SmallVector<BinaryOperator *> operations;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f))
+      if (canCheckOverflow(i))
+        operations.push_back(cast<BinaryOperator>(&i));
+  if (!operations.empty())
+    m.getOrInsertNamedMetadata("vereda.overflow.paths.ended");
+  for (BinaryOperator *op : operations) {
+    IRBuilder<> b(op);
+    Value *result = nullptr, *overflow = b.getFalse();
+    for (bool signedCheck : {true, false}) {
+      if (!(signedCheck ? op->hasNoSignedWrap() : op->hasNoUnsignedWrap()))
+        continue;
+      Intrinsic::ID id;
+      switch (op->getOpcode()) {
+      case Instruction::Add:
+        id = signedCheck ? Intrinsic::sadd_with_overflow : Intrinsic::uadd_with_overflow;
+        break;
+      case Instruction::Sub:
+        id = signedCheck ? Intrinsic::ssub_with_overflow : Intrinsic::usub_with_overflow;
+        break;
+      default:
+        id = signedCheck ? Intrinsic::smul_with_overflow : Intrinsic::umul_with_overflow;
+        break;
+      }
+      Value *pair = b.CreateIntrinsic(id, {op->getType()},
+                                     {op->getOperand(0), op->getOperand(1)});
+      result = b.CreateExtractValue(pair, 0);
+      overflow = b.CreateOr(overflow, b.CreateExtractValue(pair, 1));
+    }
+    Instruction *stop = SplitBlockAndInsertIfThen(overflow, op->getIterator(), true);
+    IRBuilder<> end(stop);
+    auto abort = m.getOrInsertFunction("abort", end.getVoidTy());
+    end.CreateCall(abort);
+    op->replaceAllUsesWith(result);
+    op->eraseFromParent();
+  }
+}
+
+// A checked, nonzero constant step on every back edge is strictly ordered
+// (signed or unsigned), so this header state cannot recur. This only rules
+// out a lasso candidate; it supplies no termination answer.
+static bool checkedProgress(Loop &loop, DominatorTree &dt) {
+  BasicBlock *latch = loop.getLoopLatch();
+  if (!latch)
+    return false;
+  for (PHINode &phi : loop.getHeader()->phis()) {
+    auto *value = dyn_cast<ExtractValueInst>(phi.getIncomingValueForBlock(latch));
+    if (!value || value->getNumIndices() != 1 || *value->idx_begin() != 0)
+      continue;
+    auto *call = dyn_cast<IntrinsicInst>(value->getAggregateOperand());
+    if (!call || !loop.contains(call->getParent()) ||
+        !is_contained({Intrinsic::sadd_with_overflow, Intrinsic::uadd_with_overflow,
+                       Intrinsic::ssub_with_overflow, Intrinsic::usub_with_overflow},
+                      call->getIntrinsicID()) || call->getArgOperand(0) != &phi)
+      continue;
+    auto *step = dyn_cast<ConstantInt>(call->getArgOperand(1));
+    if (!step || step->isZero())
+      continue;
+    for (User *user : call->users()) {
+      auto *flag = dyn_cast<ExtractValueInst>(user);
+      if (!flag || flag->getNumIndices() != 1 || *flag->idx_begin() != 1)
+        continue;
+      for (User *use : flag->users())
+        if (auto *br = dyn_cast<CondBrInst>(use);
+            br && br->getCondition() == flag &&
+            loop.contains(br->getParent()) && dt.dominates(br, latch->getTerminator()) &&
+            isa<UnreachableInst>(br->getSuccessor(0)->getTerminator()))
+          return true;
+    }
+  }
+  return false;
+}
+
+static bool checkedCycleCandidate(Module &m) {
+  for (Function &f : m) {
+    if (!f.hasFnAttribute("vereda.recurrent.registers"))
+      continue;
+    DominatorTree dt(f);
+    LoopInfo loops(dt);
+    if (std::distance(loops.begin(), loops.end()) == 1) {
+      Loop &loop = **loops.begin();
+      if (loop.getSubLoops().empty() && !checkedProgress(loop, dt))
+        return true;
+    }
+  }
+  return false;
+}
+
 // A SAT cycle needs concrete reachability, unlike the overapproximation
 // sufficient for safety. Audit before any operation or promise can be
 // weakened or erased. Only initialized, private integer slots may disappear
@@ -3530,7 +3631,8 @@ static bool liveWhenAccessed(AllocaInst &a, bool live) {
 // name (toascii as x & 127) whatever its body does, and so is a call that
 // promises more than its callee (willreturn, memory effects), which a pass
 // may delete.
-static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited) {
+static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited,
+                                   bool checkedArithmetic = false) {
   auto [it, fresh] = audited.try_emplace(&f, false);
   if (!fresh)
     return it->second;
@@ -3556,7 +3658,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
   const DataLayout &dl = f.getParent()->getDataLayout();
   for (Instruction &inst : instructions(f)) {
     if (inst.hasPoisonGeneratingAnnotations() &&
-        !(isa<GetElementPtrInst>(inst) && ir::recurrentGlobal(&inst, dl)))
+        !(isa<GetElementPtrInst>(inst) && ir::recurrentGlobal(&inst, dl)) &&
+        !(checkedArithmetic && canCheckOverflow(inst)))
       return false;
     auto ends = [](Instruction *i) {
       auto *c = dyn_cast_or_null<CallInst>(i);
@@ -3571,7 +3674,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
           !ir::recurrentGlobal(v, dl))
         return false;
     if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-        !isa<AllocaInst, GetElementPtrInst>(inst))
+        !isa<AllocaInst, GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
       return false;
     switch (inst.getOpcode()) {
     case Instruction::Alloca: {
@@ -3656,8 +3759,14 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     case Instruction::Switch:
     case Instruction::Ret:
       break;
+    case Instruction::ExtractValue:
+      if (!ir::recurrentOverflowField(inst))
+        return false;
+      break;
     case Instruction::Call: {
       auto &c = cast<CallInst>(inst);
+      if (ir::recurrentOverflow(&c))
+        break;
       Function *callee = calledFunction(c);
       if (!callee || c.hasOperandBundles())
         return false;
@@ -3673,7 +3782,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
                   .removeAttributes(c.getContext(), plain)
                   .hasAttributes())
             return false;
-        if (!recurrentRegisterInput(*callee, audited))
+        if (!recurrentRegisterInput(*callee, audited, checkedArithmetic))
           return false;
         break;
       }
@@ -5135,7 +5244,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
                                        const std::set<std::string> &uncheckedSanitizers,
                                        bool memtrack, bool pointerRelationCheck,
-                                       bool multiProperty, bool recurrentStates) {
+                                       bool multiProperty, bool recurrentStates, bool endOverflows) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -5151,9 +5260,15 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
 
+  if (endOverflows)
+    endOverflowPaths(*module);
+
   // Never trust an input-supplied admission marker.
-  for (Function &f : *module)
+  for (Function &f : *module) {
     f.removeFnAttr("vereda.recurrent.registers");
+    f.removeFnAttr("vereda.recurrent.checked");
+    f.removeFnAttr("vereda.recurrent.no-cycle");
+  }
   if (recurrentStates)
     if (Function *f = module->getFunction(entry)) {
       DenseMap<Function *, bool> audited;
@@ -5161,6 +5276,11 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         for (auto [function, admitted] : audited)
           if (admitted)
             function->addFnAttr("vereda.recurrent.registers");
+      if (!endOverflows && !f->hasFnAttribute("vereda.recurrent.registers")) {
+        audited.clear();
+        if (recurrentRegisterInput(*f, audited, true))
+          f->addFnAttr("vereda.recurrent.checked");
+      }
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
@@ -5266,6 +5386,17 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // shape its loops too. inferattrs, last, gives C library declarations the
   // attributes that tell the walker which arguments a bodyless call only
   // reads.
+  // InstCombine can prove an overflow branch false and erase its abort,
+  // leaving a dead bare unreachable. Remove these dead edges before the
+  // walker audits every block, without admitting reachable unreachable.
+  if (endOverflows)
+    for (Function &f : *module) {
+      if (f.isDeclaration() || !f.hasFnAttribute("vereda.recurrent.registers"))
+        continue;
+      for (BasicBlock &bb : f)
+        ConstantFoldTerminator(&bb, true);
+      removeUnreachableBlocks(f);
+    }
   eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
@@ -5352,8 +5483,12 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   stripUBAssumptions(*module);
   // Not under --multi-property, where a run goes on past a failed check and
-  // the branch into its trap bounds nothing.
-  if (!multiProperty) {
+  // the branch into its trap bounds nothing. The auxiliary checked graph's
+  // overflow intrinsics enforce input no-wrap promises, not sanitizer checks.
+  // Keep them out of late CVP/InstCombine: it can erase their aborts and leave
+  // bare unreachable blocks after the checked CFG cleanup, failing its audit.
+  // The primary graph keeps the ordinary settling for every property.
+  if (!multiProperty && !endOverflows) {
     settleOverflowChecks(*module);
     // InstCombine can remove dedicated exits and LCSSA
     // phis. Arrivals save phi operands, not every register from a loop:
@@ -5370,6 +5505,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           i.eraseFromParent();
   }
   dropUnusedNondetLocals(nondetValues);
+  if (endOverflows)
+    if (Function *f = module->getFunction(entry);
+        f && f->hasFnAttribute("vereda.recurrent.registers") && !checkedCycleCandidate(*module))
+      f->addFnAttr("vereda.recurrent.no-cycle");
   return module;
 }
 

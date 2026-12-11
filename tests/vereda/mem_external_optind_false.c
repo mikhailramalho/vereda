@@ -1,7 +1,7 @@
 // RUN: --unwind 2
 // EXPECT: ^VERIFICATION FAILED$
-// getopt has no body: the call may change optind, a global the C library
-// defines.
+// EXPECT: main\.assertion\.1
+// getopt (models/getopt.c) consumes -a and moves optind to 2.
 #include <unistd.h>
 extern void __VERIFIER_assert(int);
 int main(void) {
