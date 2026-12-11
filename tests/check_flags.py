@@ -46,6 +46,21 @@ with tempfile.TemporaryDirectory() as directory:
                       "int main(void) { __VERIFIER_assert(0); }\n")
     check(command + [str(source), "--no-assertions"], 0, "VERIFICATION SUCCESSFUL")
 
+    # VLA dimensions share the default-on size check with oversized alloca.
+    # Disabling it must work on both C input and existing sanitizer IR.
+    vla = Path(frontend).resolve().parent / "tests/vereda/vla_nonpositive.c"
+    source.write_text(vla.read_text())
+    check(command + [str(source), "--unwind=1", "--keep-ir"],
+          1, "VLA array dimension must be greater than zero")
+    kept_vla = Path(str(source) + ".ll")
+    for prefix, input_file in ((command, source), ([binary], kept_vla)):
+        check(prefix + [str(input_file), "--unwind=1", "--vla-size-check=false"],
+              0, "VERIFICATION SUCCESSFUL")
+        check(prefix + [str(input_file), "--unwind=1", "--no-assertions"],
+              1, "VLA array dimension must be greater than zero")
+        check(prefix + [str(input_file), "--unwind=1", "--property=no-overflow"],
+              0, "VERIFICATION SUCCESSFUL")
+
     # Disabling assertions keeps pointer checks, and vice versa.
     source.write_text('int main(void) { volatile char *p = "x"; *p = 1; }\n')
     check(command + [str(source), "--no-assertions"], 1, "write access to string constant")

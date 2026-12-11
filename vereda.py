@@ -461,6 +461,7 @@ def main():
     float_cast_overflow = False
     alignment = False
     pointer_check = True
+    vla_size = True
     multi_property = False
     for flag in forwarded:
         name = flag.partition("=")[0]
@@ -472,11 +473,16 @@ def main():
             float_cast_overflow = boolean(flag)
         if name == "--ub-pointer-check":
             pointer_check = boolean(flag)
+        if name == "--vla-size-check":
+            vla_size = boolean(flag)
         if name == "--ub-alignment-check":
             alignment = boolean(flag)
         if name == "--multi-property":
             multi_property = boolean(flag)
     if any(i.endswith((".c", ".i")) for i in inputs) and selected.property == "all":
+        if vla_size:
+            flags += ["-fsanitize=vla-bound", "-fsanitize-trap=vla-bound",
+                      "-fsanitize-debug-trap-reasons=none"]
         if count_zero:
             flags += ["-fsanitize=builtin", "-fno-sanitize-recover=builtin",
                       "-fsanitize-debug-trap-reasons=none"]

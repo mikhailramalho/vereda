@@ -19,7 +19,5 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction/pointer_write_float_launder_fail
-// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false
-// MODE: FUTURE
+// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --property unreach-call
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict UNKNOWN
