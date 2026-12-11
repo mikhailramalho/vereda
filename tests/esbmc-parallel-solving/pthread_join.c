@@ -7,6 +7,4 @@ int main()
 }
 // Imported from ESBMC regression/parallel-solving/pthread_join
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN

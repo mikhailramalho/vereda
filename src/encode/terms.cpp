@@ -914,6 +914,12 @@ Ref Terms::cancel(const Ref &sum, const Ref &part, unsigned &budget) {
     if (Ref r = cancel(n->a, part, budget)) return add(r, n->b);
     if (Ref r = cancel(n->b, part, budget)) return add(n->a, r);
   }
+  // Subtract the common part from both arms: the residual must equal
+  // sum - part for either condition, including bitvector wraparound.
+  if (Ref c, x, y; choice(sum, c, x, y))
+    if (Ref rx = cancel(x, part, budget))
+      if (Ref ry = cancel(y, part, budget))
+        return ite(c, rx, ry);
   return {};
 }
 
@@ -2272,11 +2278,10 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
         Ref x = read(a, i, steps, join), y = x ? read(b, i, steps, join) : Ref();
         return !y ? Ref() : join == Join::Check ? x : ite(guard, x, y);
       }
-      if (join == Join::Top) {
-        // Sides that reach one array past their stores at other indices
-        // read the same value from it, though the choices inside it differ
-        // there (#723): its value, as an ite of their sides' values, which a
-        // dry run first finds, so that a read that fails builds nothing.
+      if (join == Join::Top || join == Join::Same) {
+        // Sides that reach one array past stores at other indices read
+        // the same value from it. Visit that shared tail once, including
+        // during a same-value search, rather than spending the budget twice.
         auto past = [&](Ref &x) {
           for (const Node *m = node(x); steps && m && m->op == Op::Store; m = node(x), --steps) {
             const APInt *cs = constant(m->b);
@@ -2288,6 +2293,14 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
         past(a);
         past(b);
         if (a == b) {
+          if (join == Join::Same)
+            return read(a, i, steps, Join::Same);
+          // A byte unchanged by the choices below needs no guard in its
+          // value, even when those guards contain expensive arithmetic.
+          unsigned sameSteps = steps;
+          Ref sameArray = a;
+          if (Ref same = read(sameArray, i, sameSteps, Join::Same))
+            return same;
           unsigned dry = steps;
           Ref c = a;
           return read(c, i, dry, Join::Check) ? read(a, i, steps, Join::Rebuild) : Ref();
@@ -2438,7 +2451,8 @@ static uint64_t toUnsigned(int64_t v, unsigned w) { return uint64_t(v) & umax(w)
 // the unsigned and the signed order agree.
 static bool oneSide(uint64_t lo, uint64_t hi, unsigned w) { return lo >> (w - 1) == hi >> (w - 1); }
 
-std::optional<Terms::Range> Terms::rangeOf(const Ref &e, Known known) {
+std::optional<Terms::Range>
+Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
@@ -2451,7 +2465,7 @@ std::optional<Terms::Range> Terms::rangeOf(const Ref &e, Known known) {
     r = Range{0, b->second.second - 1, 1};
   else if (node(e))
     r = shapes(e, known);
-  std::optional<Bounds> f = known ? known(e) : std::nullopt;
+  std::optional<Bounds> f = fact ? *fact : known ? known(e) : std::nullopt;
   if (!f)
     return r;
   // Narrowed to [ulo, uhi], keeping its stride; empty only on a path that
@@ -2641,7 +2655,8 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
   return std::make_pair(int64_t(lo), int64_t(hi));
 }
 
-std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known known) {
+std::optional<std::pair<int64_t, int64_t>>
+Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
@@ -2688,9 +2703,11 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
     if (cut)
       if (auto all = srange(x, {}))
         meet(all->first, all->second);
-    if (std::optional<Range> r = rangeOf(x, known); r && oneSide(r->lo, r->hi, w))
+    // rangeOf and the signed meet use the same fact, even when it is absent.
+    std::optional<Bounds> f = x == e && fact ? *fact : known ? known(x) : std::nullopt;
+    if (std::optional<Range> r = rangeOf(x, known, &f); r && oneSide(r->lo, r->hi, w))
       meet(toSigned(r->lo, w), toSigned(r->hi, w));
-    if (std::optional<Bounds> f = known ? known(x) : std::nullopt)
+    if (f)
       meet(f->slo, f->shi);
     if (ext)
       if (auto a = cache.lookup(n->a.id()))
@@ -2951,12 +2968,23 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
   auto now = [&](const Ref &e) {
     unsigned w = e.width();
     Bounds b{0, umax(w), smin(w), smax(w)};
-    clearScratch(); // set may have moved a bound since the last query
-    if (std::optional<Range> r = rangeOf(e, known))
-      b.ulo = r->lo, b.uhi = r->hi;
-    if (auto s = srange(e, known))
-      b.slo = s->first, b.shi = s->second;
-    if (std::optional<Bounds> f = known ? known(e) : std::nullopt)
+    std::optional<Bounds> f = known ? known(e) : std::nullopt;
+    if (const APInt *c = constant(e)) {
+      // Match rangeOf's point and srange's signed intersection without
+      // touching scratch. Other srange callers retain constant entries:
+      // those can affect the node budget of a later walk in their query.
+      b.ulo = b.uhi = c->getZExtValue();
+      int64_t v = c->getSExtValue();
+      if (!f || (f->slo <= v && v <= f->shi))
+        b.slo = b.shi = v;
+    } else {
+      clearScratch(); // set may have moved a bound since the last query
+      if (std::optional<Range> r = rangeOf(e, known, &f))
+        b.ulo = r->lo, b.uhi = r->hi;
+      if (auto s = srange(e, known, &f))
+        b.slo = s->first, b.shi = s->second;
+    }
+    if (f)
       b.excluded = f->excluded;
     return b;
   };

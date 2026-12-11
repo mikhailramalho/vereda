@@ -39,7 +39,8 @@ struct Verdict {
 // for an unwinding check that already folds to true.
 // violated gets one Model per solver answer, shared by every check that answer violates.
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
-               llvm::function_ref<void(const checks::Check &, Model &)> violated);
+               llvm::function_ref<void(const checks::Check &, Model &)> violated,
+               llvm::function_ref<size_t(size_t, Model &)> selectViolation = {});
 
 // Non-incremental mode: asserts each phase's disjunction directly and calls
 // check() without assumptions or push/pop. When a further query is needed
@@ -50,6 +51,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
 Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, bool all,
                              bool skipUnwindModel,
                              llvm::function_ref<void(const checks::Check &, Model &)> violated,
-                             bool &solverUsed);
+                             bool &solverUsed,
+                             llvm::function_ref<size_t(size_t, Model &)> selectViolation = {});
 
 } // namespace vereda::solver

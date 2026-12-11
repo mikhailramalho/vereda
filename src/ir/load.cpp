@@ -5,6 +5,7 @@
 #include "ir/sanitizer.h"
 #include "util/assert.h"
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -17,6 +18,7 @@
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -46,12 +48,15 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/Regex.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Scalar/TailRecursionElimination.h>
+#include <llvm/Transforms/Scalar/CorrelatedValuePropagation.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
@@ -1098,6 +1103,9 @@ static void trapSanitizers(const CallBase &trap, BasicBlock *pred,
                            std::set<std::string> &names) {
   auto *code = cast<ConstantInt>(trap.getArgOperand(0));
   switch (code->getZExtValue()) {
+  case 24: // VLABoundNotPositive
+    names.insert("vla-bound");
+    break;
   case 20: // ShiftOutOfBounds
     names.insert("shift");
     break;
@@ -1414,11 +1422,67 @@ static Function *keepSanitizerContinuations(Module &m) {
 // it guards goes. A loop no bound unrolls is otherwise walked again and again
 // for a check that holds in every iteration for a reason within the iteration
 // (#1383). Run last, on registers (a promoted global counter is one only
-// then) and after the last stripUBAssumptions, so that the ranges rest on
+// then) and after stripping UB assumptions, so that the ranges rest on
 // values only; a range that may include undef is not used.
+//
+// LLVM's passes then settle what these ranges alone miss (#1410): CVP turns
+// a proved operation into arithmetic with a no-wrap flag, from which
+// InstCombine bounds a counter from below and folds the checks that depend
+// on it, including the range comparison it makes of a doubling. Do not run
+// SimplifyCFG: its UB-based pruning removes branches to bare unreachable
+// (a checked event here), and predecessors with null accesses or zero
+// divisors. InstCombine suffices to settle checks without that pruning.
+// The query loop still runs first: LVI
+// breaks a cycle where it first meets it, and CVP, asking at a loop header
+// before the checks inside, caches the header's counter as unbounded and
+// leaves a check this loop settles (bubblesort's j - 1).
 static void settleOverflowChecks(Module &m) {
+  // function-attrs ran before this step. Even an empty function can be a
+  // checked reach_error, or contain a checked unreachable. Its call is an
+  // observable event to the walker, regardless of LLVM's memory effects.
+  AttributeMask callAttrs;
+  callAttrs.addAttribute(Attribute::WillReturn);
+  // Removing willreturn suffices to prevent unused-call deletion. Keep
+  // memory effects: the walker uses them to bound bodyless calls' writes.
+  for (Function &f : m) {
+    if (!f.isIntrinsic())
+      f.removeFnAttrs(callAttrs);
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&i); c && !isa<IntrinsicInst>(c))
+        c->removeFnAttrs(callAttrs);
+  }
+  LoopAnalysisManager lam;
+  FunctionAnalysisManager fam;
+  CGSCCAnalysisManager cgam;
+  ModuleAnalysisManager mam;
+  PassBuilder pb;
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  FunctionPassManager passes;
+  passes.addPass(CorrelatedValuePropagationPass());
+  passes.addPass(InstCombinePass(InstCombineOptions().setVerifyFixpoint(false)));
+  // InstCombine may expose a new range predicate (e.g. a bounded abs).
+  // Let CVP consume it while the separate guard edges remain.
+  passes.addPass(CorrelatedValuePropagationPass());
+  passes.addPass(InstCombinePass(InstCombineOptions().setVerifyFixpoint(false)));
   for (Function &f : m) {
     if (f.isDeclaration())
+      continue;
+    // Keep this a settling step, not a new optimizer for functions without
+    // integer overflow checks (including InstCombine's comparison form).
+    if (none_of(instructions(f), [](const Instruction &i) {
+          if (isa<WithOverflowInst>(i))
+            return true;
+          auto *ii = dyn_cast<IntrinsicInst>(&i);
+          if (!ii || ii->getIntrinsicID() != Intrinsic::ubsantrap)
+            return false;
+          auto *code = dyn_cast<ConstantInt>(ii->getArgOperand(0));
+          return code && (code->equalsInt(0) || code->equalsInt(12) ||
+                          code->equalsInt(13) || code->equalsInt(21));
+        }))
       continue;
     // LazyValueInfo takes an llvm.assume as known; the walker does not. Its
     // range for a division, a shift or a count leaves out the results LLVM
@@ -1486,6 +1550,30 @@ static void settleOverflowChecks(Module &m) {
       if (pred_empty(trap))
         DeleteDeadBlock(trap);
     }
+    // CVP can fold a pointer predicate exposed by model linking (e.g.
+    // wordplay's stream null check). Removing even a redundant guard changes
+    // the array formulas and can make solving much more expensive. Keep
+    // pointer predicates opaque during integer settling, as keepNullChoices
+    // does for library arguments in the earlier combining pass.
+    SmallVector<CallInst *, 8> pointers;
+    for (Instruction &i : make_early_inc_range(instructions(f)))
+      if (auto *cmp = dyn_cast<ICmpInst>(&i);
+          cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
+        auto *type = cast<PointerType>(cmp->getOperand(0)->getType());
+        auto keep = m.getOrInsertFunction(
+            ("__vereda_keep_settle_pointer." + Twine(type->getAddressSpace())).str(), type, type);
+        auto *call = IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)});
+        pointers.push_back(call);
+        cmp->setOperand(0, call);
+      }
+    passes.run(f, fam);
+    for (CallInst *call : pointers) {
+      Function *keep = call->getCalledFunction();
+      call->replaceAllUsesWith(call->getArgOperand(0));
+      call->eraseFromParent();
+      if (keep->use_empty())
+        keep->eraseFromParent();
+    }
   }
 }
 
@@ -1505,16 +1593,21 @@ static void dropSafeChecks(Module &m, StringRef name) {
 // declare these arguments nonnull; use our length-aware access checks instead
 // of Clang's stronger header contract. Follow the recovering handler's paths
 // to the guarded call, through any sibling argument checks.
-static bool guardsMemoryOperation(const CallInst &handler) {
+// The argument a recovering nonnull handler checks: its block's single
+// predecessor branches on the argument's comparison with null.
+static const Value *nonnullHandlerArgument(const CallInst &handler) {
   const BasicBlock *pred = handler.getParent()->getSinglePredecessor();
   auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
   auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
   if (!cmp || !cmp->isEquality())
-    return false;
-  const Value *arg =
-      isa<ConstantPointerNull>(cmp->getOperand(1))   ? cmp->getOperand(0)
-      : isa<ConstantPointerNull>(cmp->getOperand(0)) ? cmp->getOperand(1)
-                                                     : nullptr;
+    return nullptr;
+  return isa<ConstantPointerNull>(cmp->getOperand(1))   ? cmp->getOperand(0)
+         : isa<ConstantPointerNull>(cmp->getOperand(0)) ? cmp->getOperand(1)
+                                                        : nullptr;
+}
+
+static bool guardsMemoryOperation(const CallInst &handler) {
+  const Value *arg = nonnullHandlerArgument(handler);
   if (!arg)
     return false;
   SmallVector<const BasicBlock *, 4> todo;
@@ -1563,11 +1656,55 @@ static bool guardsMemoryOperation(const CallInst &handler) {
   return found;
 }
 
+// The stream argument of the C library calls that dereference it, as glibc's
+// <stdio.h> and <wchar.h> declare them (nonnull, or for the wide calls, which
+// glibc leaves unmarked, C17 7.29.2 and 7.29.3), or -1. A program may declare
+// them itself without the attribute, as many .i files do (#1505); a null
+// stream is undefined either way, and glibc dereferences it. fflush is not
+// here: fflush(NULL) flushes every stream.
+static int streamArgument(StringRef name) {
+  return StringSwitch<int>(name)
+      .Cases({"fclose", "setbuf", "setvbuf", "setbuffer", "setlinebuf", "fprintf",
+              "vfprintf", "fscanf", "vfscanf", "__isoc99_fscanf", "__isoc99_vfscanf",
+              "__isoc23_fscanf", "__isoc23_vfscanf", "fgetc", "getc", "fgetc_unlocked",
+              "getc_unlocked", "_IO_getc", "getw", "fseek", "ftell", "rewind", "fseeko", "ftello",
+              "fgetpos", "fsetpos", "fseeko64", "ftello64", "fgetpos64", "fsetpos64",
+              "clearerr", "feof", "ferror", "clearerr_unlocked", "feof_unlocked",
+              "ferror_unlocked", "fileno", "fileno_unlocked", "pclose", "flockfile",
+              "ftrylockfile", "funlockfile", "__fprintf_chk", "__vfprintf_chk", "fgetwc",
+              "getwc", "fgetwc_unlocked", "getwc_unlocked", "fwide", "fwprintf", "vfwprintf", "fwscanf", "vfwscanf",
+              "__isoc99_fwscanf", "__isoc99_vfwscanf", "__isoc23_fwscanf",
+              "__isoc23_vfwscanf"},
+             0)
+      .Cases({"fputc", "putc", "fputc_unlocked", "putc_unlocked", "_IO_putc", "putw", "fputs",
+              "fputs_unlocked", "ungetc", "fputwc", "putwc", "fputws", "ungetwc",
+              "fputwc_unlocked", "putwc_unlocked", "fputws_unlocked"},
+             1)
+      .Cases({"freopen", "freopen64", "fgets", "fgets_unlocked", "getline", "fgetws",
+              "fgetws_unlocked"}, 2)
+      .Cases({"fread", "fwrite", "fread_unlocked", "fwrite_unlocked", "getdelim",
+              "__getdelim", "__fgets_chk", "__fgets_unlocked_chk"},
+             3)
+      .Cases({"__fread_chk", "__fread_unlocked_chk"}, 4)
+      .Default(-1);
+}
+
 // Clang's nonnull-attribute checks retain source declaration contracts that
 // are not represented by LLVM parameter attributes. Raw IR may instead carry
 // nonnull on a declaration or call. Preserve those contracts before stripping
 // UB assumptions, and leave definitions (including later library models) alone.
+// The stream of a stdio call (streamArgument) is checked whatever the
+// declaration says.
 static void checkNonnullArguments(Module &m, bool enabled) {
+  // The arguments clang's handlers check, by the location of their call: a
+  // stream so checked, declared nonnull by <stdio.h>, needs no second check.
+  DenseSet<std::pair<const DILocation *, const Value *>> handled;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallInst>(&i))
+        if (Function *callee = calledFunction(*c);
+            callee && callee->getName() == "__ubsan_handle_nonnull_arg")
+          handled.insert({c->getDebugLoc().get(), nonnullHandlerArgument(*c)});
   for (Function &f : m)
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *c = dyn_cast<CallInst>(&i);
@@ -1587,10 +1724,12 @@ static void checkNonnullArguments(Module &m, bool enabled) {
       if (!enabled ||
           (callee && (!callee->isDeclaration() || callee->isIntrinsic())))
         continue;
+      int stream = callee ? streamArgument(callee->getName()) : -1;
       for (unsigned n = 0; n < c->arg_size(); ++n) {
         Value *arg = c->getArgOperand(n);
         if (!arg->getType()->isPointerTy() ||
-            !c->paramHasAttr(n, Attribute::NonNull))
+            (!c->paramHasAttr(n, Attribute::NonNull) &&
+             (int(n) != stream || handled.contains({c->getDebugLoc().get(), arg}))))
           continue;
         IRBuilder<> b(c);
         b.SetCurrentDebugLocation(c->getDebugLoc());
@@ -1704,10 +1843,12 @@ static void stripConstantUBAssumptions(Module &m) {
 // undefined behaviour; the walker must not. Strip them before and between
 // combining passes (which would fold checks with them), and after passes
 // which may infer them back, as inferattrs infers mustprogress.
-// An or's disjoint goes only from the input. After that only InstCombine
-// sets it, where it has shown the operands share no one bit, mostly on an
-// or it made of an add; no pass run later folds a check with it, the
-// encoder ignores it, and it lets SCEV read the or as that add again.
+// Strip an or's disjoint from input and newly linked model functions. The
+// models run InstCombine before their UB assumptions have been stripped,
+// so their disjoint flags may depend on those assumptions. In the program,
+// later InstCombine runs on stripped IR and proves the operands share no
+// one bit; keep those flags so SCEV can read the or as an add again. The
+// encoder ignores disjoint, and no later pass folds a check with it.
 static void stripUBAssumptions(Module &m, bool input = false) {
   stripConstantUBAssumptions(m);
   AttributeMask ubAttrs;
@@ -1870,21 +2011,244 @@ static void restoreMissingArguments(ArrayRef<Function *> saved) {
   }
 }
 
+// Accept only pointer slots or arrays of them. Address GEPs below must
+// preserve whole-slot boundaries, including the byte GEPs SROA produces.
+static bool functionSlots(Type *t) {
+  while (auto *a = dyn_cast<ArrayType>(t))
+    t = a->getElementType();
+  return t->isPointerTy();
+}
+
+static bool onlyFunctions(Value *, StringRef, SmallSetVector<Function *, 4> &,
+                          SmallPtrSetImpl<Value *> &, bool = false, bool = false);
+
+// Disjoint allocations are harmless. Follow direct-call parameters too;
+// an untraceable pointer, including one made from an integer, may alias.
+static bool mayWriteObject(Value *p, Value *object, SmallPtrSetImpl<Value *> &seen) {
+  p = p->stripPointerCasts();
+  if (p == object)
+    return true;
+  if (isa<GlobalVariable>(p) || isa<AllocaInst>(p))
+    return false;
+  if (!seen.insert(p).second)
+    return true;
+  auto may = [&](Value *v) {
+    SmallPtrSet<Value *, 16> path(seen.begin(), seen.end());
+    return mayWriteObject(v, object, path);
+  };
+  if (auto *gep = dyn_cast<GEPOperator>(p))
+    return may(gep->getPointerOperand());
+  if (auto *phi = dyn_cast<PHINode>(p))
+    return any_of(phi->incoming_values(), may);
+  if (auto *select = dyn_cast<SelectInst>(p))
+    return may(select->getTrueValue()) || may(select->getFalseValue());
+  auto *arg = dyn_cast<Argument>(p);
+  if (!arg || arg->getParent()->hasAddressTaken() || arg->getParent()->use_empty())
+    return true;
+  return any_of(arg->getParent()->users(), [&](User *u) {
+    auto *call = dyn_cast<CallBase>(u);
+    return !call || call->getCalledOperand() != arg->getParent() ||
+           call->arg_size() <= arg->getArgNo() || may(call->getArgOperand(arg->getArgNo()));
+  });
+}
+
+// SROA can select between two addresses of slots in the same allocation.
+// A select/phi involving any other object is not a closed table address.
+static Value *functionStorage(Value *p) {
+  SmallVector<const Value *, 4> objects;
+  getUnderlyingObjects(p, objects);
+  if (objects.empty() || !all_of(objects, [&](const Value *v) { return v == objects.front(); }))
+    return nullptr;
+  return const_cast<Value *>(objects.front());
+}
+
+// Inspect the complete address-use graph, not just the stores found next to
+// the load. No address may be saved, returned, converted to an integer, or
+// handed to another function. Aliases outside this graph are checked
+// conservatively by the module-wide writer scan below.
+static bool functionObject(LoadInst &load, StringRef entry,
+                           SmallSetVector<Function *, 4> &targets,
+                           SmallPtrSetImpl<Value *> &seen) {
+  Value *object = functionStorage(load.getPointerOperand());
+  auto *global = dyn_cast_or_null<GlobalVariable>(object);
+  auto *local = dyn_cast_or_null<AllocaInst>(object);
+  Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
+  if (!type || !functionSlots(type) || load.isVolatile() || load.isAtomic() ||
+      !load.getModule()->getModuleInlineAsm().empty() ||
+      (local && (!isa<ConstantInt>(local->getArraySize()) ||
+                 !cast<ConstantInt>(local->getArraySize())->isOne())))
+    return false;
+  auto constant = [&](auto &&self, Constant *c) -> bool {
+    if (isa<ConstantPointerNull>(c) || isa<ConstantAggregateZero>(c))
+      return true;
+    if (auto *a = dyn_cast<ConstantArray>(c))
+      return all_of(a->operands(), [&](Value *v) { return self(self, cast<Constant>(v)); });
+    return onlyFunctions(c, entry, targets, seen, true, true);
+  };
+  if (global && (!global->hasInitializer() || global->isExternallyInitialized() ||
+                 !constant(constant, global->getInitializer())))
+    return false;
+  Type *slotType = type;
+  while (auto *array = dyn_cast<ArrayType>(slotType))
+    slotType = array->getElementType();
+  if (slotType != load.getType())
+    return false;
+  bool initialized = global;
+  SmallSetVector<uint64_t, 4> initializedSlots;
+  DominatorTree dt(*load.getFunction());
+  SmallVector<Value *, 16> pending{object};
+  SmallPtrSet<Value *, 32> visited;
+  const DataLayout &dl = load.getModule()->getDataLayout();
+  while (!pending.empty()) {
+    Value *address = pending.pop_back_val();
+    if (!visited.insert(address).second)
+      continue;
+    for (User *u : address->users()) {
+      if (auto *gep = dyn_cast<GEPOperator>(u)) {
+        unsigned bits = dl.getIndexTypeSizeInBits(address->getType());
+        SmallMapVector<Value *, APInt, 4> offsets;
+        APInt offset(bits, 0);
+        uint64_t slot = dl.getPointerTypeSize(load.getType());
+        if (gep->getPointerOperand() != address ||
+            !gep->collectOffset(dl, bits, offsets, offset) || offset.urem(slot) != 0 ||
+            !isPowerOf2_64(slot) || any_of(offsets, [&](const auto &term) {
+              return term.second.countr_zero() +
+                         computeKnownBits(term.first, dl).countMinTrailingZeros() < Log2_64(slot);
+            }))
+          return false;
+        pending.push_back(cast<Value>(u));
+      } else if (auto *bitcast = dyn_cast<BitCastOperator>(u)) {
+        pending.push_back(bitcast);
+      } else if (isa<PHINode>(u) || isa<SelectInst>(u)) {
+        if (functionStorage(cast<Value>(u)) != object)
+          return false;
+        pending.push_back(cast<Value>(u));
+      } else if (auto *read = dyn_cast<LoadInst>(u)) {
+        if (read->getPointerOperand() != address || read->getType() != slotType ||
+            read->isVolatile() || read->isAtomic())
+          return false;
+      } else if (auto *store = dyn_cast<StoreInst>(u)) {
+        Value *value = store->getValueOperand();
+        if (store->getPointerOperand() != address || value == address ||
+            value->getType() != slotType || store->isVolatile() || store->isAtomic() ||
+            !onlyFunctions(value, entry, targets, seen, true, true))
+          return false;
+        if (local && store->getFunction() == load.getFunction() && dt.dominates(store, &load)) {
+          APInt offset(dl.getIndexTypeSizeInBits(address->getType()), 0);
+          Value *base = address->stripAndAccumulateConstantOffsets(dl, offset, true);
+          uint64_t bytes = offset.getLimitedValue();
+          uint64_t size = dl.getTypeAllocSize(type).getFixedValue();
+          uint64_t slot = dl.getTypeStoreSize(slotType).getFixedValue();
+          if (base == object && !offset.isNegative() && bytes < size && bytes % slot == 0)
+            initializedSlots.insert(bytes / slot);
+        }
+      } else if (auto *copy = dyn_cast<MemCpyInst>(u)) {
+        // Only a whole, identically typed constant table, with no offset.
+        auto *source = dyn_cast<GlobalVariable>(copy->getSource()->stripPointerCasts());
+        auto *length = dyn_cast<ConstantInt>(copy->getLength());
+        if (copy->getDest()->stripPointerCasts() != object || address != object ||
+            !source || !source->isConstant() || !source->hasInitializer() ||
+            source->isExternallyInitialized() || source->getValueType() != type ||
+            !length || length->getValue() != dl.getTypeAllocSize(type).getFixedValue() ||
+            copy->isVolatile() || !constant(constant, source->getInitializer()))
+          return false;
+        if (copy->getFunction() == load.getFunction() && dt.dominates(copy, &load))
+          initialized = true;
+      } else if (auto *intrinsic = dyn_cast<IntrinsicInst>(u)) {
+        if (!intrinsic->isLifetimeStartOrEnd())
+          return false;
+      } else if (auto *call = dyn_cast<CallInst>(u)) {
+        // This generated marker immediately follows the allocation. It
+        // cannot invalidate the dominating full initialization checked below.
+        if (!local || call->getCalledFunction() != load.getModule()->getFunction("__vereda_uninitialised") ||
+            call->arg_size() != 1 || call->getArgOperand(0) != local ||
+            call->getPrevNode() != local)
+          return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  // An address derived without using object (for example inttoptr, or a
+  // loaded alias) is absent from its use graph. Check every writer as well.
+  for (Function &f : *load.getModule())
+    for (Instruction &i : instructions(f)) {
+      Value *dest = nullptr;
+      if (auto *store = dyn_cast<StoreInst>(&i))
+        dest = store->getPointerOperand();
+      else if (auto *mem = dyn_cast<MemIntrinsic>(&i))
+        dest = mem->getRawDest();
+      else if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
+        dest = rmw->getPointerOperand();
+      else if (auto *cmp = dyn_cast<AtomicCmpXchgInst>(&i))
+        dest = cmp->getPointerOperand();
+      // Refuse unclassified memory writers (for example va_arg), rather
+      // than assuming the instruction set contains only the cases above.
+      if (i.mayWriteToMemory() && !dest && !isa<CallBase>(i))
+        return false;
+      if (dest && !visited.contains(dest)) {
+        SmallPtrSet<Value *, 16> aliases;
+        if (mayWriteObject(dest, object, aliases))
+          return false;
+      }
+      auto *call = dyn_cast<CallBase>(&i);
+      Function *callee = call ? calledFunction(*call) : nullptr;
+      if (call && call->isInlineAsm())
+        return false; // assembly can hide a writer from the address-use graph
+      if (call && terminationExcludes(*call))
+        continue;
+      if (!call || (callee && !callee->isDeclaration()) || call->onlyReadsMemory() ||
+          call->onlyAccessesInaccessibleMemory())
+        continue;
+      StringRef name = callee ? callee->getName() : StringRef();
+      if (name.starts_with("__VERIFIER_nondet_") ||
+          is_contained<StringRef>({"__VERIFIER_assume", "__VERIFIER_assert", "__VERIFIER_error",
+                                   "abort", "exit", "_Exit", "__assert_fail", "reach_error"}, name))
+        continue;
+      // Calls through this same table execute the collected definitions,
+      // whose stores are also inspected by this loop.
+      auto *calledLoad = dyn_cast<LoadInst>(call->getCalledOperand()->stripPointerCasts());
+      if (!callee && calledLoad && functionStorage(calledLoad->getPointerOperand()) == object &&
+          all_of(targets, [](Function *f) { return !f->isDeclaration(); }))
+        continue;
+      for (Value *arg : call->args()) {
+        if (!arg->getType()->isPointerTy() || visited.contains(arg))
+          continue; // the address-use scan already checked visited arguments
+        SmallPtrSet<Value *, 16> aliases;
+        if (mayWriteObject(arg, object, aliases))
+          return false;
+      }
+      // External code can name a visible global without receiving its
+      // address. Argument-only effects cannot do so.
+      if (global && !global->hasLocalLinkage() && !call->onlyAccessesArgMemory())
+        return false;
+    }
+  uint64_t size = dl.getTypeAllocSize(type).getFixedValue();
+  uint64_t slot = dl.getTypeStoreSize(slotType).getFixedValue();
+  return initialized || (size && initializedSlots.size() == size / slot);
+}
+
 // Whether p holds only functions, collected into targets: it is one, a phi
 // or select of such values, or a parameter of a function other than the
 // entry that only direct calls of its own type run, at least one, each
 // passing such a value. As everywhere in Vereda, code outside the program
 // is taken not to call a function whose address the program never takes. A
-// null, loaded or otherwise unknown value gives false.
+// null or otherwise unknown value gives false. The termination-only object
+// query also follows loads, and allows null within their stored values.
 static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 4> &targets,
-                          SmallPtrSetImpl<Value *> &seen) {
+                          SmallPtrSetImpl<Value *> &seen, bool objects, bool allowNull) {
   p = p->stripPointerCasts();
   if (!seen.insert(p).second)
     return true;
   if (auto *f = dyn_cast<Function>(p))
     return targets.insert(f), true;
+  if (allowNull && isa<ConstantPointerNull>(p))
+    return true;
+  if (objects)
+    if (auto *load = dyn_cast<LoadInst>(p))
+      return functionObject(*load, entry, targets, seen);
   auto all = [&](auto &&values) {
-    return all_of(values, [&](Value *v) { return onlyFunctions(v, entry, targets, seen); });
+    return all_of(values, [&](Value *v) { return onlyFunctions(v, entry, targets, seen, objects, allowNull); });
   };
   if (auto *phi = dyn_cast<PHINode>(p))
     return all(phi->incoming_values());
@@ -1899,7 +2263,7 @@ static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 
     auto *c = dyn_cast<CallBase>(u);
     return c && c->getCalledOperand() == a->getParent() &&
            c->getFunctionType() == a->getParent()->getFunctionType() &&
-           onlyFunctions(c->getArgOperand(a->getArgNo()), entry, targets, seen);
+           onlyFunctions(c->getArgOperand(a->getArgNo()), entry, targets, seen, objects, allowNull);
   });
 }
 
@@ -1914,7 +2278,7 @@ static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 
 // tests: a pointer known to be one of a few functions walks only those.
 // A direct call to a defined function of another type is converted the same
 // way.
-static void lowerCalls(Module &m, bool checkTargets, StringRef entry) {
+static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termination = false) {
   const DataLayout &dl = m.getDataLayout();
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> calls;
@@ -1960,6 +2324,18 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry) {
           addressTaken.push_back(&f);
       collectedAddressTaken = true;
     }
+    // Certify targets for the termination prover without changing dispatch
+    // order, equality guards, memory effects, or the walker's fallback.
+    SmallSetVector<Function *, 4> closed;
+    SmallPtrSet<Value *, 8> closedSeen;
+    MDNode *certificate = nullptr;
+    if (termination && onlyFunctions(c->getCalledOperand(), entry, closed, closedSeen, true) &&
+        !closed.empty() && all_of(closed, [&](Function *f) { return compatible(*c, *f, dl); })) {
+      SmallVector<Metadata *, 4> values;
+      for (Function *f : closed)
+        values.push_back(ValueAsMetadata::get(f));
+      certificate = MDNode::get(m.getContext(), values);
+    }
     BasicBlock *head = c->getParent();
     BasicBlock *tail = head->splitBasicBlock(c, head->getName() + ".called");
     head->getTerminator()->eraseFromParent();
@@ -1970,6 +2346,8 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry) {
     auto branch = [&](Function &f, BasicBlock *from) {
       b.SetInsertPoint(from);
       auto [direct, r] = callAs(b, *c, f, dl);
+      if (certificate)
+        direct->setMetadata("vereda.closed.targets", certificate);
       if (direct->doesNotReturn()) {
         b.CreateUnreachable();
         return;
@@ -2199,13 +2577,16 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
   }
 }
 
-// Whether a .section or .pushsection statement of an inline asm in f puts
-// what follows it somewhere else. One that names .text, a section under it
-// or f's own does not: that code may run where the asm stands (#1444).
-static bool leavesCode(ArrayRef<StringRef> w, const Function &f) {
-  StringRef name = w.size() > 1 ? w[1].ltrim('"').take_until([](char ch) {
+// The section name, with optional quotes and flags removed.
+static StringRef asmSectionName(ArrayRef<StringRef> w) {
+  return w.size() > 1 ? w[1].ltrim('"').take_until([](char ch) {
     return ch == ',' || ch == '"' || ch == '#' || ch == '/';
   }) : "";
+}
+
+// Whether a section directive leaves the code at the asm site (#1444).
+static bool leavesCode(ArrayRef<StringRef> w, const Function &f) {
+  StringRef name = asmSectionName(w);
   return !name.empty() && name != ".text" && !name.starts_with(".text.") && name != f.getSection();
 }
 
@@ -2499,7 +2880,66 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
   Value *p = c->getArgOperand(n - count(kinds.take_front(n), "=v"));
   auto *g = p->getType()->isPointerTy() ? dyn_cast<GlobalVariable>(getUnderlyingObject(p))
                                         : nullptr;
-  return g && g->isDeclaration();
+  if (!g || !g->isDeclaration())
+    return false;
+  // Assembly definitions and textual stores have no LLVM use of g.
+  auto namesGlobal = [&](ArrayRef<StringRef> names) {
+    return any_of(names, [&](StringRef name) { return asmSymbol(*c->getModule(), name) == g; });
+  };
+  for (const auto &fragment : c->getModule()->getModuleInlineAsm()) {
+    SmallVector<StringRef, 8> names;
+    asmDefinedSymbols(fragment.Asm, names);
+    if (namesGlobal(names))
+      return false;
+  }
+  for (Function &f : *c->getModule())
+    for (Instruction &inst : instructions(f))
+      if (auto *call = dyn_cast<CallInst>(&inst); call && call->isInlineAsm()) {
+        unsigned bits;
+        std::string code = inlineInstructions(
+            cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, f);
+        SmallVector<StringRef, 8> names;
+        asmNames(code, names);
+        if (namesGlobal(names))
+          return false;
+      }
+  // A declaration can still hold program code after a store or an escape.
+  SmallVector<const Value *, 8> pending{g};
+  SmallPtrSet<const Value *, 16> seen;
+  while (!pending.empty()) {
+    const Value *v = pending.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (const User *u : v->users()) {
+      if (isa<GEPOperator>(u) || isa<BitCastOperator>(u) || isa<PtrToIntOperator>(u))
+        pending.push_back(u);
+      else if (auto *load = dyn_cast<LoadInst>(u); load && load->getPointerOperand() == v)
+        continue;
+      else if (auto *call = dyn_cast<CallInst>(u); call && call->getMetadata("vereda.asm.outside"))
+        continue;
+      else if (auto *call = dyn_cast<CallInst>(u); call && call->isInlineAsm()) {
+        unsigned bits;
+        std::string other = inlineInstructions(
+            cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, *call->getFunction());
+        StringRef target(other);
+        unsigned operand;
+        if (!target.consume_front("call *$") || target.getAsInteger(10, operand))
+          return false;
+        SmallVector<StringRef, 8> constraints;
+        SplitString(cast<InlineAsm>(call->getCalledOperand())->getConstraintString(), constraints, ",");
+        if (operand >= constraints.size() || constraints[operand] != "i")
+          return false;
+        unsigned outputs = count_if(ArrayRef(constraints).take_front(operand), [](StringRef k) {
+          return k.starts_with("=") && !k.starts_with("=*");
+        });
+        if (operand < outputs || operand - outputs >= call->arg_size() ||
+            call->getArgOperand(operand - outputs) != v)
+          return false;
+      } else
+        return false;
+    }
+  }
+  return true;
 }
 
 // VMware's legacy balloon GET_TARGET and GUEST_ID exchange only register
@@ -2627,18 +3067,125 @@ static bool asmDataNops(StringRef statement, const Triple &triple) {
   return true;
 }
 
+// Consume plain leading labels, including whitespace before the colon.
+// Colons in operands and comments do not introduce labels.
+static StringRef asmWithoutLabels(StringRef statement,
+                                  SmallVectorImpl<StringRef> *labels = nullptr) {
+  statement = statement.ltrim();
+  while (statement.contains(':')) {
+    StringRef label = statement.split(':').first.trim();
+    if (label.empty() || !all_of(label, [](char ch) {
+          return isAlnum(ch) || ch == '_' || ch == '.' || ch == '$';
+        }))
+      break;
+    if (labels)
+      labels->push_back(label);
+    statement = statement.split(':').second.ltrim();
+  }
+  return statement;
+}
+
+// A .skip in code is safe padding only with an explicit x86 NOP fill.
+// Its count may use integer constants, operators and this asm's numeric
+// local label references. The assembler validates the expression grammar;
+// no symbol, operand, string or instruction can enter through this rule.
+static bool asmNopPadding(StringRef statement, ArrayRef<StringRef> labels,
+                          bool x86) {
+  if (!x86)
+    return false;
+  // Strip only leading numeric labels. A colon in a comment or operand
+  // must never hide the actual count or fill.
+  statement = statement.ltrim();
+  while (!statement.empty() && isDigit(statement.front())) {
+    StringRef label = statement.take_while(isDigit);
+    statement = statement.drop_front(label.size()).ltrim();
+    if (!statement.consume_front(":"))
+      return false;
+    statement = statement.ltrim();
+  }
+  if (!statement.take_front(5).equals_insensitive(".skip"))
+    return false;
+  StringRef args = statement.drop_front(5).trim();
+  auto [count, fill] = args.split(',');
+  unsigned byte;
+  if (fill.trim().getAsInteger(0, byte) || byte != 0x90 || count.trim().empty())
+    return false;
+  while (!count.empty()) {
+    if (isDigit(count.front())) {
+      StringRef number = count.take_while([](char ch) { return isAlnum(ch); });
+      uint64_t value;
+      if (number.size() > 1 && (number.back() == 'b' || number.back() == 'f') &&
+          all_of(number.drop_back(), isDigit)) {
+        if (!is_contained(labels, number.drop_back()))
+          return false;
+      } else if (number.getAsInteger(0, value)) {
+        return false;
+      }
+      count = count.drop_front(number.size());
+    } else {
+      if (!StringRef(" \t()+-*/%<>&|^~!").contains(count.front()))
+        return false;
+      count = count.drop_front();
+    }
+  }
+  return true;
+}
+
+// Section directives can nest. Alternative replacement and auxiliary code
+// can execute even though it is emitted away from the inline instruction.
+// Keep .previous separate from the push/pop stack, as GAS does.
+struct AsmTransferSection {
+  StringRef current, previous;
+  SmallVector<StringRef, 4> stack;
+
+  bool update(StringRef directive, ArrayRef<StringRef> words) {
+    if (directive == ".section" || directive == ".pushsection" || directive == ".text") {
+      if (directive == ".pushsection")
+        stack.push_back(current);
+      previous = current;
+      current = directive == ".text" ? ".text" : asmSectionName(words);
+    } else if (directive == ".popsection") {
+      if (stack.empty())
+        return false;
+      previous = current;
+      current = stack.pop_back_val();
+    } else if (directive == ".previous") {
+      std::swap(current, previous);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  bool alternative() const {
+    return current == ".altinstr_replacement" || current == ".altinstr_aux";
+  }
+
+  bool away(const Function &f) const {
+    return !current.empty() && current != ".text" &&
+           !current.starts_with(".text.") && current != f.getSection();
+  }
+};
+
 static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
   SmallVector<CallInst *, 8> asms;
   for (Function &f : m)
     for (Instruction &inst : instructions(f))
-      if (auto *c = dyn_cast<CallInst>(&inst); c && c->isInlineAsm())
-        asms.push_back(c);
+      if (auto *c = dyn_cast<CallInst>(&inst)) {
+        if (c->isInlineAsm())
+          asms.push_back(c);
+        else if (Function *target = calledFunction(*c); target && target->isDeclaration() &&
+                 any_of(definers, [&](const auto &d) {
+                   return any_of(d.second, [&](StringRef name) { return asmSymbol(m, name) == target; });
+                 })) {
+          auto marker = m.getOrInsertFunction("__vereda_unsupported_asm_transfer",
+              FunctionType::get(Type::getVoidTy(m.getContext()), false));
+          IRBuilder<>(c).CreateCall(marker)->setDebugLoc(c->getDebugLoc());
+        }
+      }
   for (CallInst *c : asms) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
-    // lowerInlineAsm has modelled this one's call (callsOutside).
-    auto *before = dyn_cast_or_null<CallInst>(c->getPrevNode());
-    Function *modelled = before ? calledFunction(*before) : nullptr;
-    bool outside = modelled && modelled->getName().starts_with("__vereda_unknown_target");
+    bool outside = c->getMetadata("vereda.asm.outside") != nullptr;
     std::string text = asmText(*c);
     // Intel syntax and a choice of dialects ({att|intel}, $( $| $) here) are
     // not read: such an asm may do anything.
@@ -2647,22 +3194,37 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
     static const Regex unread("\\$[(|]|/\\*|\\.(intel_syntax|macro|altmacro|rept|irpc?|if[a-z]*|include)",
                               Regex::IgnoreCase);
     bool indirect = ia->getDialect() != InlineAsm::AD_ATT || unread.match(text);
-    SmallVector<StringRef, 8> statements, names, own;
+    SmallVector<StringRef, 8> statements, names, own, transferNames, operandNames;
     SplitString(text, statements, "\n\r;");
-    // The numeric labels of this asm: a jump to another one's goes there.
-    for (StringRef statement : statements)
-      for (StringRef rest = statement.ltrim(" \t"); rest.contains(':');
-           rest = rest.split(':').second.ltrim(" \t"))
-        if (StringRef label = rest.split(':').first; !label.empty() && all_of(label, isDigit))
+    // Only labels in the code at the asm site are local exemptions. A
+    // branch into a skipped section makes that section executable too.
+    AsmTransferSection labelSection;
+    SmallVector<StringRef, 4> awayLabels, numericLabels;
+    for (StringRef statement : statements) {
+      SmallVector<StringRef, 4> labels;
+      StringRef rest = asmWithoutLabels(statement, &labels);
+      for (StringRef label : labels) {
+        if (all_of(label, isDigit))
+          numericLabels.push_back(label);
+        if (labelSection.away(*c->getFunction()))
+          awayLabels.push_back(label);
+        else if (all_of(label, isDigit))
           own.push_back(label);
+      }
+      SmallVector<StringRef, 4> words;
+      SplitString(rest, words, " \t");
+      if (!words.empty())
+        labelSection.update(words[0], words);
+    }
     auto local = [&](StringRef target) {
       return target.size() > 1 && (target.back() == 'b' || target.back() == 'f') &&
-             is_contained(own, target.drop_back());
+             is_contained(own, target.drop_back()) &&
+             !is_contained(awayLabels, target.drop_back());
     };
-    bool away = false;
+    AsmTransferSection section;
     for (StringRef statement : statements) {
       SmallVector<StringRef, 8> words;
-      SplitString(statement, words, " \t,()+-@=");
+      SplitString(asmWithoutLabels(statement), words, " \t,()+-@=");
       ArrayRef<StringRef> w(words);
       // A label may be glued to what follows it (1:call f).
       StringRef glued;
@@ -2674,17 +3236,17 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
       if (w.empty())
         continue;
       std::string first = (glued.empty() ? w[0] : glued).lower();
-      // Data where the asm stands is code (.byte 0xff, 0xd0 is call
-      // *%rax). Only literal x86 NOPs and these metadata directives pass.
-      if (first == ".section" || first == ".pushsection")
-        away = leavesCode(w, *c->getFunction());
-      else if (first == ".previous" || first == ".popsection" || first == ".text")
-        away = false;
-      else if (first[0] == '.' && !away &&
-               !asmDataNops(statement, m.getTargetTriple()) &&
-               !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
-                                         ".global", ".type", ".size"},
-                                        StringRef(first)))
+      // Data where the asm stands is code no one reads here (.byte 0xff,
+      // 0xd0 is call *%rax), and so is what any directive but these makes,
+      // literal x86 NOPs and NOP padding aside.
+      bool sectionDirective = section.update(first, w);
+      bool code = !section.away(*c->getFunction()) || section.alternative();
+      if (!sectionDirective && first[0] == '.' && code &&
+          !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
+                                    ".global", ".type", ".size"}, StringRef(first)) &&
+          !asmDataNops(statement, m.getTargetTriple()) &&
+          !(first == ".skip" && asmNopPadding(statement, numericLabels,
+                                              m.getTargetTriple().isX86())))
         indirect = true;
       // A transfer is looked for at each word, whatever prefixes come before
       // it (lock, notrack, bnd, a segment), in any case of letters. A return
@@ -2696,27 +3258,40 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
       for (size_t i = 0; i < w.size(); ++i) {
         std::string word = (i || glued.empty() ? w[i] : glued).lower();
         ArrayRef<StringRef> targets = w.drop_front(i + 1);
+        if (jumps.match(word) || branches.match(word))
+          for (StringRef target : targets)
+            asmNames(target, transferNames);
+        if (section.alternative() && (jumps.match(word) || branches.match(word)))
+          indirect = true;
         if (returns.match(word))
           indirect = true;
         else if (jumps.match(word))
           indirect |= targets.empty() || !all_of(targets, [&](StringRef target) {
             return all_of(target, [](char ch) { return isAlnum(ch) || ch == '_' || ch == '.'; });
-          }) || (isDigit(targets[0][0]) && !local(targets[0]));
+          }) || (isDigit(targets[0][0]) && !local(targets[0])) ||
+                      any_of(targets, [&](StringRef target) {
+                        return is_contained(awayLabels, target);
+                      });
         else if (branches.match(word))
           indirect |= targets.size() != 1 || !local(targets[0]);
       }
-      for (StringRef word : w.drop_front()) {
+      for (auto [index, word] : enumerate(w)) {
         // $0 and ${0:c} are operands; a literal $ is written $$.
         size_t dollar = word.find('$');
         bool operand = dollar != StringRef::npos && dollar + 1 < word.size() &&
                        (isDigit(word[dollar + 1]) || word[dollar + 1] == '{');
-        if (!operand && !word.starts_with("%"))
+        if (!operand && !word.starts_with("%")) {
           SplitString(word, names, ":$*");
+          if (index)
+            SplitString(word, operandNames, ":$*");
+        }
       }
     }
     if (!(indirect && !outside) && none_of(names, [&](StringRef name) {
           const GlobalValue *g = asmSymbol(m, name);
-          return (g && !g->isDeclaration() && g->getValueType()->isFunctionTy()) ||
+          return (g && !g->isDeclaration() &&
+                  ((g->getValueType()->isFunctionTy() && is_contained(operandNames, name)) ||
+                   is_contained(transferNames, name))) ||
                  any_of(definers, [&](const auto &definer) {
                    return definer.first != ia && is_contained(definer.second, name);
                  });
@@ -2751,12 +3326,17 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
 static void lowerInlineAsm(Module &m) {
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> asms;
+  SmallVector<StringRef, 4> macros;
+  for (const auto &fragment : m.getModuleInlineAsm())
+    asmDefinedMacros(fragment.Asm, macros);
   for (Function &f : m)
     for (Instruction &inst : instructions(f))
-      if (auto *c = dyn_cast<CallInst>(&inst); c && c->isInlineAsm())
-        if (auto *ia = cast<InlineAsm>(c->getCalledOperand());
-            ia->getDialect() == InlineAsm::AD_ATT && !ia->getAsmString().contains(".altinstr"))
+      if (auto *c = dyn_cast<CallInst>(&inst); c && c->isInlineAsm()) {
+        auto *ia = cast<InlineAsm>(c->getCalledOperand());
+        asmDefinedMacros(ia->getAsmString(), macros);
+        if (ia->getDialect() == InlineAsm::AD_ATT && !ia->getAsmString().contains(".altinstr"))
           asms.push_back(c);
+      }
   for (CallInst *c : asms) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
     if (invalidLock(c, ia)) {
@@ -2766,6 +3346,22 @@ static void lowerInlineAsm(Module &m) {
       marker->setDebugLoc(c->getDebugLoc());
       continue;
     }
+    // A macro may replace even a mnemonic we normally erase or model.
+    // Keep its invocation for the transfer scan instead of lowering it.
+    SmallVector<StringRef, 8> statements;
+    SplitString(ia->getAsmString(), statements, "\n\r;");
+    if (any_of(statements, [&](StringRef statement) {
+          SmallVector<StringRef, 4> words;
+          SplitString(statement, words, " \t");
+          ArrayRef<StringRef> w(words);
+          while (!w.empty() && w[0].ends_with(":"))
+            w = w.drop_front();
+          StringRef mnemonic = w.empty() ? "" : w[0];
+          if (mnemonic.contains(':'))
+            mnemonic = mnemonic.rsplit(':').second;
+          return !mnemonic.empty() && is_contained(macros, mnemonic);
+        }))
+      continue;
     unsigned bits;
     SmallVector<std::pair<std::string, std::string>, 2> modifiers;
     std::string code = inlineInstructions(ia->getAsmString(), bits, *c->getFunction(), &modifiers);
@@ -2844,7 +3440,10 @@ static void lowerInlineAsm(Module &m) {
       Function *&f = unknown[ft];
       if (!f)
         f = Function::Create(ft, GlobalValue::ExternalLinkage, "__vereda_unknown_target", m);
-      b.CreateCall(f, SmallVector<Value *, 8>(c->args()));
+      auto *modelled = b.CreateCall(f, SmallVector<Value *, 8>(c->args()));
+      auto *outside = MDNode::get(m.getContext(), {});
+      modelled->setMetadata("vereda.asm.outside", outside);
+      c->setMetadata("vereda.asm.outside", outside);
       if (ty->isVoidTy())
         r = PoisonValue::get(ty);
       else
@@ -3182,7 +3781,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
 // header phi as it is (a `continue`), into nested loops, which the
-// recurrent-state proof does not admit. In an audited entry, join the back
+// recurrent-state proof does not admit. In an audited function, join the back
 // edges in one latch first, as loop-simplify does when it does not nest.
 static void joinLatches(Function &f) {
   DominatorTree dt(f);
@@ -3855,6 +4454,200 @@ static Error runPipeline(Module &m, StringRef pipeline) {
   return Error::success();
 }
 
+// The step's arbitrary header covers iterations within one invocation: its
+// invariant inputs and object roots still belong to that invocation. Expand
+// repeated call paths instead of sharing that state or its candidate evidence.
+Error separateInductionCalls(Function &entry) {
+  SmallPtrSet<Function *, 16> active, done;
+  SmallVector<Function *, 16> order;
+  DenseMap<Function *, SmallVector<CallBase *, 4>> calls;
+  DenseMap<Function *, bool> hasLoops, needsStep, expandable;
+  DenseSet<const CallBase *> frameCalls;
+  for (GlobalVariable &g : entry.getParent()->globals())
+    if (g.getName().starts_with("__vereda_longjmp_"))
+      return Error::success();
+  auto visit = [&](auto &self, Function &f) -> bool {
+    if (active.contains(&f))
+      return false;
+    if (!done.insert(&f).second)
+      return true;
+    active.insert(&f);
+    DominatorTree dt(f);
+    LoopInfo li(dt);
+    hasLoops[&f] = !li.empty();
+    // A closed whitelist keeps frame-sensitive calls and models intact.
+    // Allocas (including implicit argument copies), varargs and lowered
+    // longjmp state cannot acquire a different enclosing invocation.
+    bool safe = !f.isVarArg();
+    for (Argument &arg : f.args())
+      safe &= !arg.hasByValAttr() && !arg.hasInAllocaAttr() &&
+              !arg.hasAttribute(Attribute::Preallocated);
+    for (Instruction &i : instructions(f)) {
+      safe &= !isa<AllocaInst, VAArgInst>(i);
+      auto *c = dyn_cast<CallBase>(&i);
+      if (!c)
+        continue;
+      if (c->isInlineAsm()) {
+        safe = false;
+        continue;
+      }
+      Function *g = calledFunction(*c);
+      if (!g)
+        return false;
+      StringRef name = g->getName();
+      bool verifier = name.starts_with("__VERIFIER_nondet_") ||
+                      name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
+                      name == "__VERIFIER_error" || name == "reach_error";
+      bool intrinsic = g->isIntrinsic() && !name.starts_with("llvm.lifetime") &&
+                       !name.starts_with("llvm.stack") && !name.starts_with("llvm.va") &&
+                       name != "llvm.returnaddress" && name != "llvm.frameaddress";
+      bool frameCall = c->hasFnAttr(Attribute::ReturnsTwice);
+      for (unsigned a = 0; a < c->arg_size(); ++a)
+        frameCall |= c->paramHasAttr(a, Attribute::ByVal) ||
+                     c->paramHasAttr(a, Attribute::InAlloca) ||
+                     c->paramHasAttr(a, Attribute::Preallocated);
+      if (frameCall)
+        frameCalls.insert(c);
+      safe &= !frameCall;
+      if (g->isDeclaration()) {
+        safe &= verifier || intrinsic;
+        continue;
+      }
+      if (!self(self, *g))
+        return false;
+      safe &= expandable[g];
+      if (!li.getLoopFor(i.getParent()))
+        calls[&f].push_back(c);
+    }
+    expandable[&f] = safe;
+    active.erase(&f);
+    order.push_back(&f);
+    return true;
+  };
+  // Leave recursion and indirect calls to the existing induction audit.
+  if (!visit(visit, entry))
+    return Error::success();
+  DenseMap<Function *, unsigned> entries;
+  entries[&entry] = 1;
+  for (Function *f : reverse(order))
+    for (CallBase *c : calls[f]) {
+      Function *g = calledFunction(*c);
+      entries[g] = std::min(2u, entries[g] + entries[f]);
+    }
+  // Only inspect trip counts for paths that are actually expansion candidates.
+  // In particular, single-entry nonlinear loops keep their original analysis.
+  for (Function *f : order) {
+    if (entries[f] < 2 || !hasLoops[f] || !expandable[f])
+      continue;
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    TargetLibraryInfoImpl tlii(f->getParent()->getTargetTriple());
+    TargetLibraryInfo tli(tlii, f);
+    AssumptionCache ac(*f);
+    ScalarEvolution se(*f, tli, ac, dt, li);
+    // The base can finish constant-trip callees exactly; duplicating them
+    // needlessly opens potentially inconclusive steps at every bound.
+    needsStep[f] = any_of(li, [&](Loop *l) {
+      return !isa<SCEVConstant>(se.getBackedgeTakenCount(l));
+    });
+  }
+  bool changed = false;
+  // Only a function with such a loop of its own is expanded, never a wrapper
+  // that only calls one: wrappers nested N deep would make 2^N copies. Calls
+  // inside loops stay in the nested-step audit and unrolling.
+  for (Function *f : order)
+    for (CallBase *c : calls[f]) {
+      Function *g = calledFunction(*c);
+      if (!needsStep[g] || !expandable[g] || frameCalls.contains(c) || entries[g] < 2 ||
+          c->getCalledFunction() != g ||
+          c->getFunctionType() != g->getFunctionType())
+        continue;
+      // The walker checks these call boundaries even when a body exists.
+      // Inlining must not erase reach_error or a model's whole-range checks.
+      StringRef name = g->getName();
+      if (name == "reach_error" || name.starts_with("__ubsan_") ||
+          name.starts_with("__vereda_") || name.starts_with("_R") ||
+          name.starts_with("_ZN") ||
+          (!g->getSubprogram() &&
+           is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
+        continue;
+      InlineFunctionInfo info;
+      if (InlineFunction(*c, info).isSuccess())
+        changed = true;
+    }
+  if (!changed)
+    return Error::success();
+  // Restore the shape expected by LoopInfo, candidates and the walker;
+  // no combining pass may discard the copied property checks.
+  if (Error e = runPipeline(*entry.getParent(), "function(loop-simplify,lcssa)"))
+    return e;
+  stripUBAssumptions(*entry.getParent());
+  return Error::success();
+}
+
+// Expose only exact returns hidden behind unconditional PHI forwarding.
+// Keep the live forwarding blocks and all surviving instructions in place:
+// witnesses hold identities into this IR. Failed elimination probes never
+// apply this edit to the original function.
+static void normalizeRecursiveReturns(Function &f) {
+  SmallVector<CallInst *, 8> calls;
+  for (Instruction &i : instructions(f))
+    if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() == &f)
+      calls.push_back(c);
+  bool changed = false;
+  for (CallInst *call : calls) {
+    auto *branch = dyn_cast_or_null<BranchInst>(call->getNextNode());
+    if (!branch || !branch->isUnconditional())
+      continue;
+    BasicBlock *pred = call->getParent();
+    BasicBlock *block = branch->getSuccessor(0);
+    SmallPtrSet<BasicBlock *, 8> visited;
+    DenseMap<Value *, Value *> forwarded;
+    ReturnInst *result = nullptr;
+    while (visited.insert(block).second) {
+      // Resolve PHIs simultaneously on this edge, before entering the block.
+      SmallVector<std::pair<Value *, Value *>, 8> incoming;
+      for (PHINode &phi : block->phis()) {
+        Value *v = phi.getIncomingValueForBlock(pred);
+        auto it = forwarded.find(v);
+        incoming.emplace_back(&phi, it == forwarded.end() ? v : it->second);
+      }
+      for (auto [phi, v] : incoming)
+        forwarded[phi] = v;
+      Instruction *term = block->getFirstNonPHI();
+      if (auto *ret = dyn_cast<ReturnInst>(term)) {
+        Value *v = ret->getReturnValue();
+        auto it = forwarded.find(v);
+        if (it != forwarded.end())
+          v = it->second;
+        if (call->getType()->isVoidTy() ? !v : v == call)
+          result = ret;
+        break;
+      }
+      auto *next = dyn_cast<BranchInst>(term);
+      if (!next || !next->isUnconditional())
+        break;
+      pred = block;
+      block = next->getSuccessor(0);
+    }
+    if (!result)
+      continue;
+    BasicBlock *successor = branch->getSuccessor(0);
+    auto *ret = ReturnInst::Create(f.getContext(),
+                                  call->getType()->isVoidTy() ? nullptr : call,
+                                  branch->getIterator());
+    ret->setDebugLoc(result->getDebugLoc());
+    ret->adoptDbgRecords(branch->getParent(), branch->getIterator(), false);
+    successor->removePredecessor(call->getParent());
+    branch->eraseFromParent();
+    changed = true;
+  }
+  // A join whose every predecessor now returns is dead, yet its PHIs still
+  // use the calls TailCallElim is about to erase (#1485): drop such blocks.
+  if (changed)
+    EliminateUnreachableBlocks(f);
+}
+
 // Probe a clone first: partially eliminating a recursive function would
 // mix loop and recursion bounds. Reapply only a complete elimination to the
 // original so its surviving instructions, debug records and weak handles keep
@@ -3888,6 +4681,7 @@ static void eliminateTailRecursion(Module &m) {
     for (Instruction &i : instructions(probe))
       if (auto *call = dyn_cast<CallBase>(&i); call && call->getCalledFunction() == f)
         call->setCalledFunction(probe);
+    normalizeRecursiveReturns(*probe);
     passes.run(*probe, fam);
     bool complete = !recursive(*probe);
     fam.clear(*probe, probe->getName());
@@ -3899,6 +4693,7 @@ static void eliminateTailRecursion(Module &m) {
       if (auto *call = dyn_cast<CallInst>(&i);
           call && call->getTailCallKind() == CallInst::TCK_None)
         ordinaryCalls.push_back(call);
+    normalizeRecursiveReturns(*f);
     passes.run(*f, fam);
     // Newly added tail hints on surviving calls block the termination proof
     // copy. Preserve pre-existing annotations, without adding these hints.
@@ -3906,6 +4701,16 @@ static void eliminateTailRecursion(Module &m) {
       if (auto *call = dyn_cast_or_null<CallInst>(handle); call && call->isTailCall())
         call->setTailCallKind(CallInst::TCK_None);
   }
+}
+
+// Whether printf format f has a %p or %n conversion, or one cut short.
+static bool pointsOrCounts(StringRef f) {
+  for (size_t i = f.find('%'); i != StringRef::npos; i = f.find('%', i + 1)) {
+    i = f.find_first_not_of("0123456789$-+ #'.*hljztLq", i + 1);
+    if (i == StringRef::npos || f[i] == 'p' || f[i] == 'n')
+      return true;
+  }
+  return false;
 }
 
 // Links the models a module calls without defining, after its passes, so
@@ -3948,8 +4753,12 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   // The program's functions have their checks; the models it now holds get
   // theirs here, each once.
   for (Function &f : m)
-    if (!f.isDeclaration() && !own.contains(&f))
+    if (!f.isDeclaration() && !own.contains(&f)) {
       linked.insert(&f);
+      for (Instruction &inst : instructions(f))
+        if (auto *d = dyn_cast<PossiblyDisjointInst>(&inst))
+          d->setIsDisjoint(false);
+    }
   if (divByZeroCheck)
     checkDivisors(m, &linked);
   if (countZeroCheck)
@@ -4377,8 +5186,13 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
       for (User *u : g->users())
         if (auto *s = dyn_cast<StoreInst>(u)) {
           const DILocation *at = s->getDebugLoc() ? s->getDebugLoc().get() : declared;
+          // The assignment precedes any records already attached to the next
+          // instruction. A plain iterator inserts after those records, reversing
+          // this store and the following local assignment when mem2reg erases it.
+          auto next = std::next(s->getIterator());
+          next.setHeadBit(true);
           dib.insertDbgValueIntrinsic(s->getValueOperand(), local, dib.createExpression(), at,
-                                      std::next(s->getIterator()));
+                                      next);
         }
     }
     g->replaceAllUsesWith(a);
@@ -4403,6 +5217,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     diag.print(nullptr, os, /*ShowColors=*/false);
     return createStringError(inconvertibleErrorCode(), StringRef(msg).rtrim());
   }
+  for (Function &f : *module)
+    for (Instruction &i : instructions(f))
+      i.setMetadata("vereda.closed.targets", nullptr);
   if (hasMustProgress(*module))
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
@@ -4414,7 +5231,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     if (Function *f = module->getFunction(entry)) {
       DenseMap<Function *, bool> audited;
       if (recurrentRegisterInput(*f, audited))
-        f->addFnAttr("vereda.recurrent.registers");
+        for (auto [function, admitted] : audited)
+          if (admitted)
+            function->addFnAttr("vereda.recurrent.registers");
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
@@ -4461,7 +5280,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   if (derefCheck)
     checkUnusedLoads(*module, true);
-  lowerCalls(*module, derefCheck, entry); // before InstCombine, which folds tests of constants
+  lowerCalls(*module, derefCheck, entry, recurrentStates); // before InstCombine, which folds tests of constants
   auto missingArguments = keepMissingArguments(*module);
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
@@ -4523,9 +5342,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
-  if (Function *f = module->getFunction(entry);
-      f && f->hasFnAttribute("vereda.recurrent.registers"))
-    joinLatches(*f);
+  for (Function &f : *module)
+    if (f.hasFnAttribute("vereda.recurrent.registers"))
+      joinLatches(f);
   if (Error e = runPipeline(*module, "function(loop-simplify,lcssa),inferattrs"))
     return std::move(e);
   stripUBAssumptions(*module);
@@ -4556,6 +5375,38 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       if (arg.getType()->isPointerTy())
         arg.addAttr(noCap);
   }
+  // A bodyless call only reads its string arguments, and keeps none but
+  // putenv's, which joins the environment, and openlog's, which glibc keeps
+  // as the tag. The same holds for the variadic pointers of printf, syslog,
+  // err and warn with a constant format where no %n writes and no %p prints
+  // an address. Without this, the call would write the string, and so, with
+  // the pointer kept, would every later bodyless call, so that a later read
+  // of the string may find no end.
+  Attribute noCap = Attribute::getWithCaptureInfo(module->getContext(), CaptureInfo::none());
+  for (Function &af : *module) {
+    if (!af.isDeclaration())
+      continue;
+    StringRef name = af.getName(), f;
+    unsigned params = af.getFunctionType()->getNumParams();
+    bool print = af.isVarArg() && params && printsFormat(name);
+    for (User *u : af.users()) {
+      auto *call = dyn_cast<CallBase>(u);
+      if (!call || calledFunction(*call) != &af)
+        continue;
+      for (unsigned i : stringOperands(*call)) {
+        call->addParamAttr(i, Attribute::ReadOnly);
+        if (name != "putenv" && name != "openlog")
+          call->addParamAttr(i, noCap);
+      }
+      if (print && params < call->arg_size() &&
+          getConstantStringInfo(call->getArgOperand(params - 1), f) && !pointsOrCounts(f))
+        for (unsigned i = params; i < call->arg_size(); ++i)
+          if (call->getArgOperand(i)->getType()->isPointerTy()) {
+            call->addParamAttr(i, Attribute::ReadOnly);
+            call->addParamAttr(i, noCap);
+          }
+    }
+  }
   // Infer captures(none) on defined functions and linked models (e.g. strcmp)
   // so globals passed only to non-capturing calls are not marked exposed.
   if (Error e = runPipeline(*module, "cgscc(function-attrs)"))
@@ -4563,8 +5414,22 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   stripUBAssumptions(*module);
   // Not under --multi-property, where a run goes on past a failed check and
   // the branch into its trap bounds nothing.
-  if (!multiProperty)
+  if (!multiProperty) {
     settleOverflowChecks(*module);
+    // InstCombine can remove dedicated exits and LCSSA
+    // phis. Arrivals save phi operands, not every register from a loop:
+    // restore exit snapshots before the walker can rebind those registers.
+    if (Error e = runPipeline(*module, "function(loop-simplify,lcssa)"))
+      return std::move(e);
+    // Newly proved no-wrap flags are useful within the settling passes,
+    // but must not become UB assumptions in SCEV's loop summaries. The
+    // walker also ignores llvm.assume; do not let analysis consume it.
+    stripUBAssumptions(*module);
+    for (Function &f : *module)
+      for (Instruction &i : make_early_inc_range(instructions(f)))
+        if (isa<AssumeInst>(i))
+          i.eraseFromParent();
+  }
   dropUnusedNondetLocals(nondetValues);
   return module;
 }
