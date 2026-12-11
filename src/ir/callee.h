@@ -86,6 +86,29 @@ inline void asmDefinedSymbols(llvm::StringRef text, llvm::SmallVectorImpl<llvm::
   }
 }
 
+// Macro names can shadow even an instruction or directive that lowering
+// otherwise recognizes. Unlike labels and visibility directives, they change
+// what the mnemonic itself executes.
+inline void asmDefinedMacros(llvm::StringRef text,
+                             llvm::SmallVectorImpl<llvm::StringRef> &names) {
+  llvm::SmallVector<llvm::StringRef, 8> statements;
+  llvm::SplitString(text, statements, "\n\r;");
+  for (llvm::StringRef statement : statements) {
+    llvm::SmallVector<llvm::StringRef, 4> words;
+    llvm::SplitString(statement, words, " \t,");
+    llvm::ArrayRef<llvm::StringRef> w(words);
+    while (!w.empty() && w[0].ends_with(":"))
+      w = w.drop_front();
+    llvm::StringRef directive = w.empty() ? "" : w[0];
+    if (directive.contains(':'))
+      directive = directive.rsplit(':').second;
+    if (w.size() > 1 && directive.equals_insensitive(".macro"))
+      // Keep all possible names when parameters or comments obscure the
+      // definition, as asmDefinedSymbols does for the refusal scan.
+      asmNames(statement, names);
+  }
+}
+
 inline bool asmMayDefineSymbol(const llvm::InlineAsm &ia) {
   llvm::SmallVector<llvm::StringRef, 4> names;
   asmDefinedSymbols(ia.getAsmString(), names);
