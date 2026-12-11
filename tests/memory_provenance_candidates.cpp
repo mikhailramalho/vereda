@@ -1,4 +1,4 @@
-// Bodyless calls follow values stored in provenance arrays, with a bounded fallback.
+// Bodyless calls follow values stored in provenance arrays, with an exposed fallback for unexplained arrays.
 #undef NDEBUG
 #include "memory/memory.h"
 #include "solver/solver.h"
@@ -22,7 +22,7 @@ int main() {
       auto allocate = [&](bool exposed = true) {
         return mem.allocate(t.bv(16, bits), 8, t.boolean(true), exposed);
       };
-      Term root = allocate(), a = allocate(shape != 3), b = allocate(shape != 3);
+      Term root = allocate(), a = allocate(shape != 3 && shape != 4), b = allocate(shape != 3 && shape != 4);
       Term unrelated = allocate(), privateUnrelated = allocate(false);
       Term filled = allocate(); // only shape 1's other arm fills with it
       if (shape == 3) {
@@ -42,8 +42,8 @@ int main() {
       if (shape == 1)
         array = t.ite(t.symbol("choice", (*solver)->mkBoolSort()), array,
                       t.constArray(indexSort, mem.object(filled)));
-      // Capped explained and unexplained tails use the same exposed fallback.
-      // The uncapped shape also exercises explicit private provenance values.
+      // A long explained tail retains private IDs without an exposed-only
+      // fallback. An unexplained tail still includes exposed objects.
       if (shape >= 4)
         for (unsigned i = 2; i < 300; ++i)
           array = t.store(array, t.bv(i, bits), mem.object(a));
@@ -72,7 +72,7 @@ int main() {
       }
       Term loaded = mem.load(st, unrelated, byte);
       Term changed = t.lnot(t.eq(loaded, t.bv(42, 8)));
-      if (shape < 2 || shape == 3)
+      if (shape < 2 || shape == 3 || shape == 4)
         assert((*solver)->checkSatAssuming({t.solverTerm(changed)}) ==
                camada::CheckResult::UNSAT);
       else

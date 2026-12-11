@@ -23,6 +23,9 @@ struct LoopWrites {
   bool printfEffects = false;
   // Bodyless scanf has the same external havoc and explicit conversion stores.
   bool scanfEffects = false;
+  // Inline asm needs a pointer-closed header havoc, including external state.
+  bool asmEffects = false;
+  bool asmExternal = false;
   // A generic bodyless call also changes external memory. Its argument roots
   // are validated separately. Readonly calls need no havoc.
   bool externalEffects = false;
