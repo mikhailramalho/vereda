@@ -681,13 +681,15 @@ static bool removeDescendingRecursion(Function &entry,
 // read or write, a bit test or a subtract with borrow. None of them jumps,
 // calls, loops or waits; one that faults ends the run. A label, a directive,
 // a prefix (lock, rep) or any other mnemonic is not on the list, so code in
-// another section, a jump to a label and a repeat count are all refused.
-// What such an asm writes is the walker's to decide: this proof takes no
-// fact about memory or a result across a call it does not know.
+// another section, a jump to a label and a repeat count are all refused,
+// and so is an asm that may write memory (an indirect output or a memory
+// clobber), which this proof would not see. It takes no fact about a result
+// across a call it does not know.
 static bool fallsThrough(const CallBase &c) {
   auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand());
-  if (!ia || !isa<CallInst>(c) || c.doesNotReturn() || c.hasOperandBundles() || ia->canThrow() ||
-      ia->getDialect() != InlineAsm::AD_ATT || !c.getModule()->getTargetTriple().isX86() ||
+  if (!ia || !ir::registerOnlyAsm(c) || c.doesNotReturn() || c.hasOperandBundles() ||
+      ia->canThrow() || ia->getDialect() != InlineAsm::AD_ATT ||
+      !c.getModule()->getTargetTriple().isX86() ||
       // The assembler ends a statement at a carriage return too.
       any_of(ia->getAsmString(), [](char ch) { return !isPrint(ch) && ch != '\t' && ch != '\n'; }))
     return false;

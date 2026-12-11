@@ -1,0 +1,9 @@
+// RUN: -m64 --property termination
+// EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
+// This loop ends, but a memory clobber says the asm may write any memory,
+// which the proof does not track, so it refuses the asm (#1368).
+int main(void) {
+  for (int i = 0; i < 8; i++)
+    __asm__ __volatile__("movl %0, %%eax" : : "r"(i) : "eax", "memory");
+  return 0;
+}

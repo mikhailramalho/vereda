@@ -33,9 +33,12 @@ lower the kernel's idioms (`inlineInstructions` in `src/ir/load.cpp`): that
 one drops labels, `lock` and other sections on purpose, which is right for
 matching an idiom and wrong for a refusal.
 
-What the asm writes stays the walker's rule (GCC's contract: its outputs
-and, with a `memory` clobber, anything). The proof takes no fact across the
-call:
+An asm that may write memory (an indirect output or a `memory` clobber;
+`ir::registerOnlyAsm`, the walker's own rule) is refused too, so the proof
+does not rest on the walker reaching it. That gives up a loop like
+`tests/vereda/termination_asm_memory_clobber_unknown.c`, which does end, and
+keeps the three tasks below. For what is left, register outputs only, the
+proof takes no fact across the call:
 
 - SCEV sees the result as an unknown value.
 - The passes on the proof copy (`totalIntegerSSA`, the cell promotion, the
