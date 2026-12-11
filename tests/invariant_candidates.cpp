@@ -4,15 +4,19 @@
 #include "analysis/intervals.h"
 #include "analysis/recurrences.h"
 #include "analysis/differences.h"
+#include "analysis/source_invariant.h"
 #include "analysis/path_equalities.h"
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/Support/SourceMgr.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <cassert>
 #include <string>
+#include <tuple>
 
 using namespace llvm;
 using namespace vereda::analysis;
@@ -38,7 +42,56 @@ static std::vector<std::string> described(std::vector<Candidate> cs) {
 
 using Strings = std::vector<std::string>;
 
+static void conditionalCounterBounds() {
+  for (auto [predicate, edges, start, delta, expected] : {
+           std::tuple{"ult i32 %i, 100", "label %body, label %exit", "0", "3", 2u},
+           {"ugt i32 100, %i", "label %body, label %exit", "0", "3", 2u},
+           {"uge i32 %i, 100", "label %exit, label %body", "0", "3", 2u},
+           {"ule i32 %i, 100", "label %body, label %exit", "0", "3", 2u},
+           {"slt i32 %i, 100", "label %body, label %exit", "0", "3", 0u},
+           {"ult i32 %i, 2147483678", "label %body, label %exit", "2147483648", "3", 0u},
+           {"ult i32 %i, 100", "label %body, label %exit", "0", "6", 0u}}) {
+    std::string text = R"(
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %i = phi i32 [ START, %entry ], [ %inext, %body ]
+  %j = phi i32 [ START, %entry ], [ %jnext, %body ]
+  %more = icmp PREDICATE
+  br i1 %more, EDGES
+body:
+  %inext = add i32 %i, 3
+  %choice = call i32 @__VERIFIER_nondet_uint()
+  %choose = icmp ne i32 %choice, 0
+  %added = add i32 %j, DELTA
+  %jnext = select i1 %choose, i32 %added, i32 %j
+  br label %head
+exit:
+  ret i32 0
+}
+)";
+    auto replace = [&](StringRef from, StringRef to) {
+      size_t pos;
+      while ((pos = text.find(from.str())) != std::string::npos)
+        text.replace(pos, from.size(), to.str());
+    };
+    replace("START", start);
+    replace("PREDICATE", predicate);
+    replace("EDGES", edges);
+    replace("DELTA", delta);
+    auto module = parse(text);
+    auto cs = recurrenceCandidates(*module->getFunction("main"), true);
+    ConstantRange nonnegative(APInt(32, 0), APInt::getSignedMinValue(32));
+    unsigned ranges = 0;
+    for (const auto &c : cs)
+      ranges += !c.modulus && c.allowed.size() == 1 && c.allowed.front() == nonnegative;
+    assert(ranges == expected);
+  }
+}
+
 int main() {
+  conditionalCounterBounds();
   // Joint path equalities are optional refinements, not eager obligations.
   auto conditional = parse(R"(
 define i32 @main() {
@@ -96,6 +149,45 @@ exit:
 }
 )");
   assert(described(intervalCandidates(*flag->getFunction("main"))) == Strings{"%s in [0,1)"});
+
+  // Guard and modulus are part of identity, not merely diagnostic text.
+  auto plain = intervalCandidates(*flag->getFunction("main")).front();
+  auto guarded = plain;
+  auto *zero = ConstantInt::get(Type::getInt32Ty(ctx), 0);
+  auto *one = ConstantInt::get(Type::getInt32Ty(ctx), 1);
+  guarded.ifSignedLE = std::make_pair(zero, one);
+  assert(!(guarded == plain));
+  auto otherGuard = guarded;
+  otherGuard.ifSignedLE = std::make_pair(one, zero);
+  assert(!(guarded == otherGuard));
+  auto remainder = plain;
+  remainder.modulus = APInt(32, 3);
+  assert(!(remainder == plain));
+  assert(guarded.describe().starts_with("if 0 <=s 1 then "));
+
+  // A vacuous implication must not be exported as its false consequent.
+  auto debug = CloneModule(*flag);
+  auto &debugFunction = *debug->getFunction("main");
+  auto exported = intervalCandidates(debugFunction).front();
+  DIBuilder dib(*debug);
+  auto *file = dib.createFile("guard.c", "/");
+  dib.createCompileUnit(dwarf::DW_LANG_C, file, "test", false, "", 0);
+  auto *sp = dib.createFunction(file, "main", "main", file, 1,
+      dib.createSubroutineType(dib.getOrCreateTypeArray({})), 1,
+      DINode::FlagPrototyped, DISubprogram::SPFlagDefinition);
+  debugFunction.setSubprogram(sp);
+  auto *type = dib.createBasicType("int", 32, dwarf::DW_ATE_signed);
+  auto *variable = dib.createAutoVariable(sp, "s", file, 2, type);
+  auto *location = DILocation::get(ctx, 10, 3, sp);
+  auto *header = const_cast<BasicBlock *>(exported.header);
+  header->getTerminator()->setDebugLoc(location);
+  dib.insertDbgValueIntrinsic(&header->front(), variable, dib.createExpression(), location,
+                              std::next(header->front().getIterator()));
+  dib.finalize();
+  exported.allowed = {ConstantRange(APInt(32, 1))};
+  assert(sourceInvariant(exported));
+  exported.ifSignedLE = std::make_pair(one, zero);
+  assert(!sourceInvariant(exported));
 
   // The exit test is a widening threshold, and narrowing recovers the bound;
   // the branch on c > 1000 is then never taken, so st stays 0.

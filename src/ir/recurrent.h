@@ -1,8 +1,10 @@
 // Stage ir: closed static memory addresses for exact recurrent-state proofs.
 #pragma once
+#include "util/assert.h"
 #include <cstdint>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Operator.h>
@@ -24,6 +26,13 @@ inline bool recurrentInitialiser(const llvm::Constant *c) {
     if (!recurrentInitialiser(llvm::cast<llvm::Constant>(u.get())))
       return false;
   return true;
+}
+// A call to one of these bodyless functions ends the run, and the walker
+// ends the path there, whatever the arguments.
+inline bool recurrentEnd(const llvm::Function &f, unsigned args) {
+  llvm::StringRef name = f.getName();
+  return f.isDeclaration() && (name == "abort" || name == "exit" || name == "_Exit" ||
+                               isAssertFail(name, args));
 }
 // Every intermediate address stays within the same statically sized object.
 // Thus an inbounds promise on these constant GEPs cannot introduce poison.

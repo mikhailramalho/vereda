@@ -6,11 +6,17 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdarg.h>
 extern void __VERIFIER_assert(int);
+extern int __VERIFIER_nondet_int(void);
+extern void __VERIFIER_assume(int);
 
 static int sum(int n, ...) {
   int count = 0;
-  for (int i = 0; i < 6; ++i)
+  // A nondet m keeps the loop's exit test from folding (#1325); assuming
+  // m >= 6 after the loop keeps its trip count.
+  int m = __VERIFIER_nondet_int();
+  for (int i = 0; i < 6 && i < m; ++i)
     ++count;
+  __VERIFIER_assume(m >= 6);
   va_list args;
   va_start(args, n);
   for (int i = 0; i < n; ++i)

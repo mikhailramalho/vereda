@@ -3,11 +3,14 @@
 #include "analysis/explicit_state.h"
 #include "ir/callee.h"
 #include "ir/load.h"
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <set>
@@ -26,10 +29,10 @@ struct Result {
   ConstantInt *value = nullptr;
 };
 
-// nullptr denotes the single abstract input class outside all the literal
-// constants compared in the module. It is usable only in equality tests
-// and switches against those literals. Every member of that class therefore
-// follows the same path. It must leave the program before the next loop header.
+// nullptr denotes an abstract input class, whose members agree on every
+// comparison with a literal in the module. Relational classes carry a separate
+// representative used only for those comparisons. Abstract values cannot be
+// stored, computed on or retained at the next loop header.
 class Search {
   Function &entry;
   BasicBlock *header;
@@ -37,7 +40,11 @@ class Search {
   Values globals, prefix;
   std::vector<GlobalVariable *> objects;
   std::vector<PHINode *> phis;
-  std::vector<ConstantInt *> alphabet;
+  struct Letter { ConstantInt *value, *representative; };
+  std::vector<Letter> alphabet;
+  ConstantInt *representative = nullptr;
+  std::optional<bool> signedOrder;
+  bool relational;
   std::set<Function *> active;
   ConstantInt *choice = nullptr;
   unsigned reads = 0;
@@ -46,6 +53,72 @@ class Search {
   bool otherNonempty = false;
   unsigned depth = 0;
   State next;
+  std::set<ConstantInt *> arithmeticDomain;
+  bool scalarArithmetic = false;
+
+  // Only a single literal-valued header phi may persist in this additional
+  // arithmetic mode. Union every initial and next value, ignoring conditions:
+  // phi/select nodes choose existing values rather than creating new ones.
+  bool finiteArithmetic() {
+    if (!objects.empty() || phis.size() != 1 ||
+        !phis.front()->getType()->isIntegerTy())
+      return false;
+    Module &m = *entry.getParent();
+    if (!m.getModuleInlineAsm().empty() || entry.hasPersonalityFn() ||
+        any_of(m.global_values(), [](GlobalValue &g) { return ir::runsAtLoad(g); }))
+      return false;
+    // Do not extend arithmetic through helpers, callbacks or caller-defined
+    // builtin bodies. Retain the old interpreter for all other programs.
+    for (BasicBlock &block : entry)
+      for (Instruction &inst : block)
+        if (auto *call = dyn_cast<CallBase>(&inst)) {
+          Function *f = ir::calledFunction(*call);
+          if (!f || !f->isDeclaration() || !isa<CallInst>(call) || f->isVarArg() ||
+              call->hasOperandBundles() || call->getFunctionType() != f->getFunctionType() ||
+              call->getCallingConv() != CallingConv::C || f->getCallingConv() != CallingConv::C)
+            return false;
+          StringRef name = f->getName();
+          bool nondet = name.starts_with("__VERIFIER_nondet_") && call->arg_empty() &&
+                        call->getType()->isIntegerTy();
+          bool condition = (name == "__VERIFIER_assert" || name == "__VERIFIER_assume") &&
+                           call->getType()->isVoidTy() && call->arg_size() == 1 &&
+                           call->getArgOperand(0)->getType()->isIntegerTy(32);
+          if ((nondet || condition) && (call->doesNotReturn() || f->doesNotReturn()))
+            return false;
+          bool stop = call->getType()->isVoidTy() &&
+              ((call->arg_empty() && (name == "abort" || name == "reach_error" ||
+                                      name == "__VERIFIER_error")) ||
+               (call->arg_size() == 1 && (name == "exit" || name == "_Exit") &&
+                call->getArgOperand(0)->getType()->isIntegerTy(32)));
+          if (!nondet && !condition && !stop)
+            return false;
+        }
+    PHINode *state = phis.front();
+    SmallVector<Value *, 16> work;
+    for (Value *incoming : state->incoming_values())
+      work.push_back(incoming);
+    SmallPtrSet<Value *, 32> seen;
+    while (!work.empty()) {
+      Value *v = work.pop_back_val();
+      if (v == state || !seen.insert(v).second)
+        continue;
+      if (v->getType() != state->getType())
+        return false;
+      if (auto *literal = dyn_cast<ConstantInt>(v)) {
+        arithmeticDomain.insert(literal);
+      } else if (auto *phi = dyn_cast<PHINode>(v)) {
+        for (Value *incoming : phi->incoming_values())
+          work.push_back(incoming);
+      } else if (auto *select = dyn_cast<SelectInst>(v)) {
+        work.push_back(select->getTrueValue());
+        work.push_back(select->getFalseValue());
+      } else {
+        // Includes arithmetic state updates, inputs, undef and poison.
+        return false;
+      }
+    }
+    return !arithmeticDomain.empty();
+  }
 
   ConstantInt *get(Value *v, const Values &values) {
     if (auto *c = dyn_cast<ConstantInt>(v))
@@ -72,6 +145,8 @@ class Search {
       s.push_back(globals.at(g));
     for (auto *p : phis)
       s.push_back(concrete(p, values));
+    if (scalarArithmetic && (s.size() != 1 || !arithmeticDomain.contains(s.front())))
+      throw NotConcrete{};
     return s;
   }
   // Phi assignments are simultaneous, including mutually dependent phis.
@@ -156,7 +231,7 @@ class Search {
             throw NotConcrete{};
           globals[g] = concrete(s->getValueOperand(), values);
         } else if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
-          if (failureSearch && cmp->hasPoisonGeneratingFlags())
+          if ((signedOrder || failureSearch) && cmp->hasPoisonGeneratingFlags())
             throw NotConcrete{};
           auto *a = get(cmp->getOperand(0), values);
           auto *b = get(cmp->getOperand(1), values);
@@ -166,10 +241,18 @@ class Search {
             // partitioning the input domain, so it cannot refine this class.
             Value *literal = cmp->getOperand(!a ? 1 : 0);
             if ((!a && !b) || !isa<ConstantInt>(literal) ||
-                (cmp->getPredicate() != ICmpInst::ICMP_EQ &&
+                (!signedOrder && cmp->getPredicate() != ICmpInst::ICMP_EQ &&
                  cmp->getPredicate() != ICmpInst::ICMP_NE))
               throw NotConcrete{};
-            answer = cmp->getPredicate() == ICmpInst::ICMP_NE;
+            if (signedOrder) {
+              if (literal->getType() != representative->getType())
+                throw NotConcrete{};
+              answer = ICmpInst::compare((a ? a : representative)->getValue(),
+                                         (b ? b : representative)->getValue(),
+                                         cmp->getPredicate());
+            } else {
+              answer = cmp->getPredicate() == ICmpInst::ICMP_NE;
+            }
           } else {
             answer = ICmpInst::compare(a->getValue(), b->getValue(),
                                        cmp->getPredicate());
@@ -179,11 +262,17 @@ class Search {
         } else if (auto *b = dyn_cast<BinaryOperator>(&i)) {
           auto a = concrete(b->getOperand(0), values)->getValue();
           auto c = concrete(b->getOperand(1), values)->getValue();
-          // Arithmetic, poison-producing flags and shifts are deliberately
-          // left to BMC; bitwise operations are total over these bitvectors.
+          // A finite literal-state certificate admits only local concrete
+          // additions/subtractions. Other arithmetic stays with BMC.
           if (b->hasPoisonGeneratingFlags())
             throw NotConcrete{};
           switch (b->getOpcode()) {
+          case Instruction::Add:
+          case Instruction::Sub:
+            if (!scalarArithmetic)
+              throw NotConcrete{};
+            a = b->getOpcode() == Instruction::Add ? a + c : a - c;
+            break;
           case Instruction::And:
             a &= c;
             break;
@@ -226,7 +315,7 @@ class Search {
           if (!callee)
             throw NotConcrete{};
           auto name = callee->getName();
-          if (failureSearch) {
+          if (signedOrder || failureSearch) {
             bool nondet = call == input;
             bool unary = name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
                          name == "exit" || name == "_Exit";
@@ -301,8 +390,8 @@ class Search {
   }
 
 public:
-  Search(Function &fn, BasicBlock *h, bool failureSearch = false)
-      : entry(fn), header(h), failureSearch(failureSearch) {}
+  Search(Function &fn, BasicBlock *h, bool relational, bool failureSearch = false)
+      : entry(fn), header(h), relational(relational), failureSearch(failureSearch) {}
   std::optional<size_t> prove(Loop &loop) {
     if (failureSearch) {
       auto &m = *entry.getParent();
@@ -315,8 +404,15 @@ public:
         if (auto *c = dyn_cast<CallInst>(&i))
           if (auto *f = ir::calledFunction(*c);
               f && f->getName().starts_with("__VERIFIER_nondet_")) {
+            // Replacing a call by an input choice must not skip program code.
             if (input || !loop.contains(&bb) || !c->getType()->isIntegerTy() ||
-                c->arg_size() ||
+                c->arg_size() || !f->isDeclaration() ||
+                c->getCalledFunction() != f || !f->arg_empty() ||
+                c->getFunctionType() != f->getFunctionType() ||
+                c->getCallingConv() != CallingConv::C ||
+                f->getCallingConv() != CallingConv::C ||
+                c->doesNotReturn() || f->doesNotReturn() ||
+                c->hasOperandBundles() ||
                 f->getName().starts_with("__VERIFIER_nondet_uninitialised"))
               return std::nullopt;
             input = c;
@@ -337,13 +433,59 @@ public:
               if (c.getCaseValue()->getType() == input->getType())
                 literals.insert(c.getCaseValue());
         }
-    unsigned width = input->getType()->getIntegerBitWidth();
-    otherNonempty = width >= std::numeric_limits<size_t>::digits ||
-                    literals.size() < (size_t(1) << width);
-    alphabet.assign(literals.begin(), literals.end());
-    // The complement may be empty (e.g. a boolean input). Exploring it
-    // anyway is conservative: inability to eliminate it only declines proof.
-    alphabet.push_back(nullptr);
+    if (relational)
+      for (auto &fn : *entry.getParent())
+        for (auto &bb : fn)
+          for (auto &i : bb)
+            if (auto *cmp = dyn_cast<ICmpInst>(&i);
+                cmp && cmp->getOperand(0)->getType() == input->getType() &&
+                !cmp->isEquality()) {
+              bool sign = cmp->isSigned();
+              if (signedOrder && *signedOrder != sign)
+                return std::nullopt;
+              signedOrder = sign;
+            }
+    if (relational && !signedOrder)
+      return std::nullopt;
+    if (!signedOrder) {
+      unsigned width = input->getType()->getIntegerBitWidth();
+      otherNonempty = width >= std::numeric_limits<size_t>::digits ||
+                      literals.size() < (size_t(1) << width);
+      for (auto *c : literals)
+        alphabet.push_back({c, c});
+      // The complement may be empty (e.g. a boolean input). Exploring it
+      // anyway is conservative: inability to eliminate it only declines proof.
+      alphabet.push_back({nullptr, nullptr});
+    } else {
+      auto &m = *entry.getParent();
+      if (!m.getModuleInlineAsm().empty() ||
+          llvm::any_of(m.global_values(), ir::runsAtLoad))
+        return std::nullopt;
+      std::vector<ConstantInt *> sorted(literals.begin(), literals.end());
+      std::sort(sorted.begin(), sorted.end(), [&](ConstantInt *a, ConstantInt *b) {
+        return *signedOrder ? a->getValue().slt(b->getValue())
+                            : a->getValue().ult(b->getValue());
+      });
+      unsigned width = input->getType()->getIntegerBitWidth();
+      APInt low = *signedOrder ? APInt::getSignedMinValue(width) : APInt::getMinValue(width);
+      APInt high = *signedOrder ? APInt::getSignedMaxValue(width) : APInt::getMaxValue(width);
+      auto less = [&](const APInt &a, const APInt &b) {
+        return *signedOrder ? a.slt(b) : a.ult(b);
+      };
+      bool remaining = true;
+      for (auto *c : sorted) {
+        if (less(low, c->getValue()))
+          alphabet.push_back({nullptr, ConstantInt::get(c->getContext(), low)});
+        alphabet.push_back({c, c});
+        if (c->getValue() == high) {
+          remaining = false;
+          break;
+        }
+        low = c->getValue() + 1;
+      }
+      if (remaining)
+        alphabet.push_back({nullptr, ConstantInt::get(input->getContext(), low)});
+    }
     for (auto &g : entry.getParent()->globals()) {
       if (auto *c = dyn_cast_or_null<ConstantInt>(
               g.hasInitializer() ? g.getInitializer() : nullptr)) {
@@ -355,6 +497,7 @@ public:
     }
     for (auto &p : header->phis())
       phis.push_back(&p);
+    scalarArithmetic = finiteArithmetic();
     Values initial;
     auto stem = run(entry, initial, &entry.getEntryBlock(), nullptr);
     if (stem.end != End::Header)
@@ -370,10 +513,11 @@ public:
       State state = pending[n];
       if (failureSearch)
         depth = depths[n];
-      for (auto *letter : alphabet) {
-        if (failureSearch && !letter && !otherNonempty)
+      for (auto letter : alphabet) {
+        if (failureSearch && !letter.value && !otherNonempty)
           continue;
-        choice = letter;
+        choice = letter.value;
+        representative = letter.representative;
         reads = 0;
         Values values;
         size_t k = 0;
@@ -401,20 +545,28 @@ std::optional<size_t> explicitStates(Function &entry,
                                      std::optional<unsigned> *failureBound) {
   if (failureBound)
     failureBound->reset();
+  Module &module = *entry.getParent();
+  // The interpreter starts at entry and cannot execute module startup/exit
+  // hooks, resolvers or callbacks registered by module-level assembly.
+  if (!module.getModuleInlineAsm().empty() ||
+      any_of(module.global_values(), [](GlobalValue &g) { return ir::runsAtLoad(g); }))
+    return std::nullopt;
   DominatorTree dt(entry);
   LoopInfo loops(dt);
   if (std::distance(loops.begin(), loops.end()) != 1 ||
       !(*loops.begin())->getSubLoops().empty() || !entry.arg_empty())
     return std::nullopt;
   auto *loop = *loops.begin();
-  try {
-    if (auto states = Search(entry, loop->getHeader()).prove(*loop))
-      return states;
-  } catch (const NotConcrete &) {
+  for (bool relational : {false, true}) {
+    try {
+      if (auto result = Search(entry, loop->getHeader(), relational).prove(*loop))
+        return result;
+    } catch (const NotConcrete &) {
+    }
   }
   if (failureBound) {
     try {
-      Search(entry, loop->getHeader(), true).prove(*loop);
+      Search(entry, loop->getHeader(), false, true).prove(*loop);
     } catch (const FailureBound &failure) {
       *failureBound = failure.bound;
     } catch (const NotConcrete &) {

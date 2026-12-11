@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace vereda::walker {
@@ -35,7 +36,7 @@ enum class Property {
   Termination,
 };
 
-// The inductive step's loop-header candidates (analysis/candidates.h). The
+// The base walk's or inductive step's loop-header candidates (analysis/candidates.h). The
 // walk records in checks, by position in list, the index of each one's
 // check; SIZE_MAX for one it did not check. Evidence distinguishes the entry
 // obligation from the step obligation when exporting proved candidates.
@@ -88,7 +89,9 @@ struct Options {
   bool uninitCheck = false;   // check reads of uninitialised local/heap memory
   // Maximum SCEV constant max backedge-taken count for which a non-summarised
   // loop unrolls to completion in one walk (and skips per-iteration solver
-  // feasibility queries), 0 when explicit --unwind N is active.
+  // feasibility queries), 0 when explicit --unwind N is active. Under
+  // incremental BMC, also how many iterations past the bound the loops whose
+  // exit tests fold get in all, over the walk.
   unsigned maxBoundedUnroll = 0;
   // --unwindsetname: the bound of some loops, by function and loop number,
   // in place of unwind.
@@ -109,10 +112,13 @@ struct Options {
   std::vector<const llvm::BasicBlock *> candidateInner;
   // Check indices and headers of inner unwinding obligations in this walk.
   std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
-  // The step's header candidates, or none.
+  // Header candidates: checked without assumptions at every base visit,
+  // or checked/assumed by the inductive step. None outside k-induction.
   Candidates *candidates = nullptr;
   // Header entry guards from the reachable base walk, for witness provenance.
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;
+  // Reached loop cuts with no remaining body arrival. Retained with the base prefix.
+  std::set<const llvm::BasicBlock *> *finishedLoops = nullptr;
 };
 
 // Headers of reachable outer loops, in a stable order. The induction walk audits shape

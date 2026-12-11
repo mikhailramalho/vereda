@@ -6,12 +6,17 @@
 // EXPECT-NOT: Checking bound k = 8$
 // EXPECT: ^VERIFICATION FAILED$
 extern int __VERIFIER_nondet_int(void);
+extern void __VERIFIER_assume(int);
 extern void __VERIFIER_assert(int);
 int main(void) {
   int s = 0;
-  for (int i = 0; i < 1000000; i++) {
+  // A nondet n keeps the loop's exit test from folding (#1325); assuming
+  // n >= 1000000 after the loop keeps its trip count.
+  int n = __VERIFIER_nondet_int();
+  for (int i = 0; i < 1000000 && i < n; i++) {
     s += __VERIFIER_nondet_int() & 1;
     __VERIFIER_assert(s < 3);
   }
+  __VERIFIER_assume(n >= 1000000);
   return 0;
 }
