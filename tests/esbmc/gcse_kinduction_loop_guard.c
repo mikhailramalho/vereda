@@ -67,6 +67,6 @@ ELSE:
     return 0;
 }
 // Imported from ESBMC regression/esbmc/gcse_kinduction_loop_guard
-// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --k-induction --max-inductive-step 3 --max-k-step 6
+// RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --k-induction --max-inductive-step 3 --max-k-step 6 --property unreach-call
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION FAILED

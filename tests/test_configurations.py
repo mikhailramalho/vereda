@@ -208,8 +208,15 @@ class Configurations(unittest.TestCase):
         write(self.stats, "suite/new")
         write(base, "suite/slower")
         write(self.stats, "suite/slower", wall=4)
+        # Much slower but under MIN_SECONDS (#1360's 0.12 s to 1.83 s), and
+        # a short test's noise.
+        write(base, "suite/short_slower", wall=0.12)
+        write(self.stats, "suite/short_slower", wall=1.83)
+        write(base, "suite/short_noise", wall=0.1)
+        write(self.stats, "suite/short_noise", wall=0.4)
         self.assertEqual(set(bench.candidates(base, self.stats)),
-                         {"suite/new", "suite/unchanged@run2", "suite/slower"})
+                         {"suite/new", "suite/unchanged@run2", "suite/slower",
+                          "suite/short_slower"})
 
     def benchmark(self, name):
         base = self.root / "base"
