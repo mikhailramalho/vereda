@@ -1,5 +1,6 @@
 #include "analysis/intervals.h"
 #include "ir/callee.h"
+#include "util/persistent_array.h"
 #include <climits>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
@@ -11,6 +12,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PatternMatch.h>
 #include <memory>
+#include <optional>
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -18,9 +20,22 @@ using namespace llvm::PatternMatch;
 namespace vereda::analysis {
 namespace {
 
-// Ranges a block's path conditions narrowed, valid where the block starts
-// or ends. A value without an entry has the range it was defined with.
-using Env = DenseMap<const Value *, ConstantRange>;
+// Persistent map over tracked scalar globals (indexed by Program::globals).
+// States share unchanged subtrees across blocks, so copies are O(1) and joins,
+// widenings, narrowings and equality checks touch only changed globals.
+using GlobalMap = util::PersistentArray<ConstantRange>;
+
+// Ranges valid where a block starts or ends: tracked scalar globals in a
+// persistent tree, plus local values narrowed by path conditions (and, in a
+// function's return state, the function key for an integer return value).
+// A local value without an entry has the range it was defined with.
+struct Env {
+  GlobalMap globals;
+  DenseMap<const Value *, ConstantRange> locals;
+
+  Env() = default;
+  bool operator==(const Env &o) const { return globals == o.globals && locals == o.locals; }
+};
 
 // Values the function compares with, and their neighbours, by the call
 // inlined code came from (null for the function's own) and width, in signed
@@ -115,6 +130,7 @@ public:
       }
       if (!scalar)
         continue;
+      globalIndex[&g] = globals.size();
       globals.push_back(&g);
       // The constants the program compares the cell with, and their
       // neighbours: the function that loops over a cell, or passes it on,
@@ -127,6 +143,19 @@ public:
               ts.push_back(t);
       sortUnique(ts);
     }
+    fullGlobals = GlobalMap::build(globals.size(), [&](uint32_t i) {
+      return ConstantRange::getFull(globals[i]->getValueType()->getIntegerBitWidth());
+    });
+  }
+
+  std::optional<uint32_t> indexOf(const Value *v) const {
+    auto *g = dyn_cast<GlobalVariable>(v);
+    if (!g)
+      return std::nullopt;
+    auto it = globalIndex.find(g);
+    if (it == globalIndex.end())
+      return std::nullopt;
+    return it->second;
   }
 
   ArrayRef<APInt> cell(const Value *v) const {
@@ -140,6 +169,8 @@ public:
   bool recursive = false;
   bool changed = false;
   SmallVector<const GlobalVariable *, 4> globals;
+  DenseMap<const GlobalVariable *, uint32_t> globalIndex;
+  GlobalMap fullGlobals;
   DenseMap<const Value *, std::vector<APInt>> cells;
   DenseMap<const Function *, std::unique_ptr<FunctionState>> functions;
 };
@@ -192,10 +223,10 @@ public:
       if (!headers.contains(b))
         continue;
       if (auto state = in.find(b); state != in.end())
-        for (const GlobalVariable *g : globals)
-          if (auto it = state->second.find(g); it != state->second.end() &&
-              !it->second.isFullSet() && !it->second.isEmptySet())
-            out.push_back({b, {{g, APInt(it->second.getBitWidth(), 1)}}, {it->second}});
+        state->second.globals.forEach([&](uint32_t i, const ConstantRange &r) {
+          if (!r.isFullSet() && !r.isEmptySet())
+            out.push_back({b, {{globals[i], APInt(r.getBitWidth(), 1)}}, {r}});
+        });
       for (const PHINode &phi : b->phis())
         if (auto it = values.find(&phi); it != values.end() && !it->second.isFullSet() &&
                                          !it->second.isEmptySet())
@@ -215,17 +246,24 @@ public:
   Env returns() const {
     Env joined;
     bool first = true;
+    const Function *fn = entry->getParent();
     for (const BasicBlock *b : order)
       if (auto *ret = dyn_cast<ReturnInst>(b->getTerminator()))
         if (auto it = out.find(b); it != out.end()) {
-          Env state;
-          for (const GlobalVariable *g : globals)
-            state.insert_or_assign(g, get(it->second, g));
-          if (const Value *v = ret->getReturnValue(); v && v->getType()->isIntegerTy())
-            state.insert_or_assign(entry->getParent(), get(it->second, v));
-          for (auto &[v, r] : state) {
-            auto old = joined.find(v);
-            joined.insert_or_assign(v, first ? r : old->second.unionWith(r));
+          if (first) {
+            joined.globals = it->second.globals;
+          } else {
+            joined.globals = GlobalMap::combine(
+                joined.globals, it->second.globals,
+                [](uint32_t, const ConstantRange &a, const ConstantRange &b) {
+                  return a.unionWith(b);
+                });
+          }
+          if (const Value *v = ret->getReturnValue(); v && v->getType()->isIntegerTy()) {
+            ConstantRange r = get(it->second, v);
+            auto old = joined.locals.find(fn);
+            joined.locals.insert_or_assign(
+                fn, first || old == joined.locals.end() ? r : old->second.unionWith(r));
           }
           first = false;
         }
@@ -279,15 +317,15 @@ private:
   // exit test it narrowed to its end, and each block copies them all.
   void prune(Env &e, const BasicBlock *b) {
     unsigned at = rank.lookup(b);
-    e.remove_if([&](const auto &item) {
-      return !isa<GlobalVariable>(item.first) && readRank(item.first) > at;
-    });
+    e.locals.remove_if([&](const auto &item) { return readRank(item.first) > at; });
   }
 
   ConstantRange get(const Env &e, const Value *v) const {
     if (auto *c = dyn_cast<ConstantInt>(v))
       return ConstantRange(c->getValue());
-    if (auto it = e.find(v); it != e.end())
+    if (auto idx = program.indexOf(v))
+      return e.globals.get(*idx);
+    if (auto it = e.locals.find(v); it != e.locals.end())
       return it->second;
     if (auto it = values.find(v); it != values.end())
       return it->second;
@@ -306,7 +344,7 @@ private:
     if (const APInt *known = c.getSingleElement())
       return known->isOne() == holds;
     if (tracked(cond))
-      e.insert_or_assign(cond, ConstantRange(APInt(1, holds)));
+      e.locals.insert_or_assign(cond, ConstantRange(APInt(1, holds)));
     const Value *x, *y;
     if (match(cond, m_Not(m_Value(x))))
       return assume(e, x, !holds);
@@ -325,9 +363,9 @@ private:
     if (na.isEmptySet() || nb.isEmptySet())
       return false;
     if (tracked(a))
-      e.insert_or_assign(a, na);
+      e.locals.insert_or_assign(a, na);
     if (tracked(b))
-      e.insert_or_assign(b, nb);
+      e.locals.insert_or_assign(b, nb);
     return true;
   }
 
@@ -351,18 +389,17 @@ private:
       if (r.isEmptySet())
         return false;
       if (tracked(v))
-        e.insert_or_assign(v, r);
+        e.locals.insert_or_assign(v, r);
     }
     // A branch's constraint on a load also constrains its cell if nothing
     // could have written memory since that load. Later blocks then reload
     // the narrowed range, as a counter's increment does after its exit test.
     for (const Instruction &i : *p)
       if (auto *load = dyn_cast<LoadInst>(&i))
-        if (auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
-            g && is_contained(globals, g) &&
-            none_of(make_range(std::next(load->getIterator()), p->end()),
-                    [](const Instruction &after) { return after.mayWriteToMemory(); }))
-          e.insert_or_assign(g, get(e, g).intersectWith(get(e, load)));
+        if (auto idx = program.indexOf(load->getPointerOperand());
+            idx && none_of(make_range(std::next(load->getIterator()), p->end()),
+                           [](const Instruction &after) { return after.mayWriteToMemory(); }))
+          e.globals.set(*idx, e.globals.get(*idx).intersectWith(get(e, load)));
     return true;
   }
 
@@ -370,9 +407,8 @@ private:
     unsigned w = i.getType()->getIntegerBitWidth();
     auto integer = [](const Value *v) { return v->getType()->isIntegerTy(); };
     if (auto *load = dyn_cast<LoadInst>(&i))
-      if (auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
-          g && is_contained(globals, g))
-        return get(e, g);
+      if (auto idx = program.indexOf(load->getPointerOperand()))
+        return e.globals.get(*idx);
     if (auto *bo = dyn_cast<BinaryOperator>(&i))
       return get(e, bo->getOperand(0)).binaryOp(bo->getOpcode(), get(e, bo->getOperand(1)));
     if (auto *c = dyn_cast<CastInst>(&i); c && integer(c->getOperand(0)))
@@ -446,27 +482,41 @@ private:
       }
       // Keep what every edge narrowed, joined.
       Env e = b == entry ? initial : Env{};
-      if (!edges.empty())
-        for (auto &[v, r] : edges[0].second) {
+      if (!edges.empty()) {
+        e.globals = edges[0].second.globals;
+        for (auto &[p, pe] : drop_begin(edges))
+          e.globals = GlobalMap::combine(
+              e.globals, pe.globals,
+              [](uint32_t, const ConstantRange &a, const ConstantRange &b) {
+                return a.unionWith(b);
+              });
+        for (auto &[v, r] : edges[0].second.locals) {
           ConstantRange joined = r;
           for (auto &[p, pe] : drop_begin(edges)) {
-            auto other = pe.find(v);
-            if (other == pe.end()) {
+            auto other = pe.locals.find(v);
+            if (other == pe.locals.end()) {
               joined = ConstantRange::getFull(r.getBitWidth());
               break;
             }
             joined = joined.unionWith(other->second);
           }
-          if (!joined.isFullSet() || isa<GlobalVariable>(v))
-            e.insert_or_assign(v, joined);
+          if (!joined.isFullSet())
+            e.locals.insert_or_assign(v, joined);
         }
+      }
       for (const PHINode &phi : b->phis())
-        e.erase(&phi);
+        e.locals.erase(&phi);
       if (header)
-        if (auto old = in.find(b); old != in.end())
-          for (auto &[v, r] : e)
-            if (auto was = old->second.find(v); was != old->second.end())
+        if (auto old = in.find(b); old != in.end()) {
+          e.globals = GlobalMap::combine(
+              old->second.globals, e.globals,
+              [&](uint32_t i, const ConstantRange &was, const ConstantRange &now) {
+                return update(globals[i], &was, now, b, ascending);
+              });
+          for (auto &[v, r] : e.locals)
+            if (auto was = old->second.locals.find(v); was != old->second.locals.end())
               r = update(v, &was->second, r, b, ascending);
+        }
       if (header)
         in.insert_or_assign(b, e);
       for (const PHINode &phi : b->phis()) {
@@ -482,24 +532,23 @@ private:
       bool reached = true;
       for (const Instruction &i : make_range(b->getFirstNonPHIIt(), b->end())) {
         if (auto *store = dyn_cast<StoreInst>(&i))
-          if (auto *g = dyn_cast<GlobalVariable>(store->getPointerOperand());
-              g && is_contained(globals, g))
-            e.insert_or_assign(g, get(e, store->getValueOperand()));
+          if (auto idx = program.indexOf(store->getPointerOperand()))
+            e.globals.set(*idx, get(e, store->getValueOperand()));
         bool followed = false;
         if (auto *call = dyn_cast<CallBase>(&i)) {
           // This activation computes a fresh result, even if an earlier
           // iteration narrowed the same call instruction on a branch.
-          e.erase(&i);
+          e.locals.erase(&i);
           const Function *callee = ir::calledFunction(*call);
           if (callee && !callee->isDeclaration()) {
             Env seed;
-            for (const GlobalVariable *g : globals)
-              seed.insert_or_assign(g, get(e, g));
+            seed.globals = e.globals;
             for (const Argument &arg : callee->args())
               if (arg.getType()->isIntegerTy()) {
                 const Value *actual = ir::calledArgument(*call, arg);
-                seed.insert_or_assign(&arg, actual ? get(e, actual)
-                    : ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
+                seed.locals.insert_or_assign(
+                    &arg, actual ? get(e, actual)
+                                 : ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
               }
             const FunctionState &summary = program.analyse(*callee, std::move(seed));
             if (!summary.returns) {
@@ -507,15 +556,11 @@ private:
               break;
             }
             const Env &returned = summary.returned;
-            for (const GlobalVariable *g : globals) {
-              auto r = returned.find(g);
-              e.insert_or_assign(g, r == returned.end()
-                  ? ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()) : r->second);
-            }
+            e.globals = returned.globals;
             if (i.getType()->isIntegerTy()) {
               auto r = i.getType() == callee->getReturnType()
-                  ? returned.find(callee) : returned.end();
-              changed |= set(&i, r == returned.end()
+                  ? returned.locals.find(callee) : returned.locals.end();
+              changed |= set(&i, r == returned.locals.end()
                   ? ConstantRange::getFull(i.getType()->getIntegerBitWidth()) : r->second);
             }
             followed = true;
@@ -525,13 +570,12 @@ private:
                  callee->getName() == "__VERIFIER_assume" ||
                  callee->getName() == "__VERIFIER_assert");
             if (!builtin && call->mayWriteToMemory() && !call->onlyAccessesArgMemory())
-              for (const GlobalVariable *g : globals)
-                e.insert_or_assign(g, ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()));
+              e.globals = program.fullGlobals;
           }
         }
         // A new load must not reuse a previous iteration's path constraint.
         if (isa<LoadInst>(i))
-          e.erase(&i);
+          e.locals.erase(&i);
         if (i.getType()->isIntegerTy() && !followed)
           changed |= set(&i, transfer(e, i));
         // Past an assume or an assert, its condition holds.
@@ -550,7 +594,7 @@ private:
                                         .intersectWith(get(e, c));
             reached = !nonzero.isEmptySet();
             if (reached && tracked(c))
-              e.insert_or_assign(c, nonzero);
+              e.locals.insert_or_assign(c, nonzero);
           }
           if (!reached)
             break;
@@ -575,20 +619,25 @@ private:
 };
 
 const FunctionState &Program::analyse(const Function &f, Env seed) {
-  for (const GlobalVariable *g : globals)
-    seed.try_emplace(g, ConstantRange::getFull(g->getValueType()->getIntegerBitWidth()));
+  if (seed.globals.size() != globals.size())
+    seed.globals = fullGlobals;
   for (const Argument &arg : f.args())
     if (arg.getType()->isIntegerTy())
-      seed.try_emplace(&arg, ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
+      seed.locals.try_emplace(&arg, ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
   auto &slot = functions[&f];
   if (!slot) {
     slot = std::make_unique<FunctionState>();
     slot->thresholds = thresholds(f);
   }
   FunctionState &state = *slot;
-  bool covered = state.initialized && all_of(seed, [&](const auto &item) {
-    return state.input.find(item.first)->second.contains(item.second);
-  });
+  bool covered = state.initialized &&
+                 state.input.globals.allOf(seed.globals,
+                     [](const ConstantRange &old, const ConstantRange &now) {
+                       return old.contains(now);
+                     }) &&
+                 all_of(seed.locals, [&](const auto &item) {
+                   return state.input.locals.find(item.first)->second.contains(item.second);
+                 });
   if (state.ready && covered)
     return state;
   if (!state.initialized) {
@@ -601,8 +650,19 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     bool widening = state.growths == 2;
     if (!widening)
       ++state.growths;
-    for (const auto &[v, r] : seed) {
-      auto old = state.input.find(v);
+    GlobalMap nextGlobals = GlobalMap::combine(
+        state.input.globals, seed.globals,
+        [&](uint32_t i, const ConstantRange &old, const ConstantRange &now) {
+          ConstantRange joined = old.unionWith(now);
+          return widening ? widen(old, joined, state.thresholds, nullptr, cell(globals[i]))
+                          : joined;
+        });
+    if (!(nextGlobals == state.input.globals)) {
+      state.input.globals = std::move(nextGlobals);
+      changed = true;
+    }
+    for (const auto &[v, r] : seed.locals) {
+      auto old = state.input.locals.find(v);
       ConstantRange joined = old->second.unionWith(r);
       ConstantRange next =
           widening ? widen(old->second, joined, state.thresholds, nullptr, cell(v)) : joined;
@@ -622,11 +682,18 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
   if (recursive) {
     // Summary ranges only ascend. Widening bounds recursive cycles even when
     // calls inside a loop repeatedly grow a callee's input or return values.
-    for (auto &[v, r] : returned)
-      if (auto old = state.returned.find(v); old != state.returned.end())
-        r = widen(old->second, old->second.unionWith(r), state.thresholds, nullptr, cell(v));
-    if (!run.canReturn())
+    if (!run.canReturn()) {
       returned = state.returned;
+    } else if (state.returns) {
+      returned.globals = GlobalMap::combine(
+          state.returned.globals, returned.globals,
+          [&](uint32_t i, const ConstantRange &old, const ConstantRange &now) {
+            return widen(old, old.unionWith(now), state.thresholds, nullptr, cell(globals[i]));
+          });
+      for (auto &[v, r] : returned.locals)
+        if (auto old = state.returned.locals.find(v); old != state.returned.locals.end())
+          r = widen(old->second, old->second.unionWith(r), state.thresholds, nullptr, cell(v));
+    }
   }
   changed |= state.returned != returned || (!state.returns && run.canReturn());
   state.returned = std::move(returned);
@@ -643,10 +710,11 @@ std::vector<Candidate> intervalCandidates(const Function &f) {
     return {};
   Program program(*f.getParent());
   Env seed;
-  for (const GlobalVariable *g : program.globals)
-    if (g->hasInitializer())
-      if (auto *c = dyn_cast<ConstantInt>(g->getInitializer()))
-        seed.try_emplace(g, ConstantRange(c->getValue()));
+  seed.globals = program.fullGlobals;
+  for (uint32_t i = 0; i < program.globals.size(); ++i)
+    if (program.globals[i]->hasInitializer())
+      if (auto *c = dyn_cast<ConstantInt>(program.globals[i]->getInitializer()))
+        seed.globals.set(i, ConstantRange(c->getValue()));
   program.analyse(f, seed);
   // Revisit callers after recursive summaries grow. Each round keeps joined
   // inputs and widened returns, starting unseen recursive returns at bottom.
