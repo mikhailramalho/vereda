@@ -50,8 +50,7 @@ bug remains FAILED and now has an available step. Integer-global escape,
 recovered-pointer escape and unbounded offsets remain UNKNOWN with the allocation
 refusal. All five compile and run with native ASan/UBSan (64-bit): the unsafe
 case reaches reach_error on iteration 6 and the safe cases exit normally.
-Leak detection is disabled because LeakSanitizer cannot inspect sandboxed
-processes; address and undefined-behavior checks remain enabled.
+The native runs use ASan and UBSan without leak detection.
 
 The requested CTest halves pass: 0 failures out of 2,086 tests (143.63 seconds,
 3 skipped) and 2,085 tests (171.08 seconds, 2 skipped). The targeted extended-write
