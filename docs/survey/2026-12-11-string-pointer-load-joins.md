@@ -172,3 +172,20 @@ The imported test's event-buffer havoc limitation and its FAILED verdict are
 unchanged.
 
 Follow-up issues: none new.
+
+Follow-up: `github_223` exposes repeated distribution through loaded list
+links: per-load memoization still visits 648 source DAG nodes at bound 2
+and 10,473 at bound 3 (largest load 9,825), mostly symbolic leaves. Its
+formulas grow from 433,725 to 2,161,098 bytes, then the diagnostic walk hits
+its 120-second limit at bound 4. Distribution now requires every leaf's
+object identity to be constant; symbolic offsets remain eligible. Other
+loads retain the byte join, with all string checks unchanged. Through bounds
+1–8 the fixed formulas grow from 12,870 to 807,304 bytes, versus main's
+12,870 to 806,623; all eight `26_exStbKey` formulas remain byte-identical to
+the previous fix. Both tests retain main's FAILED verdict. Main/fix wall
+seconds and peak MB are 196.92/155.38 and 704/795 for `github_223`, and
+70.68/64.77 and 738/764 for `26_exStbKey`. This repairs the explosive growth
+and retains the key-table gain, but leaves a measured memory trade-off
+(about 13% on `github_223`), rather than identical memory use; no further
+representation change is attempted here. These single-run times are guides.
+All eleven PR string configurations keep their verdicts.

@@ -45,6 +45,44 @@ int main() {
       // Representation changes in one arm must preserve later reads too.
       assert(mem.load(st, slots, ptr) == expected);
     }
+  // A symbolic object must keep the byte join, even beside a concrete slot.
+  // Repeated loads through decoded list links otherwise distribute those
+  // links' choices again at each iteration (github_223).
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    Term a = mem.allocate(t.bv(2 * bits / 8, bits), bits / 8, t.boolean(true));
+    Term b = mem.advance(a, t.bv(bits / 8, bits));
+    mem.store(st, a, a, ptr);
+    mem.store(st, b, b, ptr);
+    Term off = t.symbol("slot_offset", (*solver)->mkBVSort(bits));
+    Term g = t.symbol("pick_slot", (*solver)->mkBoolSort());
+    // A symbolic offset in a fixed object still distributes, including
+    // when the first load has materialized that object's backing arrays.
+    Term indexed = mem.advance(a, off);
+    auto indexedState = st;
+    Term indexedLoad = mem.load(st, t.ite(g, indexed, b), ptr);
+    assert(indexedLoad == t.ite(g, mem.load(indexedState, indexed, ptr),
+                               mem.load(indexedState, b, ptr)));
+    Term obj = t.symbol("slot_object", (*solver)->mkBVSort(32));
+    Term symbolic = mem.ptr(obj, off);
+    Term slots = t.ite(g, symbolic, b);
+    auto saved = st;
+    Term loaded = mem.load(st, slots, ptr);
+    Term distributed = t.ite(g, mem.load(saved, symbolic, ptr), mem.load(saved, b, ptr));
+    assert(loaded != distributed);
+    Term valid = t.land(t.eq(obj, mem.object(a)),
+                        t.lor(t.eq(off, t.bv(0, bits)), t.eq(off, t.bv(bits / 8, bits))));
+    Term expected = t.ite(t.land(g, t.eq(off, t.bv(0, bits))), a, b);
+    assert((*solver)->checkSatAssuming({t.solverTerm(valid), t.solverTerm(
+               t.lnot(t.eq(loaded, expected)))}) == camada::CheckResult::UNSAT);
+  }
   // Bounded tables retain each entry's pointer instead of reading symbolic
   // address bytes and subtracting a symbolic object's base (#1220).
   for (unsigned bits : {32u, 64u})

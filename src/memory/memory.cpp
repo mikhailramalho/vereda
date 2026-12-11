@@ -2682,30 +2682,48 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
 
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
-  // Load pointer choices before joining their address bytes. In particular,
-  // a choice of known slots must keep the stored pointers' object/offset
-  // pairs instead of flushing the slots and decoding a symbolic address.
-  // Loading only changes the memory representation, so every arm can use
-  // the same state. A worklist preserves sharing and handles deep joins.
+  // Distribute only choices of slots in fixed objects. Other leaves can be
+  // pointers reconstructed from a previous load: distributing those again
+  // expands the address-decoding choices on every traversal of a list.
+  // Preflight the shared DAG before loading anything, leaving such loads
+  // to the byte-array join below. Fixed-object slots retain stored provenance
+  // even after their known bytes have been flushed.
   Term c, x, y;
   if (ty->isPointerTy() && t.choice(p, c, x, y)) {
-    DenseMap<const void *, Term> memo;
-    SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
-    while (!work.empty()) {
-      auto [at, ready] = work.pop_back_val();
-      if (memo.contains(at.id()))
+    SmallPtrSet<const void *, 32> seen;
+    SmallVector<Term, 16> pending{p};
+    bool concrete = true;
+    while (!pending.empty()) {
+      Term at = pending.pop_back_val();
+      if (!seen.insert(at.id()).second)
         continue;
-      if (!t.choice(at, c, x, y)) {
-        memo[at.id()] = load(st, at, ty);
-      } else if (!ready) {
-        work.push_back({at, true});
-        work.push_back({y, false});
-        work.push_back({x, false});
-      } else {
-        memo[at.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+      if (t.choice(at, c, x, y)) {
+        pending.push_back(x);
+        pending.push_back(y);
+      } else if (!t.constant(object(at))) {
+        concrete = false;
+        break;
       }
     }
-    return memo.lookup(p.id());
+    if (concrete) {
+      DenseMap<const void *, Term> memo;
+      SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
+      while (!work.empty()) {
+        auto [at, ready] = work.pop_back_val();
+        if (memo.contains(at.id()))
+          continue;
+        if (!t.choice(at, c, x, y)) {
+          memo[at.id()] = load(st, at, ty);
+        } else if (!ready) {
+          work.push_back({at, true});
+          work.push_back({y, false});
+          work.push_back({x, false});
+        } else {
+          memo[at.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+        }
+      }
+      return memo.lookup(p.id());
+    }
   }
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
     Term v = load(st, p, IntegerType::get(ty->getContext(), storeBits(dl, ty)));
