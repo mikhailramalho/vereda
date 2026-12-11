@@ -1,9 +1,7 @@
 # Exact lifetime bounds for fresh objects (#1222)
 
-Baseline: origin/main worktree HEAD `4efb5fc4bc727758a0f6e8c73dcf082d9fa4fcba`.
-Built with LLVM 23, the shared dependency cache, and the requested CMake flags.
-All commands and children ran on CPUs 20–39. Measurements below are loaded-box
-observations, not performance thresholds.
+Baseline: main at 4efb5fc4. Times below are guides from a loaded machine,
+not thresholds.
 
 ## Representation and correctness
 
@@ -19,7 +17,12 @@ entry. Initially all entries are false. A store can change only its pointer's
 candidate IDs; raising the bound to include those IDs preserves the invariant.
 An array ITE can only inherit a changed entry from either input, so maximum
 preserves it at joins. Object IDs grow with allocation. In particular, a fresh
-allocation exceeds every candidate of every earlier free. This uses the existing
+allocation exceeds every object an earlier free may have hit. The bound counts
+only object ids: a pointer loaded at a symbolic offset also lists the integer
+provenance marker (-1) among its candidates, which no object has and which
+`freed` and `expired` skip, so it does not raise the bound; it did in the first
+version of this change, turning the fold off after any free of a loaded
+pointer, such as a list node. This uses the existing
 candidate/provenance invariant, including its conservative exposed-object fallback
 for unexplained reads and budget exhaustion; it introduces no new alias heuristic.
 

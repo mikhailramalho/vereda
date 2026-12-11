@@ -1333,8 +1333,11 @@ Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
 }
 
 void Memory::setLive(State &st, Term p, bool live) {
+  // Ids past the last object are provenance markers (an integer's -1), not
+  // objects; freed() and expired() skip them, so they must not raise the bound.
   for (uint64_t id : candidates(p))
-    st.deadThrough = std::max(st.deadThrough, id);
+    if (id < objects.size())
+      st.deadThrough = std::max(st.deadThrough, id);
   st.dead = t.store(st.dead, object(p), t.boolean(!live));
 }
 

@@ -55,5 +55,21 @@ int main() {
     mem.setLive(joined, local, true);
     assert(t.isFalse(mem.expired(joined, local, locals)));
     assert(t.isFalse(mem.freed(joined, heap())));
+    // A pointer loaded at a symbolic index also lists the integer provenance
+    // marker among its candidates; freeing it (a list node) must not raise the
+    // bound past the objects it may be.
+    auto table = mem.allocate(t.bv(8 * 8, bits), 8, t.boolean(true), true,
+                              memory::Memory::Kind::Heap);
+    auto i = t.symbol("store-index", (*solver)->mkBVSort(bits));
+    auto j = t.symbol("load-index", (*solver)->mkBVSort(bits));
+    auto slot = [&](encode::Term k) {
+      return mem.ptr(mem.object(table), t.mul(k, t.bv(bits / 8, bits)));
+    };
+    auto *pointer = llvm::PointerType::get(context, 0);
+    auto listed = mem.allocate(t.bv(4, bits), 4, t.boolean(true), true,
+                               memory::Memory::Kind::Heap);
+    mem.store(joined, slot(i), listed, pointer);
+    mem.free(joined, mem.load(joined, slot(j), pointer));
+    assert(t.isFalse(mem.freed(joined, heap())));
   }
 }
