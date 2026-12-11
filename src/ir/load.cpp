@@ -11,9 +11,11 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/CycleAnalysis.h>
+#include <llvm/Analysis/InstSimplifyFolder.h>
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -46,6 +48,7 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Scalar/TailRecursionElimination.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
@@ -97,6 +100,143 @@ static void checkDivisors(Module &m, const SmallPtrSetImpl<Function *> *only = n
       b.CreateCall(check, {ok});
     }
   }
+}
+
+// C17 6.5.6p8 leaves pointer arithmetic that goes outside the array undefined,
+// which clang states with a getelementptr's nusw (inbounds implies it) and nuw
+// flags: an index times its element size, and the sum of those offsets, do
+// not wrap the index type in the signed or the unsigned sense (LangRef,
+// getelementptr). An offset that wraps can land back inside the object, where
+// no bounds check sees it, and once stripUBAssumptions has dropped the flags
+// the passes fold the wrap away. So before that, each flagged getelementptr
+// whose offset may wrap gets a __vereda_check_memory_extent(fits, 2). The
+// sum of the offset and the base pointer's own is not checked.
+static void checkIndexWraps(Module &m) {
+  const DataLayout &dl = m.getDataLayout();
+  LLVMContext &ctx = m.getContext();
+  auto *i32 = Type::getInt32Ty(ctx);
+  auto *check = cast<Function>(
+      m.getOrInsertFunction("__vereda_check_memory_extent", Type::getVoidTy(ctx), i32, i32)
+          .getCallee());
+  check->setDoesNotThrow(); // as the dereference check
+  check->setOnlyAccessesInaccessibleMemory();
+  SmallVector<GetElementPtrInst *, 16> geps;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f))
+      if (auto *g = dyn_cast<GetElementPtrInst>(&i);
+          g && !g->getType()->isVectorTy() &&
+          (g->hasNoUnsignedSignedWrap() || g->hasNoUnsignedWrap()))
+        geps.push_back(g);
+  for (GetElementPtrInst *g : geps) {
+    bool nusw = g->hasNoUnsignedSignedWrap(), nuw = g->hasNoUnsignedWrap();
+    unsigned bits = dl.getIndexTypeSizeInBits(g->getType());
+    auto *index = IntegerType::get(ctx, bits);
+    IRBuilder<InstSimplifyFolder> b(ctx, InstSimplifyFolder(dl));
+    b.SetInsertPoint(g);
+    Value *fits = nullptr, *sum = nullptr;
+    auto require = [&](Value *holds) { fits = fits ? b.CreateAnd(fits, holds) : holds; };
+    auto add = [&](Value *offset) {
+      if (auto *c = dyn_cast<ConstantInt>(offset); c && c->isZero())
+        return;
+      if (sum) {
+        for (auto [flag, id] : {std::pair(nusw, Intrinsic::sadd_with_overflow),
+                                std::pair(nuw, Intrinsic::uadd_with_overflow)})
+          if (flag)
+            require(b.CreateNot(b.CreateExtractValue(b.CreateBinaryIntrinsic(id, sum, offset), 1)));
+        offset = b.CreateAdd(sum, offset);
+      }
+      sum = offset;
+    };
+    bool sized = true;
+    for (gep_type_iterator it = gep_type_begin(g), e = gep_type_end(g); it != e; ++it) {
+      Value *x = it.getOperand();
+      if (StructType *st = it.getStructTypeOrNull()) {
+        uint64_t field = cast<ConstantInt>(x)->getZExtValue();
+        add(ConstantInt::get(index, dl.getStructLayout(st)->getElementOffset(field)));
+        continue;
+      }
+      TypeSize stride = it.getSequentialElementStride(dl);
+      if (stride.isScalable()) {
+        sized = false;
+        break;
+      }
+      APInt scale(bits, stride.getFixedValue());
+      if (x->getType()->getIntegerBitWidth() > bits) { // the truncation keeps the value
+        Value *low = b.CreateTrunc(x, index);
+        if (nusw)
+          require(b.CreateICmpEQ(b.CreateSExt(low, x->getType()), x));
+        if (nuw)
+          require(b.CreateICmpEQ(b.CreateZExt(low, x->getType()), x));
+        x = low;
+      } else {
+        x = b.CreateSExt(x, index);
+      }
+      if (scale.ugt(1)) { // x * scale fits for x in a range
+        if (nusw) { // a bit wider: a scale of half the address space is no negative divisor
+          APInt wide = scale.zext(bits + 1);
+          for (auto [pred, limit] : {std::pair(ICmpInst::ICMP_SGE, APInt::getSignedMinValue(bits)),
+                                     std::pair(ICmpInst::ICMP_SLE, APInt::getSignedMaxValue(bits))})
+            require(b.CreateICmp(pred, x, b.getInt(limit.sext(bits + 1).sdiv(wide).trunc(bits))));
+        }
+        if (nuw)
+          require(b.CreateICmpULE(x, b.getInt(APInt::getMaxValue(bits).udiv(scale))));
+      }
+      add(b.CreateMul(x, b.getInt(scale)));
+    }
+    if (!sized || !fits)
+      continue;
+    if (auto *c = dyn_cast<ConstantInt>(fits); c && c->isOne())
+      continue;
+    b.CreateCall(check, {b.CreateZExt(fits, i32), b.getInt32(2)});
+  }
+  if (check->use_empty())
+    check->eraseFromParent();
+}
+
+// Drops the checks of checkIndexWraps that SCEV proves, once mem2reg has
+// made the indices values: a loop counter below a constant bound cannot
+// wrap. InstCombine shapes an address by how often its index is used, so a
+// check left on such an index would change the addresses the loop summaries
+// read.
+static void dropProvenIndexChecks(Module &m) {
+  Function *check = m.getFunction("__vereda_check_memory_extent");
+  if (!check)
+    return;
+  TargetLibraryInfoImpl tlii(m.getTargetTriple());
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    SmallVector<CallInst *, 8> calls;
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() == check)
+        calls.push_back(c);
+    if (calls.empty())
+      continue;
+    TargetLibraryInfo tli(tlii, &f);
+    AssumptionCache ac(f);
+    DominatorTree dt(f);
+    LoopInfo li(dt);
+    ScalarEvolution se(f, tli, ac, dt, li);
+    auto proven = [&](auto &&self, Value *v) -> bool {
+      Value *a, *b;
+      if (match(v, PatternMatch::m_ZExt(PatternMatch::m_Value(a))))
+        return self(self, a);
+      if (match(v, PatternMatch::m_And(PatternMatch::m_Value(a), PatternMatch::m_Value(b))))
+        return self(self, a) && self(self, b);
+      auto *cmp = dyn_cast<ICmpInst>(v);
+      return cmp && se.isKnownPredicate(cmp->getPredicate(), se.getSCEV(cmp->getOperand(0)),
+                                        se.getSCEV(cmp->getOperand(1)));
+    };
+    for (CallInst *c : calls) {
+      Value *fits = c->getArgOperand(0);
+      if (!proven(proven, fits))
+        continue;
+      c->eraseFromParent();
+      RecursivelyDeleteTriviallyDeadInstructions(fits);
+    }
+  }
+  if (check->use_empty())
+    check->eraseFromParent();
 }
 
 // C17 6.5.8p5 defines <, <=, > and >= on pointers only into one object, or
@@ -4011,6 +4151,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
+  if (derefCheck && compiledByClang(*module))
+    checkIndexWraps(*module);
   stripUBAssumptions(*module, /*input=*/true);
   dropSanitizerChecks(*module, uncheckedSanitizers);
   recordSanitizers(*module);
@@ -4041,6 +4183,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // as llvm.expect, which the walker does not know.
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
     return std::move(e);
+  dropProvenIndexChecks(*module);
   settleDerefChecks(*module);
   keepOverrunLocals(*module);
   if (derefCheck) {
@@ -4095,6 +4238,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   dropSafeChecks(*module, "__vereda_check_divisor");
   dropSafeChecks(*module, "__vereda_check_count_zero");
   dropSafeChecks(*module, "__vereda_check_float_cast_overflow");
+  dropSafeChecks(*module, "__vereda_check_memory_extent"); // checkIndexWraps'; the models' come later
   settleDerefChecks(*module);
   for (GlobalVariable *g : written)
     g->setConstant(true);
