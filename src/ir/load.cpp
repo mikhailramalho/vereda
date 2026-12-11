@@ -52,6 +52,8 @@
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Scalar/TailRecursionElimination.h>
+#include <llvm/Transforms/Scalar/CorrelatedValuePropagation.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
@@ -1414,11 +1416,67 @@ static Function *keepSanitizerContinuations(Module &m) {
 // it guards goes. A loop no bound unrolls is otherwise walked again and again
 // for a check that holds in every iteration for a reason within the iteration
 // (#1383). Run last, on registers (a promoted global counter is one only
-// then) and after the last stripUBAssumptions, so that the ranges rest on
+// then) and after stripping UB assumptions, so that the ranges rest on
 // values only; a range that may include undef is not used.
+//
+// LLVM's passes then settle what these ranges alone miss (#1410): CVP turns
+// a proved operation into arithmetic with a no-wrap flag, from which
+// InstCombine bounds a counter from below and folds the checks that depend
+// on it, including the range comparison it makes of a doubling. Do not run
+// SimplifyCFG: its UB-based pruning removes branches to bare unreachable
+// (a checked event here), and predecessors with null accesses or zero
+// divisors. InstCombine suffices to settle checks without that pruning.
+// The query loop still runs first: LVI
+// breaks a cycle where it first meets it, and CVP, asking at a loop header
+// before the checks inside, caches the header's counter as unbounded and
+// leaves a check this loop settles (bubblesort's j - 1).
 static void settleOverflowChecks(Module &m) {
+  // function-attrs ran before this step. Even an empty function can be a
+  // checked reach_error, or contain a checked unreachable. Its call is an
+  // observable event to the walker, regardless of LLVM's memory effects.
+  AttributeMask callAttrs;
+  callAttrs.addAttribute(Attribute::WillReturn);
+  // Removing willreturn suffices to prevent unused-call deletion. Keep
+  // memory effects: the walker uses them to bound bodyless calls' writes.
+  for (Function &f : m) {
+    if (!f.isIntrinsic())
+      f.removeFnAttrs(callAttrs);
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&i); c && !isa<IntrinsicInst>(c))
+        c->removeFnAttrs(callAttrs);
+  }
+  LoopAnalysisManager lam;
+  FunctionAnalysisManager fam;
+  CGSCCAnalysisManager cgam;
+  ModuleAnalysisManager mam;
+  PassBuilder pb;
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  FunctionPassManager passes;
+  passes.addPass(CorrelatedValuePropagationPass());
+  passes.addPass(InstCombinePass(InstCombineOptions().setVerifyFixpoint(false)));
+  // InstCombine may expose a new range predicate (e.g. a bounded abs).
+  // Let CVP consume it while the separate guard edges remain.
+  passes.addPass(CorrelatedValuePropagationPass());
+  passes.addPass(InstCombinePass(InstCombineOptions().setVerifyFixpoint(false)));
   for (Function &f : m) {
     if (f.isDeclaration())
+      continue;
+    // Keep this a settling step, not a new optimizer for functions without
+    // integer overflow checks (including InstCombine's comparison form).
+    if (none_of(instructions(f), [](const Instruction &i) {
+          if (isa<WithOverflowInst>(i))
+            return true;
+          auto *ii = dyn_cast<IntrinsicInst>(&i);
+          if (!ii || ii->getIntrinsicID() != Intrinsic::ubsantrap)
+            return false;
+          auto *code = dyn_cast<ConstantInt>(ii->getArgOperand(0));
+          return code && (code->equalsInt(0) || code->equalsInt(12) ||
+                          code->equalsInt(13) || code->equalsInt(21));
+        }))
       continue;
     // LazyValueInfo takes an llvm.assume as known; the walker does not. Its
     // range for a division, a shift or a count leaves out the results LLVM
@@ -1485,6 +1543,30 @@ static void settleOverflowChecks(Module &m) {
       ConstantFoldTerminator(br->getParent());
       if (pred_empty(trap))
         DeleteDeadBlock(trap);
+    }
+    // CVP can fold a pointer predicate exposed by model linking (e.g.
+    // wordplay's stream null check). Removing even a redundant guard changes
+    // the array formulas and can make solving much more expensive. Keep
+    // pointer predicates opaque during integer settling, as keepNullChoices
+    // does for library arguments in the earlier combining pass.
+    SmallVector<CallInst *, 8> pointers;
+    for (Instruction &i : make_early_inc_range(instructions(f)))
+      if (auto *cmp = dyn_cast<ICmpInst>(&i);
+          cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
+        auto *type = cast<PointerType>(cmp->getOperand(0)->getType());
+        auto keep = m.getOrInsertFunction(
+            ("__vereda_keep_settle_pointer." + Twine(type->getAddressSpace())).str(), type, type);
+        auto *call = IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)});
+        pointers.push_back(call);
+        cmp->setOperand(0, call);
+      }
+    passes.run(f, fam);
+    for (CallInst *call : pointers) {
+      Function *keep = call->getCalledFunction();
+      call->replaceAllUsesWith(call->getArgOperand(0));
+      call->eraseFromParent();
+      if (keep->use_empty())
+        keep->eraseFromParent();
     }
   }
 }
@@ -4599,8 +4681,22 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   stripUBAssumptions(*module);
   // Not under --multi-property, where a run goes on past a failed check and
   // the branch into its trap bounds nothing.
-  if (!multiProperty)
+  if (!multiProperty) {
     settleOverflowChecks(*module);
+    // InstCombine can remove dedicated exits and LCSSA
+    // phis. Arrivals save phi operands, not every register from a loop:
+    // restore exit snapshots before the walker can rebind those registers.
+    if (Error e = runPipeline(*module, "function(loop-simplify,lcssa)"))
+      return std::move(e);
+    // Newly proved no-wrap flags are useful within the settling passes,
+    // but must not become UB assumptions in SCEV's loop summaries. The
+    // walker also ignores llvm.assume; do not let analysis consume it.
+    stripUBAssumptions(*module);
+    for (Function &f : *module)
+      for (Instruction &i : make_early_inc_range(instructions(f)))
+        if (isa<AssumeInst>(i))
+          i.eraseFromParent();
+  }
   dropUnusedNondetLocals(nondetValues);
   return module;
 }
