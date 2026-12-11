@@ -4645,11 +4645,8 @@ private:
       const APInt *obj = t.constant(mem.object(q));
       const APInt *size = t.constant(mem.size(mem.object(q)));
       const APInt *off = t.constant(mem.offset(q));
-      std::vector<uint64_t> locals;
       if (!obj || obj->isZero() || !size || !off || off->uge(*size) ||
-          (*size - *off).ugt(memory::Memory::MaxBytes) ||
-          !t.isFalse(enc.assuming(mem.freed(st, q))) || !t.isFalse(enc.assuming(mem.garbage(q))) ||
-          !t.isFalse(enc.assuming(mem.expired(st, q, locals))))
+          (*size - *off).ugt(memory::Memory::MaxBytes) || !t.isFalse(dead(q, st)))
         return std::nullopt;
       Type *i8 = Type::getInt8Ty(a->getContext());
       for (uint64_t i = 0, e = (*size - *off).getZExtValue(); i < e; ++i)
@@ -4781,7 +4778,7 @@ private:
         const APInt *digits = precision ? t.constant(precision) : nullptr;
         if (f[i] == 's' && l.empty() && wide.empty() && (!precision || digits))
           stringRead(c, t.land(guard, reached), a, input,
-                     digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX);
+                     digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX, true);
         // Examined at the next %n, so none after the last.
         if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
           wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
@@ -5355,6 +5352,14 @@ private:
     if (!t.isFalse(null))
       assertion(inst, null, "dereference failure: NULL pointer", "", &nullCheck[0],
                 checks::Property::NullDereference);
+    readChecks(inst, guard, p, n, st);
+  }
+
+  // storeChecks' checks of a read of n bytes at p, but for null and writes.
+  void readChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
+                  const memory::State &st) {
+    if (!accessChecked())
+      return;
     Term freed = t.land(guard, mem.freed(st, p));
     if (!t.isFalse(freed))
       assertion(inst, freed, "dereference failure: invalidated dynamic object", "",
@@ -6163,7 +6168,8 @@ private:
   // The bytes of the string at p as terms, through the first known to be
   // zero (terminated), else the first limit ones, else all that are left of
   // its object (room). None unless p points into a known finite object with
-  // at most `most` bytes left and its validity and lifetime are settled.
+  // at most `most` bytes left. Whether the object is valid and live is the
+  // caller's to settle or check.
   struct StringBytes {
     SmallVector<Term, 32> bytes;
     uint64_t room;
@@ -6177,11 +6183,6 @@ private:
     const APInt *off = t.constant(mem.offset(p));
     if (!obj || obj->isZero() || !size || !off || off->uge(*size) || (*size - *off).ugt(most))
       return std::nullopt;
-    std::vector<uint64_t> locals;
-    if (!t.isFalse(enc.assuming(mem.freed(st, p))) ||
-        !t.isFalse(enc.assuming(mem.garbage(p))) ||
-        !t.isFalse(enc.assuming(mem.expired(st, p, locals))))
-      return std::nullopt;
     StringBytes s{{}, (*size - *off).getZExtValue()};
     Type *i8 = Type::getInt8Ty(ctx);
     for (uint64_t i = 0; i < std::min(s.room, limit) && !s.terminated; ++i) {
@@ -6191,16 +6192,27 @@ private:
     return s;
   }
 
+  // Where p's object is not valid and live: freed, read from bytes nothing
+  // wrote, or a local whose life ended. A string read there fails at its
+  // first byte.
+  Term dead(Term p, const memory::State &st) {
+    std::vector<uint64_t> locals;
+    return enc.assuming(t.lor(t.lor(mem.freed(st, p), mem.garbage(p)),
+                              mem.expired(st, p, locals)));
+  }
+
   // The string an output call reads at a: puts, fputs, perror, and a %s of
   // a bodyless printf, which reads at most limit bytes for a precision (C17
-  // 7.21.6.1p8) and otherwise through a zero. When no byte left of the
-  // object can be the end, the read of the byte after the object is what
-  // fails, as in strlenFunction. Each byte left is a read term, so a string
-  // with more than MaxStringRead bytes left in its object is not checked:
-  // one printf of a string in a 250 KB struct took 3 s to walk.
+  // 7.21.6.1p8) and otherwise through a zero. The first byte's read is
+  // checked here only for printf (first), as the models of the others read
+  // it; a dead object fails there. When no byte left of a live object can
+  // be the end, the read of the byte after the object is what fails, as in
+  // strlenFunction. Each byte left is a read term, so a string with more
+  // than MaxStringRead bytes left in its object is not checked: one printf
+  // of a string in a 250 KB struct took 3 s to walk.
   static constexpr uint64_t MaxStringRead = 4096;
   void stringRead(const Instruction &c, Term guard, Value *a, memory::State &st,
-                  uint64_t limit = UINT64_MAX) {
+                  uint64_t limit = UINT64_MAX, bool first = false) {
     if (opts.uninitCheck || !a->getType()->isPointerTy())
       return;
     // Of a pointer that is null on one side, as an allocation that may fail
@@ -6208,9 +6220,12 @@ private:
     Term p = enc.value(a), ok, x, y;
     if (t.choice(p, ok, x, y) && t.isTrue(mem.equal(y, mem.null())))
       p = x, guard = t.land(guard, ok);
+    if (first && limit)
+      readChecks(c, guard, p, 1, st);
     auto string = stringBytes(a->getContext(), p, st, limit, MaxStringRead);
     if (!string || string->terminated || limit <= string->room)
       return;
+    guard = t.land(guard, t.lnot(dead(p, st)));
     for (Term x : string->bytes)
       guard = t.land(guard, t.lnot(t.eq(x, t.bv(0, 8))));
     if (!t.isFalse(guard))
@@ -6233,7 +6248,7 @@ private:
     // Let the model perform its dereference instrumentation for pointers
     // whose validity or lifetime is not already settled.
     auto string = stringBytes(c.getContext(), p, st);
-    if (!string)
+    if (!string || !t.isFalse(dead(p, st)))
       return false;
     Type *i8 = Type::getInt8Ty(c.getContext());
     auto &[bytes, bound, terminated] = *string;
