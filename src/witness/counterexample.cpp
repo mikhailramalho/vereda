@@ -108,6 +108,28 @@ static std::optional<std::string> pointerExpr(const walker::Trace &trace, const 
   return std::nullopt;
 }
 
+size_t firstViolation(solver::Model &model, const walker::Trace &trace,
+                      const checks::Checks &checks, size_t solved) {
+  bool unwinding = checks[solved].isUnwinding();
+  for (const walker::Step &step : trace) {
+    if (step.kind != walker::Step::Check)
+      continue;
+    if (step.check == solved) {
+      if (model.reaches(step.guard))
+        return solved;
+      continue;
+    }
+    // The claim's own term first: it is cached per claim, and most claims a
+    // model does not violate. A trace step's guard alone is not enough: a
+    // deferred leak's step keeps its arrival, the claim the exit's graph.
+    const checks::Check &c = checks[step.check];
+    if (c.baseCandidate == SIZE_MAX && c.isUnwinding() == unwinding &&
+        model.reaches(c.violated) && model.reaches(step.guard))
+      return step.check;
+  }
+  return solved;
+}
+
 void printCounterexample(solver::Model &model, const walker::Trace &trace,
                          const checks::Checks &checks, unsigned violated, raw_ostream &os,
                          bool showLibraryStates) {
