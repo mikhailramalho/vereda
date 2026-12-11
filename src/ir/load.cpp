@@ -1580,19 +1580,21 @@ static int streamArgument(StringRef name) {
       .Cases({"fclose", "setbuf", "setvbuf", "setbuffer", "setlinebuf", "fprintf",
               "vfprintf", "fscanf", "vfscanf", "__isoc99_fscanf", "__isoc99_vfscanf",
               "__isoc23_fscanf", "__isoc23_vfscanf", "fgetc", "getc", "fgetc_unlocked",
-              "getc_unlocked", "getw", "fseek", "ftell", "rewind", "fseeko", "ftello",
+              "getc_unlocked", "_IO_getc", "getw", "fseek", "ftell", "rewind", "fseeko", "ftello",
               "fgetpos", "fsetpos", "fseeko64", "ftello64", "fgetpos64", "fsetpos64",
               "clearerr", "feof", "ferror", "clearerr_unlocked", "feof_unlocked",
               "ferror_unlocked", "fileno", "fileno_unlocked", "pclose", "flockfile",
               "ftrylockfile", "funlockfile", "__fprintf_chk", "__vfprintf_chk", "fgetwc",
-              "getwc", "fwide", "fwprintf", "vfwprintf", "fwscanf", "vfwscanf",
+              "getwc", "fgetwc_unlocked", "getwc_unlocked", "fwide", "fwprintf", "vfwprintf", "fwscanf", "vfwscanf",
               "__isoc99_fwscanf", "__isoc99_vfwscanf", "__isoc23_fwscanf",
               "__isoc23_vfwscanf"},
              0)
-      .Cases({"fputc", "putc", "fputc_unlocked", "putc_unlocked", "putw", "fputs",
-              "fputs_unlocked", "ungetc", "fputwc", "putwc", "fputws", "ungetwc"},
+      .Cases({"fputc", "putc", "fputc_unlocked", "putc_unlocked", "_IO_putc", "putw", "fputs",
+              "fputs_unlocked", "ungetc", "fputwc", "putwc", "fputws", "ungetwc",
+              "fputwc_unlocked", "putwc_unlocked", "fputws_unlocked"},
              1)
-      .Cases({"freopen", "freopen64", "fgets", "fgets_unlocked", "getline", "fgetws"}, 2)
+      .Cases({"freopen", "freopen64", "fgets", "fgets_unlocked", "getline", "fgetws",
+              "fgetws_unlocked"}, 2)
       .Cases({"fread", "fwrite", "fread_unlocked", "fwrite_unlocked", "getdelim",
               "__getdelim", "__fgets_chk", "__fgets_unlocked_chk"},
              3)

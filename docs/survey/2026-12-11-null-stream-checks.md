@@ -31,3 +31,8 @@ argument, which is declared to never be null`, property null-pointer-dereference
 so a program gives the same result with or without the header. With the header,
 clang's own nonnull check already covers the stream, and the new check is not
 added a second time (same call location and argument).
+
+A call through a function pointer is not checked: the check runs before
+indirect calls are lowered.
+
+Follow-up issues: #1536 (the stream of a call through a function pointer).
