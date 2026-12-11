@@ -75,3 +75,14 @@ the limit, before or after.
   checked as a store of the operand's type; a `memory` clobber cannot.
 - The 11 tasks now past their asm time out; what holds each one is not
   looked at here.
+
+## Update, same day: an address given as an integer (#1444)
+
+A review found one more way to an object: `movl $1, (%0)` with
+`"r"((uintptr_t)&g)` and a `memory` clobber wrote `g`, which stayed known, a
+wrong SUCCESSFUL. Under the clobber an asm with an integer operand as wide
+as a pointer that is not a plain constant is now refused, as it was before
+this change; a constant integer is an address outside the program, which is
+made unknown already. Making every object whose address the program took
+unknown would keep an answer, but nothing in the walker says which those
+are. An asm goto is refused here as in `ir::registerOnlyAsm` (#1393).
