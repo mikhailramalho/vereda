@@ -1,5 +1,5 @@
 // RUN: -m32 --property termination --max-k-step 2
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern int __VERIFIER_nondet_int(void);
 int main(void) {
