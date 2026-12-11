@@ -26,13 +26,11 @@ header keeps the existing visit number, so it cannot prove a zero-length cycle.
 Neither consecutive calls at the same site nor calls at different sites can
 combine visits into a claim.
 
-At each call, capture the bound integer SSA registers and arguments of the
-caller, together with its inherited suspended-caller registers. This includes
-all live locals (and harmless dead registers); the audits exclude remaining
-local memory. These terms, the callee arguments, and the loop-header phis form
-the register tuple compared at header visits. The continuation and captured
-caller registers are frozen until this activation returns. The callee's other
-SSA live-ins are likewise invariant within this unnested loop and activation.
+The register tuple compared at header visits consists of the loop-header
+phis. The continuation, suspended caller registers, callee arguments and other
+SSA live-ins are invariant within this unnested loop and activation, so they
+need no snapshot comparison. Frame ownership keeps those invariants the same
+at both visits, including when an incremental checkpoint resumes the walk.
 
 Globals are shared state, not frozen caller copies. Compare every byte stored
 by the loop or any transitive callee, including initialization when requested.

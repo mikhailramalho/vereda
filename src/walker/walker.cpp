@@ -120,8 +120,6 @@ struct RecurrentState {
 
 struct Frame {
   DenseMap<const Loop *, RecurrentState> recurrent;
-  // Suspended callers' integer registers at the calls, immutable until return.
-  SmallVector<Term, 8> recurrentContext;
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
@@ -544,20 +542,6 @@ private:
         callStack.push_back({std::move(frame), std::move(pc.context), curStop});
         curStop = nullptr;
         frame = Frame();
-        if (opts.property == Property::Termination &&
-            stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
-          frame.recurrentContext = callStack.back().frame.recurrentContext;
-          Function &caller = *callStack.back().state.call->getFunction();
-          auto capture = [&](Value &v) {
-            if (v.getType()->isIntegerTy())
-              if (Term value = enc.bound(&v))
-                frame.recurrentContext.push_back(value);
-          };
-          for (Argument &a : caller.args())
-            capture(a);
-          for (Instruction &i : instructions(caller))
-            capture(i);
-        }
         frame.traceInvocation = trace.nextInvocation();
         frame.locals = std::move(pc.locals);
         for (Term p : pc.leakLocals)
@@ -1746,13 +1730,9 @@ private:
       return;
     state.lastVisit = iteration;
     SmallVector<Term, 2> phis;
-    // The continuation and all suspended caller registers remain fixed in
-    // this activation. Include them explicitly; globals that can change are
-    // compared below. Callee arguments and non-phi live-ins likewise retain
-    // their bindings until this frame returns (recursion is audited out).
-    phis.append(frame.recurrentContext);
-    for (Argument &a : l->getHeader()->getParent()->args())
-      phis.push_back(enc.bound(&a));
+    // Only header phis can change among this activation's register live-ins.
+    // Arguments, other SSA live-ins and the suspended continuation are fixed;
+    // snapshots stay in this Frame, including across checkpoint resumes.
     unsigned p = 0;
     for (PHINode &phi : l->getHeader()->phis())
       phis.push_back(balancedPhi(arrivals, reached, p++));
