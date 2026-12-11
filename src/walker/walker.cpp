@@ -1671,7 +1671,7 @@ private:
              !ir::recurrentGlobal(v, dl)))
           return false;
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-          !isa<GetElementPtrInst>(inst))
+          !isa<GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
         return false;
       switch (inst.getOpcode()) {
       case Instruction::Load: {
@@ -1726,8 +1726,14 @@ private:
       case Instruction::Switch:
       case Instruction::Ret:
         break;
+      case Instruction::ExtractValue:
+        if (!ir::recurrentOverflowField(inst))
+          return false;
+        break;
       case Instruction::Call: {
         auto &c = cast<CallInst>(inst);
+        if (ir::recurrentOverflow(&c))
+          break;
         Function *callee = ir::calledFunction(c);
         if (!callee || c.hasOperandBundles())
           return false;

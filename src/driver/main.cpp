@@ -456,6 +456,64 @@ struct BMCState {
   bool resumable() const { return walk && walk->resumable(); }
 };
 
+enum class LassoResult { Open, Finished, Proven };
+
+// This reachable walk shares neither terms nor hypotheses with the original
+// proof. Only a satisfiable NonTermination claim can change its answer.
+static LassoResult checkedLasso(Function &fn, unsigned bound,
+                                 std::unique_ptr<BMCState> &state) {
+  if (!state || !state->resumable()) {
+    auto created = vereda::solver::create(solverKind, true);
+    if (!created) {
+      consumeError(created.takeError());
+      return LassoResult::Finished;
+    }
+    state = std::make_unique<BMCState>(std::move(*created), fn);
+    vereda::walker::Options options;
+    options.property = Property::Termination;
+    options.showIterations = false;
+    options.summarise = false;
+    options.assertions = false;
+    options.multiProperty = multiProperty;
+    options.pragmaBounds = false;
+    options.loopBounds = loopBounds;
+    state->walk = std::make_unique<vereda::walker::Incremental>(
+        fn, options, *state->encoder, *state->memory, state->checks, state->trace);
+  }
+  if (Error e = state->walk->advance(bound)) {
+    info() << "Checked lasso unavailable: " << toString(std::move(e)) << "\n";
+    return LassoResult::Finished;
+  }
+  vereda::checks::number(state->checks);
+  vereda::checks::Checks claims;
+  std::vector<size_t> indices;
+  bool open = false;
+  for (size_t i = 0; i < state->checks.size(); ++i) {
+    const auto &c = state->checks[i];
+    open |= c.isUnwinding() && !state->terms.isFalse(c.violated);
+    if (c.property == vereda::checks::Property::NonTermination) {
+      claims.push_back(c);
+      indices.push_back(i);
+    }
+  }
+  if (!claims.empty()) {
+    bool proven = false;
+    auto verdict = vereda::solver::decide(state->terms, claims, false, false,
+        [&](const auto &claim, auto &model) {
+          proven = true;
+          model.assumeTrue(claim.violated);
+          vereda::witness::printCounterexample(model, state->trace, state->checks,
+              indices[&claim - claims.data()], outs(), showLibraryStates);
+        });
+    if (proven)
+      return LassoResult::Proven;
+    if (verdict.kind == vereda::solver::Verdict::Unknown)
+      return LassoResult::Finished;
+    state->terms.renew();
+  }
+  return open ? LassoResult::Open : LassoResult::Finished;
+}
+
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
@@ -782,7 +840,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                unsigned *unwindsAt = nullptr, std::unique_ptr<BMCState> *retained = nullptr,
                std::vector<const BasicBlock *> *finishedLoops = nullptr,
                const vereda::walker::Candidates *candidates = nullptr,
-               std::vector<bool> *baseHolds = nullptr) {
+               std::vector<bool> *baseHolds = nullptr,
+               function_ref<bool(unsigned)> addFalse = {}) {
   if (finishedLoops)
     finishedLoops->clear();
   if (baseHolds)
@@ -1033,8 +1092,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   if (!traced)
     solvingTime();
 
-  if (verdict.kind == vereda::solver::Verdict::Unknown)
+  if (verdict.kind == vereda::solver::Verdict::Unknown) {
+    if (addFalse && addFalse(bound))
+      return finish(1);
     return finish(unknown(verdict.detail));
+  }
 
   // An absent or unchecked obligation is not evidence that a loop finished.
   // Use the base solver's report, including every merged claim for a header.
@@ -1101,6 +1163,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
     return BoundTooSmall;
   }
+
+  if (!incrementalBMC && verdict.check &&
+      verdict.check->property != vereda::checks::Property::NonTermination &&
+      addFalse && addFalse(bound))
+    return finish(1);
 
   {
     results();
@@ -1259,8 +1326,8 @@ static int run(int argc, char **argv) {
     unchecked.insert("shift");
   if (!ubDivByZeroCheck)
     unchecked.insert("integer-divide-by-zero");
-  Expected<std::unique_ptr<Module>> module =
-      vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
+  auto loadModule = [&](bool endOverflows) {
+    return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
                        ubCountZeroCheck && property == Property::All,
                        ubFloatCastOverflowCheck && property == Property::All,
@@ -1272,7 +1339,9 @@ static int run(int argc, char **argv) {
                        property == Property::ValidMemSafety ||
                            (memoryLeakCheck && noReachableMemoryLeak),
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
-                       multiProperty, property == Property::Termination);
+                       multiProperty, property == Property::Termination, endOverflows);
+  };
+  Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
@@ -1353,7 +1422,52 @@ static int run(int argc, char **argv) {
     }
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
+
   }
+
+  std::unique_ptr<Module> checkedModule;
+  std::unique_ptr<BMCState> checkedState;
+  bool checkedUnavailable = property != Property::Termination || dumpSMTOnly ||
+      !fn->hasFnAttribute("vereda.recurrent.checked");
+  auto addFalse = [&](unsigned bound) {
+    if (checkedUnavailable)
+      return false;
+    try {
+      if (!checkedModule) {
+        progress("Preparing checked-arithmetic lasso search");
+        auto loaded = loadModule(true);
+        if (!loaded) {
+          consumeError(loaded.takeError());
+          checkedUnavailable = true;
+          return false;
+        }
+        checkedModule = std::move(*loaded);
+        if (!checkedModule->getFunction(entry)->hasFnAttribute("vereda.recurrent.registers") ||
+            checkedModule->getFunction(entry)->hasFnAttribute("vereda.recurrent.no-cycle")) {
+          checkedUnavailable = true;
+          return false;
+        }
+        if (dumpIRToo)
+          dump("ir-lasso.ll", [&](raw_ostream &os) { checkedModule->print(os, nullptr); });
+      }
+      auto result = checkedLasso(*checkedModule->getFunction(entry), bound, checkedState);
+      checkedUnavailable = result == LassoResult::Finished;
+      if (checkedUnavailable) {
+        checkedState.reset();
+        checkedModule.reset();
+      }
+      if (result != LassoResult::Proven)
+        return false;
+      results();
+      outs() << "\nVERIFICATION FAILED\n";
+      svcomp("FALSE_TERMINATION");
+      return true;
+    } catch (const vereda::Unsupported &e) {
+      info() << "Checked lasso unavailable: " << e.what() << "\n";
+      checkedUnavailable = true;
+      return false;
+    }
+  };
 
   if (property == Property::NoOverflow && !hasOverflowChecks(**module)) {
     results();
@@ -1400,7 +1514,7 @@ static int run(int argc, char **argv) {
       }
     if (memoryProof())
       return finish(0);
-    return bmc(*fn, unwind, &*module);
+    return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);
   }
   if (!kStep) {
     errs() << argv[0] << ": --k-step must be at least 1\n";
@@ -1493,7 +1607,7 @@ static int run(int argc, char **argv) {
     if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
                     kInduction ? &finishedLoops : nullptr,
                     kInduction ? &candidates : nullptr,
-                    kInduction ? &baseHolds : nullptr); r != BoundTooSmall)
+                    kInduction ? &baseHolds : nullptr, addFalse); r != BoundTooSmall)
       return r;
     bool changed = false, retiredMore;
     do {
@@ -1692,6 +1806,8 @@ static int run(int argc, char **argv) {
       successful(invariants);
       return finish(0);
     }
+    if (addFalse(k))
+      return finish(1);
   }
   if (dumpSMTOnly) {
     info() << "Stopped at bound " << walked << " (--max-k-step " << maxKStep
