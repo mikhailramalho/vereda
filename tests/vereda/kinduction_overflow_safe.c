@@ -5,7 +5,10 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // EXPECT-NOT: VERIFICATION FAILED
-// EXPECT-NOT: entry_type:
+// EXPECT: entry_type: "invariant_set"
+// EXPECT: specification: .*G ! overflow
+// EXPECT: content: \[\]
+// EXPECT-NOT: type: loop_invariant
 extern int __VERIFIER_nondet_int(void);
 int main(void) {
   int counter = 1;
