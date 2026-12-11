@@ -23,10 +23,16 @@ struct LoopWrites {
   bool printfEffects = false;
   // Bodyless scanf has the same external havoc and explicit conversion stores.
   bool scanfEffects = false;
+  // A generic bodyless call with no mutable argument roots has only the same
+  // external-memory effect as formatted I/O. Readonly calls need no havoc.
+  bool externalEffects = false;
   // Complete direct store destinations, when no other write can occur.
   llvm::SmallVector<const llvm::StoreInst *, 4> stores;
   bool directStoresOnly = true;
   bool scalarOnly = true;
+  // Integer-typed stores can still copy pointer provenance. Generic external
+  // header havoc requires that the loop cannot introduce such pointer edges.
+  bool mayStoreProvenance = false;
   bool mayCopyInitialisation = false;
 };
 
@@ -40,6 +46,11 @@ bool printfWrites(const llvm::CallBase &c,
 bool scanfWrites(const llvm::CallBase &c,
                  llvm::SmallVectorImpl<const llvm::Value *> &targets,
                  llvm::SmallVectorImpl<const llvm::Value *> &strings);
+
+// The generic bodyless-call summary needs no mutable argument-reachability
+// closure in the arbitrary header state. Allocation and special model helpers are
+// deliberately excluded, even if LLVM gives them readonly attributes.
+bool inductionExternal(const llvm::CallBase &c);
 
 // Collect the complete write set before selecting the effect policy. With
 // known objects only, retain the existing local/allocation/lifetime and
