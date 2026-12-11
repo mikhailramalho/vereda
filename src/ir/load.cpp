@@ -2577,13 +2577,16 @@ static void intrinsicsToLibm(Module &m, const StringSet<> &models) {
   }
 }
 
-// Whether a .section or .pushsection statement of an inline asm in f puts
-// what follows it somewhere else. One that names .text, a section under it
-// or f's own does not: that code may run where the asm stands (#1444).
-static bool leavesCode(ArrayRef<StringRef> w, const Function &f) {
-  StringRef name = w.size() > 1 ? w[1].ltrim('"').take_until([](char ch) {
+// The section name, with optional quotes and flags removed.
+static StringRef asmSectionName(ArrayRef<StringRef> w) {
+  return w.size() > 1 ? w[1].ltrim('"').take_until([](char ch) {
     return ch == ',' || ch == '"' || ch == '#' || ch == '/';
   }) : "";
+}
+
+// Whether a section directive leaves the code at the asm site (#1444).
+static bool leavesCode(ArrayRef<StringRef> w, const Function &f) {
+  StringRef name = asmSectionName(w);
   return !name.empty() && name != ".text" && !name.starts_with(".text.") && name != f.getSection();
 }
 
@@ -2993,6 +2996,106 @@ static AsmDefiners asmDefiners(Module &m) {
   return definers;
 }
 
+// Consume plain leading labels, including whitespace before the colon.
+// Colons in operands and comments do not introduce labels.
+static StringRef asmWithoutLabels(StringRef statement,
+                                  SmallVectorImpl<StringRef> *labels = nullptr) {
+  statement = statement.ltrim();
+  while (statement.contains(':')) {
+    StringRef label = statement.split(':').first.trim();
+    if (label.empty() || !all_of(label, [](char ch) {
+          return isAlnum(ch) || ch == '_' || ch == '.' || ch == '$';
+        }))
+      break;
+    if (labels)
+      labels->push_back(label);
+    statement = statement.split(':').second.ltrim();
+  }
+  return statement;
+}
+
+// A .skip in code is safe padding only with an explicit x86 NOP fill.
+// Its count may use integer constants, operators and this asm's numeric
+// local label references. The assembler validates the expression grammar;
+// no symbol, operand, string or instruction can enter through this rule.
+static bool asmNopPadding(StringRef statement, ArrayRef<StringRef> labels,
+                          bool x86) {
+  if (!x86)
+    return false;
+  // Strip only leading numeric labels. A colon in a comment or operand
+  // must never hide the actual count or fill.
+  statement = statement.ltrim();
+  while (!statement.empty() && isDigit(statement.front())) {
+    StringRef label = statement.take_while(isDigit);
+    statement = statement.drop_front(label.size()).ltrim();
+    if (!statement.consume_front(":"))
+      return false;
+    statement = statement.ltrim();
+  }
+  if (!statement.take_front(5).equals_insensitive(".skip"))
+    return false;
+  StringRef args = statement.drop_front(5).trim();
+  auto [count, fill] = args.split(',');
+  unsigned byte;
+  if (fill.trim().getAsInteger(0, byte) || byte != 0x90 || count.trim().empty())
+    return false;
+  while (!count.empty()) {
+    if (isDigit(count.front())) {
+      StringRef number = count.take_while([](char ch) { return isAlnum(ch); });
+      uint64_t value;
+      if (number.size() > 1 && (number.back() == 'b' || number.back() == 'f') &&
+          all_of(number.drop_back(), isDigit)) {
+        if (!is_contained(labels, number.drop_back()))
+          return false;
+      } else if (number.getAsInteger(0, value)) {
+        return false;
+      }
+      count = count.drop_front(number.size());
+    } else {
+      if (!StringRef(" \t()+-*/%<>&|^~!").contains(count.front()))
+        return false;
+      count = count.drop_front();
+    }
+  }
+  return true;
+}
+
+// Section directives can nest. Alternative replacement and auxiliary code
+// can execute even though it is emitted away from the inline instruction.
+// Keep .previous separate from the push/pop stack, as GAS does.
+struct AsmTransferSection {
+  StringRef current, previous;
+  SmallVector<StringRef, 4> stack;
+
+  bool update(StringRef directive, ArrayRef<StringRef> words) {
+    if (directive == ".section" || directive == ".pushsection" || directive == ".text") {
+      if (directive == ".pushsection")
+        stack.push_back(current);
+      previous = current;
+      current = directive == ".text" ? ".text" : asmSectionName(words);
+    } else if (directive == ".popsection") {
+      if (stack.empty())
+        return false;
+      previous = current;
+      current = stack.pop_back_val();
+    } else if (directive == ".previous") {
+      std::swap(current, previous);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  bool alternative() const {
+    return current == ".altinstr_replacement" || current == ".altinstr_aux";
+  }
+
+  bool away(const Function &f) const {
+    return !current.empty() && current != ".text" &&
+           !current.starts_with(".text.") && current != f.getSection();
+  }
+};
+
 static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
   SmallVector<CallInst *, 8> asms;
   for (Function &f : m)
@@ -3024,37 +3127,33 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
     SplitString(text, statements, "\n\r;");
     // Only labels in the code at the asm site are local exemptions. A
     // branch into a skipped section makes that section executable too.
-    bool labelAway = false;
-    SmallVector<StringRef, 4> awayLabels;
+    AsmTransferSection labelSection;
+    SmallVector<StringRef, 4> awayLabels, numericLabels;
     for (StringRef statement : statements) {
-      SmallVector<StringRef, 4> words;
-      SplitString(statement, words, " \t");
-      if (words.empty())
-        continue;
-      if (words[0] == ".section" || words[0] == ".pushsection")
-        labelAway = leavesCode(words, *c->getFunction());
-      else if (words[0] == ".previous" || words[0] == ".popsection" || words[0] == ".text")
-        labelAway = false;
-      for (StringRef rest = statement.ltrim(" \t"); rest.contains(':');
-           rest = rest.split(':').second.ltrim(" \t")) {
-        StringRef label = rest.split(':').first;
-        if (!label.empty()) {
-          if (labelAway)
-            awayLabels.push_back(label);
-          else if (all_of(label, isDigit))
-            own.push_back(label);
-        }
+      SmallVector<StringRef, 4> labels;
+      StringRef rest = asmWithoutLabels(statement, &labels);
+      for (StringRef label : labels) {
+        if (all_of(label, isDigit))
+          numericLabels.push_back(label);
+        if (labelSection.away(*c->getFunction()))
+          awayLabels.push_back(label);
+        else if (all_of(label, isDigit))
+          own.push_back(label);
       }
+      SmallVector<StringRef, 4> words;
+      SplitString(rest, words, " \t");
+      if (!words.empty())
+        labelSection.update(words[0], words);
     }
     auto local = [&](StringRef target) {
       return target.size() > 1 && (target.back() == 'b' || target.back() == 'f') &&
              is_contained(own, target.drop_back()) &&
              !is_contained(awayLabels, target.drop_back());
     };
-    bool away = false;
+    AsmTransferSection section;
     for (StringRef statement : statements) {
       SmallVector<StringRef, 8> words;
-      SplitString(statement, words, " \t,()+-@=");
+      SplitString(asmWithoutLabels(statement), words, " \t,()+-@=");
       ArrayRef<StringRef> w(words);
       // A label may be glued to what follows it (1:call f).
       StringRef glued;
@@ -3068,14 +3167,13 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
       std::string first = (glued.empty() ? w[0] : glued).lower();
       // Data where the asm stands is code no one reads here (.byte 0xff,
       // 0xd0 is call *%rax), and so is what any directive but these makes.
-      if (first == ".section" || first == ".pushsection")
-        away = leavesCode(w, *c->getFunction());
-      else if (first == ".previous" || first == ".popsection" || first == ".text")
-        away = false;
-      else if (first[0] == '.' && !away &&
-               !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
-                                         ".global", ".type", ".size"},
-                                        StringRef(first)))
+      bool sectionDirective = section.update(first, w);
+      bool code = !section.away(*c->getFunction()) || section.alternative();
+      if (!sectionDirective && first[0] == '.' && code &&
+          !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
+                                    ".global", ".type", ".size"}, StringRef(first)) &&
+          !(first == ".skip" && asmNopPadding(statement, numericLabels,
+                                              m.getTargetTriple().isX86())))
         indirect = true;
       // A transfer is looked for at each word, whatever prefixes come before
       // it (lock, notrack, bnd, a segment), in any case of letters. A return
@@ -3090,6 +3188,8 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
         if (jumps.match(word) || branches.match(word))
           for (StringRef target : targets)
             asmNames(target, transferNames);
+        if (section.alternative() && (jumps.match(word) || branches.match(word)))
+          indirect = true;
         if (returns.match(word))
           indirect = true;
         else if (jumps.match(word))

@@ -64,4 +64,19 @@ suite finish with zero failures: 2,137 tests per half, with two and three
 skipped respectively. The existing paravirt, external get-user call, per-CPU
 and termination callback verdicts are preserved.
 
+Kernel `alternative()` exposed a false refusal at `prefetchw`: `.skip`
+NOP padding counted as unread executable bytes. The scan now accepts x86
+padding with explicit `0x90` fill and counts containing only integers,
+operators and this asm's numeric local references. Metadata remains data;
+replacement and auxiliary instructions are scanned, with nested section
+restoration. Calls, jumps, returns and undecoded executable bytes remain
+refused. Leading labels allow whitespace before the colon; comment colons
+cannot hide directives or change section tracking. The LDV Linux trees
+contain 218 replacement-bearing files and 43 expanded templates:
+older section/previous/discard forms, padded prefetch, input/output and
+two-replacement alternatives, paravirt calls and raw STAC/CLAC/POPCNT bytes.
+Safe instruction forms pass; calls and raw bytes remain conservative
+refusals. Auxiliary blocks have synthetic coverage only. `static_cpu_has`
+with asm goto still needs the separately unsupported `callbr` mechanism.
+
 Follow-up issues: none.
