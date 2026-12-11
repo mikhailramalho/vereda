@@ -3455,7 +3455,7 @@ Term Memory::into(Term obj, uint64_t o, bool integers,
 }
 
 void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
-                       llvm::ArrayRef<Term> read, bool reach) {
+                       llvm::ArrayRef<Term> read, bool reach, bool independentProvenance) {
   std::vector<Term> ps(written.begin(), written.end());
   ps.insert(ps.end(), read.begin(), read.end());
   // For each pointer, the objects it may point into, and each object
@@ -3510,32 +3510,52 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   }
   // Every object written may then hold a pointer to any of them, where the
   // call holds one, so that a later call reaches them again.
-  Term prov = t.bv(IntProvenance, ObjBits);
-  std::string id = std::to_string(fresh++);
-  // One selector gives the same values as independent Boolean choices:
-  // each held object where available. Zero, unused codes and choices whose
-  // availability guard is false all fall back to integer provenance.
-  // Keeping the guarded ID arms preserves private targets for candidates().
-  if (!held.empty()) {
+  auto provenance = [&] {
+    Term prov = t.bv(IntProvenance, ObjBits);
+    if (held.empty())
+      return prov;
+    std::string id = std::to_string(fresh++);
     unsigned width = std::max(1u, llvm::Log2_64_Ceil(held.size() + 1));
     Term pick = t.symbol("havoc_provenance#" + id, s.mkBVSort(width));
     uint64_t tag = 0;
     for (const auto &[x, where] : held)
       prov = t.ite(t.land(where, t.eq(pick, t.bv(++tag, width))),
                    t.bv(x, ObjBits), prov);
-  }
+    if (!independentProvenance)
+      return prov;
+    // Earlier iterations may have retained different pointers in different
+    // bytes and objects. One shared selector cannot represent their union.
+    Term choices = t.symbol("header_provenance_choices#" + id,
+                            s.mkArraySort(pointerSort(), s.mkBVSort(width)));
+    Term array = t.lambda(s.mkArraySort(pointerSort(), s.mkBVSort(ObjBits)),
+                          "header_provenance#" + id,
+                          [this, prov, pick, choices](Term j) {
+                            return t.substitute(prov, pick, t.select(choices, j));
+                          });
+    // Reachability may conservatively follow every held destination.
+    SmallVector<ProvEdge, 2> edges;
+    for (const auto &[x, where] : held)
+      edges.push_back({t.constArray(pointerSort(),
+                                    t.ite(where, t.bv(x, ObjBits),
+                                          t.bv(IntProvenance, ObjBits))),
+                       std::nullopt, false});
+    provBelow[array.id()] = {array, std::move(edges)};
+    return array;
+  };
+  Term prov = independentProvenance ? Term{} : provenance();
+  auto choice = [&] { return independentProvenance ? provenance() : prov; };
   for (size_t i = 0; i < ps.size(); ++i) {
     if (i < written.size())
-      havocWith(st, ps[i], std::nullopt, prov, false);
+      havocWith(st, ps[i], std::nullopt, choice(), false);
     for (const auto &[x, in] : from[i]) {
       if (objects[x].constant)
         continue;
       if (t.isTrue(in)) {
-        havocObject(st, x, prov);
+        havocObject(st, x, choice());
         continue;
       }
       State a = st;
-      havocObject(a, x, prov);
+      havocObject(a, x, choice());
       st = ite(in, a, st);
     }
   }
@@ -3617,9 +3637,21 @@ void Memory::havocObject(State &st, uint64_t o, Term prov) {
   SMTSortRef index = owned.count(o) ? s.mkBVSort(ptrBits - shift) : pointerSort();
   std::string id = std::to_string(fresh++);
   st.known.eraseObject(o);
+  // Element summaries have no per-byte provenance representation.
+  if (shift && !prov.isBV())
+    throw Unsupported("an arbitrary-header external havoc of an object of elements");
   // An object of elements holds no pointer.
+  Term bytes = shift ? t.bv(IntProvenance, ObjBits)
+                     : prov.isBV() ? t.constArray(index, prov) : prov;
+  if (!shift && !prov.isBV() && owned.count(o)) {
+    bytes = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)),
+                     "header_object_provenance#" + id, [this, prov, o](Term j) {
+                       return t.select(prov, ptr(t.bv(o, ObjBits), j));
+                     });
+    provBelow[bytes.id()] = {bytes, {{prov, std::nullopt, false}}};
+  }
   st.separate.set({o, 0}, {t.symbol("havoc#" + id, s.mkArraySort(index, s.mkBVSort(8 << shift))),
-                           shift ? t.bv(IntProvenance, ObjBits) : t.constArray(index, prov)});
+                           bytes});
 }
 
 llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {

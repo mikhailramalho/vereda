@@ -337,8 +337,11 @@ public:
   // may point to it only there, as far as a stored pointer's provenance has
   // at most MaxReachCondition logical nodes (symbol-to-constant equalities
   // count as literals); past that, on every path (#505).
+  // Arbitrary headers need independent provenance choices for each byte:
+  // different earlier calls may have retained different pointers.
   void havocCall(State &st, llvm::ArrayRef<encode::Term> written,
-                 llvm::ArrayRef<encode::Term> read, bool reach);
+                 llvm::ArrayRef<encode::Term> read, bool reach,
+                 bool independentProvenance = false);
   // Where free(p) is undefined in st (C17 7.22.3.3p2), by ESBMC's reasons:
   // p made from an integer, into an object not from the heap, not at the
   // start of its heap object, or into one the path already freed. All are
