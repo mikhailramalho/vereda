@@ -1,5 +1,6 @@
 // An asm that may write memory, through a memory output or a "memory"
-// clobber, is unsupported when reached. The failed walk still logs its time.
+// clobber, is unsupported with the default memory-safety checks. The failed
+// walk still logs its time.
 // RUN: -m64
 // EXPECT: ^\[INFO\] Walk time: .*\(0 checks,
 // EXPECT: ^VERIFICATION UNKNOWN: unsupported: inline asm that may write memory at

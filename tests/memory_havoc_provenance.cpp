@@ -11,6 +11,57 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Header havoc must forget the arrival guard on an edge and retain all
+  // target IDs for subsequent body calls, without reaching unrelated memory.
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl("e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *byte = llvm::Type::getInt8Ty(ctx);
+    Term root = mem.allocate(t.bv(16, 64), 8, t.boolean(true), false);
+    Term target = mem.allocate(t.bv(8, 64), 8, t.boolean(true), false);
+    Term untouched = mem.allocate(t.bv(8, 64), 8, t.boolean(true), false);
+    Term where = t.symbol("arrival_edge", (*solver)->mkBoolSort());
+    mem.store(st, root, t.ite(where, target, mem.null()), ptr);
+    mem.store(st, untouched, t.bv(42, 8), byte);
+    auto objects = mem.loopCallObjects(st, {root});
+    assert(objects.size() == 2);
+    mem.havocLoopCall(st, objects);
+    assert(t.isTrue(t.eq(mem.load(st, untouched, byte), t.bv(42, 8))));
+    Term loaded = mem.load(st, root, ptr);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(where)),
+               t.solverTerm(t.eq(loaded, target))}) == camada::CheckResult::SAT);
+    // Distinct slots must be able to carry distinct IDs simultaneously.
+    Term second = mem.load(st, mem.advance(root, t.bv(8, 64)), ptr);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(loaded, target)),
+               t.solverTerm(t.eq(second, root))}) == camada::CheckResult::SAT);
+    // A symbolic scalar store and a join leave the header lambda below a
+    // store/choice node. The target is private (allocate's exposed=false),
+    // so the ordinary exposed-object fallback cannot recover it.
+    Term index = t.symbol("scalar_index", (*solver)->mkBVSort(64));
+    auto stored = st;
+    mem.store(stored, mem.advance(root, index), t.bv(1, 32), llvm::Type::getInt32Ty(ctx));
+    for (auto state : {stored, mem.ite(where, stored, st)}) {
+      Term pointer = mem.load(state, root, ptr);
+      mem.store(state, target, t.bv(7, 8), byte);
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(pointer, target))}) ==
+             camada::CheckResult::SAT);
+      mem.havocCall(state, {pointer}, {}, false);
+      Term value = mem.load(state, target, byte);
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(pointer, target)),
+                 t.solverTerm(t.lnot(t.eq(value, t.bv(7, 8))))}) == camada::CheckResult::SAT);
+    }
+    mem.havocCall(st, {root}, {}, true);
+    auto next = mem.loopCallObjects(st, {root});
+    assert(next.size() == 2);
+    assert(t.isTrue(t.eq(mem.load(st, untouched, byte), t.bv(42, 8))));
+  }
+
   for (unsigned bits : {32u, 64u})
     for (unsigned count : {0u, 1u, 2u, 3u, 7u, 8u, 17u}) {
       auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);

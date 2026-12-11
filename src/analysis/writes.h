@@ -23,6 +23,9 @@ struct LoopWrites {
   bool printfEffects = false;
   // Bodyless scanf has the same external havoc and explicit conversion stores.
   bool scanfEffects = false;
+  // Inline asm needs a pointer-closed header havoc, including external state.
+  bool asmEffects = false;
+  bool asmExternal = false;
   // Complete direct store destinations, when no other write can occur.
   llvm::SmallVector<const llvm::StoreInst *, 4> stores;
   bool directStoresOnly = true;

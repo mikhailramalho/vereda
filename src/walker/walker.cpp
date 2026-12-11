@@ -1866,8 +1866,8 @@ private:
       if (!c)
         continue;
       if (c->isInlineAsm()) {
-        if (!ir::registerOnlyAsm(*c))
-          throw Unsupported("k-induction with inline assembly that may write memory or jump");
+        if (!isa<CallInst>(c))
+          throw Unsupported("k-induction with jumping inline assembly");
         continue;
       }
       Function *callee = ir::calledFunction(*c);
@@ -2833,13 +2833,14 @@ private:
     // a new pointer-phi transition that may reset them by copying bytes.
     if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    // External havoc initializes bytes. Conditional formatted I/O may leave
+    // Opaque havoc initializes bytes. A conditional call or asm may leave
     // them uninitialized, so it cannot supply the pre-state's init flags.
-    if ((writes.printfEffects || writes.scanfEffects) && opts.uninitCheck)
-      throw Unsupported(writes.scanfEffects ? "a loop transition with scanf under --ub-uninit-check"
-                                           : "a loop transition with printf under --ub-uninit-check");
-    bool extended = writes.printfEffects || writes.scanfEffects || writes.usesMappedRoots ||
-                    !writes.pointerRoots.empty();
+    if ((writes.asmEffects || writes.printfEffects || writes.scanfEffects) && opts.uninitCheck) {
+      StringRef effect = writes.asmEffects ? "inline asm" : writes.scanfEffects ? "scanf" : "printf";
+      throw Unsupported("a loop transition with " + effect.str() + " under --ub-uninit-check");
+    }
+    bool extended = writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
+                    writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -2945,7 +2946,20 @@ private:
         throw Unsupported("a loop transition with a varying or unbound pointer root");
       roots.push_back(settled(enc.bound(v)));
     }
-    if (!roots.empty()) {
+    if (writes.asmExternal || (writes.asmEffects && (writes.printfEffects || writes.scanfEffects))) {
+      roots.push_back(mem.outside());
+      for (GlobalVariable *g : externs)
+        roots.push_back(enc.value(g));
+      if (errnoObject)
+        roots.push_back(enc.value(errnoObject));
+    }
+    // Build the complete pointer closure before changing any bytes. Scalar
+    // stores cannot add edges, and asm havoc can only redistribute IDs in
+    // this set, so the same set covers every later header state.
+    SmallVector<Term, 8> asmObjects;
+    if (writes.asmEffects)
+      asmObjects = mem.loopCallObjects(st, roots);
+    if (!roots.empty() && !writes.asmEffects) {
       auto objects = mem.loopScalarObjects(st, roots, guard);
       for (auto &object : objects) {
         if (object.garbage)
@@ -3098,6 +3112,11 @@ private:
           b = t.lor(b, enc.fresh(flag, "pre.init"));
         mem.setInitBytes(after, plan.pointer, plan.init);
       }
+    }
+    if (writes.asmEffects) {
+      mem.havocLoopCall(after, asmObjects);
+      if (writes.asmExternal)
+        localeUnknown = true;
     }
     if (writes.printfEffects || writes.scanfEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's

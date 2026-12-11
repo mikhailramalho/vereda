@@ -297,6 +297,13 @@ public:
   // This changes no contents, provenance, initialisation, size or liveness.
   std::vector<LoopScalarObject> loopScalarObjects(
       const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard);
+  // Guard-independent finite closure using the bodyless-call candidate and
+  // stored-pointer rules. Havoc may redistribute any ID in the closure;
+  // therefore subsequent calls cannot enlarge it without another pointer
+  // store. The walker must exclude such stores and varying roots.
+  llvm::SmallVector<encode::Term, 8> loopCallObjects(
+      const State &st, llvm::ArrayRef<encode::Term> roots);
+  void havocLoopCall(State &st, llvm::ArrayRef<encode::Term> objects);
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is
@@ -449,8 +456,9 @@ private:
   // of the objects p may point into.
   void prepare(State &st, encode::Term p);
   // The objects p may point into, through choices and explained array reads.
-  // An unexplained read includes object 0 and every exposed object, or sets
-  // *read so the caller adds those. Budget exhaustion uses the same fallback.
+  // Follow provenance summaries through explained lambdas too, including
+  // private IDs. An unexplained read includes object 0 and every exposed
+  // object, or sets *read so the caller adds those.
   // Without integers, none for an object fromAddress made.
   std::vector<uint64_t> candidates(encode::Term p, bool integers = true,
                                    bool *read = nullptr);
