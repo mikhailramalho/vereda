@@ -1,6 +1,8 @@
 name: Tests
 
-# Changes only to docs/ or Markdown files run no tests. regression is a
+# Changes only to docs/ or Markdown files run no tests, and neither does a
+# push to a pull request that, since the last head whose regression passed,
+# changes only those. regression is a
 # required check for landing a pull request, so on pull requests the
 # workflow always starts and the job is skipped instead: a skipped job counts
 # as passed, a workflow that never ran leaves the check pending.
@@ -14,6 +16,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 # A new push to a pull request cancels the runs its earlier pushes still
 # have going, and so does landing or closing it: the closed event starts a
@@ -35,6 +38,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         # Only a file list read in full can say false: the files API lists up
         # to 3000 (a diff, at most 300), and any failure leaves code true, so
         # regression runs and this job still passes.
@@ -46,6 +52,28 @@ jobs:
             # 3000 files may be a list cut short, so it proves nothing.
             if [ -n "$files" ] && [ "$(wc -l <<< "$files")" -lt 3000 ] &&
                ! grep -qvE '^docs/|\.md$' <<< "$files"; then
+              code=false
+            fi
+          fi
+          # A push after a passing run tests nothing new when everything since
+          # that run's head is docs: its regression result still holds. The
+          # compare API lists at most 300 files, so 300 proves nothing.
+          if [ "$code" = true ] && [ "$ACTION" = synchronize ]; then
+            passed=
+            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=pull_request&branch=$BRANCH&per_page=30" \
+                           --jq ".workflow_runs[] | select(.head_sha != \"$HEAD\") | \"\(.id):\(.head_sha)\""); do
+              if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${run%%:*}/jobs" \
+                        --jq '.jobs[] | select(.name == "regression") | .conclusion')" = success ]; then
+                passed=${run#*:}
+                break
+              fi
+            done
+            if [ -n "$passed" ] &&
+               since=$(gh api "repos/$GITHUB_REPOSITORY/compare/$passed...$HEAD" \
+                         --jq 'select(.status == "ahead") | .files[].filename') &&
+               [ -n "$since" ] && [ "$(wc -l <<< "$since")" -lt 300 ] &&
+               ! grep -qvE '^docs/|\.md$' <<< "$since"; then
+              echo "Only docs changed since $passed, whose regression passed"
               code=false
             fi
           fi
