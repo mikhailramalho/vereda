@@ -19,8 +19,13 @@ must also be included. Removing the call-audit refusal alone would preserve
 entry values in that state and could prove a false property.
 
 This change admits generic bodyless calls with LLVM memory-readonly effects,
-and calls whose arguments cannot reach mutable memory: scalar arguments,
-null pointers, and pointers into constant data arrays or vectors. Constant
+and calls whose pointer arguments cannot reach mutable memory: scalar
+arguments, null pointers, and pointers into constant data arrays or vectors.
+This is the closed-world model the base case already uses for bodyless calls:
+a scalar can carry an address, and external code can write the program's
+globals or call it back, but Vereda assumes it does not (ESBMC and CBMC make
+the same assumption). kinduction_external_closed_world.c records the cases;
+#1526 tracks a model without these assumptions. Constant
 data contains no pointer provenance, so there is no mutable transitive
 argument closure. A constant global containing a pointer is deliberately
 excluded. Ordinary calls and function-pointer lowering's unknown-target
