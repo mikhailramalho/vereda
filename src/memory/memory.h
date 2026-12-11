@@ -97,6 +97,9 @@ struct State {
   // false at first (issue #30). An object is live where it exists and is
   // not dead.
   encode::Term dead;
+  // No lifetime store can affect an object above this candidate-id bound.
+  // Copies and joins retain it alongside the array, including stack lifetimes.
+  uint64_t deadThrough = 0;
 };
 
 class Memory {
@@ -662,6 +665,7 @@ private:
   void initRange(State &st, encode::Term p, encode::Term len, encode::Term val);
   void copyInitRange(State &st, encode::Term dst, encode::Term src, encode::Term len);
   void markInitialisedObject(State &st, uint64_t o);
+  encode::Term deadAt(const State &st, uint64_t id);
   void mergeInit(encode::Term c, const State &a0, const State &b0, State &out);
 };
 

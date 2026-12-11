@@ -5331,6 +5331,18 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             call->addParamAttr(i, Attribute::ReadOnly);
             call->addParamAttr(i, noCap);
           }
+      // An exec or posix_spawn call only reads its arrays of strings and
+      // what they point to, and writes nothing of the program's but errno
+      // and posix_spawn's pid: an exec that returns has failed.
+      SmallVector<unsigned, 2> arrays = stringArrayOperands(*call);
+      for (unsigned i : arrays) {
+        call->addParamAttr(i, Attribute::ReadOnly);
+        call->addParamAttr(i, noCap);
+      }
+      if (!arrays.empty())
+        call->setMemoryEffects(MemoryEffects::readOnly() |
+                               MemoryEffects::argMemOnly(ModRefInfo::Mod) |
+                               MemoryEffects::errnoMemOnly(ModRefInfo::Mod));
     }
   }
   // Infer captures(none) on defined functions and linked models (e.g. strcmp)
