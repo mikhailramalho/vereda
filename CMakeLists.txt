@@ -37,9 +37,11 @@ add_library(libvereda STATIC
   src/analysis/memory_safety.cpp
   src/analysis/differences.cpp
   src/analysis/explicit_state.cpp
+  src/analysis/source_invariant.cpp
   src/analysis/candidates.cpp
   src/analysis/intervals.cpp
   src/analysis/loops.cpp
+  src/analysis/path_equalities.cpp
   src/analysis/recurrences.cpp
   src/analysis/termination.cpp
   src/analysis/writes.cpp
@@ -63,6 +65,9 @@ target_compile_definitions(libvereda PUBLIC ${llvm_definitions}
 if(NOT LLVM_ENABLE_RTTI)
   target_compile_options(libvereda PUBLIC -fno-rtti)
 endif()
+# libstdc++'s std::find_if asks for #pragma GCC unroll, which clang cannot
+# always honour; its pass-failed note is about the library, not Vereda.
+target_compile_options(libvereda PUBLIC $<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>)
 target_link_libraries(libvereda PUBLIC ${llvm_libs} camada::camada)
 
 add_executable(vereda src/driver/main.cpp)
@@ -111,6 +116,8 @@ if(MIMALLOC_SOURCE_DIR)
   add_subdirectory("${MIMALLOC_SOURCE_DIR}" mimalloc EXCLUDE_FROM_ALL)
   target_compile_definitions(mimalloc-obj PRIVATE # KiB
     MI_DEFAULT_ARENA_RESERVE=65536 MI_DEFAULT_ARENA_MAX_OBJECT_SIZE=32768)
+  # Its malloc_usable_size alias differs from glibc's by a const and noexcept.
+  target_compile_options(mimalloc-obj PRIVATE $<$<CXX_COMPILER_ID:Clang>:-Wno-attribute-alias>)
   target_sources(vereda PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
   target_include_directories(vereda PRIVATE "${MIMALLOC_SOURCE_DIR}/include")
   target_compile_definitions(vereda PRIVATE VEREDA_MIMALLOC)
@@ -129,6 +136,10 @@ endif()
 # llvm.fmuladd. models/prelude.h, included first, keeps the models from
 # taking over the attributes glibc's prototypes give the real functions.
 file(GLOB model_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/models/*.c")
+# tests/model_dead_reads.py compiles the models with these too.
+set(model_cflags -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin -fno-math-errno
+    -fno-finite-loops -ffp-contract=off)
+set(model_early_passes "mem2reg,sroa")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/models")
 foreach(bits 32 64)
   set(model_bcs)
@@ -136,11 +147,10 @@ foreach(bits 32 64)
     get_filename_component(name "${src}" NAME_WE)
     set(bc "${CMAKE_BINARY_DIR}/models/${name}-${bits}.bc")
     add_custom_command(OUTPUT "${bc}"
-      COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" -O0 -Xclang -disable-O0-optnone -emit-llvm -c -fno-builtin -fno-math-errno
-              -fno-finite-loops -ffp-contract=off -m${bits}
+      COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang" ${model_cflags} -m${bits}
               -include "${CMAKE_SOURCE_DIR}/models/prelude.h" "${src}" -o "${bc}.raw"
       COMMAND "${LLVM_TOOLS_BINARY_DIR}/opt" "${bc}.raw" -o "${bc}"
-              "-passes=function(mem2reg,sroa,instcombine<no-verify-fixpoint>,scalarizer<load-store;variable-insert-extract>,loop-simplify,lcssa)"
+              "-passes=function(${model_early_passes},instcombine<no-verify-fixpoint>,scalarizer<load-store;variable-insert-extract>,loop-simplify,lcssa)"
       DEPENDS "${src}" "${CMAKE_SOURCE_DIR}/models/prelude.h" VERBATIM)
     list(APPEND model_bcs "${bc}")
   endforeach()

@@ -70,7 +70,7 @@ const Terms::Node *Terms::node(const Ref &e) const {
   if (!e || e.entry())
     return nullptr;
   auto it = nodes.find(e.id());
-  return it == nodes.end() ? nullptr : &entries[it->second].n;
+  return it == nodes.end() ? nullptr : &entries[it->second.idx].n;
 }
 
 Ref Terms::bv(const APInt &v) {
@@ -122,6 +122,7 @@ void Terms::releaseWalkTables() {
   decltype(filled)().swap(filled);
   decltype(constArrays)().swap(constArrays);
   decltype(lambdas)().swap(lambdas);
+  decltype(preservedArrays)().swap(preservedArrays);
   decltype(under)().swap(under);
   decltype(constrained)().swap(constrained);
   decltype(reduced)().swap(reduced);
@@ -415,7 +416,7 @@ Ref Terms::make(Node n) {
   // Constant stores cache a parent entry; this metadata is not part of the key.
   if (n.op == Op::Store && constant(n.b)) {
     auto it = nodes.find(n.a.id());
-    n.x = it == nodes.end() ? 0 : it->second + 1;
+    n.x = it == nodes.end() ? 0 : it->second.idx + 1;
   }
   if (!lambdas.empty() && (n.op == Op::Store || n.op == Op::Ite)) {
     llvm::SmallVector<Ref, 4> kids;
@@ -441,7 +442,7 @@ Ref Terms::make(Node n) {
   uint32_t idx = static_cast<uint32_t>(entries.size());
   entries.push_back(Entry{std::move(n), r});
   memoInsert(idx, h);
-  nodes.try_emplace(r.id(), idx);
+  nodes.try_emplace(r.id(), Slot{idx});
   return r;
 }
 
@@ -460,6 +461,44 @@ camada::SMTExprRef Terms::exactDivision(Op op, camada::SMTExprRef a,
   case Op::SRem: return s.mkBVSRem(a, b);
   default: llvm_unreachable("expected integer division or remainder");
   }
+}
+
+camada::SMTExprRef Terms::floatingPoint(FPOp op,
+    const std::vector<camada::SMTExprRef> &args, const camada::SMTExprRef &exact) {
+  if (!fpAbstraction)
+    return exact;
+  std::vector<camada::SMTSortRef> domain;
+  for (const auto &a : args)
+    domain.push_back(a->Sort);
+  auto it = llvm::find_if(fpFunctions, [&](const FPFunction &f) {
+    return f.op == op && f.domain == domain && f.range == exact->Sort;
+  });
+  if (it == fpFunctions.end()) {
+    auto function = s.mkSymbol("step.fp." + std::to_string(fpFunctions.size()),
+                               s.mkFunctionSort(domain, exact->Sort));
+    fpFunctions.push_back({op, domain, exact->Sort, function});
+    it = std::prev(fpFunctions.end());
+  }
+  auto result = s.mkApply(it->function, args);
+  fpDefinitions.emplace_back(result, exact);
+  // These operations propagate NaNs. Integer conversions cannot produce a
+  // NaN. No real-number identities are assumed for rounded arithmetic.
+  if (result->isFPSort()) {
+    bool floatInput = false;
+    for (const auto &a : args)
+      if (a->isFPSort()) {
+        floatInput = true;
+        addConstraint(fromSolver(s.mkImplies(s.mkFPIsNaN(a), s.mkFPIsNaN(result))));
+      }
+    if (!floatInput)
+      addConstraint(fromSolver(s.mkNot(s.mkFPIsNaN(result))));
+  }
+  return result;
+}
+
+void Terms::constrainFloatingPoint() {
+  for (const auto &[result, exact] : fpDefinitions)
+    s.addConstraint(s.mkEqual(result, exact));
 }
 
 void Terms::constrainDivisions() {
@@ -485,7 +524,28 @@ camada::SMTExprRef Terms::build(const Node &n) {
     }
     auto result = s.mkApply(function, {a, b});
     divisions.push_back({n.op, a, b, result});
+    if (n.op == Op::UDiv)
+      if (const APInt *divisor = constant(n.b); divisor && !divisor->isZero()) {
+        // The quotient bound prevents its product with the divisor wrapping.
+        // A true unsigned quotient's product never exceeds its dividend.
+        auto maximum = solverTerm(bv(APInt::getMaxValue(n.a.width()).udiv(*divisor)));
+        addConstraint(fromSolver(s.mkBVUle(result, maximum)));
+        addConstraint(fromSolver(s.mkBVUle(s.mkBVMul(result, b), a)));
+      }
     return result;
+  }
+  if (productAbstraction && (n.op == Op::Mul || n.op == Op::UMulO || n.op == Op::SMulO) &&
+      !constant(n.a) && !constant(n.b)) {
+    // One function per operation and width, as for divisions. Equal operands
+    // still give equal results; the operands of one node have one order.
+    unsigned key = n.a.width() * 3 + (n.op == Op::Mul ? 0 : n.op == Op::UMulO ? 1 : 2);
+    auto &function = productFunctions[key];
+    if (!function) {
+      auto sort = s.mkBVSort(n.a.width());
+      function = s.mkSymbol("step.product." + std::to_string(key),
+                           s.mkFunctionSort({sort, sort}, n.op == Op::Mul ? sort : s.mkBoolSort()));
+    }
+    return s.mkApply(function, {a, b});
   }
   switch (n.op) {
   case Op::Add: return s.mkBVAdd(a, b);
@@ -590,9 +650,9 @@ std::pair<unsigned, uint32_t> Terms::rank(const Ref &e) const {
   if (constant(e))
     return {3, 0};
   if (auto it = symbols.find(e.id()); it != symbols.end())
-    return {0, it->second};
+    return {0, it->second.order};
   if (auto it = nodes.find(e.id()); it != nodes.end())
-    return {1, it->second};
+    return {1, it->second.idx};
   return {2, 0};
 }
 
@@ -1714,7 +1774,7 @@ int Terms::conjunct(const Ref &g, const Ref &c) const {
     if (!e || (reinterpret_cast<uintptr_t>(e) & 1))
       return nullptr;
     auto it = nodes.find(e);
-    return it == nodes.end() ? nullptr : &entries[it->second].n;
+    return it == nodes.end() ? nullptr : &entries[it->second.idx].n;
   };
   const Node *nc = find(c.id());
   const void *e = g.id();
@@ -2006,6 +2066,20 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       return ite(c, select(b, index), select(d, index));
     }
   }
+  // At this index, replacing the havoc base by its old array changes only
+  // the outside value. Stores and choices commute with that replacement.
+  // Both arrays stay native solver arrays, with no equation per read.
+  if (auto u = under.find(arr.id()); u != under.end() && u->second.size() == 1) {
+    auto l = lambdas.find(u->second.front().id());
+    if (l != lambdas.end() && l->second.inside &&
+        !lambdas.count(l->second.below.id()) && !under.count(l->second.below.id())) {
+      Ref in = l->second.inside(index);
+      if (isTrue(in))
+        return make({Op::Select, arr, index});
+      Ref old = select(preservedArray(arr), index);
+      return isFalse(in) ? old : ite(in, make({Op::Select, arr, index}), old);
+    }
+  }
   bool fresh = !memoFind({Op::Select, arr.id(), index.id(), nullptr, 0, 0});
   Ref r = make({Op::Select, arr, index});
   if (!lambdas.empty() && fresh && under.count(arr.id())) {
@@ -2015,8 +2089,9 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       if (!constrained.insert({cur.id(), index.id()}).second)
         continue;
       if (lambdas.count(cur.id())) {
-        if (!memoFind({Op::Select, cur.id(), index.id(), nullptr, 0, 0}))
-          addConstraint(eq(make({Op::Select, cur, index}), reduce(cur, index)));
+        // A havoc definition itself contains a select of cur. Its presence
+        // does not mean the preservation equation has been asserted.
+        addConstraint(eq(make({Op::Select, cur, index}), reduce(cur, index)));
       } else if (auto u = under.find(cur.id()); u != under.end()) {
         llvm::SmallVector<Ref, 2> kids = u->second;
         for (const Ref &k : kids)
@@ -2027,10 +2102,67 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
   return r;
 }
 
+Ref Terms::preservedArray(const Ref &array) {
+  auto known = [&](const Ref &a) {
+    return preservedArrays.count(a.id()) || !under.count(a.id());
+  };
+  auto value = [&](const Ref &a) {
+    auto it = preservedArrays.find(a.id());
+    return it == preservedArrays.end() ? a : it->second;
+  };
+  llvm::SmallVector<Ref, 16> work{array};
+  while (!work.empty()) {
+    Ref a = work.back();
+    if (known(a)) {
+      work.pop_back();
+      continue;
+    }
+    const Node n = *node(a);
+    if (n.op == Op::Store) {
+      if (!known(n.a)) {
+        work.push_back(n.a);
+        continue;
+      }
+      preservedArrays.try_emplace(a.id(), store(value(n.a), n.b, n.c));
+    } else {
+      assert(n.op == Op::Ite);
+      if (!known(n.b)) {
+        work.push_back(n.b);
+        continue;
+      }
+      if (!known(n.c)) {
+        work.push_back(n.c);
+        continue;
+      }
+      preservedArrays.try_emplace(a.id(), ite(n.a, value(n.b), value(n.c)));
+    }
+    work.pop_back();
+  }
+  return value(array);
+}
+
+Ref Terms::havoc(const camada::SMTSortRef &sort, const std::string &name,
+                 const Ref &below, Def inside) {
+  Ref r(s.mkSymbol(name, sort));
+  // The self select is free inside the range. Equating it to this
+  // definition constrains only the elements that havoc must preserve.
+  auto def = [=, this](const Ref &index) {
+    Ref in = inside(index);
+    if (isFalse(in))
+      return select(below, index);
+    Ref arbitrary = make({Op::Select, r, index});
+    return isTrue(in) ? arbitrary : ite(in, arbitrary, select(below, index));
+  };
+  auto misses = [=, this](const Ref &index) { return isFalse(inside(index)); };
+  lambdas.emplace(r.id(), Lambda{std::move(def), below, std::move(misses), std::move(inside)});
+  preservedArrays.try_emplace(r.id(), below);
+  return r;
+}
+
 Ref Terms::lambda(const camada::SMTSortRef &sort, const std::string &name, Def def,
                   const Ref &below, std::function<bool(const Ref &)> misses) {
   Ref r(s.mkSymbol(name, sort));
-  lambdas.emplace(r.id(), Lambda{std::move(def), below, std::move(misses)});
+  lambdas.emplace(r.id(), Lambda{std::move(def), below, std::move(misses), {}});
   return r;
 }
 
@@ -2193,7 +2325,7 @@ bool Terms::guardStrides(const Ref &e, bool guard, bool *hasArithmetic) {
     auto it = nodes.find(p);
     if (it == nodes.end())
       return nullptr;
-    const Node &n = entries[it->second].n;
+    const Node &n = entries[it->second.idx].n;
     return n.op == Op::Select ? nullptr : &n;
   };
   auto known = [&](const void *p) { return !inner(p) || strides.count(p); };
@@ -2259,7 +2391,7 @@ bool Terms::arithmetic(const Ref &e) {
     auto it = nodes.find(p);
     if (it == nodes.end())
       return nullptr;
-    const Node &n = entries[it->second].n;
+    const Node &n = entries[it->second.idx].n;
     return n.op == Op::Select ? nullptr : &n;
   };
   auto own = [](const Node &n) {
@@ -2307,6 +2439,9 @@ static uint64_t toUnsigned(int64_t v, unsigned w) { return uint64_t(v) & umax(w)
 static bool oneSide(uint64_t lo, uint64_t hi, unsigned w) { return lo >> (w - 1) == hi >> (w - 1); }
 
 std::optional<Terms::Range> Terms::rangeOf(const Ref &e, Known known) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   if (const APInt *c = constant(e))
@@ -2345,10 +2480,10 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
       continue;
     }
     const Node *n = node(x);
-    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul || n->op == Op::Concat;
+    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
+               n->op == Op::Concat || n->op == Op::URem;
     bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
-    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv ||
-                    n->op == Op::URem) &&
+    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv) &&
                    constant(n->b);
     bool bvand = n->op == Op::BVAnd;
     bool ite = n->op == Op::Ite;
@@ -2360,7 +2495,7 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
           !cache.count(k.id()))
         stack.push_back(k);
     if (stack.size() != before) {
-      if (!lookInto(knownItes, ite, known)) { // as on every path
+      if (!lookInto(knownBudget, ite, known)) { // as on every path
         stack.resize(before - 1);
         cache.try_emplace(x.id(), shapes(x, {}));
       }
@@ -2439,8 +2574,8 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::URem:
-    if (const APInt *c = constant(n.b); c && !c->isZero()) {
-      uint64_t lim = c->getZExtValue() - 1;
+    if ((b = get(n.b)) && b->lo > 0 && b->lo <= b->hi) {
+      uint64_t lim = b->hi - 1;
       a = get(n.a);
       r = make(0, a ? std::min(a->hi, lim) : lim, 1);
     }
@@ -2507,6 +2642,9 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
 }
 
 std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known known) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   auto &cache = known ? sscratch : sranges;
@@ -2532,11 +2670,11 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
          {ite ? n->b : arith || ext || byConst ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
-    // Past the budget, an ite whose arms this query has not seen takes them
-    // as on every path.
+    // Past the budget, a term whose operands this query has not seen takes
+    // its range as on every path.
     bool cut = stack.size() != before;
     if (cut) {
-      if (lookInto(knownSItes, ite, known))
+      if (lookInto(knownSBudget, ite, known))
         continue;
       stack.resize(before);
     }
@@ -2621,6 +2759,9 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
 }
 
 int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   auto settle = [orEqual](auto xlo, auto xhi, auto ylo, auto yhi) {
     if (orEqual ? xhi <= ylo : xhi < ylo)
       return 1;
@@ -2642,13 +2783,16 @@ int Terms::decide(const Ref &cmp, Known known, KnownBool truth) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   if (isTrue(cmp))
     return 1;
   if (isFalse(cmp))
     return 0;
   if (depth == 0) {
     decisionBudget = 64;
-    knownItes = knownSItes = MaxKnownItes;
+    resetKnownBudgets();
   }
   if (!decisionBudget)
     return -1;
@@ -2800,6 +2944,9 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   // e's bounds under known as they are now.
   auto now = [&](const Ref &e) {
     unsigned w = e.width();
@@ -3011,12 +3158,14 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
   });
 }
 
-Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
-                   unsigned &budget, KnownBool truth) {
-  if (!budget)
-    return x;
+Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, KnownBool truth) {
+#ifndef NDEBUG
+  FoldGuard query(rangeQueryDepth);
+#endif
   if (auto it = memo.find(x.id()); it != memo.end())
     return it->second;
+  if (!budget)
+    return x;
   if (truth && x.isBool() && !constant(x))
     if (int d = truth(x); d >= 0) {
       --budget;
@@ -3052,9 +3201,16 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
     if (int d = decided(x, known, truth); d >= 0) {
       r = boolean(d);
     } else {
+      // Without truth the walk cannot tell a test the path's guards hold
+      // from any other, so one the bounds do not settle stays the term it
+      // is: rebuilt over its operands as the path sees them, it would be a
+      // second test of the same thing, and the solver would have to prove
+      // the two equal, through a multiplier when they compare products
+      // (#1382). With truth a test the guards hold was settled above.
       auto [p, q] = go2(a, b);
       if (p != a || q != b)
-        r = rebuild(*n, p, q, c);
+        if (Ref s = rebuild(*n, p, q, c); truth || isTrue(s) || isFalse(s))
+          r = s;
     }
     break;
   case Op::Not:
@@ -3138,16 +3294,23 @@ Ref Terms::assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> 
     break;
   }
   }
-  memo[x.id()] = r;
+  // With no budget left, the walk below x may have been cut: a memo kept
+  // between walks must not give that result to one that could go further.
+  if (budget)
+    memo[x.id()] = r;
   return r;
 }
 
-Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth) {
-  llvm::DenseMap<const void *, Ref> memo;
-  clearScratch(); // known stays as it is through the walk
+Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth, Assumed *memo,
+                    bool keep) {
+  Assumed local;
+  if (!keep) {
+    assert(!rangeQueryDepth && "assuming would replace an open range query's scratch");
+    clearScratch(); // known stays as it is through the walk
+  }
   bool outer = inAssuming;
   inAssuming = true;
-  Ref r = assumed(e, known, memo, budget, truth);
+  Ref r = assumed(e, known, memo ? *memo : local, budget, truth);
   inAssuming = outer;
   return r;
 }
@@ -3156,6 +3319,7 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   auto key = std::make_pair(cond.id(), unsigned(holds));
   if (inAssuming || constant(e) || !e.isBV() || noBounds.contains(key))
     return e;
+  assert(!rangeQueryDepth && "given would disturb an open range query");
   auto it = givenBounds.find(key);
   if (it == givenBounds.end()) {
     llvm::SmallDenseMap<const void *, Bounds, 4> got;
@@ -3169,11 +3333,76 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     it = givenBounds.try_emplace(key, std::move(got)).first;
   }
   const auto &got = it->second;
+  // The walk asks for bounds only below e's comparisons, overflow tests and
+  // selects, and a term is younger than every term below it: when each
+  // bounded term was made after all of those, no bound applies and the walk
+  // would give e back.
+  uint32_t young = youngestDecision(e);
+  if (llvm::all_of(got, [&](const auto &kv) {
+        if (auto n = nodes.find(kv.first); n != nodes.end())
+          return young <= n->second.idx;
+        auto x = symbols.find(kv.first);
+        return x != symbols.end() && young <= x->second.birth;
+      }))
+    return e;
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(it->second);
   };
   return assuming(e, known, 64);
+}
+
+uint32_t Terms::youngestDecision(const Ref &e) {
+  if (!node(e))
+    return 0;
+  // Iterative, as a sum can be deeper than the stack: each node after its
+  // operands. Nothing is inserted into nodes here, so its slots stay put.
+  llvm::SmallVector<Ref, 32> stack{e};
+  while (!stack.empty()) {
+    Ref x = stack.back();
+    Slot &slot = nodes.find(x.id())->second;
+    if (slot.decision) {
+      stack.pop_back();
+      continue;
+    }
+    const Node &n = entries[slot.idx].n;
+    uint32_t r = 0;
+    bool ready = true;
+    for (const Ref &k : {n.a, n.b, n.c})
+      if (node(k)) {
+        if (uint32_t d = nodes.find(k.id())->second.decision)
+          r = std::max(r, d - 1);
+        else {
+          stack.push_back(k);
+          ready = false;
+        }
+      }
+    if (!ready)
+      continue;
+    stack.pop_back();
+    switch (n.op) {
+    case Op::Select:
+      r = ~uint32_t(0) - 1;
+      break;
+    case Op::Eq:
+    case Op::Ult:
+    case Op::Ule:
+    case Op::Slt:
+    case Op::Sle:
+    case Op::UAddO:
+    case Op::SAddO:
+    case Op::USubO:
+    case Op::SSubO:
+    case Op::UMulO:
+    case Op::SMulO:
+      r = std::max(r, slot.idx + 1);
+      break;
+    default:
+      break;
+    }
+    slot.decision = r + 1;
+  }
+  return nodes.find(e.id())->second.decision - 1;
 }
 
 Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {

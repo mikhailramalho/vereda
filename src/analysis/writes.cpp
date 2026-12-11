@@ -1,4 +1,5 @@
 #include "analysis/writes.h"
+#include "ir/callee.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
 
@@ -17,7 +18,7 @@ using namespace llvm;
 namespace vereda::analysis {
 
 bool printfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
-  auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+  auto *f = ir::calledFunction(c);
   StringRef format;
   if (!f || !f->isDeclaration() || f->getName() != "printf" ||
       !c.getFunctionType()->isVarArg() || c.getFunctionType()->getNumParams() != 1 ||
@@ -59,6 +60,64 @@ bool printfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
       continue;
     const Value *a = c.getArgOperand(arg++);
     if (format[i] == 'n' && a->getType()->isPointerTy())
+      targets.push_back(a);
+  }
+  return true;
+}
+
+bool scanfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets,
+                 SmallVectorImpl<const Value *> &strings) {
+  auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+  if (!f || !f->isDeclaration())
+    return false;
+  StringRef name = f->getName();
+  name.consume_front("__isoc99_");
+  name.consume_front("__isoc23_");
+  unsigned params = name == "scanf" ? 1 : name == "fscanf" || name == "sscanf" ? 2 : 0;
+  StringRef format;
+  if (!params || !c.getFunctionType()->isVarArg() ||
+      c.getFunctionType()->getNumParams() != params || c.arg_size() < params ||
+      !getConstantStringInfo(c.getArgOperand(params - 1), format) || format.contains('$'))
+    return false;
+  unsigned arg = params;
+  for (size_t i = 0; i < format.size(); ++i) {
+    if (format[i] != '%')
+      continue;
+    if (++i == format.size())
+      return false;
+    if (format[i] == '%')
+      continue;
+    bool suppressed = format[i] == '*';
+    i += suppressed;
+    for (; i < format.size() && isDigit(format[i]); ++i)
+      ;
+    for (; i < format.size() && StringRef("hljztLq").contains(format[i]); ++i)
+      ;
+    if (i == format.size() || !StringRef("diouxXnaAeEfFgGcCsS[").contains(format[i]))
+      return false;
+    char conv = format[i];
+    if (conv == '[') {
+      size_t start = i + 1;
+      if (start < format.size() && format[start] == '^')
+        ++start;
+      if (start < format.size() && format[start] == ']')
+        ++start;
+      i = format.find(']', start);
+      if (i == StringRef::npos)
+        return false;
+    }
+    if (suppressed)
+      continue;
+    if (arg == c.arg_size() || !c.getArgOperand(arg)->getType()->isPointerTy())
+      return false;
+    (conv == 's' || conv == 'S' || conv == '[' ? strings : targets)
+        .push_back(c.getArgOperand(arg++));
+  }
+  // Match the bodyless summary's writable fixed pointer arguments too.
+  for (unsigned i = 0; i < params; ++i) {
+    const Value *a = c.getArgOperand(i);
+    auto *g = dyn_cast<GlobalVariable>(a->stripPointerCasts());
+    if (a->getType()->isPointerTy() && !c.onlyReadsMemory(i) && !(g && g->isConstant()))
       targets.push_back(a);
   }
   return true;
@@ -107,6 +166,7 @@ struct Writes {
   LoopWrites result;
   std::string extendedError;
   SmallVector<const AllocaInst *, 4> calleeLocals;
+  SmallVector<const Value *, 4> scanStrings;
   DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
   SmallVector<const CallBase *, 8> callSites;
   SmallSetVector<const Argument *, 4> formals;
@@ -198,13 +258,24 @@ struct Writes {
   }
 
   void call(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
-    auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+    if (c.isInlineAsm()) {
+      if (!ir::registerOnlyAsm(c))
+        throw Unsupported("a loop transition over inline assembly that may write memory or jump");
+      return;
+    }
+    auto *f = ir::calledFunction(c);
     if (!f)
       throw Unsupported("a loop transition over an indirect call");
     if (!isa<CallInst>(c) || c.hasOperandBundles() ||
-        (c.getCalledFunction() != f && !f->isDeclaration()))
+        (c.getFunctionType() != f->getFunctionType() && !f->isDeclaration()))
       rejectExtended("a loop transition over an indirect or exceptional call");
     StringRef name = f->getName();
+    // A marker on a callee's static local changes the life of that local
+    // only; scan() demands the capture proof of every such local.
+    if (isa<LifetimeIntrinsic>(c))
+      if (auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+          a && a->isStaticAlloca() && a->getFunction() != l.getHeader()->getParent())
+        return;
     if (name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
         name == "__vereda_library_held" || name.starts_with("llvm.lifetime") ||
         name.starts_with("llvm.stacksave") || name.starts_with("llvm.stackrestore"))
@@ -234,6 +305,10 @@ struct Writes {
       result.printfEffects = true;
       return;
     }
+    if (scanfWrites(c, targets, scanStrings)) {
+      result.scanfEffects = true;
+      return;
+    }
     if (c.onlyReadsMemory()) {
       if (!f->isIntrinsic() || c.mayHaveSideEffects())
         rejectExtended("a loop transition over a call to " + name.str());
@@ -261,7 +336,7 @@ struct Writes {
   void mapFormals() {
     DenseMap<const Function *, SmallVector<const CallBase *, 4>> callers;
     for (const CallBase *c : callSites)
-      callers[c->getCalledFunction()].push_back(c);
+      callers[ir::calledFunction(*c)].push_back(c);
     const Function *owner = l.getHeader()->getParent();
     using Roots = SmallSetVector<const Value *, 4>;
     DenseMap<const Argument *, Roots> mapped;
@@ -303,10 +378,9 @@ struct Writes {
       if (found == callers.end())
         throw Unsupported("a loop transition with an unmapped callee argument");
       for (const CallBase *call : found->second) {
-        if (a->getArgNo() >= call->arg_size() ||
-            call->getArgOperand(a->getArgNo())->getType() != a->getType())
+        const Value *actual = ir::calledArgument(*call, *a);
+        if (!actual)
           throw Unsupported("a loop transition with incompatible callee arguments");
-        const Value *actual = call->getArgOperand(a->getArgNo());
         checkActual(actual);
         SmallVector<const Value *, 4> roots;
         getUnderlyingObjects(actual, roots);
@@ -398,7 +472,8 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  if (w.result.printfEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
+  if (w.result.printfEffects || w.result.scanfEffects || w.result.usesMappedRoots ||
+      !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
     w.rejectRecursion();
@@ -411,6 +486,16 @@ LoopWrites scan(const Loop &l) {
         throw Unsupported("a loop transition with an allocation in its body");
     if (w.result.usesMappedRoots)
       w.mapFormals();
+  }
+  // A string call does not add its own target to the write set. Require
+  // every possible object to be covered by an independent loop write.
+  for (const Value *p : w.scanStrings) {
+    SmallVector<const Value *, 4> objects;
+    getUnderlyingObjects(p, objects);
+    if (objects.empty() || llvm::any_of(objects, [&](const Value *o) {
+          return !w.result.objects.contains(o);
+        }))
+      throw Unsupported("a loop transition with a scanf string target not already havocked");
   }
   return std::move(w.result);
 }

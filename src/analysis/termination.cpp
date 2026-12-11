@@ -1,4 +1,5 @@
 #include "analysis/termination.h"
+#include "ir/callee.h"
 #include "analysis/loops.h"
 #include "ir/debug.h"
 #include "ir/load.h"
@@ -11,6 +12,9 @@
 #include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/IR/ConstantRange.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -75,18 +79,41 @@ static bool callsNothing(StringRef name) {
 }
 
 // A jump the CFG does not show: a setjmp or longjmp ir did not lower, one it
-// gave up on, or the builtin and coroutine intrinsics.
+// gave up on, a ucontext switch (setcontext resumes after getcontext), or the
+// builtin and coroutine intrinsics.
 static bool jumps(StringRef name) {
   return name.starts_with("llvm.eh.") || name.starts_with("llvm.coro.") ||
          is_contained<StringRef>({"setjmp", "_setjmp", "__sigsetjmp", "sigsetjmp", "longjmp",
                                   "_longjmp", "siglongjmp", "__longjmp_chk",
-                                  "__vereda_longjmp_unsupported"},
+                                  "__vereda_longjmp_unsupported", "getcontext", "setcontext",
+                                  "swapcontext"},
                                  name);
+}
+
+// Some defined function's address is taken in the IR, or in an inline asm's
+// text (mov f@GOTPCREL(%rip), %rdi), which ir keeps the named function for.
+static bool addressTaken(Module &m) {
+  return any_of(m, [&m](Function &f) {
+    if (!f.isDeclaration() && f.hasAddressTaken())
+      return true;
+    return any_of(instructions(f), [&m](Instruction &inst) {
+      auto *c = dyn_cast<CallBase>(&inst);
+      auto *ia = c ? dyn_cast<InlineAsm>(c->getCalledOperand()) : nullptr;
+      if (!ia)
+        return false;
+      SmallVector<StringRef, 8> names;
+      SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
+      return any_of(names, [&m](StringRef name) {
+        const Function *named = m.getFunction(name);
+        return named && !named->isDeclaration();
+      });
+    });
+  });
 }
 
 // Only this verifier builtin has blocking, rather than C undefined, failure.
 static bool verifierAssume(const CallBase &call) {
-  const Function *callee = call.getCalledFunction();
+  const Function *callee = ir::calledFunction(call);
   return isa<CallInst>(call) && callee && callee->isDeclaration() &&
          callee->getName() == "__VERIFIER_assume" &&
          call.getType()->isVoidTy() && call.arg_size() == 1 &&
@@ -130,8 +157,9 @@ static unsigned paths(const BasicBlock &b, DenseMap<const BasicBlock *, unsigned
     auto *call = dyn_cast<CallInst>(&inst);
     if (!call)
       continue;
-    const Function *callee = call->getCalledFunction();
-    if (!callee || call->hasOperandBundles())
+    const Function *callee = ir::calledFunction(*call);
+    if (!callee || call->hasOperandBundles() ||
+        (!callee->isDeclaration() && call->getFunctionType() != callee->getFunctionType()))
       return memo[&b] = Unknown;
     StringRef name = callee->getName();
     if (callee->isDeclaration() && (is_contained({"abort", "exit", "_Exit"}, name) ||
@@ -239,7 +267,7 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin,
     }
     case Instruction::Call: {
       auto &call = cast<CallInst>(inst);
-      const Function *callee = call.getCalledFunction();
+      const Function *callee = ir::calledFunction(call);
       bool nondet = callee && callee->isDeclaration() &&
                     callee->getName().starts_with("__VERIFIER_nondet_") &&
                     call.arg_empty() && call.getType()->isIntegerTy() &&
@@ -298,8 +326,8 @@ static bool promoteProofCells(Function &f) {
         stores.push_back(store);
         continue;
       } else if (auto *call = dyn_cast<CallInst>(u);
-                 call && call->getCalledFunction() && call->getCalledFunction()->isDeclaration() &&
-                 call->getCalledFunction()->getName() == "__vereda_uninitialised" &&
+                 call && ir::calledFunction(*call) && ir::calledFunction(*call)->isDeclaration() &&
+                 ir::calledFunction(*call)->getName() == "__vereda_uninitialised" &&
                  call->getType()->isVoidTy() && call->arg_size() == 1 &&
                  call->getArgOperand(0) == a && !call->hasOperandBundles()) {
         inert.push_back(call); // The walker treats this preservation marker as a no-op.
@@ -414,7 +442,7 @@ static bool promoteLoopCells(Function &f, bool &copyValid) {
           p = store->getPointerOperand();
           t = store->getValueOperand()->getType();
         } else if (auto *call = dyn_cast<CallInst>(&inst)) {
-          Function *callee = call->getCalledFunction();
+          Function *callee = ir::calledFunction(*call);
           StringRef name = callee ? callee->getName() : StringRef();
           // These declarations cannot write the program's memory. In
           // particular, callsNothing is insufficient: it includes free.
@@ -496,7 +524,7 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
     inst.dropPoisonGeneratingFlags();
     if (auto *call = dyn_cast<CallBase>(&inst)) {
       call->setAttributes(AttributeList{});
-      if (Function *callee = call->getCalledFunction())
+      if (Function *callee = ir::calledFunction(*call))
         callee->setAttributes(callee->isIntrinsic()
                                  ? Intrinsic::getAttributes(f.getContext(), callee->getIntrinsicID(),
                                                             callee->getFunctionType())
@@ -511,11 +539,60 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
   }
 }
 
+// Intersect only outcomes of edges that every arrival at the call crosses.
+// A branch that merely dominates the call can reconverge with either outcome.
+// ConstantRange may overapproximate a disjoint intersection, never omit it.
+static bool combinedLowerBound(Value *value, const APInt &bound, CallInst &call,
+                               const DominatorTree &dt) {
+  ConstantRange possible(bound.getBitWidth(), true);
+  BasicBlock *at = call.getParent();
+  for (const DomTreeNode *node = dt.getNode(at); node; node = node->getIDom()) {
+    auto *branch = dyn_cast<CondBrInst>(node->getBlock()->getTerminator());
+    auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+    if (!cmp)
+      continue;
+    Value *left = cmp->getOperand(0), *right = cmp->getOperand(1);
+    auto predicate = cmp->getPredicate();
+    if (right == value) {
+      std::swap(left, right);
+      predicate = ICmpInst::getSwappedPredicate(predicate);
+    }
+    auto *constant = dyn_cast<ConstantInt>(right);
+    if (left != value || !constant)
+      continue;
+    bool yes = dt.dominates(BasicBlockEdge(branch->getParent(), branch->getSuccessor(0)), at);
+    bool no = dt.dominates(BasicBlockEdge(branch->getParent(), branch->getSuccessor(1)), at);
+    if (yes == no)
+      continue;
+    if (no)
+      predicate = ICmpInst::getInversePredicate(predicate);
+    possible = possible.intersectWith(
+        ConstantRange::makeExactICmpRegion(predicate, constant->getValue()));
+  }
+  return ConstantRange::makeExactICmpRegion(ICmpInst::ICMP_UGE, bound).contains(possible);
+}
+
+// Replace an integer or void call by a fresh nondet value of its type.
+static void replaceByNondet(CallInst *call) {
+  if (!call->getType()->isVoidTy()) {
+    std::string name = "__VERIFIER_nondet_termination_i" +
+                       std::to_string(call->getType()->getIntegerBitWidth());
+    // Function::Create gives a fresh declaration even if the source used
+    // this name, so no existing definition or signature supplies behaviour.
+    auto *nondet = Function::Create(FunctionType::get(call->getType(), false),
+                                    GlobalValue::ExternalLinkage, name, call->getModule());
+    IRBuilder<> builder(call);
+    call->replaceAllUsesWith(builder.CreateCall(nondet));
+  }
+  call->eraseFromParent();
+}
+
 // Replace pure recursive calls only after proving a finite unsigned argument
 // rank for every recursive component. An unchanged argument is allowed only
 // on edges whose graph is acyclic: every call cycle must decrease the rank.
 // Guarding n - d by n >= d proves descent even with bitvector arithmetic;
-// no source or inferred signed-overflow promise is needed.
+// guarding n + d by n <= UMAX - d proves descent of UMAX - n. Neither
+// direction needs a source or inferred signed-overflow promise.
 static bool removeDescendingRecursion(Function &entry,
                                       SmallVectorImpl<Function *> &roots) {
   Module &m = *entry.getParent();
@@ -530,7 +607,7 @@ static bool removeDescendingRecursion(Function &entry,
     for (Function *f : component)
       for (Instruction &inst : instructions(*f))
         if (auto *call = dyn_cast<CallInst>(&inst))
-          if (Function *g = call->getCalledFunction(); g && component.contains(g))
+          if (Function *g = ir::calledFunction(*call); g && component.contains(g))
             edges.push_back(call);
     if (edges.empty())
       continue;
@@ -538,7 +615,10 @@ static bool removeDescendingRecursion(Function &entry,
       return false;
     bool ranked = false;
     unsigned arguments = (*component.begin())->arg_size();
-    for (unsigned index = 0; index < arguments && !ranked; ++index) {
+    // Keep every existing descending candidate first, then try complements.
+    for (unsigned attempt = 0; attempt < 2 * arguments && !ranked; ++attempt) {
+      unsigned index = attempt % arguments;
+      bool increasing = attempt >= arguments;
       Type *type = (*component.begin())->getArg(index)->getType();
       if (!type->isIntegerTy() || any_of(component, [&](Function *f) {
             return index >= f->arg_size() || f->getArg(index)->getType() != type;
@@ -550,7 +630,7 @@ static bool removeDescendingRecursion(Function &entry,
         Function *f = call->getFunction();
         Value *parent = f->getArg(index), *child = call->getArgOperand(index);
         if (child == parent) {
-          neutral[f].push_back(call->getCalledFunction());
+          neutral[f].push_back(ir::calledFunction(*call));
           continue;
         }
         auto *sub = dyn_cast<BinaryOperator>(child);
@@ -563,20 +643,22 @@ static bool removeDescendingRecursion(Function &entry,
           break;
         }
         APInt delta = constant->getValue();
-        if (sub->getOpcode() == Instruction::Add)
+        if ((sub->getOpcode() == Instruction::Add) != increasing)
           delta.negate();
         if (delta.isZero()) {
-          neutral[f].push_back(call->getCalledFunction());
+          neutral[f].push_back(ir::calledFunction(*call));
           continue;
         }
         DominatorTree dt(*f);
-        Constant *bound = ConstantInt::get(type, delta);
+        APInt limit = increasing ? APInt::getMaxValue(delta.getBitWidth()) - delta : delta;
+        Constant *bound = ConstantInt::get(type, limit);
+        ICmpInst::Predicate predicate = increasing ? ICmpInst::ICMP_ULE : ICmpInst::ICMP_UGE;
         const DomTreeNode *node = dt.getNode(call->getParent());
-        while (node && isImpliedByDomCondition(ICmpInst::ICMP_UGE, parent, bound,
+        while (node && isImpliedByDomCondition(predicate, parent, bound,
                                                 node->getBlock()->getTerminator(),
                                                 m.getDataLayout()) != true)
           node = node->getIDom();
-        if (!node) {
+        if (!node && !combinedLowerBound(parent, delta, *call, dt)) {
           valid = false;
           break;
         }
@@ -612,30 +694,133 @@ static bool removeDescendingRecursion(Function &entry,
   }
   if (remove.empty())
     return false;
-  for (CallInst *call : remove) {
-    if (!call->getType()->isVoidTy()) {
-      std::string name = "__VERIFIER_nondet_termination_i" +
-                         std::to_string(call->getType()->getIntegerBitWidth());
-      // Function::Create gives a fresh declaration even if the source used
-      // this name, so no existing definition or signature supplies behaviour.
-      auto *nondet = Function::Create(FunctionType::get(call->getType(), false),
-                                      GlobalValue::ExternalLinkage, name, m);
-      IRBuilder<> builder(call);
-      call->replaceAllUsesWith(builder.CreateCall(nondet));
-    }
-    call->eraseFromParent();
-  }
+  for (CallInst *call : remove)
+    replaceByNondet(call);
   return true;
 }
 
+// Why an inline asm ir left in place may hide a loop from the proof and the
+// walk, or nothing when it runs to its end and goes on at the next
+// instruction: x86 AT&T code whose every statement is one of these.
+// A move, a port read or write, a bit test or a subtract with borrow: none of
+// them jumps, calls, loops or waits, and one that faults ends the run.
+// A string instruction, alone or under a repeat prefix: each step takes one
+// from the count register and the repeat ends at zero, so it ends after at
+// most 2^64 steps. The walker gives an asm's register outputs unknown values
+// and keeps memory as it is, so one that writes memory (ins, movs, stos)
+// passes only where the asm says it writes memory, which the walker refuses.
+// A call to a symbol the module does not define, as a call to a bodyless
+// function: it returns or blocks, unless it may call back into the program.
+// It may also write through what it is given, so it too passes only where
+// the asm says it writes memory, but for the kernel's __get_user_N, which
+// read user memory into registers and call nothing. No call passes while
+// any asm of the module, reached or not, may define a symbol, nor with
+// module-level asm, nor to a linker's __start_ or __stop_ symbol. A label, a directive, any other prefix (lock) or
+// mnemonic and a control character are refused, so jumps and code in
+// another section stay refused.
+// This proof takes no fact about memory or a result across the asm.
+static std::string refusedAsm(const CallBase &c, bool callbacks) {
+  const std::string refused = "inline assembly";
+  auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand());
+  if (!ia || !isa<CallInst>(c) || c.doesNotReturn() || c.hasOperandBundles() || ia->canThrow() ||
+      ia->getDialect() != InlineAsm::AD_ATT || !c.getModule()->getTargetTriple().isX86() ||
+      // The assembler ends a statement at a carriage return too.
+      any_of(ia->getAsmString(), [](char ch) { return !isPrint(ch) && ch != '\t' && ch != '\n'; }))
+    return refused;
+  // As the walker has it (ir::registerOnlyAsm); an asm goto is refused above.
+  bool writesMemory = any_of(ia->ParseConstraints(), [](const InlineAsm::ConstraintInfo &ci) {
+    return (ci.Type == InlineAsm::isOutput && ci.isIndirect) ||
+           (ci.Type == InlineAsm::isClobber && ci.Codes[0] == "{memory}");
+  });
+  bool repeat = false; // a repeat prefix waits for its string instruction
+  SmallVector<StringRef, 8> statements;
+  SplitString(ia->getAsmString(), statements, "\n;");
+  for (StringRef statement : statements) {
+    SmallVector<StringRef, 4> words;
+    SplitString(statement, words, " \t");
+    ArrayRef<StringRef> w(words);
+    if (w.empty())
+      continue;
+    if (is_contained<StringRef>({"rep", "repe", "repz", "repne", "repnz"}, w[0])) {
+      if (repeat)
+        return refused;
+      repeat = true;
+      w = w.drop_front();
+      if (w.empty())
+        continue;
+    }
+    StringRef mnemonic = w[0];
+    bool reads = is_contained<StringRef>({"outsb", "outsw", "outsl", "lodsb", "lodsw", "lodsl",
+                                          "lodsq", "cmpsb", "cmpsw", "cmpsl", "cmpsq", "scasb",
+                                          "scasw", "scasl", "scasq"},
+                                         mnemonic);
+    bool writes = is_contained<StringRef>({"insb", "insw", "insl", "movsb", "movsw", "movsl",
+                                           "movsq", "stosb", "stosw", "stosl", "stosq"},
+                                          mnemonic);
+    if (reads || writes) {
+      if (w.size() != 1 || (writes && !writesMemory))
+        return refused;
+      repeat = false;
+      continue;
+    }
+    if (repeat)
+      return refused;
+    if (mnemonic == "call") {
+      StringRef symbol = w.size() == 2 ? w[1] : "";
+      const GlobalValue *defined = c.getModule()->getNamedValue(symbol);
+      if (symbol.empty() || isDigit(symbol[0]) ||
+          !all_of(symbol, [](char ch) { return isAlnum(ch) || ch == '_'; }) ||
+          (defined && !defined->isDeclaration()) || jumps(symbol) ||
+          // The linker points these at a section, which an asm may fill
+          // with code.
+          symbol.starts_with("__start_") || symbol.starts_with("__stop_") ||
+          // ir keeps every asm that may define a symbol, reached or not.
+          any_of(*c.getModule(), [](const Function &f) {
+            return any_of(instructions(f), [](const Instruction &inst) {
+              auto *other = dyn_cast<CallBase>(&inst);
+              auto *text = other ? dyn_cast<InlineAsm>(other->getCalledOperand()) : nullptr;
+              return text && ir::asmMayDefineSymbol(*text);
+            });
+          }))
+        return refused;
+      if (is_contained<StringRef>({"__get_user_1", "__get_user_2", "__get_user_4",
+                                   "__get_user_8", "__get_user_X"},
+                                  symbol))
+        continue;
+      if (!writesMemory)
+        return refused;
+      if (callbacks && !callsNothing(symbol))
+        return "call to " + symbol.str() + " from inline assembly";
+      continue;
+    }
+    if (!is_contained<StringRef>({"mov", "movb", "movw", "movl", "movq", "inb", "inw", "inl",
+                                  "outb", "outw", "outl", "bt", "btw", "btl", "btq", "sbb",
+                                  "sbbb", "sbbw", "sbbl", "sbbq"},
+                                 mnemonic))
+      return refused;
+  }
+  return repeat ? refused : "";
+}
+
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
-  auto *callee = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
+  auto *callee = ir::calledFunction(c);
   std::string at = " at " + ir::location(c).display();
-  // ir lowers indirect calls to direct ones and the inline assembly it knows.
+  // ir lowers the inline assembly it knows; the walker gives the outputs of
+  // the rest unknown values, or refuses one that may write memory.
+  if (c.isInlineAsm()) {
+    if (std::string why = refusedAsm(c, callbacks); !why.empty())
+      note(result.unseen, why + at +
+                              (why.starts_with("call to ")
+                                   ? ", which may call a function whose address is taken"
+                                   : ""));
+    return;
+  }
+  // ir lowers indirect calls to direct ones.
   if (!callee)
-    return note(result.unseen, "indirect call or inline assembly" + at);
-  // The walker refuses both, so it cannot vouch for them either.
-  if (isa<InvokeInst>(c) || (!c.getCalledFunction() && !callee->isDeclaration()))
+    return note(result.unseen, "indirect call" + at);
+  // This certificate needs an ordinary call with a matching signature.
+  // The walker also models absent formals, but this proof does not bind them.
+  if (isa<InvokeInst>(c) || (c.getFunctionType() != callee->getFunctionType() && !callee->isDeclaration()))
     return note(result.unseen, "invoke or call with a mismatched signature" + at);
   if (jumps(callee->getName()))
     return note(result.unseen, "non-local jump" + at);
@@ -700,7 +885,7 @@ static bool walksNarrowObject(Value *p, const Loop &l, ScalarEvolution &se) {
   // allocators, derive the extent from the standard's argument semantics
   // instead of treating such an annotation as an object-size upper bound.
   if (auto *allocation = dyn_cast<CallBase>(object)) {
-    Function *callee = allocation->getCalledFunction();
+    Function *callee = ir::calledFunction(*allocation);
     LibFunc function;
     if (!callee || !callee->isDeclaration() || !isa<CallInst>(allocation) ||
         allocation->hasOperandBundles() ||
@@ -860,8 +1045,7 @@ void Prover::visit(Function &entry) {
 
 Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
   Module &m = *entry.getParent();
-  Prover p{TargetLibraryInfoImpl(m.getTargetTriple()),
-           any_of(m, [](Function &f) { return !f.isDeclaration() && f.hasAddressTaken(); })};
+  Prover p{TargetLibraryInfoImpl(m.getTargetTriple()), addressTaken(m)};
   // ir keeps them all, used or not.
   if (any_of(m.global_values(), [](GlobalValue &g) { return ir::runsAtLoad(g); }))
     Prover::note(p.result.unseen, "constructors, destructors or ifuncs");
@@ -964,16 +1148,82 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
   }
   if (!p.callbacks)
     assumeExits(functions, *main, origin);
+  // A helper is loop-free total integer code without an assumption once its
+  // own helper calls are inlined (totalIntegerSSA checks those calls as it
+  // checks a recursive component's). Inlining a call to one gives SCEV only
+  // its result. Where no branch, assumption, memory access, other call or
+  // return to a caller depends on that result, a fresh nondet value stands
+  // for it with the same counts, where inlining a chain of helpers each
+  // calling the next twice copies the last one exponentially often (#1314).
+  SmallPtrSet<Function *, 16> helpers;
+  {
+    SmallVector<Function *, 16> loopFree;
+    for (Function *f : functions)
+      if (LoopInfo(DominatorTree(*f)).empty())
+        loopFree.push_back(f);
+    for (bool grown = true; grown;) {
+      grown = false;
+      for (Function *f : loopFree)
+        if (!helpers.contains(f) && totalIntegerSSA(*f, nullptr, &helpers)) {
+          helpers.insert(f);
+          grown = true;
+        }
+    }
+  }
+  for (Function *f : functions) {
+    auto helperCall = [&](Instruction &inst) {
+      auto *call = dyn_cast<CallInst>(&inst);
+      Function *callee = call ? ir::calledFunction(*call) : nullptr;
+      return callee && helpers.contains(callee) &&
+             call->getFunctionType() == callee->getFunctionType() &&
+             !call->hasOperandBundles() && !call->isMustTailCall();
+    };
+    SmallPtrSet<Instruction *, 32> used;
+    SmallVector<Instruction *, 64> work;
+    for (Instruction &inst : instructions(*f))
+      if (!helperCall(inst) && !(isa<ReturnInst>(inst) && f == main) &&
+          !is_contained<unsigned>({Instruction::PHI, Instruction::Add, Instruction::Sub,
+                                   Instruction::Mul, Instruction::And, Instruction::Or,
+                                   Instruction::Xor, Instruction::Select, Instruction::Trunc,
+                                   Instruction::ZExt, Instruction::SExt, Instruction::ICmp,
+                                   Instruction::Shl, Instruction::LShr, Instruction::AShr},
+                                  inst.getOpcode()) &&
+          used.insert(&inst).second)
+        work.push_back(&inst);
+    while (!work.empty())
+      for (Value *operand : work.pop_back_val()->operands())
+        if (auto *inst = dyn_cast<Instruction>(operand); inst && used.insert(inst).second)
+          work.push_back(inst);
+    SmallVector<CallInst *, 8> unused;
+    for (Instruction &inst : instructions(*f))
+      if (helperCall(inst) && !used.contains(&inst))
+        unused.push_back(cast<CallInst>(&inst));
+    for (CallInst *call : unused)
+      replaceByNondet(call);
+  }
+  // The functions the copy's entry still reaches.
+  auto reach = [&] {
+    SmallVector<Function *, 16> reached{main};
+    SmallPtrSet<Function *, 16> seen{main};
+    for (size_t i = 0; i < reached.size(); ++i)
+      for (Instruction &inst : instructions(*reached[i]))
+        if (auto *call = dyn_cast<CallInst>(&inst))
+          if (Function *callee = ir::calledFunction(*call);
+              callee && !callee->isDeclaration() && seen.insert(callee).second)
+            reached.push_back(callee);
+    return reached;
+  };
+  SmallVector<Function *, 16> reached = reach();
   // Inline loop-free callees left with only total integer operations, such
   // as assume_abort_if_not, so their assumptions reach the caller's loops.
   // The audit above rules out recursion.
   for (bool inlined = true; inlined;) {
     inlined = false;
     SmallVector<CallInst *, 8> calls; // inlining splits blocks: collect first
-    for (Function *f : functions)
+    for (Function *f : reached)
       for (Instruction &inst : instructions(*f))
         if (auto *call = dyn_cast<CallInst>(&inst))
-          if (Function *callee = call->getCalledFunction();
+          if (Function *callee = ir::calledFunction(*call);
               callee && !callee->isDeclaration() && totalIntegerSSA(*callee, origin) &&
               LoopInfo(DominatorTree(*callee)).empty())
             calls.push_back(call);
@@ -982,15 +1232,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
       inlined |= InlineFunction(*call, info).isSuccess();
     }
   }
-  // The functions the copy's entry still reaches.
-  SmallVector<Function *, 16> reached{main};
-  SmallPtrSet<Function *, 16> seen{main};
-  for (size_t i = 0; i < reached.size(); ++i)
-    for (Instruction &inst : instructions(*reached[i]))
-      if (auto *call = dyn_cast<CallInst>(&inst))
-        if (Function *callee = call->getCalledFunction();
-            callee && !callee->isDeclaration() && seen.insert(callee).second)
-          reached.push_back(callee);
+  reached = reach();
   bool trusted = any_of(reached, [&](Function *f) {
     return any_of(instructions(*f), [&](const Instruction &inst) {
       return inst.getMetadata("vereda.verifier.assume") == origin;

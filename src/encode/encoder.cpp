@@ -155,8 +155,10 @@ std::optional<Terms::Bounds> Encoder::known(const Facts &facts, const Term &x) {
 Term Encoder::assuming(Term e) {
   if (!facts.size() || t.constant(e))
     return e;
-  if (!assumedFacts.same(facts)) {
+  bool same = assumedFacts.same(facts);
+  if (!same) {
     assumedCache.clear();
+    assumedNodes.clear();
     assumedFacts = facts;
   }
   if (auto it = assumedCache.find(e.id()); it != assumedCache.end())
@@ -170,8 +172,14 @@ Term Encoder::assuming(Term e) {
     Term v = root(facts, x);
     return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : decideFloat(x);
   };
-  Term r = e.isBool() ? t.assuming(e, [&](const Term &x) { return known(facts, x); }, 256, truth)
-                      : t.assuming(e, [&](const Term &x) { return known(facts, x); });
+  // The ranges the last walk found under these facts hold here too: a
+  // value built over many steps is then walked one step per query instead
+  // of to the node budget, so a fact far below it still folds (#1258).
+  bool keep = same && t.scratchClears == assumedClears;
+  auto bounds = [&](const Term &x) { return known(facts, x); };
+  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, nullptr, keep)
+                      : t.assuming(e, bounds, 256, {}, &assumedNodes, keep);
+  assumedClears = t.scratchClears;
   assumedCache[e.id()] = r;
   return r;
 }
@@ -341,8 +349,15 @@ Term Encoder::value(const Value *v) {
       return r;
     }
     if (auto *ce = dyn_cast<ConstantExpr>(val)) {
-      if (auto *g = dyn_cast<GEPOperator>(ce))
-        return gep(*g);
+      if (auto *g = dyn_cast<GEPOperator>(ce)) {
+        if (!g->hasAllConstantIndices())
+          return gep(*g);
+        Term base = value(g->getPointerOperand());
+        auto it = constantGeps.find(ce);
+        if (it == constantGeps.end() || it->second.first != base)
+          it = constantGeps.insert_or_assign(ce, std::make_pair(base, gep(*g, base))).first;
+        return it->second.second;
+      }
       if (ce->isCast())
         return castTo(ce->getOpcode(), ce->getOperand(0), ce->getType());
       if (Instruction::isBinaryOp(ce->getOpcode()))
@@ -453,7 +468,7 @@ Term Encoder::resize(Term v, unsigned width, bool isSigned) {
   return from > width ? t.extract(v, width - 1, 0) : v;
 }
 
-Term Encoder::gep(const GEPOperator &g) {
+Term Encoder::gep(const GEPOperator &g, Term base) {
   unsigned bits = mem.pointerBits();
   APInt offset(bits, 0);
   SmallMapVector<Value *, APInt, 4> variable;
@@ -463,7 +478,7 @@ Term Encoder::gep(const GEPOperator &g) {
   Term delta = t.bv(offset);
   for (auto &[index, scale] : variable)
     delta = t.add(delta, t.mul(resize(value(index), bits, true), t.bv(scale)));
-  return mem.advance(value(g.getPointerOperand()), delta);
+  return mem.advance(base ? base : value(g.getPointerOperand()), delta);
 }
 
 // x86_fp80 stores an explicit integer bit at bit 63 (0 when the 15-bit biased
@@ -1334,8 +1349,10 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
       if (!(c->convertToInteger(r, APFloat::rmTowardZero, &exact) & APFloat::opInvalidOp))
         return to == 1 ? t.boolean(r[0]) : t.bv(r);
     }
-    Term r = t.fromSolver(opcode == Instruction::FPToSI ? s.mkFPToSBV(fp(op), to)
-                                                        : s.mkFPToUBV(fp(op), to));
+    auto x = fp(op);
+    Term r = t.fromSolver(t.floatingPoint(
+        opcode == Instruction::FPToSI ? Terms::FPOp::ToSigned : Terms::FPOp::ToUnsigned,
+        {x}, opcode == Instruction::FPToSI ? s.mkFPToSBV(x, to) : s.mkFPToUBV(x, to)));
     return to == 1 ? t.eq(r, t.bv(1, 1)) : r;
   }
   case Instruction::SIToFP:
@@ -1349,10 +1366,12 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
       return floatValue(r, dst);
     }
     camada::SMTExprRef x = t.solverTerm(a);
-    return bits(opcode == Instruction::SIToFP
-                    ? s.mkSBVToFP(x, fpSort(dst), roundingFor(mode, dst))
-                    : s.mkUBVToFP(x, fpSort(dst), roundingFor(mode, dst)),
-                dst);
+    auto rounding = roundingFor(mode, dst);
+    return bits(t.floatingPoint(
+        opcode == Instruction::SIToFP ? Terms::FPOp::FromSigned : Terms::FPOp::FromUnsigned,
+        {x, rounding}, opcode == Instruction::SIToFP
+            ? s.mkSBVToFP(x, fpSort(dst), rounding)
+            : s.mkUBVToFP(x, fpSort(dst), rounding)), dst);
   }
   case Instruction::FPExt:
   case Instruction::FPTrunc: {
@@ -1382,8 +1401,11 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
       r = fromBVFloat(s.mkFPToFP(bvFloat(a, src), fpSort(dst, camada::FPEncoding::BV),
                                  roundingFor(mode, useNative(src) ? dst : src)),
                       dst);
-    else
-      r = bits(s.mkFPToFP(fp(op), fpSort(dst), roundingFor(mode, dst)), dst);
+    else {
+      auto x = fp(op), rounding = roundingFor(mode, dst);
+      r = bits(t.floatingPoint(Terms::FPOp::Convert, {x, rounding},
+                              s.mkFPToFP(x, fpSort(dst), rounding)), dst);
+    }
     // A NaN that did not fold (a native one widened to x86_fp80) keeps the
     // encoding's bits, but is known to be a NaN.
     if (isNaN(c))
@@ -1498,8 +1520,14 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
     switch (opcode) {
     case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, roundingFor(mode, ty)), ty); break;
     case Instruction::FSub: result = bits(s.mkFPSub(a, b, roundingFor(mode, ty)), ty); break;
-    case Instruction::FMul: result = bits(s.mkFPMul(a, b, roundingFor(mode, ty)), ty); break;
-    case Instruction::FDiv: result = bits(s.mkFPDiv(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FMul:
+    case Instruction::FDiv: {
+      auto rounding = roundingFor(mode, ty);
+      bool divide = opcode == Instruction::FDiv;
+      result = bits(t.floatingPoint(divide ? Terms::FPOp::Div : Terms::FPOp::Mul,
+          {a, b, rounding}, divide ? s.mkFPDiv(a, b, rounding) : s.mkFPMul(a, b, rounding)), ty);
+      break;
+    }
     case Instruction::FRem: {
       // fp.rem is IEEE remainder, whose quotient rounds to nearest; frem is
       // C's fmod, whose quotient truncates. They differ where the remainder

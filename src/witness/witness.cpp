@@ -14,6 +14,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <map>
 #include <random>
+#include <set>
 #include <unordered_map>
 
 using namespace llvm;
@@ -58,8 +59,8 @@ static void writeQuoted(raw_ostream &os, StringRef s) {
   os << '"';
   size_t start = 0;
   for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '"' || s[i] == '\\') {
-      os << s.slice(start, i) << '\\' << s[i];
+    if (s[i] == '"' || s[i] == '\\' || s[i] == '\n') {
+      os << s.slice(start, i) << '\\' << (s[i] == '\n' ? 'n' : s[i]);
       start = i + 1;
     }
   }
@@ -173,7 +174,7 @@ static std::optional<std::pair<unsigned, unsigned>> keyword(const Source &file, 
     return std::nullopt;
   auto isIdent = [](char c) { return isAlnum(c) || c == '_'; };
   StringRef word = text.drop_front(pos).take_while(isIdent);
-  if (word == "while" || word == "for")
+  if (word == "while" || word == "for" || word == "do")
     return std::pair<unsigned, unsigned>{line, col};
   StringRef before = text.take_front(pos).rtrim();
   if (!before.consume_back("("))
@@ -287,9 +288,10 @@ static std::string constraint(solver::Model &model, const walker::Trace &trace,
   return "";
 }
 
-// An entry's type and metadata, format 2.0, for unreach-call from entry.
+// An entry's type and metadata, format 2.0, for the selected property.
 static void header(raw_ostream &w, StringRef entryType, const std::map<std::string, Source> &files,
-                   const WitnessModuleInfo &info, StringRef entry) {
+                   const WitnessModuleInfo &info, StringRef entry,
+                   Specification specification = Specification::UnreachCall) {
   char now[32];
   std::time_t t = std::time(nullptr);
   std::strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
@@ -324,8 +326,25 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
     writeQuoted(w, toHex(SHA256::hash(arrayRefFromStringRef(source.text())), /*LowerCase=*/true));
     w << "\n";
   }
+  // The property file's text: valid-memsafety has a CHECK line per formula.
+  SmallVector<StringRef, 3> formulas;
+  switch (specification) {
+  case Specification::UnreachCall: formulas = {"G ! call(reach_error())"}; break;
+  case Specification::NoOverflow: formulas = {"G ! overflow"}; break;
+  case Specification::Termination: formulas = {"F end"}; break;
+  case Specification::ValidMemSafety:
+    formulas = {"G valid-free", "G valid-deref", "G valid-memtrack"};
+    break;
+  case Specification::ValidMemCleanup: formulas = {"G valid-memcleanup"}; break;
+  }
+  std::string text;
+  for (StringRef formula : formulas) {
+    if (!text.empty())
+      text += '\n';
+    text += ("CHECK( init(" + entry + "()), LTL(" + formula + ") )").str();
+  }
   w << "      specification: ";
-  writeQuoted(w, "CHECK( init(" + entry.str() + "()), LTL(G ! call(reach_error())) )");
+  writeQuoted(w, text);
   w << "\n"
     << "      data_model: "
     << (info.pointerBitWidth == 32 ? "\"ILP32\"" : "\"LP64\"") << "\n"
@@ -400,6 +419,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   std::string content;
   raw_string_ostream os(content);
   std::optional<walker::Step> target;
+  std::optional<ir::SourceLoc> unreplayedScalar;
   size_t lastBranching = std::string::npos; // where the last waypoint starts, if branching
   // The input file of each interned location, or null.
   DenseMap<uint32_t, const Source *> sourceByLoc;
@@ -414,6 +434,14 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
            << ":" << loc.col << " (" << trace.text(step) << "): " << reason << "\n";
   };
   auto visit = [&](const walker::Step &step) {
+    if (step.kind == walker::Step::ScalarSummary) {
+      const APInt *entered = model.value(step.guard);
+      if (!entered || !entered->isZero()) {
+        unreplayedScalar = trace.loc(step);
+        return true;
+      }
+      return false;
+    }
     bool isCheck = step.kind == walker::Step::Check;
     if ((isCheck && step.check != violated) || step.kind == walker::Step::Assignment ||
         step.kind == walker::Step::Assumption)
@@ -465,7 +493,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     return false;
   };
   size_t range = 0;
-  for (size_t pos = 0; pos < trace.size() && !target;) {
+  for (size_t pos = 0; pos < trace.size() && !target && !unreplayedScalar;) {
     const auto &ranges = trace.summaryRanges();
     if (range >= ranges.size() || ranges[range].begin != pos) {
       visit(trace[pos++]);
@@ -477,7 +505,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     if (count) {
       // APInt keeps the loop's own width; no host-width trip-count limit.
       APInt iteration(count->getBitWidth(), 0), trips = *count;
-      for (; iteration.ult(trips) && !target; ++iteration)
+      for (; iteration.ult(trips) && !target && !unreplayedScalar; ++iteration)
         for (size_t i = summary.begin; i < summary.end; ++i) {
           walker::Step step = trace[i];
           // Assignment/assumption terms are irrelevant to violation witnesses.
@@ -499,6 +527,10 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     }
     pos = summary.end;
   }
+  if (unreplayedScalar)
+    return createStringError("cannot write a violation witness across an unreplayed "
+                             "scalar loop summary at " +
+                             unreplayedScalar->display());
   // The witness states unreach-call, which only a call to reach_error
   // violates.
   if (!target || trace.text(*target) != "reach_error")
@@ -523,12 +555,45 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   return Error::success();
 }
 
-Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ostream &os) {
+Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ostream &os,
+                         ArrayRef<LoopInvariant> invariants, Specification specification) {
   auto files = inputFiles(info);
   if (files.empty())
     return createStringError("no input file can be read");
-  header(os, "invariant_set", files, info, entry);
-  os << "  content: []\n";
+  header(os, "invariant_set", files, info, entry, specification);
+  // Only unreach-call collects source annotations yet.
+  if (specification != Specification::UnreachCall)
+    invariants = {};
+  std::string content;
+  raw_string_ostream out(content);
+  std::set<std::tuple<std::string, unsigned, unsigned, std::string>> seen;
+  for (const auto &invariant : invariants) {
+    const auto &loc = invariant.location;
+    auto file = files.find(loc.file);
+    if (file == files.end() || !loc.line)
+      continue;
+    auto point = keyword(file->second, loc.line, loc.col);
+    if (!point)
+      continue;
+    StringRef word = file->second.line(point->first).drop_front(point->second - 1)
+                         .take_while([](char c) { return isAlnum(c) || c == '_'; });
+    if ((word != "for" && word != "while" && word != "do") ||
+        !seen.emplace(loc.file, point->first, point->second,
+                                invariant.expression).second)
+      continue;
+    out << "    - invariant:\n        type: loop_invariant\n        location:\n          file_name: ";
+    writeQuoted(out, loc.file);
+    out << "\n          line: " << point->first << "\n          column: " << point->second
+        << "\n          function: ";
+    writeQuoted(out, loc.function);
+    out << "\n        value: ";
+    writeQuoted(out, invariant.expression);
+    out << "\n        format: c_expression\n";
+  }
+  if (content.empty())
+    os << "  content: []\n";
+  else
+    os << "  content:\n" << content;
   return Error::success();
 }
 

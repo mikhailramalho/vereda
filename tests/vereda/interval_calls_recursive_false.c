@@ -1,8 +1,8 @@
 // RUN: -m32 --k-induction --max-k-step 5
 // RUN: -m64 --k-induction --max-k-step 5
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT-NOT: Loop invariant candidate
-// Recursive calls conservatively suppress interval candidates.
+// EXPECT: Loop invariant candidate
+// Recursive summaries retain candidates in the caller.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);
 int status;

@@ -99,6 +99,18 @@ public:
   bool hasAbstractDivisions() const { return !divisions.empty(); }
   // Assert exact equations in the caller's temporary solver scope.
   void constrainDivisions();
+  // Enable only on the inductive step, before building any terms. A product
+  // of two non-constant terms, and its overflow test, become unknown functions
+  // of the operands. Nothing asserts their exact equations afterwards (#1363).
+  void abstractProducts() { productAbstraction = true; }
+  // Enable only on the inductive step. Each function has its own operation,
+  // argument sorts and result sort; rounding modes are arguments too.
+  void abstractFloatingPoint() { fpAbstraction = true; }
+  enum class FPOp { Div, Mul, ToSigned, ToUnsigned, FromSigned, FromUnsigned, Convert };
+  camada::SMTExprRef floatingPoint(FPOp op, const std::vector<camada::SMTExprRef> &args,
+                                  const camada::SMTExprRef &exact);
+  bool hasAbstractFloatingPoint() const { return !fpDefinitions.empty(); }
+  void constrainFloatingPoint();
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
   // Swaps the solver's instance for a fresh one over the same terms and
@@ -141,7 +153,8 @@ public:
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
     Ref r(s.mkSymbol(name, sort));
     if (!walkDone)
-      symbols.try_emplace(r.id(), static_cast<uint32_t>(symbols.size()));
+      symbols.try_emplace(r.id(), Symbol{static_cast<uint32_t>(symbols.size()),
+                                         static_cast<uint32_t>(entries.size())});
     return r;
   }
 
@@ -208,6 +221,10 @@ public:
   using Def = std::function<Ref(const Ref &)>;
   Ref lambda(const camada::SMTSortRef &sort, const std::string &name, Def def,
              const Ref &below = {}, std::function<bool(const Ref &)> misses = {});
+  // A fresh array, arbitrary where inside(index) holds and equal to below
+  // elsewhere.
+  Ref havoc(const camada::SMTSortRef &sort, const std::string &name,
+            const Ref &below, Def inside);
   // e with the symbol from replaced by to, folded again.
   Ref substitute(const Ref &e, const Ref &from, const Ref &to);
 
@@ -311,8 +328,17 @@ public:
   // equal to (or always is) reads below it (or the value stored), through
   // not, and, or, ite, concat, extract, extensions and a select's index,
   // over at most a budget of nodes. Equal to e only where known's bounds
-  // hold, so it is never cached here; e itself when nothing folds.
-  Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {});
+  // hold, so it is never cached here; e itself when nothing folds. A caller
+  // that asks under one known and truth again and again passes a memo to
+  // keep between its calls: it holds the nodes the budget did not cut, which
+  // a later walk takes from it at no cost to its budget. keep, which a caller
+  // passes when its known is that of the last walk and scratchClears has not
+  // changed since, keeps the ranges that walk found.
+  using Assumed = llvm::DenseMap<const void *, Ref>;
+  Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {},
+               Assumed *memo = nullptr, bool keep = false);
+  // How many times the ranges found under a known have been dropped.
+  uint64_t scratchClears = 0;
   // e where cond holds (or fails, when !holds), as assuming rebuilds it
   // under the bounds narrow finds in cond; e itself inside an assuming walk,
   // whose range queries share one cache.
@@ -378,12 +404,18 @@ private:
   Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps, Join join = Join::Top);
   // select without the cache below.
   Ref uncached(const Ref &array, const Ref &index);
+  // Replace one havoc base by below through array stores and choices.
+  // The caller has checked that below contains no lambda.
+  Ref preservedArray(const Ref &array);
   // decide without clearing scratch, for queries under one known.
   int decided(const Ref &cmp, Known known, KnownBool truth = {}, unsigned depth = 0);
   unsigned decisionBudget = 64;
+  // The entry index plus one of the youngest comparison, overflow test or
+  // select at or below e, 0 for none; a select counts as younger than every
+  // term, as the walk compares its index with a new equality.
+  uint32_t youngestDecision(const Ref &e);
   // One node of assuming's walk, memoised in memo, over budget nodes.
-  Ref assumed(const Ref &x, Known known, llvm::DenseMap<const void *, Ref> &memo,
-              unsigned &budget, KnownBool truth);
+  Ref assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, KnownBool truth);
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
@@ -486,6 +518,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   void factors(const Ref &e, llvm::APInt &k, llvm::SmallVectorImpl<Ref> &out);
   // Whether an assuming walk is running (given).
   bool inAssuming = false;
+  // Updated only in assertion builds. Keep the layout independent of NDEBUG:
+  // unit tests enable their own assertions even with a release library.
+  unsigned rangeQueryDepth = 0;
   // cmp(a, b) for a comparison op, pushed into an ite on either side whose
   // condition says something about the other side: cmp(s, ite(c, x, y)) is
   // ite(c, cmp(s given c, x), cmp(s given !c, y)). Null when it does not.
@@ -495,14 +530,22 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
 
   camada::SMTSolver &s;
   // Pointer-stable storage for built nodes, indexed by memoBuckets (open-
-  // addressed hash-consing table) and nodes (id -> entry index).
+  // addressed hash-consing table) and nodes (id -> entry index, and
+  // youngestDecision's answer plus one once asked, in the bucket's padding).
   std::deque<Entry> entries;
   std::vector<MemoBucket> memoBuckets;
   uint32_t memoCount = 0;
-  llvm::DenseMap<const void *, uint32_t> nodes;
+  struct Slot {
+    uint32_t idx, decision = 0;
+  };
+  llvm::DenseMap<const void *, Slot> nodes;
   // The symbols made during the walk, in order: with nodes, the order linear
   // sorts rebuilt summands in, the same on every run (ids are addresses).
-  llvm::DenseMap<const void *, uint32_t> symbols;
+  // birth is the number of entries when the symbol was made.
+  struct Symbol {
+    uint32_t order, birth;
+  };
+  llvm::DenseMap<const void *, Symbol> symbols;
   // The constants' entries, which stay where they are, and each by value.
   std::deque<Term::Constant> constants;
   llvm::DenseMap<llvm::APInt, const Term::Constant *> bvs;
@@ -510,6 +553,15 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<const camada::SMTExpr *, Ref> made;
   Ref bools[2];
   unsigned joinDepth = 0; // nesting of the concat join, bounded
+  bool fpAbstraction = false;
+  struct FPFunction {
+    FPOp op;
+    std::vector<camada::SMTSortRef> domain;
+    camada::SMTSortRef range;
+    camada::SMTExprRef function;
+  };
+  std::vector<FPFunction> fpFunctions;
+  std::vector<std::pair<camada::SMTExprRef, camada::SMTExprRef>> fpDefinitions;
   bool divisionAbstraction = false;
   llvm::DenseMap<unsigned, camada::SMTExprRef> divisionFunctions;
   struct Division {
@@ -517,6 +569,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     camada::SMTExprRef a, b, result;
   };
   std::vector<Division> divisions;
+  bool productAbstraction = false;
+  llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat
   llvm::DenseMap<std::pair<const void *, const void *>, bool> implied;
@@ -532,8 +586,12 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     Def def;
     Ref below;
     std::function<bool(const Ref &)> misses;
+    Def inside; // Set when this array supplies its own arbitrary inside values.
   };
   std::unordered_map<const void *, Lambda> lambdas;
+  // A single havoc's array expression with that havoc replaced by below.
+  // Stores and choices are rebuilt once, independently of the read index.
+  llvm::DenseMap<const void *, Ref> preservedArrays;
   // At most two descendants covering each array's reachable lambdas. Forward
   // their children when the union fits, otherwise keep the two choice arms.
   llvm::DenseMap<const void *, llvm::SmallVector<Ref, 2>> under;
@@ -567,9 +625,10 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // DenseMap shrinks when it clears, so a large query leaves no cost).
   llvm::DenseMap<const void *, std::optional<Range>> scratch;
   void clearScratch() {
+    ++scratchClears;
     scratch.clear();
     sscratch.clear();
-    knownItes = knownSItes = MaxKnownItes;
+    resetKnownBudgets();
   }
   // How many ites one query or comparison under known looks into, range's
   // walk and srange's each. Past them an ite has its range on every path,
@@ -577,11 +636,17 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // itself: a chain of ites a state variable is joined into is otherwise
   // walked again by every query under a path's facts (#594).
   static constexpr unsigned MaxKnownItes = 32;
-  unsigned knownItes = MaxKnownItes, knownSItes = MaxKnownItes;
+  // The same for terms of any kind, ites among them: a sum built in N steps
+  // is otherwise walked whole by every comparison on it (#1233).
+  static constexpr unsigned MaxKnownNodes = 256;
+  struct KnownBudget {
+    unsigned ites = MaxKnownItes, nodes = MaxKnownNodes;
+  } knownBudget, knownSBudget;
+  void resetKnownBudgets() { knownBudget = knownSBudget = {}; }
   // Whether a walk under known goes on into the operands of a term it has
-  // not seen: any but an ite past the budget, which this counts.
-  static bool lookInto(unsigned &budget, bool ite, Known known) {
-    return !ite || !known || (budget && budget--);
+  // not seen, which this counts: not past either budget.
+  static bool lookInto(KnownBudget &budget, bool ite, Known known) {
+    return !known || ((!ite || (budget.ites && budget.ites--)) && budget.nodes && budget.nodes--);
   }
   // How many low bits of e, a sum or product, are known to be zero.
   unsigned zeros(const Ref &e);

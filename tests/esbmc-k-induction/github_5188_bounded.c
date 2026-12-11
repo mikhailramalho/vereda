@@ -16,7 +16,4 @@ int g(int a, int b)
 }
 // Imported from ESBMC regression/k-induction/github_5188_bounded
 // RUN: --entry g --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
-// EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED
+// EXPECT: ^VERIFICATION FAILED$

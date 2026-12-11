@@ -20,7 +20,6 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction/pointer_write_heap_root_temporary_fail
-// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --force-malloc-success
-// MODE: FUTURE
+// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --force-malloc-success --property unreach-call
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

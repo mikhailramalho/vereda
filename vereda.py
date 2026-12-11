@@ -4,6 +4,8 @@ verifier binary on it. Only front-end flags are defined here; every other
 argument is forwarded to the binary unchanged, so each flag lives in one
 place. Inputs are recognised by extension (.c .i .rs .ll .bc)."""
 import argparse
+import glob
+import hashlib
 import os
 import re
 import shutil
@@ -18,6 +20,13 @@ SOURCE_EXTS = (".c", ".i", ".rs")
 # write them.
 LINEMARKER = re.compile(rb"^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+\b.*$", re.MULTILINE)
 IR_EXTS = (".ll", ".bc")
+# Sysroot crates whose bodies are not linked into a Rust program. std's pull
+# in the whole runtime through lang_start_internal, which main does not run,
+# and the binary knows its exits and panics by name; compiler_builtins
+# defines sqrt, floor and the like, which the binary models itself;
+# panic_unwind defines what panic_abort does; test and proc_macro are no part
+# of a program.
+RUST_STD_SKIP = {"std", "compiler_builtins", "panic_unwind", "test", "proc_macro"}
 
 CLANG_FLAGS = [
     "-g", "-emit-llvm", "-c",
@@ -201,9 +210,64 @@ def physical_lines(source, tmp):
 
 
 def mentions(path, word):
-    """Whether the text of the file at path holds word."""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return word in f.read()
+    """Whether the text of the file at path holds word. Its bytes are searched:
+    decoding a large input first took longer than reading it."""
+    with open(path, "rb") as f:
+        return word.encode() in f.read()
+
+
+def llvm_tool(clang, name):
+    """An LLVM tool from the directory clang itself lives in."""
+    resolved = shutil.which(clang) or clang
+    return os.path.join(os.path.dirname(os.path.realpath(resolved)), name)
+
+
+def rust_std_bitcode(args, run):
+    """One module holding the bodies of the precompiled Rust library, or None
+    with a warning. The sysroot's rlibs carry each crate's LLVM bitcode in the
+    .llvmbc section of their objects (rustc keeps it there for LTO). A
+    program's IR only declares the library functions rustc did not instantiate
+    in it, such as Vec's growth path, and a shared generic instance lives in
+    whichever crate first needed it (RawVecInner's in gimli), so every crate
+    but RUST_STD_SKIP is taken. Extracting them takes seconds, so the module
+    is kept beside the binary, named by the compiler's path and version."""
+    key = hashlib.sha256((os.path.realpath(shutil.which(args.rustc) or args.rustc) + "\n"
+                          + args.rustc_version).encode()).hexdigest()[:16]
+    directory = os.path.dirname(os.path.abspath(args.bin))
+    cache = os.path.join(directory, f"rust-std-{key}.bc")
+    try:
+        ar, objcopy, link = (llvm_tool(args.clang, name)
+                             for name in ("llvm-ar", "llvm-objcopy", "llvm-link"))
+        if not os.access(link, os.X_OK):
+            raise OSError(f"no {link}")
+        if os.path.isfile(cache):
+            return cache
+        libdir = subprocess.run([args.rustc, "--print", "target-libdir"], capture_output=True,
+                                text=True, check=True).stdout.strip()
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            modules = []
+            for rlib in sorted(glob.glob(os.path.join(libdir, "lib*.rlib"))):
+                crate = os.path.basename(rlib)[3:].rpartition("-")[0]
+                if crate in RUST_STD_SKIP:
+                    continue
+                members = os.path.join(tmp, crate)
+                os.mkdir(members)
+                subprocess.run([ar, "x", "--output=" + members, rlib], check=True)
+                for obj in sorted(glob.glob(os.path.join(members, "*.o"))):
+                    # An object built from C or assembly has no bitcode.
+                    if subprocess.run([objcopy, "--dump-section", f".llvmbc={obj}.bc", obj,
+                                       os.devnull], stderr=subprocess.DEVNULL,
+                                      check=False).returncode == 0:
+                        modules.append(obj + ".bc")
+            merged = os.path.join(tmp, "std.bc")
+            if not modules or run([link] + modules + ["-o", merged]) != 0:
+                raise OSError(f"no usable bitcode in the rlibs of {libdir}")
+            os.replace(merged, cache)  # atomic: runs in parallel build the same file
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"vereda.py: warning: no Rust standard library bodies ({error}); "
+              "calls into the precompiled library stay bodyless", file=sys.stderr)
+        return None
+    return cache
 
 
 def compile_and_link(args, flags, inputs, tmp, run):
@@ -220,9 +284,19 @@ def compile_and_link(args, flags, inputs, tmp, run):
         print(tag, "Compiling", source)
         ir = os.path.join(tmp, os.path.basename(source) + ext)
         if source.endswith(".rs"):
-            cmd = [args.rustc, "--edition=2024", "--crate-type=bin", "-C", "panic=abort",
-                   "-C", "opt-level=0", "-C", "overflow-checks=on", "-g",
-                   "--emit=" + ("llvm-ir" if args.keep_ir else "llvm-bc"), source, "-o", ir]
+            rustc = [args.rustc, "--edition=2024", "--crate-type=bin", "-C", "panic=abort",
+                     "-C", "opt-level=0", "-C", "overflow-checks=on", "-g", source]
+            std = rust_std_bitcode(args, run)
+            if std:  # the library bodies the program calls, and theirs
+                if run(rustc + ["--emit=llvm-bc", "-o", ir + ".bc"]) != 0:
+                    return None
+                if run([llvm_tool(args.clang, "llvm-link"), "--only-needed"] + textual
+                       + [ir + ".bc", std, "-o", ir]) == 0:
+                    irs.append(ir)
+                    continue
+                print("vereda.py: warning: cannot link the Rust standard library bodies; "
+                      "calls into the precompiled library stay bodyless", file=sys.stderr)
+            cmd = rustc + ["--emit=" + ("llvm-ir" if args.keep_ir else "llvm-bc"), "-o", ir]
         else:
             compiled, mapping = physical_lines(source, tmp)
             cmd = ([args.clang] + CLANG_FLAGS + flags + mapping + ["-I" + d for d in args.I]
@@ -234,9 +308,7 @@ def compile_and_link(args, flags, inputs, tmp, run):
         return irs[0]
     print(tag, "Linking", len(irs), "modules")
     ir = os.path.join(tmp, "linked" + ext)
-    resolved_clang = shutil.which(args.clang) or args.clang
-    llvm_link = os.path.join(os.path.dirname(os.path.realpath(resolved_clang)), "llvm-link")
-    if run([llvm_link] + textual + irs + ["-o", ir]) != 0:
+    if run([llvm_tool(args.clang, "llvm-link")] + textual + irs + ["-o", ir]) != 0:
         return None
     return ir
 
@@ -327,9 +399,10 @@ def main():
         if "--k-induction" in names and "--max-inductive-step" not in names:
             rest += ["--max-inductive-step", "3"]
         # SV-COMP wants a violation witness with a FALSE answer and a
-        # correctness witness with a TRUE one. The binary writes them only for
-        # unreach-call: a violation one for a call to reach_error.
-        if prop == "unreach-call" and "--witness" not in names:
+        # correctness witness with a TRUE one. The binary writes a correctness
+        # witness for every property, empty but for unreach-call's invariants,
+        # and a violation witness only for a call to reach_error.
+        if "--witness" not in names:
             rest += ["--witness", "witness.yml"]
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
@@ -373,6 +446,7 @@ def main():
         if version.returncode or not re.search(r"^LLVM version: 23\.", version.stdout, re.M):
             fail("vereda.py: Rust input needs a rustc built on LLVM 23; "
                  "pass --rustc or reconfigure CMake")
+        args.rustc_version = version.stdout
     if args.std is not None and not any(i.endswith((".c", ".i")) for i in inputs):
         fail("vereda.py: --std needs C inputs, not .ll or .bc")
     if any(f.startswith("-fsanitize=") for f in flags) and any(i.endswith(IR_EXTS) for i in inputs):
@@ -456,6 +530,7 @@ def main():
                       encoding="utf-8") as f:
                 f.write(ASSERT_HEADER)
             flags += ["-isystem", assert_dir]
+        args.bin = binary
         ir = compile_and_link(args, flags, inputs, tmp, run)
         if ir is None:
             return ERROR_EXIT

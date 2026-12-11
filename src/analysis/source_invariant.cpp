@@ -1,0 +1,204 @@
+#include "analysis/source_invariant.h"
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Module.h>
+
+using namespace llvm;
+
+namespace vereda::analysis {
+namespace {
+struct Variable {
+  std::string name;
+  bool isUnsigned;
+};
+
+bool identifier(StringRef name) {
+  return !name.empty() && (isAlpha(name.front()) || name.front() == '_') &&
+         all_of(name, [](char c) { return isAlnum(c) || c == '_'; });
+}
+
+bool contains(const DIScope *outer, const DIScope *inner) {
+  for (; inner; inner = inner->getScope())
+    if (inner == outer)
+      return true;
+  return false;
+}
+
+// A name with any other declaration in the function is deliberately omitted.
+// This also catches declarations whose live range debug optimisation removed.
+std::optional<Variable> variable(const Value *value, const Candidate &c,
+                                 const DILocation *point, unsigned width) {
+  const Function &f = *c.header->getParent();
+  const DIVariable *var = nullptr;
+  if (auto *g = dyn_cast<GlobalVariable>(value)) {
+    SmallVector<DIGlobalVariableExpression *, 2> debug;
+    g->getDebugInfo(debug);
+    if (debug.size() != 1 || debug[0]->getExpression()->getNumElements())
+      return std::nullopt;
+    var = debug[0]->getVariable();
+    // Debug metadata records the definition, not an earlier extern declaration.
+    // Only a preceding definition in this file establishes source visibility.
+    if (var->getFile() != point->getFile() || !var->getLine() ||
+        var->getLine() >= point->getLine())
+      return std::nullopt;
+    if (!g->hasLocalLinkage() && g->getName() != var->getName())
+      return std::nullopt;
+  } else {
+    // Only header phis name the current source value. A dominating instruction
+    // can retain an earlier value of a source variable that has since changed.
+    auto *phi = dyn_cast<PHINode>(value);
+    if (!phi || phi->getParent() != c.header)
+      return std::nullopt;
+    for (const Instruction &i : *c.header) {
+      for (const DbgRecord &rec : i.getDbgRecordRange()) {
+        auto *d = dyn_cast<DbgVariableRecord>(&rec);
+        if (!d || !d->isDbgValue() || d->hasArgList() ||
+            d->getNumVariableLocationOps() != 1 || d->getExpression()->getNumElements() ||
+            d->getVariableLocationOp(0) != value || !d->getDebugLoc() ||
+            d->getDebugLoc().getInlinedAt())
+          continue;
+        if (var && var != d->getVariable())
+          return std::nullopt;
+        var = d->getVariable();
+      }
+      if (!isa<PHINode>(i))
+        break;
+    }
+  }
+  if (!var || !identifier(var->getName()))
+    return std::nullopt;
+  if (isa<DILocalScope>(var->getScope()) && !contains(var->getScope(), point->getScope()))
+    return std::nullopt;
+  if (auto *local = dyn_cast<DILocalVariable>(var)) {
+    // Validators insert the annotation before the loop keyword. A for
+    // initializer's declaration is not in scope at that insertion point.
+    if (auto *scope = dyn_cast<DILexicalBlock>(local->getScope());
+        scope && scope->getLine() == point->getLine() &&
+        scope->getColumn() == point->getColumn())
+      return std::nullopt;
+    if (local->isArtificial() || !contains(local->getScope(), point->getScope()) ||
+        local->getLine() > point->getLine())
+      return std::nullopt;
+  }
+  auto clashes = [&](const DILocalVariable *other) {
+    return other && other != var && other->getName() == var->getName();
+  };
+  if (auto *sp = f.getSubprogram())
+    for (MDNode *node : sp->getRetainedNodes())
+      if (clashes(dyn_cast<DILocalVariable>(node)))
+        return std::nullopt;
+  for (const Instruction &i : instructions(f)) {
+    if (auto *a = dyn_cast<AllocaInst>(&i); a && clashes(ir::declaredVariable(*a)))
+      return std::nullopt;
+    for (const DbgRecord &rec : i.getDbgRecordRange())
+      if (auto *d = dyn_cast<DbgVariableRecord>(&rec); d && clashes(d->getVariable()))
+        return std::nullopt;
+  }
+  for (const GlobalVariable &global : f.getParent()->globals()) {
+    SmallVector<DIGlobalVariableExpression *, 2> debug;
+    global.getDebugInfo(debug);
+    for (const auto *d : debug)
+      if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
+        return std::nullopt;
+  }
+  const DIType *qualified = var->getType();
+  while (auto *derived = dyn_cast_or_null<DIDerivedType>(qualified)) {
+    if (derived->getTag() == dwarf::DW_TAG_volatile_type ||
+        derived->getTag() == dwarf::DW_TAG_atomic_type)
+      return std::nullopt;
+    qualified = derived->getBaseType();
+  }
+  auto *type = dyn_cast_or_null<DIBasicType>(ir::stripTypedefs(var->getType()));
+  if (!type || type->getSizeInBits() != width)
+    return std::nullopt;
+  unsigned encoding = type->getEncoding();
+  bool uns = encoding == dwarf::DW_ATE_unsigned || encoding == dwarf::DW_ATE_unsigned_char;
+  if (!uns && encoding != dwarf::DW_ATE_signed && encoding != dwarf::DW_ATE_signed_char)
+    return std::nullopt;
+  return Variable{var->getName().str(), uns};
+}
+
+std::string number(const APInt &x, bool uns) {
+  if (uns)
+    return std::to_string(x.getZExtValue()) + "ULL";
+  int64_t n = x.getSExtValue();
+  if (n == INT64_MIN)
+    return "(-9223372036854775807LL - 1LL)";
+  return std::to_string(n) + "LL";
+}
+}
+
+std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candidate &c) {
+  // The source exporter does not yet represent guarded implications.
+  if (!c.header || c.allowed.empty() || c.terms.empty() || c.ifSignedLE)
+    return std::nullopt;
+  unsigned width = c.allowed.front().getBitWidth();
+  if (width != 8 && width != 16 && width != 32 && width != 64)
+    return std::nullopt;
+  if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
+    return std::nullopt;
+  Function &f = *const_cast<Function *>(c.header->getParent());
+  DominatorTree dt(f);
+  LoopInfo loops(dt);
+  Loop *loop = loops.getLoopFor(c.header);
+  if (!loop || loop->getHeader() != c.header)
+    return std::nullopt;
+  DebugLoc point = loop->getStartLoc();
+  if (!point || point.getInlinedAt())
+    return std::nullopt;
+  std::vector<std::string> terms;
+  std::optional<Variable> single;
+  for (const auto &[v, coefficient] : c.terms) {
+    if (coefficient.getBitWidth() != width)
+      return std::nullopt;
+    std::string term;
+    if (auto *constant = dyn_cast<ConstantInt>(v)) {
+      if (constant->getBitWidth() != width)
+        return std::nullopt;
+      term = number(constant->getValue(), true);
+    } else {
+      auto var = variable(v, c, point.get(), width);
+      if (!var)
+        return std::nullopt;
+      term = "((unsigned long long)" + var->name + ")";
+      if (!c.modulus && c.terms.size() == 1 && coefficient.isOne())
+        single = var;
+    }
+    if (!coefficient.isOne())
+      term = "(" + number(coefficient, true) + " * " + term + ")";
+    terms.push_back(term);
+  }
+  std::string sum;
+  for (const auto &term : terms)
+    sum += (sum.empty() ? "" : " + ") + term;
+  // Unsigned arithmetic is defined modulo 2^64. Narrowing it to the IR width
+  // gives the same wrapping sum, without signed overflow or integer promotions.
+  const char *cast = width == 8 ? "unsigned char" : width == 16 ? "unsigned short" :
+                     width == 32 ? "unsigned int" : "unsigned long long";
+  sum = "((" + std::string(cast) + ")(" + sum + "))";
+  if (c.modulus)
+    sum = "(" + sum + " % " + number(*c.modulus, true) + ")";
+  std::string expression;
+  for (const ConstantRange &range : c.allowed) {
+    if (range.getBitWidth() != width || range.isFullSet() || range.isEmptySet())
+      return std::nullopt;
+    std::string part;
+    if (single && (single->isUnsigned ? !range.isWrappedSet() : !range.isSignWrappedSet())) {
+      auto low = single->isUnsigned ? range.getUnsignedMin() : range.getSignedMin();
+      auto high = single->isUnsigned ? range.getUnsignedMax() : range.getSignedMax();
+      part = single->name + (low == high ? " == " : " >= ") + number(low, single->isUnsigned);
+      if (low != high)
+        part += " && " + single->name + " <= " + number(high, single->isUnsigned);
+    } else {
+      // Membership of a wrapping half-open interval is unsigned subtraction
+      // followed by narrowing, then comparison with the interval's length.
+      part = "((" + std::string(cast) + ")(" + sum + " - " +
+             number(range.getLower(), true) + ")) < " +
+             number(range.getUpper() - range.getLower(), true);
+    }
+    expression += (expression.empty() ? "" : " || ") + ("(" + part + ")");
+  }
+  return std::pair{ir::location(point, f.getName()), expression};
+}
+} // namespace vereda::analysis

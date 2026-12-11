@@ -1,5 +1,6 @@
 // Stage analysis: loop-header invariant candidates, the one interface between
-// whatever proposes an invariant (intervals.h, recurrences.h, differences.h) and the
+// whatever proposes an invariant (intervals.h, recurrences.h, differences.h,
+// path_equalities.h) and the
 // k-induction step that uses it (walker::Options::candidates). A candidate is
 // a claim, never a fact: the step checks it where the loop is entered and one
 // iteration after its havoc, and drops one that either check refutes, so a
@@ -12,6 +13,7 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Value.h>
 #include <llvm/Support/raw_ostream.h>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,8 +21,9 @@
 namespace vereda::analysis {
 
 // At every visit of header, the sum of coefficient times value over terms,
-// wrapping at their one integer width, lies in one of allowed: a range, a
-// few single values (a finite set), or one value (an affine equality).
+// wrapping at their one integer width, optionally reduced by an unsigned
+// remainder, lies in one of allowed when the optional comparison holds:
+// a range, a finite set, or one affine/remainder equality.
 struct Candidate {
   const llvm::BasicBlock *header;
   // A value is a phi of header, an integer global (a scalar cell: what it
@@ -29,12 +32,30 @@ struct Candidate {
   // dominates header. The step ignores a candidate with any other value.
   std::vector<std::pair<const llvm::Value *, llvm::APInt>> terms;
   llvm::SmallVector<llvm::ConstantRange, 1> allowed;
+  // When present, take the unsigned remainder of the wrapping linear sum
+  // before testing allowed. The modulus has the sum's width and is nonzero.
+  std::optional<llvm::APInt> modulus = std::nullopt;
+  // When present, claim the range only if the signed comparison holds.
+  // Both values must be loop-invariant integers available at the header.
+  std::optional<std::pair<const llvm::Value *, const llvm::Value *>> ifSignedLE = std::nullopt;
+
+  bool operator==(const Candidate &other) const {
+    return header == other.header && terms == other.terms && allowed == other.allowed &&
+           modulus == other.modulus && ifSignedLE == other.ifSignedLE;
+  }
 
   // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
   // where upper is below lower.
   std::string describe() const {
     std::string out;
     llvm::raw_string_ostream os(out);
+    if (ifSignedLE) {
+      os << "if ";
+      ifSignedLE->first->printAsOperand(os, false);
+      os << " <=s ";
+      ifSignedLE->second->printAsOperand(os, false);
+      os << " then ";
+    }
     for (const auto &[value, coefficient] : terms) {
       if (&value != &terms.front().first)
         os << " + ";
@@ -43,6 +64,10 @@ struct Candidate {
         os << "*";
       }
       value->printAsOperand(os, false);
+    }
+    if (modulus) {
+      os << " urem ";
+      modulus->print(os, false);
     }
     os << " in ";
     for (const llvm::ConstantRange &r : allowed)
@@ -53,6 +78,18 @@ struct Candidate {
 
 // Propose candidates in the entry function and its reachable direct callees.
 // The walker separately audits whether their loop shape admits induction.
-std::vector<Candidate> reachableCandidates(llvm::Function &entry);
+// additionalRecurrences returns further equalities and recurrences for a
+// retry after the ordinary candidates leave a step inconclusive.
+std::vector<Candidate> reachableCandidates(llvm::Function &entry,
+                                           bool additionalRecurrences = false);
+
+// Comparison ranges at a selected inner header, including counters whose
+// conditional updates are not affine recurrences. Every proposal is checked.
+std::vector<Candidate> comparisonCandidates(const llvm::BasicBlock &header);
+
+// Affine comparisons and unit-increment exit proposals, translated through
+// nested carried phis to this header and its enclosing headers. Every
+// relation remains a checked claim.
+std::vector<Candidate> relationalCandidates(const llvm::BasicBlock &header);
 
 } // namespace vereda::analysis

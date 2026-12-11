@@ -26,6 +26,10 @@ struct Check {
   // An unwinding assertion of a loop whose maximum trip count SCEV knows:
   // the smallest bound that unwinds it; 0 otherwise.
   unsigned unwindsAt = 0;
+  const void *loopHeader = nullptr; // loop unwinding claims only
+
+  // Internal base-walk candidate obligation; excluded from program verdicts.
+  size_t baseCandidate = SIZE_MAX;
 
   bool isUnwinding() const {
     return property == Property::Unwinding || property == Property::Recursion;
@@ -83,7 +87,8 @@ using Checks = std::vector<Check>;
 inline void number(Checks &checks) {
   std::vector<Check *> order;
   for (Check &c : checks)
-    order.push_back(&c);
+    if (c.baseCandidate == SIZE_MAX)
+      order.push_back(&c);
   std::stable_sort(order.begin(), order.end(),
                    [](const Check *a, const Check *b) { return before(*a, *b); });
   std::map<std::pair<std::string, std::string>, unsigned> counts;

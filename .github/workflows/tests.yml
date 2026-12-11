@@ -1,6 +1,8 @@
 name: Tests
 
-# Changes only to docs/ or Markdown files run no tests. regression is a
+# Changes only to docs/ or Markdown files run no tests, and neither does a
+# push to a pull request that, since the last head whose regression passed,
+# changes only those. regression is a
 # required check for landing a pull request, so on pull requests the
 # workflow always starts and the job is skipped instead: a skipped job counts
 # as passed, a workflow that never ran leaves the check pending.
@@ -14,6 +16,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 # A new push to a pull request cancels the runs its earlier pushes still
 # have going, and so does landing or closing it: the closed event starts a
@@ -35,6 +38,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         # Only a file list read in full can say false: the files API lists up
         # to 3000 (a diff, at most 300), and any failure leaves code true, so
         # regression runs and this job still passes.
@@ -46,6 +52,28 @@ jobs:
             # 3000 files may be a list cut short, so it proves nothing.
             if [ -n "$files" ] && [ "$(wc -l <<< "$files")" -lt 3000 ] &&
                ! grep -qvE '^docs/|\.md$' <<< "$files"; then
+              code=false
+            fi
+          fi
+          # A push after a passing run tests nothing new when everything since
+          # that run's head is docs: its regression result still holds. The
+          # compare API lists at most 300 files, so 300 proves nothing.
+          if [ "$code" = true ] && [ "$ACTION" = synchronize ]; then
+            passed=
+            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=pull_request&branch=$BRANCH&per_page=30" \
+                           --jq ".workflow_runs[] | select(.head_sha != \"$HEAD\") | \"\(.id):\(.head_sha)\""); do
+              if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${run%%:*}/jobs" \
+                        --jq '.jobs[] | select(.name == "regression") | .conclusion')" = success ]; then
+                passed=${run#*:}
+                break
+              fi
+            done
+            if [ -n "$passed" ] &&
+               since=$(gh api "repos/$GITHUB_REPOSITORY/compare/$passed...$HEAD" \
+                         --jq 'select(.status == "ahead") | .files[].filename') &&
+               [ -n "$since" ] && [ "$(wc -l <<< "$since")" -lt 300 ] &&
+               ! grep -qvE '^docs/|\.md$' <<< "$since"; then
+              echo "Only docs changed since $passed, whose regression passed"
               code=false
             fi
           fi
@@ -95,13 +123,32 @@ jobs:
           path: vereda.tar
           retention-days: 30
 
+      # ctest runs the tests that took longest last time first, from the
+      # cost file it keeps in the build directory, so the slowest ones do not
+      # all end up at the end. Main's runs save it; every run restores the
+      # newest one it can see.
+      - name: Restore the tests' last times
+        uses: actions/cache/restore@v4
+        with:
+          path: build/Testing/Temporary/CTestCostData.txt
+          key: ctest-cost-${{ github.run_id }}
+          restore-keys: ctest-cost-
+
       - name: Test
-        # Three at a time: each test may use REGRESS_MEMORY_LIMIT (4 GB), and
-        # the runner has 16 GB. Each test's time and memory go to
-        # REGRESS_STATS, which bench compares with the base's.
+        # Four at a time, one per core. Each test may use up to
+        # REGRESS_MEMORY_LIMIT (4 GB of address space), but the largest peak
+        # so far is under 2 GB of the runner's 16 GB. Each test's time and
+        # memory go to REGRESS_STATS, which bench compares with the base's.
         env:
           REGRESS_STATS: ${{ github.workspace }}/regress-stats
-        run: ctest --test-dir build -j3 --output-on-failure
+        run: ctest --test-dir build -j4 --output-on-failure
+
+      - name: Save the tests' times
+        if: always() && github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: build/Testing/Temporary/CTestCostData.txt
+          key: ctest-cost-${{ github.run_id }}
 
       - name: Upload the tests' time and memory
         if: always()
@@ -134,14 +181,13 @@ jobs:
       contents: read
       pull-requests: write
       actions: read
-    # A base build and the base's suite (about 30 minutes three at a time)
+    # A base build and the base's suite (about 20 minutes four at a time)
     # when main has no binary or numbers, and the side-by-side reruns.
     timeout-minutes: 150
     steps:
       # A pull request's head is the merge commit CI tests, and its first
-      # parent is main as it was then. The event's base.sha is not: it can
-      # stay at the main of an earlier push, whose numbers may be stale or
-      # missing.
+      # parent is its base branch as it was then (not necessarily main for
+      # a stacked PR). The event's base.sha can be from an earlier push.
       - uses: actions/checkout@v4
         with:
           path: head
@@ -158,7 +204,7 @@ jobs:
           # History to walk back past docs-only commits to numbers on main.
           fetch-depth: 50
 
-      # Only clang, for vereda.py, and gcc-multilib for -m32: the binaries
+      # clang and llvm-link for vereda.py, and gcc-multilib for -m32: the binaries
       # are the packed ones of the regression job and of main's Tests run.
       # Building base, when main has none, installs the rest. The step has
       # hung for hours (twice on 2026-11-24); fail it instead.
@@ -171,7 +217,7 @@ jobs:
           # nothing here comes from it.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-23 gcc-multilib
+          sudo apt-get install -y --no-install-recommends clang-23 llvm-23 gcc-multilib
 
       - uses: actions/download-artifact@v4
         with:
@@ -208,8 +254,11 @@ jobs:
             id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow tests.yml --commit "$c" \
                    --event push --json databaseId -q '.[0].databaseId')
             if [ -z "$id" ]; then
-              if git -C base diff-tree --no-commit-id --name-only -r "$c" |
-                   grep -qvE '^docs/|\.md$'; then
+              # diff-tree without -m hides a merge's changes. Compare its
+              # first parent explicitly, as the history walk does, and do
+              # not reuse older numbers when the diff cannot be read.
+              files=$(git -C base diff --no-renames --name-only "$c^1" "$c") || break
+              if [ -n "$files" ] && grep -qvE '^docs/|\.md$' <<< "$files"; then
                 echo "code commit $c has no Tests run"
                 break
               fi
@@ -277,7 +326,7 @@ jobs:
           REGRESS_STATS: ${{ github.workspace }}/base-stats
         run: |
           cp head/tests/run.py base/tests/run.py
-          ctest --test-dir base/build -j3 > /dev/null || true
+          ctest --test-dir base/build -j4 > /dev/null || true
           ls base-stats | wc -l
 
       # The full table goes to the step summary; changes.md holds only the

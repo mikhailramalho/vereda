@@ -21,6 +21,3 @@ int main(void)
 // Imported from ESBMC regression/k-induction/github_9852
 // RUN: --k-induction --k-step 4 --max-k-step 9
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

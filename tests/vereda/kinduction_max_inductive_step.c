@@ -1,7 +1,7 @@
 // RUN: --k-induction --max-k-step 6 --max-inductive-step 0
 // EXPECT: ^VERIFICATION UNKNOWN:
 // EXPECT-NOT: Proved by k-induction
-// The step would prove this at bound 1 (kinduction_property_file.c); with
+// The step would prove this at bound 1; with
 // no bound allowed for it, the base case alone cannot finish the loop.
 extern int __VERIFIER_nondet_int(void);
 extern void reach_error(void);

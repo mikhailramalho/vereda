@@ -299,7 +299,8 @@ private:
   // op cast to dst; a conversion that rounds rounds in mode.
   Term castTo(unsigned opcode, const llvm::Value *op, llvm::Type *dst,
               std::optional<llvm::RoundingMode> mode = llvm::RoundingMode::NearestTiesToEven);
-  Term gep(const llvm::GEPOperator &g);
+  // g's address; from base, when given, in place of its pointer operand's value.
+  Term gep(const llvm::GEPOperator &g, Term base = {});
   camada::SMTSortRef fpSort(llvm::Type *ty);
   camada::SMTSortRef fpSort(llvm::Type *ty, camada::FPEncoding encoding);
   // v as a float of the theory or encoding, for camada's operations on floats.
@@ -385,6 +386,10 @@ private:
     llvm::DenseMap<const llvm::Value *, llvm::SmallVector<Term, 2>> undef;
   };
   ConstEval *constEval = nullptr;
+  // The address of each constant getelementptr with constant indices, and the
+  // value of its pointer operand it was made from: the same term at every use
+  // while that value is the same (an undef operand's never is).
+  llvm::DenseMap<const llvm::Value *, std::pair<Term, Term>> constantGeps;
   std::vector<std::pair<const llvm::Value *, Term>> undoLog;
   std::vector<std::pair<const llvm::Value *, Term>> suffixLog;
   llvm::DenseMap<const llvm::Value *, Term> checkpointSaved;
@@ -412,9 +417,18 @@ private:
     Term x, sign; // sign: copysign's second operand
   };
   llvm::DenseMap<const void *, SignOp> signOps;
-  // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id.
+  // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id,
+  // and the nodes its walks of data folded in full (Terms::assuming's memo):
+  // a value built from an earlier one is walked down to that one only.
+  // Boolean values, which Boolean facts fold too, get a new memo per walk:
+  // with a shared one their walks reach further, and lib_glob_append's
+  // formula grew by 9% and took a quarter longer to solve.
   Facts assumedFacts;
   llvm::DenseMap<const void *, Term> assumedCache;
+  Terms::Assumed assumedNodes;
+  // Terms::scratchClears after the last assuming(): while it is unchanged,
+  // Terms' scratch holds ranges under assumedFacts only.
+  uint64_t assumedClears = 0;
   // The symbols fresh() made; per name, the next number it gives, the
   // numbers at the active checkpoint, and how many it has made.
   unsigned freshCount = 0;

@@ -32,7 +32,9 @@ Rust uses `RUSTC_EXECUTABLE` when given, else the rustc on PATH if it is built o
 the dependency directory. CMake saves the selected path beside the binary;
 `vereda.py file.rs` uses it, or `--rustc`/`RUSTC` to override it. Rust compiles at
 opt-level 0 with debug info, overflow checks and panic=abort. Ordinary Rust main
-is called directly, bypassing runtime startup. Source verification currently
+is called directly, bypassing runtime startup. The front end links the standard
+library bodies a program calls from the sysroot rlibs' embedded bitcode (cached as
+`rust-std-<hash>.bc` beside the binary; all crates but `RUST_STD_SKIP` in `vereda.py`). Source verification currently
 supports the 64-bit host only; C sanitizer/property-file flags are rejected.
 
 Run the verifier through the front end, which compiles C with clang (and llvm-link for
@@ -84,7 +86,8 @@ output included (a loop unrolled under `--no-incremental-bmc` without `--unwind`
 a line per iteration); one stopped there counts as timed out.
 Every test also runs under a memory limit (`REGRESS_MEMORY_LIMIT`, 4096 MB of address
 space); going past it fails the test, except a KNOWNBUG one, and `--mark` leaves its mode
-alone. CI runs 3 tests at a time so that three such tests fit its 16 GB.
+alone. CI runs 4 tests at a time, one per core of its 16 GB runner, longest first by
+the times of main's last run.
 When adding a flag that has an ESBMC equivalent, add it to the tables in that script.
 
 With `REGRESS_STATS=<dir>` set, `tests/run.py` records each test's wall, walk and

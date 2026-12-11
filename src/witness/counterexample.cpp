@@ -143,39 +143,64 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     const DIType *target;
     const ir::SourceLoc *loc;
   };
-  StringMap<Holder> holders;
-  uint32_t holderFrame = 0;
+  struct HolderFrame {
+    uint32_t invocation;
+    StringMap<Holder> bindings;
+  };
+  std::vector<HolderFrame> holderStack;
   // The last value of each variable, by function, for the length of a VLA
   // dimension the debug info names by its variable (__vla_expr1).
   StringMap<uint64_t> lengths;
   SmallString<128> keyBuf;
   std::string textBuf;
+  bool abstractSuffix = false;
   for (const walker::Step &step : trace) {
+    if (step.kind == walker::Step::ScalarSummary) {
+      const APInt *entered = model.value(step.guard);
+      if (!abstractSuffix && (!entered || !entered->isZero())) {
+        abstractSuffix = true;
+        os << "\n[ABSTRACT SUMMARY]\n  ";
+        writeLoc(trace.loc(step));
+        os << "\n  This scalar loop was not replayed; later variable states and "
+              "assumptions are omitted.\n";
+      }
+      continue;
+    }
     if (step.kind == walker::Step::Call || step.kind == walker::Step::Branch ||
         (step.kind == walker::Step::Check && step.check != violated))
+      continue;
+    if (abstractSuffix && step.kind != walker::Step::Check)
       continue;
     if (!model.reaches(step.guard))
       continue;
     if (step.kind == walker::Step::Check)
       break;
+    // A known invocation either enters a callee or resumes a saved caller.
+    // Steps without an invocation (such as memory stores) leave the stack alone.
+    if (trace.heapAliases && step.frame) {
+      auto frame = llvm::find_if(holderStack, [&](const HolderFrame &f) {
+        return f.invocation == step.frame;
+      });
+      if (frame == holderStack.end())
+        holderStack.push_back({step.frame, {}});
+      else
+        holderStack.erase(frame + 1, holderStack.end());
+    }
     const ir::SourceLoc &loc = trace.loc(step);
-    // A callee's locals cannot name a pointer in its caller, nor can a prior
-    // invocation's locals name one in a later invocation of the same function.
-    if (holderFrame != step.frame) {
-      holders.clear();
-      holderFrame = step.frame;
-    }
-    if (step.kind == walker::Step::Assumption) {
-      os << "\nAssumption:\n  ";
-      writeLoc(loc);
-      os << "\n  " << trace.text(step) << "\n";
-      continue;
-    }
     StringRef file = loc.file;
     if (!showLibraryStates && file.consume_front("/rustc/")) {
       auto [hash, rest] = file.split('/');
       if (!hash.empty() && rest.starts_with("library/"))
         continue;
+    }
+    if (step.kind == walker::Step::Assumption) {
+      // Library models have no source location; do not print their constraints.
+      if (loc.file.empty() || loc.file == "<unknown>" || !loc.line)
+        continue;
+      os << "\nAssumption ";
+      writeLoc(loc);
+      os << " thread 0\n  " << trace.text(step) << "\n";
+      continue;
     }
     StringRef text = trace.text(step);
     bool isUnsigned = step.isUnsigned;
@@ -241,6 +266,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     std::optional<std::string> holder;
     const APInt *pointerValue = nullptr;
     if (heapLocal) {
+      auto &holders = holderStack.back().bindings;
       holders.erase(text);
       pointerValue = model.value(step.value);
       if (pointerValue && pointerValue->getBitWidth() > trace.pointerBits) {

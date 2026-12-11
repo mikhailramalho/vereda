@@ -56,6 +56,8 @@ MIN_MB = 200
 SLOWDOWN = 10
 MIN_LIMIT = 120
 MAX_CANDIDATES = 40
+ERROR_TAIL_LINES = 12
+ERROR_TAIL_CHARS = 4096
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TIMEOUT = "TIMEOUT"
@@ -146,7 +148,7 @@ def kill(proc):
         os.killpg(proc.pid, signal.SIGKILL)
 
 
-def finish(started_run, deadline):
+def finish(started_run, deadline, label="run"):
     """Waits for a started run until the monotonic deadline and returns
     (wall seconds, walk seconds, solve seconds, peak MB, verdict); a number
     the output does not give is None."""
@@ -169,6 +171,10 @@ def finish(started_run, deadline):
         else:
             stopped = proc.returncode in KILLED_STATUS or run.out_of_memory(text)
             verdict = KILLED if stopped else f"ERROR {proc.returncode}"
+    if verdict.startswith("ERROR"):
+        tail = "\n".join(text[-ERROR_TAIL_CHARS:].splitlines()[-ERROR_TAIL_LINES:])
+        print(f"bench.py: {label} gave no verdict ({verdict}); output tail:\n{tail}",
+              file=sys.stderr, flush=True)
     return (wall, *run.numbers(text), verdict)
 
 
@@ -182,9 +188,9 @@ def measure(args, base_test, head_test, b=None):
                   args.memory_limit)) as base, \
          started(ROOT, args.head, args.clang, head_test, tmp + "/head",
                  args.memory_limit) as head:
-        b = b or finish(base, base[2] + args.timeout)
+        b = b or finish(base, base[2] + args.timeout, "base")
         limit = args.timeout if b[4] in STOPPED else max(SLOWDOWN * b[0], MIN_LIMIT)
-        h = finish(head, head[2] + limit)
+        h = finish(head, head[2] + limit, "head")
     return b, h
 
 
