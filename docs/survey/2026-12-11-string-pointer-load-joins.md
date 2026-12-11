@@ -189,3 +189,9 @@ and retains the key-table gain, but leaves a measured memory trade-off
 (about 13% on `github_223`), rather than identical memory use; no further
 representation change is attempted here. These single-run times are guides.
 All eleven PR string configurations keep their verdicts.
+
+The `free_after_bodyless_call_maybe_null_store` regression comes from
+4739fa09's per-arm load ignoring context-entailed arms (removing only
+2002409f's preflight gives a byte-identical formula); matching `readByte`'s
+arm selection restores SUCCESSFUL at 1.73 s and 128 MB versus 28.12 s and
+825 MB locally, while preserving both earlier tests' eight-bound formulas.

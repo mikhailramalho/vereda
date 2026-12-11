@@ -2698,8 +2698,11 @@ Term Memory::load(State &st, Term p, Type *ty) {
       if (!seen.insert(at.id()).second)
         continue;
       if (t.choice(at, c, x, y)) {
-        pending.push_back(x);
-        pending.push_back(y);
+        int pick = side(c);
+        if (pick != 0)
+          pending.push_back(x);
+        if (pick != 1)
+          pending.push_back(y);
       } else if (!t.constant(object(at))) {
         concrete = false;
         break;
@@ -2714,12 +2717,22 @@ Term Memory::load(State &st, Term p, Type *ty) {
           continue;
         if (!t.choice(at, c, x, y)) {
           memo[at.id()] = load(st, at, ty);
-        } else if (!ready) {
-          work.push_back({at, true});
-          work.push_back({y, false});
-          work.push_back({x, false});
         } else {
-          memo[at.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+          // Match readByte: a condition entailed by this load's context
+          // selects its arm before reading memory. Rejoining the other
+          // arm would retain unreachable byte/provenance decoding cones.
+          int pick = side(c);
+          if (!ready) {
+            work.push_back({at, true});
+            if (pick != 1)
+              work.push_back({y, false});
+            if (pick != 0)
+              work.push_back({x, false});
+          } else {
+            memo[at.id()] = pick == 1 ? memo.lookup(x.id())
+                           : pick == 0 ? memo.lookup(y.id())
+                                       : t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+          }
         }
       }
       return memo.lookup(p.id());

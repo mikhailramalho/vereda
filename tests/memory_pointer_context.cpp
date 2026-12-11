@@ -45,6 +45,37 @@ int main() {
       // Representation changes in one arm must preserve later reads too.
       assert(mem.load(st, slots, ptr) == expected);
     }
+  // Distributing a slot load must respect the same entailed arm as
+  // readByte. A later load under another path must use a fresh choice.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    Term a = mem.allocate(t.bv(bits / 8, bits), bits / 8, t.boolean(true));
+    Term b = mem.allocate(t.bv(bits / 8, bits), bits / 8, t.boolean(true));
+    mem.store(st, a, a, ptr);
+    mem.store(st, b, b, ptr);
+    Term g = t.symbol("load_arm", (*solver)->mkBoolSort());
+    Term h = t.symbol("load_path", (*solver)->mkBoolSort());
+    Term slots = t.ite(g, a, b);
+    auto saved = st;
+    mem.setContext(t.land(g, h));
+    assert(mem.load(st, slots, ptr) == a);
+    mem.setContext(t.land(t.lnot(g), h));
+    assert(mem.load(st, slots, ptr) == b);
+    // The preflight must also ignore an unreachable symbolic object.
+    Term otherObject = t.symbol("unreachable_object", (*solver)->mkBVSort(32));
+    Term other = mem.ptr(otherObject, t.bv(0, bits));
+    mem.setContext(t.land(g, h));
+    assert(mem.load(st, t.ite(g, a, other), ptr) == a);
+    mem.setContext(t.boolean(true));
+    assert(mem.load(saved, slots, ptr) == slots);
+  }
   // A symbolic object must keep the byte join, even beside a concrete slot.
   // Repeated loads through decoded list links otherwise distribute those
   // links' choices again at each iteration (github_223).
