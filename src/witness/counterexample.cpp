@@ -143,8 +143,11 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     const DIType *target;
     const ir::SourceLoc *loc;
   };
-  StringMap<Holder> holders;
-  uint32_t holderFrame = 0;
+  struct HolderFrame {
+    uint32_t invocation;
+    StringMap<Holder> bindings;
+  };
+  std::vector<HolderFrame> holderStack;
   // The last value of each variable, by function, for the length of a VLA
   // dimension the debug info names by its variable (__vla_expr1).
   StringMap<uint64_t> lengths;
@@ -172,6 +175,17 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       continue;
     if (step.kind == walker::Step::Check)
       break;
+    // A known invocation either enters a callee or resumes a saved caller.
+    // Steps without an invocation (such as memory stores) leave the stack alone.
+    if (trace.heapAliases && step.frame) {
+      auto frame = llvm::find_if(holderStack, [&](const HolderFrame &f) {
+        return f.invocation == step.frame;
+      });
+      if (frame == holderStack.end())
+        holderStack.push_back({step.frame, {}});
+      else
+        holderStack.erase(frame + 1, holderStack.end());
+    }
     const ir::SourceLoc &loc = trace.loc(step);
     StringRef file = loc.file;
     if (!showLibraryStates && file.consume_front("/rustc/")) {
@@ -252,14 +266,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     std::optional<std::string> holder;
     const APInt *pointerValue = nullptr;
     if (heapLocal) {
-      // A callee's locals cannot name a pointer in its caller, nor can a prior
-      // invocation's locals name one in a later invocation of the same function.
-      // Only another invocation's pointer local ends the bindings: an assumption
-      // or a store into memory carries no invocation and leaves them alone.
-      if (holderFrame != step.frame) {
-        holders.clear();
-        holderFrame = step.frame;
-      }
+      auto &holders = holderStack.back().bindings;
       holders.erase(text);
       pointerValue = model.value(step.value);
       if (pointerValue && pointerValue->getBitWidth() > trace.pointerBits) {
