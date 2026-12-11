@@ -82,3 +82,5 @@ program does not define, and `rep` ends once `cx` is zero.
   function that returns or blocks (3 tasks here with `__get_user_N`).
 - `rep` string and port instructions, which end after `cx` steps but write
   memory the constraints do not show.
+
+Update, same day (#1444): merged with main after #1393. An asm whose code is in a `.pushsection .text` block was erased by ir before this check saw it, so `1: jmp 1b` there was proved to end; #1421 now keeps such an asm (termination_asm_text_section_false.c).

@@ -78,3 +78,5 @@ The walker has the same view of such an asm under every other property
   bodyless function. With that, the constraint test here can go.
 - The walker runs nothing for an asm `call` to a function the program
   defines, under any property.
+
+Update, same day (#1444): merged with main after #1393, whose `ir::registerOnlyAsm` is the walker's form of the memory-write test used here. The call rule reads the text as written: a prefix, capitals, a directive or a comment before `call` is refused, as any statement outside its list is.
