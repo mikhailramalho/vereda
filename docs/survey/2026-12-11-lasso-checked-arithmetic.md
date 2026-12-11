@@ -82,12 +82,9 @@ exploits assumptions and null-store UB, deliberately refused by the audit.
 
 ## Separation from #1462 and the 17 TRUE regressions
 
-The landing base is origin/fix/1423-lasso-callee at 9ff356168451. Its frame
-ownership, caller contexts, concrete-prefix handling, latch joining, nine
-tests and survey are preserved verbatim. The remaining walker difference
-is only admission of overflow intrinsics and extracted integer fields.
-Loader/driver changes implement the checked arithmetic and independent
-proof described above.
+The frame ownership, caller contexts, concrete-prefix handling and latch
+joining from #1462 are preserved. Loader/driver changes implement checked
+arithmetic as an independent FALSE-only proof.
 
 Ten former TRUE answers were blocked by selecting a reduced graph whose
 completed walk was forbidden to answer TRUE. Six timeout cases also
@@ -108,14 +105,13 @@ TRUE as before, at bounds 363 and 1003 respectively.
 The reset-cycle and signed global-countdown regressions test a reset that
 must defeat the counter exclusion and a TRUE proof surviving an unsuccessful
 auxiliary search. Native ASan/UBSan respectively runs without diagnostics
-until killed and exits 0. Both requested full ctest halves pass:
+until killed and exits 0. The full regression suite passed in two partitions:
 2,105 and 2,104 tests, zero failures, with three and two existing skips.
 
 The new full sweep runs main, a clean build of #1462 alone, and this change
 with termination.prp, --incremental-bmc --k-induction and 30 seconds including
-compilation. At most 20 binaries run at a time, comparisons use the same CPU
-in 40–59, and execution order rotates. No build or ctest overlaps the sweep.
-The supplied list has 2,635 program verifications plus 22 unsupported witness
+compilation. Execution order rotates, with no build or ctest overlapping the sweep.
+The benchmark set has 2,635 program verifications plus 22 unsupported witness
 validation invocations. All 2,657 entries were rerun with each binary.
 
 | verdict | main | #1462 alone | #1462 + #1422 |
@@ -135,3 +131,23 @@ not enter the new arithmetic-only fallback; their unchanged primary walks
 time out. This separate cleanup is #1498.
 
 Follow-up issues: #1498 (the six LDV cleanup-only cases); callees with loops are #1424.
+
+## Avoiding redundant checked walks
+
+The primary reachable walk now records repeated-state candidates even when
+flagged arithmetic prevented admission as a proof. These are diagnostic
+queries over the original modular arithmetic, never non-termination claims.
+Only a feasible candidate (or an inconclusive query) requests the independent
+checked walk. Every checked lasso projects to such a candidate, so an
+unsatisfiable query loses no FALSE proof. This removes the repeated checked
+walk on terminating countdowns whose decrement reaches the latch through a
+phi, without a time limit or a bound-based switch. Diagnostic snapshots
+retain the actual earlier expressions, allowing unequal affine offsets to
+fold away before solving. A feasible candidate remains a request at later
+bounds; an unsupported diagnostic header conservatively keeps the checked
+search available.
+
+The phi-countdown regressions return TRUE at the same bounds as current main:
+421 for cost4 and 141 for cost5. Main versus this fix takes 0.190 versus 0.197
+seconds for cost4 and 0.049 versus 0.047 seconds for cost5. Neither requests a
+checked walk; all 18 FALSE invocations in the PR's own tests remain FALSE.

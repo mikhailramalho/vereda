@@ -109,7 +109,18 @@ struct Return {
   encode::Encoder::Facts facts;
 };
 
+// Persistent history makes checkpoint copies constant-size. Diagnostic
+// comparisons use the actual earlier expressions, so unequal affine offsets
+// fold away without introducing a symbolic choice of saved iteration.
+struct RecurrentCandidate {
+  Term reached;
+  SmallVector<Term, 2> phis;
+  SmallVector<Term, 8> memory;
+  std::shared_ptr<const RecurrentCandidate> previous;
+};
+
 struct RecurrentState {
+  std::shared_ptr<const RecurrentCandidate> candidates;
   unsigned lastVisit = UINT_MAX;
   Term saved;
   SmallVector<Term, 2> phis;
@@ -1632,14 +1643,21 @@ private:
   // belong to one Frame, so distinct calls can never close a cycle together.
   bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
     if (summary || iterating || transitions || opts.induction || stack.empty() ||
-        !stack.front()->hasFnAttribute("vereda.recurrent.registers") ||
+        (!stack.front()->hasFnAttribute("vereda.recurrent.registers") &&
+         !(opts.checkedLassoCandidates &&
+           stack.front()->hasFnAttribute("vereda.recurrent.checked"))) ||
         !stack.front()->arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
-        l->getParentLoop() || !l->getSubLoops().empty())
+        l->getParentLoop() || !l->getSubLoops().empty()) {
+      if (opts.checkedLassoIncomplete)
+        *opts.checkedLassoIncomplete = true;
       return false;
+    }
     if (!recurrentAudit) {
       DenseMap<Function *, bool> audited;
       recurrentAudit = recurrentFunction(*stack.front(), audited);
     }
+    if (!*recurrentAudit && opts.checkedLassoIncomplete)
+      *opts.checkedLassoIncomplete = true;
     return *recurrentAudit;
   }
   std::optional<bool> recurrentAudit;
@@ -1824,6 +1842,23 @@ private:
       bytes.push_back(mem.load(snapshot, address, byte));
       if (opts.uninitCheck)
         bytes.push_back(mem.initBytes(snapshot, address, 1)[0]);
+    }
+    if (!stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
+      for (auto old = state.candidates; old; old = old->previous) {
+        Term repeats = t.boolean(true);
+        for (unsigned i = 0; i < phis.size() && !t.isFalse(repeats); ++i)
+          repeats = t.land(repeats, t.eq(phis[i], old->phis[i]));
+        for (unsigned i = 0; i < bytes.size() && !t.isFalse(repeats); ++i)
+          repeats = t.land(repeats, t.eq(bytes[i], old->memory[i]));
+        if (!t.isFalse(repeats)) {
+          repeats = t.land(repeats, t.land(reached, old->reached));
+          if (!t.isFalse(repeats))
+            opts.checkedLassoCandidates->push_back(repeats);
+        }
+      }
+      state.candidates = std::make_shared<RecurrentCandidate>(
+          RecurrentCandidate{reached, phis, bytes, state.candidates});
+      return;
     }
     if (state.memory.empty())
       state.memory = bytes;

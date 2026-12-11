@@ -446,6 +446,9 @@ struct BMCState {
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
   std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
+  std::vector<vereda::encode::Term> checkedLassoCandidates;
+  bool checkedLassoIncomplete = false;
+  bool checkedLassoRequested = false;
 
   BMCState(camada::SMTSolverRef solver, Function &fn, bool trackInit = false)
       : solver(std::move(solver)), terms(*this->solver),
@@ -841,7 +844,9 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<const BasicBlock *> *finishedLoops = nullptr,
                const vereda::walker::Candidates *candidates = nullptr,
                std::vector<bool> *baseHolds = nullptr,
-               function_ref<bool(unsigned)> addFalse = {}) {
+               function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr) {
+  if (checkedCandidate)
+    *checkedCandidate = false;
   if (finishedLoops)
     finishedLoops->clear();
   if (baseHolds)
@@ -909,6 +914,12 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      checkUninit,
                                      boundedLimit,
                                      loopBounds};
+    state->checkedLassoCandidates.clear();
+    state->checkedLassoIncomplete = false;
+    if (property == Property::Termination && fn.hasFnAttribute("vereda.recurrent.checked")) {
+      walkOpts.checkedLassoCandidates = &state->checkedLassoCandidates;
+      walkOpts.checkedLassoIncomplete = &state->checkedLassoIncomplete;
+    }
     walkOpts.memoryLeakCheck = memoryLeakCheck;
     walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
@@ -994,6 +1005,36 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         hasNonConstUnwind = true;
     }
   }
+  bool solverUsed = false;
+  // The original walk uses modular arithmetic after dropping poison flags.
+  // Its repeated-state query over-approximates every checked lasso. UNSAT
+  // therefore rules out any contribution from the auxiliary graph at this
+  // bound. SAT (or an inconclusive query) requests the independent proof.
+  auto requestChecked = [&] {
+    // A missed diagnostic header cannot justify excluding the checked graph.
+    // A feasible earlier candidate remains a request at every later bound.
+    if (state->checkedLassoRequested || state->checkedLassoIncomplete) {
+      state->checkedLassoRequested = true;
+      if (checkedCandidate)
+        *checkedCandidate = true;
+      return true;
+    }
+    auto candidate = terms.boolean(false);
+    for (auto repeats : state->checkedLassoCandidates)
+      candidate = terms.lor(candidate, repeats);
+    if (!terms.isFalse(candidate) && solverUsed) {
+      terms.renew();
+      solverUsed = false;
+    }
+    bool requested = !terms.isFalse(candidate) &&
+        vereda::encode::checked(solver, solver.checkSatAssuming(
+            {terms.solverTerm(candidate)})) != camada::CheckResult::UNSAT;
+    state->checkedLassoRequested = requested;
+    if (checkedCandidate)
+      *checkedCandidate = requested;
+    return requested;
+  };
+
   // With no pending program checks, a known finite loop bound lets us
   // extend the walk instead of solving just to decide whether to extend it.
   // Only defer within the next doubled bound, and keep the last configured
@@ -1016,6 +1057,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         (unlimitedKSteps || next <= maxKStep)) {
       info() << "Deferring unwinding-only solve until bound " << least << "\n";
       *unwindsAt = least;
+      if (checkedCandidate)
+        requestChecked();
       return BoundTooSmall;
     }
   }
@@ -1080,7 +1123,6 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   auto selectViolation = [&](size_t solved, vereda::solver::Model &model) {
     return vereda::witness::firstViolation(model, trace, checks, solved);
   };
-  bool solverUsed = false;
   if (renewBeforeSolve)
     terms.renew(/*force=*/freshSolver);
   vereda::solver::Verdict verdict =
@@ -1093,7 +1135,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     solvingTime();
 
   if (verdict.kind == vereda::solver::Verdict::Unknown) {
-    if (addFalse && addFalse(bound))
+    if (addFalse && requestChecked() && addFalse(bound))
       return finish(1);
     return finish(unknown(verdict.detail));
   }
@@ -1154,6 +1196,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     outs() << "\n";
     outs().flush();
     *unwindsAt = verdict.check->unwindsAt;
+    if (checkedCandidate)
+      requestChecked();
     // The solver holds the last phase's query; a resumed walk needs it without.
     if (solverUsed) {
       if (state->resumable())
@@ -1166,7 +1210,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
 
   if (!incrementalBMC && verdict.check &&
       verdict.check->property != vereda::checks::Property::NonTermination &&
-      addFalse && addFalse(bound))
+      addFalse && requestChecked() && addFalse(bound))
     return finish(1);
 
   {
@@ -1604,10 +1648,11 @@ static int run(int argc, char **argv) {
     progress("Checking bound k = " + std::to_string(k));
     std::vector<const BasicBlock *> finishedLoops;
     std::vector<bool> baseHolds;
+    bool checkedCandidate = false;
     if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
                     kInduction ? &finishedLoops : nullptr,
                     kInduction ? &candidates : nullptr,
-                    kInduction ? &baseHolds : nullptr, addFalse); r != BoundTooSmall)
+                    kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate); r != BoundTooSmall)
       return r;
     bool changed = false, retiredMore;
     do {
@@ -1806,7 +1851,7 @@ static int run(int argc, char **argv) {
       successful(invariants);
       return finish(0);
     }
-    if (addFalse(k))
+    if (checkedCandidate && addFalse(k))
       return finish(1);
   }
   if (dumpSMTOnly) {
