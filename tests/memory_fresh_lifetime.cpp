@@ -1,0 +1,59 @@
+// Fresh IDs do not read the lifetime array; aliasing and joins remain exact.
+#undef NDEBUG
+#include "memory/memory.h"
+#include "solver/solver.h"
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <cassert>
+using namespace vereda;
+int main() {
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    encode::Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    memory::Memory mem(t, dl);
+    auto st = mem.initial();
+    auto heap = [&] { return mem.allocate(t.bv(4, bits), 4, t.boolean(true),
+                                         true, memory::Memory::Kind::Heap); };
+    auto equivalent = [&](encode::Term a, encode::Term b) {
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(a, b)))}) ==
+             camada::CheckResult::UNSAT);
+    };
+    auto c = t.symbol("alias", (*solver)->mkBoolSort());
+    auto g = t.symbol("free-guard", (*solver)->mkBoolSort());
+    auto first = heap();
+    for (unsigned i = 0; i < 300; ++i) {
+      auto p = heap();
+      assert(t.isFalse(mem.freed(st, t.ite(c, p, mem.null()))));
+      mem.free(st, p);
+    }
+    auto fresh = heap();
+    auto before = st;
+    assert(t.isFalse(mem.freed(st, fresh)));
+    assert(t.isFalse(mem.freed(st, t.ite(c, fresh, mem.null()))));
+    mem.free(st, t.ite(c, fresh, first));
+    auto joined = mem.ite(g, st, before);
+    equivalent(mem.freed(joined, fresh), t.land(g, c));
+    equivalent(mem.freed(joined, first), t.land(g, t.lnot(c)));
+    equivalent(mem.freed(joined, t.ite(c, fresh, first)), g);
+    llvm::LLVMContext context;
+    auto withBytes = st;
+    mem.store(withBytes, fresh, t.bv(7, 32), llvm::Type::getInt32Ty(context));
+    equivalent(mem.freed(mem.ite(g, withBytes, before), fresh), t.land(g, c));
+    auto multi = mem.merge({{t.lnot(g), &before}, {t.land(g, c), &st},
+                           {t.land(g, t.lnot(c)), &st}});
+    equivalent(mem.freed(multi, fresh), t.land(g, c));
+    assert(t.isFalse(mem.freed(before, fresh))); // snapshots retain the bound
+    mem.free(joined, fresh);
+    assert(t.isTrue(mem.freed(joined, fresh))); // a subsequent double free sees it
+    auto local = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
+    std::vector<uint64_t> locals;
+    assert(t.isFalse(mem.expired(joined, local, locals)));
+    mem.setLive(joined, local, false);
+    assert(t.isTrue(mem.expired(joined, local, locals)));
+    mem.setLive(joined, local, true);
+    assert(t.isFalse(mem.expired(joined, local, locals)));
+    assert(t.isFalse(mem.freed(joined, heap())));
+  }
+}
