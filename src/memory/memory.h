@@ -100,6 +100,13 @@ struct State {
   // No lifetime store can affect an object above this candidate-id bound.
   // Copies and joins retain it alongside the array, including stack lifetimes.
   uint64_t deadThrough = 0;
+  // Address -> largest size ever freed there, plus one (zero means none).
+  // The extra bit distinguishes a freed zero-byte block from no block.
+  encode::Term freedCapacity;
+  // Address -> number of existing, live heap objects starting there.
+  // Only lifetime transitions change it: a repeated free cannot vacate
+  // a newer object that took an older object's start.
+  encode::Term heapLive;
 };
 
 class Memory {
@@ -142,10 +149,11 @@ public:
   // address converted to a pointer may land in it only if exposed. Under
   // reuseFreed, a heap object may also start where a heap object freed in
   // *freed starts, as an allocator may hand a freed block back (#753): one
-  // at least as large, where no object still live starts.
+  // at least as large, where no object still live starts. In that mode a
+  // heap allocation requires the state and records its live start there.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
-                              Kind kind = Kind::Stack, const State *freed = nullptr);
+                              Kind kind = Kind::Stack, State *freed = nullptr);
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -611,9 +619,6 @@ private:
   };
   llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
   llvm::DenseMap<uint64_t, uint64_t> fieldOwners;
-  // A heap object placed after the others (a root) -> the later heap
-  // objects that may start where it starts, and each of those -> its roots.
-  llvm::DenseMap<uint64_t, llvm::SmallVector<uint64_t, 2>> takers, roots;
   // Provenance array source for a lambda provenance array: when fromObject is
   // set, only bytes belonging to *fromObject are read from array (indexed by
   // offset if byOffset, else by whole pointer); otherwise array is the same
