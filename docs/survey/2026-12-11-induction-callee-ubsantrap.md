@@ -50,9 +50,7 @@ concurrent jobs. Four of 200 have this first refusal. This is a sample count,
 not a population estimate. No screening verdict contradicts task metadata.
 Rerun these four with each worktree's binary and front end, each task's data
 model, the same property and induction flags without a max-k-step override,
-30 seconds per task, at most 20 jobs. Controllers and children use CPUs 40-59.
-Raw logs and JSON are in /tmp/1469-results and the controller is
-/tmp/1469-measure.py for local review.
+30 seconds per task.
 
 | Task | Expected | Main (seconds) | Changed (seconds) | First refusal after change |
 | --- | --- | --- | --- | --- |
@@ -65,19 +63,6 @@ All returned answers match task metadata. HarrisLalNoriRajamani changes from
 a 30-second timeout to a correct proof; the other three answers are unchanged.
 The external call and pointer-containing-object refusals require different
 modeling and remain outside this change.
-
-Suggested commit message (no commit made):
-
-```text
-Admit sanitizer checks in induction callees
-
-LLVM 23 describes llvm.ubsantrap as writing inaccessible memory, but the
-walker emits a property check and ends its path without a modeled write.
-Admit llvm.ubsantrap in both the induction call audit and the loop write
-audit; it is the only intrinsic dispatched as a property check. Name the
-intrinsic in remaining call-audit refusals and cover safe and overflowing
-callees, including a callee that updates global memory.
-```
 
 ## Over all no-overflow tasks
 
