@@ -145,7 +145,8 @@ static cl::opt<bool> deadlockCheck(
     "deadlock-check", cl::desc("Check for deadlocks (not implemented)"));
 static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
-    cl::desc("Check stack allocations above PTRDIFF_MAX (default on; =false disables)"),
+    cl::desc("Check non-positive VLA bounds and stack allocations above PTRDIFF_MAX "
+             "(default on; =false disables)"),
     cl::init(true));
 static cl::opt<bool> unlimitedScanfCheck(
     "unlimited-scanf-check",
@@ -423,6 +424,7 @@ static std::string checkFamilies(const Module &m) {
                            .Case("signed-integer-overflow", "signed-overflow")
                            .Case("unsigned-integer-overflow", "unsigned-overflow")
                            .Case("integer-divide-by-zero", "div-by-zero")
+                           .Case("vla-bound", "vla-size")
                            .Default(s);
       if (!is_contained(on, name))
         on.push_back(name);
@@ -1265,6 +1267,8 @@ static int run(int argc, char **argv) {
     unchecked.insert("shift");
   if (!ubDivByZeroCheck)
     unchecked.insert("integer-divide-by-zero");
+  if (!vlaSizeCheck || property != Property::All)
+    unchecked.insert("vla-bound");
   Expected<std::unique_ptr<Module>> module =
       vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
