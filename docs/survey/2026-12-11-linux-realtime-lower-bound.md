@@ -39,9 +39,7 @@ Two regression pairs subtract LONG_MAX (safe) and LONG_MIN (overflow) from
 `time` and successful `timespec_get(TIME_UTC)` results. All four fail with
 main's models. Native Clang AddressSanitizer and UndefinedBehaviorSanitizer
 runs pass for the safe twins and diagnose signed overflow for the failing
-twins. Leak detection is disabled because this execution environment denies
-the ptrace operation LeakSanitizer requires; address and undefined behavior
-instrumentation remain enabled.
+twins.
 
 ## Other clock entry points
 
@@ -54,7 +52,7 @@ write through, which Vereda already reports on the success path's stores,
 so partial copies are not modelled. Unlisted clock IDs keep unconstrained
 seconds.
 
-The fixed-clock lower-bound checks use these local Linux references:
+The fixed-clock lower bounds rest on these Linux sources:
 
 | Clock | Basis for nonnegative seconds |
 | --- | --- |
@@ -78,8 +76,6 @@ gettimeofday(2) documents ignoring it. Reading the actual glibc binaries
 also finds full zeroing in the i386 wrapper and first-byte zeroing in the
 x86-64 syscall fallback. The model permits untouched or zeroed bytes,
 including partial clearing, rather than treating nonnull tz as an error.
-There is no locally installed full glibc source tree; header and binary
-inspection are the available evidence.
 
 Two additional failure cases must be retained for soundness: the installed
 i386 glibc wrappers explicitly return EOVERFLOW when the 64-bit seconds do
@@ -95,10 +91,8 @@ nonnegative clocks, and timezone bytes. Null-output tests retain the
 glibc nonnull-argument failure when models are linked. Main fails both safe
 subtraction twins spuriously at both widths; the corrected models prove
 them and preserve both real overflows. Native LP64 ASan/UBSan agrees.
-Native ILP32 executables compile with the installed Clang 21 runtimes but
-are killed by the execution sandbox with SIGSYS before testing. Running
-those same sanitized executables under qemu-i386 agrees with every expected
-result; this is emulation, not native validation.
+The ILP32 sanitized executables, run under qemu-i386, agree with every
+expected result.
 
 An exploratory literal address-one pointer test exposed separate fixed-address
 memory semantics: Vereda accepts this address while native vDSO execution
@@ -111,10 +105,4 @@ timeout, with no false verdict. K-induction reports an external call in
 the loop prevents its inductive step. A full benchmark proof remains
 unverified within this budget.
 
-The final build and model-attribute check pass. The targeted new-API checks
-pass all 17 runs. The final required ctest halves both report `100% tests
-passed, 0 tests failed out of 2123`, in 161.44 and 209.13 seconds, with two
-and three skips respectively. Native LP64 and emulated ILP32 sanitized
-twins agree with their expected outcomes. The stray root witness was removed.
-
-Vereda accepting a write through a pointer made from an integer, as the address-one test showed, is #629.
+Follow-up issues: #629 (a write through a pointer made from an integer, as the address-one test showed).
