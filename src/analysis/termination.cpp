@@ -79,13 +79,36 @@ static bool callsNothing(StringRef name) {
 }
 
 // A jump the CFG does not show: a setjmp or longjmp ir did not lower, one it
-// gave up on, or the builtin and coroutine intrinsics.
+// gave up on, a ucontext switch (setcontext resumes after getcontext), or the
+// builtin and coroutine intrinsics.
 static bool jumps(StringRef name) {
   return name.starts_with("llvm.eh.") || name.starts_with("llvm.coro.") ||
          is_contained<StringRef>({"setjmp", "_setjmp", "__sigsetjmp", "sigsetjmp", "longjmp",
                                   "_longjmp", "siglongjmp", "__longjmp_chk",
-                                  "__vereda_longjmp_unsupported"},
+                                  "__vereda_longjmp_unsupported", "getcontext", "setcontext",
+                                  "swapcontext"},
                                  name);
+}
+
+// Some defined function's address is taken in the IR, or in an inline asm's
+// text (mov f@GOTPCREL(%rip), %rdi), which ir keeps the named function for.
+static bool addressTaken(Module &m) {
+  return any_of(m, [&m](Function &f) {
+    if (!f.isDeclaration() && f.hasAddressTaken())
+      return true;
+    return any_of(instructions(f), [&m](Instruction &inst) {
+      auto *c = dyn_cast<CallBase>(&inst);
+      auto *ia = c ? dyn_cast<InlineAsm>(c->getCalledOperand()) : nullptr;
+      if (!ia)
+        return false;
+      SmallVector<StringRef, 8> names;
+      SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
+      return any_of(names, [&m](StringRef name) {
+        const Function *named = m.getFunction(name);
+        return named && !named->isDeclaration();
+      });
+    });
+  });
 }
 
 // Only this verifier builtin has blocking, rather than C undefined, failure.
@@ -693,7 +716,7 @@ static bool removeDescendingRecursion(Function &entry,
 // the asm says it writes memory, but for the kernel's __get_user_N, which
 // read user memory into registers and call nothing. No call passes while
 // any asm of the module, reached or not, may define a symbol, nor with
-// module-level asm. A label, a directive, any other prefix (lock) or
+// module-level asm, nor to a linker's __start_ or __stop_ symbol. A label, a directive, any other prefix (lock) or
 // mnemonic and a control character are refused, so jumps and code in
 // another section stay refused.
 // This proof takes no fact about memory or a result across the asm.
@@ -749,6 +772,9 @@ static std::string refusedAsm(const CallBase &c, bool callbacks) {
       if (symbol.empty() || isDigit(symbol[0]) ||
           !all_of(symbol, [](char ch) { return isAlnum(ch) || ch == '_'; }) ||
           (defined && !defined->isDeclaration()) || jumps(symbol) ||
+          // The linker points these at a section, which an asm may fill
+          // with code.
+          symbol.starts_with("__start_") || symbol.starts_with("__stop_") ||
           // ir keeps every asm that may define a symbol, reached or not.
           any_of(*c.getModule(), [](const Function &f) {
             return any_of(instructions(f), [](const Instruction &inst) {
@@ -1024,8 +1050,7 @@ void Prover::visit(Function &entry) {
 
 Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
   Module &m = *entry.getParent();
-  Prover p{TargetLibraryInfoImpl(m.getTargetTriple()),
-           any_of(m, [](Function &f) { return !f.isDeclaration() && f.hasAddressTaken(); })};
+  Prover p{TargetLibraryInfoImpl(m.getTargetTriple()), addressTaken(m)};
   // ir keeps them all, used or not.
   if (any_of(m.global_values(), [](GlobalValue &g) { return ir::runsAtLoad(g); }))
     Prover::note(p.result.unseen, "constructors, destructors or ifuncs");
