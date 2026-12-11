@@ -534,6 +534,19 @@ camada::SMTExprRef Terms::build(const Node &n) {
       }
     return result;
   }
+  if (productAbstraction && (n.op == Op::Mul || n.op == Op::UMulO || n.op == Op::SMulO) &&
+      !constant(n.a) && !constant(n.b)) {
+    // One function per operation and width, as for divisions. Equal operands
+    // still give equal results; the operands of one node have one order.
+    unsigned key = n.a.width() * 3 + (n.op == Op::Mul ? 0 : n.op == Op::UMulO ? 1 : 2);
+    auto &function = productFunctions[key];
+    if (!function) {
+      auto sort = s.mkBVSort(n.a.width());
+      function = s.mkSymbol("step.product." + std::to_string(key),
+                           s.mkFunctionSort({sort, sort}, n.op == Op::Mul ? sort : s.mkBoolSort()));
+    }
+    return s.mkApply(function, {a, b});
+  }
   switch (n.op) {
   case Op::Add: return s.mkBVAdd(a, b);
   case Op::Sub: return s.mkBVSub(a, b);
@@ -3188,9 +3201,16 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, K
     if (int d = decided(x, known, truth); d >= 0) {
       r = boolean(d);
     } else {
+      // Without truth the walk cannot tell a test the path's guards hold
+      // from any other, so one the bounds do not settle stays the term it
+      // is: rebuilt over its operands as the path sees them, it would be a
+      // second test of the same thing, and the solver would have to prove
+      // the two equal, through a multiplier when they compare products
+      // (#1382). With truth a test the guards hold was settled above.
       auto [p, q] = go2(a, b);
       if (p != a || q != b)
-        r = rebuild(*n, p, q, c);
+        if (Ref s = rebuild(*n, p, q, c); truth || isTrue(s) || isFalse(s))
+          r = s;
     }
     break;
   case Op::Not:

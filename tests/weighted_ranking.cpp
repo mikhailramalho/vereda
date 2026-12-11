@@ -1,0 +1,151 @@
+// Weighted ranks are reconstructed wide; original updates remain modular.
+#undef NDEBUG
+#include "walker/ranking.h"
+#include "solver/solver.h"
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/Support/SourceMgr.h>
+#include <cassert>
+#include <string>
+#include <iostream>
+#include <vector>
+
+using namespace vereda;
+using namespace llvm;
+
+struct Shape {
+  bool subtract = false, reverse = false, duplicate = false, signedGuard = false;
+  bool recognized = true, cycle = false;
+};
+
+static bool provesRank(unsigned width, unsigned coefficient, bool unchanged, bool bounds,
+                       Shape shape = {}, unsigned *queries = nullptr) {
+  LLVMContext context;
+  std::string text = R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+target triple = "x86_64-unknown-linux-gnu"
+declare i32 @__VERIFIER_nondet_int()
+define void @f(iWIDTH %x0, iWIDTH %y0) {
+entry:
+  br label %loop
+loop:
+  %x = phi iWIDTH [%x0, %entry], [%nx, %join]
+  %y = phi iWIDTH [%y0, %entry], [%ny, %join]
+  %xb = icmp ult iWIDTH %x, BOUND
+  br i1 %xb, label %checky, label %exit
+checky:
+  %yb = icmp ult iWIDTH %y, BOUND
+  br i1 %yb, label %checkrank, label %exit
+checkrank:
+  %scaled = mul iWIDTH %x, COEFFICIENT
+  %sum = add iWIDTH %scaled, %y
+  %more = icmp ugt iWIDTH %sum, 5
+  br i1 %more, label %body, label %exit
+body:
+  %n = call i32 @__VERIFIER_nondet_int()
+  %choose = icmp eq i32 %n, 0
+  br i1 %choose, label %a, label %b
+a:
+  %ax = sub iWIDTH %x, 1
+  %ay = add iWIDTH %y, UP
+  br label %join
+b:
+  %bx = add iWIDTH %x, DX
+  %by = sub iWIDTH %y, DOWN
+  br label %join
+join:
+  %nx = phi iWIDTH [%ax, %a], [%bx, %b]
+  %ny = phi iWIDTH [%ay, %a], [%by, %b]
+  br label %loop
+exit:
+  ret void
+})";
+  auto replace = [&](const std::string &from, const std::string &to) {
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+      text.replace(pos, from.size(), to);
+      pos += to.size();
+    }
+  };
+  if (shape.duplicate) {
+    replace("br i1 %more, label %body, label %exit",
+            "br i1 %more, label %duplicate, label %exit");
+    replace("body:\n", R"(duplicate:
+  %scaled2 = mul iWIDTH %x, COEFFICIENT
+  %sum2 = add iWIDTH %scaled2, %y
+  %more2 = icmp ugt iWIDTH %sum2, 5
+  br i1 %more2, label %body, label %exit
+body:
+)");
+  }
+  if (shape.subtract) {
+    replace("%sum = add iWIDTH %scaled, %y", shape.reverse
+              ? "%sum = sub iWIDTH %y, %scaled" : "%sum = sub iWIDTH %scaled, %y");
+  }
+  if (shape.signedGuard)
+    replace("icmp ugt", "icmp sgt");
+  if (!shape.recognized)
+    replace("%scaled = mul", "%scaled = or");
+  replace("WIDTH", std::to_string(width));
+  replace("BOUND", std::to_string(width == 8 ? 60 : coefficient * 4 + 200));
+  replace("COEFFICIENT", std::to_string(coefficient));
+  replace("UP", (shape.subtract ? "-" : "") + std::to_string(coefficient - 1));
+  replace("DX", unchanged ? "0" : "1");
+  replace("DOWN", unchanged ? "0" : (shape.subtract ? "-" : "") +
+          std::to_string(shape.cycle ? coefficient - 1 : coefficient + 1));
+  if (!bounds) {
+    replace("br i1 %xb, label %checky, label %exit", "br label %checky");
+    replace("br i1 %yb, label %checkrank, label %exit", "br label %checkrank");
+  }
+  SMDiagnostic diagnostic;
+  auto module = parseAssemblyString(text, diagnostic, context);
+  assert(module);
+  auto created = solver::create(camada::SolverKind::Bitwuzla);
+  assert(created);
+  auto &solver = **created;
+  encode::Terms terms(solver);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  Function &function = *module->getFunction("f");
+  DominatorTree dt(function);
+  LoopInfo loops(dt);
+  assert(loops.getTopLevelLoops().size() == 1);
+  walker::Options options;
+  return walker::ranking(*loops.getTopLevelLoops().front(), options, encoder, memory,
+      [&](encode::Term query, llvm::ArrayRef<encode::Term>, std::vector<APInt> &) {
+        if (queries) ++*queries;
+        return solver.checkSatAssuming({terms.solverTerm(query)}) == camada::CheckResult::UNSAT;
+      });
+}
+
+int main() {
+  struct Case {
+    unsigned width, coefficient;
+    bool unchanged, bounds, expected;
+    Shape shape;
+  };
+  std::vector<Case> cases;
+  for (unsigned width : {8u, 32u, 64u}) {
+    cases.push_back({width, 3, false, true, true, {}});
+    cases.push_back({width, 3, true, true, false, {}});
+    cases.push_back({width, 3, false, false, false, {}});
+    cases.push_back({width, 3, false, true, true, {.subtract = true}});
+    cases.push_back({width, 3, false, true, true, {.subtract = true, .reverse = true}});
+    cases.push_back({width, 3, false, true, false, {.cycle = true}});
+    cases.push_back({width, 3, false, false, false, {.signedGuard = true}});
+    cases.push_back({width, 3, false, true, false, {.recognized = false}});
+  }
+  cases.push_back({32, 17, false, true, true, {}});
+  cases.push_back({64, 17, false, true, true, {}});
+  for (unsigned i = 0; i < cases.size(); ++i) {
+    const auto &c = cases[i];
+    std::cerr << "case " << i << ": width " << c.width << " coefficient "
+              << c.coefficient << '\n';
+    assert(provesRank(c.width, c.coefficient, c.unchanged, c.bounds, c.shape) == c.expected);
+  }
+  unsigned once = 0, twice = 0;
+  assert(!provesRank(8, 3, true, true, {}, &once));
+  assert(!provesRank(8, 3, true, true, {.duplicate = true}, &twice));
+  assert(once == twice);
+}
