@@ -34,6 +34,7 @@
 # tool needs a cgroup of its own: BenchExec leaves its cgroup with
 # controllers enabled for children, where no process may join.
 name: BenchExec
+run-name: BenchExec (${{ inputs.strategy }})
 
 on:
   workflow_dispatch:
@@ -59,6 +60,13 @@ on:
       compare:
         description: ID or URL of an earlier run of this workflow to compare with
         default: ''
+      strategy:
+        description: How Vereda runs; incremental leaves out --k-induction, to show what the inductive step answers and what it costs
+        type: choice
+        options:
+          - k-induction
+          - incremental
+        default: k-induction
       tools:
         description: Tools to run on each shard; ESBMC doubles the time
         type: choice
@@ -242,8 +250,12 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           TIMEOUT: ${{ inputs.timeout }}
+          STRATEGY: ${{ inputs.strategy }}
         run: |
           echo $$ | sudo tee /sys/fs/cgroup/benchexec-vereda/cgroup.procs > /dev/null
+          if [ "$STRATEGY" = incremental ]; then
+            sed -i '/<option name="--k-induction"\/>/d' contrib/benchexec/vereda.xml
+          fi
           exec benchexec contrib/benchexec/vereda.xml --name "$SHARD" --tool-directory tool \
             -r "$(contrib/benchexec/ci.py property "$SHARD")" \
             -o results/ -N 2 -T "${TIMEOUT}s" --read-only-dir / --overlay-dir /home
