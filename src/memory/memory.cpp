@@ -260,7 +260,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term reused = t.boolean(false);
   llvm::SmallVector<uint64_t, 4> at;
   if (freed && reuseFreed && kind == Kind::Heap && !t.isFalse(exists)) {
-    auto dead = [&](uint64_t y) { return t.select(freed->dead, t.bv(y, ObjBits)); };
+    auto dead = [&](uint64_t y) { return deadAt(*freed, y); };
     auto vacant = [&](uint64_t y) {
       return t.lor(dead(y), t.lnot(t.eq(objects[y].base, b)));
     };
@@ -332,6 +332,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
     baseToObj.erase(objects[id].base.id());
     baseRows.erase(id);
     owned.erase(id);
+    unresolvedWrites.erase(id);
     shifts.erase(id);
     fieldStorage.erase(id);
     fieldOwners.erase(id);
@@ -1061,23 +1062,28 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
   return roots;
 }
 
+Term Memory::deadAt(const State &st, uint64_t id) {
+  return id > st.deadThrough ? t.boolean(false)
+                             : t.select(st.dead, t.bv(id, ObjBits));
+}
+
 Term Memory::freed(const State &st, Term p) {
   Term obj = object(p);
-  // For each heap candidate, the object is freed if the pointer's object
-  // matches that candidate and the dead array at the pointer's object ID
-  // is true. Using the pointer's object ID (rather than a constant) lets
-  // select fold through the store created by free when the pointer is
-  // concrete; when symbolic the term stays symbolic, which is correct.
+  // A lifetime store only affects the candidates of its pointer. IDs above
+  // their upper bound are untouched, even through nullable pointers and joins.
+  // Keep the original array read for candidates an earlier store may hit.
   Term anyHeap = t.boolean(false);
   for (uint64_t o : candidates(p)) {
     if (o == 0 || o >= objects.size())
       continue;
-    if (objects[o].kind != Kind::Heap)
+    if (objects[o].kind != Kind::Heap || o > st.deadThrough)
       continue;
     anyHeap = t.lor(anyHeap, t.eq(obj, t.bv(o, ObjBits)));
   }
   // anyHeap is false for null pointers and non-heap objects, which are
-  // never freed, so the result folds to false without consulting dead.
+  // never freed; neither they nor untouched IDs need an array read.
+  if (t.isFalse(anyHeap))
+    return anyHeap;
   return t.land(anyHeap, t.select(st.dead, obj));
 }
 
@@ -1085,7 +1091,7 @@ Term Memory::leaked(const State &st) {
   Term any = t.boolean(false);
   for (uint64_t o = 1; o < objects.size(); ++o)
     if (objects[o].kind == Kind::Heap)
-      any = t.lor(any, t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits)))));
+      any = t.lor(any, t.land(objects[o].exists, t.lnot(deadAt(st, o))));
   return any;
 }
 
@@ -1162,7 +1168,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     return t.assuming(p, {}, 256, truth);
   };
   auto live = [&](uint64_t o) {
-    return t.land(objects[o].exists, t.lnot(t.select(st.dead, t.bv(o, ObjBits))));
+    return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
   };
   // Where something off the heap (a static object, a local when stack is
   // active, a root) points to each heap object, and which heap objects may.
@@ -1316,15 +1322,23 @@ Term Memory::untracked(const LeakGraph &graph) {
 Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
   Term obj = object(p), any = t.boolean(false);
   for (uint64_t o : candidates(p)) {
-    if (o == 0 || o >= objects.size() || objects[o].kind != Kind::Stack)
+    if (o == 0 || o >= objects.size() || objects[o].kind != Kind::Stack ||
+        o > st.deadThrough)
       continue;
     any = t.lor(any, t.eq(obj, t.bv(o, ObjBits)));
     locals.push_back(o);
   }
+  if (t.isFalse(any))
+    return any;
   return t.land(any, t.select(st.dead, obj));
 }
 
 void Memory::setLive(State &st, Term p, bool live) {
+  // Ids past the last object are provenance markers (an integer's -1), not
+  // objects; freed() and expired() skip them, so they must not raise the bound.
+  for (uint64_t id : candidates(p))
+    if (id < objects.size())
+      st.deadThrough = std::max(st.deadThrough, id);
   st.dead = t.store(st.dead, object(p), t.boolean(!live));
 }
 
@@ -1333,7 +1347,7 @@ void Memory::free(State &st, Term p) {
   Term obj = object(p);
   if (const APInt *id = t.constant(obj); id && id->isZero())
     return;
-  st.dead = t.store(st.dead, obj, t.boolean(true));
+  setLive(st, p, false);
 }
 
 void Memory::markInitialisedObject(State &st, uint64_t o) {
@@ -1727,13 +1741,9 @@ void Memory::flushObject(State &st, uint64_t o) {
       at = base;
       at |= k.second;
       Term p = t.bv(at);
-      arrays = own ? storeOwn(o, arrays, p, c)
-                   : State::Cell{t.store(arrays.data, p, c.data), t.store(arrays.prov, p, c.prov)};
+      arrays = storeOwn(o, arrays, p, c);
     });
-    if (own)
-      st.separate.set({o, 0}, arrays);
-    else
-      st.data = arrays.data, st.prov = arrays.prov;
+    updateArrays(st, o, arrays);
     return;
   }
   // An element moves whole, as one store; its bytes not known are the
@@ -1795,6 +1805,7 @@ void Memory::flushObject(State &st, uint64_t o) {
 void Memory::flush(State &st, uint64_t object) {
   if (!st.known.hasObject(object))
     return;
+  partition(st, object);
   flushObject(st, object);
   st.known.eraseObject(object);
 }
@@ -1987,9 +1998,8 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
   }
   uint64_t o = t.constant(object(first))->getZExtValue();
   flush(st, o);
-  const State::Cell *own = st.separate.find({o, 0});
-  State::Cell below = own ? *own : State::Cell{st.data, st.prov};
-  bool byOffset = own && owned.count(o);
+  State::Cell below = partition(st, o);
+  bool byOffset = owned.count(o);
   // An object of elements (#118) is read and written only as whole values
   // of ty, at multiples of their size: an element is a value or none.
   unsigned shift = byOffset ? shifts.lookup(o) : 0, bits = storeBits(dl, ty);
@@ -2064,19 +2074,43 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
                           below.prov, misses);
     provBelow[after.prov.id()] = {after.prov, {{below.prov, std::nullopt, byOffset}}}; // the pointers it may hold
   }
-  if (own)
-    st.separate.set({o, 0}, after);
+  updateArrays(st, o, after);
+}
+
+void Memory::noteWrite(Term p) {
+  if (!t.constant(object(p)))
+    for (uint64_t o : candidates(p))
+      unresolvedWrites.insert(o);
+}
+
+void Memory::updateArrays(State &st, uint64_t object, const State::Cell &arrays) {
+  if (st.separate.find({object, 0}))
+    st.separate.set({object, 0}, arrays);
   else
-    st.data = after.data, st.prov = after.prov;
+    st.data = arrays.data, st.prov = arrays.prov;
+}
+
+State::Cell Memory::partition(State &st, uint64_t object) {
+  if (const State::Cell *own = st.separate.find({object, 0}))
+    return *own;
+  auto initial = owned.find(object);
+  // A symbolic write would duplicate its store chain in every new cell.
+  // Keep its possible destinations shared. A later symbolic write still
+  // dispatches to partitions created before it became a candidate.
+  if (initial == owned.end() && unresolvedWrites.count(object))
+    return {st.data, st.prov};
+  State::Cell arrays = initial == owned.end() ? State::Cell{st.data, st.prov}
+                                             : initial->second;
+  // Mixing unrelated objects makes every later read inherit their stored
+  // arithmetic and lambda preservation equations. The existing partition
+  // joins and symbolic-pointer dispatch keep those objects independent.
+  st.separate.set({object, 0}, arrays);
+  return arrays;
 }
 
 void Memory::storeArrays(State &st, uint64_t object, Term at, const State::Cell &c) {
-  if (const State::Cell *own = st.separate.find({object, 0})) {
-    st.separate.set({object, 0}, storeOwn(object, *own, at, c));
-    return;
-  }
-  st.data = t.store(st.data, at, c.data);
-  st.prov = t.store(st.prov, at, c.prov);
+  State::Cell arrays = partition(st, object);
+  updateArrays(st, object, storeOwn(object, arrays, at, c));
 }
 
 State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bool projected) {
@@ -2379,6 +2413,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
             mergeSeparate(c, a0, b0)};
     mergeInit(c, a0, b0, r);
     r.dead = t.ite(c, a0.dead, b0.dead);
+    r.deadThrough = std::max(a0.deadThrough, b0.deadThrough);
     return r;
   }
   // Arithmetic-bearing byte choices normally go to the arrays on both
@@ -2435,6 +2470,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
           mergeSeparate(c, a, b)};
   mergeInit(c, a, b, r);
   r.dead = t.ite(c, a.dead, b.dead);
+  r.deadThrough = std::max(a.deadThrough, b.deadThrough);
   trimKnown(r);
   return r;
 }
@@ -2459,6 +2495,7 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
   for (size_t i = 1; i < arms.size(); ++i) {
     const State &s = *arms[i].second;
     if (s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
+        s.deadThrough != base.deadThrough ||
         !s.separate.same(base.separate))
       return fallbackPairwise();
   }
@@ -2637,6 +2674,7 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
 
 void Memory::store(State &st, Term p, Term v, Type *ty) {
   p = nonNull(p);
+  noteWrite(p);
   // A vector of i1 is its bits, element i in bit i, stored as an integer of
   // its store size, as a bitcast to an integer has it.
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
@@ -3020,9 +3058,8 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
     st.known.eraseRange(o, k->second, k->second + n - 1);
   else
     flush(st, o);
-  const State::Cell *own = st.separate.find({o, 0});
-  State::Cell below = own ? *own : State::Cell{st.data, st.prov};
-  bool byOffset = own && owned.count(o);
+  State::Cell below = partition(st, o);
+  bool byOffset = owned.count(o);
   SMTSortRef index = !byOffset ? pointerSort() : s.mkBVSort(ptrBits - shift);
   SMTSortRef dataSort = s.mkArraySort(index, s.mkBVSort(8u << shift));
   Term objectId = t.bv(o, ObjBits), intProv = t.bv(IntProvenance, ObjBits);
@@ -3089,10 +3126,7 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
                           below.prov, misses);
     provBelow[after.prov.id()] = {after.prov, {{below.prov, std::nullopt, byOffset}}};
   }
-  if (own)
-    st.separate.set({o, 0}, after);
-  else
-    st.data = after.data, st.prov = after.prov;
+  updateArrays(st, o, after);
   return true;
 }
 
@@ -3193,18 +3227,24 @@ void Memory::havoc(State &st, Term p, std::optional<uint64_t> n) {
 }
 
 std::vector<Memory::LoopScalarObject>
-Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard) {
+Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard,
+                          const std::function<int(const Term &)> &invariantCondition) {
   if (t.isFalse(guard))
     return {};
-  // Use only the loop's guard when pruning choices: a branch visited first
-  // must not hide another arm of a shared DAG reached under another branch.
+  // Use only facts common to every arrival when pruning choices: a branch
+  // visited first must not hide another arm of a shared DAG reached under
+  // another branch. The caller proves these facts invariant across the loop.
+  auto decided = [&](Term c) {
+    return invariantCondition ? invariantCondition(c) : -1;
+  };
   auto alternatives = [&](Term e, SmallVectorImpl<Term> &work) {
     Term c, x, y;
     if (!t.projectedChoice(e, c, x, y))
       return false;
-    if (t.entails(guard, c))
+    int known = decided(c);
+    if (known == 1 || t.entails(guard, c))
       work.push_back(x);
-    else if (t.entails(guard, t.lnot(c)))
+    else if (known == 0 || t.entails(guard, t.lnot(c)))
       work.push_back(y);
     else {
       work.push_back(y);
@@ -3251,8 +3291,8 @@ Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard) {
         uint64_t o = id->getZExtValue();
         if (!o) {
           // Even a null invariant base can acquire nonzero offsets in a
-          // later iteration. Require the loop guard to exclude that arm.
-          if (!t.isTrue(inProgram) && !t.entails(guard, inProgram))
+          // later iteration. Require invariant facts to exclude that arm.
+          if (!t.isTrue(inProgram) && decided(inProgram) != 1 && !t.entails(guard, inProgram))
             throw Unsupported("a loop write whose base may be null or outside the program");
         } else if (o >= objects.size() || objects[o].constant) {
           throw Unsupported("a loop write into an unknown or constant object");
@@ -3481,6 +3521,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
 
 void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
                        bool constants) {
+  noteWrite(p);
   Term c, x, y;
   if (n && t.split(p, c, x, y)) {
     if (int pick = side(c); pick >= 0) {
@@ -3742,6 +3783,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
 }
 
 void Memory::set(State &st, Term p, Term byte, uint64_t n) {
+  noteWrite(p);
   if (trackInit)
     writeInitRange(st, p, n, t.boolean(true));
   if (fillObject(st, p, byte, n) || fillRange(st, p, byte, n))
@@ -3989,6 +4031,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
 }
 
 void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
+  noteWrite(dst);
   if (!n || dst == src)
     return;
   if (trackInit)
@@ -4043,6 +4086,7 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
 }
 
 void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t> bound) {
+  noteWrite(p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   State::Cell c{byte, t.bv(IntProvenance, ObjBits)};
@@ -4057,6 +4101,7 @@ void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t>
 }
 
 void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound) {
+  noteWrite(p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   Term bytes =
@@ -4077,6 +4122,7 @@ void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound) {
 }
 
 void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_t> bound) {
+  noteWrite(dst);
   if (dst == src)
     return;
   if (trackInit)
@@ -4130,6 +4176,8 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
                   !t.isTrue(t.eq(t.extract(len, shift - 1, 0), t.bv(0, shift)))))
       return "into an unaligned or mixed-size object of elements";
   }
+  if (const APInt *o = t.constant(dObj))
+    partition(st, o->getZExtValue());
   for (uint64_t o : objs)
     flush(st, o);
   // below with byte d of the range replaced by value(d): below holds the

@@ -1,8 +1,10 @@
 #include "analysis/intervals.h"
 #include "ir/callee.h"
+#include <climits>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SCCIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -20,22 +22,29 @@ namespace {
 // or ends. A value without an entry has the range it was defined with.
 using Env = DenseMap<const Value *, ConstantRange>;
 
-// Values the function compares with, and their neighbours, by width and in
-// signed order: a widened bound stops at the next one.
-using Thresholds = DenseMap<unsigned, std::vector<APInt>>;
+// Values the function compares with, and their neighbours, by the call
+// inlined code came from (null for the function's own) and width, in signed
+// order: a widened bound stops at the next one. A loop inlined at many calls
+// thus widens with its own copy's constants, as in the callee, instead of
+// climbing through every copy's one pass at a time.
+using Thresholds = DenseMap<std::pair<const DILocation *, unsigned>, std::vector<APInt>>;
+
+const DILocation *inlinedAt(const Instruction &i) {
+  return i.getDebugLoc() ? i.getDebugLoc()->getInlinedAt() : nullptr;
+}
 
 // Moves a bound that grew to the next threshold, or else to its signed
 // extreme, so that a header's ranges change only a few times. The result
-// contains both ranges. The thresholds are the function's of that width and
-// cell's, both sorted.
+// contains both ranges. The thresholds are those of the code inlined at at
+// (or the function's own) of that width, and cell's, both sorted.
 ConstantRange widen(const ConstantRange &old, const ConstantRange &now, const Thresholds &marks,
-                    ArrayRef<APInt> cell) {
+                    const DILocation *at, ArrayRef<APInt> cell) {
   if (old.contains(now))
     return old;
   unsigned w = old.getBitWidth();
   APInt lo = old.getSignedMin(), hi = old.getSignedMax();
   ArrayRef<APInt> sorted;
-  if (auto it = marks.find(w); it != marks.end())
+  if (auto it = marks.find({at, w}); it != marks.end())
     sorted = it->second;
   if (APInt m = now.getSignedMin(); m.slt(lo)) {
     lo = APInt::getSignedMinValue(w);
@@ -141,7 +150,7 @@ Thresholds thresholds(const Function &f) {
     for (const Instruction &i : *b)
       for (const APInt *c : compared(&i))
         for (APInt t : {*c - 1, *c, *c + 1})
-          thresholds[c->getBitWidth()].push_back(t);
+          thresholds[{inlinedAt(i), c->getBitWidth()}].push_back(t);
   for (auto &[w, ts] : thresholds)
     sortUnique(ts);
   return thresholds;
@@ -163,6 +172,12 @@ public:
       for (const BasicBlock *p : predecessors(b))
         if (auto it = position.find(p); it != position.end() && it->second >= position[b])
           headers.insert(b);
+    // Strongly connected components come sinks first, so no path leads
+    // from a block to one of a higher rank.
+    unsigned n = 0;
+    for (auto it = scc_begin(&f); !it.isAtEnd(); ++it, ++n)
+      for (const BasicBlock *b : *it)
+        rank[b] = n;
     while (pass(true))
       ;
     // Two descending passes recover bounds the widening lost, such as a
@@ -231,6 +246,43 @@ private:
   // Where a header starts and a block ends; a block without an end is not
   // reached. Only a header's start is read again, to widen or narrow it.
   DenseMap<const BasicBlock *, Env> in, out;
+  DenseMap<const BasicBlock *, unsigned> rank;
+  DenseMap<const Value *, unsigned> readRanks;
+
+  // The lowest rank of a block that may read v's entry: its own (a load
+  // narrows itself), its users', and, for the comparisons, casts and
+  // boolean operators that assume() and the assume calls look through,
+  // their users'.
+  unsigned readRank(const Value *v) {
+    if (auto it = readRanks.find(v); it != readRanks.end())
+      return it->second;
+    readRanks[v] = UINT_MAX;
+    unsigned low = UINT_MAX;
+    if (auto *i = dyn_cast<Instruction>(v))
+      if (auto at = rank.find(i->getParent()); at != rank.end())
+        low = at->second;
+    for (const User *u : v->users()) {
+      auto *i = dyn_cast<Instruction>(u);
+      auto at = i ? rank.find(i->getParent()) : rank.end();
+      if (at == rank.end())
+        continue;
+      low = std::min(low, at->second);
+      if (isa<ICmpInst, ZExtInst>(i) ||
+          (i->getType()->isIntegerTy(1) && isa<BinaryOperator, SelectInst>(i)))
+        low = std::min(low, readRank(i));
+    }
+    return readRanks[v] = low;
+  }
+
+  // Drops the entries no block reachable from b reads: otherwise a function
+  // of many loops in a row, as inlining several calls makes, carries every
+  // exit test it narrowed to its end, and each block copies them all.
+  void prune(Env &e, const BasicBlock *b) {
+    unsigned at = rank.lookup(b);
+    e.remove_if([&](const auto &item) {
+      return !isa<GlobalVariable>(item.first) && readRank(item.first) > at;
+    });
+  }
 
   ConstantRange get(const Env &e, const Value *v) const {
     if (auto *c = dyn_cast<ConstantInt>(v))
@@ -356,10 +408,12 @@ private:
 
   // At a header, the new range widens the last (ascending) or narrows it.
   ConstantRange update(const Value *v, const ConstantRange *old, const ConstantRange &now,
-                       bool header, bool ascending) const {
+                       const BasicBlock *header, bool ascending) const {
     if (!header || !old)
       return now;
-    return ascending ? widen(*old, now, thresholds, program.cell(v)) : old->intersectWith(now);
+    return ascending ? widen(*old, now, thresholds, inlinedAt(*header->getTerminator()),
+                             program.cell(v))
+                     : old->intersectWith(now);
   }
 
   bool set(const Value *v, const ConstantRange &r) {
@@ -412,7 +466,7 @@ private:
         if (auto old = in.find(b); old != in.end())
           for (auto &[v, r] : e)
             if (auto was = old->second.find(v); was != old->second.end())
-              r = update(v, &was->second, r, true, ascending);
+              r = update(v, &was->second, r, b, ascending);
       if (header)
         in.insert_or_assign(b, e);
       for (const PHINode &phi : b->phis()) {
@@ -422,8 +476,8 @@ private:
         for (auto &[p, pe] : edges)
           r = r.unionWith(get(pe, phi.getIncomingValueForBlock(p)));
         auto old = values.find(&phi);
-        changed |= set(&phi, update(&phi, old == values.end() ? nullptr : &old->second, r, header,
-                                    ascending));
+        changed |= set(&phi, update(&phi, old == values.end() ? nullptr : &old->second, r,
+                                    header ? b : nullptr, ascending));
       }
       bool reached = true;
       for (const Instruction &i : make_range(b->getFirstNonPHIIt(), b->end())) {
@@ -507,6 +561,7 @@ private:
           changed |= out.erase(b);
         continue;
       }
+      prune(e, b);
       if (auto it = out.find(b); it == out.end()) {
         out.try_emplace(b, std::move(e));
         changed = true;
@@ -549,7 +604,8 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     for (const auto &[v, r] : seed) {
       auto old = state.input.find(v);
       ConstantRange joined = old->second.unionWith(r);
-      ConstantRange next = widening ? widen(old->second, joined, state.thresholds, cell(v)) : joined;
+      ConstantRange next =
+          widening ? widen(old->second, joined, state.thresholds, nullptr, cell(v)) : joined;
       changed |= next != old->second;
       old->second = next;
     }
@@ -568,7 +624,7 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     // calls inside a loop repeatedly grow a callee's input or return values.
     for (auto &[v, r] : returned)
       if (auto old = state.returned.find(v); old != state.returned.end())
-        r = widen(old->second, old->second.unionWith(r), state.thresholds, cell(v));
+        r = widen(old->second, old->second.unionWith(r), state.thresholds, nullptr, cell(v));
     if (!run.canReturn())
       returned = state.returned;
   }

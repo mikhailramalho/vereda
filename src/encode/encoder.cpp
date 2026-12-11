@@ -1,6 +1,7 @@
 #include "encode/encoder.h"
 
 #include <llvm/ADT/APSInt.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Module.h>
@@ -294,7 +295,30 @@ std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
   return r;
 }
 
+bool Encoder::isOutsideInput(const Value *v) const {
+  return v->getType()->isIntegerTy() &&
+         (isa<Argument>(v) || (isa<Instruction>(v) &&
+          !outsideInputs->loop.contains(cast<Instruction>(v))));
+}
+
+void Encoder::bindOutsideInput(const Value *v, const Term &term) {
+  if (isOutsideInput(v))
+    outsideInputs->bindings[v] = term;
+}
+
+Term Encoder::outsideValue(const Value *v) {
+  if (auto it = outsideInputs->bindings.find(v); it != outsideInputs->bindings.end())
+    return it->second;
+  // Ignore bindings from before the scalar transition: even a known first
+  // entry value must be arbitrary on an enclosing-loop re-entry.
+  Term input = fresh(v->getType(), "input");
+  bind(v, input);
+  return input;
+}
+
 Term Encoder::value(const Value *v) {
+  if (outsideInputs && isOutsideInput(v))
+    return root(facts, outsideValue(v));
   if (auto it = env.find(v); it != env.end())
     return root(facts, it->second);
   if (constEval) {
@@ -532,11 +556,32 @@ camada::SMTExprRef Encoder::fp(Term x, Type *ty) {
   return s.mkBVToIEEEFP(t.solverTerm(x), fpSort(ty));
 }
 
-Term Encoder::fpBinary(unsigned opcode, Term a, Term b, Type *ty) {
-  camada::SMTExprRef x = fp(a, ty), y = fp(b, ty), even = rm(camada::RM::ROUND_TO_EVEN, ty);
+Term Encoder::fpBinary(unsigned opcode, Term a, Term b, Type *ty,
+                       std::optional<RoundingMode> mode) {
+  // Canonicalize constants by negating their value, without introducing
+  // solver nodes. Keep symbolic subtraction primitive: expanding x-y into
+  // x+(-y) adds negations throughout library range reduction and kernels.
+  // A recorded unary negation can instead be removed, so x+(-y) shares x-y.
+  // These identities hold in every rounding mode, including signed zero.
+  // BV arithmetic retains its distinct NaN sign/payload conventions.
+  if (useNative(ty)) {
+    if (auto it = floatBits.find(b.id()); it != floatBits.end()) {
+      if (opcode == Instruction::FSub) {
+        APFloat f(*ieee(ty), it->second);
+        f.changeSign();
+        b = floatValue(f, ty);
+        opcode = Instruction::FAdd;
+      }
+    } else if (auto it = signOps.find(b.id());
+               it != signOps.end() && it->second.kind == SignOp::Neg) {
+      b = it->second.x;
+      opcode = opcode == Instruction::FAdd ? Instruction::FSub : Instruction::FAdd;
+    }
+  }
+  auto x = fp(a, ty), y = fp(b, ty), rounding = roundingFor(mode, ty);
   switch (opcode) {
-  case Instruction::FAdd: return bits(s.mkFPAdd(x, y, even), ty);
-  case Instruction::FSub: return bits(s.mkFPSub(x, y, even), ty);
+  case Instruction::FAdd: return bits(s.mkFPAdd(x, y, rounding), ty);
+  case Instruction::FSub: return bits(s.mkFPSub(x, y, rounding), ty);
   default: throw Unsupported(std::string("instruction ") + Instruction::getOpcodeName(opcode));
   }
 }
@@ -630,6 +675,9 @@ Term Encoder::fromBits(Term b, Type *ty) {
   const fltSemantics *sem = ieee(ty);
   if (auto it = bitsFloat.find({b.id(), sem}); it != bitsFloat.end())
     return it->second;
+  // Keep a bit-level choice under the conversion. Distributing this
+  // round-trip into FP choices can make the solver's FP circuit much harder
+  // even when it removes a node (notably in the sinf/cosf kernels).
   const APInt *c = t.constant(b);
   Term ieeeBits = ty->isX86_FP80Ty() ? fp80ToIEEE79(b) : b;
   if (!c)
@@ -1518,8 +1566,8 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
     camada::SMTExprRef a = fp(lhs), b = fp(rhs), even = rm(camada::RM::ROUND_TO_EVEN, ty);
     Term result;
     switch (opcode) {
-    case Instruction::FAdd: result = bits(s.mkFPAdd(a, b, roundingFor(mode, ty)), ty); break;
-    case Instruction::FSub: result = bits(s.mkFPSub(a, b, roundingFor(mode, ty)), ty); break;
+    case Instruction::FAdd:
+    case Instruction::FSub: result = fpBinary(opcode, value(lhs), value(rhs), ty, mode); break;
     case Instruction::FMul:
     case Instruction::FDiv: {
       auto rounding = roundingFor(mode, ty);
@@ -1767,9 +1815,7 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     Term whole = integral(arg(0), RoundingMode::TowardZero);
     Term frac = t.ite(t.fromSolver(s.mkFPIsInfinite(fp(arg(0)))),
                       floatValue(APFloat::getZero(*ieee(ty)), ty),
-                      bits(s.mkFPSub(fp(arg(0)), fp(whole, ty),
-                                     rm(camada::RM::ROUND_TO_EVEN, ty)),
-                           ty));
+                      fpBinary(Instruction::FSub, value(arg(0)), whole, ty));
     Term sign = t.bv(APInt::getSignMask(packedWidth(ty)));
     frac = fromBits(t.bvor(t.bvand(toBits(frac, ty), t.bvnot(sign)),
                            t.bvand(toBits(value(arg(0)), ty), sign)),

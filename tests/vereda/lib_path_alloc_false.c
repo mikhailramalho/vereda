@@ -1,8 +1,8 @@
 // RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  FAILED +\[main\.free-non-dynamic-memory\.1\]
-// EXPECT: ^  FAILED +\[main\.invalidated-dynamic-object-freed\.2\]
-// EXPECT: ^  FAILED +\[main\.invalidated-dynamic-object-freed\.4\]
+// EXPECT: ^  FAILED +\[main\.free-non-dynamic-memory\.\d+\] +line 15\b
+// EXPECT: ^  FAILED +\[main\.invalidated-dynamic-object-freed\.\d+\] +line 18\b
+// EXPECT: ^  FAILED +\[main\.invalidated-dynamic-object-freed\.\d+\] +line 21\b
 // getcwd writes into the buffer it gets and returns it: freeing that is
 // freeing a local. get_current_dir_name and canonicalize_file_name return
 // a new object, which a second free frees twice. Each only where the call

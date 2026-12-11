@@ -8,7 +8,7 @@ main() {
   }
 }
 // Imported from ESBMC regression/esbmc/github_1508_non_optimized-2
-// RUN: --k-induction
+// RUN: --k-induction --property unreach-call
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

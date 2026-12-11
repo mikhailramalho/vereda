@@ -71,6 +71,37 @@ int main() {
   assert(t.add(t.sub(y, x), x) == y);
   assert(t.sub(t.add(t.add(x, y), t.bv(5, 32)), t.add(x, t.bv(5, 32))) == y);
 
+  // Cancel a common base through both arms, preserving the choice for every
+  // condition and every base (including modular wraparound).
+  for (unsigned w : {1u, 8u, 32u, 64u}) {
+    auto sort = (*solver)->mkBVSort(w);
+    Term base = t.symbol("base" + std::to_string(w), sort);
+    Term other = t.symbol("other" + std::to_string(w), sort);
+    Term c8 = t.bv(llvm::APInt(64, 8).trunc(w)), c12 = t.bv(llvm::APInt(64, 12).trunc(w));
+    Term arms = t.ite(cond, t.add(base, c8), t.add(base, c12));
+    Term offset = t.sub(arms, base);
+    assert(offset == t.ite(cond, c8, c12));
+    auto raw = (*solver)->mkBVSub(t.solverTerm(arms), t.solverTerm(base));
+    assert((*solver)->checkSatAssuming(
+               {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(offset), raw))}) ==
+           camada::CheckResult::UNSAT);
+    // One arm equal to the base gives zero; nested choices cancel recursively.
+    assert(t.sub(t.ite(cond, base, t.add(base, c12)), base) ==
+           t.ite(cond, t.bv(0, w), c12));
+    Term inner = t.ite(t.eq(other, c8), base, t.add(base, c12));
+    assert(t.sub(t.ite(cond, t.add(base, c8), inner), base) ==
+           t.ite(cond, c8, t.ite(t.eq(other, c8), t.bv(0, w), c12)));
+    // Failure on either arm must retain the complete subtraction.
+    for (Term partial : {t.ite(cond, t.add(base, c8), other),
+                         t.ite(cond, other, t.add(base, c12))}) {
+      Term result = t.sub(partial, base);
+      auto expected = (*solver)->mkBVSub(t.solverTerm(partial), t.solverTerm(base));
+      assert((*solver)->checkSatAssuming(
+                 {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(result), expected))}) ==
+             camada::CheckResult::UNSAT);
+    }
+  }
+
   // 2 * (x + 75) - (x + 100) - (x - 50) == 100.
   Term expr = t.sub(t.sub(t.mul(t.add(x, t.bv(75, 32)), t.bv(2, 32)),
                           t.add(x, t.bv(100, 32))),

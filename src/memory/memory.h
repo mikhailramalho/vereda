@@ -30,6 +30,11 @@
 // differ in many bytes, which one choice of arrays joins more cheaply than a
 // choice per byte.
 //
+// Backing writes to a known object not reached by an unresolved write give
+// it arrays of its own. Unrelated objects then do not inherit its stored
+// arithmetic or lambda equations.
+// Joins with an unpartitioned state use that state's shared arrays; writes
+// through symbolic object IDs update every candidate partition too.
 // A fill that covers a whole object of at least MinSeparate bytes (memset,
 // calloc, a zeroed global) gives the object arrays of its own, constant
 // arrays of the fill byte, indexed like the shared ones (plan, section 4.4:
@@ -92,6 +97,9 @@ struct State {
   // false at first (issue #30). An object is live where it exists and is
   // not dead.
   encode::Term dead;
+  // No lifetime store can affect an object above this candidate-id bound.
+  // Copies and joins retain it alongside the array, including stack lifetimes.
+  uint64_t deadThrough = 0;
 };
 
 class Memory {
@@ -283,8 +291,10 @@ public:
     std::vector<encode::Term> initialised; // old bits, when tracking init
   };
   // A read-only plan for every object invariant roots may name under guard.
-  // The guard must exclude object 0, even a null base: varying GEP offsets
-  // from it could write nonzero addresses in the modeled outside memory.
+  // The guard or invariant entry facts must exclude object 0, even a null
+  // base: varying GEP offsets could write addresses in the outside memory.
+  // invariantCondition returns 1/0 for proved true/false, -1 if undecided;
+  // its proofs must hold at every header covered by the arbitrary pre-state.
   // Reject unexplained/integer-derived targets, constants, and provenance
   // other than integers or garbage. Traversals have no destination budget.
   // With init tracking, snapshot every byte before any havoc; unknown sizes
@@ -296,7 +306,8 @@ public:
   // byte initialised, including bytes no iteration need have written.
   // This changes no contents, provenance, initialisation, size or liveness.
   std::vector<LoopScalarObject> loopScalarObjects(
-      const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard);
+      const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard,
+      const std::function<int(const encode::Term &)> &invariantCondition = {});
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is
@@ -498,8 +509,18 @@ private:
   // The arrays' bytes at a pointer that is not a known byte.
   State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true,
                          bool projected = false);
-  // Stores c at at in the arrays that hold object's bytes in st: its own or
-  // the shared ones.
+  // Give a known object not targeted by unresolved writes its own arrays.
+  // Otherwise return the shared arrays. Existing partitions are retained,
+  // including the offset-indexed arrays registered by own().
+  State::Cell partition(State &st, uint64_t object);
+  // Record candidate destinations before flushing any bytes for a write.
+  // Existing partitions remain valid and still receive symbolic writes.
+  void noteWrite(encode::Term p);
+  // Monotone across paths and bounds: forgetting a candidate could create
+  // partitions again after an unresolved write. This affects storage only.
+  llvm::DenseSet<uint64_t> unresolvedWrites;
+  void updateArrays(State &st, uint64_t object, const State::Cell &arrays);
+  // Stores c at at in the arrays that hold object's bytes in st.
   void storeArrays(State &st, uint64_t object, encode::Term at, const State::Cell &c);
   CellMap mergeSeparate(encode::Term c, const State &a, const State &b);
   // Where object's own arrays index the pointer at: by offset for an object
@@ -644,6 +665,7 @@ private:
   void initRange(State &st, encode::Term p, encode::Term len, encode::Term val);
   void copyInitRange(State &st, encode::Term dst, encode::Term src, encode::Term len);
   void markInitialisedObject(State &st, uint64_t o);
+  encode::Term deadAt(const State &st, uint64_t id);
   void mergeInit(encode::Term c, const State &a0, const State &b0, State &out);
 };
 

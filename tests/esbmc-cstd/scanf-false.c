@@ -13,6 +13,3 @@ int main(int argc, char *argv[])
 // Imported from ESBMC regression/cstd/scanf-false
 // RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check -m64
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

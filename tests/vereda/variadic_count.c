@@ -1,6 +1,7 @@
 // A variadic function walks as many arguments as its first one says, a
 // nondet count; variadic_count_m32.c runs this for i386.
 // RUN: -m64 --unwind 6
+// RUN: -m64 --incremental-bmc --k-induction --max-k-step 7
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdarg.h>
 extern void __VERIFIER_assert(int);
