@@ -2446,7 +2446,7 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
       }
     }
     if (!(indirect && !outside) && none_of(names, [&](StringRef name) {
-          const GlobalValue *g = m.getNamedValue(name);
+          const GlobalValue *g = asmSymbol(m, name);
           return (g && !g->isDeclaration() && g->getValueType()->isFunctionTy()) ||
                  any_of(definers, [&](const auto &definer) {
                    return definer.first != ia && is_contained(definer.second, name);
@@ -3852,7 +3852,7 @@ static void pruneUnreachable(Module &m, StringRef entry) {
             SmallVector<StringRef, 8> names;
             SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
             for (StringRef name : names)
-              if (const GlobalValue *named = m.getNamedValue(name))
+              if (const GlobalValue *named = asmSymbol(m, name))
                 mark(named);
           }
         }

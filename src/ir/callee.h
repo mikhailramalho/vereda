@@ -4,6 +4,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
 
 namespace vereda::ir {
 
@@ -36,6 +37,13 @@ inline llvm::Value *calledArgument(const llvm::CallBase &call,
     return nullptr;
   llvm::Value *actual = call.getArgOperand(index);
   return actual->getType() == formal.getType() ? actual : nullptr;
+}
+
+// The global an asm's text means by a name: the one of that name, or the one
+// clang names with a leading \1 for void f(void) asm("\1name") (#1444).
+inline llvm::GlobalValue *asmSymbol(const llvm::Module &m, llvm::StringRef name) {
+  llvm::GlobalValue *g = m.getNamedValue(name);
+  return g ? g : m.getNamedValue(("\1" + name).str());
 }
 
 // The names in an asm's text, which is where it refers to a symbol.

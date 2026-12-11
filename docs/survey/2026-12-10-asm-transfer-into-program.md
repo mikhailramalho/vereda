@@ -84,3 +84,5 @@ section named `.text`, under it, or the function's own is code that runs in
 place, for the scan and for `inlineInstructions`, which also ends a statement
 at a carriage return now. One test per spelling, each aborting or looping
 when run.
+
+A second review found one more: a function declared `asm("\\001zzz")` is `\\1zzz` in the IR, so `call zzz` named nothing the scan knew. `ir::asmSymbol` looks a name up both ways, for the scan, the pruning and the termination check (asm_call_renamed_false.c).
