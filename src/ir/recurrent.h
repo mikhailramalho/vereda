@@ -8,6 +8,7 @@
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/IR/IntrinsicInst.h>
 
 namespace vereda::ir {
 inline bool recurrentIntegerObject(llvm::Type *ty) {
@@ -33,6 +34,41 @@ inline bool recurrentEnd(const llvm::Function &f, unsigned args) {
   llvm::StringRef name = f.getName();
   return f.isDeclaration() && (name == "abort" || name == "exit" || name == "_Exit" ||
                                isAssertFail(name, args));
+}
+// These scalar intrinsics are total, including their overflow result. Only
+// their two integer fields may escape into the recurrent register state.
+inline bool recurrentOverflow(const llvm::Value *v) {
+  auto *c = llvm::dyn_cast<llvm::IntrinsicInst>(v);
+  if (!c)
+    return false;
+  switch (c->getIntrinsicID()) {
+  case llvm::Intrinsic::sadd_with_overflow:
+  case llvm::Intrinsic::uadd_with_overflow:
+  case llvm::Intrinsic::ssub_with_overflow:
+  case llvm::Intrinsic::usub_with_overflow:
+  case llvm::Intrinsic::smul_with_overflow:
+  case llvm::Intrinsic::umul_with_overflow:
+    if (!c->getArgOperand(0)->getType()->isIntegerTy() || c->hasOperandBundles() ||
+        c->doesNotReturn() || c->getCalledFunction()->doesNotReturn())
+      return false;
+    // Input declarations may carry promises absent from canonical intrinsics.
+    // They must not be erased and then admitted as total arithmetic.
+    for (auto attrs : {c->getAttributes(), c->getCalledFunction()->getAttributes()}) {
+      if (attrs.getRetAttrs().hasAttributes())
+        return false;
+      for (unsigned i = 0; i < c->arg_size(); ++i)
+        if (attrs.getParamAttrs(i).hasAttributes())
+          return false;
+    }
+    return true;
+  default:
+    return false;
+  }
+}
+inline bool recurrentOverflowField(const llvm::Instruction &i) {
+  auto *e = llvm::dyn_cast<llvm::ExtractValueInst>(&i);
+  return e && e->getNumIndices() == 1 && *e->idx_begin() < 2 &&
+         recurrentOverflow(e->getAggregateOperand());
 }
 // Every intermediate address stays within the same statically sized object.
 // Thus an inbounds promise on these constant GEPs cannot introduce poison.

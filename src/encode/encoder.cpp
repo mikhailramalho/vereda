@@ -2,6 +2,8 @@
 
 #include <llvm/ADT/APSInt.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Module.h>
@@ -1638,7 +1640,19 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
 void Encoder::encode(Instruction &inst) {
   Term r;
   if (isa<BinaryOperator>(inst)) {
-    r = binary(inst.getOpcode(), inst.getOperand(0), inst.getOperand(1));
+    unsigned opcode = inst.getOpcode();
+    if (auto *op = dyn_cast<PossiblyDisjointInst>(&inst);
+        op && op->isDisjoint() && !inst.getType()->isIntegerTy(1)) {
+      const DataLayout &dl = inst.getModule()->getDataLayout();
+      KnownBits a = computeKnownBits(inst.getOperand(0), dl);
+      KnownBits b = computeKnownBits(inst.getOperand(1), dl);
+      // Do not trust the poison-producing flag: independently prove that
+      // no bit can be set in both operands. Then OR is exactly addition,
+      // exposing base-plus-offset addresses to the ordinary pointer fold.
+      if ((a.Zero | b.Zero).isAllOnes())
+        opcode = Instruction::Add;
+    }
+    r = binary(opcode, inst.getOperand(0), inst.getOperand(1));
   } else if (inst.getOpcode() == Instruction::FNeg) { // flips the sign bit, NaN or not
     Term a = value(inst.getOperand(0));
     auto c = constFloat(inst.getOperand(0));
