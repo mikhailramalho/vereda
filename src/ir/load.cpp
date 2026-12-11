@@ -3619,6 +3619,63 @@ static Error runPipeline(Module &m, StringRef pipeline) {
   return Error::success();
 }
 
+// Expose only exact returns hidden behind unconditional PHI forwarding.
+// Keep the forwarding blocks and all surviving instructions in place: witnesses
+// hold identities into this IR. Failed elimination probes never apply this edit
+// to the original function.
+static void normalizeRecursiveReturns(Function &f) {
+  SmallVector<CallInst *, 8> calls;
+  for (Instruction &i : instructions(f))
+    if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() == &f)
+      calls.push_back(c);
+  for (CallInst *call : calls) {
+    auto *branch = dyn_cast_or_null<BranchInst>(call->getNextNode());
+    if (!branch || !branch->isUnconditional())
+      continue;
+    BasicBlock *pred = call->getParent();
+    BasicBlock *block = branch->getSuccessor(0);
+    SmallPtrSet<BasicBlock *, 8> visited;
+    DenseMap<Value *, Value *> forwarded;
+    ReturnInst *result = nullptr;
+    while (visited.insert(block).second) {
+      // Resolve PHIs simultaneously on this edge, before entering the block.
+      SmallVector<std::pair<Value *, Value *>, 8> incoming;
+      for (PHINode &phi : block->phis()) {
+        Value *v = phi.getIncomingValueForBlock(pred);
+        auto it = forwarded.find(v);
+        incoming.emplace_back(&phi, it == forwarded.end() ? v : it->second);
+      }
+      for (auto [phi, v] : incoming)
+        forwarded[phi] = v;
+      Instruction *term = block->getFirstNonPHI();
+      if (auto *ret = dyn_cast<ReturnInst>(term)) {
+        Value *v = ret->getReturnValue();
+        auto it = forwarded.find(v);
+        if (it != forwarded.end())
+          v = it->second;
+        if (call->getType()->isVoidTy() ? !v : v == call)
+          result = ret;
+        break;
+      }
+      auto *next = dyn_cast<BranchInst>(term);
+      if (!next || !next->isUnconditional())
+        break;
+      pred = block;
+      block = next->getSuccessor(0);
+    }
+    if (!result)
+      continue;
+    BasicBlock *successor = branch->getSuccessor(0);
+    auto *ret = ReturnInst::Create(f.getContext(),
+                                  call->getType()->isVoidTy() ? nullptr : call,
+                                  branch->getIterator());
+    ret->setDebugLoc(result->getDebugLoc());
+    ret->adoptDbgRecords(branch->getParent(), branch->getIterator(), false);
+    successor->removePredecessor(call->getParent());
+    branch->eraseFromParent();
+  }
+}
+
 // Probe a clone first: partially eliminating a recursive function would
 // mix loop and recursion bounds. Reapply only a complete elimination to the
 // original so its surviving instructions, debug records and weak handles keep
@@ -3652,6 +3709,7 @@ static void eliminateTailRecursion(Module &m) {
     for (Instruction &i : instructions(probe))
       if (auto *call = dyn_cast<CallBase>(&i); call && call->getCalledFunction() == f)
         call->setCalledFunction(probe);
+    normalizeRecursiveReturns(*probe);
     passes.run(*probe, fam);
     bool complete = !recursive(*probe);
     fam.clear(*probe, probe->getName());
@@ -3663,6 +3721,7 @@ static void eliminateTailRecursion(Module &m) {
       if (auto *call = dyn_cast<CallInst>(&i);
           call && call->getTailCallKind() == CallInst::TCK_None)
         ordinaryCalls.push_back(call);
+    normalizeRecursiveReturns(*f);
     passes.run(*f, fam);
     // Newly added tail hints on surviving calls block the termination proof
     // copy. Preserve pre-existing annotations, without adding these hints.
