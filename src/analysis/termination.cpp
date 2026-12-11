@@ -705,7 +705,7 @@ static std::string refusedAsm(const CallBase &c, bool callbacks) {
       // The assembler ends a statement at a carriage return too.
       any_of(ia->getAsmString(), [](char ch) { return !isPrint(ch) && ch != '\t' && ch != '\n'; }))
     return refused;
-  // As the walker has it (ir::registerOnlyAsm, once #1393 lands).
+  // As the walker has it (ir::registerOnlyAsm); an asm goto is refused above.
   bool writesMemory = any_of(ia->ParseConstraints(), [](const InlineAsm::ConstraintInfo &ci) {
     return (ci.Type == InlineAsm::isOutput && ci.isIndirect) ||
            (ci.Type == InlineAsm::isClobber && ci.Codes[0] == "{memory}");
