@@ -67,6 +67,63 @@ define void @step(ptr captures(none) %p) {
 )";
 
 int main() {
+  inspect("declare i32 @external()", "%ignored = call i32 @external()",
+          [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && !w.directStoresOnly && w.objects.empty());
+  });
+  inspect("declare i32 @external(ptr) memory(read)",
+          "%ignored = call i32 @external(ptr %p)", [](auto &w, auto &, auto &) {
+    assert(!w.externalEffects && w.objects.empty() && w.pointerRoots.empty());
+  });
+  inspect("declare i32 @external(ptr)", "%ignored = call i32 @external(ptr null)",
+          [](auto &w, auto &, auto &) { assert(w.externalEffects); });
+  rejects("declare i32 @external(ptr)", "%ignored = call i32 @external(ptr %p)",
+          "a loop transition over a call to external");
+  inspect("declare void @external()", R"(call void @external()
+    %address = ptrtoint ptr %p to i32
+    %offset = add i32 %address, 1
+    store i32 %offset, ptr @g)", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.scalarOnly && w.mayStoreProvenance);
+  });
+  // Allocation is excluded even when its declaration promises no memory writes.
+  inspect("declare ptr @malloc(i64) memory(none)",
+          "%allocated = call ptr @malloc(i64 4)", [](auto &, auto &, auto &m) {
+    auto *call = cast<CallBase>(*m.getFunction("malloc")->user_begin());
+    assert(!vereda::analysis::inductionExternal(*call));
+  });
+  const std::string integerLocal = R"(
+  define void @integer_local(ptr %dst, i64 %index) {
+    %local = alloca [4 x i8]
+    %start = getelementptr [4 x i8], ptr %local, i64 0, i64 1
+    %addr = ptrtoint ptr %start to i64
+    %base = sub i64 %addr, 1
+    %bounded = and i64 %index, 3
+    %offset = add i64 %bounded, %base
+    %recovered = inttoptr i64 %offset to ptr
+    store i8 1, ptr %recovered
+    store i8 2, ptr %dst
+    ret void
+  })";
+  inspect(integerLocal, "call void @integer_local(ptr %p, i64 3)",
+          [](auto &w, auto &owner, auto &m) {
+    assert(w.usesMappedRoots && w.scalarOnly && w.objects.empty());
+    assert(w.pointerRoots.size() == 1 && w.pointerRoots.contains(owner.getArg(0)));
+    auto &f = *m.getFunction("integer_local");
+    auto *a = cast<AllocaInst>(&f.getEntryBlock().front());
+    assert(vereda::analysis::framePrivateLocal(a));
+    for (const auto &i : f.getEntryBlock())
+      if (isa<IntToPtrInst>(i))
+        assert(vereda::analysis::frameLocalAddress(&i) == a);
+  });
+  // A bounded conversion cannot excuse the integer escaping by another use.
+  std::string escaped = integerLocal;
+  escaped.insert(escaped.find("    ret void"), "    store i64 %addr, ptr @g\n");
+  rejects(escaped, "call void @integer_local(ptr %p, i64 3)", "allocation in its body");
+  // Without the mask the same-frame store may write a different object.
+  std::string unbounded = integerLocal;
+  unbounded.replace(unbounded.find("and i64 %index, 3"),
+                    std::string("and i64 %index, 3").size(), "add i64 %index, 0");
+  rejects(unbounded, "call void @integer_local(ptr %p, i64 3)", "foreign callee pointer");
   inspect(Step, "call void @step(ptr %p)\ncall void @step(ptr %q)",
           [](auto &w, auto &f, auto &) {
     assert(w.usesMappedRoots && w.scalarOnly && w.objects.empty());

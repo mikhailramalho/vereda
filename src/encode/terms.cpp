@@ -914,6 +914,12 @@ Ref Terms::cancel(const Ref &sum, const Ref &part, unsigned &budget) {
     if (Ref r = cancel(n->a, part, budget)) return add(r, n->b);
     if (Ref r = cancel(n->b, part, budget)) return add(n->a, r);
   }
+  // Subtract the common part from both arms: the residual must equal
+  // sum - part for either condition, including bitvector wraparound.
+  if (Ref c, x, y; choice(sum, c, x, y))
+    if (Ref rx = cancel(x, part, budget))
+      if (Ref ry = cancel(y, part, budget))
+        return ite(c, rx, ry);
   return {};
 }
 
@@ -2272,11 +2278,10 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
         Ref x = read(a, i, steps, join), y = x ? read(b, i, steps, join) : Ref();
         return !y ? Ref() : join == Join::Check ? x : ite(guard, x, y);
       }
-      if (join == Join::Top) {
-        // Sides that reach one array past their stores at other indices
-        // read the same value from it, though the choices inside it differ
-        // there (#723): its value, as an ite of their sides' values, which a
-        // dry run first finds, so that a read that fails builds nothing.
+      if (join == Join::Top || join == Join::Same) {
+        // Sides that reach one array past stores at other indices read
+        // the same value from it. Visit that shared tail once, including
+        // during a same-value search, rather than spending the budget twice.
         auto past = [&](Ref &x) {
           for (const Node *m = node(x); steps && m && m->op == Op::Store; m = node(x), --steps) {
             const APInt *cs = constant(m->b);
@@ -2288,6 +2293,14 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
         past(a);
         past(b);
         if (a == b) {
+          if (join == Join::Same)
+            return read(a, i, steps, Join::Same);
+          // A byte unchanged by the choices below needs no guard in its
+          // value, even when those guards contain expensive arithmetic.
+          unsigned sameSteps = steps;
+          Ref sameArray = a;
+          if (Ref same = read(sameArray, i, sameSteps, Join::Same))
+            return same;
           unsigned dry = steps;
           Ref c = a;
           return read(c, i, dry, Join::Check) ? read(a, i, steps, Join::Rebuild) : Ref();

@@ -146,6 +146,65 @@ gave sscanf an uninitialised buffer as its input, which may hold no zero,
 and became FAILED; it is about the variadic arguments, so its buffer now
 holds a string.
 
+## Calls that write a string first
+
+Checking the strings made one older gap show: a bodyless call that writes
+a string into the caller's buffer gives the whole buffer unknown bytes,
+terminator included, so a later unlink, access or inet_addr of it may find
+no end and fail where glibc runs clean. #1450 models gethostname, inet_ntop
+and strftime; with it, gethostname then access, and inet_ntop then
+inet_addr, are SUCCESSFUL (`library_string_hostname.c`), and a name too long
+for its buffer still fails at puts, as ASan sees natively
+(`library_string_hostname_false.c`). `models/tempname.c` now models
+mkstemp, mkostemp, mkstemps, mkostemps, mkdtemp, mktemp, tmpnam and
+tmpnam_r as glibc's `__gen_tempname` does: a template whose six bytes before
+the suffix are not XXXXXX fails with EINVAL, unchanged (mktemp then empties
+it); otherwise only those six become characters of [A-Za-z0-9], on failure
+too, and the terminator stays. The template is read with strlen, so one
+without a terminator is still a read past its end
+(`library_string_tempname_false.c`; ASan does not see that read inside
+glibc, but a template ending at a guard page faults natively). The loop
+over the six bytes indexes the template rather than comparing pointers:
+a comparison makes LLVM infer `captures(address)`, the template counts as
+exposed, and the next bodyless call would rewrite it. In the PR's table,
+only readlink writes a caller's buffer without a model, and it leaves the
+text unterminated, as POSIX says, so unknown bytes are right; gets has no
+model either, but any line may overflow it, so FAILED is right there too.
+mkstemp is called in 72 sv-benchmarks files, mktemp and tmpnam in 18 each.
+
+strftime and inet_addr
+with an unterminated string stay FAILED: glibc stops early (strftime when
+the output is full, inet_addr at the first character that is not part of an
+address), but the standard and POSIX require a string; #1450's strftime
+model reads the whole format with strlen, so it does not change this.
+
+## syslog and setlogmask
+
+glibc's syslog and vsyslog return before reading the format when the
+priority is outside the mask setlogmask set (`LOG_MASK(LOG_PRI(pri)) &
+mask`), so `setlogmask(LOG_MASK(LOG_ERR)); syslog(LOG_DEBUG, s);` is safe
+with any s, but was FAILED here. `models/libc.c` now models setlogmask: the
+mask starts with every priority allowed, a zero mask leaves it as it is,
+and each call returns the one before. For a bodyless syslog or vsyslog the
+walker reads that mask from memory and guards the format read, the `%s`
+reads and the `%n` stores with `(mask >> (pri & 7)) & 1`; without a call to
+setlogmask the model is not linked and every call reads its format, as
+before. A model of syslog itself would not do: the walker handles the
+format and its `%n` only at a bodyless call with a constant format and its
+own variadic arguments, which a model would have to pass on in a
+`va_list`.
+
+`tests/vereda/syslog_masked.c` (7 runs: a priority below the mask, with a
+facility, after `setlogmask(0)` and openlog, under `LOG_UPTO`, vsyslog,
+`%n` and `%s` through bad pointers, a nondet priority with no priority
+allowed) was FAILED and is SUCCESSFUL; `syslog_enabled_false.c` (8 runs:
+the same calls with the priority allowed, and a nondet priority) stays
+FAILED with `main.array-bounds-violated.1` (`vlog.` for vsyslog);
+`syslog_mask_state.c` asserts setlogmask's results and that a masked call
+stores no `%n`, and was FAILED. Natively, with the format at address 1,
+every masked run exits cleanly under ASan and UBSan and every allowed one
+faults in glibc.
+
 ## A gap left
 
 `stringRead` skips a string when its object's lifetime is not settled,
