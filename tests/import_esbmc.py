@@ -100,6 +100,7 @@ RENAMED = {
     "--i386-macos": ["-m32"],
     "--no-pointer-check": ["--ub-pointer-check=false"],
     "--no-pointer-relation-check": ["--ub-pointer-relation-check=false"],
+    # Both non-positive dimensions and sizes above PTRDIFF_MAX.
     "--no-vla-size-check": ["--vla-size-check=false"],
     "--no-unlimited-scanf-check": ["--unlimited-scanf-check=false"],
     "--no-standard-checks": NO_STANDARD, "--no-standard-check": NO_STANDARD,
@@ -892,6 +893,7 @@ SAME_OBJECT_REWRITTEN = ("rewritten without __ESBMC_same_object and __ESBMC_POIN
                          "Vereda does not support: == and != tell objects apart, and a relational "
                          "comparison says two pointers share one")
 PRESERVED_TESTS = {
+    "esbmc/github_10786_side_effect": "zero VLA bounds corrected to positive constants while preserving sizeof's bound-expression side effects",
     "esbmc/github_8700_fail": VEREDA_EXPECTATIONS,
     "k-induction/github_7964_leave_entry": SAME_OBJECT_REWRITTEN,
     "esbmc/bitcast_pointer_to_pointer_fold": SAME_OBJECT_REWRITTEN,
