@@ -3115,7 +3115,7 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
   for (CallInst *c : asms) {
     auto *ia = cast<InlineAsm>(c->getCalledOperand());
     bool outside = c->getMetadata("vereda.asm.outside") != nullptr;
-    StringRef text = ia->getAsmString();
+    std::string text = asmText(*c);
     // Intel syntax and a choice of dialects ({att|intel}, $( $| $) here) are
     // not read: such an asm may do anything.
     // Nor is one with a comment, which may stand between any two words, or
@@ -4983,9 +4983,10 @@ static void pruneUnreachable(Module &m, StringRef entry) {
           mark(u.get());
           // An inline asm names a global only in its text (call f): what it
           // names stays, so that what it calls is known to be defined.
-          if (auto *ia = dyn_cast<InlineAsm>(u.get())) {
+          if (isa<InlineAsm>(u.get())) {
+            std::string text = asmText(cast<CallBase>(inst));
             SmallVector<StringRef, 8> names;
-            SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
+            SplitString(text, names, " \t\n\r;,()*$%+-:{}@");
             for (StringRef name : names)
               if (const GlobalValue *named = asmSymbol(m, name))
                 mark(named);
