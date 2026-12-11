@@ -127,3 +127,38 @@ was a task near the limit that gave the same answer in the same time when
 both binaries were rerun side by side.
 
 Follow-up issues: none. Recursion, indirect calls and calls inside loops stay outside the expansion, as before.
+
+## Names and interval cost after inlining
+
+Review found two flaws, both fixed. First, after inlining, check ids, trace
+steps, witness waypoints and unwinding messages named the caller
+(main.assertion.2 where main's build says helper.assertion.2). A location
+with an inlinedAt chain is now named by its scope's subprogram, an inlined
+loop is numbered among its own copy's loops (also for `--unwindset`), and an
+inlined variable's object is named in the callee; code that was not inlined
+keeps the LLVM function's name, so main's output is unchanged. One
+difference remains: a callee check reached in two copies is two properties
+(loop.assertion.2 and .3 in interval_calls_contexts_false.c), where main's
+one instruction gives one.
+
+Second, main calling one loop function N times took 0.6 s at N = 100,
+3.2 s at 200, 44 s at 500 and over 120 s at 1,000 (main's binary: 0.4 to
+1.5 s). The interval analysis made about N passes over the N copies: its
+widening thresholds were all of the function's compared constants, so each
+copy's loop climbed through every copy's bound one pass at a time; and each
+block carried every exit test narrowed before it. Thresholds are now kept
+per inlined call, as the callee would see them, and a block drops the
+entries no block reachable from it reads (by strongly connected component
+order). Seven passes remain, and the same N take 0.7, 0.7, 1.4 and 3.8 s;
+the rest of the growth is per-loop analyses over the whole function, such as
+recurrence candidates' global steps. Over all kinduction, property_overflow
+and interval tests, candidates and verdicts are unchanged; only ids now name
+the callee.
+
+Nesting is still exponential: wrappers N deep, each calling the next twice,
+give 2^N copies. blow10 takes 11.5 s before and 4.7 s after (main 3.1 s);
+blow12 ran out of memory before and takes 75 s after (main 4.9 s); blow16
+does not finish in 120 s either way. Inlining only functions that have
+loops of their own, not wrappers that only reach them, or only calls from
+more than one site inside the region the step covers, would bound the
+copies; neither is implemented.
