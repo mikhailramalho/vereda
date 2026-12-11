@@ -730,13 +730,40 @@ private:
   bool exposed(const Value *v) {
     struct Tracker : CaptureTracker {
       bool exposed = false;
+      SmallVector<const Value *, 8> work;
+      SmallPtrSet<const Value *, 16> seen;
       void tooManyUses() override { exposed = true; }
       Action captured(const Use *u, UseCaptureInfo ci) override {
         auto *ce = dyn_cast<ConstantExpr>(u->getUser());
         if (ce && (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
                    ce->getOpcode() == Instruction::AddrSpaceCast)) {
-          PointerMayBeCaptured(ce, this, MaxCaptureUses);
-          return exposed ? Stop : ContinueIgnoringReturn;
+          work.push_back(ce);
+          return ContinueIgnoringReturn;
+        }
+        if (integerDifference(u->getUser()))
+          return ContinueIgnoringReturn;
+        if (auto *call = dyn_cast<CallBase>(u->getUser());
+            call && call->isArgOperand(u)) {
+          const Function *f = ir::calledFunction(*call);
+          unsigned i = call->getArgOperandNo(u);
+          if (f && !f->isDeclaration() && i < f->arg_size() &&
+              !call->paramHasAttr(i, Attribute::ByVal) &&
+              !call->paramHasAttr(i, Attribute::InAlloca)) {
+            work.push_back(f->getArg(i));
+            return ContinueIgnoringReturn;
+          }
+        }
+        if (auto *ret = dyn_cast<ReturnInst>(u->getUser())) {
+          const Function *f = ret->getFunction();
+          for (const Use &use : f->uses()) {
+            auto *call = dyn_cast<CallBase>(use.getUser());
+            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
+              exposed = true;
+              return Stop;
+            }
+            work.push_back(call);
+          }
+          return ContinueIgnoringReturn;
         }
         exposed = !isa<Instruction>(u->getUser()) || !capturesAddressIsNullOnly(ci.UseCC);
         return exposed ? Stop : Continue;
@@ -745,7 +772,12 @@ private:
     auto [it, inserted] = exposes.try_emplace(v, true);
     if (inserted) {
       Tracker tracker;
-      PointerMayBeCaptured(v, &tracker, MaxCaptureUses);
+      tracker.work.push_back(v);
+      while (!tracker.work.empty() && !tracker.exposed) {
+        const Value *p = tracker.work.pop_back_val();
+        if (tracker.seen.insert(p).second)
+          PointerMayBeCaptured(p, &tracker, MaxCaptureUses);
+      }
       it->second = tracker.exposed;
     }
     return it->second;
@@ -895,9 +927,79 @@ private:
     return isCopy || name.starts_with("llvm.memset") || name == "memset";
   }
 
+  // A difference may be observed as an integer, but must never reconstruct
+  // an address. Follow SSA integer computations; memory and unknown calls are
+  // deliberately excluded because they could hide a later inttoptr.
+  static bool integerOnly(const Value *root) {
+    SmallVector<const Value *, 8> work{root};
+    SmallPtrSet<const Value *, 16> seen;
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      for (const User *u : v->users()) {
+        if (isa<BranchInst, SwitchInst>(u))
+          continue;
+        if ((isa<BinaryOperator, PHINode, SelectInst, CastInst, ICmpInst>(u)) &&
+            u->getType()->isIntegerTy()) {
+          work.push_back(u);
+          continue;
+        }
+        if (auto *call = dyn_cast<CallBase>(u)) {
+          const Function *f = ir::calledFunction(*call);
+          if (f && (f->getName() == "__VERIFIER_assume" ||
+                    f->getName() == "__VERIFIER_assert"))
+            continue;
+          if (f && !f->isDeclaration()) {
+            bool passed = false;
+            for (const Use &use : call->operands())
+              if (use.get() == v && !call->isArgOperand(&use))
+                return false;
+            for (unsigned i = 0; i < call->arg_size(); ++i) {
+              if (call->getArgOperand(i) != v)
+                continue;
+              if (i >= f->arg_size())
+                return false;
+              passed = true;
+              work.push_back(f->getArg(i));
+            }
+            if (passed)
+              continue;
+          }
+        }
+        if (auto *ret = dyn_cast<ReturnInst>(u)) {
+          const Function *f = ret->getFunction();
+          for (const Use &use : f->uses()) {
+            auto *call = dyn_cast<CallBase>(use.getUser());
+            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f)
+              return false;
+            work.push_back(call);
+          }
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool integerDifference(const User *u) {
+    auto *cast = dyn_cast<PtrToIntInst>(u);
+    if (!cast)
+      return false;
+    for (const User *use : cast->users()) {
+      auto *sub = dyn_cast<BinaryOperator>(use);
+      if (!sub || sub->getOpcode() != Instruction::Sub ||
+          !isa<PtrToIntInst>(sub->getOperand(0)) ||
+          !isa<PtrToIntInst>(sub->getOperand(1)) || !integerOnly(sub))
+        return false;
+    }
+    return true;
+  }
+
   // Whether v, an alloca or global, can never hold a pointer with provenance:
-  // its address is not exposed and does not escape, any global initialiser has
-  // no pointer type, and every write reachable through getelementptrs from it
+  // every alias is followed through defined calls and their returns, any
+  // global initialiser has no pointer type, and every reachable write
   // stores a non-pointer value, is a memset, or copies from another such object.
   // Phis and selects are followed like getelementptrs: a pointer derived from
   // v may reach v's bytes only through them, and their other operands, which
@@ -931,7 +1033,10 @@ private:
           ok = false;
           break;
         }
-      if (exposed(v) || provenanceCaptured(v)) {
+      // Keep integer-to-pointer conversions and unexplained pointer loads
+      // from reaching the object outside this alias walk. The exposure test
+      // shares the callee and integer-difference rules with the write test.
+      if (exposed(v)) {
         noPointers[v] = false;
         ok = false;
         break;
@@ -941,7 +1046,7 @@ private:
       while (!work.empty() && ok) {
         const Value *p = work.pop_back_val();
         for (const User *u : p->users()) {
-          if (isa<ICmpInst>(u) || isa<LoadInst>(u))
+          if (isa<ICmpInst>(u) || isa<LoadInst>(u) || integerDifference(u))
             continue;
           if (isa<GEPOperator, PHINode, SelectInst>(u)) {
             if (seen.insert(u).second)
@@ -974,6 +1079,45 @@ private:
                 continue;
               }
             }
+            const Function *callee = ir::calledFunction(*c);
+            if (callee && !callee->isDeclaration()) {
+              bool passed = false, supported = true;
+              for (const Use &use : c->operands())
+                if (use.get() == p && !c->isArgOperand(&use))
+                  supported = false;
+              for (unsigned i = 0; i < c->arg_size(); ++i) {
+                if (c->getArgOperand(i) != p)
+                  continue;
+                passed = true;
+                if (i >= callee->arg_size() || c->paramHasAttr(i, Attribute::ByVal) ||
+                    c->paramHasAttr(i, Attribute::InAlloca)) {
+                  supported = false;
+                  break;
+                }
+                const Argument *arg = callee->getArg(i);
+                if (seen.insert(arg).second)
+                  work.push_back(arg);
+              }
+              if (passed && supported)
+                continue;
+            }
+          }
+          if (auto *ret = dyn_cast<ReturnInst>(u)) {
+            // A returned alias may be used by any caller. Checking all of
+            // them is conservative, including recursive call graphs.
+            const Function *f = ret->getFunction();
+            bool direct = true;
+            for (const Use &use : f->uses()) {
+              auto *call = dyn_cast<CallBase>(use.getUser());
+              if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
+                direct = false;
+                break;
+              }
+              if (seen.insert(call).second)
+                work.push_back(call);
+            }
+            if (direct)
+              continue;
           }
           noPointers[v] = false;
           ok = false;
