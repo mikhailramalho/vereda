@@ -16,6 +16,7 @@
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -3962,6 +3963,200 @@ static Error runPipeline(Module &m, StringRef pipeline) {
   return Error::success();
 }
 
+// The step's arbitrary header covers iterations within one invocation: its
+// invariant inputs and object roots still belong to that invocation. Expand
+// repeated call paths instead of sharing that state or its candidate evidence.
+Error separateInductionCalls(Function &entry) {
+  SmallPtrSet<Function *, 16> active, done;
+  SmallVector<Function *, 16> order;
+  DenseMap<Function *, SmallVector<CallBase *, 4>> calls;
+  DenseMap<Function *, bool> hasLoops, needsStep, expandable;
+  DenseSet<const CallBase *> frameCalls;
+  for (GlobalVariable &g : entry.getParent()->globals())
+    if (g.getName().starts_with("__vereda_longjmp_"))
+      return Error::success();
+  auto visit = [&](auto &self, Function &f) -> bool {
+    if (active.contains(&f))
+      return false;
+    if (!done.insert(&f).second)
+      return true;
+    active.insert(&f);
+    DominatorTree dt(f);
+    LoopInfo li(dt);
+    hasLoops[&f] = !li.empty();
+    // A closed whitelist keeps frame-sensitive calls and models intact.
+    // Allocas (including implicit argument copies), varargs and lowered
+    // longjmp state cannot acquire a different enclosing invocation.
+    bool safe = !f.isVarArg();
+    for (Argument &arg : f.args())
+      safe &= !arg.hasByValAttr() && !arg.hasInAllocaAttr() &&
+              !arg.hasAttribute(Attribute::Preallocated);
+    for (Instruction &i : instructions(f)) {
+      safe &= !isa<AllocaInst, VAArgInst>(i);
+      auto *c = dyn_cast<CallBase>(&i);
+      if (!c)
+        continue;
+      if (c->isInlineAsm()) {
+        safe = false;
+        continue;
+      }
+      Function *g = calledFunction(*c);
+      if (!g)
+        return false;
+      StringRef name = g->getName();
+      bool verifier = name.starts_with("__VERIFIER_nondet_") ||
+                      name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
+                      name == "__VERIFIER_error" || name == "reach_error";
+      bool intrinsic = g->isIntrinsic() && !name.starts_with("llvm.lifetime") &&
+                       !name.starts_with("llvm.stack") && !name.starts_with("llvm.va") &&
+                       name != "llvm.returnaddress" && name != "llvm.frameaddress";
+      bool frameCall = c->hasFnAttr(Attribute::ReturnsTwice);
+      for (unsigned a = 0; a < c->arg_size(); ++a)
+        frameCall |= c->paramHasAttr(a, Attribute::ByVal) ||
+                     c->paramHasAttr(a, Attribute::InAlloca) ||
+                     c->paramHasAttr(a, Attribute::Preallocated);
+      if (frameCall)
+        frameCalls.insert(c);
+      safe &= !frameCall;
+      if (g->isDeclaration()) {
+        safe &= verifier || intrinsic;
+        continue;
+      }
+      if (!self(self, *g))
+        return false;
+      safe &= expandable[g];
+      if (!li.getLoopFor(i.getParent()))
+        calls[&f].push_back(c);
+    }
+    expandable[&f] = safe;
+    active.erase(&f);
+    order.push_back(&f);
+    return true;
+  };
+  // Leave recursion and indirect calls to the existing induction audit.
+  if (!visit(visit, entry))
+    return Error::success();
+  DenseMap<Function *, unsigned> entries;
+  entries[&entry] = 1;
+  for (Function *f : reverse(order))
+    for (CallBase *c : calls[f]) {
+      Function *g = calledFunction(*c);
+      entries[g] = std::min(2u, entries[g] + entries[f]);
+    }
+  // Only inspect trip counts for paths that are actually expansion candidates.
+  // In particular, single-entry nonlinear loops keep their original analysis.
+  for (Function *f : order) {
+    if (entries[f] < 2 || !hasLoops[f] || !expandable[f])
+      continue;
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    TargetLibraryInfoImpl tlii(f->getParent()->getTargetTriple());
+    TargetLibraryInfo tli(tlii, f);
+    AssumptionCache ac(*f);
+    ScalarEvolution se(*f, tli, ac, dt, li);
+    // The base can finish constant-trip callees exactly; duplicating them
+    // needlessly opens potentially inconclusive steps at every bound.
+    needsStep[f] = any_of(li, [&](Loop *l) {
+      return !isa<SCEVConstant>(se.getBackedgeTakenCount(l));
+    });
+  }
+  bool changed = false;
+  // Only a function with such a loop of its own is expanded, never a wrapper
+  // that only calls one: wrappers nested N deep would make 2^N copies. Calls
+  // inside loops stay in the nested-step audit and unrolling.
+  for (Function *f : order)
+    for (CallBase *c : calls[f]) {
+      Function *g = calledFunction(*c);
+      if (!needsStep[g] || !expandable[g] || frameCalls.contains(c) || entries[g] < 2 ||
+          c->getCalledFunction() != g ||
+          c->getFunctionType() != g->getFunctionType())
+        continue;
+      // The walker checks these call boundaries even when a body exists.
+      // Inlining must not erase reach_error or a model's whole-range checks.
+      StringRef name = g->getName();
+      if (name == "reach_error" || name.starts_with("__ubsan_") ||
+          name.starts_with("__vereda_") || name.starts_with("_R") ||
+          name.starts_with("_ZN") ||
+          (!g->getSubprogram() &&
+           is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
+        continue;
+      InlineFunctionInfo info;
+      if (InlineFunction(*c, info).isSuccess())
+        changed = true;
+    }
+  if (!changed)
+    return Error::success();
+  // Restore the shape expected by LoopInfo, candidates and the walker;
+  // no combining pass may discard the copied property checks.
+  if (Error e = runPipeline(*entry.getParent(), "function(loop-simplify,lcssa)"))
+    return e;
+  stripUBAssumptions(*entry.getParent());
+  return Error::success();
+}
+
+// Expose only exact returns hidden behind unconditional PHI forwarding.
+// Keep the live forwarding blocks and all surviving instructions in place:
+// witnesses hold identities into this IR. Failed elimination probes never
+// apply this edit to the original function.
+static void normalizeRecursiveReturns(Function &f) {
+  SmallVector<CallInst *, 8> calls;
+  for (Instruction &i : instructions(f))
+    if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() == &f)
+      calls.push_back(c);
+  bool changed = false;
+  for (CallInst *call : calls) {
+    auto *branch = dyn_cast_or_null<BranchInst>(call->getNextNode());
+    if (!branch || !branch->isUnconditional())
+      continue;
+    BasicBlock *pred = call->getParent();
+    BasicBlock *block = branch->getSuccessor(0);
+    SmallPtrSet<BasicBlock *, 8> visited;
+    DenseMap<Value *, Value *> forwarded;
+    ReturnInst *result = nullptr;
+    while (visited.insert(block).second) {
+      // Resolve PHIs simultaneously on this edge, before entering the block.
+      SmallVector<std::pair<Value *, Value *>, 8> incoming;
+      for (PHINode &phi : block->phis()) {
+        Value *v = phi.getIncomingValueForBlock(pred);
+        auto it = forwarded.find(v);
+        incoming.emplace_back(&phi, it == forwarded.end() ? v : it->second);
+      }
+      for (auto [phi, v] : incoming)
+        forwarded[phi] = v;
+      Instruction *term = block->getFirstNonPHI();
+      if (auto *ret = dyn_cast<ReturnInst>(term)) {
+        Value *v = ret->getReturnValue();
+        auto it = forwarded.find(v);
+        if (it != forwarded.end())
+          v = it->second;
+        if (call->getType()->isVoidTy() ? !v : v == call)
+          result = ret;
+        break;
+      }
+      auto *next = dyn_cast<BranchInst>(term);
+      if (!next || !next->isUnconditional())
+        break;
+      pred = block;
+      block = next->getSuccessor(0);
+    }
+    if (!result)
+      continue;
+    BasicBlock *successor = branch->getSuccessor(0);
+    auto *ret = ReturnInst::Create(f.getContext(),
+                                  call->getType()->isVoidTy() ? nullptr : call,
+                                  branch->getIterator());
+    ret->setDebugLoc(result->getDebugLoc());
+    ret->adoptDbgRecords(branch->getParent(), branch->getIterator(), false);
+    successor->removePredecessor(call->getParent());
+    branch->eraseFromParent();
+    changed = true;
+  }
+  // A join whose every predecessor now returns is dead, yet its PHIs still
+  // use the calls TailCallElim is about to erase (#1485): drop such blocks.
+  if (changed)
+    EliminateUnreachableBlocks(f);
+}
+
 // Probe a clone first: partially eliminating a recursive function would
 // mix loop and recursion bounds. Reapply only a complete elimination to the
 // original so its surviving instructions, debug records and weak handles keep
@@ -3995,6 +4190,7 @@ static void eliminateTailRecursion(Module &m) {
     for (Instruction &i : instructions(probe))
       if (auto *call = dyn_cast<CallBase>(&i); call && call->getCalledFunction() == f)
         call->setCalledFunction(probe);
+    normalizeRecursiveReturns(*probe);
     passes.run(*probe, fam);
     bool complete = !recursive(*probe);
     fam.clear(*probe, probe->getName());
@@ -4006,6 +4202,7 @@ static void eliminateTailRecursion(Module &m) {
       if (auto *call = dyn_cast<CallInst>(&i);
           call && call->getTailCallKind() == CallInst::TCK_None)
         ordinaryCalls.push_back(call);
+    normalizeRecursiveReturns(*f);
     passes.run(*f, fam);
     // Newly added tail hints on surviving calls block the termination proof
     // copy. Preserve pre-existing annotations, without adding these hints.
