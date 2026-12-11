@@ -1,9 +1,9 @@
 # Starts a full BenchExec run on main, every SV-COMP C category, for each
 # strategy (benchexec.yml's strategy input) main's head has no run of yet, as
 # a baseline to compare pull requests against (benchexec.yml's compare
-# input). Only k-induction by default; with strategies "k-induction
-# incremental" an incremental run of the same commit starts too, and the two
-# side by side show what the inductive step answers and what it costs.
+# input). Only k-induction by default; with the incremental box ticked an
+# incremental run of the same commit starts too, and the two side by side
+# show what the inductive step answers and what it costs.
 # Started by hand:
 # GitHub ran the schedule it had up to 17 hours late.
 # Each run compares itself with the last finished run on main of its
@@ -15,9 +15,10 @@ name: Nightly BenchExec
 on:
   workflow_dispatch:
     inputs:
-      strategies:
-        description: Strategies to run (benchexec.yml's strategy input), each a run of its own; add incremental to see what the inductive step answers and costs
-        default: k-induction
+      incremental:
+        description: Also start an incremental BMC run (no k-induction) of the same commit, to see what the inductive step answers and costs
+        type: boolean
+        default: false
 
 permissions:
   actions: write
@@ -30,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SETS: all
-          STRATEGIES: ${{ inputs.strategies }}
+          STRATEGIES: k-induction${{ inputs.incremental && ' incremental' || '' }}
         run: |
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
           all=$(gh run list -R "$GITHUB_REPOSITORY" --workflow benchexec.yml --branch main \
