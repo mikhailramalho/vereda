@@ -105,6 +105,7 @@ RENAMED = {
     "--no-pointer-check": ["--ub-pointer-check=false"],
     "--no-pointer-relation-check": ["--ub-pointer-relation-check=false"],
     "--no-vla-size-check": ["--vla-size-check=false"],
+    "--no-unlimited-scanf-check": ["--unlimited-scanf-check=false"],
     "--no-standard-checks": NO_STANDARD, "--no-standard-check": NO_STANDARD,
     "--bitwuzla": ["--solver", "bitwuzla"], "--z3": ["--solver", "z3"],
     "--cvc": ["--solver", "cvc5"], "--cvc5": ["--solver", "cvc5"],

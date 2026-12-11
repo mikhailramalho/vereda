@@ -4929,7 +4929,8 @@ private:
   // through the end of the object, an unknown conversion
   // the whole object, and the result r says how many were assigned: the
   // first r, or none for EOF. Each write is checked as a store of its size,
-  // of a byte for a string of no width or an unknown conversion. A %n is
+  // of a byte for a string of no width or an unknown conversion; such a
+  // string from a stream is checked to fit too, as some input will not. A %n is
   // written only when the conversions before it were, if any.
   Term scan(CallBase &c, StringRef f, StringRef name, const std::string &tag,
                   Term guard, memory::State &st) {
@@ -4938,6 +4939,8 @@ private:
     enc.bind(&c, r);
     const DataLayout &dl = c.getDataLayout();
     unsigned bits = r.width(), ptr = dl.getPointerSize(), assigned = 0;
+    bool unlimited = opts.unlimitedScanfCheck && !name.ends_with("sscanf") &&
+                     !name.ends_with("swscanf");
     for (const Conversion &cv : conversions(f)) {
       if (arg == c.arg_size())
         break;
@@ -4991,6 +4994,16 @@ private:
       // A string of no width, or an unknown conversion, writes at least a
       // byte, the string's null.
       storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
+      if (!n && (cv.conv == 's' || cv.conv == '[') && unlimited) {
+        // From a stream it takes as many characters as the input has, so
+        // some input overflows any object, as ESBMC's unlimited scanf
+        // check reports; sscanf's source bounds its count.
+        unsigned w = mem.pointerBits();
+        Term count = enc.fresh(IntegerType::get(c.getContext(), w), tag + "_length");
+        lengthCheck(c, t.land(guard, done), t.mul(t.add(count, t.bv(1, w)), t.bv(wide, w)), {p},
+                    "dereference failure: array bounds violated by scanf length",
+                    checks::Property::ArrayBounds);
+      }
       if (!n && (cv.conv == 's' || cv.conv == '['))
         n = single(t.sub(mem.size(mem.object(p)), mem.offset(p)), guard, true);
       if (t.isFalse(guard))
