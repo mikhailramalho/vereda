@@ -80,8 +80,7 @@ change a global, repeated finite calls, and calls inside a finite caller loop.
 All nine were compiled and run natively with clang ASan and UBSan at O0. Terminating
 cases exit zero with no diagnostic; spinning cases run until killed at one
 second. The abstract-prefix test links a native nondet stub returning 100 and
-terminates. Leak detection alone is disabled because LeakSanitizer cannot inspect
-processes in this sandbox.
+terminates. Leak detection was off.
 
 The benchmark scan reads termination verdicts and data models from task YAML,
 then greps function bodies for a loop outside main in termination-* folders.
