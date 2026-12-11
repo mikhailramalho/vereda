@@ -145,7 +145,12 @@ static cl::opt<bool> deadlockCheck(
     "deadlock-check", cl::desc("Check for deadlocks (not implemented)"));
 static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
-    cl::desc("Check stack allocations above PTRDIFF_MAX (default on; =false disables)"),
+    cl::desc("Check non-positive VLA bounds and stack allocations above PTRDIFF_MAX "
+             "(default on; =false disables)"),
+    cl::init(true));
+static cl::opt<bool> unlimitedScanfCheck(
+    "unlimited-scanf-check",
+    cl::desc("Check that a scanf string of no width fits its object (default on; =false disables)"),
     cl::init(true));
 static cl::opt<bool> explicitStateSearch("explicit-state-search",
     cl::desc("Prove concrete finite-input reactive loops by exhaustive state search"),
@@ -419,6 +424,7 @@ static std::string checkFamilies(const Module &m) {
                            .Case("signed-integer-overflow", "signed-overflow")
                            .Case("unsigned-integer-overflow", "unsigned-overflow")
                            .Case("integer-divide-by-zero", "div-by-zero")
+                           .Case("vla-bound", "vla-size")
                            .Default(s);
       if (!is_contained(on, name))
         on.push_back(name);
@@ -518,6 +524,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.summarise = false;
       opts.pointerCheck = ubPointerCheck;
       opts.vlaSizeCheck = vlaSizeCheck;
+      opts.unlimitedScanfCheck = unlimitedScanfCheck;
       opts.assertions = !noAssertions;
       opts.multiProperty = multiProperty;
       opts.uninitCheck = ubUninitCheck && property == Property::All;
@@ -851,6 +858,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      boundedLimit,
                                      loopBounds};
     walkOpts.memoryLeakCheck = memoryLeakCheck;
+    walkOpts.unlimitedScanfCheck = unlimitedScanfCheck;
     walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
     if (candidates)
@@ -1259,6 +1267,8 @@ static int run(int argc, char **argv) {
     unchecked.insert("shift");
   if (!ubDivByZeroCheck)
     unchecked.insert("integer-divide-by-zero");
+  if (!vlaSizeCheck || property != Property::All)
+    unchecked.insert("vla-bound");
   Expected<std::unique_ptr<Module>> module =
       vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
@@ -1277,6 +1287,16 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
+  // Expansion removes frames. Leak roots and return checks depend on those
+  // frames, and only these safety properties have an inductive step at all.
+  if (kInduction && !memoryLeakCheck &&
+      (property == Property::All || property == Property::UnreachCall ||
+       (property == Property::NoOverflow && hasOverflowChecks(**module))))
+    if (Function *f = (*module)->getFunction(entry))
+      if (Error e = vereda::ir::separateInductionCalls(*f)) {
+        errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
+        return ErrorExit;
+      }
   info() << "Target: " << (*module)->getDataLayout().getPointerSizeInBits() << "-bit "
          << ((*module)->getDataLayout().isLittleEndian() ? "little" : "big") << "-endian "
          << (*module)->getTargetTriple().str() << "\n";

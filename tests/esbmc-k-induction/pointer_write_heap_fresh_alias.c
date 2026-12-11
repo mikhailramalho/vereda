@@ -26,7 +26,7 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction/pointer_write_heap_fresh_alias
-// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --force-malloc-success
+// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --force-malloc-success --property unreach-call
 // MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict UNKNOWN

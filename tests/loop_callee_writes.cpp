@@ -67,6 +67,30 @@ define void @step(ptr captures(none) %p) {
 )";
 
 int main() {
+  inspect("declare i32 @external()", "%ignored = call i32 @external()",
+          [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && !w.directStoresOnly && w.objects.empty());
+  });
+  inspect("declare i32 @external(ptr) memory(read)",
+          "%ignored = call i32 @external(ptr %p)", [](auto &w, auto &, auto &) {
+    assert(!w.externalEffects && w.objects.empty() && w.pointerRoots.empty());
+  });
+  inspect("declare i32 @external(ptr)", "%ignored = call i32 @external(ptr null)",
+          [](auto &w, auto &, auto &) { assert(w.externalEffects); });
+  rejects("declare i32 @external(ptr)", "%ignored = call i32 @external(ptr %p)",
+          "a loop transition over a call to external");
+  inspect("declare void @external()", R"(call void @external()
+    %address = ptrtoint ptr %p to i32
+    %offset = add i32 %address, 1
+    store i32 %offset, ptr @g)", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.scalarOnly && w.mayStoreProvenance);
+  });
+  // Allocation is excluded even when its declaration promises no memory writes.
+  inspect("declare ptr @malloc(i64) memory(none)",
+          "%allocated = call ptr @malloc(i64 4)", [](auto &, auto &, auto &m) {
+    auto *call = cast<CallBase>(*m.getFunction("malloc")->user_begin());
+    assert(!vereda::analysis::inductionExternal(*call));
+  });
   const std::string integerLocal = R"(
   define void @integer_local(ptr %dst, i64 %index) {
     %local = alloca [4 x i8]

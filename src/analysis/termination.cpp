@@ -805,6 +805,12 @@ static std::string refusedAsm(const CallBase &c, bool callbacks) {
 void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   auto *callee = ir::calledFunction(c);
   std::string at = " at " + ir::location(c).display();
+  // The loader certifies the original pointer's possible functions, but
+  // leaves the walker's full dispatch chain intact. Other direct branches
+  // are unreachable; its unknown fallthrough can only be null, which has
+  // a safety property but cannot call back into a program function.
+  if (ir::terminationExcludes(c))
+    return;
   // ir lowers the inline assembly it knows; the walker gives the outputs of
   // the rest unknown values, or refuses one that may write memory.
   if (c.isInlineAsm()) {

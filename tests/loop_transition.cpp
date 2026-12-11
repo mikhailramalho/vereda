@@ -281,7 +281,7 @@ void nested() {
   }
 }
 
-// Rejected pre-states, plus the formerly rejected pointer-phi transition.
+// Rejected pre-states, plus admitted scalar external and pointer-phi transitions.
 void unsupported() {
   auto loop = [](const char *globals, const char *body) {
     return std::string(globals) + R"(
@@ -316,7 +316,8 @@ exit:
              "loop");
   assert(loaded.error.find("may be null") != std::string::npos);
   Run unknown(loop(globals, "  call void @unknown(i64 %i)"), "loop");
-  assert(unknown.error.find("call to unknown") != std::string::npos);
+  assert(unknown.error.empty() && unknown.out.size() == 1);
+  assert(unknown.sat(unknown.out[0].next));
   Run pointer(R"(
 @a = global [4 x i32] zeroinitializer
 define i32 @main() {
@@ -580,9 +581,8 @@ define i32 @main() {
   }
 }
 
-// Known-only loops retain the walker's existing readonly-call semantics.
-// The same call before a later unplaced write must still reject the
-// extended transition; the write-set scan must finish before choosing.
+// Readonly calls add no memory effects, for either known-only destinations
+// or a later unplaced write that uses the extended transition.
 void readonlyDeclaration() {
   Run r(R"(
 @g = global i32 0
@@ -627,7 +627,8 @@ define i32 @main() {
   ret i32 0
 }
 )", "loop", 0, false, "fill");
-  assert(extended.error.find("unmodelled") != std::string::npos);
+  assert(extended.error.empty() && extended.out.size() == 1);
+  assert(extended.sat(extended.out[0].next));
 }
 
 // Effects supported for a known-only loop remain supported. The same

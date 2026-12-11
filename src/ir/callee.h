@@ -7,6 +7,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Metadata.h>
 
 namespace vereda::ir {
 
@@ -14,6 +15,20 @@ namespace vereda::ir {
 // function types. Resolving their target does not validate their signature.
 inline llvm::Function *calledFunction(const llvm::CallBase &call) {
   return llvm::dyn_cast<llvm::Function>(call.getCalledOperand()->stripPointerCasts());
+}
+
+// A loader proof excludes this arm of an indirect dispatch. Only termination
+// uses this certificate; the ordinary walker retains every arm and fallback.
+inline bool terminationExcludes(const llvm::CallBase &call) {
+  llvm::MDNode *closed = call.getMetadata("vereda.closed.targets");
+  llvm::Function *callee = calledFunction(call);
+  if (!closed || !callee)
+    return false;
+  for (const llvm::MDOperand &operand : closed->operands())
+    if (auto *v = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(operand.get());
+        v && v->getValue() == callee)
+      return false;
+  return true;
 }
 
 // The ordinary walk models these calls by fresh register outputs and no
