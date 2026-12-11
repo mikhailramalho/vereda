@@ -107,4 +107,18 @@ There are five skipped invocations across the two halves. All six new
 regressions pass, and both previously failing memory-effect regressions
 pass with the narrowed call protection.
 
+Wordplay's slowdown comes from CVP folding the stream null predicate before `fgets`:
+removing that redundant guard reshapes the `fgets`/`strlen` array formulas. Keeping
+pointer comparisons opaque during the two CVP/InstCombine pairs, with the existing
+identity-wrapper pattern, then unwrapping them restores all 3,046 dumped SMT commands
+at bounds 1 and 2 exactly to main's. The counter signedness and arithmetic rewrites
+visible in final IR do not change these formulas once the pointer guard is retained.
+Three paired local runs give median (wall s, walk s, solve s, peak MB) main (60.86,
+1.373, 47.392, 435) and fixed (61.06, 1.373, 47.581, 434); all six verdicts are
+FAILED. All 31 targeted C preparation comparisons retain identical trap counts,
+including zero for counter, twice and every abs_bound_square run; the settle_* UB
+regressions also pass. The new pointer-predicate regression passes natively under
+ASan/UBSan. Both full-suite halves pass, 2,089 tests each, with five skipped
+invocations total. No solve-cost trade-off remains on this sample.
+
 Follow-up issues: none.

@@ -1543,7 +1543,30 @@ static void settleOverflowChecks(Module &m) {
       if (pred_empty(trap))
         DeleteDeadBlock(trap);
     }
+    // CVP can fold a pointer predicate exposed by model linking (e.g.
+    // wordplay's stream null check). Removing even a redundant guard changes
+    // the array formulas and can make solving much more expensive. Keep
+    // pointer predicates opaque during integer settling, as keepNullChoices
+    // does for library arguments in the earlier combining pass.
+    SmallVector<CallInst *, 8> pointers;
+    for (Instruction &i : make_early_inc_range(instructions(f)))
+      if (auto *cmp = dyn_cast<ICmpInst>(&i);
+          cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
+        auto *type = cast<PointerType>(cmp->getOperand(0)->getType());
+        auto keep = m.getOrInsertFunction(
+            ("__vereda_keep_settle_pointer." + Twine(type->getAddressSpace())).str(), type, type);
+        auto *call = IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)});
+        pointers.push_back(call);
+        cmp->setOperand(0, call);
+      }
     passes.run(f, fam);
+    for (CallInst *call : pointers) {
+      Function *keep = call->getCalledFunction();
+      call->replaceAllUsesWith(call->getArgOperand(0));
+      call->eraseFromParent();
+      if (keep->use_empty())
+        keep->eraseFromParent();
+    }
   }
 }
 
