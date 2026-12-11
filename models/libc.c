@@ -17,6 +17,7 @@
 #include <fenv.h>
 #include <limits.h>
 #include <stdint.h>
+#include <sys/time.h>
 #include <time.h>
 
 #define BIT(b) ((b) < 8 ? (1 << (b)) << 8 : (1 << (b)) >> 8)
@@ -94,9 +95,12 @@ long __VERIFIER_nondet_long(void);
 int __VERIFIER_nondet_int(void);
 void __VERIFIER_assume(int);
 
-// Any time: the clock is outside the program.
+// Linux rejects negative CLOCK_REALTIME settings (timespec64_valid).
+// Keep -1 for time's failure result, including time_t overflow on ILP32.
+// Do not bound the clock by the date on the verification host.
 time_t time(time_t *t) {
   time_t now = __VERIFIER_nondet_long();
+  __VERIFIER_assume(now >= -1);
   if (t)
     *t = now;
   return now;
@@ -118,10 +122,75 @@ int timespec_get(struct timespec *ts, int base) {
   if (base != TIME_UTC && __VERIFIER_nondet_int())
     return 0;
   ts->tv_sec = __VERIFIER_nondet_long();
+  if (base == TIME_UTC)
+    __VERIFIER_assume(ts->tv_sec >= 0);
   long ns = __VERIFIER_nondet_long();
   __VERIFIER_assume(ns >= 0 && ns < 1000000000);
   ts->tv_nsec = ns;
   return base;
+}
+
+// A failed call leaves the output as it was. EFAULT, a copy that faults
+// partway, needs a pointer the program cannot write through, which the
+// success path's stores already report.
+int gettimeofday(struct timeval *tv, void *tz) {
+  int error = __VERIFIER_nondet_int() ? EFAULT : 0;
+  if (sizeof(time_t) == 4 && __VERIFIER_nondet_int())
+    error = EOVERFLOW;
+  if (tz) {
+    // glibc clears the obsolete timezone or ignores it. Include partial
+    // clearing too: the x86-64 syscall fallback clears only its first byte.
+    unsigned char *p = tz;
+    for (unsigned i = 0; i < sizeof(struct timezone); ++i)
+      if (__VERIFIER_nondet_int())
+        p[i] = 0;
+  }
+  long sec = __VERIFIER_nondet_long(), us = __VERIFIER_nondet_long();
+  __VERIFIER_assume(sec >= 0 && us >= 0 && us < 1000000);
+  if (error) {
+    errno = error;
+    return -1;
+  }
+  tv->tv_sec = sec;
+  tv->tv_usec = us;
+  return 0;
+}
+
+int clock_gettime(clockid_t clock, struct timespec *ts) {
+  int error = __VERIFIER_nondet_int()
+                  ? (__VERIFIER_nondet_int() ? EINVAL : EFAULT) : 0;
+  if (sizeof(time_t) == 4 && __VERIFIER_nondet_int())
+    error = EOVERFLOW;
+  long sec = __VERIFIER_nondet_long(), ns = __VERIFIER_nondet_long();
+  __VERIFIER_assume(ns >= 0 && ns < 1000000000);
+  switch (clock) {
+  case CLOCK_REALTIME:
+  case CLOCK_REALTIME_COARSE:
+  case CLOCK_MONOTONIC:
+  case CLOCK_MONOTONIC_RAW:
+  case CLOCK_MONOTONIC_COARSE:
+  case CLOCK_BOOTTIME:
+  case CLOCK_PROCESS_CPUTIME_ID:
+  case CLOCK_THREAD_CPUTIME_ID:
+    __VERIFIER_assume(sec >= 0);
+    break;
+  default:
+    // TAI offset adjustment bounds have not been established here. Other
+    // unlisted clocks, including device clocks, may have signed seconds too.
+    // Dynamic clocks can also fail with ENODEV, ENOTSUP, or driver errors.
+    if (clock != CLOCK_TAI && error) {
+      error = __VERIFIER_nondet_int();
+      __VERIFIER_assume(error > 0);
+    }
+    break;
+  }
+  if (error) {
+    errno = error;
+    return -1;
+  }
+  ts->tv_sec = sec;
+  ts->tv_nsec = ns;
+  return 0;
 }
 
 static const char wday_name[7][3] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
