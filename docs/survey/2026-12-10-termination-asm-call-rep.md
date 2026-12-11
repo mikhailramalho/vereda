@@ -80,3 +80,18 @@ The walker has the same view of such an asm under every other property
   defines, under any property.
 
 Update, same day (#1444): merged with main after #1393, whose `ir::registerOnlyAsm` is the walker's form of the memory-write test used here. The call rule reads the text as written: a prefix, capitals, a directive or a comment before `call` is refused, as any statement outside its list is.
+
+## Review fixes
+
+Three programs got a wrong TRUE through this change. An asm that passed
+`spin` to `atexit` by name in its text (`mov spin@GOTPCREL(%rip), %rdi`)
+left no IR use, so the proof saw no address taken: a defined function named
+in any asm text now counts as one. A `call __start_spin` passed although the
+linker points it at a section an asm filled with `jmp .`: calls to
+`__start_` and `__stop_` symbols are refused. `getcontext` and `setcontext`
+called from asm, and from C as well, which main also got wrong, resume like
+`setjmp` and `longjmp`: they count as jumps now. mdc800 stays TRUE.
+
+An asm in an unreached function that adds `spin` to `.init_array` still
+gives a wrong TRUE, on main too: ir lowers an asm with only a section entry
+to nothing before anything keeps it.

@@ -16,3 +16,4 @@ void *__rust_alloc(size_t size, size_t align) { return malloc(size); }
 void *__rust_alloc_zeroed(size_t size, size_t align) { return calloc(1, size); }
 void *__rust_realloc(void *p, size_t old, size_t align, size_t size) { return realloc(p, size); }
 void __rust_dealloc(void *p, size_t size, size_t align) { free(p); }
+void __rust_no_alloc_shim_is_unstable_v2(void) {}

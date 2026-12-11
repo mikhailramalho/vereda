@@ -3475,11 +3475,32 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
   }
 }
 
+// A mustprogress that LLVM inferred from willreturn (inferAttributesFromOthers)
+// is no assumption that removed a loop. On a declaration there is no body
+// to have lost one, and a caller's loop is never deleted for its callee's
+// attribute. On a definition this holds for Rust only: rustc never states
+// mustprogress, as a Rust loop may run forever, so willreturn there was
+// itself inferred from a body without loops whose calls all return, where a
+// C++ function can owe willreturn to a stated mustprogress. The optimised
+// Rust standard library carries both attributes on such functions and on
+// the C library functions it declares. They are stripped with the others.
+static bool inferredMustProgress(const Function &f) {
+  if (!f.hasFnAttribute(Attribute::WillReturn))
+    return false;
+  if (f.isDeclaration())
+    return true;
+  // Linking renames a local symbol that clashes by adding a .N suffix.
+  char *rust = llvm::rustDemangle(f.getName().split('.').first);
+  bool isRust = rust != nullptr;
+  std::free(rust);
+  return isRust;
+}
+
 // -fno-finite-loops should have kept these out; any left would let LoopInfo
 // and SCEV assume termination.
 static bool hasMustProgress(const Module &m) {
   for (const Function &f : m) {
-    if (f.hasFnAttribute(Attribute::MustProgress))
+    if (f.hasFnAttribute(Attribute::MustProgress) && !inferredMustProgress(f))
       return true;
     for (const Instruction &inst : instructions(f))
       if (MDNode *loopMD = inst.getMetadata(LLVMContext::MD_loop))
