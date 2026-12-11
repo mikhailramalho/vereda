@@ -5,6 +5,7 @@
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
 #include <llvm/Support/Regex.h>
 
 namespace vereda::ir {
@@ -68,7 +69,7 @@ inline std::string asmText(const llvm::CallBase &call) {
       text += llvm::toString(ci->getValue(), 10, false);
       taken = match[0].size();
     } else if (v && llvm::isa<llvm::GlobalValue>(v) && v->hasName()) {
-      text += v->getName();
+      text += v->getName().ltrim('\1'); // clang's mark of a name given by asm("...")
       taken = match[0].size();
     } else {
       text += rest.take_front(taken);
@@ -76,6 +77,11 @@ inline std::string asmText(const llvm::CallBase &call) {
     rest = rest.drop_front(taken);
   }
   return text;
+// The global an asm's text means by a name: the one of that name, or the one
+// clang names with a leading \1 for void f(void) asm("\1name") (#1444).
+inline llvm::GlobalValue *asmSymbol(const llvm::Module &m, llvm::StringRef name) {
+  llvm::GlobalValue *g = m.getNamedValue(name);
+  return g ? g : m.getNamedValue(("\1" + name).str());
 }
 
 // The names in an asm's text, which is where it refers to a symbol.

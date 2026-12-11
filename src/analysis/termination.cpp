@@ -745,7 +745,7 @@ static std::string refusedAsm(const CallBase &c, bool callbacks) {
       return refused;
     if (mnemonic == "call") {
       StringRef symbol = w.size() == 2 ? w[1] : "";
-      const GlobalValue *defined = c.getModule()->getNamedValue(symbol);
+      const GlobalValue *defined = ir::asmSymbol(*c.getModule(), symbol);
       if (symbol.empty() || isDigit(symbol[0]) ||
           !all_of(symbol, [](char ch) { return isAlnum(ch) || ch == '_'; }) ||
           (defined && !defined->isDeclaration()) || jumps(symbol) ||
