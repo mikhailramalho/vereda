@@ -1,0 +1,7 @@
+// RUN: -m64 --property-file %S/properties/unreach-call.prp
+// EXPECT: ^VERIFICATION UNKNOWN: unsupported: inline asm that may call or jump into the program
+// EXPECT-NOT: VERIFICATION SUCCESSFUL
+#include <stdlib.h>
+void reach_error(void) { abort(); }
+__asm__(".macro nop\n call reach_error\n .endm");
+int main(void) { __asm__ volatile("nop"); return 0; }

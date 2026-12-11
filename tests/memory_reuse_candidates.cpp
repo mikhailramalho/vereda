@@ -1,0 +1,143 @@
+// Reuse pruning must retain conditional frees while blocking occupied or undersized starts.
+#undef NDEBUG
+#include "memory/memory.h"
+#include "solver/solver.h"
+#include <cassert>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/DerivedTypes.h>
+using namespace vereda;
+static void aliasesAndJoins(unsigned bits) {
+  auto solver = solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  encode::Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  memory::Memory mem(t, dl);
+  mem.reuseFreed = true;
+  auto st = mem.initial();
+  auto heap = [&](memory::State &state) {
+    return mem.allocate(t.bv(8, bits), 4, t.boolean(true), true,
+                        memory::Memory::Kind::Heap, &state);
+  };
+  auto a = heap(st), b = heap(st);
+  auto g = t.symbol("alias", (*solver)->mkBoolSort());
+  auto h = t.symbol("joined-free", (*solver)->mkBoolSort());
+  auto before = st;
+  llvm::LLVMContext context;
+  mem.store(st, a, t.bv(7, 32), llvm::Type::getInt32Ty(context));
+  mem.free(st, t.ite(g, a, b));
+  auto joined = mem.merge({{t.land(h, g), &st},
+                          {t.land(h, t.lnot(g)), &st},
+                          {t.lnot(h), &before}});
+  auto c = heap(joined);
+  auto check = [&](encode::Term condition, camada::CheckResult expected) {
+    assert((*solver)->checkSatAssuming({t.solverTerm(condition)}) == expected);
+  };
+  auto atA = t.eq(mem.address(c), mem.address(a));
+  auto atB = t.eq(mem.address(c), mem.address(b));
+  check(t.land(h, t.land(g, atA)), camada::CheckResult::SAT);
+  check(t.land(h, t.land(t.lnot(g), atB)), camada::CheckResult::SAT);
+  check(t.land(t.lnot(h), t.lor(atA, atB)), camada::CheckResult::UNSAT);
+  check(t.land(t.lnot(g), atA), camada::CheckResult::UNSAT);
+  check(t.land(g, atB), camada::CheckResult::UNSAT);
+  // A restarted lifetime may coexist with a taker in the raw memory API.
+  // Ending the taker's lifetime must still leave the restarted one live.
+  mem.setLive(joined, a, true);
+  mem.free(joined, c);
+  auto d = heap(joined);
+  auto tookA = t.land(h, t.land(g, atA));
+  check(t.land(tookA, t.eq(mem.address(d), mem.address(a))),
+        camada::CheckResult::UNSAT);
+  mem.free(joined, a);
+  auto e = heap(joined);
+  check(t.land(tookA, t.eq(mem.address(e), mem.address(a))),
+        camada::CheckResult::SAT);
+}
+static void zeroCapacity(unsigned bits) {
+  auto solver = solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  encode::Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  memory::Memory mem(t, dl);
+  mem.reuseFreed = true;
+  auto st = mem.initial();
+  auto heap = [&](unsigned size) {
+    return mem.allocate(t.bv(size, bits), 4, t.boolean(true), true,
+                        memory::Memory::Kind::Heap, &st);
+  };
+  // Invalid IDs can occur in provenance candidates after an invalid free.
+  // They still reach the lifetime store, but cannot index the object table
+  // or contribute a reusable heap start.
+  mem.free(st, mem.ptr(t.bv(~0u, mem.object(mem.null()).width()), t.bv(0, bits)));
+  auto zero = heap(0);
+  mem.free(st, zero);
+  auto larger = heap(4);
+  auto same = [&](encode::Term p) {
+    return t.solverTerm(t.eq(mem.address(p), mem.address(zero)));
+  };
+  assert((*solver)->checkSatAssuming({same(larger)}) == camada::CheckResult::UNSAT);
+  auto reused = heap(0);
+  assert((*solver)->checkSatAssuming({same(reused)}) == camada::CheckResult::SAT);
+  auto next = heap(0);
+  assert((*solver)->checkSatAssuming({t.solverTerm(
+      t.eq(mem.address(next), mem.address(reused)))}) == camada::CheckResult::UNSAT);
+}
+int main() {
+  for (unsigned bits : {32u, 64u}) {
+    aliasesAndJoins(bits);
+    zeroCapacity(bits);
+    auto solver = solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    encode::Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    memory::Memory mem(t, dl);
+    mem.reuseFreed = true;
+    auto st = mem.initial();
+    auto heap = [&](unsigned size, memory::State &state) {
+      return mem.allocate(t.bv(size, bits), 4, t.boolean(true), true,
+                          memory::Memory::Kind::Heap, &state);
+    };
+    auto small = heap(4, st);
+    mem.free(st, small);
+    auto large = heap(8, st);
+    auto before = st;
+    auto g = t.symbol("free-guard", (*solver)->mkBoolSort());
+    mem.free(st, large);
+    auto joined = mem.ite(g, st, before);
+    auto next = heap(8, joined);
+    auto same = t.eq(mem.address(next), mem.address(large));
+    auto check = [&](encode::Term condition, camada::CheckResult expected) {
+      assert((*solver)->checkSatAssuming({t.solverTerm(condition)}) == expected);
+    };
+    check(t.land(g, same), camada::CheckResult::SAT);
+    check(t.land(t.lnot(g), same), camada::CheckResult::UNSAT);
+    // The joined branch retains the old free, including after newer IDs
+    // have been allocated, but a live taker blocks the start.
+    mem.free(joined, next);
+    auto again = heap(4, joined);
+    check(t.land(g, t.eq(mem.address(again), mem.address(large))),
+          camada::CheckResult::SAT);
+    auto live = heap(4, joined);
+    check(t.eq(mem.address(live), mem.address(again)), camada::CheckResult::UNSAT);
+    check(t.eq(mem.address(live), mem.address(small)), camada::CheckResult::SAT);
+    // Re-freeing an old handle cannot vacate either live taker.
+    mem.free(joined, small);
+    auto extra = heap(4, joined);
+    check(t.eq(mem.address(extra), mem.address(live)), camada::CheckResult::UNSAT);
+    check(t.eq(mem.address(extra), mem.address(again)), camada::CheckResult::UNSAT);
+    // Capacity survives a smaller occupant, and snapshots keep their vacancy.
+    auto vacant = joined;
+    mem.free(vacant, extra);
+    auto smaller = heap(4, vacant);
+    auto largeAddress = mem.address(large);
+    mem.free(vacant, smaller);
+    auto largerAgain = heap(8, vacant);
+    check(t.land(g, t.land(t.eq(mem.address(smaller), largeAddress),
+                          t.eq(mem.address(largerAgain), largeAddress))),
+          camada::CheckResult::SAT);
+    mem.free(vacant, again);
+    mem.free(vacant, live);
+    mem.free(vacant, largerAgain);
+    auto final = heap(8, vacant);
+    check(t.land(g, t.eq(mem.address(final), largeAddress)), camada::CheckResult::SAT);
+  }
+}

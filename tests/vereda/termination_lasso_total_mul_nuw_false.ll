@@ -1,8 +1,7 @@
 ; RUN: --property termination --unwind 4
-; EXPECT: ^UNKNOWN$
+; EXPECT: ^FALSE_TERMINATION$
 ; EXPECT-NOT: ^TRUE$
-; EXPECT-NOT: ^FALSE_TERMINATION$
-; The discarded result tests the audit before IR preparation erases it.
+; Checked arithmetic admits this discarded result: neither state overflows.
 define i32 @main() {
 entry:
   br label %loop

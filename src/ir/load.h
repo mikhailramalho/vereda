@@ -30,8 +30,11 @@ namespace vereda::ir {
 // With pointerRelationCheck, keeps a check that the pointers of each relational
 // comparison in C point into one object, before optimisation.
 // With multiProperty, keeps continuations after failed sanitizer checks.
-// With recurrentStates, audits the entry for register-cycle proofs and records
-// closed object targets for termination; the walker keeps its original lowering.
+// With recurrentStates, audits the entry for register-cycle proofs, records
+// closed object targets for termination, and marks whether checked arithmetic
+// alone would make the graph admissible; the walker keeps its original lowering.
+// With endOverflows, replaces scalar no-wrap add/sub/mul with checked arithmetic
+// and abort edges before any pass, for FALSE-only termination proofs.
 // With memtrack, a global pointer stays a global, which valid-memtrack counts
 // as keeping its object tracked at the end, where a local would not.
 llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::LLVMContext &ctx,
@@ -49,7 +52,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    bool memtrack = false,
                                                    bool pointerRelationCheck = false,
                                                    bool multiProperty = false,
-                                                   bool recurrentStates = false);
+                                                   bool recurrentStates = false,
+                                                   bool endOverflows = false);
 
 // Give multiply entered outer loops separate headers per call path before
 // building either the base case or the inductive steps. Acyclic direct calls
