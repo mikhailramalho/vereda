@@ -325,6 +325,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
+  addressTables.clear(); // base identities removed by rollback must be reclassified
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
   // entries. Add any new per-object map to this loop.
@@ -560,6 +561,47 @@ Term Memory::fromCodeAddress(Term a) {
   return fromAddress(a);
 }
 
+const Memory::AddressTable &Memory::addressTable(Term array) {
+  auto [it, inserted] = addressTables.try_emplace(array.id());
+  if (!inserted)
+    return *it->second;
+  auto table = std::make_unique<AddressTable>();
+  table->array = array; // keep the identity alive, including an empty store chain
+  SmallVector<uint64_t, 16> indices;
+  bool constantIndices = true;
+  Term below, at, value;
+  while (t.stored(array, below, at, value)) {
+    table->entries.push_back({at, value});
+    bool isBase = bool(directBase(value));
+    const APInt *literal = t.constant(value);
+    table->foldable |= isBase;
+    table->allBases &= isBase || (literal && literal->isZero());
+    if (isBase)
+      table->direct.push_back({at, value});
+    if (const APInt *k = t.constant(at); k && k->getActiveBits() <= 64)
+      indices.push_back(k->getZExtValue());
+    else
+      constantIndices = false;
+    array = below;
+  }
+  table->below = array;
+  if (constantIndices && !indices.empty()) {
+    llvm::sort(indices);
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    table->distinct = indices.size() == table->entries.size();
+    if (table->distinct)
+      for (const auto &entry : table->entries)
+        if (entry.second != table->entries.back().second)
+          table->choices.push_back(entry);
+    // Sorting makes subtraction safe; this span has no holes exactly when
+    // it has one fewer steps than distinct stored indices.
+    if (indices.back() - indices.front() == indices.size() - 1)
+      table->interval = {indices.front(), indices.back()};
+  }
+  it->second = std::move(table);
+  return *it->second;
+}
+
 Term Memory::fromAddress(Term a) {
   if (!slotAddresses) {
     unsigned budget = 32;
@@ -620,7 +662,7 @@ Term Memory::fromAddress(Term a) {
 }
 
 Term Memory::fromAddress(Term root, unsigned &budget,
-                         llvm::DenseMap<const void *, Term> &memo) {
+                         llvm::DenseMap<const void *, Term> &memo, bool splitTables) {
   struct Frame {
     Term a, cond, left, right;
     bool ready;
@@ -662,6 +704,43 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       Term inside = t.land(o.exists, within);
       if (alone(*id) && (t.isTrue(inside) || addressEntails(inside))) {
         memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
+        continue;
+      }
+    }
+    // Distribute a table read over its stores before interpreting its integer
+    // entries as addresses. Keep the original range search for the underlying
+    // array unless constant stores cover every possible index of this read.
+    Term array, index;
+    if (splitTables && t.selected(a, array, index)) {
+      const AddressTable &table = addressTable(array);
+      if (table.foldable) {
+        bool covered = false;
+        if (table.interval) {
+          auto [lo, hi] = *table.interval;
+          Term within = t.land(t.ule(t.bv(lo, index.width()), index),
+                               t.ule(index, t.bv(hi, index.width())));
+          auto facts = [&](const Term &term) { return known ? known(term) : std::nullopt; };
+          covered = t.isTrue(within) || t.decide(within, facts) == 1 || addressEntails(within);
+        }
+        // At distinct constant indices, base entries can be peeled off while
+        // every other entry keeps one range test of the original select.
+        if (table.distinct && !table.allBases) {
+          Term result = fromAddress(a, budget, memo, false);
+          for (auto [at, value] : llvm::reverse(table.direct))
+            result = t.ite(t.eq(index, at), fromAddress(value, budget, memo), result);
+          memo[a.id()] = result;
+          continue;
+        }
+        // An unreachable default may reuse an entry, avoiding a spurious null
+        // arm in later pointer checks. It is never selected by a covered read.
+        Term result = fromAddress(covered ? table.entries.back().second : t.select(table.below, index),
+                                  budget, memo);
+        // Disjoint guards whose values equal the covered default add nothing.
+        // Otherwise preserve every store, oldest first, so the newest wins.
+        const auto &entries = covered && table.distinct ? table.choices : table.entries;
+        for (auto [at, value] : llvm::reverse(entries))
+          result = t.ite(t.eq(index, at), fromAddress(value, budget, memo), result);
+        memo[a.id()] = result;
         continue;
       }
     }
@@ -2807,6 +2886,46 @@ Term Memory::load(State &st, Term p, Type *ty) {
     unsigned width = ty->getPrimitiveSizeInBits();
     return width < bits.width() ? t.extract(bits, width - 1, 0) : bits;
   };
+  // Read a finite choice of fully known constant pointers before prepare()
+  // flushes their bytes. Joining whole values preserves the pointer guards;
+  // dispatching each byte over separate object arrays loses that sharing.
+  Term choiceCond, choiceLeft, choiceRight;
+  if (!ty->isPointerTy() && t.choice(p, choiceCond, choiceLeft, choiceRight)) {
+    auto readKnownChoice = [&]() -> Term {
+      SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
+      llvm::DenseMap<const void *, Term> values;
+      while (!work.empty()) {
+        auto [at, ready] = work.pop_back_val();
+        if (values.contains(at.id()))
+          continue;
+        Term c, x, y;
+        if (t.choice(at, c, x, y)) {
+          if (ready)
+            values[at.id()] = t.ite(c, values.lookup(x.id()), values.lookup(y.id()));
+          else {
+            work.push_back({at, true});
+            work.push_back({y, false});
+            work.push_back({x, false});
+          }
+          continue;
+        }
+        auto k = key(at);
+        if (!k || nonPowerFields(at) || fieldPointer(at, n) != at)
+          return {};
+        Term bits;
+        for (unsigned i = 0; i < n; ++i) {
+          const State::Cell *cell = st.known.find({k->first, (k->second + i) & mask});
+          if (!cell)
+            return {};
+          bits = i ? t.concat(cell->data, bits) : cell->data;
+        }
+        values[at.id()] = bits;
+      }
+      return values.lookup(p.id());
+    };
+    if (Term bits = readKnownChoice())
+      return finishLoad({}, bits);
+  }
   // Fold loads from a known object whose symbolic offset is bounded to a
   // finite domain of known bytes (before prepare() flushes st.known): when all
   // candidates hold the same value (e.g. a pointer table pointing to one
