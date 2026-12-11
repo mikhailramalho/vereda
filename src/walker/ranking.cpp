@@ -15,7 +15,7 @@ namespace vereda::walker {
 bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
              memory::Memory &mem,
              function_ref<bool(encode::Term, ArrayRef<encode::Term>, std::vector<APInt> &)>
-                 unsatisfiable) {
+                 unsatisfiable, RankingAnalysis *analysis) {
   Function &entry = *target.getHeader()->getParent();
   // In particular, exclude main(argc, argv): the ordinary walker models
   // argc >= 1, whereas C also permits argc == 0. This new proof must not
@@ -68,10 +68,24 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   };
   if (!all_of(loop->blocks(), [&](BasicBlock *b) { return all_of(*b, total); }))
     return false;
-  DominatorTree dt(entry);
-  LoopInfo li(dt);
-  TargetLibraryInfoImpl tli(entry.getParent()->getTargetTriple());
-  analysis::Loops loops(entry, dt, li, tli, {}, false);
+  // Standalone clients may omit a context. The termination prover supplies
+  // its own analyses and retains the walk metadata across every loop.
+  std::unique_ptr<DominatorTree> ownedDT;
+  std::unique_ptr<LoopInfo> ownedLI;
+  std::unique_ptr<TargetLibraryInfoImpl> ownedTLI;
+  std::unique_ptr<analysis::Loops> ownedLoops;
+  std::unique_ptr<RankingAnalysis> ownedAnalysis;
+  if (!analysis) {
+    ownedDT = std::make_unique<DominatorTree>(entry);
+    ownedLI = std::make_unique<LoopInfo>(*ownedDT);
+    ownedTLI = std::make_unique<TargetLibraryInfoImpl>(entry.getParent()->getTargetTriple());
+    ownedLoops = std::make_unique<analysis::Loops>(
+        entry, *ownedDT, *ownedLI, *ownedTLI, analysis::Counted{}, false);
+    ownedAnalysis = std::make_unique<RankingAnalysis>(entry, *ownedDT, *ownedLI, *ownedLoops);
+    analysis = ownedAnalysis.get();
+  }
+  auto &li = analysis->li;
+  auto &loops = analysis->loops;
   DenseMap<const Value *, unsigned> phiIndex;
   std::vector<unsigned> candidates;
   std::vector<unsigned> otherPhis;
@@ -149,13 +163,16 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   // When this is the function's only loop and the whole function is total
   // integer code, every entry starts from arbitrary arguments, so the facts
   // its prefix establishes hold on each entry and may support the rank.
-  bool totalFunction = all_of(instructions(entry), total);
+  if (!analysis->totalFunction)
+    analysis->totalFunction = all_of(instructions(entry), total);
+  bool totalFunction = *analysis->totalFunction;
   bool prefix = li.getTopLevelLoops().size() == 1 &&
                 li.getTopLevelLoops().front()->getHeader() == loop->getHeader() && totalFunction;
   bool entryGuards = !loop->getParentLoop() && totalFunction;
-  if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace, relations)
+  if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace,
+                                    relations, analysis->transition.get())
                        : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace,
-                                              relations, entryGuards)) {
+                                              relations, entryGuards, analysis->transition.get())) {
     consumeError(std::move(e));
     return false;
   }
