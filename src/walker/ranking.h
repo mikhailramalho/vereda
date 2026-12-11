@@ -1,9 +1,22 @@
 // Stage walker: checks scalar linear rankings on one loop transition.
 #pragma once
 #include "walker/walker.h"
+#include "analysis/loops.h"
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/Analysis/LoopInfo.h>
 namespace vereda::walker {
+// Reused only while the prover's analyses of this unchanged function live.
+struct RankingAnalysis {
+  llvm::DominatorTree &dt;
+  llvm::LoopInfo &li;
+  analysis::Loops &loops;
+  std::shared_ptr<TransitionAnalysis> transition;
+  std::optional<bool> totalFunction;
+  RankingAnalysis(llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li,
+                  analysis::Loops &loops)
+      : dt(dt), li(li), loops(loops), transition(transitionAnalysis(f, dt, li, loops)) {}
+};
+
 // Proves strict descent from an arbitrary loop header state, without a prefix.
 // Refuses inner loops and bodies outside the total integer instruction subset.
 // unsatisfiable answers one query; for a satisfiable one it fills values with
@@ -11,5 +24,6 @@ namespace vereda::walker {
 bool ranking(llvm::Loop &loop, const Options &options, encode::Encoder &enc,
              memory::Memory &mem,
              llvm::function_ref<bool(encode::Term bad, llvm::ArrayRef<encode::Term> watch,
-                                     std::vector<llvm::APInt> &values)> unsatisfiable);
+                                     std::vector<llvm::APInt> &values)> unsatisfiable,
+             RankingAnalysis *analysis = nullptr);
 }

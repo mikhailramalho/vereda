@@ -1,6 +1,7 @@
 #include "encode/encoder.h"
 
 #include <llvm/ADT/APSInt.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Module.h>
@@ -294,7 +295,30 @@ std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
   return r;
 }
 
+bool Encoder::isOutsideInput(const Value *v) const {
+  return v->getType()->isIntegerTy() &&
+         (isa<Argument>(v) || (isa<Instruction>(v) &&
+          !outsideInputs->loop.contains(cast<Instruction>(v))));
+}
+
+void Encoder::bindOutsideInput(const Value *v, const Term &term) {
+  if (isOutsideInput(v))
+    outsideInputs->bindings[v] = term;
+}
+
+Term Encoder::outsideValue(const Value *v) {
+  if (auto it = outsideInputs->bindings.find(v); it != outsideInputs->bindings.end())
+    return it->second;
+  // Ignore bindings from before the scalar transition: even a known first
+  // entry value must be arbitrary on an enclosing-loop re-entry.
+  Term input = fresh(v->getType(), "input");
+  bind(v, input);
+  return input;
+}
+
 Term Encoder::value(const Value *v) {
+  if (outsideInputs && isOutsideInput(v))
+    return root(facts, outsideValue(v));
   if (auto it = env.find(v); it != env.end())
     return root(facts, it->second);
   if (constEval) {
