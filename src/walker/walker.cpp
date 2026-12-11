@@ -4347,10 +4347,15 @@ private:
       return guard;
     if (name == "strlen" && !callee->getSubprogram() && strlenFunction(c, guard, st))
       return guard;
-    // Their models read only the first byte, to cost no unwinding.
-    if ((name == "puts" || name == "fputs" || name == "perror") && !callee->getSubprogram() &&
-        !c.arg_empty())
-      stringRead(c, guard, c.getArgOperand(0), st);
+    // The strings a library call reads where nothing the walker enters reads
+    // them: the models of puts, fputs and perror read only the first byte, to
+    // cost no unwinding, and the other calls are bodyless or their models
+    // ignore the string. A declaration may have debug info, a model has none.
+    if (callee->isDeclaration() || !callee->getSubprogram()) {
+      Term read = t.land(guard, logged(c, st));
+      for (unsigned i : ir::stringOperands(c))
+        stringRead(c, read, c.getArgOperand(i), st);
+    }
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -4742,9 +4747,12 @@ private:
     // An unknown external returns an unconstrained value and may write all
     // of each object it gets a pointer to (the bodyless ioctl the model
     // calls for requests outside its table), except a constant and what its
-    // attributes, which LLVM infers for the C library, say it only reads. With a constant format without positional
+    // attributes, which LLVM infers for the C library and ir gives the
+    // strings ir::stringOperands names, say it only reads. With a constant format without positional
     // arguments, scanf writes its variadic arguments as scan says, and
-    // printf only those of its %n conversions, as printed says. Unless its
+    // printf, syslog, err and warn only those of their %n conversions, as
+    // printed says (err and warn print their format with vfprintf after the
+    // program name, and syslog with vsnprintf after its header). Unless its
     // attributes say it writes only its arguments' memory, it may also
     // write errno, every global the program declares without defining
     // (optind, environ, a variable of a file not given) and the memory
@@ -4762,7 +4770,8 @@ private:
     StringRef f;
     bool format = c.getFunctionType()->isVarArg() && params &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
-    bool scanf = format && name.ends_with("scanf"), print = format && name.ends_with("printf");
+    bool scanf = format && name.ends_with("scanf");
+    bool print = format && ir::printsFormat(name);
     // With fewer arguments than the format consumes the behaviour is
     // undefined (C17 7.21.6.1p2, 7.21.6.2p2): the C library would read past
     // those passed, as a function with a body does (#1398).
@@ -4827,6 +4836,22 @@ private:
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag()));
     return guard;
+  }
+
+  // Whether glibc's syslog or vsyslog, bodyless at c, gets past its check of
+  // the priority against the mask setlogmask set (models/libc.c), which it
+  // makes before reading the format: LOG_MASK(LOG_PRI(pri)) & mask. Without
+  // a call to setlogmask every priority is allowed; other calls are true.
+  Term logged(const CallBase &c, memory::State &st) {
+    const Function *f = ir::calledFunction(c);
+    const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_log_mask");
+    if (!g || !f || !f->isDeclaration() ||
+        !is_contained<StringRef>({"syslog", "vsyslog"}, f->getName()) || !c.arg_size() ||
+        !c.getArgOperand(0)->getType()->isIntegerTy(32))
+      return t.boolean(true);
+    Term mask = mem.load(st, mem.global(g), g->getValueType());
+    Term pri = t.bvand(enc.value(c.getArgOperand(0)), t.bv(7, 32));
+    return t.eq(t.extract(t.lshr(mask, pri), 0, 0), t.bv(1, 1));
   }
 
   // The same locale state serves bodyless and buffered output models.
@@ -5004,7 +5029,7 @@ private:
                 callee->getCallingConv() == CallingConv::C && c.getCallingConv() == CallingConv::C &&
                 c.getFunctionType() == callee->getFunctionType() &&
                 callee->getReturnType()->isIntegerTy(32) && tlii.getLibFunc(*callee, lib);
-    Term reached = t.boolean(true);
+    Term reached = logged(c, input);
     SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
     std::optional<uint64_t> upper = 0;
