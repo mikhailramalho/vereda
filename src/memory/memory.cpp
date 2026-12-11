@@ -3137,18 +3137,24 @@ void Memory::havoc(State &st, Term p, std::optional<uint64_t> n) {
 }
 
 std::vector<Memory::LoopScalarObject>
-Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard) {
+Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard,
+                          const std::function<int(const Term &)> &invariantCondition) {
   if (t.isFalse(guard))
     return {};
-  // Use only the loop's guard when pruning choices: a branch visited first
-  // must not hide another arm of a shared DAG reached under another branch.
+  // Use only facts common to every arrival when pruning choices: a branch
+  // visited first must not hide another arm of a shared DAG reached under
+  // another branch. The caller proves these facts invariant across the loop.
+  auto decided = [&](Term c) {
+    return invariantCondition ? invariantCondition(c) : -1;
+  };
   auto alternatives = [&](Term e, SmallVectorImpl<Term> &work) {
     Term c, x, y;
     if (!t.projectedChoice(e, c, x, y))
       return false;
-    if (t.entails(guard, c))
+    int known = decided(c);
+    if (known == 1 || t.entails(guard, c))
       work.push_back(x);
-    else if (t.entails(guard, t.lnot(c)))
+    else if (known == 0 || t.entails(guard, t.lnot(c)))
       work.push_back(y);
     else {
       work.push_back(y);
@@ -3195,8 +3201,8 @@ Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard) {
         uint64_t o = id->getZExtValue();
         if (!o) {
           // Even a null invariant base can acquire nonzero offsets in a
-          // later iteration. Require the loop guard to exclude that arm.
-          if (!t.isTrue(inProgram) && !t.entails(guard, inProgram))
+          // later iteration. Require invariant facts to exclude that arm.
+          if (!t.isTrue(inProgram) && decided(inProgram) != 1 && !t.entails(guard, inProgram))
             throw Unsupported("a loop write whose base may be null or outside the program");
         } else if (o >= objects.size() || objects[o].constant) {
           throw Unsupported("a loop write into an unknown or constant object");

@@ -40,6 +40,18 @@ int main() {
   assert(rejects({t.ite(c, p, mem.null())}));
   auto nullable = plan({t.ite(c, p, mem.null())}, c);
   assert(nullable.size() == 1 && nullable[0].pointer == p);
+  // Entry facts must reach nested choices, without pruning a different,
+  // undecided arm of the same provenance DAG.
+  Term d = t.symbol("other_choice", s.mkBoolSort());
+  Term nested = t.ite(d, t.ite(c, p, mem.null()), q);
+  auto entryFact = [&](const Term &condition) { return condition == c ? 1 : -1; };
+  assert(mem.loopScalarObjects(st, {nested}, t.boolean(true), entryFact).size() == 2);
+  bool undecidedNull = false;
+  try {
+    (void)mem.loopScalarObjects(st, {t.ite(d, nested, mem.null())},
+                                t.boolean(true), entryFact);
+  } catch (const Unsupported &) { undecidedNull = true; }
+  assert(undecidedNull);
   assert(rejects({mem.outside()}));
   assert(plan({mem.outside()}, t.boolean(false)).empty());
   assert(plan({t.ite(c, p, mem.outside())}, c).size() == 1);
