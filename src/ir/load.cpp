@@ -45,6 +45,7 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/Regex.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
@@ -1869,21 +1870,244 @@ static void restoreMissingArguments(ArrayRef<Function *> saved) {
   }
 }
 
+// Accept only pointer slots or arrays of them. Address GEPs below must
+// preserve whole-slot boundaries, including the byte GEPs SROA produces.
+static bool functionSlots(Type *t) {
+  while (auto *a = dyn_cast<ArrayType>(t))
+    t = a->getElementType();
+  return t->isPointerTy();
+}
+
+static bool onlyFunctions(Value *, StringRef, SmallSetVector<Function *, 4> &,
+                          SmallPtrSetImpl<Value *> &, bool = false, bool = false);
+
+// Disjoint allocations are harmless. Follow direct-call parameters too;
+// an untraceable pointer, including one made from an integer, may alias.
+static bool mayWriteObject(Value *p, Value *object, SmallPtrSetImpl<Value *> &seen) {
+  p = p->stripPointerCasts();
+  if (p == object)
+    return true;
+  if (isa<GlobalVariable>(p) || isa<AllocaInst>(p))
+    return false;
+  if (!seen.insert(p).second)
+    return true;
+  auto may = [&](Value *v) {
+    SmallPtrSet<Value *, 16> path(seen.begin(), seen.end());
+    return mayWriteObject(v, object, path);
+  };
+  if (auto *gep = dyn_cast<GEPOperator>(p))
+    return may(gep->getPointerOperand());
+  if (auto *phi = dyn_cast<PHINode>(p))
+    return any_of(phi->incoming_values(), may);
+  if (auto *select = dyn_cast<SelectInst>(p))
+    return may(select->getTrueValue()) || may(select->getFalseValue());
+  auto *arg = dyn_cast<Argument>(p);
+  if (!arg || arg->getParent()->hasAddressTaken() || arg->getParent()->use_empty())
+    return true;
+  return any_of(arg->getParent()->users(), [&](User *u) {
+    auto *call = dyn_cast<CallBase>(u);
+    return !call || call->getCalledOperand() != arg->getParent() ||
+           call->arg_size() <= arg->getArgNo() || may(call->getArgOperand(arg->getArgNo()));
+  });
+}
+
+// SROA can select between two addresses of slots in the same allocation.
+// A select/phi involving any other object is not a closed table address.
+static Value *functionStorage(Value *p) {
+  SmallVector<const Value *, 4> objects;
+  getUnderlyingObjects(p, objects);
+  if (objects.empty() || !all_of(objects, [&](const Value *v) { return v == objects.front(); }))
+    return nullptr;
+  return const_cast<Value *>(objects.front());
+}
+
+// Inspect the complete address-use graph, not just the stores found next to
+// the load. No address may be saved, returned, converted to an integer, or
+// handed to another function. Aliases outside this graph are checked
+// conservatively by the module-wide writer scan below.
+static bool functionObject(LoadInst &load, StringRef entry,
+                           SmallSetVector<Function *, 4> &targets,
+                           SmallPtrSetImpl<Value *> &seen) {
+  Value *object = functionStorage(load.getPointerOperand());
+  auto *global = dyn_cast_or_null<GlobalVariable>(object);
+  auto *local = dyn_cast_or_null<AllocaInst>(object);
+  Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
+  if (!type || !functionSlots(type) || load.isVolatile() || load.isAtomic() ||
+      !load.getModule()->getModuleInlineAsm().empty() ||
+      (local && (!isa<ConstantInt>(local->getArraySize()) ||
+                 !cast<ConstantInt>(local->getArraySize())->isOne())))
+    return false;
+  auto constant = [&](auto &&self, Constant *c) -> bool {
+    if (isa<ConstantPointerNull>(c) || isa<ConstantAggregateZero>(c))
+      return true;
+    if (auto *a = dyn_cast<ConstantArray>(c))
+      return all_of(a->operands(), [&](Value *v) { return self(self, cast<Constant>(v)); });
+    return onlyFunctions(c, entry, targets, seen, true, true);
+  };
+  if (global && (!global->hasInitializer() || global->isExternallyInitialized() ||
+                 !constant(constant, global->getInitializer())))
+    return false;
+  Type *slotType = type;
+  while (auto *array = dyn_cast<ArrayType>(slotType))
+    slotType = array->getElementType();
+  if (slotType != load.getType())
+    return false;
+  bool initialized = global;
+  SmallSetVector<uint64_t, 4> initializedSlots;
+  DominatorTree dt(*load.getFunction());
+  SmallVector<Value *, 16> pending{object};
+  SmallPtrSet<Value *, 32> visited;
+  const DataLayout &dl = load.getModule()->getDataLayout();
+  while (!pending.empty()) {
+    Value *address = pending.pop_back_val();
+    if (!visited.insert(address).second)
+      continue;
+    for (User *u : address->users()) {
+      if (auto *gep = dyn_cast<GEPOperator>(u)) {
+        unsigned bits = dl.getIndexTypeSizeInBits(address->getType());
+        SmallMapVector<Value *, APInt, 4> offsets;
+        APInt offset(bits, 0);
+        uint64_t slot = dl.getPointerTypeSize(load.getType());
+        if (gep->getPointerOperand() != address ||
+            !gep->collectOffset(dl, bits, offsets, offset) || offset.urem(slot) != 0 ||
+            !isPowerOf2_64(slot) || any_of(offsets, [&](const auto &term) {
+              return term.second.countr_zero() +
+                         computeKnownBits(term.first, dl).countMinTrailingZeros() < Log2_64(slot);
+            }))
+          return false;
+        pending.push_back(cast<Value>(u));
+      } else if (auto *bitcast = dyn_cast<BitCastOperator>(u)) {
+        pending.push_back(bitcast);
+      } else if (isa<PHINode>(u) || isa<SelectInst>(u)) {
+        if (functionStorage(cast<Value>(u)) != object)
+          return false;
+        pending.push_back(cast<Value>(u));
+      } else if (auto *read = dyn_cast<LoadInst>(u)) {
+        if (read->getPointerOperand() != address || read->getType() != slotType ||
+            read->isVolatile() || read->isAtomic())
+          return false;
+      } else if (auto *store = dyn_cast<StoreInst>(u)) {
+        Value *value = store->getValueOperand();
+        if (store->getPointerOperand() != address || value == address ||
+            value->getType() != slotType || store->isVolatile() || store->isAtomic() ||
+            !onlyFunctions(value, entry, targets, seen, true, true))
+          return false;
+        if (local && store->getFunction() == load.getFunction() && dt.dominates(store, &load)) {
+          APInt offset(dl.getIndexTypeSizeInBits(address->getType()), 0);
+          Value *base = address->stripAndAccumulateConstantOffsets(dl, offset, true);
+          uint64_t bytes = offset.getLimitedValue();
+          uint64_t size = dl.getTypeAllocSize(type).getFixedValue();
+          uint64_t slot = dl.getTypeStoreSize(slotType).getFixedValue();
+          if (base == object && !offset.isNegative() && bytes < size && bytes % slot == 0)
+            initializedSlots.insert(bytes / slot);
+        }
+      } else if (auto *copy = dyn_cast<MemCpyInst>(u)) {
+        // Only a whole, identically typed constant table, with no offset.
+        auto *source = dyn_cast<GlobalVariable>(copy->getSource()->stripPointerCasts());
+        auto *length = dyn_cast<ConstantInt>(copy->getLength());
+        if (copy->getDest()->stripPointerCasts() != object || address != object ||
+            !source || !source->isConstant() || !source->hasInitializer() ||
+            source->isExternallyInitialized() || source->getValueType() != type ||
+            !length || length->getValue() != dl.getTypeAllocSize(type).getFixedValue() ||
+            copy->isVolatile() || !constant(constant, source->getInitializer()))
+          return false;
+        if (copy->getFunction() == load.getFunction() && dt.dominates(copy, &load))
+          initialized = true;
+      } else if (auto *intrinsic = dyn_cast<IntrinsicInst>(u)) {
+        if (!intrinsic->isLifetimeStartOrEnd())
+          return false;
+      } else if (auto *call = dyn_cast<CallInst>(u)) {
+        // This generated marker immediately follows the allocation. It
+        // cannot invalidate the dominating full initialization checked below.
+        if (!local || call->getCalledFunction() != load.getModule()->getFunction("__vereda_uninitialised") ||
+            call->arg_size() != 1 || call->getArgOperand(0) != local ||
+            call->getPrevNode() != local)
+          return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  // An address derived without using object (for example inttoptr, or a
+  // loaded alias) is absent from its use graph. Check every writer as well.
+  for (Function &f : *load.getModule())
+    for (Instruction &i : instructions(f)) {
+      Value *dest = nullptr;
+      if (auto *store = dyn_cast<StoreInst>(&i))
+        dest = store->getPointerOperand();
+      else if (auto *mem = dyn_cast<MemIntrinsic>(&i))
+        dest = mem->getRawDest();
+      else if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
+        dest = rmw->getPointerOperand();
+      else if (auto *cmp = dyn_cast<AtomicCmpXchgInst>(&i))
+        dest = cmp->getPointerOperand();
+      // Refuse unclassified memory writers (for example va_arg), rather
+      // than assuming the instruction set contains only the cases above.
+      if (i.mayWriteToMemory() && !dest && !isa<CallBase>(i))
+        return false;
+      if (dest && !visited.contains(dest)) {
+        SmallPtrSet<Value *, 16> aliases;
+        if (mayWriteObject(dest, object, aliases))
+          return false;
+      }
+      auto *call = dyn_cast<CallBase>(&i);
+      Function *callee = call ? calledFunction(*call) : nullptr;
+      if (call && call->isInlineAsm())
+        return false; // assembly can hide a writer from the address-use graph
+      if (call && terminationExcludes(*call))
+        continue;
+      if (!call || (callee && !callee->isDeclaration()) || call->onlyReadsMemory() ||
+          call->onlyAccessesInaccessibleMemory())
+        continue;
+      StringRef name = callee ? callee->getName() : StringRef();
+      if (name.starts_with("__VERIFIER_nondet_") ||
+          is_contained<StringRef>({"__VERIFIER_assume", "__VERIFIER_assert", "__VERIFIER_error",
+                                   "abort", "exit", "_Exit", "__assert_fail", "reach_error"}, name))
+        continue;
+      // Calls through this same table execute the collected definitions,
+      // whose stores are also inspected by this loop.
+      auto *calledLoad = dyn_cast<LoadInst>(call->getCalledOperand()->stripPointerCasts());
+      if (!callee && calledLoad && functionStorage(calledLoad->getPointerOperand()) == object &&
+          all_of(targets, [](Function *f) { return !f->isDeclaration(); }))
+        continue;
+      for (Value *arg : call->args()) {
+        if (!arg->getType()->isPointerTy() || visited.contains(arg))
+          continue; // the address-use scan already checked visited arguments
+        SmallPtrSet<Value *, 16> aliases;
+        if (mayWriteObject(arg, object, aliases))
+          return false;
+      }
+      // External code can name a visible global without receiving its
+      // address. Argument-only effects cannot do so.
+      if (global && !global->hasLocalLinkage() && !call->onlyAccessesArgMemory())
+        return false;
+    }
+  uint64_t size = dl.getTypeAllocSize(type).getFixedValue();
+  uint64_t slot = dl.getTypeStoreSize(slotType).getFixedValue();
+  return initialized || (size && initializedSlots.size() == size / slot);
+}
+
 // Whether p holds only functions, collected into targets: it is one, a phi
 // or select of such values, or a parameter of a function other than the
 // entry that only direct calls of its own type run, at least one, each
 // passing such a value. As everywhere in Vereda, code outside the program
 // is taken not to call a function whose address the program never takes. A
-// null, loaded or otherwise unknown value gives false.
+// null or otherwise unknown value gives false. The termination-only object
+// query also follows loads, and allows null within their stored values.
 static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 4> &targets,
-                          SmallPtrSetImpl<Value *> &seen) {
+                          SmallPtrSetImpl<Value *> &seen, bool objects, bool allowNull) {
   p = p->stripPointerCasts();
   if (!seen.insert(p).second)
     return true;
   if (auto *f = dyn_cast<Function>(p))
     return targets.insert(f), true;
+  if (allowNull && isa<ConstantPointerNull>(p))
+    return true;
+  if (objects)
+    if (auto *load = dyn_cast<LoadInst>(p))
+      return functionObject(*load, entry, targets, seen);
   auto all = [&](auto &&values) {
-    return all_of(values, [&](Value *v) { return onlyFunctions(v, entry, targets, seen); });
+    return all_of(values, [&](Value *v) { return onlyFunctions(v, entry, targets, seen, objects, allowNull); });
   };
   if (auto *phi = dyn_cast<PHINode>(p))
     return all(phi->incoming_values());
@@ -1898,7 +2122,7 @@ static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 
     auto *c = dyn_cast<CallBase>(u);
     return c && c->getCalledOperand() == a->getParent() &&
            c->getFunctionType() == a->getParent()->getFunctionType() &&
-           onlyFunctions(c->getArgOperand(a->getArgNo()), entry, targets, seen);
+           onlyFunctions(c->getArgOperand(a->getArgNo()), entry, targets, seen, objects, allowNull);
   });
 }
 
@@ -1913,7 +2137,7 @@ static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 
 // tests: a pointer known to be one of a few functions walks only those.
 // A direct call to a defined function of another type is converted the same
 // way.
-static void lowerCalls(Module &m, bool checkTargets, StringRef entry) {
+static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termination = false) {
   const DataLayout &dl = m.getDataLayout();
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> calls;
@@ -1959,6 +2183,18 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry) {
           addressTaken.push_back(&f);
       collectedAddressTaken = true;
     }
+    // Certify targets for the termination prover without changing dispatch
+    // order, equality guards, memory effects, or the walker's fallback.
+    SmallSetVector<Function *, 4> closed;
+    SmallPtrSet<Value *, 8> closedSeen;
+    MDNode *certificate = nullptr;
+    if (termination && onlyFunctions(c->getCalledOperand(), entry, closed, closedSeen, true) &&
+        !closed.empty() && all_of(closed, [&](Function *f) { return compatible(*c, *f, dl); })) {
+      SmallVector<Metadata *, 4> values;
+      for (Function *f : closed)
+        values.push_back(ValueAsMetadata::get(f));
+      certificate = MDNode::get(m.getContext(), values);
+    }
     BasicBlock *head = c->getParent();
     BasicBlock *tail = head->splitBasicBlock(c, head->getName() + ".called");
     head->getTerminator()->eraseFromParent();
@@ -1969,6 +2205,8 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry) {
     auto branch = [&](Function &f, BasicBlock *from) {
       b.SetInsertPoint(from);
       auto [direct, r] = callAs(b, *c, f, dl);
+      if (certificate)
+        direct->setMetadata("vereda.closed.targets", certificate);
       if (direct->doesNotReturn()) {
         b.CreateUnreachable();
         return;
@@ -4147,6 +4385,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     diag.print(nullptr, os, /*ShowColors=*/false);
     return createStringError(inconvertibleErrorCode(), StringRef(msg).rtrim());
   }
+  for (Function &f : *module)
+    for (Instruction &i : instructions(f))
+      i.setMetadata("vereda.closed.targets", nullptr);
   if (hasMustProgress(*module))
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
@@ -4205,7 +4446,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   if (derefCheck)
     checkUnusedLoads(*module, true);
-  lowerCalls(*module, derefCheck, entry); // before InstCombine, which folds tests of constants
+  lowerCalls(*module, derefCheck, entry, recurrentStates); // before InstCombine, which folds tests of constants
   auto missingArguments = keepMissingArguments(*module);
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);

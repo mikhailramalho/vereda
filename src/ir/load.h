@@ -30,7 +30,8 @@ namespace vereda::ir {
 // With pointerRelationCheck, keeps a check that the pointers of each relational
 // comparison in C point into one object, before optimisation.
 // With multiProperty, keeps continuations after failed sanitizer checks.
-// With recurrentStates, audits the original entry for exact register-cycle proofs.
+// With recurrentStates, audits the entry for register-cycle proofs and records
+// closed object targets for termination; the walker keeps its original lowering.
 // With memtrack, a global pointer stays a global, which valid-memtrack counts
 // as keeping its object tracked at the end, where a local would not.
 llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::LLVMContext &ctx,
