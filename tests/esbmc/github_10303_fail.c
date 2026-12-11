@@ -27,6 +27,3 @@ int main()
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: FAILED .* line 19 +dereference failure: invalidated dynamic object$
 // EXPECT: FAILED .* line 20 +dereference failure: invalidated dynamic object$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
