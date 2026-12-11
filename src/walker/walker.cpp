@@ -3010,6 +3010,7 @@ private:
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
     SmallPtrSet<const Value *, 16> phiObjects;
     bool symbolicPointerObject = false;
+    bool symbolicRootsAreArguments = true;
     for (PHINode &phi : header->phis()) {
       if (!containsPointer(phi.getType()))
         continue;
@@ -3068,9 +3069,14 @@ private:
         SmallVector<const Value *, 4> underlying;
         getUnderlyingObjects(o, underlying, nullptr, 0);
         symbolicPointerObject |= underlying.empty();
+        symbolicRootsAreArguments &= !underlying.empty();
         for (const Value *root : underlying) {
           phiObjects.insert(root);
           symbolicPointerObject |= !isa<GlobalVariable, AllocaInst>(root);
+          if (!isa<GlobalVariable, AllocaInst>(root)) {
+            auto *arg = dyn_cast<Argument>(root);
+            symbolicRootsAreArguments &= arg && arg->getParent() == header->getParent();
+          }
         }
       }
     }
@@ -3091,9 +3097,19 @@ private:
             if (auto *life = dyn_cast<LifetimeIntrinsic>(c)) {
               SmallVector<const Value *, 4> objects;
               getUnderlyingObjects(life->getArgOperand(0), objects);
-              if (symbolicPointerObject || c->getFunction() != header->getParent() || objects.empty() ||
+              if (c->getFunction() != header->getParent() || objects.empty() ||
                   llvm::any_of(objects, [&](const Value *o) {
-                    return !isa<GlobalVariable, AllocaInst>(o) || phiObjects.contains(o);
+                    if (!isa<GlobalVariable, AllocaInst>(o) || phiObjects.contains(o))
+                      return true;
+                    if (!symbolicPointerObject)
+                      return false;
+                    // Arguments predate this frame and cannot name its allocas.
+                    // Other symbolic roots require the local to remain private.
+                    auto *a = dyn_cast<AllocaInst>(o);
+                    return !a || a->getFunction() != header->getParent() ||
+                           (!symbolicRootsAreArguments &&
+                            capturesAnything(PointerMayBeCaptured(
+                                a, CaptureComponents::All, capturesAnything).WithRet));
                   }))
                 throw Unsupported("a loop transition with a pointer phi and lifetime effects");
             }
