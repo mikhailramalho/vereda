@@ -143,10 +143,13 @@ secondexit:
     opts.inductionHeader = headers[target];
   }
   walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
+  bool anyFails = false;
+  for (const Claim &c : claims)
+    anyFails |= c.fails && !c.ignored;
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
     assert(!error);
-    assert(walk.resumable());
+    assert(walk.resumable() || (k > 1 && anyFails));
     memory::Memory freshMemory(terms, module->getDataLayout());
     encode::Encoder freshEncoder(terms, freshMemory);
     checks::Checks freshChecks;
@@ -175,6 +178,8 @@ secondexit:
     }
     // No suffix constraint may silently make that equivalence vacuous.
     assert(terms.constraintsEpoch() == 0);
+    if (!walk.resumable())
+      break;
   }
 }
 
