@@ -559,6 +559,8 @@ static long double fp_scale_l(int e) {
 // The integer and scale must both be exact in the destination format. One
 // multiplication/division then rounds once, including for strtof. Outside
 // this range a wrong rounding would be a wrong answer; nondeterminism is not.
+// Linked model arithmetic rounds to nearest. Directed modes use the bounded
+// fallback, which permits signed results and finite overflow endpoints.
 // Powers 10^10, 10^22 and 10^27 fit binary significands of 24, 53 and
 // 64 bits exactly. Hexadecimal scaling includes subnormal powers of two.
 // SUB10 is the least integer k with 10^k >= the smallest subnormal:
@@ -575,7 +577,7 @@ TYPE NAME(const char *s, char **end) { \
      an extremely long fraction has clipped the exponent counter. */ \
   else if (!r.n) v = 0; \
   else { \
-    int exact = !r.over; \
+    int exact = !r.over && fegetround() == FE_TONEAREST; \
     /* n is exact iff its odd part has at most MANT bits: equivalently, \
        n / 2^MANT is smaller than its lowest set bit. */ \
     if (MANT < 64 && (r.n >> (MANT % 64)) >= (r.n & -r.n)) exact = 0; \
