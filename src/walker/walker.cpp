@@ -4228,15 +4228,74 @@ private:
   // assume, or false when the callee does not return.
   Term call(Frame &frame, CallBase &c, Term guard, memory::State &st) {
     shadows.erase(&c);
-    // Inline asm that ir did not turn into IR. As GCC's contract for asm
-    // has it, it writes its outputs and no other memory, unless it clobbers
-    // "memory". Its register outputs get nondet values; one that may write
-    // memory is refused when reached, as nothing yet gives memory nondet
-    // contents.
-    if (c.isInlineAsm()) {
-      if (!ir::registerOnlyAsm(c))
-        throw Unsupported("inline asm that may write memory at " +
-                          ir::location(c).display());
+    // Inline asm that ir did not turn into IR, and did not mark as one that
+    // may call or jump into the program. As GCC's contract for asm has it,
+    // it writes its outputs and no other memory, unless it clobbers
+    // "memory". Its register outputs get nondet values. The object an
+    // indirect output points into becomes unknown, as one a bodyless call
+    // is given a pointer to. With a "memory" clobber the asm is such a call
+    // given its pointer operands: the objects they point into become
+    // unknown, and so do the globals the program declares without defining,
+    // memory outside the program and what pointers stored in any of them
+    // reach; and each global its text names, which a call cannot do. An asm
+    // has no other way to an object of the program but an address it is
+    // given as an integer, and is refused when it is: making every global
+    // unknown made the kernel's port and hypervisor calls, which have the
+    // clobber and no pointer, reach errors no run reaches. Under memory-safety
+    // checking such an asm stays refused: making an object unknown does not
+    // check that the write, whose address and size the asm's text alone
+    // gives, is inside a live object.
+    if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
+      SmallVector<Term, 8> written;
+      bool other = false;
+      unsigned arg = 0;
+      // An asm goto may leave by a label (ir::registerOnlyAsm).
+      if (!isa<CallInst>(c))
+        throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
+      for (const InlineAsm::ConstraintInfo &ci : ia->ParseConstraints()) {
+        if (ci.Type == InlineAsm::isLabel)
+          throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
+        if (ci.Type == InlineAsm::isClobber) {
+          other |= ci.Codes[0] == "{memory}";
+          continue;
+        }
+        if (ci.Type == InlineAsm::isOutput && ci.isIndirect)
+          written.push_back(enc.value(c.getArgOperand(arg)));
+        if (ci.isIndirect || ci.Type == InlineAsm::isInput)
+          ++arg;
+      }
+      if (other || !written.empty()) {
+        if (accessChecked())
+          throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
+        if (other) {
+          written.clear();
+          // An integer as wide as a pointer may be the address of any object
+          // whose address the program took, and nothing here says which
+          // (#1444). A constant one is an address outside the program.
+          unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
+          for (Value *a : c.args()) {
+            if (a->getType()->isPointerTy())
+              written.push_back(enc.value(a));
+            else if (a->getType()->isIntegerTy() && !isa<ConstantInt>(a) &&
+                     a->getType()->getIntegerBitWidth() >= width)
+              throw Unsupported("inline asm that may write memory at " +
+                                ir::location(c).display());
+          }
+          SmallVector<StringRef, 8> names;
+          ir::asmNames(ia->getAsmString(), names);
+          for (StringRef name : names)
+            if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(*c.getModule(), name));
+                g && !g->isConstant())
+              written.push_back(enc.value(g));
+          for (GlobalVariable *g : externs)
+            written.push_back(enc.value(g));
+          written.push_back(mem.outside());
+          localeUnknown = true;
+        }
+        mem.havocCall(st, written, {}, other);
+        if (other && errnoObject)
+          mem.havoc(st, enc.value(errnoObject));
+      }
       if (!c.getType()->isVoidTy())
         enc.bind(&c, enc.fresh(c.getType(), "asm@" + ir::location(c).str()));
       return guard;
