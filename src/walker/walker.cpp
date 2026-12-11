@@ -9,6 +9,7 @@
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
@@ -44,7 +45,12 @@ namespace {
 
 // Per-function CFG facts, computed once.
 struct FunctionInfo {
-  explicit FunctionInfo(Function &f) : dt(f), li(dt) {
+  explicit FunctionInfo(Function &f)
+      : ownedDT(f), ownedLI(ownedDT), dt(ownedDT), li(ownedLI) { build(f); }
+  FunctionInfo(Function &f, DominatorTree &dt, LoopInfo &li, analysis::Loops &loops)
+      : dt(dt), li(li), loops(&loops) { build(f); }
+
+  void build(Function &f) {
     SmallVector<BasicBlock *, 16> rpo;
     for (BasicBlock *bb : ReversePostOrderTraversal<Function *>(&f))
       rpo.push_back(bb);
@@ -68,6 +74,10 @@ struct FunctionInfo {
       if (in && in->getHeader() == bb)
         add(in->getParentLoop(), bb);
     }
+    // Preserve the original function order when collecting dominating guards.
+    for (BasicBlock &bb : f)
+      if (!li.getLoopFor(&bb) && isa<CondBrInst>(bb.getTerminator()))
+        entryBranches.push_back(&bb);
     // ESBMC numbers a function's loops in the order of their back edges: an
     // inner loop before the loop around it, siblings in program order.
     // A loop inlined from a callee is numbered among the callee's.
@@ -79,9 +89,13 @@ struct FunctionInfo {
     }
   }
 
-  DominatorTree dt;
-  LoopInfo li;
-  std::unique_ptr<analysis::Loops> loops;
+  DominatorTree ownedDT;
+  LoopInfo ownedLI;
+  DominatorTree &dt;
+  LoopInfo &li;
+  std::unique_ptr<analysis::Loops> ownedLoops;
+  analysis::Loops *loops = nullptr;
+  SmallVector<BasicBlock *, 8> entryBranches;
   DenseMap<const Loop *, SmallVector<BasicBlock *, 8>> regionBlocks;
   // Where each block sits in its region's list, for region() to resume
   // after it without scanning the list.
@@ -362,6 +376,11 @@ public:
     transitions = &out;
   }
 
+  void useProofAnalysis(Function &f, FunctionInfo &fi) {
+    proofFunction = &f;
+    proofInfo = &fi;
+  }
+
   void scalarIteration(const BasicBlock &header, std::vector<Transition> &out,
                        bool entryGuards) {
     Function &f = *const_cast<Function *>(header.getParent());
@@ -371,12 +390,9 @@ public:
       throw Unsupported("a scalar transition requires a loop without inner loops");
     // No prefix is executed. Values that an outer iteration may change must
     // be arbitrary here, even when the first entry supplied a constant.
-    for (Argument &arg : f.args())
-      if (arg.getType()->isIntegerTy())
-        enc.bind(&arg, enc.fresh(arg.getType(), "input"));
-    for (Instruction &inst : instructions(f))
-      if (!l->contains(&inst) && inst.getType()->isIntegerTy())
-        enc.bind(&inst, enc.fresh(inst.getType(), "input"));
+    encode::Encoder::OutsideInputs inputs(*l);
+    auto *previousInputs = std::exchange(enc.outsideInputs, &inputs);
+    auto restoreInputs = scope_exit([&] { enc.outsideInputs = previousInputs; });
     // Preserve only total SSA identities outside the loop, never path facts.
     // Phis, loads and calls remain fresh roots; in particular an outer phi
     // is not replaced by its first incoming value on an inner-loop re-entry.
@@ -408,7 +424,8 @@ public:
           expand(expand, operand);
     Term guard = t.boolean(true);
     if (entryGuards)
-      for (BasicBlock &block : f) {
+      for (BasicBlock *blockPtr : fi.entryBranches) {
+        BasicBlock &block = *blockPtr;
         // An acyclic branch is evaluated once per activation. Its genuine
         // dominating edge constrains every entry, not just the first visit.
         if (fi.li.getLoopFor(&block))
@@ -774,15 +791,46 @@ private:
   }
 
   bool exposed(const Value *v) {
+    // The library can obtain errno through its own accessor, even when the
+    // program never calls __errno_location or otherwise exposes its address.
+    if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
+      return true;
     struct Tracker : CaptureTracker {
       bool exposed = false;
+      SmallVector<const Value *, 8> work;
+      SmallPtrSet<const Value *, 16> seen;
       void tooManyUses() override { exposed = true; }
       Action captured(const Use *u, UseCaptureInfo ci) override {
         auto *ce = dyn_cast<ConstantExpr>(u->getUser());
         if (ce && (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
                    ce->getOpcode() == Instruction::AddrSpaceCast)) {
-          PointerMayBeCaptured(ce, this, MaxCaptureUses);
-          return exposed ? Stop : ContinueIgnoringReturn;
+          work.push_back(ce);
+          return ContinueIgnoringReturn;
+        }
+        if (integerDifference(u->getUser()))
+          return ContinueIgnoringReturn;
+        if (auto *call = dyn_cast<CallBase>(u->getUser());
+            call && call->isArgOperand(u)) {
+          const Function *f = ir::calledFunction(*call);
+          unsigned i = call->getArgOperandNo(u);
+          if (f && !f->isDeclaration() && i < f->arg_size() &&
+              !call->paramHasAttr(i, Attribute::ByVal) &&
+              !call->paramHasAttr(i, Attribute::InAlloca)) {
+            work.push_back(f->getArg(i));
+            return ContinueIgnoringReturn;
+          }
+        }
+        if (auto *ret = dyn_cast<ReturnInst>(u->getUser())) {
+          const Function *f = ret->getFunction();
+          for (const Use &use : f->uses()) {
+            auto *call = dyn_cast<CallBase>(use.getUser());
+            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
+              exposed = true;
+              return Stop;
+            }
+            work.push_back(call);
+          }
+          return ContinueIgnoringReturn;
         }
         exposed = !isa<Instruction>(u->getUser()) || !capturesAddressIsNullOnly(ci.UseCC);
         return exposed ? Stop : Continue;
@@ -791,7 +839,12 @@ private:
     auto [it, inserted] = exposes.try_emplace(v, true);
     if (inserted) {
       Tracker tracker;
-      PointerMayBeCaptured(v, &tracker, MaxCaptureUses);
+      tracker.work.push_back(v);
+      while (!tracker.work.empty() && !tracker.exposed) {
+        const Value *p = tracker.work.pop_back_val();
+        if (tracker.seen.insert(p).second)
+          PointerMayBeCaptured(p, &tracker, MaxCaptureUses);
+      }
       it->second = tracker.exposed;
     }
     return it->second;
@@ -941,9 +994,138 @@ private:
     return isCopy || name.starts_with("llvm.memset") || name == "memset";
   }
 
+  // A same-object difference may be observed as an integer, but must never
+  // reconstruct an address. Follow SSA integer computations; memory and
+  // unknown calls are excluded because they could hide a later inttoptr.
+  static bool integerOnly(const Value *root) {
+    SmallVector<const Value *, 8> work{root};
+    SmallPtrSet<const Value *, 16> seen;
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      for (const User *u : v->users()) {
+        if (isa<BranchInst, SwitchInst>(u))
+          continue;
+        if ((isa<BinaryOperator, PHINode, SelectInst, CastInst, ICmpInst>(u)) &&
+            u->getType()->isIntegerTy()) {
+          work.push_back(u);
+          continue;
+        }
+        if (auto *call = dyn_cast<CallBase>(u)) {
+          const Function *f = ir::calledFunction(*call);
+          if (f && (f->getName() == "__VERIFIER_assume" ||
+                    f->getName() == "__VERIFIER_assert"))
+            continue;
+          if (f && !f->isDeclaration()) {
+            bool passed = false;
+            for (const Use &use : call->operands())
+              if (use.get() == v && !call->isArgOperand(&use))
+                return false;
+            for (unsigned i = 0; i < call->arg_size(); ++i) {
+              if (call->getArgOperand(i) != v)
+                continue;
+              if (i >= f->arg_size())
+                return false;
+              passed = true;
+              work.push_back(f->getArg(i));
+            }
+            if (passed)
+              continue;
+          }
+        }
+        if (auto *ret = dyn_cast<ReturnInst>(u)) {
+          const Function *f = ret->getFunction();
+          for (const Use &use : f->uses()) {
+            auto *call = dyn_cast<CallBase>(use.getUser());
+            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f)
+              return false;
+            work.push_back(call);
+          }
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Resolve one object through pointer joins and defined pointer returns. A
+  // callee's formal is mapped at this call site; different formals are never
+  // assumed to alias. Recursive returns and returned local objects fail closed.
+  static const Value *differenceObject(const Value *v,
+                                      SmallPtrSetImpl<const Function *> &active) {
+    SmallVector<const Value *, 4> roots;
+    getUnderlyingObjects(v, roots, nullptr, 0);
+    const Value *object = nullptr;
+    for (const Value *root : roots) {
+      if (auto *call = dyn_cast<CallBase>(root)) {
+        const Function *f = ir::calledFunction(*call);
+        if (!f || f->isDeclaration() || !active.insert(f).second)
+          return nullptr;
+        const Value *returned = nullptr;
+        bool valid = true;
+        for (const BasicBlock &bb : *f) {
+          auto *ret = dyn_cast<ReturnInst>(bb.getTerminator());
+          if (!ret)
+            continue;
+          const Value *base = differenceObject(ret->getReturnValue(), active);
+          if (!base || (returned && returned != base)) {
+            valid = false;
+            break;
+          }
+          returned = base;
+        }
+        if (!valid || !returned)
+          return nullptr;
+        if (auto *arg = dyn_cast<Argument>(returned)) {
+          if (arg->getParent() != f || arg->getArgNo() >= call->arg_size() ||
+              call->paramHasAttr(arg->getArgNo(), Attribute::ByVal) ||
+              call->paramHasAttr(arg->getArgNo(), Attribute::InAlloca))
+            return nullptr;
+          root = differenceObject(call->getArgOperand(arg->getArgNo()), active);
+        } else if (isa<GlobalValue>(returned)) {
+          root = returned;
+        } else {
+          return nullptr;
+        }
+        active.erase(f);
+      }
+      if (!root || (object && object != root))
+        return nullptr;
+      object = root;
+    }
+    return object;
+  }
+
+  static bool integerDifference(const User *u) {
+    auto *cast = dyn_cast<PtrToIntInst>(u);
+    if (!cast)
+      return false;
+    for (const User *use : cast->users()) {
+      auto *sub = dyn_cast<BinaryOperator>(use);
+      if (!sub || sub->getOpcode() != Instruction::Sub ||
+          !isa<PtrToIntInst>(sub->getOperand(0)) ||
+          !isa<PtrToIntInst>(sub->getOperand(1)) ||
+          !integerOnly(sub))
+        return false;
+      SmallPtrSet<const Function *, 8> active;
+      const Value *left = differenceObject(
+          llvm::cast<PtrToIntInst>(sub->getOperand(0))->getPointerOperand(), active);
+      const Value *right = differenceObject(
+          llvm::cast<PtrToIntInst>(sub->getOperand(1))->getPointerOperand(), active);
+      // An integer difference between objects reveals their relative addresses,
+      // even when only an assume or branch observes it. Either address can then
+      // be rebuilt from the other and an independently constrained integer.
+      if (!left || left != right)
+        return false;
+    }
+    return true;
+  }
+
   // Whether v, an alloca or global, can never hold a pointer with provenance:
-  // its address is not exposed and does not escape, any global initialiser has
-  // no pointer type, and every write reachable through getelementptrs from it
+  // every alias is followed through defined calls and their returns, any
+  // global initialiser has no pointer type, and every reachable write
   // stores a non-pointer value, is a memset, or copies from another such object.
   // Phis and selects are followed like getelementptrs: a pointer derived from
   // v may reach v's bytes only through them, and their other operands, which
@@ -977,7 +1159,10 @@ private:
           ok = false;
           break;
         }
-      if (exposed(v) || provenanceCaptured(v)) {
+      // Keep integer-to-pointer conversions and unexplained pointer loads
+      // from reaching the object outside this alias walk. The exposure test
+      // shares the callee and integer-difference rules with the write test.
+      if (exposed(v)) {
         noPointers[v] = false;
         ok = false;
         break;
@@ -987,7 +1172,7 @@ private:
       while (!work.empty() && ok) {
         const Value *p = work.pop_back_val();
         for (const User *u : p->users()) {
-          if (isa<ICmpInst>(u) || isa<LoadInst>(u))
+          if (isa<ICmpInst>(u) || isa<LoadInst>(u) || integerDifference(u))
             continue;
           if (isa<GEPOperator, PHINode, SelectInst>(u)) {
             if (seen.insert(u).second)
@@ -1020,6 +1205,45 @@ private:
                 continue;
               }
             }
+            const Function *callee = ir::calledFunction(*c);
+            if (callee && !callee->isDeclaration()) {
+              bool passed = false, supported = true;
+              for (const Use &use : c->operands())
+                if (use.get() == p && !c->isArgOperand(&use))
+                  supported = false;
+              for (unsigned i = 0; i < c->arg_size(); ++i) {
+                if (c->getArgOperand(i) != p)
+                  continue;
+                passed = true;
+                if (i >= callee->arg_size() || c->paramHasAttr(i, Attribute::ByVal) ||
+                    c->paramHasAttr(i, Attribute::InAlloca)) {
+                  supported = false;
+                  break;
+                }
+                const Argument *arg = callee->getArg(i);
+                if (seen.insert(arg).second)
+                  work.push_back(arg);
+              }
+              if (passed && supported)
+                continue;
+            }
+          }
+          if (auto *ret = dyn_cast<ReturnInst>(u)) {
+            // A returned alias may be used by any caller. Checking all of
+            // them is conservative, including recursive call graphs.
+            const Function *f = ret->getFunction();
+            bool direct = true;
+            for (const Use &use : f->uses()) {
+              auto *call = dyn_cast<CallBase>(use.getUser());
+              if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
+                direct = false;
+                break;
+              }
+              if (seen.insert(call).second)
+                work.push_back(call);
+            }
+            if (direct)
+              continue;
           }
           noPointers[v] = false;
           ok = false;
@@ -1281,6 +1505,8 @@ private:
   }
 
   FunctionInfo &info(Function &f) {
+    if (proofInfo && proofFunction == &f)
+      return *proofInfo;
     std::unique_ptr<FunctionInfo> &fi = infos[&f];
     if (!fi)
       fi = std::make_unique<FunctionInfo>(f);
@@ -1288,12 +1514,14 @@ private:
   }
 
   analysis::Loops &loopsFor(FunctionInfo &fi, Function &f) {
-    if (!fi.loops)
-      fi.loops = std::make_unique<analysis::Loops>(
+    if (!fi.loops) {
+      fi.ownedLoops = std::make_unique<analysis::Loops>(
           f, fi.dt, fi.li, tlii,
           analysis::Counted{opts.assertions && counts(false), counts(true),
                             opts.property == Property::UnreachCall, counts(false)},
           threads);
+      fi.loops = fi.ownedLoops.get();
+    }
     return *fi.loops;
   }
 
@@ -6750,6 +6978,8 @@ private:
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
   bool trackExitRoots = false;
+  Function *proofFunction = nullptr;
+  FunctionInfo *proofInfo = nullptr;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
   DenseMap<const Value *, unsigned> owns;       // ownsArrays, per alloca and global
   DenseMap<const AllocaInst *, bool> mortals;   // mortal, per alloca
@@ -6827,6 +7057,19 @@ private:
 
 } // namespace
 
+class TransitionAnalysis {
+public:
+  Function &function;
+  FunctionInfo info;
+  TransitionAnalysis(Function &f, DominatorTree &dt, LoopInfo &li, analysis::Loops &loops)
+      : function(f), info(f, dt, li, loops) {}
+};
+
+std::shared_ptr<TransitionAnalysis> transitionAnalysis(
+    Function &f, DominatorTree &dt, LoopInfo &li, analysis::Loops &loops) {
+  return std::make_shared<TransitionAnalysis>(f, dt, li, loops);
+}
+
 struct Incremental::Impl {
   Function &entry;
   Walk walk;
@@ -6898,9 +7141,12 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
 
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
-    Trace &trace, std::vector<Transition> &out, bool entryGuards) {
+    Trace &trace, std::vector<Transition> &out, bool entryGuards,
+    TransitionAnalysis *analysis) {
   try {
     Walk w(*header.getModule(), opts, enc, mem, checks, trace);
+    if (analysis)
+      w.useProofAnalysis(analysis->function, analysis->info);
     w.scalarIteration(header, out, entryGuards);
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
@@ -6910,9 +7156,11 @@ Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
 
 Error transitions(Function &entry, const BasicBlock &header, const Options &opts,
                   encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks, Trace &trace,
-                  std::vector<Transition> &out) {
+                  std::vector<Transition> &out, TransitionAnalysis *analysis) {
   try {
     Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
+    if (analysis)
+      w.useProofAnalysis(analysis->function, analysis->info);
     w.iterate(header, out);
     w.entry(entry);
     w.finishLeaks();
