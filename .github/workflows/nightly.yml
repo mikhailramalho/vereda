@@ -1,14 +1,24 @@
-# Starts a full BenchExec run on main, every SV-COMP C category, when
-# main's head has no BenchExec run yet, as a baseline to compare pull
-# requests against (benchexec.yml's compare input). Started by hand:
+# Starts a full BenchExec run on main, every SV-COMP C category, for each
+# strategy (benchexec.yml's strategy input) main's head has no run of yet, as
+# a baseline to compare pull requests against (benchexec.yml's compare
+# input). Only k-induction by default; with the incremental box ticked an
+# incremental run of the same commit starts too, and the two side by side
+# show what the inductive step answers and what it costs.
+# Started by hand:
 # GitHub ran the schedule it had up to 17 hours late.
-# The run compares itself with the last finished run on main that has
-# results, listing the tasks gained and lost since. A GITHUB_TOKEN may start
+# Each run compares itself with the last finished run on main of its
+# strategy that has results, listing the tasks gained and lost since; runs
+# from before the strategy input count as k-induction. A GITHUB_TOKEN may start
 # a workflow_dispatch run, unlike other events.
 name: Nightly BenchExec
 
 on:
   workflow_dispatch:
+    inputs:
+      incremental:
+        description: Also start an incremental BMC run (no k-induction) of the same commit, to see what the inductive step answers and costs
+        type: boolean
+        default: false
 
 permissions:
   actions: write
@@ -21,24 +31,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SETS: all
+          STRATEGIES: k-induction${{ inputs.incremental && ' incremental' || '' }}
         run: |
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
-          runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow benchexec.yml --branch main \
-                   --event workflow_dispatch -L 50 --json databaseId,headSha,status,conclusion)
-          if jq -e --arg h "$head" 'any(.[]; .headSha == $h and .conclusion != "cancelled")' <<< "$runs" > /dev/null; then
-            echo "main $head already has a BenchExec run"
-            exit 0
-          fi
-          # A run that fails on a wrong verdict still has its results; one
-          # that failed earlier has none to compare with.
-          last=
-          for id in $(jq -r '.[] | select(.status == "completed" and (.conclusion == "success" or .conclusion == "failure")) | .databaseId' <<< "$runs"); do
-            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" \
-                 -q '.artifacts[] | select(.name == "results" and (.expired | not)) | .id' | grep -q .; then
-              last=$id
-              break
+          all=$(gh run list -R "$GITHUB_REPOSITORY" --workflow benchexec.yml --branch main \
+                  --event workflow_dispatch -L 100 --json databaseId,headSha,status,conclusion,displayTitle)
+          for strategy in $STRATEGIES; do
+            # Runs from before the strategy input are titled "BenchExec".
+            runs=$(jq --arg s "$strategy" '[.[] | select(.displayTitle == "BenchExec (\($s))"
+                      or ($s == "k-induction" and .displayTitle == "BenchExec"))]' <<< "$all")
+            if jq -e --arg h "$head" 'any(.[]; .headSha == $h and .conclusion != "cancelled")' <<< "$runs" > /dev/null; then
+              echo "main $head already has a $strategy BenchExec run"
+              continue
             fi
+            # A run that fails on a wrong verdict still has its results; one
+            # that failed earlier has none to compare with.
+            last=
+            for id in $(jq -r '.[] | select(.status == "completed" and (.conclusion == "success" or .conclusion == "failure")) | .databaseId' <<< "$runs"); do
+              if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" \
+                   -q '.artifacts[] | select(.name == "results" and (.expired | not)) | .id' | grep -q .; then
+                last=$id
+                break
+              fi
+            done
+            gh workflow run benchexec.yml -R "$GITHUB_REPOSITORY" --ref main \
+              -f sets="$SETS" -f timeout=60 -f strategy="$strategy" ${last:+-f compare=$last}
+            echo "started $strategy BenchExec on main $head${last:+, compared with run $last}"
           done
-          gh workflow run benchexec.yml -R "$GITHUB_REPOSITORY" --ref main \
-            -f sets="$SETS" -f timeout=60 ${last:+-f compare=$last}
-          echo "started BenchExec on main $head${last:+, compared with run $last}"
