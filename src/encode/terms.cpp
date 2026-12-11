@@ -2438,7 +2438,8 @@ static uint64_t toUnsigned(int64_t v, unsigned w) { return uint64_t(v) & umax(w)
 // the unsigned and the signed order agree.
 static bool oneSide(uint64_t lo, uint64_t hi, unsigned w) { return lo >> (w - 1) == hi >> (w - 1); }
 
-std::optional<Terms::Range> Terms::rangeOf(const Ref &e, Known known) {
+std::optional<Terms::Range>
+Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
@@ -2451,7 +2452,7 @@ std::optional<Terms::Range> Terms::rangeOf(const Ref &e, Known known) {
     r = Range{0, b->second.second - 1, 1};
   else if (node(e))
     r = shapes(e, known);
-  std::optional<Bounds> f = known ? known(e) : std::nullopt;
+  std::optional<Bounds> f = fact ? *fact : known ? known(e) : std::nullopt;
   if (!f)
     return r;
   // Narrowed to [ulo, uhi], keeping its stride; empty only on a path that
@@ -2641,7 +2642,8 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
   return std::make_pair(int64_t(lo), int64_t(hi));
 }
 
-std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known known) {
+std::optional<std::pair<int64_t, int64_t>>
+Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
@@ -2688,9 +2690,11 @@ std::optional<std::pair<int64_t, int64_t>> Terms::srange(const Ref &e, Known kno
     if (cut)
       if (auto all = srange(x, {}))
         meet(all->first, all->second);
-    if (std::optional<Range> r = rangeOf(x, known); r && oneSide(r->lo, r->hi, w))
+    // rangeOf and the signed meet use the same fact, even when it is absent.
+    std::optional<Bounds> f = x == e && fact ? *fact : known ? known(x) : std::nullopt;
+    if (std::optional<Range> r = rangeOf(x, known, &f); r && oneSide(r->lo, r->hi, w))
       meet(toSigned(r->lo, w), toSigned(r->hi, w));
-    if (std::optional<Bounds> f = known ? known(x) : std::nullopt)
+    if (f)
       meet(f->slo, f->shi);
     if (ext)
       if (auto a = cache.lookup(n->a.id()))
@@ -2951,12 +2955,23 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
   auto now = [&](const Ref &e) {
     unsigned w = e.width();
     Bounds b{0, umax(w), smin(w), smax(w)};
-    clearScratch(); // set may have moved a bound since the last query
-    if (std::optional<Range> r = rangeOf(e, known))
-      b.ulo = r->lo, b.uhi = r->hi;
-    if (auto s = srange(e, known))
-      b.slo = s->first, b.shi = s->second;
-    if (std::optional<Bounds> f = known ? known(e) : std::nullopt)
+    std::optional<Bounds> f = known ? known(e) : std::nullopt;
+    if (const APInt *c = constant(e)) {
+      // Match rangeOf's point and srange's signed intersection without
+      // touching scratch. Other srange callers retain constant entries:
+      // those can affect the node budget of a later walk in their query.
+      b.ulo = b.uhi = c->getZExtValue();
+      int64_t v = c->getSExtValue();
+      if (!f || (f->slo <= v && v <= f->shi))
+        b.slo = b.shi = v;
+    } else {
+      clearScratch(); // set may have moved a bound since the last query
+      if (std::optional<Range> r = rangeOf(e, known, &f))
+        b.ulo = r->lo, b.uhi = r->hi;
+      if (auto s = srange(e, known, &f))
+        b.slo = s->first, b.shi = s->second;
+    }
+    if (f)
       b.excluded = f->excluded;
     return b;
   };
