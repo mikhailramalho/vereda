@@ -44,7 +44,7 @@ struct Prover {
   Termination result{};
   bool countLoops = true;
   MDNode *verifierOrigin = nullptr;
-  function_ref<bool(Loop &)> proveLoop = {};
+  function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &)> proveLoop = {};
 
   void visit(Function &entry);
   static void boundInclusive(Loop &l, const DominatorTree &dt);
@@ -1041,7 +1041,7 @@ void Prover::visit(Function &entry) {
       for (Loop *l : li.getLoopsInPreorder())
         if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)) &&
             !walksObject(*l, loops.scev(), dt) &&
-            !(proveLoop && proveLoop(*l)))
+            !(proveLoop && proveLoop(*l, dt, li, loops)))
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
     }
@@ -1054,7 +1054,7 @@ void Prover::visit(Function &entry) {
   }
 }
 
-Termination termination(Function &entry, function_ref<bool(Loop &)> proveLoop) {
+Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &)> proveLoop) {
   Module &m = *entry.getParent();
   Prover p{TargetLibraryInfoImpl(m.getTargetTriple()), addressTaken(m)};
   // ir keeps them all, used or not.

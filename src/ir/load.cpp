@@ -4630,6 +4630,16 @@ static void eliminateTailRecursion(Module &m) {
   }
 }
 
+// Whether printf format f has a %p or %n conversion, or one cut short.
+static bool pointsOrCounts(StringRef f) {
+  for (size_t i = f.find('%'); i != StringRef::npos; i = f.find('%', i + 1)) {
+    i = f.find_first_not_of("0123456789$-+ #'.*hljztLq", i + 1);
+    if (i == StringRef::npos || f[i] == 'p' || f[i] == 'n')
+      return true;
+  }
+  return false;
+}
+
 // Links the models a module calls without defining, after its passes, so
 // that calls the passes created (bcmp from memcmp) find theirs too. The
 // models went through the same passes when built; calls into them whose
@@ -5291,6 +5301,38 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     for (Argument &arg : af.args())
       if (arg.getType()->isPointerTy())
         arg.addAttr(noCap);
+  }
+  // A bodyless call only reads its string arguments, and keeps none but
+  // putenv's, which joins the environment, and openlog's, which glibc keeps
+  // as the tag. The same holds for the variadic pointers of printf, syslog,
+  // err and warn with a constant format where no %n writes and no %p prints
+  // an address. Without this, the call would write the string, and so, with
+  // the pointer kept, would every later bodyless call, so that a later read
+  // of the string may find no end.
+  Attribute noCap = Attribute::getWithCaptureInfo(module->getContext(), CaptureInfo::none());
+  for (Function &af : *module) {
+    if (!af.isDeclaration())
+      continue;
+    StringRef name = af.getName(), f;
+    unsigned params = af.getFunctionType()->getNumParams();
+    bool print = af.isVarArg() && params && printsFormat(name);
+    for (User *u : af.users()) {
+      auto *call = dyn_cast<CallBase>(u);
+      if (!call || calledFunction(*call) != &af)
+        continue;
+      for (unsigned i : stringOperands(*call)) {
+        call->addParamAttr(i, Attribute::ReadOnly);
+        if (name != "putenv" && name != "openlog")
+          call->addParamAttr(i, noCap);
+      }
+      if (print && params < call->arg_size() &&
+          getConstantStringInfo(call->getArgOperand(params - 1), f) && !pointsOrCounts(f))
+        for (unsigned i = params; i < call->arg_size(); ++i)
+          if (call->getArgOperand(i)->getType()->isPointerTy()) {
+            call->addParamAttr(i, Attribute::ReadOnly);
+            call->addParamAttr(i, noCap);
+          }
+    }
   }
   // Infer captures(none) on defined functions and linked models (e.g. strcmp)
   // so globals passed only to non-capturing calls are not marked exposed.
