@@ -41,7 +41,6 @@ native run was killed by timeout with no sanitizer diagnostics, consistent
 with nontermination (a timeout alone is not a proof). Its verifier result is
 UNKNOWN at bound four. The restored focused tests both pass. The requested
 suite shards each report zero failures out of 2053 tests: 98.78 seconds with two skipped, then 107.58 seconds
-with three skipped. Full build and test results are recorded in `/tmp/1446-REPORT.md`; the requested report directory is read-only
-in this sandbox.
+with three skipped.
 
 Follow-up issues: none; no new mechanism or unresolved implementation work.
