@@ -30,8 +30,9 @@
 // differ in many bytes, which one choice of arrays joins more cheaply than a
 // choice per byte.
 //
-// Backing writes to a known object give it arrays of its own. Unrelated
-// objects then do not inherit its stored arithmetic or lambda equations.
+// Backing writes to a known object not reached by an unresolved write give
+// it arrays of its own. Unrelated objects then do not inherit its stored
+// arithmetic or lambda equations.
 // Joins with an unpartitioned state use that state's shared arrays; writes
 // through symbolic object IDs update every candidate partition too.
 // A fill that covers a whole object of at least MinSeparate bytes (memset,
@@ -502,10 +503,17 @@ private:
   // The arrays' bytes at a pointer that is not a known byte.
   State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true,
                          bool projected = false);
-  // Give a known object its own arrays before changing its backing bytes.
-  // A missing partition starts from this state's shared arrays, or the
-  // initial offset-indexed arrays of an object registered by own().
+  // Give a known object not targeted by unresolved writes its own arrays.
+  // Otherwise return the shared arrays. Existing partitions are retained,
+  // including the offset-indexed arrays registered by own().
   State::Cell partition(State &st, uint64_t object);
+  // Record candidate destinations before flushing any bytes for a write.
+  // Existing partitions remain valid and still receive symbolic writes.
+  void noteWrite(encode::Term p);
+  // Monotone across paths and bounds: forgetting a candidate could create
+  // partitions again after an unresolved write. This affects storage only.
+  llvm::DenseSet<uint64_t> unresolvedWrites;
+  void updateArrays(State &st, uint64_t object, const State::Cell &arrays);
   // Stores c at at in the arrays that hold object's bytes in st.
   void storeArrays(State &st, uint64_t object, encode::Term at, const State::Cell &c);
   CellMap mergeSeparate(encode::Term c, const State &a, const State &b);

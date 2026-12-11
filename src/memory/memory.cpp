@@ -332,6 +332,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
     baseToObj.erase(objects[id].base.id());
     baseRows.erase(id);
     owned.erase(id);
+    unresolvedWrites.erase(id);
     shifts.erase(id);
     fieldStorage.erase(id);
     fieldOwners.erase(id);
@@ -1720,7 +1721,8 @@ void Memory::flushObject(State &st, uint64_t o) {
   if (!shift) {
     // One lookup and one address buffer per object, not per byte: whether
     // the object has its own arrays cannot change while its bytes go there.
-    State::Cell arrays = *st.separate.find({o, 0});
+    const State::Cell *own = st.separate.find({o, 0});
+    State::Cell arrays = own ? *own : State::Cell{st.data, st.prov};
     APInt base = APInt(ObjBits + ptrBits, o) << ptrBits, at = base;
     st.known.forObject(o, [&](Key k, const State::Cell &c) {
       at = base;
@@ -1728,7 +1730,7 @@ void Memory::flushObject(State &st, uint64_t o) {
       Term p = t.bv(at);
       arrays = storeOwn(o, arrays, p, c);
     });
-    st.separate.set({o, 0}, arrays);
+    updateArrays(st, o, arrays);
     return;
   }
   // An element moves whole, as one store; its bytes not known are the
@@ -2059,13 +2061,31 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
                           below.prov, misses);
     provBelow[after.prov.id()] = {after.prov, {{below.prov, std::nullopt, byOffset}}}; // the pointers it may hold
   }
-  st.separate.set({o, 0}, after);
+  updateArrays(st, o, after);
+}
+
+void Memory::noteWrite(Term p) {
+  if (!t.constant(object(p)))
+    for (uint64_t o : candidates(p))
+      unresolvedWrites.insert(o);
+}
+
+void Memory::updateArrays(State &st, uint64_t object, const State::Cell &arrays) {
+  if (st.separate.find({object, 0}))
+    st.separate.set({object, 0}, arrays);
+  else
+    st.data = arrays.data, st.prov = arrays.prov;
 }
 
 State::Cell Memory::partition(State &st, uint64_t object) {
   if (const State::Cell *own = st.separate.find({object, 0}))
     return *own;
   auto initial = owned.find(object);
+  // A symbolic write would duplicate its store chain in every new cell.
+  // Keep its possible destinations shared. A later symbolic write still
+  // dispatches to partitions created before it became a candidate.
+  if (initial == owned.end() && unresolvedWrites.count(object))
+    return {st.data, st.prov};
   State::Cell arrays = initial == owned.end() ? State::Cell{st.data, st.prov}
                                              : initial->second;
   // Mixing unrelated objects makes every later read inherit their stored
@@ -2077,7 +2097,7 @@ State::Cell Memory::partition(State &st, uint64_t object) {
 
 void Memory::storeArrays(State &st, uint64_t object, Term at, const State::Cell &c) {
   State::Cell arrays = partition(st, object);
-  st.separate.set({object, 0}, storeOwn(object, arrays, at, c));
+  updateArrays(st, object, storeOwn(object, arrays, at, c));
 }
 
 State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bool projected) {
@@ -2638,6 +2658,7 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
 
 void Memory::store(State &st, Term p, Term v, Type *ty) {
   p = nonNull(p);
+  noteWrite(p);
   // A vector of i1 is its bits, element i in bit i, stored as an integer of
   // its store size, as a bitcast to an integer has it.
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
@@ -3033,7 +3054,7 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
                           below.prov, misses);
     provBelow[after.prov.id()] = {after.prov, {{below.prov, std::nullopt, byOffset}}};
   }
-  st.separate.set({o, 0}, after);
+  updateArrays(st, o, after);
   return true;
 }
 
@@ -3422,6 +3443,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
 
 void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
                        bool constants) {
+  noteWrite(p);
   Term c, x, y;
   if (n && t.split(p, c, x, y)) {
     if (int pick = side(c); pick >= 0) {
@@ -3683,6 +3705,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
 }
 
 void Memory::set(State &st, Term p, Term byte, uint64_t n) {
+  noteWrite(p);
   if (trackInit)
     writeInitRange(st, p, n, t.boolean(true));
   if (fillObject(st, p, byte, n) || fillRange(st, p, byte, n))
@@ -3930,6 +3953,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
 }
 
 void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
+  noteWrite(dst);
   if (!n || dst == src)
     return;
   if (trackInit)
@@ -3984,6 +4008,7 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
 }
 
 void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t> bound) {
+  noteWrite(p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   State::Cell c{byte, t.bv(IntProvenance, ObjBits)};
@@ -3998,6 +4023,7 @@ void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t>
 }
 
 void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound) {
+  noteWrite(p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   Term bytes =
@@ -4018,6 +4044,7 @@ void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound) {
 }
 
 void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_t> bound) {
+  noteWrite(dst);
   if (dst == src)
     return;
   if (trackInit)
