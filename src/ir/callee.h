@@ -1,8 +1,10 @@
 // Stage ir: identifies direct callees independently of the call's function type.
 #pragma once
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Metadata.h>
 
 namespace vereda::ir {
 
@@ -10,6 +12,20 @@ namespace vereda::ir {
 // function types. Resolving their target does not validate their signature.
 inline llvm::Function *calledFunction(const llvm::CallBase &call) {
   return llvm::dyn_cast<llvm::Function>(call.getCalledOperand()->stripPointerCasts());
+}
+
+// A loader proof excludes this arm of an indirect dispatch. Only termination
+// uses this certificate; the ordinary walker retains every arm and fallback.
+inline bool terminationExcludes(const llvm::CallBase &call) {
+  llvm::MDNode *closed = call.getMetadata("vereda.closed.targets");
+  llvm::Function *callee = calledFunction(call);
+  if (!closed || !callee)
+    return false;
+  for (const llvm::MDOperand &operand : closed->operands())
+    if (auto *v = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(operand.get());
+        v && v->getValue() == callee)
+      return false;
+  return true;
 }
 
 // The ordinary walk models these calls by fresh register outputs and no
@@ -35,6 +51,37 @@ inline llvm::Value *calledArgument(const llvm::CallBase &call,
     return nullptr;
   llvm::Value *actual = call.getArgOperand(index);
   return actual->getType() == formal.getType() ? actual : nullptr;
+}
+
+// Whether an inline asm's text may define a symbol that another asm can call
+// by name: a named label, an assignment, or a directive other than the
+// section and data ones the kernel's idioms use. A numeric label (1:) has no
+// name to call.
+inline bool asmMayDefineSymbol(const llvm::InlineAsm &ia) {
+  llvm::SmallVector<llvm::StringRef, 8> statements;
+  llvm::SplitString(ia.getAsmString(), statements, "\n\r;");
+  for (llvm::StringRef statement : statements) {
+    if (statement.contains('='))
+      return true;
+    llvm::SmallVector<llvm::StringRef, 4> words;
+    llvm::SplitString(statement, words, " \t");
+    for (llvm::StringRef word : words) {
+      if (word.contains(':')) { // a label, which an instruction may follow
+        if (word.size() < 2 || !word.ends_with(":") ||
+            !llvm::all_of(word.drop_back(), llvm::isDigit))
+          return true;
+        continue;
+      }
+      if (word.starts_with(".") &&
+          !llvm::is_contained<llvm::StringRef>(
+              {".section", ".pushsection", ".popsection", ".previous", ".text", ".balign",
+               ".align", ".byte", ".word", ".long", ".quad", ".org"},
+              word))
+        return true;
+      break;
+    }
+  }
+  return false;
 }
 
 } // namespace vereda::ir

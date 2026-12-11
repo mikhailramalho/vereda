@@ -283,8 +283,10 @@ public:
     std::vector<encode::Term> initialised; // old bits, when tracking init
   };
   // A read-only plan for every object invariant roots may name under guard.
-  // The guard must exclude object 0, even a null base: varying GEP offsets
-  // from it could write nonzero addresses in the modeled outside memory.
+  // The guard or invariant entry facts must exclude object 0, even a null
+  // base: varying GEP offsets could write addresses in the outside memory.
+  // invariantCondition returns 1/0 for proved true/false, -1 if undecided;
+  // its proofs must hold at every header covered by the arbitrary pre-state.
   // Reject unexplained/integer-derived targets, constants, and provenance
   // other than integers or garbage. Traversals have no destination budget.
   // With init tracking, snapshot every byte before any havoc; unknown sizes
@@ -296,7 +298,8 @@ public:
   // byte initialised, including bytes no iteration need have written.
   // This changes no contents, provenance, initialisation, size or liveness.
   std::vector<LoopScalarObject> loopScalarObjects(
-      const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard);
+      const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard,
+      const std::function<int(const encode::Term &)> &invariantCondition = {});
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is

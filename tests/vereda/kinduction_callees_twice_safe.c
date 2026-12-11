@@ -1,9 +1,9 @@
 // RUN: -m32 --k-induction --max-k-step 2
 // RUN: -m64 --k-induction --max-k-step 2
-// EXPECT: Inductive step unavailable:.*entered once
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT-NOT: VERIFICATION SUCCESSFUL
-// Two call sites to the loop function cannot share one inductive step.
+// EXPECT: Proved by k-induction
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: VERIFICATION FAILED
+// Separate headers give both call sites their own inductive obligations.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
 static unsigned count(unsigned limit) {

@@ -136,6 +136,14 @@ still be built on LLVM 23. Rust source currently targets the 64-bit host;
 `-m32`, C sanitizer flags, C property files, `-I` and `-D` are rejected.
 Cargo projects and external Rust crates are not built by this driver.
 
+A Rust program's IR only declares the standard library functions rustc did
+not instantiate in it (`Vec`'s growth path, for one). `vereda.py` links their
+bodies in from the bitcode the sysroot's rlibs carry: every crate but `std`,
+`compiler_builtins`, `panic_unwind`, `test` and `proc_macro`, merged once per
+compiler into `rust-std-<hash>.bc` beside the binary. This needs `llvm-ar`,
+`llvm-objcopy` and `llvm-link` beside clang; without them, or without bitcode
+in the rlibs, it warns and such calls stay bodyless.
+
 The main verifier flags:
 
 | Flag | Meaning |
@@ -167,6 +175,7 @@ The main verifier flags:
 | `--ub-data-race-check` | Request data-race checking; currently errors because it is not implemented |
 | `--deadlock-check` | Request deadlock checking; currently errors because it is not implemented |
 | `--vla-size-check` | Report zero or negative VLA dimensions (undefined behaviour), and stack allocations above `PTRDIFF_MAX` (an implementation limit; their paths still end at the allocation). Default on under standard checks; `=false` disables both. |
+| `--unlimited-scanf-check` | Report a `%s` or `%[` of no width that `scanf` or `fscanf` reads, since some input overflows any object (default on; `=false` disables) |
 | `--solver bitwuzla\|z3\|cvc5` | SMT solver |
 | `--incremental-solver` | Keep one incremental solver across checks and bounds (with `bv-cnf-scope=permanent` on Bitwuzla) instead of a fresh one per solving phase |
 | `--fresh-solver` | Force a fresh Bitwuzla instance for the first solve and each solving phase of resumed incremental-BMC bounds |
