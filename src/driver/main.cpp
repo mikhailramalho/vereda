@@ -1018,14 +1018,18 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
     }
   };
+  auto selectViolation = [&](size_t solved, vereda::solver::Model &model) {
+    return vereda::witness::firstViolation(model, trace, checks, solved);
+  };
   bool solverUsed = false;
   if (renewBeforeSolve)
     terms.renew(/*force=*/freshSolver);
   vereda::solver::Verdict verdict =
       useIncremental
-          ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated)
+          ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
+                                   selectViolation)
           : vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
-                                                 onViolated, solverUsed);
+                                                 onViolated, solverUsed, selectViolation);
   if (!traced)
     solvingTime();
 
