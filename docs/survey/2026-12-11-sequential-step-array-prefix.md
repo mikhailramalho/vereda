@@ -62,9 +62,7 @@ retention shortcut, and no production fix is left in this worktree.
 The reduced regression is retained as KNOWNBUG, expecting a proof at bound 1
 on ILP32 and LP64. It currently returns UNKNOWN quickly at its explicit bound
 4, so the test harness skips it. Native clang with address and undefined
-sanitizers exits 0; ASAN_OPTIONS=detect_leaks=0 is necessary because this sandbox
-blocks LeakSanitizer's ptrace use. Address/undefined instrumentation remains
-active.
+sanitizers exits 0.
 
 On the recursified_loop-crafted and loop-crafted tasks (30 s) main gives 6
 correct SAFE, 2 correct UNSAFE and 10 timeouts; no change was kept.
