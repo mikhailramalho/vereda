@@ -92,7 +92,7 @@ messages) and pass natively. Cases 2, 6 and 7 of
 `printf_locale_counts_false.c` pinned the gaps closed here; they now
 assert the bound (`n < 3`, `n <= 11`), which fails natively in en_US.UTF-8.
 
-Follow-up issues: none filed (agent rule). Left open: a check that a `%ls`
+Follow-up issues: #1390 stays open for what is left: a check that a `%ls`
 argument ends in its object, which would allow the size bound for it; a
 string whose object size or offset is symbolic (`malloc(n)`), which needs
 a symbolic upper bound in the count interval; `%m` outside the C messages
