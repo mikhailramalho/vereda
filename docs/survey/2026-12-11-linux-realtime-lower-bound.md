@@ -63,13 +63,14 @@ The fixed-clock lower-bound checks use these local Linux references:
 | MONOTONIC_RAW | Raw elapsed hardware time; unsigned raw_sec in timekeeper_internal.h, without frequency correction. |
 | BOOTTIME | Monotonic elapsed time plus time suspended; namespace offsets have the same nonnegative-time restriction. |
 | PROCESS_CPUTIME_ID, THREAD_CPUTIME_ID | Nonsettable consumed CPU time; sched/cputime.h and sched.h use unsigned nanosecond accounting. |
-| TAI | Seconds remain unconstrained: headers show the realtime/TAI offset construction but do not establish all offset-update bounds. |
+| TAI | None: TAI may be negative (below). |
 
 The elapsed-time, CPU-time, and realtime bounds have direct support in the
-installed headers and manuals. The installed headers do not contain the
-NTP/leap-offset update bodies for TAI. Those administrative edge cases could
-not be independently audited against full kernel source with network access
-disabled, so no seconds lower bound is applied to TAI. None of
+installed headers and manuals. TAI is realtime plus the TAI offset, which
+adjtimex sets only within [0, 100000] (kernel/time/ntp.c, ADJ_TAI), but each
+deleted leap second takes one from it (timekeeping.c, tai_offset - leap with
+leap = 1) with no floor. After one deletion, setting the realtime clock to
+the epoch gives TAI = -1, so TAI gets no lower bound. None of
 these bounds is inferred from the wall clock on the verification host.
 
 The installed glibc headers document zeroing a nonnull obsolete timezone;

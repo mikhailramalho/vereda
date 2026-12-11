@@ -175,7 +175,8 @@ int clock_gettime(clockid_t clock, struct timespec *ts) {
     __VERIFIER_assume(sec >= 0);
     break;
   default:
-    // TAI offset adjustment bounds have not been established here. Other
+    // A deleted leap second takes the TAI offset below 0, and the realtime
+    // clock may then be set to 1970, so TAI may be negative. Other
     // unlisted clocks, including device clocks, may have signed seconds too.
     // Dynamic clocks can also fail with ENODEV, ENOTSUP, or driver errors.
     if (clock != CLOCK_TAI && error) {
