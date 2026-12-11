@@ -68,3 +68,19 @@ operand; that was not swept here.
 - Dialect alternatives in one string (`{att|intel}`) are not parsed; their
   names are not seen.
 - A sweep of the LDV categories for verdicts that change.
+
+## Update, same day: what the scan cannot read is a transfer (#1444)
+
+A review found spellings the scan let through, each a wrong SUCCESSFUL:
+`notrack call *%rax`, `CALL *%0`, `.byte 0xff, 0xd0`, `{call *%0|call %0}`,
+`.intel_syntax` with `call rax`, `jz %P0` to a function given as an integer,
+and a call inside `.pushsection .text`, which ir erased with the block. The
+scan now looks for a transfer at every word of a statement, in any case of
+letters; counts every conditional jump, loop and `xbegin` whose target is not
+a numeric label of the same asm as one, and a `jmp 1b` to another asm's label
+too; and refuses what it cannot read: Intel syntax, a choice of dialects, a
+comment, a macro, and any directive that makes bytes where the asm stands. A
+section named `.text`, under it, or the function's own is code that runs in
+place, for the scan and for `inlineInstructions`, which also ends a statement
+at a carriage return now. One test per spelling, each aborting or looping
+when run.
