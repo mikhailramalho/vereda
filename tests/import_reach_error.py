@@ -39,6 +39,12 @@ class ReachErrorImport(unittest.TestCase):
             "void __VERIFIER_assert(int c) { if (!c) reach_error(); }\n"
             "int main(void) { __VERIFIER_assert(0); }\n"))
 
+    def test_inductive_step_log_is_not_an_expectation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(import_esbmc.expectations(
+                ["Disabling inductive step", "^VERIFICATION FAILED$"], directory),
+                ["^VERIFICATION FAILED$"])
+
     def test_mixed_assertions(self):
         for assertion in ("assert", "__ESBMC_assert", "__CPROVER_assert",
                           "__VERIFIER_assert"):
