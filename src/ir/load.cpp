@@ -1704,10 +1704,12 @@ static void stripConstantUBAssumptions(Module &m) {
 // undefined behaviour; the walker must not. Strip them before and between
 // combining passes (which would fold checks with them), and after passes
 // which may infer them back, as inferattrs infers mustprogress.
-// An or's disjoint goes only from the input. After that only InstCombine
-// sets it, where it has shown the operands share no one bit, mostly on an
-// or it made of an add; no pass run later folds a check with it, the
-// encoder ignores it, and it lets SCEV read the or as that add again.
+// Strip an or's disjoint from input and newly linked model functions. The
+// models run InstCombine before their UB assumptions have been stripped,
+// so their disjoint flags may depend on those assumptions. In the program,
+// later InstCombine runs on stripped IR and proves the operands share no
+// one bit; keep those flags so SCEV can read the or as an add again. The
+// encoder ignores disjoint, and no later pass folds a check with it.
 static void stripUBAssumptions(Module &m, bool input = false) {
   stripConstantUBAssumptions(m);
   AttributeMask ubAttrs;
@@ -3571,11 +3573,32 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
   }
 }
 
+// A mustprogress that LLVM inferred from willreturn (inferAttributesFromOthers)
+// is no assumption that removed a loop. On a declaration there is no body
+// to have lost one, and a caller's loop is never deleted for its callee's
+// attribute. On a definition this holds for Rust only: rustc never states
+// mustprogress, as a Rust loop may run forever, so willreturn there was
+// itself inferred from a body without loops whose calls all return, where a
+// C++ function can owe willreturn to a stated mustprogress. The optimised
+// Rust standard library carries both attributes on such functions and on
+// the C library functions it declares. They are stripped with the others.
+static bool inferredMustProgress(const Function &f) {
+  if (!f.hasFnAttribute(Attribute::WillReturn))
+    return false;
+  if (f.isDeclaration())
+    return true;
+  // Linking renames a local symbol that clashes by adding a .N suffix.
+  char *rust = llvm::rustDemangle(f.getName().split('.').first);
+  bool isRust = rust != nullptr;
+  std::free(rust);
+  return isRust;
+}
+
 // -fno-finite-loops should have kept these out; any left would let LoopInfo
 // and SCEV assume termination.
 static bool hasMustProgress(const Module &m) {
   for (const Function &f : m) {
-    if (f.hasFnAttribute(Attribute::MustProgress))
+    if (f.hasFnAttribute(Attribute::MustProgress) && !inferredMustProgress(f))
       return true;
     for (const Instruction &inst : instructions(f))
       if (MDNode *loopMD = inst.getMetadata(LLVMContext::MD_loop))
@@ -3950,8 +3973,12 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   // The program's functions have their checks; the models it now holds get
   // theirs here, each once.
   for (Function &f : m)
-    if (!f.isDeclaration() && !own.contains(&f))
+    if (!f.isDeclaration() && !own.contains(&f)) {
       linked.insert(&f);
+      for (Instruction &inst : instructions(f))
+        if (auto *d = dyn_cast<PossiblyDisjointInst>(&inst))
+          d->setIsDisjoint(false);
+    }
   if (divByZeroCheck)
     checkDivisors(m, &linked);
   if (countZeroCheck)
@@ -4116,6 +4143,15 @@ static void pruneUnreachable(Module &m, StringRef entry) {
   for (Function &f : m)
     if (!f.isDeclaration() && !f.hasLocalLinkage() && tlii.getLibFunc(f.getName(), lf))
       mark(&f);
+  // An inline asm that may define a symbol stays, reached or not, so that an
+  // asm calling a symbol by name can tell that the program may define it.
+  for (Function &f : m)
+    if (any_of(instructions(f), [](const Instruction &inst) {
+          auto *c = dyn_cast<CallBase>(&inst);
+          auto *ia = c ? dyn_cast<InlineAsm>(c->getCalledOperand()) : nullptr;
+          return ia && asmMayDefineSymbol(*ia);
+        }))
+      mark(&f);
 
   while (!work.empty()) {
     const GlobalValue *gv = work.pop_back_val();
@@ -4127,8 +4163,18 @@ static void pruneUnreachable(Module &m, StringRef entry) {
       if (f->hasPrologueData())
         mark(f->getPrologueData());
       for (const Instruction &inst : instructions(*f))
-        for (const Use &u : inst.operands())
+        for (const Use &u : inst.operands()) {
           mark(u.get());
+          // An inline asm names a global only in its text (call f): what it
+          // names stays, so that what it calls is known to be defined.
+          if (auto *ia = dyn_cast<InlineAsm>(u.get())) {
+            SmallVector<StringRef, 8> names;
+            SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
+            for (StringRef name : names)
+              if (const GlobalValue *named = m.getNamedValue(name))
+                mark(named);
+          }
+        }
     } else if (auto *g = dyn_cast<GlobalVariable>(gv)) {
       if (g->hasInitializer())
         mark(g->getInitializer());
@@ -4359,8 +4405,13 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
       for (User *u : g->users())
         if (auto *s = dyn_cast<StoreInst>(u)) {
           const DILocation *at = s->getDebugLoc() ? s->getDebugLoc().get() : declared;
+          // The assignment precedes any records already attached to the next
+          // instruction. A plain iterator inserts after those records, reversing
+          // this store and the following local assignment when mem2reg erases it.
+          auto next = std::next(s->getIterator());
+          next.setHeadBit(true);
           dib.insertDbgValueIntrinsic(s->getValueOperand(), local, dib.createExpression(), at,
-                                      std::next(s->getIterator()));
+                                      next);
         }
     }
     g->replaceAllUsesWith(a);

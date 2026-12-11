@@ -914,6 +914,12 @@ Ref Terms::cancel(const Ref &sum, const Ref &part, unsigned &budget) {
     if (Ref r = cancel(n->a, part, budget)) return add(r, n->b);
     if (Ref r = cancel(n->b, part, budget)) return add(n->a, r);
   }
+  // Subtract the common part from both arms: the residual must equal
+  // sum - part for either condition, including bitvector wraparound.
+  if (Ref c, x, y; choice(sum, c, x, y))
+    if (Ref rx = cancel(x, part, budget))
+      if (Ref ry = cancel(y, part, budget))
+        return ite(c, rx, ry);
   return {};
 }
 
