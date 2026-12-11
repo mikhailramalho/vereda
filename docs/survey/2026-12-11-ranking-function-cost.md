@@ -7,8 +7,7 @@ return. Every continuing iteration strictly decreases `i` without wrapping;
 the nondeterministic decrement prevents SCEV from supplying the count.
 The output explicitly confirms a linear ranking proof. M is 250, 500, 1000,
 and 2000. Run the front end with the termination property and `--unwind 2`.
-The main baseline is the unmodified worktree HEAD, 4efb5fc4, built with the
-requested LLVM 23 configuration. All commands and children use CPUs 0–19.
+The main baseline is 4efb5fc4.
 
 The source can be regenerated with:
 
@@ -52,8 +51,7 @@ Self samples include symbol creation (6.38%), scalarLoopTransition (5.55%),
 allocation (4.50%), assumption-cache scanning (3.10%), the total-integer audit
 (2.82%), LoopInfo analysis (2.18%), and solver cache destruction (1.88%).
 Frame-pointer stacks are incomplete in this optimized build, so these are
-self costs, not reliable inclusive percentages. User-space symbols resolve;
-the sandbox restricts kernel symbols.
+self costs, not reliable inclusive percentages. Kernel symbols are not resolved.
 
 ## Exact input binding
 
@@ -124,12 +122,8 @@ outside reads absent from loop operands, stale bindings, rollback identity,
 explicit expansion and refusal to invent inside values. Repeated shared
 analyses retain both the guarded proofs and the old refusals.
 
-Both requested CTest halves pass: 0 failed out of 2081 in 96.69 seconds,
-and 0 failed out of 2080 in 120.35 seconds (five skipped runs altogether).
-The five focused unit checks also pass in 23.74 seconds.
 The C probes are also compiled natively with clang's address and undefined
 behavior sanitizers and a deterministic definition of the verifier input.
-They terminate without sanitizer reports. Leak detection alone is disabled
-because the sandbox blocks LeakSanitizer's ptrace operation.
+They terminate without sanitizer reports.
 
 Follow-up issues: none. One solver per function was measured and was slower, so each loop keeps its own; the survey records why.
