@@ -37,6 +37,4 @@ int main(void)
 // RUN: --force-malloc-success -m32 --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: array bounds violated: heap object$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// MODE: CORE
