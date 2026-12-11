@@ -5011,8 +5011,12 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   stripUBAssumptions(*module);
   // Not under --multi-property, where a run goes on past a failed check and
-  // the branch into its trap bounds nothing.
-  if (!multiProperty) {
+  // the branch into its trap bounds nothing. The auxiliary checked graph's
+  // overflow intrinsics enforce input no-wrap promises, not sanitizer checks.
+  // Keep them out of late CVP/InstCombine: it can erase their aborts and leave
+  // bare unreachable blocks after the checked CFG cleanup, failing its audit.
+  // The primary graph keeps the ordinary settling for every property.
+  if (!multiProperty && !endOverflows) {
     settleOverflowChecks(*module);
     // InstCombine can remove dedicated exits and LCSSA
     // phis. Arrivals save phi operands, not every register from a loop:
