@@ -532,5 +532,91 @@ int main() {
             }
     }
   }
+  // The unsigned and signed queries share one lookup, including an absent
+  // fact, but a later query must see facts that changed or disappeared.
+  {
+    Term x = t.symbol("query_fact_x", word);
+    Term cmp = t.slt(x, t.bv(5, 32));
+    std::optional<Terms::Bounds> fact = Terms::Bounds{0, 3, 0, 3};
+    unsigned calls = 0;
+    auto known = [&](const Term &v) -> std::optional<Terms::Bounds> {
+      if (v != x) return std::nullopt;
+      ++calls;
+      return fact;
+    };
+    assert(t.decide(cmp, known) == 1);
+    assert(calls == 1);
+    fact = Terms::Bounds{10, 20, 10, 20};
+    calls = 0;
+    assert(t.decide(cmp, known) == 0);
+    assert(calls == 1);
+    fact.reset();
+    calls = 0;
+    assert(t.decide(cmp, known) == -1);
+    assert(calls == 1);
+    fact = Terms::Bounds{0, 3, 0, 3};
+    auto range = t.range(x, known);
+    assert(range && range->lo == 0 && range->hi == 3);
+    fact = Terms::Bounds{10, 20, 10, 20};
+    range = t.range(x, known);
+    assert(range && range->lo == 10 && range->hi == 20);
+  }
+  // A later literal in one narrow must see the bound set by an earlier
+  // literal. A fact passed between walks must not survive a set callback.
+  {
+    Term x = t.symbol("learn_fact_x", word), y = t.symbol("learn_fact_y", word);
+    llvm::DenseMap<const void *, Terms::Bounds> facts;
+    facts[x.id()] = Terms::Bounds{0, 100, 0, 100};
+    facts[y.id()] = Terms::Bounds{0, 10, 0, 10};
+    auto known = [&](const Term &v) -> std::optional<Terms::Bounds> {
+      auto it = facts.find(v.id());
+      return it == facts.end() ? std::nullopt : std::optional<Terms::Bounds>(it->second);
+    };
+    Term cond = t.land(t.ult(x, t.bv(5, 32)), t.ule(y, x));
+    t.narrow(cond, true, known, [&](const Term &v, const Terms::Bounds &b) {
+      facts[v.id()] = b;
+    });
+    assert(facts.lookup(x.id()).uhi == 4);
+    assert(facts.lookup(y.id()).uhi == 4);
+  }
+  // Constant signed queries still meet the path's fact: an inconsistent
+  // fact means no range, rather than a proof using the constant alone.
+  {
+    Term x = t.symbol("constant_fact_x", word), five = t.bv(5, 32);
+    Term cmp = t.slt(x, five);
+    bool inconsistent = false, broad = false;
+    auto known = [&](const Term &v) -> std::optional<Terms::Bounds> {
+      if (v == x) {
+        uint64_t hi = broad ? 100 : 3;
+        return Terms::Bounds{0, hi, 0, int64_t(hi)};
+      }
+      if (v == five && inconsistent) return Terms::Bounds{0, 0xffffffffu, -10, -1};
+      return std::nullopt;
+    };
+    assert(t.decide(cmp, known) == 1);
+    inconsistent = true;
+    assert(t.decide(cmp, known) == -1);
+    broad = true;
+    bool bounded = false;
+    t.narrow(cmp, true, known, [&](const Term &v, const Terms::Bounds &) {
+      bounded |= v == x;
+    });
+    assert(!bounded); // srange's empty constant result leaves its signed bounds full
+  }
+  // A constant queried between two comparisons must keep its scratch entry:
+  // the next walk can have no budget left but already know both operands.
+  {
+    Term sum = t.symbol("constant_budget_0", word);
+    for (unsigned i = 1; i <= 400; ++i)
+      sum = t.add(sum, t.symbol("constant_budget_" + std::to_string(i), word));
+    Term five = t.bv(5, 32);
+    Term first = t.slt(sum, five);
+    Term second = t.slt(t.add(sum, five), t.bv(9, 32));
+    auto known = [&](const Term &v) -> std::optional<Terms::Bounds> {
+      if (v == sum) return Terms::Bounds{0, 0xffffffffu, -3, 3};
+      return std::nullopt;
+    };
+    assert(t.decide(t.land(first, second), known) == 1);
+  }
   return 0;
 }
