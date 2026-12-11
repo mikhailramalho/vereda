@@ -16,4 +16,11 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
                          const checks::Checks &checks, unsigned violated,
                          llvm::raw_ostream &os, bool showLibraryStates);
 
+// The claim, of checks[solved]'s phase, whose violation the model reaches
+// first on its path: the one whose counterexample ends earliest. The model
+// violates it, as it violates checks[solved]. Steps in a summarised loop count
+// at the model's own index, as in the counterexample.
+size_t firstViolation(solver::Model &model, const walker::Trace &trace,
+                      const checks::Checks &checks, size_t solved);
+
 } // namespace vereda::witness

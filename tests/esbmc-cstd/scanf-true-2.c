@@ -11,8 +11,5 @@ int main(int argc, char *argv[])
   return 0;
 }
 // Imported from ESBMC regression/cstd/scanf-true-2
-// Needs: --no-unlimited-scanf-check
-// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check -m64 --no-unlimited-scanf-check
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check -m64 --unlimited-scanf-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict none

@@ -20,6 +20,6 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc/github_1626
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda fails it as a format with too few arguments: clang passes the empty
+// struct as nothing. The C call passes it, but a struct for %s is undefined
+// (C17 7.21.6.1p9) as is the read of *ptr after free, which loads no byte.
