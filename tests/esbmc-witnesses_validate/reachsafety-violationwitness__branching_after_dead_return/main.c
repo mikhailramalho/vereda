@@ -18,5 +18,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/branching_after_dead_return
-// RUN:
 // EXPECT: ^VERIFICATION FAILED$

@@ -15,10 +15,9 @@ int main(void)
   return 2;
 }
 // Imported from ESBMC regression/esbmc/cwe_dead_code_guard_polarity
-// Needs: --dead-code-check
+// Needs: --dead-code-check CHECK_JSON out.sarif $.runs[0].results[0].message.text == "dead code: unreachable branch [guard: flag]" CHECK_JSON out.sarif $.runs[0].results[1].message.text == "dead code: unreachable branch [guard: !(x > 5)]"
 // RUN: --dead-code-check
 // MODE: FUTURE
 // EXPECT: cwe_dead_code_guard_polarity\.c:10: dead code: unreachable branch \[guard: flag\]$
 // EXPECT: cwe_dead_code_guard_polarity\.c:13: dead code: unreachable branch \[guard: !\(x > 5\)\]$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

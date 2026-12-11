@@ -21,10 +21,11 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/nonterm_witness_unreachable_loop_fail
 // RUN: --property termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps --ub-pointer-check=false --witness -
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: non-terminating execution
 // EXPECT: action: "cycle"
 // EXPECT: line: 18$
 // EXPECT: function: "main"
-// Vereda: verdict none
+// Vereda: unmet EXPECT: non-terminating execution
+// MODE: FUTURE
+// Vereda: verdict FAILED

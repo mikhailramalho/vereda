@@ -59,5 +59,5 @@ int main(void)
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --property termination --max-inductive-step 3
 // EXPECT: ^Ranking function shows all executions terminate$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict none
+// Vereda: out of memory, over 4 GB: no termination proof for the nested loops, so it unrolls them
+// MODE: KNOWNBUG

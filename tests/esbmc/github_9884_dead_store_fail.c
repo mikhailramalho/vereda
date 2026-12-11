@@ -15,9 +15,10 @@ int main(void)
   return a[1] + 1;
 }
 // Imported from ESBMC regression/esbmc/github_9884_dead_store_fail
-// RUN: --ub-signed-overflow-check --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness -
-// MODE: FUTURE
+// RUN: --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --witness -
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "target"
 // EXPECT: (?s)\A(?!.*type: "branching")
+// Vereda: unmet EXPECT: type: "target"
+// MODE: FUTURE
 // Vereda: verdict FAILED

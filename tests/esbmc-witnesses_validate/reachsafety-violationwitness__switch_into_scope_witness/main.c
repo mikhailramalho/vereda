@@ -20,5 +20,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/switch_into_scope_witness
-// RUN:
+// RUN: --property unreach-call
 // EXPECT: ^VERIFICATION FAILED$

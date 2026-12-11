@@ -18,8 +18,9 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/witness_fixed_branch_waypoint_fail
-// RUN: --witness -
-// MODE: FUTURE
+// RUN: --witness - --property unreach-call
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)value: "false"\n\s+location:\n\s+file_name: "[^"]*witness_fixed_branch_waypoint_fail\.c"\n\s+line: 9$.*value: "true"\n\s+location:\n\s+file_name: "[^"]*witness_fixed_branch_waypoint_fail\.c"\n\s+line: 9$
+// Vereda: unmet EXPECT: (?s)value: "false"\n\s+location:\n\s+file_name: "[^"]*witness_fixed_branch_waypoint_fail\.c"\n\s+line: 9$.*value: "true"\n\s+location:\n
+// MODE: FUTURE
 // Vereda: verdict FAILED

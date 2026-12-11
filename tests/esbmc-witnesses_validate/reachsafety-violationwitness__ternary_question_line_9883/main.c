@@ -12,5 +12,4 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/ternary_question_line_9883
-// RUN:
 // EXPECT: ^VERIFICATION FAILED$

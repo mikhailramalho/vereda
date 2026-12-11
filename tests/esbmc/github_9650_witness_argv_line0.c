@@ -10,8 +10,7 @@ int main(int argc, char *argv[])
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9650_witness_argv_line0
-// Needs: CHECK_FILE w.yml contains type: branching CHECK_FILE w.yml absent line: 0$ CHECK_FILE w.yml contains line: 8$
+// Needs: CHECK_FILE w.yml contains type: "branching" CHECK_FILE w.yml absent line: 0$ CHECK_FILE w.yml contains line: 8$
 // RUN: --witness w.yml
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

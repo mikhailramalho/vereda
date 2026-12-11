@@ -16,5 +16,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/github_9882_switch_default
-// RUN:
 // EXPECT: ^VERIFICATION FAILED$

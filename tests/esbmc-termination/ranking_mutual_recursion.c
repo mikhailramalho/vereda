@@ -17,5 +17,6 @@ int main()
 // Imported from ESBMC regression/termination/ranking_mutual_recursion
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --property termination --max-inductive-step 3
 // EXPECT: ^VERIFICATION UNKNOWN$
+// Vereda: unmet EXPECT: ^VERIFICATION UNKNOWN$
 // MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL

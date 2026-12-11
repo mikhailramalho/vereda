@@ -49,5 +49,5 @@ int main(void)
   return y;
 }
 // Imported from ESBMC regression/esbmc-unix/github_4986
-// RUN: -m64 --ub-div-by-zero-check=false --force-malloc-success --vla-size-check=false --ub-pointer-check=false --ub-signed-overflow-check --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --incremental-bmc --k-step 2 --unlimited-k-steps --solver bitwuzla
+// RUN: -m64 --ub-div-by-zero-check=false --force-malloc-success --vla-size-check=false --ub-pointer-check=false --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --no-assertions --incremental-bmc --k-step 2 --unlimited-k-steps --solver bitwuzla
 // EXPECT: ^VERIFICATION SUCCESSFUL$

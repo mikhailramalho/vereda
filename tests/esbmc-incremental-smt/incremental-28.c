@@ -6740,7 +6740,7 @@ void kfree(void const *p) {
   free((void *)p);
 }
 // Imported from ESBMC regression/incremental-smt/incremental-28
+// Needs: REQUIRES arch_x86
 // RUN: --ub-pointer-check=false --ub-div-by-zero-check=false --k-induction --k-step 2 --unlimited-k-steps --max-inductive-step 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

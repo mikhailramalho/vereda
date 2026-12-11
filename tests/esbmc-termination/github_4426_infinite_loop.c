@@ -24,7 +24,8 @@ int main(void)
 }
 // Imported from ESBMC regression/termination/github_4426_infinite_loop
 // RUN: --property termination --k-step 2 --max-k-step 6 --max-inductive-step 3
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*non-terminating execution.*$
-// Vereda: verdict UNKNOWN
+// Vereda: unmet EXPECT: ^.*non-terminating execution.*$
+// MODE: FUTURE
+// Vereda: verdict FAILED

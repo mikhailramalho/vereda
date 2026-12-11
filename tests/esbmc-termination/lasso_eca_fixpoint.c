@@ -37,5 +37,6 @@ int main(void)
 // Imported from ESBMC regression/termination/lasso_eca_fixpoint
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --property termination --max-inductive-step 3
 // EXPECT: ^Recurrent set shows a non-terminating execution$
+// Vereda: unmet EXPECT: ^Recurrent set shows a non-terminating execution$
 // MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict FAILED

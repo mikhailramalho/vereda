@@ -27,5 +27,4 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/witnesses_validate/reachsafety-violationwitness/branching_in_other_fp_target
-// RUN:
 // EXPECT: ^VERIFICATION FAILED$

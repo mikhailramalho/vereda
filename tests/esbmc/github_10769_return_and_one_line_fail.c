@@ -13,9 +13,10 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_10769_return_and_one_line_fail
-// RUN: --witness -
-// MODE: FUTURE
+// RUN: --witness - --property unreach-call
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)type: "branching"(?:(?!type:).)*?^\s+line: 11$
 // EXPECT: (?s)\A(?!.*type: "branching"(?:(?!type:).)*?^\s+line: 7$)
+// Vereda: unmet EXPECT: (?s)type: "branching"(?:(?!type:).)*?^\s+line: 11$
+// MODE: FUTURE
 // Vereda: verdict FAILED

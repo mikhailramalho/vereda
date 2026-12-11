@@ -20,6 +20,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/witness_fixed_branch_after_nondet_fail
-// RUN: --witness -
+// RUN: --witness - --property unreach-call
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: (?s)\A(?:(?!line: 8\n).)*value: "false"\n\s+location:\n\s+file_name: "[^"]*witness_fixed_branch_after_nondet_fail\.c"\n\s+line: 8\n(?:(?!line: 8\n).)*\Z

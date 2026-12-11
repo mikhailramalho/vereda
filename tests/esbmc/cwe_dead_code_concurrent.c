@@ -21,10 +21,9 @@ int main(void)
   return 1;
 }
 // Imported from ESBMC regression/esbmc/cwe_dead_code_concurrent
-// Needs: --dead-code-check CHECK_FILE out.sarif absent ruleId: dead-code
+// Needs: --dead-code-check CHECK_FILE out.sarif absent "ruleId": "dead-code"
 // RUN: --dead-code-check
 // MODE: FUTURE
 // EXPECT: ^\[Dead code\]$
 // EXPECT: ^No provably-dead code found\.$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

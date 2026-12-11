@@ -27,5 +27,3 @@ int main(void)
 // Imported from ESBMC regression/termination/lasso_eca_no_fallthrough
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --property termination --max-inductive-step 3
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

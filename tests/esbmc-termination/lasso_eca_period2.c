@@ -43,5 +43,6 @@ int main(void)
 // RUN: --ub-div-by-zero-check=false --k-step 2 --unlimited-k-steps --vla-size-check=false -m32 --ub-pointer-check=false --no-assertions --property termination --max-inductive-step 3
 // EXPECT: ^Recurrent set shows a non-terminating execution$
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^Recurrent set shows a non-terminating execution$
 // MODE: FUTURE
-// Vereda: verdict none
+// Vereda: verdict FAILED
