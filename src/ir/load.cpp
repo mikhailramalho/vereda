@@ -161,16 +161,27 @@ static void checkIndexWraps(Module &m) {
         break;
       }
       APInt scale(bits, stride.getFixedValue());
-      if (x->getType()->getIntegerBitWidth() > bits) { // the truncation keeps the value
-        Value *low = b.CreateTrunc(x, index);
-        if (nusw)
-          require(b.CreateICmpEQ(b.CreateSExt(low, x->getType()), x));
-        if (nuw)
-          require(b.CreateICmpEQ(b.CreateZExt(low, x->getType()), x));
-        x = low;
-      } else {
-        x = b.CreateSExt(x, index);
+      // The truncation of a wider index keeps the value: the instruction's
+      // own, or clang's of a C index wider than the pointer, which it names
+      // idxprom (a subscript) or idx.ext (pointer plus integer, negated for
+      // minus). A cast the program wrote is named conv, and may truncate.
+      bool wider = x->getType()->getIntegerBitWidth() > bits;
+      Value *wide = x, *low = x, *negated;
+      auto *tr = dyn_cast<TruncInst>(
+          match(x, PatternMatch::m_Neg(PatternMatch::m_Value(negated))) ? negated : x);
+      if (tr && (tr->getName().starts_with("idxprom") || tr->getName().starts_with("idx.ext"))) {
+        wide = tr->getOperand(0);
+        low = tr;
+      } else if (wider) {
+        low = b.CreateTrunc(x, index);
       }
+      if (wide != low) {
+        if (nusw)
+          require(b.CreateICmpEQ(b.CreateSExt(low, wide->getType()), wide));
+        if (nuw)
+          require(b.CreateICmpEQ(b.CreateZExt(low, wide->getType()), wide));
+      }
+      x = wider ? low : b.CreateSExt(x, index);
       if (scale.ugt(1)) { // x * scale fits for x in a range
         if (nusw) { // a bit wider: a scale of half the address space is no negative divisor
           APInt wide = scale.zext(bits + 1);
