@@ -1,0 +1,226 @@
+# Checked affine relations between global cells (#1580)
+
+The pump needs a relation between water and the running flag, rather than
+another scalar threshold. The existing candidate representation and consumer
+already express and check `waterLevel - 2*pumpRunning in [0,3)`. This change
+adds a finite producer; it does not assert an unproved abstract-analysis fact.
+The design context is the combinations/product-lines survey accompanying
+#1384. Network and GitHub access were prohibited for this task, so issue
+#1580 was not fetched; its supplied description and the local surveys were
+used. The local main ref contains the constant-trip combinations survey;
+the product-lines survey is present in the starting worktree.
+
+## Proposal family and cost bound
+
+The new family is proposed only on the existing retry after an inconclusive
+inductive step. A loop already proved by scalar/recurrence claims pays no
+new relational obligations. The retry performs the ordinary fresh checks of
+entry and preservation before any new claim can support a verdict. This is
+a structural proof-result choice, with no elapsed-time or task-name switch.
+
+A cell must be a mutable integer global used only by simple whole-cell loads
+and stores, with at least one reachable store. Its initializer, literal stores,
+and direct load comparisons supply a signed-sorted constant vocabulary.
+Cells with more than eight distinct constants are omitted as a whole.
+For each reachable defined function, collect cells written by it and its
+reachable direct callees. Writers with more than eight eligible cells are
+omitted as a whole. Each remaining writer selects ordered same-width pairs.
+Pair identities are deduplicated across writers, not multiplied by call sites.
+
+For a selected pair `(x,y)` and each nonzero constant `c` belonging to `x`,
+propose `x + c*y` and `x - c*y` in `[min(constants(x)), max(constants(x))+1)`.
+Skip a vocabulary whose maximum is the signed maximum, avoiding endpoint
+wraparound. Operations and coefficients retain the original machine width.
+The consumer still interprets the sum with wrapping bitvector arithmetic.
+There are no guessed pump-specific coefficients, elapsed-time switches,
+or changes to the proof or counterexample obligations.
+
+Private global cells can become header phis during IR preparation, as both
+pump reductions do. Apply the same templates to same-width header phis with
+finite scalar-range proposals. Their literal incoming assignments and
+comparisons supply constants; arithmetic increments and decrements supply
+no range endpoint. Traversal follows incoming phis, selects and arithmetic
+operands with a visited set. The scalar ranges select operands only; they
+are still checked claims. At most eight eligible phis are paired at a header.
+Mixed global/phi pairs are admitted only when the combined eligible cell and
+phi count is at most eight. Unbounded arithmetic counters are omitted even
+when their incoming expressions contain literal deltas, avoiding costly
+refuted claims that duplicate the recurrence and difference producers.
+
+Let F be the number of reachable defined functions and H the total number
+of their loop headers. There are at most 56F directed global pairs and
+16 templates per pair per header. Phi and mixed templates together add at
+most 896 per header. Thus the raw new family is bounded by
+`896*(F+1)*H`, independently of the square of the module's global count.
+Existing normalized candidate deduplication can reduce this bound further.
+The syntactic limits affect completeness and cost only. Large functions,
+escaped cells, different integer widths and vocabularies beyond the limits
+may receive no new relation.
+
+The reachable base case checks every candidate at loop entry and visits;
+the inductive step checks preservation and retires refuted candidates through
+the existing mechanism. No new assumption is inserted into the base case.
+The false pump twin now also requires a dropped-candidate diagnostic.
+
+## Measurements
+
+The before binary is the supplied main build at `bd20445e`; after is the
+starting worktree `bf765fcc` plus this change. SV-Benchmarks is
+`7512b3bc770334ca27c143bcdcc85ca3d15b79da`. Hardware is an Intel Xeon E5-2698 v4
+at 2.20 GHz, with LLVM/clang 23.1.6, camada 0.27 and Bitwuzla 0.11.1.
+All controllers, builds and tests inherit affinity to CPUs 70–79. At most
+two verifiers run concurrently outside ctest. Each benchmark has
+`gnutimeout -s KILL 60`, including front-end compilation and all verification.
+All benchmarks use ILP32, the unreach-call property, incremental BMC and
+k-induction. These are single local observations; regression/build activity
+overlapped portions of both series on the same CPUs. Benchmark-box
+confirmation remains necessary.
+
+The minepump list is the ten tasks identified by the #1384 survey. The ECA
+sample is `Problem01_label00` through `Problem19_label00`, plus
+`Problem19_label01`, selected before measuring the distributed sample.
+Generated `aN` state-global declarations range from four to thirty across
+the sample; Problems 03, 06 and 09 each have thirty, besides support cells. An initial Problem01-only
+pilot was replaced by this distributed sample and is excluded below.
+
+Default ECA runs retain explicit-state search. A separate candidate control
+uses the same twenty tasks with `--explicit-state-search=false --max-k-step 1`.
+This exposes candidate cost even where the default shortcut returns first.
+Its bounded UNKNOWN answers are not counted as performance regressions
+against unbounded default runs. Both before and after use identical control
+flags. `C` is the number of candidate proposal log entries across the run,
+including the optional retry and normalized deduplication within each family.
+It counts proposals, not the number retained after refutation; a zero may
+mean explicit search returns or times out before proposing candidates. Times are wall
+seconds, and TIMEOUTs are censored at sixty seconds.
+
+S/F/U/T mean SUCCESSFUL/FAILED/UNKNOWN/TIMEOUT. C counts all emitted proposals.
+
+### Ten minepumps
+
+| Task | Expected | Before: verdict seconds / C | After: verdict seconds / C | After dropped |
+|---|---|---|---|---:|
+| `minepump_spec1_product57.cil` | true | T 60.015 / 4 | S 0.232 / 16 | 9 |
+| `minepump_spec1_product58.cil` | true | T 60.008 / 4 | S 0.285 / 27 | 16 |
+| `minepump_spec1_product59.cil` | true | T 60.023 / 4 | S 0.292 / 27 | 18 |
+| `minepump_spec1_product60.cil` | true | T 60.008 / 4 | S 0.284 / 27 | 19 |
+| `minepump_spec2_product49.cil` | true | T 60.008 / 5 | S 0.292 / 28 | 18 |
+| `minepump_spec2_product50.cil` | true | T 60.012 / 5 | S 0.359 / 42 | 27 |
+| `minepump_spec2_product51.cil` | true | T 60.006 / 5 | S 0.356 / 42 | 29 |
+| `minepump_spec2_product52.cil` | true | T 60.007 / 5 | S 0.363 / 42 | 30 |
+| `minepump_spec2_product57.cil` | true | T 60.012 / 5 | S 0.313 / 28 | 13 |
+| `minepump_spec2_product58.cil` | true | T 60.009 / 5 | S 0.386 / 42 | 21 |
+
+All ten after runs prove at k=1. The candidate family is proposed once;
+refuted claims are retired. No pump continues through hundreds of bounds.
+
+### Twenty ECA tasks, default shortcut retained
+
+| Task | Expected | Before: verdict seconds / C | After: verdict seconds / C |
+|---|---|---|---|
+| `Problem01_label00` | true | S 0.196 / 0 | S 0.191 / 0 |
+| `Problem02_label00` | true | S 0.209 / 0 | S 0.186 / 0 |
+| `Problem03_label00` | true | S 0.335 / 0 | S 0.320 / 0 |
+| `Problem04_label00` | true | S 1.237 / 0 | S 1.201 / 0 |
+| `Problem05_label00` | false | T 60.003 / 9 | T 60.006 / 236 |
+| `Problem06_label00` | false | T 60.004 / 31 | T 60.008 / 31 |
+| `Problem07_label00` | true | T 60.006 / 0 | T 60.009 / 0 |
+| `Problem08_label00` | true | T 60.006 / 0 | T 60.005 / 0 |
+| `Problem09_label00` | true | T 60.006 / 0 | T 60.004 / 0 |
+| `Problem10_label00` | true | S 4.298 / 5 | S 1.173 / 5 |
+| `Problem11_label00` | false | T 60.009 / 5 | T 60.005 / 173 |
+| `Problem12_label00` | false | T 60.004 / 4 | T 60.008 / 4 |
+| `Problem13_label00` | true | T 60.012 / 5 | T 60.006 / 5 |
+| `Problem14_label00` | true | S 3.203 / 4 | S 1.809 / 4 |
+| `Problem15_label00` | false | T 60.008 / 3 | T 60.003 / 3 |
+| `Problem16_label00` | false | T 60.005 / 4 | T 60.014 / 4 |
+| `Problem17_label00` | true | T 60.013 / 3 | T 60.008 / 3 |
+| `Problem18_label00` | false | T 60.006 / 4 | T 60.010 / 164 |
+| `Problem19_label00` | true | T 60.008 / 3 | T 60.004 / 3 |
+| `Problem19_label01` | true | T 60.007 / 3 | T 60.003 / 3 |
+
+### The same ECA tasks, candidate control through k=1
+
+| Task | Expected | Before: verdict seconds / C | After: verdict seconds / C |
+|---|---|---|---|
+| `Problem01_label00` | true | S 0.618 / 8 | S 1.285 / 8 |
+| `Problem02_label00` | true | S 0.571 / 7 | S 1.159 / 7 |
+| `Problem03_label00` | true | U 3.777 / 31 | U 6.000 / 31 |
+| `Problem04_label00` | true | S 5.598 / 9 | S 11.044 / 9 |
+| `Problem05_label00` | false | U 20.040 / 9 | T 60.004 / 236 |
+| `Problem06_label00` | false | T 60.004 / 31 | U 49.711 / 31 |
+| `Problem07_label00` | true | U 28.034 / 12 | U 15.661 / 12 |
+| `Problem08_label00` | true | U 49.516 / 12 | U 32.106 / 12 |
+| `Problem09_label00` | true | T 60.005 / 31 | U 34.353 / 31 |
+| `Problem10_label00` | true | S 1.948 / 5 | S 1.418 / 5 |
+| `Problem11_label00` | false | U 20.754 / 5 | T 60.003 / 173 |
+| `Problem12_label00` | false | T 60.005 / 4 | T 60.004 / 4 |
+| `Problem13_label00` | true | T 60.003 / 5 | T 60.004 / 5 |
+| `Problem14_label00` | true | S 1.580 / 4 | S 2.442 / 4 |
+| `Problem15_label00` | false | T 60.008 / 3 | T 60.004 / 3 |
+| `Problem16_label00` | false | T 60.002 / 4 | T 60.005 / 4 |
+| `Problem17_label00` | true | T 60.006 / 3 | T 60.004 / 3 |
+| `Problem18_label00` | false | U 28.174 / 4 | T 60.004 / 164 |
+| `Problem19_label00` | true | T 60.006 / 3 | T 60.003 / 3 |
+| `Problem19_label01` | true | T 60.017 / 3 | T 60.003 / 3 |
+
+Summed wall seconds over ten pumps: 600.108 → 3.162; all ten
+change from timeout to a correct proof. Over the twenty default ECA tasks,
+wall sums are 849.575 → 844.973, with six SUCCESSFUL answers and fourteen
+timeouts in each version. There are no wrong conclusive answers against YAML
+and no lost default answers. These single-run time differences do not isolate
+the effect of this producer from background load or other baseline revisions.
+
+The candidate control has five SUCCESSFUL, six UNKNOWN and nine TIMEOUT
+before; five SUCCESSFUL, five UNKNOWN and ten TIMEOUT after. Summed wall
+time is 700.666 → 755.217 seconds. Maximum proposal counts are 31 → 236;
+all thirty-state-global cases retain 31 proposals. The controls expose
+checking cost: Problems05,11,18 complete bounded UNKNOWN before but time
+out after. Total ECA proposals are 83 → 638 in default runs and 193 → 748
+in controls. No conclusive answer is lost.
+
+In default runs, small ECA cases still pay for refuted claims: Problem05
+grows from 9 to 236
+proposals and retires 183; Problem11 grows from 5 to 173 and retires 117;
+Problem18 grows from 4 to 164 and retires 121. The default runs of all three
+remain timeouts. The caps bound candidate growth, not solver time.
+
+An eager initial experiment already proved all pumps, but slowed Problem10
+from 4.298 s and five proposals to 16.462 s and 107 proposals; Problem14
+changed from a 3.203 s proof with four proposals to a 60 s timeout with 164.
+Both baseline proofs held at k=1, so relational proposals were unnecessary.
+The final retry design emits only the original five/four proposals on these
+two tasks and retains both proofs. The eager experiment is excluded from
+the before/after tables above.
+
+## Regression and native validation
+
+| Reduction | Before | After | Native ASan+UBSan |
+|---|---|---|---|
+| `safe` | UNKNOWN 0.225 s, 2 candidates | SUCCESSFUL 0.187 s, 6 proposals, 3 dropped | no error |
+| `false` | FAILED 0.159 s, 2 candidates | FAILED 0.196 s, 6 proposals, 4 dropped | error reached |
+
+The safe reduction is promoted from KNOWNBUG to CORE. The false twin stays
+FAILED and requires a dropped-candidate diagnostic; its specific
+`water - 2*pump in [0,3)` proposal is refuted. Safe proves at k=1; false
+fails at k=3. Native clang ASan+UBSan checks enumerate all 4096 six-round
+Boolean input sequences, with no address or undefined-behavior diagnostics.
+Leak detection is disabled because sandbox process inspection prevents
+LeakSanitizer from running; address and undefined-behavior checking remain
+enabled. Finite native execution is a regression oracle, not the proof.
+
+The producer unit cases check four proposals through two separate callees,
+112 at eight cells, none at nine cells, exclusion of an escaping cell,
+mixed global/phi relations and absence of eager relational proposals.
+An existing retirement test now matches scalar x/z ranges precisely, so it
+continues checking that exact division preserves x while refuting z, without
+forbidding unrelated affine claims involving x.
+
+| Ctest selection | Entries | Skipped | Failed | Wall seconds |
+|---|---:|---:|---:|---:|
+| Targeted checks | 13 | 0 | 0 | 10.03 |
+| Specific false-relation retirement | 1 | 0 | 0 | 2.84 |
+| First alternating partition | 2552 | 5 | 0 | 142.32 |
+| Second alternating partition | 2552 | 5 | 0 | 183.71 |
+
+Follow-up issues: Benchmark-box validation and broader relation vocabularies remain; escaped and aggregate cells and relational nontermination witnesses require separate mechanisms.

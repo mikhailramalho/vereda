@@ -1,6 +1,6 @@
 // Stage analysis: loop-header invariant candidates, the one interface between
 // whatever proposes an invariant (intervals.h, recurrences.h, differences.h,
-// path_equalities.h) and the
+// path_equalities.h, and local global-cell affine proposals) and the
 // k-induction step that uses it (walker::Options::candidates). A candidate is
 // a claim, never a fact: the step checks it where the loop is entered and one
 // iteration after its havoc, and drops one that either check refutes, so a
@@ -97,7 +97,7 @@ struct Candidate {
 
 // Propose candidates in the entry function and its reachable direct callees.
 // The walker separately audits whether their loop shape admits induction.
-// additionalRecurrences returns further equalities and recurrences for a
+// additionalRecurrences returns global-cell relations, further equalities and recurrences for a
 // retry after the ordinary candidates leave a step inconclusive.
 std::vector<Candidate> reachableCandidates(llvm::Function &entry,
                                            bool additionalRecurrences = false);

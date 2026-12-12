@@ -301,9 +301,191 @@ std::vector<Candidate> relationalCandidates(const BasicBlock &selected) {
   return out;
 }
 
+// A deliberately finite proposal family, not a relational abstract interpreter.
+// Direct stores in one function establish locality; constants written to or
+// compared with each cell supply scales and endpoints. Ignore large writers
+// rather than constructing their quadratic pair set (notably ECA dispatchers).
+// No proposal is trusted: entry and preservation use the ordinary consumer.
+static std::vector<Candidate> globalCellCandidates(Function &entry,
+                                                    ArrayRef<Candidate> scalarCandidates) {
+  constexpr unsigned maxCellsPerWriter = 8, maxConstantsPerCell = 8;
+  struct Cell {
+    GlobalVariable *global;
+    std::vector<APInt> constants;
+  };
+  std::vector<Cell> cells;
+  // Avoid speculative templates for unbounded arithmetic counters. The
+  // scalar proposals select a cheap finite-state vocabulary; they are not
+  // assumed here or by the reachable base check.
+  SmallPtrSet<const Value *, 16> bounded;
+  for (const Candidate &c : scalarCandidates)
+    if (c.terms.size() == 1 && c.terms.front().second.isOne() &&
+        !c.modulus && !c.ifSignedLE && !c.allowed.empty() &&
+        !c.allowed.front().isFullSet())
+      bounded.insert(c.terms.front().first);
+  SmallPtrSet<Function *, 16> reachable;
+  SmallVector<Function *, 16> work{&entry};
+  while (!work.empty()) {
+    Function *f = work.pop_back_val();
+    if (f->isDeclaration() || !reachable.insert(f).second)
+      continue;
+    for (Instruction &i : instructions(f))
+      if (auto *call = dyn_cast<CallBase>(&i))
+        if (Function *callee = ir::calledFunction(*call))
+          work.push_back(callee);
+  }
+  for (GlobalVariable &g : entry.getParent()->globals()) {
+    if (g.isConstant() || !g.getValueType()->isIntegerTy())
+      continue;
+    Cell cell{&g, {}};
+    bool scalar = true, written = false;
+    auto add = [&](const Value *v) {
+      if (auto *c = dyn_cast<ConstantInt>(v))
+        if (c->getType() == g.getValueType() &&
+            !is_contained(cell.constants, c->getValue()))
+          cell.constants.push_back(c->getValue());
+    };
+    if (g.hasInitializer())
+      add(g.getInitializer());
+    for (User *u : g.users()) {
+      if (auto *store = dyn_cast<StoreInst>(u)) {
+        scalar &= store->getPointerOperand() == &g && store->isSimple() &&
+                  store->getValueOperand()->getType() == g.getValueType();
+        if (reachable.contains(store->getFunction())) {
+          written = true;
+          add(store->getValueOperand());
+        }
+      } else if (auto *load = dyn_cast<LoadInst>(u)) {
+        scalar &= load->getPointerOperand() == &g && load->isSimple() &&
+                  load->getType() == g.getValueType();
+        if (reachable.contains(load->getFunction()))
+          for (User *use : load->users())
+            if (auto *cmp = dyn_cast<ICmpInst>(use)) {
+              add(cmp->getOperand(0));
+              add(cmp->getOperand(1));
+            }
+      } else
+        scalar = false;
+    }
+    if (scalar && written && !cell.constants.empty() &&
+        cell.constants.size() <= maxConstantsPerCell) {
+      llvm::sort(cell.constants, [](const APInt &a, const APInt &b) { return a.slt(b); });
+      cells.push_back(std::move(cell));
+    }
+  }
+  std::set<std::pair<unsigned, unsigned>> pairs;
+  for (Function *f : reachable) {
+    SmallVector<unsigned, 8> writes;
+    SmallPtrSet<Function *, 16> seen;
+    SmallVector<Function *, 16> callees{f};
+    while (!callees.empty() && writes.size() <= maxCellsPerWriter) {
+      Function *callee = callees.pop_back_val();
+      if (callee->isDeclaration() || !seen.insert(callee).second)
+        continue;
+      for (Instruction &i : instructions(callee)) {
+        if (auto *store = dyn_cast<StoreInst>(&i))
+          for (unsigned n = 0; n < cells.size(); ++n)
+            if (store->getPointerOperand() == cells[n].global && !is_contained(writes, n))
+              writes.push_back(n);
+        if (auto *call = dyn_cast<CallBase>(&i))
+          if (Function *target = ir::calledFunction(*call))
+            callees.push_back(target);
+      }
+    }
+    if (writes.size() > maxCellsPerWriter)
+      continue;
+    for (unsigned a : writes)
+      for (unsigned b : writes)
+        if (a != b && cells[a].global->getValueType() == cells[b].global->getValueType())
+          pairs.emplace(a, b);
+  }
+  std::vector<Candidate> out;
+  auto propose = [&](const BasicBlock *header, const Value *left, const Value *right,
+                     const std::vector<APInt> &constants) {
+    unsigned width = left->getType()->isIntegerTy()
+                         ? left->getType()->getIntegerBitWidth()
+                         : cast<GlobalVariable>(left)->getValueType()->getIntegerBitWidth();
+    APInt low = constants.front(), high = constants.back();
+    if (high.isMaxSignedValue())
+      return;
+    for (const APInt &scale : constants) {
+      if (scale.isZero())
+        continue;
+      for (APInt coefficient : {scale, -scale})
+        out.push_back({header, {{left, APInt(width, 1)}, {right, coefficient}},
+                       {ConstantRange(low, high + 1)}});
+    }
+  };
+  for (Function *f : reachable) {
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    for (Loop *loop : li.getLoopsInPreorder()) {
+      for (auto [a, b] : pairs)
+        propose(loop->getHeader(), cells[a].global, cells[b].global, cells[a].constants);
+      // Scalar replacement can turn private global cells into header phis.
+      // Keep that representation in the same finite family. Constants on
+      // their incoming expressions and comparisons supply the vocabulary.
+      SmallVector<const PHINode *, 8> phis;
+      for (const PHINode &phi : loop->getHeader()->phis())
+        if (phi.getType()->isIntegerTy() && bounded.contains(&phi))
+          phis.push_back(&phi);
+      if (phis.size() > maxCellsPerWriter)
+        continue;
+      for (const PHINode *phi : phis) {
+        std::vector<APInt> constants;
+        SmallPtrSet<const Value *, 32> seen;
+        SmallVector<const Value *, 16> values{phi};
+        auto add = [&](const Value *v) {
+          if (auto *c = dyn_cast<ConstantInt>(v))
+            if (c->getType() == phi->getType() && !is_contained(constants, c->getValue()))
+              constants.push_back(c->getValue());
+        };
+        while (!values.empty() && constants.size() <= maxConstantsPerCell) {
+          const Value *value = values.pop_back_val();
+          if (!seen.insert(value).second)
+            continue;
+          add(value);
+          for (const User *u : value->users())
+            if (auto *cmp = dyn_cast<ICmpInst>(u)) {
+              add(cmp->getOperand(0));
+              add(cmp->getOperand(1));
+            }
+          if (auto *inst = dyn_cast<Instruction>(value))
+            if (isa<PHINode, BinaryOperator, SelectInst>(inst))
+              for (const Value *operand : inst->operand_values())
+                if (operand->getType() == phi->getType() &&
+                    !(isa<BinaryOperator>(inst) && isa<ConstantInt>(operand)))
+                  values.push_back(operand);
+        }
+        if (constants.empty() || constants.size() > maxConstantsPerCell)
+          continue;
+        llvm::sort(constants, [](const APInt &a, const APInt &b) { return a.slt(b); });
+        for (const PHINode *other : phis)
+          if (other != phi && other->getType() == phi->getType())
+            propose(loop->getHeader(), phi, other, constants);
+        if (phis.size() + cells.size() <= maxCellsPerWriter)
+          for (const Cell &cell : cells)
+            if (cell.global->getValueType() == phi->getType()) {
+              propose(loop->getHeader(), phi, cell.global, constants);
+              propose(loop->getHeader(), cell.global, phi, cell.constants);
+            }
+      }
+    }
+  }
+  return out;
+}
+
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences) {
   std::vector<Candidate> out =
       additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry);
+  // Relational templates can require several refutation queries. Existing
+  // scalar/recurrence claims often prove the loop without them, so use the
+  // ordinary inconclusive-step retry rather than making eager obligations.
+  if (additionalRecurrences) {
+    auto scalar = intervalCandidates(entry);
+    for (auto &c : globalCellCandidates(entry, scalar))
+      out.push_back(std::move(c));
+  }
   // A counting loop's phi reaches the object's size on its last test, so the
   // size bound would be wrong there and cost a restart; the intervals bound
   // such a phi already. Only a phi they leave unbounded gets a size bound.

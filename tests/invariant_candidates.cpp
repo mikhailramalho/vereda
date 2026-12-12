@@ -129,7 +129,59 @@ head:
   }
 }
 
+// Calls select a local pair even when the stores live in different callees.
+// A large writer is declined as a whole; escaping cells are never operands.
+static void globalCellRelations() {
+  auto make = [](unsigned count, bool escape) {
+    std::string ir;
+    for (unsigned n = 0; n < count; ++n)
+      ir += "@g" + std::to_string(n) + " = global i32 0\n";
+    ir += "declare void @escape(ptr)\n";
+    for (unsigned n = 0; n < count; ++n)
+      ir += "define void @write" + std::to_string(n) +
+            "() { store i32 2, ptr @g" + std::to_string(n) + " ret void }\n";
+    ir += "define void @main() { entry: br label %head\nhead:\n";
+    for (unsigned n = 0; n < count; ++n)
+      ir += "call void @write" + std::to_string(n) + "()\n";
+    if (escape)
+      ir += "call void @escape(ptr @g0)\n";
+    ir += "br label %head }\n";
+    return parse(ir);
+  };
+  for (auto [count, escape, expected] : {
+           std::tuple{2u, false, 4u}, {8u, false, 112u},
+           {9u, false, 0u}, {2u, true, 0u}}) {
+    auto module = make(count, escape);
+    auto eager = reachableCandidates(*module->getFunction("main"));
+    assert(none_of(eager, [](const Candidate &c) { return c.terms.size() == 2; }));
+    auto cs = reachableCandidates(*module->getFunction("main"), true);
+    unsigned relations = 0;
+    for (const Candidate &c : cs)
+      if (c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
+          isa<GlobalVariable>(c.terms[1].first)) {
+        ++relations;
+        assert(c.allowed.front() == ConstantRange(APInt(32, 0), APInt(32, 3)));
+      }
+    assert(relations == expected);
+  }
+  auto mixed = parse(R"(
+@g = global i32 0
+define void @main() {
+entry:
+  br label %head
+head:
+  %p = phi i32 [0, %entry], [2, %head]
+  store i32 2, ptr @g
+  br label %head
+}
+)");
+  auto cs = described(reachableCandidates(*mixed->getFunction("main"), true));
+  assert(is_contained(cs, std::string("%p + -2*@g in [0,3)")));
+  assert(is_contained(cs, std::string("@g + -2*%p in [0,3)")));
+}
+
 int main() {
+  globalCellRelations();
   descriptionText();
   conditionalCounterBounds();
   // Joint path equalities are optional refinements, not eager obligations.
