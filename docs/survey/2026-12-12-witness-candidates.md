@@ -103,4 +103,4 @@ widths. The regression suite combines two shadowed variables with
 macros at opposite ends of conditions, and checks a mixed file in
 which one expression is valid only on LP64.
 
-Follow-up issues: Support do-while, for(;;), widened variables and all-checks mode, recover predicates that remain control flow or lose debug bindings, measure fresh tool witnesses on the wider loop suite, and establish exact source correspondence for witness validation.
+Follow-up issues: #1725 (do-while, for(;;), macro loop keywords, widened variables, all-checks mode, and remainder in the claim check).
