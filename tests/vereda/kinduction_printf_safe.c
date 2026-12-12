@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 3
-// RUN: -m64 --k-induction --max-k-step 3
+// RUN: -m32 --incremental-bmc --k-induction --max-k-step 3
+// RUN: -m64 --incremental-bmc --k-induction --max-k-step 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT-NOT: VERIFICATION FAILED

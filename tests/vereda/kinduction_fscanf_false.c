@@ -3,10 +3,7 @@
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A scanned value violates the assertion in the next iteration.
-// Use the standard prototype without the host header's nonnull attribute.
-typedef struct _IO_FILE FILE;
-extern FILE *stdin;
-extern int fscanf(FILE *, const char *, ...);
+#include <stdio.h>
 extern void __VERIFIER_assert(int);
 extern int __VERIFIER_nondet_int(void);
 int main(void) {
