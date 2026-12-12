@@ -556,6 +556,78 @@ static long double fp_scale_l(int e) {
   return v.f;
 }
 
+// Balanced decimal tables contain only powers admitted by each format.
+// The exact-path range check ensures that the index is in the chosen table.
+#define FP_POW10_10(TYPE, e) \
+  (e <= 5 ? \
+    (e <= 2 ? \
+      (e <= 1 ? (e <= 0 ? (TYPE)1e0L : (TYPE)1e1L) : (TYPE)1e2L) \
+    : \
+      (e <= 4 ? (e <= 3 ? (TYPE)1e3L : (TYPE)1e4L) : (TYPE)1e5L)) \
+  : \
+    (e <= 8 ? \
+      (e <= 7 ? (e <= 6 ? (TYPE)1e6L : (TYPE)1e7L) : (TYPE)1e8L) \
+    : \
+      (e <= 9 ? (TYPE)1e9L : (TYPE)1e10L)))
+#define FP_POW10_22(TYPE, e) \
+  (e <= 11 ? \
+    (e <= 5 ? \
+      (e <= 2 ? \
+        (e <= 1 ? (e <= 0 ? (TYPE)1e0L : (TYPE)1e1L) : (TYPE)1e2L) \
+      : \
+        (e <= 4 ? (e <= 3 ? (TYPE)1e3L : (TYPE)1e4L) : (TYPE)1e5L)) \
+    : \
+      (e <= 8 ? \
+        (e <= 7 ? (e <= 6 ? (TYPE)1e6L : (TYPE)1e7L) : (TYPE)1e8L) \
+      : \
+        (e <= 10 ? (e <= 9 ? (TYPE)1e9L : (TYPE)1e10L) : (TYPE)1e11L))) \
+  : \
+    (e <= 17 ? \
+      (e <= 14 ? \
+        (e <= 13 ? (e <= 12 ? (TYPE)1e12L : (TYPE)1e13L) : (TYPE)1e14L) \
+      : \
+        (e <= 16 ? (e <= 15 ? (TYPE)1e15L : (TYPE)1e16L) : (TYPE)1e17L)) \
+    : \
+      (e <= 20 ? \
+        (e <= 19 ? (e <= 18 ? (TYPE)1e18L : (TYPE)1e19L) : (TYPE)1e20L) \
+      : \
+        (e <= 21 ? (TYPE)1e21L : (TYPE)1e22L))))
+#define FP_POW10_27(TYPE, e) \
+  (e <= 13 ? \
+    (e <= 6 ? \
+      (e <= 3 ? \
+        (e <= 1 ? \
+          (e <= 0 ? (TYPE)1e0L : (TYPE)1e1L) \
+        : \
+          (e <= 2 ? (TYPE)1e2L : (TYPE)1e3L)) \
+      : \
+        (e <= 5 ? (e <= 4 ? (TYPE)1e4L : (TYPE)1e5L) : (TYPE)1e6L)) \
+    : \
+      (e <= 10 ? \
+        (e <= 8 ? \
+          (e <= 7 ? (TYPE)1e7L : (TYPE)1e8L) \
+        : \
+          (e <= 9 ? (TYPE)1e9L : (TYPE)1e10L)) \
+      : \
+        (e <= 12 ? (e <= 11 ? (TYPE)1e11L : (TYPE)1e12L) : (TYPE)1e13L))) \
+  : \
+    (e <= 20 ? \
+      (e <= 17 ? \
+        (e <= 15 ? \
+          (e <= 14 ? (TYPE)1e14L : (TYPE)1e15L) \
+        : \
+          (e <= 16 ? (TYPE)1e16L : (TYPE)1e17L)) \
+      : \
+        (e <= 19 ? (e <= 18 ? (TYPE)1e18L : (TYPE)1e19L) : (TYPE)1e20L)) \
+    : \
+      (e <= 24 ? \
+        (e <= 22 ? \
+          (e <= 21 ? (TYPE)1e21L : (TYPE)1e22L) \
+        : \
+          (e <= 23 ? (TYPE)1e23L : (TYPE)1e24L)) \
+      : \
+        (e <= 26 ? (e <= 25 ? (TYPE)1e25L : (TYPE)1e26L) : (TYPE)1e27L))))
+
 // The integer and scale must both be exact in the destination format. One
 // multiplication/division then rounds once, including for strtof. Outside
 // this range a wrong rounding would be a wrong answer; nondeterminism is not.
@@ -587,36 +659,8 @@ TYPE NAME(const char *s, char **end) { \
       int e = r.exponent < 0 ? -r.exponent : r.exponent; \
       TYPE scale; \
       if (r.hex) scale = SCALE(r.exponent); \
-      else switch (e) { \
-        case 0: scale = 1e0L; break; \
-        case 1: scale = 1e1L; break; \
-        case 2: scale = 1e2L; break; \
-        case 3: scale = 1e3L; break; \
-        case 4: scale = 1e4L; break; \
-        case 5: scale = 1e5L; break; \
-        case 6: scale = 1e6L; break; \
-        case 7: scale = 1e7L; break; \
-        case 8: scale = 1e8L; break; \
-        case 9: scale = 1e9L; break; \
-        case 10: scale = 1e10L; break; \
-        case 11: scale = 1e11L; break; \
-        case 12: scale = 1e12L; break; \
-        case 13: scale = 1e13L; break; \
-        case 14: scale = 1e14L; break; \
-        case 15: scale = 1e15L; break; \
-        case 16: scale = 1e16L; break; \
-        case 17: scale = 1e17L; break; \
-        case 18: scale = 1e18L; break; \
-        case 19: scale = 1e19L; break; \
-        case 20: scale = 1e20L; break; \
-        case 21: scale = 1e21L; break; \
-        case 22: scale = 1e22L; break; \
-        case 23: scale = 1e23L; break; \
-        case 24: scale = 1e24L; break; \
-        case 25: scale = 1e25L; break; \
-        case 26: scale = 1e26L; break; \
-        default: scale = 1e27L; break; \
-      } \
+      else scale = POW == 10 ? FP_POW10_10(TYPE, e) : \
+                   POW == 22 ? FP_POW10_22(TYPE, e) : FP_POW10_27(TYPE, e); \
       v = (TYPE)r.n; \
       if (!r.hex && r.exponent < 0) v /= scale; else v *= scale; \
       if (v == INF) errno = ERANGE; \
@@ -655,6 +699,9 @@ FP_MODEL(strtold, long double, __VERIFIER_nondet_long_double, fp_scale_l, LDBL_M
          19, 27, LDBL_MIN_EXP, LDBL_MAX_EXP, LDBL_MIN_10_EXP, LDBL_MAX_10_EXP, -4950,
          LDBL_MIN, LDBL_MAX, __builtin_infl(), __builtin_nanl(""))
 #undef FP_MODEL
+#undef FP_POW10_10
+#undef FP_POW10_22
+#undef FP_POW10_27
 
 // glibc's internal entry points; grouping is ignored in the C locale.
 float __strtof_internal(const char *s, char **end, int group) {
