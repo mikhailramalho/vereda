@@ -1,13 +1,10 @@
-// RUN: -m32 --k-induction --max-k-step 3
-// RUN: -m64 --k-induction --max-k-step 3
+// RUN: -m32 --incremental-bmc --k-induction --max-k-step 3
+// RUN: -m64 --incremental-bmc --k-induction --max-k-step 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // EXPECT-NOT: VERIFICATION FAILED
 // Constant scalar conversions are covered by the induction havoc.
-// Use the standard prototype without the host header's nonnull attribute.
-typedef struct _IO_FILE FILE;
-extern FILE *stdin;
-extern int fscanf(FILE *, const char *, ...);
+#include <stdio.h>
 extern void __VERIFIER_assert(int);
 int main(void) {
   int x, s = 0;

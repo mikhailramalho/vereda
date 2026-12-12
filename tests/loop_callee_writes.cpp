@@ -52,9 +52,10 @@ exit:
 }
 
 static void rejects(const std::string &defs, const std::string &body,
-                    StringRef reason, const std::string &signature = "ptr %p, ptr %q") {
+                    StringRef reason, const std::string &signature = "ptr %p, ptr %q",
+                    const std::string &entry = "") {
   bool rejected = false;
-  try { inspect(defs, body, [](auto &, auto &, auto &) {}, signature); }
+  try { inspect(defs, body, [](auto &, auto &, auto &) {}, signature, entry); }
   catch (const vereda::Unsupported &e) { rejected = StringRef(e.what()).contains(reason); }
   assert(rejected);
 }
@@ -86,6 +87,70 @@ int main() {
     %offset = add i32 %address, 1
     store i32 %offset, ptr @g)", [](auto &w, auto &, auto &) {
     assert(w.externalEffects && w.scalarOnly && w.mayStoreProvenance);
+  });
+  const std::string scalarForwarding = R"(
+  declare i32 @__VERIFIER_nondet_int()
+  declare void @external()
+  define void @record(i32 %value) {
+    store i32 %value, ptr @g
+    ret void
+  }
+  define void @forward(i32 %value) {
+    call void @record(i32 %value)
+    ret void
+  })";
+  inspect(scalarForwarding, R"(
+    %fresh = call i32 @__VERIFIER_nondet_int()
+    %masked = and i32 %fresh, 1
+    call void @forward(i32 %masked)
+    call void @record(i32 0)
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.scalarOnly && !w.mayStoreProvenance);
+  });
+  // Every site matters, including one reached after a proved scalar site.
+  for (const std::string &value : {
+           std::string("%value = ptrtoint ptr %p to i32"),
+           std::string("%value = load i32, ptr %p")})
+    inspect(scalarForwarding, R"(
+      call void @forward(i32 0)
+      )" + value + R"(
+      call void @forward(i32 %value)
+      call void @external())", [](auto &w, auto &, auto &) {
+      assert(w.externalEffects && w.mayStoreProvenance);
+    });
+  inspect(scalarForwarding, R"(
+    call void @forward(i32 %value)
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  }, "i32 %value");
+  // A scalar result from an ordinary call has not been proved provenance-free.
+  inspect(scalarForwarding + "\ndeclare i32 @ordinary()", R"(
+    %value = call i32 @ordinary()
+    call void @forward(i32 %value)
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  });
+  inspect(R"(
+    declare float @__VERIFIER_nondet_float()
+    declare void @external()
+    @scalar_float = global float 0.0
+  )", R"(
+    %value = call float @__VERIFIER_nondet_float()
+    store float %value, ptr @scalar_float
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.scalarOnly && !w.mayStoreProvenance);
+  });
+  inspect(R"(
+    declare void @external()
+    define i32 @__VERIFIER_nondet_defined(ptr %p) {
+      %bits = ptrtoint ptr %p to i32
+      ret i32 %bits
+    }
+  )", R"(
+    %value = call i32 @__VERIFIER_nondet_defined(ptr %p)
+    store i32 %value, ptr @g
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
   });
   // Allocation is excluded even when its declaration promises no memory writes.
   inspect("declare ptr @malloc(i64) memory(none)",
@@ -208,7 +273,7 @@ int main() {
     %v = load ptr, ptr %slot
     call void @step(ptr %v)
     ret void
-  })", "call void @loaded(ptr %p)", "foreign instruction");
+  })", "call void @loaded(ptr %p)", "foreign callee pointer");
   rejects(Step + R"(define void @frozen(ptr %slot) {
     %loaded = load ptr, ptr %slot
     %v = freeze ptr %loaded
@@ -221,7 +286,7 @@ int main() {
     call void @step(ptr %v)
     ret void
   })", "call void @returned(ptr %p)", "foreign instruction");
-  rejects(Step + R"(define void @merged(ptr %p, ptr %q) {
+  const std::string merged = Step + R"(define void @merged(ptr %p, ptr %q) {
     %c = icmp eq ptr %p, null
     br i1 %c, label %left, label %right
   left:
@@ -232,7 +297,69 @@ int main() {
     %v = phi ptr [%p, %left], [%q, %right]
     call void @step(ptr %v)
     ret void
-  })", "call void @merged(ptr %p, ptr %q)", "foreign instruction");
+  })";
+  inspect(merged, "call void @merged(ptr @g, ptr %local)",
+          [](auto &w, auto &, auto &m) {
+    assert(w.usesMappedRoots && w.pointerRoots.empty() && w.objects.size() == 2);
+    assert(w.objects.contains(m.getGlobalVariable("g")));
+  }, "ptr %p, ptr %q", "%local = alloca i32\n");
+  // The slot changes after the saved load, before the header. Re-reading
+  // it there would cover @g while the actual write still targets %saved.
+  rejects(merged + "\n@saved_target = global i32 0\n@slot = global ptr @saved_target\n",
+          "call void @merged(ptr %saved, ptr @g)", "foreign callee pointer",
+          "ptr %p, ptr %q", "%saved = load ptr, ptr @slot\nstore ptr @g, ptr @slot\n");
+  // One unexplained incoming arm invalidates the entire phi proof.
+  rejects(merged, "call void @merged(ptr @g, ptr %q)", "foreign callee pointer");
+  rejects(Step + R"(define void @cycle(i1 %more) {
+  entry:
+    br label %loop
+  loop:
+    %v = phi ptr [@g, %entry], [%v, %loop]
+    call void @step(ptr %v)
+    br i1 %more, label %loop, label %exit
+  exit:
+    ret void
+  })", "call void @cycle(i1 false)", "foreign callee pointer");
+  inspect(Step + R"(
+  @slot = global { i32, ptr } zeroinitializer
+  @other = global { i32, ptr } zeroinitializer
+  define void @loaded_slots(ptr %p) {
+    %field = getelementptr { i32, ptr }, ptr %p, i64 0, i32 1
+    %v = load ptr, ptr %field
+    call void @step(ptr %v)
+    ret void
+  })", "call void @loaded_slots(ptr @slot)\ncall void @loaded_slots(ptr @other)",
+          [](auto &w, auto &, auto &m) {
+    assert(w.usesMappedRoots && w.objects.empty() && w.pointerRoots.empty());
+    assert(w.pointerSlots.size() == 2);
+    assert(w.pointerSlots[0].object == m.getGlobalVariable("slot"));
+    assert(w.pointerSlots[1].object == m.getGlobalVariable("other"));
+    assert(w.pointerSlots[0].offset == 8 && w.pointerSlots[1].offset == 8);
+  });
+  rejects(Step + R"(
+  @slot = global ptr null
+  define void @nested() {
+    %link = load ptr, ptr @slot
+    %v = load ptr, ptr %link
+    call void @step(ptr %v)
+    ret void
+  })", "call void @nested()", "foreign callee pointer");
+  rejects(Step + R"(
+  @slot = global ptr @g
+  define void @volatile_load() {
+    %v = load volatile ptr, ptr @slot
+    call void @step(ptr %v)
+    ret void
+  })", "call void @volatile_load()", "foreign callee pointer");
+  rejects(R"(
+  @slot = global ptr @g
+  define void @roundtrip() {
+    %v = load ptr, ptr @slot
+    %integer = ptrtoint ptr %v to i64
+    %p = inttoptr i64 %integer to ptr
+    store i32 1, ptr %p
+    ret void
+  })", "call void @roundtrip()", "foreign callee pointer");
   inspect(Identity + R"(define void @first(ptr %p, ptr %unused) {
     store i32 1, ptr %p
     ret void

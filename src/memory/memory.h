@@ -655,7 +655,17 @@ private:
   };
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
-  llvm::DenseMap<const void *, std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>> provBelow;
+  using ProvEntry = std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>;
+  llvm::DenseMap<const void *, ProvEntry> provBelow;
+  ProvEntry &provenanceEdges(encode::Term array);
+  struct CandidateSet {
+    llvm::SmallVector<uint64_t, 4> ids;
+    bool fromMemory = false;
+  };
+  // Index-independent results, before expanding the current exposed set.
+  llvm::DenseMap<const void *, CandidateSet> arrayCandidates[2]; // indexed by integers
+  llvm::DenseSet<const void *> candidateLeaves; // queried provBelow entries, including misses
+  void collectCandidates(encode::Term root, bool integers, bool arrayRoot, CandidateSet &result);
   // Constant-index stores above an array's first unexplained write. The
   // immutable array is retained as the cache key; newer versions share the
   // persistent byte map of a cached prefix. Offset arrays use object zero.
