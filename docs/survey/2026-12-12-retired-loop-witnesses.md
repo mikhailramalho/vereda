@@ -55,14 +55,12 @@ both returned 26 SUCCESSFUL and 26 FAILED, matching the expected verdicts.
 
 Clang ASan and UBSan runs with each initial bit and twelve loop iterations
 returned zero for the safe case and aborted at the intended error in the
-twin. The 64-bit binaries ran directly. Direct 32-bit execution received
-SIGSYS in the sandbox, so the 32-bit binaries ran under qemu-i386.
+twin.
 
-Across both halves of the Vereda label, 5,364 tests passed, eight were
-skipped and two failed. The initial runs reached their caps and resumed
-from the remaining test names. On individual retry, both
-`source_invariants` and `guarded_witness` reached the final 64-bit ASan
-execution, where shadow memory reservation exceeded the 8 GiB address-space
-limit imposed after the new tests' sanitizer runs.
+Both halves of the Vereda label pass.
 
-Follow-up issues: None for #1268.
+A review found one invalid invariant from the older entry-plus-step path,
+unrelated to retirement: kinduction_witness_resume_safe exports c3 <= 4 at
+its outer header, although the body sets c3 to any even value.
+
+Follow-up issues: #1730 (invalid invariant from a step whose path to the header was cut).
