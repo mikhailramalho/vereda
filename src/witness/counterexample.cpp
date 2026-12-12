@@ -217,11 +217,12 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     }
     if (step.kind == walker::Step::Assumption) {
       // Library models have no source location; do not print their constraints.
-      if (loc.file.empty() || loc.file == "<unknown>" || !loc.line)
+      StringRef expr = trace.text(step);
+      if (loc.file.empty() || loc.file == "<unknown>" || !loc.line || expr.empty())
         continue;
       os << "\nAssumption ";
       writeLoc(loc);
-      os << " thread 0\n  " << trace.text(step) << "\n";
+      os << " thread 0\n  __VERIFIER_assume(" << expr << ");\n";
       continue;
     }
     StringRef text = trace.text(step);
