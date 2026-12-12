@@ -2837,7 +2837,9 @@ private:
 
     // Evaluate the proposal once at a fresh index. Loads are from the
     // immutable snapshot, never the assumed lambda or a previous iteration.
-    Term j = enc.fresh(phi->getType(), "prefix.index");
+    unsigned indexWidth = std::min(width, bits - Log2_32(bytes));
+    Term indexSymbol = enc.fresh(IntegerType::get(ty->getContext(), indexWidth), "prefix.index");
+    Term j = enc.resize(indexSymbol, width, false);
     Term off = t.mul(enc.resize(j, bits, false), t.bv(bytes, bits));
     DenseMap<const Value *, Term> values;
     values[phi] = j;
@@ -2898,6 +2900,8 @@ private:
       value = rhs(store->getValueOperand());
     if (!limit && !value)
       return {};
+    if (value)
+      value = t.pointwisePolynomial(value);
     auto allowed = [&t = t, upper, limit](Term x) {
       return upper ? t.ule(x, limit) : t.ule(limit, x);
     };
@@ -2913,10 +2917,10 @@ private:
     auto expected = [=, this](Term cur) {
       memory::State state = snapshot;
       mem.summarise(state, base, bytes, ty, enc.resize(cur, bits, false),
-                    [&t = t, j, lo, value, bits, width](const Term &n) {
+                    [&t = t, indexSymbol, indexWidth, lo, value, bits, width](const Term &n) {
         Term index = width < bits ? t.extract(n, width - 1, 0)
                    : width > bits ? t.zext(n, width - bits) : n;
-        return std::make_pair(t.ule(lo, index), t.substitute(value, j, index));
+        return std::make_pair(t.ule(lo, index), t.substitute(value, indexSymbol, t.extract(index, indexWidth - 1, 0)));
       });
       return state;
     };
@@ -4706,6 +4710,11 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      // Normalize around this iteration's counter, even when its current
+      // value is the preceding counter plus one. Its square must remain
+      // the same monomial as a prefix instantiated at that counter.
+      if (phi.getType()->isIntegerTy())
+        t.polynomialVariable(r);
       // common() cannot transfer bounds between differently named values.
       learnPhiRange(arrivals, p, r);
       ++p;

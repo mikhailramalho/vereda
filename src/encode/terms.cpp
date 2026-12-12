@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <numeric>
+#include <map>
+#include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
 
@@ -180,6 +182,7 @@ void Terms::releaseWalkTables() {
   decltype(sranges)().swap(sranges);
   decltype(zeroBits)().swap(zeroBits);
   decltype(freeOf)().swap(freeOf);
+  decltype(polynomialVariables)().swap(polynomialVariables);
   walkDone = true;
 }
 
@@ -1043,6 +1046,147 @@ unsigned Terms::unsignedBits(const Ref &root) {
   }
 }
 
+// Expand a univariate ring expression at its original width. Other leaves
+// are atoms; two different atoms or a width change leave the product alone.
+// APInt coefficients implement exactly Z/(2^w), including negative constants.
+Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
+  using Polynomial = std::map<uint64_t, APInt>;
+  unsigned w = a.width();
+  Ref variable;
+  llvm::DenseMap<const void *, Polynomial> done;
+  auto arithmetic = [&](Ref x) {
+    const Node *n = node(x);
+    return n && !polynomialVariables.count(x.id()) &&
+           (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
+  };
+  auto coefficient = [&](Polynomial &p, uint64_t degree, const APInt &c) {
+    auto [it, fresh] = p.try_emplace(degree, c);
+    if (!fresh)
+      it->second += c;
+    if (it->second.isZero())
+      p.erase(it);
+  };
+  auto product = [&](const Polynomial &p, const Polynomial &q) -> std::optional<Polynomial> {
+    Polynomial r;
+    for (const auto &[i, x] : p)
+      for (const auto &[j, y] : q) {
+        if (i > std::numeric_limits<uint64_t>::max() - j)
+          return std::nullopt;
+        coefficient(r, i + j, x * y);
+      }
+    return r;
+  };
+  llvm::SmallVector<Ref, 16> work{a, b};
+  while (!work.empty()) {
+    Ref x = work.back();
+    if (done.count(x.id())) {
+      work.pop_back();
+      continue;
+    }
+    if (x.width() != w)
+      return {};
+    if (const APInt *c = constant(x)) {
+      coefficient(done[x.id()], 0, *c);
+    } else if (arithmetic(x)) {
+      const Node n = *node(x);
+      if (!done.count(n.a.id())) {
+        work.push_back(n.a);
+        continue;
+      }
+      if (!done.count(n.b.id())) {
+        work.push_back(n.b);
+        continue;
+      }
+      const auto &p = done.find(n.a.id())->second;
+      const auto &q = done.find(n.b.id())->second;
+      Polynomial r;
+      if (n.op == Op::Mul) {
+        auto pq = product(p, q);
+        if (!pq)
+          return {};
+        r = std::move(*pq);
+      } else {
+        r = p;
+        for (const auto &[i, c] : q)
+          coefficient(r, i, n.op == Op::Add ? c : -c);
+      }
+      done.try_emplace(x.id(), std::move(r));
+    } else {
+      if (variable && variable != x)
+        return {};
+      variable = x;
+      done[x.id()].emplace(1, APInt(w, 1));
+    }
+    work.pop_back();
+  }
+  std::optional<Polynomial> p;
+  const auto &left = done.find(a.id())->second, &right = done.find(b.id())->second;
+  if (op == Op::Mul)
+    p = product(left, right);
+  else {
+    p = left;
+    for (const auto &[i, c] : right)
+      coefficient(*p, i, op == Op::Add ? c : -c);
+  }
+  if (!p)
+    return {};
+  buildingPolynomial = true;
+  Ref result = bv(0, w);
+  for (const auto &[degree, c] : *p) {
+    Ref power = bv(1, w), factor = variable;
+    for (uint64_t n = degree; n; n >>= 1) {
+      if (n & 1)
+        power = mul(power, factor);
+      if (n > 1)
+        factor = mul(factor, factor);
+    }
+    result = add(result, mul(power, bv(c)));
+  }
+  buildingPolynomial = false;
+  return result;
+}
+
+// A composed byte load can have a frame choice around its polynomial.
+// Normalize independently on each arm, retaining every frame condition and
+// every unsupported value. Equal choices are paired rather than multiplied.
+Ref Terms::pointwisePolynomial(Ref value) {
+  llvm::DenseMap<const void *, Ref> done;
+  std::function<Ref(Op, Ref, Ref)> combine = [&](Op op, Ref a, Ref b) -> Ref {
+    const Node *na = node(a), *nb = node(b);
+    bool ca = na && na->op == Op::Ite, cb = nb && nb->op == Op::Ite;
+    if (ca) {
+      Node x = *na;
+      if (cb && x.a == nb->a) {
+        Node y = *nb;
+        return ite(x.a, combine(op, x.b, y.b), combine(op, x.c, y.c));
+      }
+      return ite(x.a, combine(op, x.b, b), combine(op, x.c, b));
+    }
+    if (cb) {
+      Node y = *nb;
+      return ite(y.a, combine(op, a, y.b), combine(op, a, y.c));
+    }
+    if (Ref r = polynomialBinary(a, b, op))
+      return r;
+    return op == Op::Add ? add(a, b) : op == Op::Sub ? sub(a, b) : mul(a, b);
+  };
+  std::function<Ref(Ref)> visit = [&](Ref x) -> Ref {
+    if (auto it = done.find(x.id()); it != done.end())
+      return it->second;
+    Ref r = x;
+    if (const Node *n = node(x)) {
+      Node copy = *n;
+      if (copy.op == Op::Ite)
+        r = ite(copy.a, visit(copy.b), visit(copy.c));
+      else if (copy.op == Op::Add || copy.op == Op::Sub || copy.op == Op::Mul)
+        r = combine(copy.op, visit(copy.a), visit(copy.b));
+    }
+    done.try_emplace(x.id(), r);
+    return r;
+  };
+  return visit(value);
+}
+
 Ref Terms::mul(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -1056,6 +1200,9 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     // constant regrouping shapes used by division and remainder folds.
     // A prefix select can expose more leading zeros than the store's
     // counter. Keep their products in the same uninterpreted function.
+    if (preserveProductWidth && !buildingPolynomial)
+      if (Ref r = polynomialBinary(a, b, Op::Mul))
+        return r;
     if (!ca && !cb && !preserveProductWidth) {
       uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
       if (k < a.width())
@@ -1228,6 +1375,32 @@ Ref Terms::lshr(const Ref &a0, const Ref &b0) {
     unsigned w = a.width();
     if (cb->uge(w)) return bv(0, w);
     const Node *n = node(a);
+    // Adding a byte displacement below an aligned element cannot carry
+    // into the element index, including when the address wraps modulo 2^w.
+    unsigned shift = cb->getZExtValue();
+    if (n && n->op == Op::Add) {
+      Ref base = n->a;
+      const APInt *offset = constant(n->b);
+      if (!offset) {
+        base = n->b;
+        offset = constant(n->a);
+      }
+      if (offset && offset->getActiveBits() <= shift && zeros(base) >= shift) {
+        a = base;
+        continue;
+      }
+    }
+    // Drop exactly the low bits lost by a power-of-two address scale.
+    if (n && n->op == Op::Mul) {
+      Ref base = n->a;
+      const APInt *scale = constant(n->b);
+      if (!scale) {
+        base = n->b;
+        scale = constant(n->a);
+      }
+      if (scale && scale->isPowerOf2() && scale->logBase2() == shift)
+        return zext(extract(base, w - shift - 1, 0), shift);
+    }
     const APInt *c1 = n && n->op == Op::LShr ? constant(n->b) : nullptr;
     if (!c1 || c1->uge(w)) return make({Op::LShr, a, b});
     b = bv(*c1 + *cb);
@@ -1510,6 +1683,22 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
         if (Ref x = extractConst(n->b, hi, lo))
           if (Ref y = extractConst(n->c, hi, lo))
             return ite(n->a, x, y);
+        break;
+      }
+      case Op::Add:
+      case Op::Sub: {
+        Ref base = n->a;
+        const APInt *c = constant(n->b);
+        bool subtract = n->op == Op::Sub;
+        if (!c && !subtract) {
+          base = n->b;
+          c = constant(n->a);
+        }
+        // Low address bits are exactly the displacement modulo 2^(hi+1).
+        if (c && hi < zeros(base)) {
+          APInt offset = subtract ? -*c : *c;
+          return bv(offset.extractBits(hi - lo + 1, lo));
+        }
         break;
       }
       case Op::Extract:

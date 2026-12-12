@@ -633,10 +633,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // Exact refinement can publish backend expressions in a temporary scope.
       state.terms.publishLayout();
       state.terms.abstractDivisions();
+      bool prefixes = any_of(candidates.list, [](const auto &c) { return c.prefixStore != nullptr; });
+      if (prefixes)
+        state.terms.normalisePolynomials();
       if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
-        state.terms.abstractProducts(any_of(candidates.list, [](const auto &c) {
-          return c.prefixStore != nullptr;
-        }));
+        state.terms.abstractProducts(prefixes);
       state.terms.abstractFloatingPoint();
       if (state.resumable())
         info() << "Resuming inductive step at bound " << k << "\n";
@@ -693,6 +694,16 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (!dump(name + ".smt2",
                   [&](raw_ostream &os) { os << formula; }))
           return createStringError(inconvertibleErrorCode(), "cannot write inductive step formula");
+        if (!dump(name + ".claims.txt", [&](raw_ostream &os) {
+              for (size_t i = 0; i < state.checks.size(); ++i) {
+                const auto &check = state.checks[i];
+                std::string expression;
+                state.terms.solverTerm(check.violated)->dump(expression);
+                os << "Check " << i << ": " << check.comment << " at " << check.loc.str()
+                   << "\nViolation: " << expression << "\n\n";
+              }
+            }))
+          return createStringError(inconvertibleErrorCode(), "cannot write inductive step claims");
         if (dumpSMTOnly)
           return false;
       }
