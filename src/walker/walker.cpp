@@ -2215,6 +2215,7 @@ private:
       // Keep this list explicit: a new helper needs its effects reviewed here.
       if (callee->isDeclaration() &&
           (n == "__vereda_check_deref" || n == "__vereda_check_nonnull" ||
+           n == "__ubsan_handle_nonnull_arg" ||
            n == "__vereda_check_access" || n == "__vereda_check_alignment" ||
            n == "__vereda_check_same_object" || n == "__vereda_check_call" ||
            n == "__vereda_check_divisor" || n == "__vereda_check_count_zero" ||

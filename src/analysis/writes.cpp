@@ -372,6 +372,9 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "__vereda_library_held" ||
          // The walker turns this trap into a check, with no memory write.
          name == "llvm.ubsantrap" ||
+         // The failing branch carries the nonnull test. The walker reports
+         // it without reading the diagnostic descriptor or changing memory.
+         name == "__ubsan_handle_nonnull_arg" ||
          name == "__ubsan_handle_divrem_overflow_abort" ||
          name == "__ubsan_handle_invalid_builtin_abort" ||
          name == "__ubsan_handle_float_cast_overflow_abort" || name.starts_with("llvm.lifetime") ||
