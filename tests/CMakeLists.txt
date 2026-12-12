@@ -314,6 +314,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-commutative-sharing PRIVATE libvereda)
   add_test(NAME vereda/commutative_sharing COMMAND vereda-commutative-sharing)
   set_tests_properties(vereda/commutative_sharing PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-difference-buckets difference_buckets.cpp)
+  target_link_libraries(vereda-difference-buckets PRIVATE libvereda)
+  add_test(NAME vereda/difference_buckets COMMAND vereda-difference-buckets)
+  set_tests_properties(vereda/difference_buckets PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/banner
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/banner.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")

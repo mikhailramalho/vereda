@@ -10,6 +10,7 @@
 #include <llvm/IR/Instructions.h>
 #include <map>
 #include <optional>
+#include <set>
 
 using namespace llvm;
 
@@ -88,7 +89,8 @@ std::vector<std::vector<APInt>> kernel(std::vector<std::vector<APInt>> rows,
 }
 
 struct Affine {
-  std::vector<APInt> coefficients;
+  // Sorted by phi index; only nonzero coefficients are stored.
+  SmallVector<std::pair<unsigned, APInt>, 2> coefficients;
   APInt constant;
 };
 struct Path {
@@ -98,26 +100,27 @@ struct Path {
 
 // The values with several uses already interpreted on one path.
 using Memo = DenseMap<const Value *, Affine>;
-std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
+using PhiIndex = DenseMap<const Value *, unsigned>;
+std::optional<Affine> expression(Value *v, const PhiIndex &phiIndex,
                                  const Path &path, unsigned w, Memo &memo);
 
 // Only wrapping affine operations are interpreted. A merge uses this path's
 // incoming edge; selects are split on their condition just like CFG branches.
-std::optional<Affine> interpret(Value *v, ArrayRef<PHINode *> phis,
+std::optional<Affine> interpret(Value *v, const PhiIndex &phiIndex,
                                 const Path &path, unsigned w, Memo &memo) {
   if (auto *p = dyn_cast<PHINode>(v)) {
     auto edge = path.predecessor.find(p->getParent());
     if (edge == path.predecessor.end())
       return std::nullopt;
-    return expression(p->getIncomingValueForBlock(edge->second), phis, path, w,
-                      memo);
+    return expression(p->getIncomingValueForBlock(edge->second), phiIndex, path,
+                      w, memo);
   }
   if (auto *s = dyn_cast<SelectInst>(v)) {
     auto choice = path.choices.find(s->getCondition());
     if (choice == path.choices.end())
       return std::nullopt;
     return expression(choice->second ? s->getTrueValue() : s->getFalseValue(),
-                      phis, path, w, memo);
+                      phiIndex, path, w, memo);
   }
   auto *b = dyn_cast<BinaryOperator>(v);
   if (!b || b->getType()->getIntegerBitWidth() != w ||
@@ -125,26 +128,53 @@ std::optional<Affine> interpret(Value *v, ArrayRef<PHINode *> phis,
        b->getOpcode() != Instruction::Sub &&
        b->getOpcode() != Instruction::Mul))
     return std::nullopt;
-  auto a = expression(b->getOperand(0), phis, path, w, memo);
-  auto c = expression(b->getOperand(1), phis, path, w, memo);
+  auto a = expression(b->getOperand(0), phiIndex, path, w, memo);
+  auto c = expression(b->getOperand(1), phiIndex, path, w, memo);
   if (!a || !c)
     return std::nullopt;
   if (b->getOpcode() == Instruction::Mul) {
-    auto constant = [](const Affine &x) {
-      return llvm::all_of(x.coefficients,
-                          [](const APInt &k) { return k.isZero(); });
-    };
-    if (constant(*a))
+    if (a->coefficients.empty())
       std::swap(a, c);
-    if (!constant(*c))
+    if (!c->coefficients.empty())
       return std::nullopt;
-    for (APInt &k : a->coefficients)
-      k *= c->constant;
-    a->constant *= c->constant;
+    if (c->constant.isZero()) {
+      a->coefficients.clear();
+      a->constant = APInt(w, 0);
+    } else {
+      for (auto &[idx, k] : a->coefficients)
+        k *= c->constant;
+      llvm::erase_if(a->coefficients,
+                     [](const auto &term) { return term.second.isZero(); });
+      a->constant *= c->constant;
+    }
   } else {
     bool sub = b->getOpcode() == Instruction::Sub;
-    for (unsigned i = 0; i < phis.size(); ++i)
-      a->coefficients[i] += sub ? -c->coefficients[i] : c->coefficients[i];
+    SmallVector<std::pair<unsigned, APInt>, 2> merged;
+    merged.reserve(a->coefficients.size() + c->coefficients.size());
+    auto itA = a->coefficients.begin(), endA = a->coefficients.end();
+    auto itC = c->coefficients.begin(), endC = c->coefficients.end();
+    while (itA != endA && itC != endC) {
+      if (itA->first < itC->first) {
+        merged.push_back(std::move(*itA++));
+      } else if (itC->first < itA->first) {
+        merged.push_back({itC->first, sub ? -itC->second : itC->second});
+        ++itC;
+      } else {
+        APInt combined =
+            itA->second + (sub ? -itC->second : itC->second);
+        if (!combined.isZero())
+          merged.push_back({itA->first, std::move(combined)});
+        ++itA;
+        ++itC;
+      }
+    }
+    while (itA != endA)
+      merged.push_back(std::move(*itA++));
+    while (itC != endC) {
+      merged.push_back({itC->first, sub ? -itC->second : itC->second});
+      ++itC;
+    }
+    a->coefficients = std::move(merged);
     a->constant += sub ? -c->constant : c->constant;
   }
   return a;
@@ -152,25 +182,20 @@ std::optional<Affine> interpret(Value *v, ArrayRef<PHINode *> phis,
 
 // A value used twice is interpreted once per path: a body such as
 // a += b; b += a; shares every sum, and its tree doubles with each line.
-std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
+std::optional<Affine> expression(Value *v, const PhiIndex &phiIndex,
                                  const Path &path, unsigned w, Memo &memo) {
-  Affine out{std::vector<APInt>(phis.size(), APInt(w, 0)), APInt(w, 0)};
   if (auto *c = dyn_cast<ConstantInt>(v)) {
     if (c->getBitWidth() != w)
       return std::nullopt;
-    out.constant = c->getValue();
-    return out;
+    return Affine{{}, c->getValue()};
   }
-  for (unsigned i = 0; i < phis.size(); ++i)
-    if (v == phis[i]) {
-      out.coefficients[i] = APInt(w, 1);
-      return out;
-    }
+  if (auto it = phiIndex.find(v); it != phiIndex.end())
+    return Affine{{{it->second, APInt(w, 1)}}, APInt(w, 0)};
   if (!isa<Instruction>(v) || v->hasOneUse())
-    return interpret(v, phis, path, w, memo);
+    return interpret(v, phiIndex, path, w, memo);
   if (auto known = memo.find(v); known != memo.end())
     return known->second;
-  auto result = interpret(v, phis, path, w, memo);
+  auto result = interpret(v, phiIndex, path, w, memo);
   if (result)
     memo.try_emplace(v, *result);
   return result;
@@ -179,6 +204,20 @@ std::optional<Affine> expression(Value *v, ArrayRef<PHINode *> phis,
 bool deltas(Loop &loop, ArrayRef<PHINode *> phis,
             std::vector<std::vector<APInt>> &rows) {
   unsigned w = phis.front()->getType()->getIntegerBitWidth();
+  PhiIndex phiIndex;
+  phiIndex.reserve(phis.size());
+  for (unsigned i = 0; i < phis.size(); ++i)
+    phiIndex.try_emplace(phis[i], i);
+  struct RowLess {
+    bool operator()(const std::vector<APInt> &a,
+                    const std::vector<APInt> &b) const {
+      for (size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i])
+          return a[i].ult(b[i]);
+      return false;
+    }
+  };
+  std::set<std::vector<APInt>, RowLess> seenRows;
   // Each branch or select doubles the paths. Give up on a loop past this
   // many block visits rather than enumerate an exponential number of them.
   unsigned visits = 0;
@@ -216,18 +255,18 @@ bool deltas(Loop &loop, ArrayRef<PHINode *> phis,
       BasicBlock *succ = terminator->getSuccessor(edge);
       if (succ == loop.getHeader()) {
         std::vector<APInt> row;
+        row.reserve(phis.size());
         Memo memo;
         for (unsigned i = 0; i < phis.size(); ++i) {
-          auto x = expression(phis[i]->getIncomingValueForBlock(block), phis,
+          auto x = expression(phis[i]->getIncomingValueForBlock(block), phiIndex,
                               next, w, memo);
-          if (!x)
+          if (!x || x->coefficients.size() != 1 ||
+              x->coefficients[0].first != i ||
+              !x->coefficients[0].second.isOne())
             return false;
-          for (unsigned j = 0; j < phis.size(); ++j)
-            if (x->coefficients[j] != APInt(w, i == j))
-              return false;
-          row.push_back(x->constant);
+          row.push_back(std::move(x->constant));
         }
-        if (!llvm::is_contained(rows, row))
+        if (seenRows.insert(row).second)
           rows.push_back(std::move(row));
       } else if (loop.contains(succ)) {
         // A flat natural loop has no cycles after removing its back edges.
