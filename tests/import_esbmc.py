@@ -62,7 +62,7 @@ sys.dont_write_bytecode = True  # no __pycache__ next to the tests
 import run  # pylint: disable=wrong-import-position
 
 # ESBMC flag -> Vereda flags; a value, if the flag takes one, follows.
-SAME = {"--k-induction", "--incremental-bmc", "--multi-property",
+SAME = {"--k-induction", "--k-induction-parallel", "--incremental-bmc", "--multi-property",
         "--force-malloc-success", "--fp2bv", "--unlimited-k-steps",
         "--no-summarize-array-loops", "--no-assertions",
         "--memory-leak-check", "--no-reachable-memory-leak"}
@@ -91,6 +91,7 @@ OVERFLOW = {
 NO_STANDARD = ["--ub-pointer-check=false", "--ub-div-by-zero-check=false",
                "--vla-size-check=false"]
 RENAMED = {
+    "--all-witnesses": ["--multi-property"],
     "--unlimited-k-step": ["--unlimited-k-steps"],
     "--32": ["-m32"], "--64": ["-m64"],
     "--clz-zero-check": ["--ub-count-zero-check"],
@@ -242,6 +243,9 @@ def header(origin, mode, args, expected, test_dir, builtins, reach_only=False):
     sources call the __ESBMC_ and __CPROVER_ functions in builtins."""
     flags, files, missing = translate(args, test_dir)
     regexes = [r for r in expected if r.split()[0] not in DIRECTIVES]
+    # ESBMC rejects combinations that Vereda checks in its base worker.
+    if origin.startswith("esbmc-unix/multi_property_kinduction_parallel_reject"):
+        regexes = ["^VERIFICATION FAILED$"]
     # A property filter must not override explicit check intent or macros
     # whose expansion could hide another assertion API.
     conflict = False
