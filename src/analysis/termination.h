@@ -28,11 +28,13 @@ struct Termination {
   bool recursiveDescent = false;
 };
 
-// The optional client proves an otherwise unbounded loop on the original IR.
-// Its CFG and SCEV analyses are shared with the client for this function visit;
-// the callback must not change the IR. Analysis never depends on symbolic terms.
+// The optional client proves otherwise unbounded loops on the original IR
+// or an audited proof copy. CFG and SCEV analyses are shared for each visit;
+// the callback must not change the IR. The final argument requests a fresh
+// client analysis cache when a new set of analyses is constructed.
+// Analysis never depends on symbolic terms.
 Termination termination(llvm::Function &entry,
     llvm::function_ref<bool(llvm::Loop &, llvm::DominatorTree &, llvm::LoopInfo &,
-                            Loops &)> proveLoop = {});
+                            Loops &, bool)> proveLoop = {});
 
 } // namespace vereda::analysis
