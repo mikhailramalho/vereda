@@ -1486,13 +1486,14 @@ static int run(int argc, char **argv) {
 
   if (property == Property::Termination) {
     bool ranked = false;
-    // The prover visits each function once and calls its loop proofs together.
+    // Each proof stage calls a function's loop proofs together. A fresh
+    // analysis set must discard metadata from any earlier stage.
     Function *rankingFunction = nullptr;
     std::unique_ptr<vereda::walker::RankingAnalysis> rankingAnalysis;
     auto proveLoop = [&](Loop &loop, DominatorTree &dt, LoopInfo &li,
-                         vereda::analysis::Loops &loops) {
+                         vereda::analysis::Loops &loops, bool fresh) {
       Function *function = loop.getHeader()->getParent();
-      if (rankingFunction != function) {
+      if (fresh || rankingFunction != function) {
         rankingFunction = function;
         rankingAnalysis = std::make_unique<vereda::walker::RankingAnalysis>(
             *function, dt, li, loops);
