@@ -208,7 +208,8 @@ public:
   Incremental(llvm::Function &entry, const Options &opts, encode::Encoder &enc,
               memory::Memory &mem, checks::Checks &checks, Trace &trace);
   ~Incremental();
-  // Bounds must increase while the walk is resumable.
+  // Bounds must not decrease while the walk is resumable. An inconclusive
+  // walk may resume at the same bound after candidate lists change.
   llvm::Error advance(unsigned bound);
   bool resumable() const;
 

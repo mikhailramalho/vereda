@@ -358,7 +358,123 @@ exit:
   }
 }
 
+// Resuming an inductive step after an unrelated candidate-list edit (shifting
+// positions and reallocating the vector) keeps candidate claims aligned by
+// stable id and produces the same check formulas as a fresh walk.
+static void resumesAcrossUnrelatedCandidateListChange() {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(R"IR(target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+target triple = "x86_64-unknown-linux-gnu"
+declare i32 @__VERIFIER_nondet_uint()
+declare void @__VERIFIER_assert(i32)
+define void @other() {
+entry:
+  br label %oloop
+oloop:
+  %y = phi i32 [0, %entry], [%ynext, %obody]
+  %c = call i32 @__VERIFIER_nondet_uint()
+  %m = icmp ne i32 %c, 0
+  br i1 %m, label %obody, label %oexit
+obody:
+  %ynext = add i32 %y, 1
+  br label %oloop
+oexit:
+  ret void
+}
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %x = phi i32 [0, %entry], [%next, %body]
+  %choice = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %choice, 0
+  br i1 %more, label %body, label %exit
+body:
+  %ok = icmp ne i32 %x, 3
+  %assert = zext i1 %ok to i32
+  call void @__VERIFIER_assert(i32 %assert)
+  %zero = icmp eq i32 %x, 0
+  %next = select i1 %zero, i32 1, i32 0
+  br label %loop
+exit:
+  call void @other()
+  ret i32 0
+}
+)IR", diagnostic, ctx);
+  assert(module);
+  auto &entry = *module->getFunction("main");
+  auto &other = *module->getFunction("other");
+  const auto *mainHeader = &*std::next(entry.begin());
+  const auto *otherHeader = &*std::next(other.begin());
+  auto headers = walker::inductionHeaders(entry);
+  assert(headers.size() == 2);
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto solver = std::move(*created);
+  encode::Terms terms(*solver);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  checks::Checks checks;
+  walker::Trace trace;
+  auto range = [](unsigned lo, unsigned hi) {
+    return llvm::ConstantRange(llvm::APInt(32, lo), llvm::APInt(32, hi));
+  };
+  walker::Candidates candidates;
+  candidates.list.push_back({otherHeader, {{&otherHeader->front(), llvm::APInt(32, 1)}},
+                             {range(0, 4)}});
+  candidates.list.push_back({mainHeader, {{&mainHeader->front(), llvm::APInt(32, 1)}},
+                             {range(0, 2)}});
+  walker::Options opts;
+  opts.candidates = &candidates;
+  opts.induction = 1;
+  opts.inductionHeader = mainHeader;
+  opts.summarise = false;
+  opts.showIterations = false;
+  walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
+  assert(!walk.advance(1));
+  assert(walk.resumable());
+  assert(candidates.checks.size() == 2);
+  assert(candidates.checks[0] == SIZE_MAX && candidates.checks[1] != SIZE_MAX);
+  // Drop the unrelated candidate at position 0 and force reallocation by
+  // inserting extra unrelated candidates at the front.
+  auto mainCand = candidates.list[1];
+  auto mainEv = candidates.evidence[1];
+  auto mainChk = candidates.checks[1];
+  candidates.list.clear();
+  for (unsigned i = 0; i < 8; ++i)
+    candidates.list.push_back({otherHeader, {{&otherHeader->front(), llvm::APInt(32, 1)}},
+                               {range(0, i + 1)}});
+  candidates.list.push_back(mainCand);
+  candidates.checks.assign(candidates.list.size(), SIZE_MAX);
+  candidates.checks.back() = mainChk;
+  candidates.evidence.assign(candidates.list.size(), {});
+  candidates.evidence.back() = mainEv;
+  for (unsigned k : {2u, 4u}) {
+    assert(!walk.advance(k));
+    assert(walk.resumable());
+    memory::Memory freshMemory(terms, module->getDataLayout());
+    encode::Encoder freshEncoder(terms, freshMemory);
+    checks::Checks freshChecks;
+    walker::Trace freshTrace;
+    walker::Candidates freshCandidates{candidates.list, {}};
+    walker::Options freshOpts = opts;
+    freshOpts.induction = k;
+    freshOpts.candidates = &freshCandidates;
+    assert(!walker::walk(entry, freshOpts, freshEncoder, freshMemory, freshChecks, freshTrace));
+    assert(checks.size() == freshChecks.size());
+    for (size_t i = 0; i < checks.size(); ++i) {
+      auto different = terms.lnot(terms.eq(checks[i].violated, freshChecks[i].violated));
+      assert(solver->checkSatAssuming({terms.solverTerm(different)}) == camada::CheckResult::UNSAT);
+    }
+    assert(candidates.checks == freshCandidates.checks);
+    assert(candidates.checks.back() != SIZE_MAX);
+    assert(candidates.evidence.back().entryChecked && candidates.evidence.back().stepChecked);
+  }
+}
+
 int main() {
+  resumesAcrossUnrelatedCandidateListChange();
   baseCandidates();
   baseCandidates(true);
   conditionalCandidateChecks();
