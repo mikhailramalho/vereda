@@ -580,6 +580,13 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
   return open ? LassoResult::Open : LassoResult::Finished;
 }
 
+// Termination needs progress, not just preservation of safety checks.
+static bool hasSafetyStep() {
+  return property == Property::All || property == Property::UnreachCall ||
+         property == Property::NoOverflow || property == Property::ValidFree ||
+         property == Property::ValidMemSafety || property == Property::ValidMemCleanup;
+}
+
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
@@ -595,10 +602,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     *abstracted = false;
   if (unavailable)
     return false;
-  // Overflow checks are hypotheses in assumed iterations, just like assertions.
-  // The walker keeps unwinding and recursion obligations in every iteration.
-  if (property != Property::All && property != Property::UnreachCall &&
-      property != Property::NoOverflow)
+  if (!hasSafetyStep())
     return false;
   ModuleSlotTracker candidateSlots(fn.getParent(), false);
   std::vector<const BasicBlock *> abstractInner;
@@ -659,6 +663,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.showIterations = false;
       opts.summarise = false;
       opts.pointerCheck = ubPointerCheck;
+      opts.memoryLeakCheck = memoryLeakCheck;
+      opts.noReachableMemoryLeak = noReachableMemoryLeak;
       opts.vlaSizeCheck = vlaSizeCheck;
       opts.unlimitedScanfCheck = unlimitedScanfCheck;
       opts.assertions = !noAssertions;
@@ -1574,7 +1580,7 @@ static int run(int argc, char **argv) {
     return ErrorExit;
   }
   // Expansion removes frames. Leak roots and return checks depend on those
-  // frames, and only these safety properties have an inductive step at all.
+  // frames. Keep the original calls for the memory properties.
   if (kInduction && !memoryLeakCheck &&
       (property == Property::All || property == Property::UnreachCall ||
        (property == Property::NoOverflow && hasOverflowChecks(**module))))
@@ -1913,8 +1919,7 @@ static int run(int argc, char **argv) {
     }
     if (kInductionParallel && !workers.step() && !dumpSMTOnly && maxInductiveStep &&
         incomplete.empty() && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep) &&
-        (property == Property::All || property == Property::NoOverflow ||
-         property == Property::UnreachCall)) {
+        hasSafetyStep()) {
       outs().flush();
       errs().flush();
       std::fflush(nullptr);
@@ -2119,8 +2124,7 @@ static int run(int argc, char **argv) {
       }
       if (!stepsHold && kInduction && depth != 0 && !stepUnavailable && !additionalRecurrences &&
           llvm::any_of(retired, [](bool done) { return !done; }) &&
-          (property == Property::All || property == Property::UnreachCall ||
-           property == Property::NoOverflow)) {
+          hasSafetyStep()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
         llvm::erase_if(extra, atRetired);
@@ -2217,24 +2221,34 @@ static int run(int argc, char **argv) {
       if (witnessInfo && property == Property::UnreachCall && retained) {
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
-        auto emit = [&](const vereda::analysis::Candidate &c) {
-          auto source = vereda::analysis::sourceInvariant(c);
-          if (!source)
-            return;
-          auto it = witnessReached.find(c.header);
-          if (it != witnessReached.end() ? it->second : retained->reachedHeader(c.header))
+        std::vector<const vereda::analysis::Candidate *> checked;
+        auto reached = [&](const BasicBlock *header) {
+          auto it = witnessReached.find(header);
+          if (it == witnessReached.end())
+            it = witnessReached.emplace(header, retained->reachedHeader(header)).first;
+          return it->second;
+        };
+        auto emit = [&](const auto &candidate) {
+          if (auto source = vereda::analysis::sourceInvariant(candidate))
             invariants.push_back({source->first, source->second});
         };
         // Retirement clears step evidence. The all-visits proof is indexed
         // by the original base list, while the surviving list is shared by
         // all steps and may have lost or reordered candidates.
         for (size_t n = 0; n < candidates.list.size(); ++n)
-          if (retiredBaseHolds[n] && is_contained(stepCandidates.front().list, candidates.list[n]))
+          if (retiredBaseHolds[n] && is_contained(stepCandidates.front().list, candidates.list[n]) &&
+              reached(candidates.list[n].header))
             emit(candidates.list[n]);
+        // Each step-proved candidate needs both discharged step obligations.
         for (const auto &cs : stepCandidates)
           for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n)
-            if (cs.evidence[n].entryChecked && cs.evidence[n].stepChecked)
+            if (cs.evidence[n].entryChecked && cs.evidence[n].stepChecked &&
+                reached(cs.list[n].header)) {
+              checked.push_back(&cs.list[n]);
               emit(cs.list[n]);
+            }
+        for (const auto &derived : vereda::analysis::carriedInvariants(checked))
+          emit(derived);
       }
       return finish(successful(invariants));
     }
