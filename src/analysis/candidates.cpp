@@ -13,11 +13,81 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/ValueSymbolTable.h>
 #include <set>
 
 using namespace llvm;
 
 namespace vereda::analysis {
+
+// Only import a closed integer DAG. In particular, never walk a call, a
+// store, or a branch from the marked copy. Even a wrong correspondence
+// between SSA names merely proposes a different predicate for both checks.
+void witnessCandidates(Module &program, Module &marked, std::vector<Candidate> &out) {
+  for (Function &copy : marked) {
+    Function *f = program.getFunction(copy.getName());
+    if (!f || f->isDeclaration() || copy.isDeclaration())
+      continue;
+    DominatorTree dt(*f);
+    LoopInfo loops(dt);
+    for (Instruction &inst : instructions(copy)) {
+      auto *call = dyn_cast<CallInst>(&inst);
+      if (!call || !call->getCalledFunction() ||
+          call->getCalledFunction()->getName() != "__vereda_marker" ||
+          call->arg_size() != 1 || !call->getArgOperand(0)->getType()->isIntegerTy(1))
+        continue;
+      auto lookup = [&](Value *v) {
+        return v->hasName() ? f->getValueSymbolTable()->lookup(v->getName()) : nullptr;
+      };
+      auto *header = dyn_cast_or_null<BasicBlock>(lookup(call->getParent()));
+      if (!header || !loops.isLoopHeader(header))
+        continue;
+      auto expr = std::make_shared<WitnessExpression>();
+      expr->result = call->getArgOperand(0);
+      SmallPtrSet<Value *, 16> seen;
+      auto collect = [&](auto &self, Value *v) -> bool {
+        if (!v->getType()->isIntegerTy())
+          return false;
+        if (isa<ConstantInt>(v) || !seen.insert(v).second)
+          return true;
+        auto *i = dyn_cast<Instruction>(v);
+        if (i && i->getParent() == call->getParent() && !isa<PHINode>(i)) {
+          if (auto *load = dyn_cast<LoadInst>(i)) {
+            auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+            auto *original = g ? program.getNamedGlobal(g->getName()) : nullptr;
+            if (!original || original->getValueType() != v->getType() || !load->isSimple())
+              return false;
+            expr->inputs.emplace_back(v, original);
+            return true;
+          }
+          if (!isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst>(i))
+            return false;
+          for (Value *op : i->operands())
+            if (!self(self, op))
+              return false;
+          expr->instructions.push_back(i);
+          return true;
+        }
+        Value *original = lookup(v);
+        if (!original || original->getType() != v->getType())
+          return false;
+        if (auto *def = dyn_cast<Instruction>(original)) {
+          if (def->getParent() == header ? !isa<PHINode>(def)
+                                         : !dt.dominates(def->getParent(), header))
+            return false;
+        } else if (!isa<Argument>(original))
+          return false;
+        expr->inputs.emplace_back(v, original);
+        return true;
+      };
+      if (collect(collect, expr->result)) {
+        Candidate c{header, {}, {}};
+        c.witness = std::move(expr);
+        out.push_back(std::move(c));
+      }
+    }
+  }
+}
 
 bool refutedByValues(const Candidate &c, const CandidateValues &values) {
   if (c.allowed.empty() || c.ifSignedLE)

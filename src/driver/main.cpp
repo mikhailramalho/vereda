@@ -160,6 +160,7 @@ static cl::opt<bool> explicitStateSearch("explicit-state-search",
 static vereda::driver::Parallel workers;
 static cl::opt<bool> kInductionParallel("k-induction-parallel",
     cl::desc("Run k-induction with concurrent base and inductive steps"));
+static cl::opt<std::string> invariantMarkers("invariant-markers", cl::Hidden);
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
 static cl::opt<bool> incrementalBMC(
     "incremental-bmc",
@@ -1829,11 +1830,23 @@ static int run(int argc, char **argv) {
   bool stepUnavailable = false;
   bool additionalRecurrences = false;
   ModuleSlotTracker candidateSlots(fn->getParent(), false);
+  std::unique_ptr<Module> marked;
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(
         *fn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
+  if (kInduction && !invariantMarkers.empty()) {
+    auto copy = vereda::ir::loadMarkers(invariantMarkers, ctx);
+    if (!copy) {
+      errs() << toString(copy.takeError()) << "\n";
+      return ErrorExit;
+    }
+    marked = std::move(*copy);
+    size_t before = candidates.list.size();
+    vereda::analysis::witnessCandidates(**module, *marked, candidates.list);
+    info() << "Imported " << candidates.list.size() - before << " witness candidates\n";
+  }
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);

@@ -5794,13 +5794,7 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
   return !promoted.empty();
 }
 
-Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
-                                       StringRef entry, bool divByZeroCheck, bool countZeroCheck,
-                                       bool floatCastOverflowCheck, bool alignmentCheck,
-                                       bool uninitCheck, bool derefCheck, StringRef errorLabel,
-                                       const std::set<std::string> &uncheckedSanitizers,
-                                       bool memtrack, bool pointerRelationCheck,
-                                       bool multiProperty, bool recurrentStates, bool endOverflows) {
+static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext &ctx) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -5809,6 +5803,29 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     diag.print(nullptr, os, /*ShowColors=*/false);
     return createStringError(inconvertibleErrorCode(), StringRef(msg).rtrim());
   }
+  return module;
+}
+
+Expected<std::unique_ptr<Module>> loadMarkers(StringRef path, LLVMContext &ctx) {
+  auto module = readModule(path, ctx);
+  if (!module)
+    return module.takeError();
+  if (Error e = runPipeline(**module, "function(mem2reg,simplifycfg)"))
+    return std::move(e);
+  return module;
+}
+
+Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
+                                       StringRef entry, bool divByZeroCheck, bool countZeroCheck,
+                                       bool floatCastOverflowCheck, bool alignmentCheck,
+                                       bool uninitCheck, bool derefCheck, StringRef errorLabel,
+                                       const std::set<std::string> &uncheckedSanitizers,
+                                       bool memtrack, bool pointerRelationCheck,
+                                       bool multiProperty, bool recurrentStates, bool endOverflows) {
+  auto parsed = readModule(path, ctx);
+  if (!parsed)
+    return parsed.takeError();
+  auto module = std::move(*parsed);
   for (Function &f : *module)
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
