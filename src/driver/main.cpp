@@ -584,7 +584,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (!retained || !retained->resumable()) {
         candidates.evidence.clear();
         candidates.headers.clear();
-        auto created = vereda::solver::create(solverKind, true);
+        auto created = vereda::solver::create(solverKind, true, /*inductionStep=*/true);
         if (!created) {
           consumeError(created.takeError());
           unavailable = true;

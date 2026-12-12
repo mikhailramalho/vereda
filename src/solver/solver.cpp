@@ -25,11 +25,15 @@ namespace {
 // docs/survey/2026-11-23-what-the-decrement-test-s-solve-depends-on.md.
 struct Bitwuzla : camada::BitwuzlaSolver {
   bool incremental;
-  explicit Bitwuzla(bool incremental) : incremental(incremental) {
+  bool inductionStep;
+  Bitwuzla(bool incremental, bool inductionStep)
+      : incremental(incremental), inductionStep(inductionStep) {
     reset(); // configureOptions applies only from here on
     throwOnAbort();
   }
   void configureOptions(BitwuzlaOptions *o) override {
+    if (inductionStep)
+      bitwuzla_set_option(o, BITWUZLA_OPT_PP_VARIABLE_SUBST_NORM_EQ, 0);
     if (incremental)
       bitwuzla_set_option_mode(o, BITWUZLA_OPT_BV_CNF_SCOPE, "permanent");
   }
@@ -62,11 +66,11 @@ bool available(camada::SolverKind kind) {
   }
 }
 
-Expected<camada::SMTSolverRef> create(camada::SolverKind kind, bool incremental) {
+Expected<camada::SMTSolverRef> create(camada::SolverKind kind, bool incremental, bool inductionStep) {
   switch (kind) {
 #if CAMADA_HAVE_BITWUZLA
   case camada::SolverKind::Bitwuzla:
-    return camada::SMTSolverRef(new Bitwuzla(incremental));
+    return camada::SMTSolverRef(new Bitwuzla(incremental, inductionStep));
 #endif
 #if CAMADA_HAVE_Z3
   case camada::SolverKind::Z3:

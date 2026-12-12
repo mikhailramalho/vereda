@@ -534,13 +534,18 @@ static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
     unsigned w = phi.getType()->getIntegerBitWidth();
     BasicBlock *preheader = l->getLoopPreheader();
     Value *initial = preheader ? phi.getIncomingValueForBlock(preheader) : nullptr;
-    if (guardEntry && (!initial || w == 1 ||
-                       (predicate != ICmpInst::ICMP_SLT && predicate != ICmpInst::ICMP_SLE)))
+    bool signedLimit = predicate == ICmpInst::ICMP_SLT || predicate == ICmpInst::ICMP_SLE;
+    // A counter starting at unsigned zero is within every unsigned limit
+    // on entry. Its modular distance bound still needs the ordinary checks.
+    auto *constantStart = dyn_cast_or_null<ConstantInt>(initial);
+    bool unsignedZeroStart = constantStart && constantStart->isZero() &&
+                             (predicate == ICmpInst::ICMP_ULT || predicate == ICmpInst::ICMP_ULE);
+    if (guardEntry && (!initial || w == 1 || (!signedLimit && !unsignedZeroStart)))
       continue;
     APInt one(w, 1);
     auto propose = [&](Value *base, ConstantRange range) {
       Candidate c{header, {{&phi, one}, {base, -one}}, {range}};
-      if (guardEntry)
+      if (guardEntry && signedLimit)
         c.ifSignedLE = std::pair<const Value *, const Value *>{initial, limit};
       out.push_back(std::move(c));
     };

@@ -15,7 +15,9 @@ bool available(camada::SolverKind kind);
 
 // Bitwuzla, Z3 or CVC5, subject to what camada was built with. With
 // incremental set, Bitwuzla uses bv-cnf-scope=permanent for assumption reuse.
-llvm::Expected<camada::SMTSolverRef> create(camada::SolverKind kind, bool incremental = false);
+// Inductive steps keep two-sided affine equalities during variable substitution.
+llvm::Expected<camada::SMTSolverRef> create(camada::SolverKind kind, bool incremental = false,
+                                           bool inductionStep = false);
 
 // Makes a Bitwuzla abort (an internal error, a failed check of its own)
 // throw vereda::Unsupported with encode::SolverAborted and Bitwuzla's
