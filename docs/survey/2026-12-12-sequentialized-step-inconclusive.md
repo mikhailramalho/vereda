@@ -124,8 +124,8 @@ cs_sync kept the entered-once refusal. None gave a failed step model.
 
 The seven Startrek inputs finished or timed out in the base case at k=1.
 One result disagreed with its YAML, and the YAML is wrong. On rekh_aso.2.M4-2,
-main at bd20445e reported `reach_error` reachable at bound 1; main at 3ee99cf5b
-does the same in 37 s once given more than 60 s, and so does ESBMC. Replaying
+main at bd20445e reported `reach_error` reachable at bound 1; main at d8f9f4bb1 with
+#1630 applied does the same in 37 s once given more than 60 s, and so does ESBMC. Replaying
 Vereda's witness natively (all 1,274 nondet values in order, -m32 and -m64,
 UBSan with float-cast and float-divide checks) reaches `reach_error` with no
 undefined behaviour; rekh_aso.3.M4, also labelled TRUE, replays the same way
