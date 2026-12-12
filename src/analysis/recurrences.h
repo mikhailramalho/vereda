@@ -8,7 +8,8 @@
 // updates through conditional merges propose unsigned remainders using their
 // gcd and the constant moduli used in the loop. Candidates only (candidates.h).
 // With additional set, also propose decreasing-accumulator distances and
-// guarded signed-counter exit bounds; otherwise return the phi equalities.
+// flat strided exit bounds (guarded for signed comparisons). Otherwise
+// return the phi equalities.
 #pragma once
 #include "analysis/candidates.h"
 #include <llvm/Analysis/LoopInfo.h>

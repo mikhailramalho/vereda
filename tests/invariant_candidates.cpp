@@ -83,10 +83,29 @@ exit:
     auto module = parse(text);
     auto cs = recurrenceCandidates(*module->getFunction("main"), true);
     ConstantRange nonnegative(APInt(32, 0), APInt::getSignedMinValue(32));
-    unsigned ranges = 0;
-    for (const auto &c : cs)
-      ranges += !c.modulus && c.allowed.size() == 1 && c.allowed.front() == nonnegative;
-    assert(ranges == expected);
+    // The stride-three source has its own distance from START and
+    // overshoot bound, independent of the conditional updates of j.
+    unsigned conditional = 0, distance = 0, overshoot = 0;
+    for (const auto &c : cs) {
+      if (c.modulus || c.allowed.size() != 1)
+        continue;
+      if (c.allowed.front() == nonnegative) {
+        if (any_of(c.terms, [](const auto &t) { return t.first->getName() == "j"; }))
+          ++conditional;
+        else {
+          assert(c.terms.size() == 2 && c.terms.front().first->getName() == "i");
+          ++distance;
+        }
+      }
+      unsigned upper = StringRef(predicate).starts_with("ule") ? 4 : 3;
+      if (c.allowed.front() == ConstantRange(APInt::getSignedMinValue(32), APInt(32, upper))) {
+        assert(c.terms.size() == 2 && c.terms.front().first->getName() == "i");
+        assert(c.ifSignedLE.has_value() == StringRef(predicate).starts_with("slt"));
+        ++overshoot;
+      }
+    }
+    assert(conditional == expected);
+    assert(distance == 1 && overshoot == 1);
   }
 }
 

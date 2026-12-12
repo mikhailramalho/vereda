@@ -733,7 +733,9 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
       std::swap(tested, limit);
       pred = ICmpInst::getSwappedPredicate(pred);
     }
-    if (!loop.isLoopInvariant(limit) || (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_SLT))
+    bool inclusive = pred == ICmpInst::ICMP_SLE || pred == ICmpInst::ICMP_ULE;
+    bool ordered = inclusive || pred == ICmpInst::ICMP_SLT || pred == ICmpInst::ICMP_ULT;
+    if (!loop.isLoopInvariant(limit) || (!ordered && pred != ICmpInst::ICMP_NE))
       continue;
     Value *counter = tested;
     if (auto *inc = dyn_cast<BinaryOperator>(tested); inc && inc->getOpcode() == Instruction::Add)
@@ -742,14 +744,32 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
     auto *phi = dyn_cast<PHINode>(counter);
     if (!phi || phi->getParent() != loop.getHeader() || !phi->getType()->isIntegerTy())
       continue;
-    auto *start = dyn_cast<ConstantInt>(phi->getIncomingValueForBlock(entry));
-    if (!start)
-      continue;
     auto receivers = receivingCounters(phi, tested, loop, loops);
     if (receivers.empty())
       continue;
     auto step = constantStep(*phi, loop);
-    if (!step || !step->isOne())
+    if (!step)
+      continue;
+    if (!step->isOne()) {
+      if (!ordered || counter != tested || !step->isStrictlyPositive())
+        continue;
+      // At the first failing test the modular difference is proposed in
+      // [0,s) for < and [1,s+1) for <=. A later loop can change the copy,
+      // so check this interval independently at each receiving header.
+      unsigned width = step->getBitWidth();
+      APInt lower(width, inclusive), one(width, 1);
+      auto *def = dyn_cast<Instruction>(limit);
+      for (PHINode *receiver : receivers) {
+        BasicBlock *header = receiver->getParent();
+        if (def && !dt.properlyDominates(def->getParent(), header))
+          continue;
+        out.push_back({header, {{receiver, one}, {limit, -one}},
+                       {ConstantRange(lower, lower + *step)}});
+      }
+      continue;
+    }
+    auto *start = dyn_cast<ConstantInt>(phi->getIncomingValueForBlock(entry));
+    if (!start || (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_SLT))
       continue;
     APInt one = *step;
     auto propose = [&](PHINode *value, ICmpInst::Predicate upper) {

@@ -189,9 +189,12 @@ secondexit:
   }
 }
 
-// Each extra range is a real entry and preservation obligation, even when
-// another candidate also holds. Both are refuted by legitimate wrapping states.
-static void conditionalCandidateChecks() {
+// A false hypothesis can mask another failure. Check the stride bound
+// first, then the distance from zero without it, then both conditional
+// ranges without either source range, as successive drops would do.
+enum class RangeCheck { Overshoot, Distance, Conditional };
+
+static void conditionalCandidateChecks(RangeCheck phase) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diagnostic;
   auto module = llvm::parseAssemblyString(R"IR(target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
@@ -241,6 +244,24 @@ exit:
   auto &entry = *module->getFunction("main");
   walker::Candidates candidates;
   candidates.list = analysis::recurrenceCandidates(entry, true);
+  llvm::ConstantRange nonnegative(llvm::APInt(8, 0), llvm::APInt::getSignedMinValue(8));
+  llvm::ConstantRange upper(llvm::APInt::getSignedMinValue(8), llvm::APInt(8, 4));
+  auto range = [&](const analysis::Candidate &c) -> std::optional<RangeCheck> {
+    if (c.modulus || c.allowed.size() != 1)
+      return std::nullopt;
+    if (c.allowed.front() == upper)
+      return RangeCheck::Overshoot;
+    if (c.allowed.front() != nonnegative)
+      return std::nullopt;
+    for (const auto &term : c.terms)
+      if (term.first->getName() == "j")
+        return RangeCheck::Conditional;
+    return RangeCheck::Distance;
+  };
+  std::erase_if(candidates.list, [&](const auto &c) {
+    auto kind = range(c);
+    return kind && *kind < phase;
+  });
   walker::Options opts;
   opts.candidates = &candidates;
   opts.induction = 1;
@@ -249,11 +270,9 @@ exit:
   auto error = walker::walk(entry, opts, encoder, memory, checks, trace);
   assert(!error);
   unsigned refuted = 0;
-  llvm::ConstantRange nonnegative(llvm::APInt(8, 0), llvm::APInt::getSignedMinValue(8));
   for (size_t n = 0; n < candidates.list.size(); ++n) {
     const auto &candidate = candidates.list[n];
-    if (candidate.modulus || candidate.allowed.size() != 1 ||
-        candidate.allowed.front() != nonnegative)
+    if (range(candidate) != phase)
       continue;
     assert(candidates.checks[n] != SIZE_MAX);
     assert(candidates.evidence[n].entryChecked && candidates.evidence[n].stepChecked);
@@ -261,7 +280,7 @@ exit:
     assert(solver->checkSatAssuming({violated}) == camada::CheckResult::SAT);
     ++refuted;
   }
-  assert(refuted == 2);
+  assert(refuted == (phase == RangeCheck::Conditional ? 2u : 1u));
 }
 
 // Base evidence must include intermediate headers and the exit header, and
@@ -590,7 +609,9 @@ int main() {
   resumesAcrossUnrelatedCandidateListChange();
   baseCandidates();
   baseCandidates(true);
-  conditionalCandidateChecks();
+  conditionalCandidateChecks(RangeCheck::Overshoot);
+  conditionalCandidateChecks(RangeCheck::Distance);
+  conditionalCandidateChecks(RangeCheck::Conditional);
   // x stays in {0,1} for the safe machine, and g holds the last x; the
   // false machine counts x up. Each check rests on the other candidates
   // assumed at the havoc: there g in [0,2) follows from x in [0,2), and x in

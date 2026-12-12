@@ -384,8 +384,10 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
   }
 }
 
+enum class BoundUse { Inner, Accumulator, StridedExit };
+
 static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
-                              ScalarEvolution &se, bool guardEntry);
+                             ScalarEvolution &se, BoundUse use);
 
 std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   if (f.isDeclaration())
@@ -450,9 +452,10 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
         continue;
       propose(&phi, start, step->getAPInt());
     }
-    if (!distances.empty()) {
+    if (!distances.empty() || (additional && !l->getParentLoop() && l->getSubLoops().empty())) {
       std::vector<Candidate> bounds;
-      recurrenceBounds(bounds, *l, se, /*guardEntry=*/true);
+      recurrenceBounds(bounds, *l, se, distances.empty() ? BoundUse::StridedExit
+                                                         : BoundUse::Accumulator);
       if (!bounds.empty()) {
         llvm::append_range(out, std::move(distances));
         llvm::append_range(out, std::move(bounds));
@@ -496,7 +499,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
 }
 
 static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
-                              ScalarEvolution &se, bool guardEntry) {
+                             ScalarEvolution &se, BoundUse use) {
   Loop *l = &loop;
   BasicBlock *header = l->getHeader();
   auto *branch = dyn_cast<CondBrInst>(header->getTerminator());
@@ -535,12 +538,19 @@ static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
     BasicBlock *preheader = l->getLoopPreheader();
     Value *initial = preheader ? phi.getIncomingValueForBlock(preheader) : nullptr;
     bool signedLimit = predicate == ICmpInst::ICMP_SLT || predicate == ICmpInst::ICMP_SLE;
-    // A counter starting at unsigned zero is within every unsigned limit
-    // on entry. Its modular distance bound still needs the ordinary checks.
+    // A flat strided counter needs its bound even without a decreasing
+    // accumulator. The exit edge supplies the other inequality. For a
+    // nonzero unsigned start, entry must also rule out excessive overshoot
+    // on a zero-trip path. Never infer ordering from modular subtraction.
+    bool stridedExit = !l->getParentLoop() && l->getSubLoops().empty() &&
+                       !step->getAPInt().isOne() && predicate != ICmpInst::ICMP_NE;
+    if (use == BoundUse::StridedExit && !stridedExit)
+      continue;
+    bool guardEntry = use != BoundUse::Inner;
     auto *constantStart = dyn_cast_or_null<ConstantInt>(initial);
     bool unsignedZeroStart = constantStart && constantStart->isZero() &&
                              (predicate == ICmpInst::ICMP_ULT || predicate == ICmpInst::ICMP_ULE);
-    if (guardEntry && (!initial || w == 1 || (!signedLimit && !unsignedZeroStart)))
+    if (guardEntry && (!initial || w == 1 || (!signedLimit && !unsignedZeroStart && !stridedExit)))
       continue;
     APInt one(w, 1);
     auto propose = [&](Value *base, ConstantRange range) {
@@ -578,7 +588,7 @@ std::vector<Candidate> recurrenceBoundCandidates(const BasicBlock &selected) {
   std::vector<Candidate> out;
   for (Loop *l : li.getLoopsInPreorder())
     if (l->getHeader() == &selected)
-      recurrenceBounds(out, *l, se, /*guardEntry=*/false);
+      recurrenceBounds(out, *l, se, BoundUse::Inner);
   return out;
 }
 
