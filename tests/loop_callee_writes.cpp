@@ -121,11 +121,38 @@ int main() {
   std::string escaped = integerLocal;
   escaped.insert(escaped.find("    ret void"), "    store i64 %addr, ptr @g\n");
   rejects(escaped, "call void @integer_local(ptr %p, i64 3)", "allocation in its body");
-  // Without the mask the same-frame store may write a different object.
+  // The private-local capture proof cannot bound an unmasked formal index.
   std::string unbounded = integerLocal;
   unbounded.replace(unbounded.find("and i64 %index, 3"),
                     std::string("and i64 %index, 3").size(), "add i64 %index, 0");
-  rejects(unbounded, "call void @integer_local(ptr %p, i64 3)", "foreign callee pointer");
+  rejects(unbounded, "call void @integer_local(ptr %p, i64 3)", "allocation in its body");
+  const std::string fixed = R"(
+  @bytes = global [8 x i8] zeroinitializer
+  define void @fixed() {
+    %base = ptrtoint ptr @bytes to i64
+    %offset = add i64 %base, 3
+    %pointer = inttoptr i64 %offset to ptr
+    store i8 1, ptr %pointer
+    ret void
+  })";
+  inspect(fixed, "call void @fixed()", [](auto &w, auto &, auto &m) {
+    assert(w.usesMappedRoots && w.pointerRoots.empty());
+    assert(w.objects.size() == 1 && w.objects.contains(m.getGlobalVariable("bytes")));
+  });
+  std::string outside = fixed;
+  outside.replace(outside.find("%base, 3"), 8, "%base, 9");
+  rejects(outside, "call void @fixed()", "foreign callee pointer");
+  // Returning in range cannot excuse an earlier out-of-object integer sum.
+  outside.replace(outside.find("%pointer ="), 10,
+                  "%back = sub i64 %offset, 8\n    %pointer =");
+  outside.replace(outside.find("inttoptr i64 %offset"), 20, "inttoptr i64 %back");
+  rejects(outside, "call void @fixed()", "foreign callee pointer");
+  std::string truncated = fixed;
+  truncated.insert(truncated.find("    %pointer ="),
+                   "    %short = trunc i64 %offset to i32\n"
+                   "    %wide = zext i32 %short to i64\n");
+  truncated.replace(truncated.find("inttoptr i64 %offset"), 20, "inttoptr i64 %wide");
+  rejects(truncated, "call void @fixed()", "foreign callee pointer");
   inspect(Step, "call void @step(ptr %p)\ncall void @step(ptr %q)",
           [](auto &w, auto &f, auto &) {
     assert(w.usesMappedRoots && w.scalarOnly && w.objects.empty());
