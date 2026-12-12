@@ -3923,6 +3923,15 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
+    // Integer havoc cannot reproduce a pointer copied through integer storage
+    // or an untouched byte with garbage provenance. For memory properties
+    // validate even direct destinations with the scalar-object audit below.
+    bool memoryStep = opts.induction && (opts.property == Property::ValidMemSafety ||
+                                         opts.property == Property::ValidMemCleanup ||
+                                         opts.property == Property::ValidFree ||
+                                         opts.memoryLeakCheck);
+    if (memoryStep && writes.mayStoreProvenance)
+      throw Unsupported("a memory induction step storing possible pointer provenance");
     if (writes.externalEffects && writes.mayStoreProvenance)
       throw Unsupported("a loop transition storing possible pointer provenance with an external call");
     // The known-object havoc retains initialised-byte flags. Do not admit
@@ -3939,7 +3948,7 @@ private:
                                                 : "an external call";
       throw Unsupported("a loop transition with " + effect.str() + " under --ub-uninit-check");
     }
-    bool extended = writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
+    bool extended = memoryStep || writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
                     writes.externalEffects ||
                     writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
@@ -6730,13 +6739,27 @@ private:
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
-    bool defer = !returning && !iterating && !summary;
+    // An assumed iteration needs no leak hypothesis. In particular the
+    // stronger check below must never constrain a back edge. A shared exit
+    // graph also requires disjoint guards, unlike separate induction goals.
+    if (opts.induction && assumingIteration)
+      return;
+    bool defer = !opts.induction && !returning && !iterating && !summary;
     Term lost;
     if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap())
-      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
-    else
+    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
+      if (opts.induction) {
+        // Debug variables and active register roots can depend on iterations
+        // before the arbitrary header. Prove reachability from persistent
+        // roots alone. Removing roots can only enlarge the set of leaks.
+        memory::Memory::LeakGraph graph;
+        if (!mem.trackLeaks(graph, guard, st, {}, {}))
+          throw Unsupported("unavailable induction leak graph");
+        lost = mem.untracked(graph);
+      } else
+        lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
+    } else
       return;
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
