@@ -2170,8 +2170,8 @@ private:
       bool inside = depth != 0;
       // A static local of a function called from the loop is made after the
       // arbitrary header state and dies at the return. When neither its
-      // address nor its provenance leaves the call (no store of it, no
-      // return, no capturing call, only bounded frame-local integer casts),
+      // address nor its provenance leaves the call (only unread private
+      // storage, no return or capturing call, bounded local integer casts),
       // no later header state can name it, so that state needs no object for
       // it. Dynamic allocas,
       // those of the loop's own function and captured ones remain refused.
@@ -2181,7 +2181,8 @@ private:
                analysis::framePrivateLocal(a);
       };
       if (inside && isa<AllocaInst>(i) && !privateLocal(&i))
-        throw Unsupported("k-induction with allocation in the loop or its calls");
+        throw Unsupported("k-induction with allocation in the loop or its calls: " +
+                          f.getName().str() + ": " + i.getName().str());
       auto *c = dyn_cast<CallBase>(&i);
       if (!c)
         continue;
@@ -3109,6 +3110,13 @@ private:
                                   unsigned first = 0) {
     BasicBlock *header = l->getHeader();
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
+    DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
+    DenseSet<const void *> pointerReadObjects;
+    struct LoadedSlot {
+      Term pointer, value;
+      Type *type;
+    };
+    SmallVector<LoadedSlot, 4> linkSlots;
     SmallPtrSet<const Value *, 16> phiObjects;
     bool symbolicPointerObject = false;
     bool symbolicRootsAreArguments = true;
@@ -3121,6 +3129,8 @@ private:
       // integer round trip or freeze of poison. Already evaluated pointer
       // values are fixed roots regardless of their defining instruction.
       SmallVector<const Value *, 4> objects;
+      SmallVector<const LoadInst *, 2> links;
+      bool shiftedIncoming = false;
       auto fixed = [&](const Value *v) {
         if (isa<GlobalVariable, ConstantPointerNull>(v))
           return true;
@@ -3137,7 +3147,9 @@ private:
         if (!seen.insert(v).second)
           continue;
         if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
-          throw Unsupported("a loop transition with an unexplained pointer phi");
+          throw Unsupported("a loop transition with an unexplained pointer phi: " +
+                            header->getParent()->getName().str() + ": " + phi.getName().str() +
+                            " through " + v->getName().str());
         // Stop at an already evaluated value, even a load or allocation.
         // Its symbolic object term includes null and invalid provenance;
         // neither is filtered out of the arbitrary-iteration state.
@@ -3145,9 +3157,12 @@ private:
           objects.push_back(v);
           continue;
         }
-        if (auto *g = dyn_cast<GEPOperator>(v))
+        if (auto *g = dyn_cast<GEPOperator>(v)) {
+          APInt offset(mem.pointerBits(), 0);
+          shiftedIncoming |= !g->accumulateConstantOffset(header->getModule()->getDataLayout(),
+                                                        offset) || !offset.isZero();
           work.push_back(g->getPointerOperand());
-        else if (auto *p = dyn_cast<PHINode>(v))
+        } else if (auto *p = dyn_cast<PHINode>(v))
           for (const Value *incoming : p->incoming_values())
             work.push_back(incoming);
         else if (auto *s = dyn_cast<SelectInst>(v)) {
@@ -3156,11 +3171,94 @@ private:
         } else if (auto *op = dyn_cast<Operator>(v);
                    op && op->getOpcode() == Instruction::BitCast)
           work.push_back(op->getOperand(0));
+        else if (auto *load = dyn_cast<LoadInst>(v); load && load->isSimple())
+          links.push_back(load);
         else
-          throw Unsupported("a loop transition with an unexplained pointer phi");
+          throw Unsupported("a loop transition with an unexplained pointer phi: " +
+                            header->getParent()->getName().str() + ": " + phi.getName().str() +
+                            " through " + v->getName().str());
       }
       if (objects.empty())
         throw Unsupported("a loop transition with an unrooted pointer phi");
+      // A load recurrence is finite only when every pointer slot it can read
+      // is concrete and invariant. Follow constant address arithmetic back to
+      // this phi; integer casts must be full width and offset preserving.
+      if (!links.empty()) {
+        if (shiftedIncoming)
+          throw Unsupported("a loop pointer recurrence with a shifted incoming value");
+        if (opts.uninitCheck)
+          throw Unsupported("a loop pointer recurrence reading uninitialised bytes");
+        unsigned bits = mem.pointerBits();
+        std::function<std::optional<APInt>(const Value *)> displacement =
+            [&](const Value *v) -> std::optional<APInt> {
+          if (v == &phi)
+            return APInt(bits, 0);
+          auto *op = dyn_cast<Operator>(v);
+          if (!op)
+            return std::nullopt;
+          if (auto *g = dyn_cast<GEPOperator>(v)) {
+            APInt delta(bits, 0);
+            auto base = displacement(g->getPointerOperand());
+            if (base && g->accumulateConstantOffset(header->getModule()->getDataLayout(), delta))
+              return *base + delta;
+          } else if (op->getOpcode() == Instruction::PtrToInt ||
+                     op->getOpcode() == Instruction::IntToPtr ||
+                     op->getOpcode() == Instruction::BitCast) {
+            const Value *src = op->getOperand(0);
+            if ((src->getType()->isPointerTy() || src->getType()->isIntegerTy(bits)) &&
+                (v->getType()->isPointerTy() || v->getType()->isIntegerTy(bits)))
+              return displacement(src);
+          } else if (op->getOpcode() == Instruction::Add ||
+                     op->getOpcode() == Instruction::Sub) {
+            auto *delta = dyn_cast<ConstantInt>(op->getOperand(1));
+            auto base = displacement(op->getOperand(0));
+            if (delta && delta->getBitWidth() == bits && base)
+              return op->getOpcode() == Instruction::Add ? *base + delta->getValue()
+                                                         : *base - delta->getValue();
+          }
+          return std::nullopt;
+        };
+        SmallVector<APInt, 2> offsets;
+        for (const LoadInst *link : links) {
+          auto offset = displacement(link->getPointerOperand());
+          if (!offset)
+            throw Unsupported("a loop pointer recurrence with a varying link address");
+          offsets.push_back(*offset);
+        }
+        auto &values = pointerValues[&phi];
+        DenseSet<const void *> seenValues;
+        auto include = [&](Term p) {
+          if (!t.constant(mem.object(p)) || !t.constant(mem.offset(p)))
+            throw Unsupported("a loop pointer recurrence with an unknown object or offset");
+          if (seenValues.insert(p.id()).second)
+            values.push_back(p);
+        };
+        for (const Value *o : objects) {
+          Term p = isa<Instruction, Argument>(o) ? enc.bound(o) : enc.value(o);
+          if (!p)
+            throw Unsupported("a loop pointer recurrence with an unbound seed");
+          include(p);
+        }
+        for (size_t next = 0; next < values.size(); ++next) {
+          Term p = values[next];
+          for (const APInt &delta : offsets) {
+            const APInt *size = t.constant(mem.size(mem.object(p)));
+            APInt start = t.constant(mem.offset(p))->zext(bits + 1) + delta.sext(bits + 1);
+            if (!size || t.constant(mem.object(p))->isZero() || start.isNegative() ||
+                (start + APInt(bits + 1, bits / 8)).ugt(size->zextOrTrunc(bits + 1)))
+              throw Unsupported("a loop pointer recurrence reading outside a known object");
+            Term slot = mem.ptr(mem.object(p), t.bv(start.trunc(bits)));
+            pointerReadObjects.insert(mem.object(p).id());
+            memory::State copy = st;
+            Term value = mem.load(copy, slot, phi.getType());
+            linkSlots.push_back({slot, value, phi.getType()});
+            include(value);
+          }
+        }
+        // Treat reached objects conservatively in the lifetime audit too.
+        symbolicPointerObject = true;
+        symbolicRootsAreArguments = false;
+      }
       auto &pointers = pointerObjects[&phi];
       for (const Value *o : objects) {
         Term p = isa<Instruction, Argument>(o) ? enc.bound(o) : enc.value(o);
@@ -3198,6 +3296,12 @@ private:
             if (auto *life = dyn_cast<LifetimeIntrinsic>(c)) {
               SmallVector<const Value *, 4> objects;
               getUnderlyingObjects(life->getArgOperand(0), objects);
+              if (c->getFunction() != header->getParent() && !objects.empty() &&
+                  llvm::all_of(objects, [&](const Value *o) {
+                    auto *a = dyn_cast<AllocaInst>(o);
+                    return a && analysis::framePrivateLocal(a);
+                  }))
+                continue;
               if (c->getFunction() != header->getParent() || objects.empty() ||
                   llvm::any_of(objects, [&](const Value *o) {
                     if (!isa<GlobalVariable, AllocaInst>(o) || phiObjects.contains(o))
@@ -3265,10 +3369,6 @@ private:
       Term v = enc.assuming(c);
       enc.facts = std::move(saved);
       return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
-    };
-    struct LoadedSlot {
-      Term pointer, value;
-      Type *type;
     };
     SmallVector<LoadedSlot, 4> loadedSlots;
     // Validate every known object and snapshot init on a copy. An error in
@@ -3363,8 +3463,19 @@ private:
     for (const LoadedSlot &slot : loadedSlots)
       if (planned.contains(mem.object(slot.pointer).id()))
         throw Unsupported("a loop transition writing a loaded pointer's slot");
+    for (const void *object : pointerReadObjects)
+      if (planned.contains(object))
+        throw Unsupported("a loop pointer recurrence writing its link object");
     SmallVector<Term, 2> pre;
     for (PHINode &phi : header->phis()) {
+      if (auto values = pointerValues.find(&phi); values != pointerValues.end()) {
+        Term p = values->second.front();
+        for (unsigned i = 1; i < values->second.size(); ++i)
+          p = t.ite(enc.fresh(Type::getInt1Ty(header->getContext()), "pre.pointer"),
+                    values->second[i], p);
+        pre.push_back(p);
+        continue;
+      }
       auto found = pointerObjects.find(&phi);
       if (found == pointerObjects.end()) {
         pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
@@ -3538,6 +3649,16 @@ private:
       Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
       if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
         throw Unsupported("a loop transition changing a loaded pointer's slot");
+    }
+    // The closure was read before havoc. In addition to planned stores,
+    // external/format calls and asm can change its links through outside
+    // memory, external globals, errno or asmObjects. Validate every complete
+    // link pointer against the state after all those effects, too.
+    for (const LoadedSlot &slot : linkSlots) {
+      memory::State copy = after;
+      Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
+      if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
+        throw Unsupported("a loop pointer recurrence writing its link object");
     }
     st = mem.ite(guard, after, st);
     return pre;

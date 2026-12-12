@@ -63,11 +63,12 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
     return LocalInteger{a, offset.getZExtValue(), offset.getZExtValue(),
                         size->getFixedValue()};
   }
-  if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub)
+  if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub &&
+      i->getOpcode() != Instruction::Or)
     return std::nullopt;
   auto base = localInteger(i->getOperand(0), depth + 1);
   const Value *delta = i->getOperand(1);
-  if (!base && i->getOpcode() == Instruction::Add) {
+  if (!base && (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or)) {
     base = localInteger(i->getOperand(1), depth + 1);
     delta = i->getOperand(0);
   }
@@ -77,7 +78,16 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
                                     /*UseInstrInfo=*/false);
   uint64_t low = known.getMinValue().getZExtValue();
   uint64_t high = known.getMaxValue().getZExtValue();
-  if (i->getOpcode() == Instruction::Add) {
+  if (i->getOpcode() == Instruction::Or) {
+    // OR is addition only when every set bit is known zero in the address.
+    // A fixed offset below the allocation's alignment determines its low bits;
+    // do not rely on the instruction's disjoint/poison promise.
+    uint64_t align = base->object->getAlign().value();
+    if (base->low != base->high || base->low >= align || high >= align ||
+        (base->low & ~known.Zero.getZExtValue()))
+      return std::nullopt;
+  }
+  if (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or) {
     if (high > base->size - base->high)
       return std::nullopt;
     base->low += low;
@@ -100,6 +110,60 @@ const AllocaInst *frameLocalAddress(const Value *v) {
   auto local = localInteger(cast->getOperand(0));
   return local && local->object->getFunction() == cast->getFunction()
              ? local->object : nullptr;
+}
+
+// A pointer stored here cannot be observed: no byte of the container is
+// read, and neither its pointer nor an integer address leaves this frame.
+// This also covers CIL's bounded integer addresses of fields. Merely proving
+// the container noncaptured would not suffice: a load could export its bytes.
+static bool unreadLocal(const Value *slot, const Function *owner) {
+  APInt offset(owner->getDataLayout().getPointerSizeInBits(), 0);
+  const Value *root = slot->stripAndAccumulateConstantOffsets(
+      owner->getDataLayout(), offset, true);
+  auto *a = dyn_cast<AllocaInst>(root);
+  if (!a)
+    a = frameLocalAddress(root);
+  if (!a || !a->isStaticAlloca() || a->getFunction() != owner)
+    return false;
+  SmallVector<const Value *, 8> work{a};
+  SmallPtrSet<const Value *, 32> seen;
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (const Use &use : v->uses()) {
+      auto *i = dyn_cast<Instruction>(use.getUser());
+      if (!i || i->getFunction() != owner)
+        return false;
+      if (isa<GetElementPtrInst, BitCastInst>(i)) {
+        work.push_back(i);
+      } else if (isa<PtrToIntInst>(i) || i->getOpcode() == Instruction::Add ||
+                 i->getOpcode() == Instruction::Sub || i->getOpcode() == Instruction::Or) {
+        auto local = localInteger(i);
+        if (!local || local->object != a)
+          return false;
+        work.push_back(i);
+      } else if (isa<IntToPtrInst>(i)) {
+        if (frameLocalAddress(i) != a)
+          return false;
+        work.push_back(i);
+      } else if (auto *store = dyn_cast<StoreInst>(i)) {
+        if (&use != &store->getOperandUse(1))
+          return false;
+      } else if (auto *call = dyn_cast<CallBase>(i)) {
+        if (isa<LifetimeIntrinsic>(call))
+          continue;
+        if (!call->isArgOperand(&use))
+          return false;
+        unsigned arg = call->getArgOperandNo(&use);
+        if (!call->doesNotCapture(arg) || !call->doesNotAccessMemory(arg))
+          return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 bool framePrivateLocal(const AllocaInst *a) {
@@ -153,7 +217,8 @@ bool framePrivateLocal(const AllocaInst *a) {
             if (frameLocalAddress(i) != a || !addresses(i))
               return false;
           } else if (i->getOpcode() == Instruction::Add ||
-                     i->getOpcode() == Instruction::Sub) {
+                     i->getOpcode() == Instruction::Sub ||
+                     i->getOpcode() == Instruction::Or) {
             auto local = localInteger(i);
             if (!local || local->object != a)
               return false;
@@ -171,6 +236,10 @@ bool framePrivateLocal(const AllocaInst *a) {
         escaped |= !local || local->object != a || !integers(cast);
         return escaped ? Stop : ContinueIgnoringReturn;
       }
+      if (auto *store = dyn_cast<StoreInst>(u->getUser());
+          store && u == &store->getOperandUse(0) &&
+          unreadLocal(store->getPointerOperand(), a->getFunction()))
+        return ContinueIgnoringReturn;
       escaped |= capturesAnything(ci.UseCC);
       return escaped ? Stop : Continue;
     }
