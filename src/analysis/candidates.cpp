@@ -12,6 +12,7 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <set>
 
 using namespace llvm;
@@ -307,7 +308,109 @@ std::vector<Candidate> relationalCandidates(const BasicBlock &selected) {
   return out;
 }
 
-std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences) {
+// Use only explicit comparisons on edges leading to the value's use. In
+// particular, do not infer a divisor range from the division being defined.
+static ConstantRange guardedRange(Value *v, BasicBlock *at, BasicBlock *next,
+                                  DominatorTree &dt) {
+  if (auto *constant = dyn_cast<ConstantInt>(v))
+    return ConstantRange(constant->getValue());
+  auto range = ConstantRange::getFull(v->getType()->getIntegerBitWidth());
+  for (auto *node = dt.getNode(at); node; node = node->getIDom(), next = nullptr) {
+    auto *block = node->getBlock();
+    if (auto *def = dyn_cast<Instruction>(v); def && !dt.dominates(def->getParent(), block))
+      break;
+    auto *branch = dyn_cast<CondBrInst>(block->getTerminator());
+    if (!branch || branch->getSuccessor(0) == branch->getSuccessor(1))
+      continue;
+    auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
+    if (!cmp || cmp->getOperand(0) != v)
+      continue;
+    auto *bound = dyn_cast<ConstantInt>(cmp->getOperand(1));
+    if (!bound)
+      continue;
+    for (unsigned i : {0u, 1u}) {
+      auto *succ = branch->getSuccessor(i);
+      if (next ? next == succ : dt.dominates(BasicBlockEdge(block, succ), at)) {
+        auto pred = i ? cmp->getInversePredicate() : cmp->getPredicate();
+        range = range.intersectWith(ConstantRange::makeExactICmpRegion(pred, bound->getValue()));
+      }
+    }
+  }
+  return range;
+}
+
+// Follow the acyclic arithmetic that scales a length. At a phi, join
+// incoming edge ranges without following recurrences through the back edge.
+static ConstantRange divisorRange(Value *v, Instruction &use, DominatorTree &dt) {
+  auto range = guardedRange(v, use.getParent(), nullptr, dt);
+  if (auto *phi = dyn_cast<PHINode>(v)) {
+    auto incoming = ConstantRange::getEmpty(range.getBitWidth());
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+      incoming = incoming.unionWith(guardedRange(phi->getIncomingValue(i),
+                    phi->getIncomingBlock(i), phi->getParent(), dt));
+    return range.intersectWith(incoming);
+  }
+  if (auto *ext = dyn_cast<ZExtInst>(v))
+    return range.intersectWith(divisorRange(ext->getOperand(0), *ext, dt)
+                               .zeroExtend(range.getBitWidth()));
+  if (auto *shift = dyn_cast<BinaryOperator>(v); shift && shift->getOpcode() == Instruction::Shl)
+    if (auto *k = dyn_cast<ConstantInt>(shift->getOperand(1)); k && k->getValue().ult(range.getBitWidth()))
+      return range.intersectWith(divisorRange(shift->getOperand(0), *shift, dt)
+                                 .shl(ConstantRange(k->getValue())));
+  return range;
+}
+
+static void quotientProductCandidates(Function &f, std::vector<Candidate> &out) {
+  if (none_of(instructions(f), [](const auto &i) { return i.getOpcode() == Instruction::UDiv; }))
+    return;
+  DominatorTree dt(f);
+  SmallPtrSet<Value *, 4> lengths;
+  for (Instruction &i : instructions(f)) {
+    unsigned op = i.getOpcode();
+    bool sign = op == Instruction::SDiv || op == Instruction::SRem;
+    // Only reachable code: there an instruction cannot use itself, so the
+    // walks over zext and shl below end.
+    if ((!sign && op != Instruction::UDiv && op != Instruction::URem) ||
+        !dt.isReachableFromEntry(i.getParent()))
+      continue;
+    Value *v = i.getOperand(1);
+    if (!v->getType()->isIntegerTy())
+      return;
+    auto range = divisorRange(v, i, dt);
+    if (range.isEmptySet() || range.contains(APInt(range.getBitWidth(), 0)) ||
+        (sign && range.contains(APInt::getAllOnes(range.getBitWidth()))))
+      return;
+    if (op == Instruction::UDiv) {
+      while (true) {
+        lengths.insert(v);
+        if (auto *ext = dyn_cast<ZExtInst>(v))
+          v = ext->getOperand(0);
+        else if (auto *shift = dyn_cast<BinaryOperator>(v);
+                 shift && shift->getOpcode() == Instruction::Shl && isa<ConstantInt>(shift->getOperand(1)))
+          v = shift->getOperand(0);
+        else
+          break;
+      }
+    }
+  }
+  LoopInfo loops(dt);
+  for (Instruction &i : instructions(f)) {
+    auto *mul = dyn_cast<IntrinsicInst>(&i);
+    auto *loop = loops.getLoopFor(i.getParent());
+    if (!loop || !mul || mul->getIntrinsicID() != Intrinsic::smul_with_overflow)
+      continue;
+    Value *x = mul->getArgOperand(0), *y = mul->getArgOperand(1);
+    if ((!lengths.contains(x) && !lengths.contains(y)) ||
+        !loop->isLoopInvariant(x) || !loop->isLoopInvariant(y))
+      continue;
+    Candidate c{loop->getHeader(), {}, {}};
+    c.positiveProduct = std::make_pair(x, y);
+    out.push_back(std::move(c));
+  }
+}
+
+std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
+                                           bool quotientProducts) {
   std::vector<Candidate> out =
       additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry);
   // A counting loop's phi reaches the object's size on its last test, so the
@@ -324,6 +427,8 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
     if (f->isDeclaration() || !seen.insert(f).second)
       continue;
     if (!additionalRecurrences) {
+      if (quotientProducts)
+        quotientProductCandidates(*f, out);
       for (auto &c : differenceCandidates(*f))
         out.push_back(std::move(c));
     } else {

@@ -2943,15 +2943,18 @@ Term Memory::load(State &st, Term p, Type *ty) {
   // even after their known bytes have been flushed.
   Term c, x, y;
   if (ty->isPointerTy() && t.choice(p, c, x, y)) {
-    SmallPtrSet<const void *, 32> seen;
+    // Entailment is a bounded search with a cache. Keep the decision that
+    // admitted each arm so scheduling and joining agree even after a load.
+    DenseMap<const void *, int> decisions;
     SmallVector<Term, 16> pending{p};
     bool concrete = true;
     while (!pending.empty()) {
       Term at = pending.pop_back_val();
-      if (!seen.insert(at.id()).second)
+      auto [it, fresh] = decisions.try_emplace(at.id(), -1);
+      if (!fresh)
         continue;
       if (t.choice(at, c, x, y)) {
-        int pick = side(c);
+        int pick = it->second = side(c);
         if (pick != 0)
           pending.push_back(x);
         if (pick != 1)
@@ -2971,10 +2974,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
         if (!t.choice(at, c, x, y)) {
           memo[at.id()] = load(st, at, ty);
         } else {
-          // Match readByte: a condition entailed by this load's context
-          // selects its arm before reading memory. Rejoining the other
-          // arm would retain unreachable byte/provenance decoding cones.
-          int pick = side(c);
+          int pick = decisions.at(at.id());
           if (!ready) {
             work.push_back({at, true});
             if (pick != 1)
