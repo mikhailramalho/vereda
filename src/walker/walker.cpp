@@ -765,22 +765,26 @@ private:
     t.addConstraint(t.sle(t.bv(1, w), argc));
     if (f.getArg(1)->use_empty())
       return;
-    // argc + 1 entries, so that its bounds are checked, though only the
-    // first MaxArgs + 1 are modelled (#632). The count is capped where
-    // the object would no longer fit in a quarter of the address space (on
-    // 32-bit targets only), so as not to bound argc by the largest object.
-    uint64_t cap = (uint64_t(1) << (bits - 2)) / bytes - 1;
-    Term count = cap < (uint64_t(1) << (w - 1))
-                     ? t.ite(t.slt(argc, t.bv(cap, w)), enc.resize(argc, bits, false),
-                             t.bv(cap, bits))
-                     : enc.resize(argc, bits, false);
-    Term size = t.mul(t.add(count, t.bv(1, bits)), t.bv(bytes, bits));
+    // argv is an object of argc + 1 entries, so that its bounds are checked,
+    // though only the first MaxArgs + 1 are modelled (#632). Like any other
+    // object it holds at most PTRDIFF_MAX bytes and, as allocate places it,
+    // does not wrap the address space: argc is bounded so that the entries
+    // fit, which keeps argv + argc a valid address (#1689).
+    uint64_t limit = (uint64_t(-1) >> (65 - bits)) / bytes - 1;
+    if (w >= 64 || limit < uint64_t(1) << (w - 1))
+      t.addConstraint(t.sle(argc, t.bv(limit, w)));
+    Term offset = t.mul(enc.resize(argc, bits, false), t.bv(bytes, bits));
+    Term size = t.add(offset, t.bv(bytes, bits));
     // The runtime's storage, live for the whole program: static, so an entry
     // past the modelled ones is an unknown pointer, not bytes nothing wrote.
     Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)),
                              memory::Memory::Kind::Static);
     enc.bind(f.getArg(1), argv);
     Type *ptrTy = f.getArg(1)->getType();
+    // The null after the arguments, even past the modelled entries (#1689).
+    // Stored first, so that the entries stored below at known offsets hide
+    // it from reads at those offsets.
+    mem.store(st, mem.advance(argv, offset), mem.null(), ptrTy);
     // Each argument is a string of its own (C17 5.1.2.2.1p2): an object of
     // MaxArgBytes unknown bytes, the last 0, so that reads through it have
     // an object to be checked against. A fixed size lets a read at a known
