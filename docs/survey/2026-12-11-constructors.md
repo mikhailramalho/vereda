@@ -31,7 +31,7 @@ review probe has the same location with and without a destructor.
 Every use of the bodyless exit declaration, including function pointers, is
 redirected to an internal adapter. It drains atexit handlers, dispatches the
 destructor array, drains registrations made by destructors, and calls the
-original exit model with the supplied status. abort, _Exit and quick_exit do
+original exit model with the given status. abort, _Exit and quick_exit do
 not run this shutdown path. A program-defined exit keeps its own behavior.
 The adapter remains available while indirect library calls are being lowered.
 
