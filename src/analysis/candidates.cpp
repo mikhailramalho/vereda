@@ -410,9 +410,10 @@ static void quotientProductCandidates(Function &f, std::vector<Candidate> &out) 
 }
 
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
-                                           bool quotientProducts) {
+                                           bool quotientProducts,
+                                           CandidateCallOptions calls) {
   std::vector<Candidate> out =
-      additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry);
+      additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry, calls);
   // A counting loop's phi reaches the object's size on its last test, so the
   // size bound would be wrong there and cost a restart; the intervals bound
   // such a phi already. Only a phi they leave unbounded gets a size bound.
