@@ -49,7 +49,15 @@ Before InstCombine, the conversions behind two kinds of use go through
   function (returned, stored, passed to a call other than a check).
   InstCombine folds `inttoptr(ptrtoint p)` back to `p`, so `(int *)a == q`,
   with `a` taken before `p` was freed, became an object comparison of `p`
-  with `q`, which never holds (`mem_reuse_rebuilt.c`).
+  with `q`, which never holds (`mem_reuse_rebuilt.c`). Only where a call
+  that may free (not an intrinsic, a check or a `nofree` function) can run
+  between the conversion and the `inttoptr`, by CFG reachability: without
+  one, the fold is right and keeps `p`'s provenance. Keeping it there broke
+  `github_9937_nested.c` at `-m64`, where SROA reads a union's pointer to
+  `arr + 100` back through `ptrtoint` and `inttoptr`; looked up by address,
+  a pointer that far past `arr` no longer points into it, so `u.p == arr + 100`
+  failed (`mem_reuse_union_past_end.c`, which fails at `-m32` too without
+  the condition).
 
 Other uses only set the flag. A first version kept every conversion an
 observing use traced back to. That made `mem_roundtrip_table_safe.c`, which
@@ -77,6 +85,7 @@ LLVM 23 release has no i386 one). Exit 42 is `reach_error`.
 | `mem_reuse_rebuilt_live.c` (first block still live) | SUCCESSFUL | SUCCESSFUL | 0 | 0 |
 | `mem_reuse_bswap.c` (byte-swapped addresses) | SUCCESSFUL | FAILED | 42 | 0 |
 | `mem_reuse_bswap_live.c` (first block still live) | SUCCESSFUL | SUCCESSFUL | 0 | 0 |
+| `mem_reuse_union_past_end.c` (unreach-call, no `--unwind`) | SUCCESSFUL | SUCCESSFUL | 0 | 0 |
 | `mem_reuse_align.c` (`--dump-ir-only`, flag stays off) | off | off | 0 | 0 |
 
 ASan's quarantine never hands a freed block straight back, so under ASan the

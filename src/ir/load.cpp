@@ -13,6 +13,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/CycleAnalysis.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
 #include <llvm/Analysis/LazyValueInfo.h>
@@ -4650,9 +4651,13 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 // one of the pointers, through selects, phis, differences and byte swaps,
 // which the walker compares by object: two objects never share an address
 // then. It also folds inttoptr(ptrtoint p) back to p, so a pointer rebuilt
-// from an address and compared with another pointer becomes p, compared by
-// object too. Until InstCombine has run, each conversion that reaches either
-// kind of comparison goes through __vereda_keep_address, which
+// from an address taken before a free and compared with another pointer
+// becomes p, compared by object too. Without a call between that may free
+// p's object, the fold is right and keeps p's provenance, which a lookup by
+// address loses for an address past the object's end: SROA's split of a
+// union holding arr + 100 (github_9937_nested.c) rebuilds the pointer so.
+// Until InstCombine has run, each conversion that reaches either kind of
+// comparison goes through __vereda_keep_address, which
 // keepAddressCompares(m, false) then removes. The other uses are left to
 // InstCombine, which cannot see through memory, calls or returns; keeping
 // every conversion made IR-built pointer tables
@@ -4722,6 +4727,16 @@ static void keepAddressCompares(Module &m, bool keep) {
     }
     return false;
   };
+  // Whether a call that may free memory can run after from and before to.
+  auto mayFreeBetween = [&](Instruction *from, Instruction *to) {
+    for (Instruction &i : instructions(*to->getFunction())) {
+      auto *c = dyn_cast<CallBase>(&i);
+      if (c && !isa<IntrinsicInst>(c) && !reportsOnly(c) && !c->hasFnAttr(Attribute::NoFree) &&
+          isPotentiallyReachable(from, c) && isPotentiallyReachable(c, to))
+        return true;
+    }
+    return false;
+  };
   SetVector<PtrToIntInst *> kept;
   bool escapes = false;
   for (Function &f : m) {
@@ -4768,7 +4783,10 @@ static void keepAddressCompares(Module &m, bool keep) {
           append_range(work, cast<Instruction>(v)->operands());
         }
       }
-      if (from.size() > 1 || phi || rebuilt.contains(u))
+      if (from.size() > 1 || phi ||
+          (rebuilt.contains(u) && any_of(from, [&](PtrToIntInst *pi) {
+             return mayFreeBetween(pi, cast<Instruction>(u));
+           })))
         kept.insert(from.begin(), from.end());
     }
   }
