@@ -610,6 +610,9 @@ private:
     bool scalar = false, unchecked = false;
     // Kept by the C library (setLibraryHeld).
     bool libraryHeld = false;
+    // Monotone across paths and lifetime restarts. A speculative free
+    // retained after rollback can only disable an address shortcut.
+    bool possiblyFreed = false;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
   };
