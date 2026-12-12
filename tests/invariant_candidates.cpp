@@ -90,7 +90,47 @@ exit:
   }
 }
 
+// Numbering must survive reuse within a function and switches between functions.
+static void descriptionText() {
+  auto m = parse(R"(
+@cell = global i32 0
+define void @first(i32 %0) {
+entry:
+  br label %head
+head:
+  %1 = phi i32 [ %0, %entry ], [ %2, %head ]
+  %2 = add i32 %1, 1
+  br label %head
+}
+define void @second(i32 %seed) {
+entry:
+  br label %head
+head:
+  %0 = phi i32 [ %seed, %entry ], [ %1, %head ]
+  %1 = add i32 %0, 1
+  br label %head
+}
+)");
+  ModuleSlotTracker slots(m.get(), false);
+  for (const char *name : {"first", "second", "first"}) {
+    auto *f = m->getFunction(name);
+    auto *head = &*std::next(f->begin());
+    Candidate c{head, {{&head->front(), APInt(32, 2)},
+                       {m->getGlobalVariable("cell"), APInt::getAllOnes(32)}},
+                {ConstantRange(APInt(32, 0), APInt(32, 1)),
+                 ConstantRange(APInt(32, 3), APInt(32, 4))}};
+    c.modulus = APInt(32, 5);
+    c.ifSignedLE = {{f->getArg(0), ConstantInt::get(Type::getInt32Ty(ctx), 7)}};
+    std::string expected = f->getName() == "first"
+        ? "if %0 <=s 7 then 2*%1 + -1*@cell urem 5 in [0,1) or [3,4)"
+        : "if %seed <=s 7 then 2*%0 + -1*@cell urem 5 in [0,1) or [3,4)";
+    assert(c.describe(slots) == expected);
+    assert(c.describe() == expected);
+  }
+}
+
 int main() {
+  descriptionText();
   conditionalCounterBounds();
   // Joint path equalities are optional refinements, not eager obligations.
   auto conditional = parse(R"(

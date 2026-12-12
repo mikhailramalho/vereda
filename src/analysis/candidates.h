@@ -12,6 +12,7 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Value.h>
+#include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/Support/raw_ostream.h>
 #include <atomic>
 #include <cstdint>
@@ -58,13 +59,20 @@ struct Candidate {
   // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
   // where upper is below lower.
   std::string describe() const {
+    llvm::ModuleSlotTracker slots(header->getModule(), false);
+    return describe(slots);
+  }
+
+  // Reuse numbering across a batch while the module remains unchanged.
+  std::string describe(llvm::ModuleSlotTracker &slots) const {
+    slots.incorporateFunction(*header->getParent());
     std::string out;
     llvm::raw_string_ostream os(out);
     if (ifSignedLE) {
       os << "if ";
-      ifSignedLE->first->printAsOperand(os, false);
+      ifSignedLE->first->printAsOperand(os, false, slots);
       os << " <=s ";
-      ifSignedLE->second->printAsOperand(os, false);
+      ifSignedLE->second->printAsOperand(os, false, slots);
       os << " then ";
     }
     for (const auto &[value, coefficient] : terms) {
@@ -74,7 +82,7 @@ struct Candidate {
         coefficient.print(os, true);
         os << "*";
       }
-      value->printAsOperand(os, false);
+      value->printAsOperand(os, false, slots);
     }
     if (modulus) {
       os << " urem ";
