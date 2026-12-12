@@ -463,7 +463,8 @@ public:
   }
 
   void finalizeStopped() {
-    if (stopped && !stopped->immediate && t.constraintsEpoch() != stopped->epoch) {
+    if (stopped && !stopped->constraints && !stopped->immediate &&
+        t.constraintsEpoch() != stopped->epoch) {
       enc.discardCheckpoint();
       stopped.reset();
     }
@@ -487,9 +488,15 @@ public:
     for (size_t j = 0; j < saved.checks; ++j)
       checks[j].violated = saved.violated[j];
     trace.truncate(saved.trace);
-    if (!saved.immediate && mem.objectCount() > saved.memMark.objects) {
+    if (saved.constraints) {
+      t.rollbackConstraints(*saved.constraints);
+      unsatGuards.clear();
+    }
+    if (!saved.immediate && (saved.layout || mem.objectCount() > saved.memMark.objects)) {
       trace.truncateObjects(saved.memMark.objects, mem.objectCount());
       mem.rollbackObjects(saved.memMark);
+      if (saved.layout)
+        mem.rollbackLayout(std::move(*saved.layout));
     }
     if (saved.immediate) {
       claims.erase({saved.loop, nullptr});
@@ -569,6 +576,10 @@ private:
     cp.reachError = reachError;
     cp.site = site;
     cp.callers = callStack;
+    if (opts.induction && l == inductionLoop && l) {
+      cp.constraints = t.markConstraints();
+      cp.layout = mem.markLayout();
+    }
     cp.epoch = t.constraintsEpoch();
     cp.memMark = mem.markObjects();
     stopped = std::move(cp);
@@ -4531,8 +4542,8 @@ private:
   // Whether no path satisfies guard. A constant needs no solver call; a
   // counting loop whose condition folds would otherwise ask one per
   // iteration. Answers are memoised by guard id: UNSAT stays valid as
-  // constraints are only added, while SAT is dropped whenever a new global
-  // constraint advances Terms::constraintsEpoch().
+  // constraints accumulate until a step rollback clears it. SAT is dropped
+  // whenever Terms::constraintsEpoch() advances.
   bool unreachable(Term guard) {
     if (t.isTrue(guard))
       return false;
@@ -8022,6 +8033,8 @@ private:
     std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
+    std::optional<encode::Terms::ConstraintMark> constraints;
+    std::optional<memory::Memory::LayoutMark> layout;
     memory::Memory::ObjectMark memMark;
     bool immediate = false;
   };

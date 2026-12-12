@@ -304,6 +304,26 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   return ptr(obj, t.bv(0, ptrBits));
 }
 
+Memory::LayoutMark Memory::markLayout() const {
+  LayoutMark mark{end, bases, sizes, baseRows, allBaseRows, {}};
+  for (const Object &o : objects)
+    mark.laidOut.push_back(o.laidOut);
+  return mark;
+}
+
+void Memory::rollbackLayout(LayoutMark mark) {
+  assert(objects.size() == mark.laidOut.size());
+  end = mark.end;
+  bases = mark.bases;
+  sizes = mark.sizes;
+  baseRows = std::move(mark.baseRows);
+  allBaseRows = mark.allBaseRows;
+  for (size_t i = 0; i < objects.size(); ++i)
+    objects[i].laidOut = mark.laidOut[i];
+  nullEq.clear();
+  garbageOf.clear();
+}
+
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
   decodedAddresses.clear();

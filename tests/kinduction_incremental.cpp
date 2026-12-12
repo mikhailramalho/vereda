@@ -152,6 +152,7 @@ secondexit:
   bool equalityFails = false;
   for (const Claim &c : claims)
     equalityFails |= c.fails && !c.ignored && c.hi == c.lo + 1;
+  uint64_t expectedEpoch = 0;
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
     assert(!error);
@@ -183,7 +184,13 @@ secondexit:
              (claims[n].fails ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
     }
     // No suffix constraint may silently make that equivalence vacuous.
-    assert(terms.constraintsEpoch() == 0);
+    assert(terms.constraintsEpoch() == expectedEpoch);
+    assert(solver->checkSatAssuming({}) == camada::CheckResult::SAT);
+    // Even a contradiction added while querying this suffix must be gone
+    // before the next advance and its comparison with a fresh walk.
+    terms.addConstraint(terms.boolean(false));
+    expectedEpoch += 2; // one assertion and its retraction
+    assert(solver->checkSatAssuming({}) == camada::CheckResult::UNSAT);
     if (!walk.resumable())
       break;
   }
@@ -584,7 +591,75 @@ exit:
   assert(terms.constraintsEpoch() == 0);
 }
 
+// The same object ID has different sizes on successive walks. A stale
+// table row would make the second walk inconsistent. A stale layout flag
+// would let the prefix object take address zero after the pop.
+static void suffixConstraints(bool tablesInPrefix, bool renew) {
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true, true);
+  assert(created);
+  auto s = std::move(*created);
+  encode::Terms t(*s);
+  t.abstractDivisions();
+  llvm::DataLayout dl("e-p:64:64-i64:64");
+  memory::Memory mem(t, dl);
+  auto word = [&](unsigned x) { return t.bv(x, 64); };
+  auto prefix = mem.allocate(word(8), 8, t.boolean(true), false);
+  auto id = t.symbol("opaque", s->mkBVSort(mem.object(prefix).width()));
+  auto pointer = mem.ptr(id, word(0));
+  if (tablesInPrefix) {
+    mem.size(id);
+    mem.address(pointer);
+  }
+  auto x = t.symbol("x", s->mkBVSort(64));
+  t.addConstraint(t.ule(x, word(20)));
+  auto objects = mem.markObjects();
+  auto layout = mem.markLayout();
+  auto mark = t.markConstraints();
+  auto sat = [&](encode::Term condition) {
+    return s->checkSatAssuming({t.solverTerm(condition)});
+  };
+  auto allocate = [&](unsigned bytes) {
+    auto p = mem.allocate(word(bytes), 8, t.boolean(true));
+    auto address = mem.address(p);
+    auto match = t.eq(id, mem.object(p));
+    auto rows = t.land(t.eq(mem.size(id), word(bytes)), t.eq(mem.address(pointer), address));
+    assert(sat(match) == camada::CheckResult::SAT);
+    assert(sat(t.land(match, t.lnot(rows))) == camada::CheckResult::UNSAT);
+    return p;
+  };
+  auto old = allocate(16);
+  auto zero = t.eq(mem.address(prefix), word(0));
+  assert(sat(zero) == camada::CheckResult::UNSAT);
+  t.addConstraint(t.eq(x, word(7)));
+  auto q = t.udiv(x, word(3));
+  auto bits = s->mkBVSort(64);
+  auto sort = s->mkArraySort(bits, bits);
+  auto array = t.lambda(sort, "identity", [](encode::Term i) { return i; });
+  auto choose = t.symbol("choose", s->mkBoolSort());
+  auto joined = t.ite(choose, array, t.symbol("other", sort));
+  auto read = t.select(joined, x);
+  auto nine = t.eq(x, word(9));
+  assert(sat(nine) == camada::CheckResult::UNSAT);
+  if (renew)
+    t.renew();
+  t.rollbackConstraints(mark);
+  mem.rollbackObjects(objects);
+  mem.rollbackLayout(std::move(layout));
+  assert(sat(zero) == camada::CheckResult::SAT);
+  assert(mem.object(allocate(24)) == mem.object(old));
+  assert(sat(t.eq(mem.address(prefix), word(0))) == camada::CheckResult::UNSAT);
+  assert(sat(nine) == camada::CheckResult::SAT);
+  assert(sat(t.eq(x, word(21))) == camada::CheckResult::UNSAT);
+  assert(t.select(joined, x) == read);
+  assert(sat(t.land(choose, t.lnot(t.eq(read, x)))) == camada::CheckResult::UNSAT);
+  assert(t.udiv(x, word(3)) == q);
+  assert(sat(t.land(nine, t.lnot(t.eq(q, word(3))))) == camada::CheckResult::UNSAT);
+}
+
 int main() {
+  for (bool tablesInPrefix : {false, true})
+    for (bool renew : {false, true})
+      suffixConstraints(tablesInPrefix, renew);
   baseHeaderObservations(false);
   baseHeaderObservations(true);
   resumesAcrossUnrelatedCandidateListChange();
