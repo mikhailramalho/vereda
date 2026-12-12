@@ -2189,6 +2189,33 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
   updateArrays(st, o, after);
 }
 
+bool Memory::prefixObject(State &st, Term p, unsigned bytes) {
+  auto k = key(p);
+  if (!k || !k->first || k->first >= objects.size() || k->second || fieldStorage.count(k->first))
+    return false;
+  unsigned shift = shifts.lookup(k->first);
+  if (shift && bytes != (1u << shift))
+    return false;
+  partition(st, k->first);
+  return st.separate.find({k->first, 0});
+}
+
+Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset) {
+  uint64_t o = key(p)->first;
+  flush(st, o);
+  flush(expected, o);
+  auto actual = partition(st, o);
+  Term data = partition(expected, o).data;
+  if (checkOffset) {
+    Term i = index(o, ptr(object(p), checkOffset));
+    return t.eq(t.select(actual.data, i), t.select(data, i));
+  }
+  assert(st.separate.find({o, 0}));
+  actual.data = data;
+  updateArrays(st, o, actual);
+  return {};
+}
+
 void Memory::noteWrite(Term p) {
   if (!t.constant(object(p)))
     for (uint64_t o : candidates(p))

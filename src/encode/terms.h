@@ -102,7 +102,10 @@ public:
   // Enable only on the inductive step, before building any terms. A product
   // of two non-constant terms, and its overflow test, become unknown functions
   // of the operands. Nothing asserts their exact equations afterwards (#1363).
-  void abstractProducts() { productAbstraction = true; }
+  void abstractProducts(bool preserveWidth = false) {
+    productAbstraction = true;
+    preserveProductWidth = preserveWidth;
+  }
   // Enable only on the inductive step. Each function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -600,6 +603,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   };
   std::vector<Division> divisions;
   bool productAbstraction = false;
+  bool preserveProductWidth = false;
   llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat

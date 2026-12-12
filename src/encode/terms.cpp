@@ -1008,7 +1008,9 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if (ca && ca->isOne()) return b;
     // A product needs the sum of its operands' unsigned widths. Keep the
     // constant regrouping shapes used by division and remainder folds.
-    if (!ca && !cb) {
+    // A prefix select can expose more leading zeros than the store's
+    // counter. Keep their products in the same uninterpreted function.
+    if (!ca && !cb && !preserveProductWidth) {
       uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
       if (k < a.width())
         return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
