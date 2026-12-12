@@ -690,8 +690,9 @@ struct Writes {
       size_t next = 0;
       Roots roots;
     };
-    SmallPtrSet<const Value *, 16> checkedActuals;
     auto checkActual = [&](const Value *actual) {
+      bool phi = false;
+      SmallPtrSet<const Value *, 16> checkedActuals;
       SmallVector<const Value *, 8> work{actual};
       while (!work.empty()) {
         const Value *v = work.pop_back_val();
@@ -700,9 +701,13 @@ struct Writes {
         if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())
           throw Unsupported("a loop transition mapping a non-default address space");
         if (auto *i = dyn_cast<Instruction>(v);
-            i && i->getFunction() != owner && isa<LoadInst, CallBase, PHINode, FreezeInst>(i))
+            i && i->getFunction() != owner && isa<CallBase, FreezeInst>(i))
           throw Unsupported("a loop transition mapping a foreign instruction root");
-        if (auto *g = dyn_cast<GEPOperator>(v))
+        if (auto *p = dyn_cast<PHINode>(v)) {
+          phi |= p->getFunction() != owner;
+          for (const Value *incoming : p->incoming_values())
+            work.push_back(incoming);
+        } else if (auto *g = dyn_cast<GEPOperator>(v))
           work.push_back(g->getPointerOperand());
         else if (auto *s = dyn_cast<SelectInst>(v)) {
           work.push_back(s->getTrueValue());
@@ -712,6 +717,7 @@ struct Writes {
                          c->getOpcode() == Instruction::AddrSpaceCast))
           work.push_back(c->getOperand(0));
       }
+      return phi;
     };
     auto frame = [&](const Argument *a) {
       Frame f{a};
@@ -725,7 +731,12 @@ struct Writes {
         const Value *actual = ir::calledArgument(*call, *a);
         if (!actual)
           throw Unsupported("a loop transition with incompatible callee arguments");
-        checkActual(actual);
+        if (checkActual(actual)) {
+          // Do not let underlying-object stripping hide a cyclic or
+          // unexplained incoming address. Resolve the entire expression.
+          foreignRoots.insert(actual);
+          continue;
+        }
         SmallVector<const Value *, 4> roots;
         getUnderlyingObjects(actual, roots);
         if (roots.empty())
@@ -758,7 +769,8 @@ struct Writes {
             f.roots.insert(found->second.begin(), found->second.end());
           } else {
             if (auto *op = dyn_cast<Operator>(v);
-                op && op->getOpcode() == Instruction::IntToPtr) {
+                op && (op->getOpcode() == Instruction::IntToPtr ||
+                       (isa<LoadInst>(v) && cast<Instruction>(v)->getFunction() != owner))) {
               foreignRoots.insert(v);
             } else {
               if (auto *i = dyn_cast<Instruction>(v);
@@ -784,9 +796,10 @@ struct Writes {
     }
   }
 
-  // Integer arithmetic has lost LLVM pointer provenance. Recover it only
-  // from fixed storage, through every call site, proving every intermediate
-  // address remains in that storage (one-past is allowed as an address).
+  // Resolve foreign addresses through every call site and every phi arm.
+  // Integer arithmetic requires fixed storage with every intermediate in
+  // range (including one-past). Loads instead describe fixed source slots;
+  // the walker proves their complete target set and stability.
   void mapForeignRoots() {
     struct Address {
       const Value *object;
@@ -797,6 +810,7 @@ struct Writes {
     unsigned bits = dl.getPointerSizeInBits();
     SmallPtrSet<const Value *, 16> active;
     DenseMap<const Value *, Addresses> memo;
+    DenseMap<const LoadInst *, SmallVector<LoopWrites::PointerSlot, 4>> slots;
     const Value *unresolved = nullptr;
     auto refuse = [&]() -> void {
       std::string detail;
@@ -855,6 +869,36 @@ struct Writes {
           a.low += delta;
           a.high += delta;
         }
+      } else if (auto *load = dyn_cast<LoadInst>(v)) {
+        if (!load->isSimple() || !load->getType()->isPointerTy() ||
+            load->getPointerAddressSpace())
+          refuse();
+        // A saved SSA load may predate a change to its source slot. Only
+        // loads executed by this iteration can use a header-slot snapshot;
+        // earlier loads require their original binding, not another read.
+        if (load->getFunction() == l.getHeader()->getParent() && !l.contains(load))
+          refuse();
+        auto locations = resolve(load->getPointerOperand());
+        SmallVector<LoopWrites::PointerSlot, 4> mapped;
+        for (const Address &a : locations) {
+          // Only fixed storage exists in the header frame. A loaded slot
+          // address would need a separate transitive link-stability proof.
+          auto *local = dyn_cast<AllocaInst>(a.object);
+          if ((!isa<GlobalVariable>(a.object) &&
+               !(local && local->getFunction() == l.getHeader()->getParent())) ||
+              a.low != a.high || bits / 8 > a.size - a.high)
+            refuse();
+          mapped.push_back({a.object, a.low, load});
+        }
+        slots.try_emplace(load, std::move(mapped));
+        // Zero size is a marker for a runtime target, not a byte bound.
+        // Only its complete object closure is established by the walker.
+        out.push_back({load, 0, 0, 0});
+      } else if (auto *phi = dyn_cast<PHINode>(v)) {
+        for (const Value *incoming : phi->incoming_values())
+          out.append(resolve(incoming));
+        if (out.empty())
+          refuse();
       } else if (auto *s = dyn_cast<SelectInst>(v)) {
         out = resolve(s->getTrueValue());
         out.append(resolve(s->getFalseValue()));
@@ -869,6 +913,13 @@ struct Writes {
               pointer->getPointerAddressSpace())
             refuse();
           out = resolve(op->getOperand(0));
+          // A loaded pointer's object closure does not establish that its
+          // offset is in range. An integer conversion could reassign an
+          // out-of-range numeric address to a different object, even at +0.
+          if (code == Instruction::PtrToInt && llvm::any_of(out, [](const Address &a) {
+                return isa<LoadInst>(a.object);
+              }))
+            refuse();
         } else if (code == Instruction::Add || code == Instruction::Sub) {
           if (!v->getType()->isIntegerTy(bits) || bits > 64)
             refuse();
@@ -918,6 +969,10 @@ struct Writes {
     for (const Value *v : foreignRoots) {
       unresolved = v;
       for (const Address &a : resolve(v)) {
+        if (auto *load = dyn_cast<LoadInst>(a.object)) {
+          result.pointerSlots.append(slots.find(load)->second);
+          continue;
+        }
         auto *local = dyn_cast<AllocaInst>(a.object);
         if (!local || local->getFunction() == l.getHeader()->getParent())
           result.objects.insert(a.object);

@@ -16,6 +16,15 @@ struct LoopWrites {
   // walker must prove they remain current and invariant and place every
   // possible destination before changing the pre-state.
   llvm::SmallSetVector<const llvm::Value *, 4> pointerRoots;
+  // Fixed header-frame slots supplying foreign pointer loads. Each slot is
+  // read speculatively; all target alternatives and slot stability must be
+  // validated before havoc, just as for loads directly from globals.
+  struct PointerSlot {
+    const llvm::Value *object;
+    uint64_t offset;
+    const llvm::LoadInst *load;
+  };
+  llvm::SmallVector<PointerSlot, 4> pointerSlots;
   // A callee formal was lifted through call-site actuals. Even a union of
   // known objects or private locals must retain the extended policy.
   bool usesMappedRoots = false;
@@ -69,11 +78,12 @@ bool inductionExternal(const llvm::CallBase &c);
 // known objects only, retain the existing local/allocation/lifetime and
 // readonly-call handling. Unplaced roots require runtime validation and
 // reject allocation/lifetime effects and recursion. Callee formals map through
-// every direct call site; other foreign instruction roots than a
-// load from a global slot remain unsupported unless full-width integer address
-// arithmetic resolves through every call site to fixed storage with every
-// intermediate offset bounded within that storage. Those objects are havocked
-// in full, just like direct known-object writes.
+// every direct call site. Full-width integer addresses require fixed storage
+// with every intermediate offset bounded within that storage. Address phis
+// require every incoming root and reject cycles. Fixed-slot loads require
+// runtime target closure and slot-stability validation; integer conversions
+// of their targets remain refused. Resolved objects are havocked in full,
+// just like direct known-object writes.
 // Unknown writes always reject. Copies are not scalar-only and may reset
 // initialization, as can copied load/argument results.
 LoopWrites loopWrites(const llvm::Loop &l);

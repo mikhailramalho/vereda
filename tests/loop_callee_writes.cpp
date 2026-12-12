@@ -52,9 +52,10 @@ exit:
 }
 
 static void rejects(const std::string &defs, const std::string &body,
-                    StringRef reason, const std::string &signature = "ptr %p, ptr %q") {
+                    StringRef reason, const std::string &signature = "ptr %p, ptr %q",
+                    const std::string &entry = "") {
   bool rejected = false;
-  try { inspect(defs, body, [](auto &, auto &, auto &) {}, signature); }
+  try { inspect(defs, body, [](auto &, auto &, auto &) {}, signature, entry); }
   catch (const vereda::Unsupported &e) { rejected = StringRef(e.what()).contains(reason); }
   assert(rejected);
 }
@@ -272,7 +273,7 @@ int main() {
     %v = load ptr, ptr %slot
     call void @step(ptr %v)
     ret void
-  })", "call void @loaded(ptr %p)", "foreign instruction");
+  })", "call void @loaded(ptr %p)", "foreign callee pointer");
   rejects(Step + R"(define void @frozen(ptr %slot) {
     %loaded = load ptr, ptr %slot
     %v = freeze ptr %loaded
@@ -285,7 +286,7 @@ int main() {
     call void @step(ptr %v)
     ret void
   })", "call void @returned(ptr %p)", "foreign instruction");
-  rejects(Step + R"(define void @merged(ptr %p, ptr %q) {
+  const std::string merged = Step + R"(define void @merged(ptr %p, ptr %q) {
     %c = icmp eq ptr %p, null
     br i1 %c, label %left, label %right
   left:
@@ -296,7 +297,69 @@ int main() {
     %v = phi ptr [%p, %left], [%q, %right]
     call void @step(ptr %v)
     ret void
-  })", "call void @merged(ptr %p, ptr %q)", "foreign instruction");
+  })";
+  inspect(merged, "call void @merged(ptr @g, ptr %local)",
+          [](auto &w, auto &, auto &m) {
+    assert(w.usesMappedRoots && w.pointerRoots.empty() && w.objects.size() == 2);
+    assert(w.objects.contains(m.getGlobalVariable("g")));
+  }, "ptr %p, ptr %q", "%local = alloca i32\n");
+  // The slot changes after the saved load, before the header. Re-reading
+  // it there would cover @g while the actual write still targets %saved.
+  rejects(merged + "\n@saved_target = global i32 0\n@slot = global ptr @saved_target\n",
+          "call void @merged(ptr %saved, ptr @g)", "foreign callee pointer",
+          "ptr %p, ptr %q", "%saved = load ptr, ptr @slot\nstore ptr @g, ptr @slot\n");
+  // One unexplained incoming arm invalidates the entire phi proof.
+  rejects(merged, "call void @merged(ptr @g, ptr %q)", "foreign callee pointer");
+  rejects(Step + R"(define void @cycle(i1 %more) {
+  entry:
+    br label %loop
+  loop:
+    %v = phi ptr [@g, %entry], [%v, %loop]
+    call void @step(ptr %v)
+    br i1 %more, label %loop, label %exit
+  exit:
+    ret void
+  })", "call void @cycle(i1 false)", "foreign callee pointer");
+  inspect(Step + R"(
+  @slot = global { i32, ptr } zeroinitializer
+  @other = global { i32, ptr } zeroinitializer
+  define void @loaded_slots(ptr %p) {
+    %field = getelementptr { i32, ptr }, ptr %p, i64 0, i32 1
+    %v = load ptr, ptr %field
+    call void @step(ptr %v)
+    ret void
+  })", "call void @loaded_slots(ptr @slot)\ncall void @loaded_slots(ptr @other)",
+          [](auto &w, auto &, auto &m) {
+    assert(w.usesMappedRoots && w.objects.empty() && w.pointerRoots.empty());
+    assert(w.pointerSlots.size() == 2);
+    assert(w.pointerSlots[0].object == m.getGlobalVariable("slot"));
+    assert(w.pointerSlots[1].object == m.getGlobalVariable("other"));
+    assert(w.pointerSlots[0].offset == 8 && w.pointerSlots[1].offset == 8);
+  });
+  rejects(Step + R"(
+  @slot = global ptr null
+  define void @nested() {
+    %link = load ptr, ptr @slot
+    %v = load ptr, ptr %link
+    call void @step(ptr %v)
+    ret void
+  })", "call void @nested()", "foreign callee pointer");
+  rejects(Step + R"(
+  @slot = global ptr @g
+  define void @volatile_load() {
+    %v = load volatile ptr, ptr @slot
+    call void @step(ptr %v)
+    ret void
+  })", "call void @volatile_load()", "foreign callee pointer");
+  rejects(R"(
+  @slot = global ptr @g
+  define void @roundtrip() {
+    %v = load ptr, ptr @slot
+    %integer = ptrtoint ptr %v to i64
+    %p = inttoptr i64 %integer to ptr
+    store i32 1, ptr %p
+    ret void
+  })", "call void @roundtrip()", "foreign callee pointer");
   inspect(Identity + R"(define void @first(ptr %p, ptr %unused) {
     store i32 1, ptr %p
     ret void

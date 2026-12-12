@@ -7,6 +7,3 @@ int f(unsigned char x)
 // Imported from ESBMC regression/esbmc/github_2074_fail
 // RUN: --function f
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

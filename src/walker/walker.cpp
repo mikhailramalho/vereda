@@ -3396,6 +3396,21 @@ private:
       }
       add(p, std::move(init));
     }
+    for (const auto &slot : writes.pointerSlots) {
+      if (slot.load->getFunction() == header->getParent() && !l->contains(slot.load))
+        throw Unsupported("a loop transition reloading a pointer saved before the loop");
+      auto *a = dyn_cast<AllocaInst>(slot.object);
+      if (a && !current(fi.li, a, l))
+        throw Unsupported("a loop transition loading a slot made in another loop");
+      Term p = a ? enc.bound(a) : enc.value(slot.object);
+      if (!p)
+        throw Unsupported("a loop transition loading an unbound pointer slot");
+      p = mem.advance(p, t.bv(slot.offset, mem.pointerBits()));
+      memory::State copy = st;
+      Term value = mem.load(copy, p, slot.load->getType());
+      loadedSlots.push_back({p, value, slot.load->getType()});
+      roots.push_back(value);
+    }
     for (const Value *v : writes.pointerRoots) {
       bool invariant = false;
       // A load before the loop keeps its bound SSA value, even if its slot
