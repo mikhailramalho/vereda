@@ -43,7 +43,7 @@ and rejects two spurious later states with n = 4 and j = 1, one with k = 0
 and one with k = -2147483647. A safe and failing pair overwrite i between
 loops. With nondeterministic input fixed to two, the safe program returns
 and its twin reaches the error on its first later iteration. Both data
-models ran with Clang 21 ASan and UBSan. The host blocks direct 32-bit
+models ran with Clang ASan and UBSan. The host blocks direct 32-bit
 execution with SIGSYS, so qemu-i386 ran the sanitized ILP32 binaries.
 
 The compiled predicate test now groups independent inputs by width,
@@ -55,9 +55,9 @@ at ILP32 and UBSan at LP64. The 8 GiB address-space limit prevents the
 
 ## Validator results
 
-The supplied main binary (d7e67cdc8) predates guarded export. I also built
+The main binary (d7e67cdc8) predates guarded export. I also built
 the unchanged issue base (7e3b39f2) to isolate projection. Each named case
-has five annotations on supplied main, nine on the issue base and fourteen
+has five annotations on main, nine on the issue base and fourteen
 with projection. The five added annotations are the projected interval,
 parity, signed nonnegativity bounds on n - K and i, and guarded overshoot.
 Some are redundant, but all follow from the checked conjunction.
@@ -81,7 +81,7 @@ reports a successful step at bound three.
 
 I ran all 28 expected-TRUE unreach-call tasks in loop-invgen with their
 declared models, Clang 23, k-induction through bound ten and a 60-second
-external limit per invocation. Both supplied main and this change give
+external limit per invocation. Both main and this change give
 the same 24 induction proofs and four complete unwindings. No answer was
 lost or contradicted. I checked every nonempty induction witness with the
 ESBMC settings above, counting a confirmation only for SUCCESSFUL with all
@@ -97,7 +97,7 @@ The unchanged issue base also gave the same 28 verdicts and proof methods.
 Of its 14 nonempty witnesses, thirteen had identical
 source lines and predicate strings to the changed build, so their validator
 results are shared. The sole change is half_2. NetBSD_loop and id_build
-already validate on supplied main. MADWiFi-encode_ie_ok gains its relation
+already validate on main. MADWiFi-encode_ie_ok gains its relation
 from the earlier exporter. The guarded regression is separate from these
 counts.
 
@@ -110,4 +110,4 @@ the external validation limit, including a second serial attempt with a
 and also hits the limit on SpamAssassin-loop and nested9. None of those
 outcomes establishes a rejected invariant.
 
-Follow-up issues: generalize projection to merged exits and multiple hidden counters, investigate remaining inconclusive validations and the string_concat-noarr injection error.
+Follow-up issues: #1711 (merged exits and several hidden counters), #1712 (inconclusive validations and the string_concat-noarr injection error), #1713 (analysis cost of the export).
