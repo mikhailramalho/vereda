@@ -90,9 +90,25 @@ public:
   void addConstraint(const Ref &c) {
     if (isTrue(c))
       return;
+    observeLayout(c);
     constraints.push_back(solverTerm(c));
     s.addConstraint(constraints.back());
     ++epoch;
+  }
+  // A bounded chain of placements has a model independent of every root
+  // that does not read a base. Retain its original order for publication.
+  void delayLayout() { layoutDelayed = true; }
+  bool delayingLayout() const { return layoutDelayed; }
+  void layoutBase(Ref base) {
+    if (layoutDelayed)
+      layoutBases.insert(base.id());
+  }
+  void addLayout(Ref constraint);
+  void publishLayout();
+  void observeLayout(Ref root);
+  camada::SMTExprRef queryTerm(Ref root) {
+    observeLayout(root);
+    return solverTerm(root);
   }
   // Enable only on the inductive step, before building any terms.
   void abstractDivisions() { divisionAbstraction = true; }
@@ -700,6 +716,10 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   std::vector<camada::SMTExprRef> constraints; // what addConstraint asserted
   uint64_t boundsVersion = 0;
   uint64_t epoch = 0;
+  bool layoutDelayed = false;
+  // Term identities; camada keeps every term alive while layout is pending.
+  llvm::DenseSet<const void *> layoutBases, baseFree;
+  std::vector<Ref> pendingLayout;
   bool walkDone = false;
   bool keepQueries = false;
 };

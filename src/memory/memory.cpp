@@ -82,7 +82,7 @@ void Memory::ensureLayout(uint64_t id) {
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(o.base, t.bv(o.align - 1, ptrBits)),
                                  t.bv(0, ptrBits)));
-  t.addConstraint(layout);
+  t.addLayout(layout);
   end = t.add(o.base, o.size);
   if (allBaseRows)
     pinBase(id);
@@ -204,6 +204,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   rootAddressReads.clear();
   unsigned id = objects.size();
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
+  t.layoutBase(b);
   baseToObj[b.id()] = id;
   Term e = t.add(b, size);
   if (kind != Kind::Code)
@@ -218,8 +219,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   // holds: a conditional object placed on every path would take space on
   // paths without it, and another path whose own objects fill the rest of
   // the address space (malloc takes sizes up to PTRDIFF_MAX) would vanish.
-  // Conditional objects still count towards reserved, so reserved stays an
-  // upper bound on end.
+  // Conditional objects still count towards reserved. It bounds the space
+  // needed by a packed placement, even if every allocation exists.
   bool unconditional = t.isTrue(exists);
   bool defer = false;
   if (!t.isFalse(exists)) {
@@ -237,6 +238,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
       endBounded = false;
     }
   }
+  if (!endBounded || (align && !isPowerOf2_64(align)))
+    t.publishLayout();
   if (kind == Kind::Heap)
     firstHeap = std::min<size_t>(firstHeap, id);
   Term obj = t.bv(id, ObjBits);
@@ -250,6 +253,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     throw Unsupported("address-reusing allocation without a lifetime state");
   Term reused = t.boolean(false);
   if (reuse) {
+    t.publishLayout();
     Term capacity = t.select(freed->freedCapacity, b);
     Term need = t.add(t.zext(size, 1), t.bv(1, ptrBits + 1));
     reused = t.land(t.ule(need, capacity),
@@ -279,10 +283,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     return ptr(obj, t.bv(0, ptrBits));
   }
   if (defer && (!bases || !exposed)) {
-    // Layout constraints are asserted on demand by ensureLayout() when this
-    // object's base address is first observed. Because all deferred objects
-    // fit within a quarter of the address space, laying out any subset in any
-    // order remains satisfiable and non-overlapping.
+    // ensureLayout records this object's place in the chain when its
+    // address is first constructed. Terms can still withhold the chain if
+    // the finished query and its model reads are independent of every base.
     objects.push_back({b, size, exists, align, exposed, false, kind});
     return ptr(obj, t.bv(0, ptrBits));
   }
@@ -290,7 +293,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   if (align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)),
                                        t.bv(0, ptrBits)));
-  t.addConstraint(unconditional ? layout : t.implies(exists, layout));
+  t.addLayout(unconditional ? layout : t.implies(exists, layout));
   objects.push_back({b, size, exists, align, exposed, true, kind});
   if (allBaseRows)
     pinBase(id);
