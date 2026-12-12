@@ -2519,10 +2519,18 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
                      !only.empty() &&
                      all_of(only, [&](Function *f) { return compatible(*c, *f, dl); });
     Function *last = onlyThese ? only.pop_back_val() : nullptr;
+    // A cast can explain a different signature in an explicit target set.
+    // When guessing from all address-taken functions there is no such
+    // evidence. Require the prototype at the call site (C17 6.5.2.2p9),
+    // or e.g. a void (_Bool) reset can run a void (struct work *) handler.
+    // Clang represents calls without a prototype as (...).
+    FunctionType *type = c->getFunctionType();
+    bool requirePrototype = !onlyHandlers && !onlyThese &&
+                            !(type->isVarArg() && !type->getNumParams());
     for (Function *f : onlyHandlers ? handlers.getArrayRef()
                        : onlyThese  ? only.getArrayRef()
                                     : ArrayRef<Function *>(addressTaken)) {
-      if (!compatible(*c, *f, dl))
+      if (requirePrototype ? type != f->getFunctionType() : !compatible(*c, *f, dl))
         continue;
       BasicBlock *call = BasicBlock::Create(ctx, "call." + f->getName(), head->getParent(), tail);
       BasicBlock *next = BasicBlock::Create(ctx, "", head->getParent(), tail);
