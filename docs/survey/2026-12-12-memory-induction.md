@@ -37,4 +37,4 @@ I compared all 60 property rows of the [scanf ledger](2026-12-12-scanf-step-refu
 
 The one definitive result matches the YAML subproperty. No definitive answer was lost. All 58 inconclusive memory cases now reach the call audit, which refuses malloc before any scanf issue arises. The reachability case also refuses malloc. The sample does not exercise the new opaque-call byte selectors, which were added after this comparison. The two-width solver regression covers those directly.
 
-Follow-up issues: extend heap induction to account for unreferenced live allocations and lifetime changes across iterations (#1108, #1440), and recover active frame roots across arbitrary headers for stronger tracking proofs.
+Follow-up issues: #1108 and #1440 (unreferenced live allocations and lifetime changes across iterations), #1721 (frame roots across arbitrary headers), #1720 (a wrong FALSE_MEMTRACK on pointer bytes copied onto themselves, also on main).
