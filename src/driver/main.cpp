@@ -506,6 +506,18 @@ struct BMCState {
       terms.observeLayout(term);
   }
 
+  bool reachedHeader(const BasicBlock *header) {
+    auto arrival = reachedHeaders.find(header);
+    if (arrival == reachedHeaders.end())
+      return false;
+    auto guard = terms.solverTerm(arrival->second);
+    solver->push();
+    terms.constrainDivisions();
+    auto reached = vereda::encode::checked(*solver, solver->checkSatAssuming({guard}));
+    solver->pop();
+    return reached == camada::CheckResult::SAT;
+  }
+
   bool resumable() const { return walk && walk->resumable(); }
 };
 
@@ -1891,19 +1903,8 @@ static int run(int argc, char **argv) {
       data[sizeof(k)] = finiteBase;
       data[sizeof(k) + 1] = !incomplete.empty();
       if (witnessInfo && property == Property::UnreachCall && retained)
-        for (size_t j = 0; j < stepHeaders.size(); ++j) {
-          auto &state = *retained;
-          auto arrival = state.reachedHeaders.find(stepHeaders[j]);
-          if (arrival == state.reachedHeaders.end())
-            continue;
-          auto guard = state.terms.solverTerm(arrival->second);
-          state.solver->push();
-          state.terms.constrainDivisions();
-          auto reached = vereda::encode::checked(*state.solver,
-              state.solver->checkSatAssuming({guard}));
-          state.solver->pop();
-          data[flags + stepHeaders.size() + j] = reached == camada::CheckResult::SAT;
-        }
+        for (size_t j = 0; j < stepHeaders.size(); ++j)
+          data[flags + stepHeaders.size() + j] = retained->reachedHeader(stepHeaders[j]);
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         data[flags + j] = llvm::is_contained(finishedLoops, stepHeaders[j]);
       std::copy(baseHolds.begin(), baseHolds.end(), data.begin() + flags + 2 * stepHeaders.size());
@@ -2214,36 +2215,26 @@ static int run(int argc, char **argv) {
       // Without a retained base walk (as with --k-step above 1) there is no
       // reachability evidence, and the witness stays empty.
       if (witnessInfo && property == Property::UnreachCall && retained) {
-        // Each candidate needs both discharged step obligations and a feasible
-        // visit in the reachable base walk. Later sequential steps can reach
-        // a header that the bounded base case has not yet reached.
-        auto &state = *retained;
-        for (auto &cs : stepCandidates) {
-          for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n) {
-            const auto &e = cs.evidence[n];
-            if (!e.entryChecked || !e.stepChecked)
-              continue;
-            auto source = vereda::analysis::sourceInvariant(cs.list[n]);
-            if (!source)
-              continue;
-            if (witnessReached.contains(cs.list[n].header)) {
-              if (witnessReached[cs.list[n].header])
-                invariants.push_back({source->first, source->second});
-              continue;
-            }
-            auto arrival = state.reachedHeaders.find(cs.list[n].header);
-            if (arrival == state.reachedHeaders.end())
-              continue;
-            auto guard = state.terms.solverTerm(arrival->second);
-            state.solver->push();
-            state.terms.constrainDivisions();
-            auto reached = vereda::encode::checked(*state.solver,
-                state.solver->checkSatAssuming({guard}));
-            state.solver->pop();
-            if (reached == camada::CheckResult::SAT)
-              invariants.push_back({source->first, source->second});
-          }
-        }
+        // Either proof still needs a feasible base visit. A sequential
+        // step can reach a header the base walk has not yet reached.
+        auto emit = [&](const vereda::analysis::Candidate &c) {
+          auto source = vereda::analysis::sourceInvariant(c);
+          if (!source)
+            return;
+          auto it = witnessReached.find(c.header);
+          if (it != witnessReached.end() ? it->second : retained->reachedHeader(c.header))
+            invariants.push_back({source->first, source->second});
+        };
+        // Retirement clears step evidence. The all-visits proof is indexed
+        // by the original base list, while the surviving list is shared by
+        // all steps and may have lost or reordered candidates.
+        for (size_t n = 0; n < candidates.list.size(); ++n)
+          if (retiredBaseHolds[n] && is_contained(stepCandidates.front().list, candidates.list[n]))
+            emit(candidates.list[n]);
+        for (const auto &cs : stepCandidates)
+          for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n)
+            if (cs.evidence[n].entryChecked && cs.evidence[n].stepChecked)
+              emit(cs.list[n]);
       }
       return finish(successful(invariants));
     }
