@@ -12,6 +12,31 @@ using vereda::encode::Term;
 using vereda::encode::Terms;
 
 int main() {
+  // A query independent of addresses can omit the whole bounded chain.
+  // Reading its first base makes even the last guarded placement observable.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    t.delayLayout();
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    Term one = t.bv(1, bits);
+    Term first = mem.address(mem.allocate(one, 1, t.boolean(true)));
+    Term guard = t.symbol("exists", (*solver)->mkBoolSort());
+    mem.allocate(one, 1, guard);
+    assert((*solver)->checkSatAssuming({t.queryTerm(guard)}) == camada::CheckResult::SAT);
+    std::string formula;
+    (*solver)->dump(formula);
+    assert(formula.find("base#") == std::string::npos);
+    Term last = t.eq(first, t.bv(-2, bits));
+    assert((*solver)->checkSatAssuming({t.queryTerm(last), t.queryTerm(guard)}) ==
+           camada::CheckResult::UNSAT);
+    t.renew();
+    assert((*solver)->checkSatAssuming({t.queryTerm(last), t.queryTerm(t.lnot(guard))}) ==
+           camada::CheckResult::SAT);
+  }
+
   // Nested projected choices fold only when every possible object agrees.
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
