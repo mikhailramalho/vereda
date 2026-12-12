@@ -1,11 +1,18 @@
 # Loop witness review for #1173
 
-The initial global residue proposals now belong to unreach-call. The ordinary
-assertion regression from #1157 again needs the checked inner loop through
-bound five. A separate reachability fixture checks that an unbounded callee
-trip count still permits a caller parity witness at bound one. The enclosing
-shadow regression proposes that same kind of residue through a pointer. The
-unused local hides the global at the annotation, so the witness must be empty.
+The initial candidate pass proposes global residues for every property.
+In kinduction_nested_counter_callee_safe the #1157 assertion tests parity on
+a function parameter. This preserves the same unsigned remainder check while
+keeping the direct global load out of the mask expression. A left shift by
+31 followed by a zero comparison would also test parity, but LLVM 23
+rewrites it to a low-bit mask. The parameter version matches the original
+proof path through checked inner-loop unrolling at bound five.
+
+In witness_counter_callee_safe the caller tests the global directly and
+exports the parity invariant at bound one. The inner loop's trip count
+depends on the caller's counter. The enclosing shadow regression reads a
+global through a pointer. The unused local hides that global at the
+annotation, so the witness must be empty.
 A declaration inside the loop body continues to permit the outer name.
 
 Both sequential and parallel induction now request the same C declaration
@@ -23,4 +30,4 @@ large function can still require substantial memory. The parallel snapshot
 test previously had no entry and now emits the same relation as sequential
 induction for both ILP32 and LP64.
 
-Follow-up issues: Checked inner loop exit relations and declaration identity across linked translation units.
+Follow-up issues: #1726 (callee exit relations and inner loop counters), #1727 (declaration identity across linked units and aliasing).

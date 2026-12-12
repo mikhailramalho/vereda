@@ -414,8 +414,7 @@ static void globalResidues(Loop &loop, std::vector<Candidate> &out) {
     }
 }
 
-std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
-                                             bool proposeGlobalResidues) {
+std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   if (f.isDeclaration())
     return {};
   DominatorTree dt(f);
@@ -428,7 +427,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
   for (Loop *l : li.getLoopsInPreorder()) {
     if (additional)
       remainderCandidates(out, *l, se);
-    else if (proposeGlobalResidues)
+    else
       globalResidues(*l, out);
     struct Recurrence {
       Value *value;

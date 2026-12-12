@@ -39,10 +39,11 @@ translation units would need declaration evidence keyed by compilation unit.
 
 In the bounded callee example the caller tests the low bit after two increments.
 Each individual increment changes parity. The caller header previously received
-only the counter range. The ordinary candidate pass now projects a direct global
-load through unsigned remainder by a constant or a contiguous low-bit mask.
-For mask 2^k - 1 this is exactly unsigned remainder by 2^k. The proposed residue
-comes from the initializer. An earlier store, a partial update, a call or wrap
+only the counter range. For every property the initial candidate pass now
+proposes a residue when the loop takes the unsigned remainder of a direct
+global load by a constant or masks its low bits. A mask of 2^k - 1 is
+equivalent to unsigned remainder by 2^k. The proposed residue comes from
+the initializer. An earlier store, a partial update, a call or wrap
 can refute this conjecture. The existing entry and preservation checks decide
 it on the actual memory state. The export still needs both checks, a successful
 induction proof and a feasible base visit. There is no assumption about a
@@ -52,19 +53,24 @@ callee's trip count and no change to the property being verified.
 
 The 2026-12-08 survey did not record its 36 filenames. To cover that cohort
 we took all 43 C fixtures selected by name containing kinduction at revision
-ccbdc5944 with a positive Proved by k-induction expectation, using their current
-first RUN and unreach-call witnesses. The SV-Benchmarks set is the same first
-20 stored induction proofs as in that survey, with their task data models and
-maximum bound three. All 63 are induction TRUE with both d7e67cdc8 and this
-change. No answer was lost or reversed.
+ccbdc5944 with a positive Proved by k-induction expectation. We used the
+first RUN at the time of measurement and requested unreach-call witnesses.
+The SV-Benchmarks set is the same first 20 stored induction proofs as in
+that survey, with their task data models and maximum bound three. All 63
+were induction TRUE with both d7e67cdc8 and the original implementation.
+No answer was lost or reversed.
 
 | Sample | Nonempty before | Nonempty after | Entries before | Entries after |
 | --- | ---: | ---: | ---: | ---: |
 | 43 regression proofs | 16 | 17 | 16 | 19 |
 | 20 SV-Benchmarks proofs | 5 | 5 | 13 | 13 |
 
-The new entries are in kinduction_memory_safe and the bounded and counter
-callee fixtures. All eleven locks tasks have no candidate to translate.
+The three new entries came from kinduction_memory_safe,
+kinduction_nested_bounded_callee_safe and the direct parity test in
+kinduction_nested_counter_callee_safe. The latter case is now covered by
+witness_counter_callee_safe. The #1157 regression now checks parity through
+a parameter to retain its checked unrolling path.
+All eleven locks tasks have no candidate to translate.
 The setjmp candidate lacks a corresponding C loop. More names alone cannot
 supply those witnesses.
 
@@ -86,10 +92,6 @@ insert stores on the entry path and the backedge independently at every
 supported integer width and signedness.
 
 Clang ASan and UBSan runs of both pairs and the disjoint-scope fixture
-agreed at both widths. ILP32 used QEMU user mode with system sanitizer
-runtimes because the sandbox rejects native 32-bit system calls. LP64 ran
-directly. Both CTest halves were resumed by unfinished name after controller
-limits. Across 5,376 tests, 5,368 passed and eight were skipped. The one
-configuration timeout passed in isolation.
+agreed at both widths.
 
-Follow-up issues: Checked callee exit relations and source-visible inner counters, cross-translation-unit declaration identity, and alias-aware stability for indirect memory reads.
+Follow-up issues: #1726 (callee exit relations and inner loop counters), #1727 (declaration identity across linked units and aliasing).

@@ -8,7 +8,8 @@
 // updates through conditional merges propose unsigned remainders using their
 // gcd and the constant moduli used in the loop. Candidates only (candidates.h).
 // With additional set, also propose decreasing-accumulator distances and
-// guarded signed-counter exit bounds; otherwise return the phi equalities.
+// guarded signed-counter exit bounds; otherwise propose phi equalities
+// and observed residues of scalar globals for every property.
 #pragma once
 #include "analysis/candidates.h"
 #include <llvm/Analysis/LoopInfo.h>
@@ -19,10 +20,7 @@
 
 namespace vereda::analysis {
 
-// For unreach-call, include observed scalar global residues in the initial
-// proposals so a proof can export them even when no retry is needed.
-std::vector<Candidate> recurrenceCandidates(llvm::Function &f, bool additional = false,
-                                             bool proposeGlobalResidues = false);
+std::vector<Candidate> recurrenceCandidates(llvm::Function &f, bool additional = false);
 
 // The constant c with phi's next value phi + c on every path through loop,
 // through adds and subs of constants, merges and selects; none when paths
