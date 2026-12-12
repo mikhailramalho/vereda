@@ -1522,7 +1522,30 @@ static void settleOverflowChecks(Module &m) {
         }))
       continue;
     LazyValueInfo lvi(&f, &ac);
+    DominatorTree rangeDT(f);
+    // LVI can lose a loop-invariant operand's entry constraint while solving
+    // the cycle of an inner loop. Query its dominating contexts as well. The
+    // operand must already be defined there; otherwise a phi from a later
+    // iteration would not denote the value constrained at that context.
+    auto rangeAt = [&](const Use &use) {
+      ConstantRange range = lvi.getConstantRangeAtUse(use, false);
+      auto *at = cast<Instruction>(use.getUser());
+      Value *value = use.get();
+      if (isa<Constant>(value))
+        return range;
+      auto *definition = dyn_cast<Instruction>(value);
+      auto *block = rangeDT.getNode(at->getParent());
+      for (auto *node = block ? block->getIDom() : nullptr; node;
+           node = node->getIDom()) {
+        Instruction *context = node->getBlock()->getTerminator();
+        if (definition && !rangeDT.dominates(definition, context))
+          break;
+        range = range.intersectWith(lvi.getConstantRange(value, context, false));
+      }
+      return range;
+    };
     SmallVector<WeakVH, 8> settled;
+    SmallVector<WithOverflowInst *, 8> proved;
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *bit = dyn_cast<ExtractValueInst>(&i);
       auto *wo = bit ? dyn_cast<WithOverflowInst>(bit->getAggregateOperand()) : nullptr;
@@ -1530,16 +1553,38 @@ static void settleOverflowChecks(Module &m) {
         continue;
       ConstantRange left = lvi.getConstantRangeAtUse(wo->getArgOperandUse(0), false);
       ConstantRange right = lvi.getConstantRangeAtUse(wo->getArgOperandUse(1), false);
+      auto noWrap = [&] {
+        return ConstantRange::makeGuaranteedNoWrapRegion(wo->getBinaryOp(), right,
+                                                        wo->getNoWrapKind()).contains(left);
+      };
+      if (!left.isEmptySet() && !right.isEmptySet() && !noWrap()) {
+        left = rangeAt(wo->getArgOperandUse(0));
+        right = rangeAt(wo->getArgOperandUse(1));
+      }
       // An empty range is code LazyValueInfo holds unreachable; leave it.
-      if (left.isEmptySet() || right.isEmptySet() ||
-          !ConstantRange::makeGuaranteedNoWrapRegion(wo->getBinaryOp(), right, wo->getNoWrapKind())
-               .contains(left))
+      if (left.isEmptySet() || right.isEmptySet() || !noWrap())
         continue;
       for (User *u : bit->users())
         if (auto *br = dyn_cast<CondBrInst>(u))
           settled.push_back(br);
+      if (!is_contained(proved, wo))
+        proved.push_back(wo);
       bit->replaceAllUsesWith(ConstantInt::getFalse(m.getContext()));
       bit->eraseFromParent();
+    }
+    // Expose the proved arithmetic as CVP does. Its no-wrap flag lets the
+    // following passes derive a counter's lower bound through its phi, which
+    // clearing only the overflow extract cannot express.
+    for (WithOverflowInst *wo : proved) {
+      IRBuilder<> builder(wo);
+      Value *result = builder.CreateBinOp(wo->getBinaryOp(), wo->getLHS(), wo->getRHS());
+      if (auto *op = dyn_cast<BinaryOperator>(result)) {
+        op->setHasNoSignedWrap(wo->isSigned());
+        op->setHasNoUnsignedWrap(!wo->isSigned());
+      }
+      Value *aggregate = builder.CreateInsertValue(Constant::getNullValue(wo->getType()), result, 0);
+      wo->replaceAllUsesWith(aggregate);
+      wo->eraseFromParent();
     }
     for (WeakVH &handle : settled) {
       auto *br = cast_or_null<CondBrInst>(handle);
