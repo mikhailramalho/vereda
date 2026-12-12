@@ -6,9 +6,7 @@ selected in the initial local study below.
 ## Current diagnosis
 
 The starting source is main `957c9a28e`, including #1603. SV-Benchmarks is
-`7512b3bc770334ca27c143bcdcc85ca3d15b79da`. The live issue could not be fetched:
-this job prohibits network access and gh. The supplied task description and
-the previous local issue brief provide the issue evidence.
+`7512b3bc770334ca27c143bcdcc85ca3d15b79da`.
 
 The original first-step stall has moved. On current main,
 `nla-digbench-scaling/ps3-ll_valuebound1.c` answers TRUE at base bound 3 in
@@ -22,7 +20,7 @@ arbitrary-state queries. Other tasks stall in reachable base queries and
 cannot benefit from avoiding a step.
 
 Commit `413fc0fb3` changed two things together: aggregate step queries and
-exact nonconstant products under no-overflow. The supplied benchmark-box
+exact nonconstant products under no-overflow. The benchmark-box
 comparison lost 59 answers, gained 11, and increased time on tasks both
 answered from 672 to 1,666 seconds. Exact multiplication makes the solver
 relate arbitrary 64-bit operands, their products, and their overflow bits;
@@ -100,10 +98,8 @@ and `ps3-ll` variants. The table below specifies the complete manifest.
 
 Each configuration uses the same frontend, LLVM 23 clang, `-m32`, the
 no-overflow property file, `--incremental-bmc --k-induction`, and an external
-`gnutimeout -s KILL 60`. Controllers and descendants are pinned to CPUs
-60–69, with at most two verifiers at once. The sample is run separately for
-main and each candidate. Logs, binaries, source snapshots, the manifest,
-and JSON results are retained in the ignored scratch directory. Some
+`gnutimeout -s KILL 60`. The sample is run separately for
+main and each candidate. Some
 baseline measurements overlap compilation and the small focused regression
 selection. These are single loaded-machine observations, not controlled
 speedup estimates or the benchmark-box comparison.
@@ -231,7 +227,7 @@ adds no answers. The settled-step refinement retains the two early
 induction proofs but loses `geo1-ll2_valuebound100.c`: main answers FALSE
 in 57.738 seconds, while the refinement times out at 60.003 seconds in
 the bound-15 base query. Its final result is 46 answers with six gains and
-one loss, so it fails the requested no-loss condition. This is a near-cap
+one loss, so it fails the no-loss condition. This is a near-cap
 base-solver observation, not evidence that the step itself stalled there.
 
 The retained rule has a substantial performance tradeoff despite losing
@@ -274,8 +270,7 @@ The two 32-bit no-step controls return UNKNOWN at bound 2 (finite loop)
 and bound 7 (unbounded loop). The full ctest run below includes all
 four regressions and their two pointer-width variants.
 
-Requested ctest halves, each under the 295-second external limit,
-with `TMPDIR` in scratch and CPUs 60–69:
+The two ctest halves, each under a 295-second limit:
 
 ```text
 -I 1,,2
@@ -322,7 +317,7 @@ remain enabled. Native runs use the host's 64-bit ABI.
 
 ## Benchmark-box follow-up and early-step refinement
 
-The supplied box comparison uses main `957c9a28e` and head `48e06b459`,
+The box comparison uses main `957c9a28e` and head `48e06b459`,
 672 tasks, no-overflow with incremental BMC and induction, 60 CPU seconds,
 and a 6 GB memory limit. Correct answers rise from 551 to 575. About 60
 tasks become much faster; `ps5-ll_valuebound50` drops from 55.82 to 0.06
@@ -367,15 +362,15 @@ attempt is marked separately, so a capped depth cannot mistake it for a
 completed full query when the unrestricted step becomes necessary.
 
 Local comparison: 27 tasks, `-m32`, property file, incremental BMC and induction,
-60-second external wall limit, at most two verifiers on CPUs 50–59.
+60-second external wall limit.
 A 6 GiB address-space limit protects the local runs; it is not the box’s
 6 GB measured-memory limit. Wall timings include compilation and differ
-from the supplied CPU timings. Some builds and focused tests overlap.
-The 20 gain cases are selected from the supplied box table: seven forced
+from the box CPU timings. Some builds and focused tests overlap.
+The 20 gain cases are selected from the box table: seven forced
 representatives (including ps2 false cases and ps5 valuebound50), then
 the largest CPU reductions among correctly answered cases with a new
 answer or at least a threefold speedup. The complete selection is below.
-The original main CPU values come from the supplied box, not new local runs.
+The original main CPU values come from the box, not new local runs.
 
 | Candidate | Five lost proofs recovered | 20 gains retained | Total answers / 27 |
 |---|---:|---:|---:|
@@ -442,9 +437,9 @@ Regression validation covers both pointer widths:
 * The final-bound test attempts the first step, defers at bound two, then proves at bound three.
 * The new capped test declines a product-by-three query initially, then must run the full query at the same capped depth one at final base bound three.
 The focused selection passes 10/10 registered runs.
-Both new C sources compile and run cleanly with native ASan/UBSan for 1,000 loop iterations; LeakSanitizer is disabled for this environment’s ptrace restriction. Native ABI is 64-bit.
+Both new C sources compile and run cleanly with native ASan/UBSan for 1,000 loop iterations; LeakSanitizer is disabled. Native ABI is 64-bit.
 
-Final requested ctest halves (CPUs 50–59, ten jobs, 295-second external limit):
+Final ctest halves (ten jobs, 295-second limit):
 
 ```text
 -I 1,,2
@@ -460,4 +455,14 @@ Skipped: 6
 ```
 Total: 5016 passed, 11 skipped, 0 failed. Both halves finish before the external limit.
 
-Follow-up issues: ps2-ll and recursified_ps2-ll large finite-prefix memory growth; nonlinear reachable-base solving; step ordering outside the measured query class; the full benchmark-box comparison of the refined rule.
+## Benchmark-box recheck of the refined rule
+
+The refined rule (with main merged in) against main at `3ee99cf5b` on the
+same 672 no-overflow tasks, 60 s CPU, 6 GB: correct answers 550 → 579, with
+no correct answer lost; the five early TRUE proofs the first version lost
+are back. The 550 answers both give take 1,222 s before and 670 s after.
+Only the three knuth unwindbound tasks get slower (0.8 s to 1.8–4.5 s).
+ps2-ll and recursified_ps2-ll still go from TIMEOUT to OUT OF MEMORY, so
+neither version answers them.
+
+Follow-up issues: the finite-prefix memory growth of ps2-ll and recursified_ps2-ll, nonlinear reachable-base solving, and step ordering outside the measured query class are recorded here only.
