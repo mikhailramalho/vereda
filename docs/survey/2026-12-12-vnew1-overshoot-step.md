@@ -134,4 +134,15 @@ The sample used the YAML source and data model for unreach-call, incremental BMC
 
 The tasks with a changed outcome were loops-crafted-1/vnew1 (cutoff to SUCCESSFUL) and loops-crafted-1/vnew2 (cutoff to SUCCESSFUL). On the 19 tasks proved by both binaries, summed wall time was 13.90 s before and 11.99 s after.
 
-Follow-up issues: Measure the checked unsigned overshoot candidate, two-sided affine encoding and step-scoped solver option on the full benchmark box.
+## Benchmark box
+
+Against main at `3eaf3c735`, on 585 unreach-call tasks (all of loop-invgen,
+loop-lit, loop-acceleration, loops-crafted-1, loop-zilu, loop-simple,
+loop-new, loop-crafted, nla-digbench, bitvector and array-examples, plus 200
+product-lines and eca-rers2012 tasks), 60 s CPU: correct answers 417 → 419.
+vnew1 goes from TIMEOUT to TRUE in 0.29 s and loop-lit/bhmr2007 in 0.16 s;
+no answer is lost. The 417 answers both give take 559 s before and 550 s
+after. mono-crafted_14 goes from OUT OF MEMORY to TIMEOUT, unanswered
+either way.
+
+Follow-up issues: none; #1271 is resolved by this change.
