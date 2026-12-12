@@ -106,7 +106,7 @@ scalar query even when bit-vector simplification alone cannot fold it.
 
 The 60 ILP32 unreach-call tasks comprise ten Problem05 combinations and
 all eleven false FIFO combinations from the #1669 sample, plus 39 minepump
-controls. The comparison uses the supplied main binary at `d7e67cdc`, the
+controls. The comparison uses the main binary at `d7e67cdc`, the
 same frontend, incremental BMC and k-induction, two verifiers at most, and
 60 seconds per task including compilation. S means SUCCESSFUL, F means
 FAILED and T means timeout. Expected verdicts come from the task metadata.
@@ -203,11 +203,11 @@ interval, guarded and unconditional inputs, an excluded endpoint and
 a symbolic alternative. It checks constant folding and solver equivalence
 to the guarded failure formula.
 
-Clang 21 with ASan and UBSan ran all 4096 sequences of six events in
+Clang with ASan and UBSan ran all 4096 sequences of six events in
 the four event classes. There were zero errors in the safe case and
 1185 sequences reaching the error in the false case, with no sanitizer
 diagnostics. The 64-bit run was native. Direct 32-bit execution stopped
-with SIGSYS in this sandbox. The 32-bit sanitizer binaries gave the
+with SIGSYS here. The 32-bit sanitizer binaries gave the
 same counts under QEMU user mode. This is a finite cross-check only.
 
 The two alternating CTest partitions ran with six workers under the
@@ -227,4 +227,4 @@ limit. Labels 40, 44 and 48 reached base bound 5. Further progress on
 these cases requires reducing the cost of later transitions or reachable
 queries, independently of the depth-one affine retry.
 
-Follow-up issues: nested-loop exit relations across guarded and interprocedural exits, unbounded-cell templates, escaped and aggregate cell effects, and later-bound Boolean ECA solving costs.
+Follow-up issues: #1679 (nested-loop exit relations across guarded and interprocedural exits, still open), #1723 (unbounded-cell templates, escaped and aggregate cell effects), #1724 (later-bound Boolean ECA solving costs).
