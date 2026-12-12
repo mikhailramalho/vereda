@@ -2148,6 +2148,7 @@ private:
     SmallSetVector<uint64_t, 4> sizes;
     SmallVector<CallInst *, 2> entry;
     SmallSetVector<std::pair<const GlobalVariable *, uint64_t>, 4> slots;
+    SmallSetVector<const Value *, 4> scalars;
     StringRef refusal = "unsupported heap traffic or escaping allocation";
   } heap;
 
@@ -2162,11 +2163,15 @@ private:
       return nullptr;
     }
     auto &fi = info(f);
-    if (!llvm::hasSingleElement(fi.li))
+    if (!llvm::hasSingleElement(fi.li)) {
+      heap.refusal = "heap audit needs one entry loop";
       return nullptr;
+    }
     Loop *l = *fi.li.begin();
-    if (!l->getSubLoops().empty())
+    if (!l->getSubLoops().empty()) {
+      heap.refusal = "nested heap loops";
       return nullptr;
+    }
     const DataLayout &dl = f.getParent()->getDataLayout();
     unsigned bits = mem.pointerBits();
     auto allocation = [](const Value *v) -> const CallInst * {
@@ -2215,6 +2220,21 @@ private:
       uint64_t n = dl.getTypeStoreSize(ty), start = off.getZExtValue();
       if (off.isNegative() || n > APInt::getSignedMaxValue(bits).getZExtValue() - start)
         return false;
+      // Scalar storage has no pointer provenance to preserve. Its bytes may
+      // vary at the header, independently of the heap root choices.
+      if (!pointer && (isa<GlobalVariable>(p) || isa<AllocaInst>(p))) {
+        if (auto *global = dyn_cast<GlobalVariable>(p)) {
+          if (global->isConstant() || global->getAddressSpace() ||
+              containsPointer(global->getValueType()))
+            return false;
+        } else {
+          auto *a = cast<AllocaInst>(p);
+          if (!a->isStaticAlloca() || containsPointer(a->getAllocatedType()))
+            return false;
+        }
+        heap.scalars.insert(p);
+        return true;
+      }
       if (auto *global = dyn_cast<GlobalVariable>(p)) {
         if (!pointer || !global->hasInitializer() || !global->getInitializer()->isNullValue() ||
             global->isConstant() || global->getAddressSpace() || start % n ||
@@ -2247,13 +2267,45 @@ private:
       return true;
     };
     for (Instruction &i : instructions(f)) {
+      // These modeled calls never inspect pointer arguments or change memory.
+      // In particular __assert_fail's strings are diagnostic metadata only.
+      if (auto *c = dyn_cast<CallInst>(&i)) {
+        auto *fn = c->getCalledFunction();
+        if (fn && fn->isDeclaration() && !c->hasOperandBundles()) {
+          StringRef n = fn->getName();
+          bool condition = (n == "__VERIFIER_assume" || n == "__VERIFIER_assert" ||
+                            n == "assert") && c->arg_size() == 1 &&
+                           c->getArgOperand(0)->getType()->isIntegerTy();
+          bool end = isAssertFail(n, c->arg_size()) || n == "exit" || n == "_Exit" ||
+                     n == "abort" || n == "__VERIFIER_error";
+          if ((condition || end || n == "__vereda_uninitialised") && c->getType()->isVoidTy())
+            continue;
+        }
+      }
+      if (auto *marker = dyn_cast<LifetimeIntrinsic>(&i)) {
+        auto *a = dyn_cast<AllocaInst>(marker->getArgOperand(0));
+        if (a && a->isStaticAlloca() && !containsPointer(a->getAllocatedType()) &&
+            !l->contains(marker))
+          continue;
+      }
+      // Set a useful first-failure category even for the conservative cases.
+      heap.refusal = "unsupported heap instruction";
+      if (isa<LoadInst>(i))
+        heap.refusal = "unsupported heap load";
+      else if (isa<StoreInst>(i))
+        heap.refusal = "unsupported heap store";
+      else if (isa<AllocaInst>(i))
+        heap.refusal = "non-static or pointer-bearing stack allocation";
       // Constant expressions can hide address observations as well.
       for (Value *op : i.operands())
         if (isa<ConstantExpr>(op) && !isa<GEPOperator>(op)) {
           heap.refusal = "constant address expression in a heap loop";
           return nullptr;
         }
-      if (auto *load = dyn_cast<LoadInst>(&i)) {
+      if (auto *a = dyn_cast<AllocaInst>(&i)) {
+        if (!a->isStaticAlloca() || containsPointer(a->getAllocatedType()))
+          return nullptr;
+      } else if (auto *load = dyn_cast<LoadInst>(&i)) {
         if (!load->isSimple() || !access(i, load->getPointerOperand(), i.getType(), nullptr))
           return nullptr;
       } else if (auto *store = dyn_cast<StoreInst>(&i)) {
@@ -2276,14 +2328,18 @@ private:
           return nullptr;
       } else if (auto *c = dyn_cast<CallInst>(&i)) {
         auto *fn = c->getCalledFunction();
+        heap.refusal = fn && !fn->isDeclaration() ? "call to a defined function" :
+                                                       "unsupported heap call";
         if (!fn || !fn->isDeclaration() || c->hasOperandBundles())
           return nullptr;
         StringRef n = fn->getName();
+        heap.refusal = n; // The module owns this name until the audit is done.
         if (n == "realloc") {
           heap.refusal = "heap reallocation";
           return nullptr;
         }
         if (allocation(c)) {
+          heap.refusal = "non-constant or unsupported allocation size";
           if (!base(c) || c->arg_size() != (n == "malloc" ? 1u : 2u) ||
               !llvm::all_of(c->args(), [bits](Value *v) {
                 return isa<ConstantInt>(v) && v->getType()->isIntegerTy(bits);
@@ -2325,6 +2381,12 @@ private:
                  llvm::any_of(i.operands(), [](Value *v) { return containsPointer(v->getType()); }))
         return nullptr;
     }
+    // A type-punned global must not be both scalar bytes and a pointer slot.
+    for (auto [global, offset] : heap.slots)
+      if (heap.scalars.contains(global)) {
+        heap.refusal = "overlapping scalar and pointer global storage";
+        return nullptr;
+      }
     for (auto [a, b] : reads)
       for (auto [x, y] : links)
         if (a < y && x < b)
@@ -2336,6 +2398,14 @@ private:
   // can be loaded, so R representatives per size cover all alias partitions
   // throughout the step, independently of the number of earlier iterations.
   SmallVector<Term, 2> heapHeader(BasicBlock *header, memory::State &st) {
+    // These objects exist before the header and cannot carry heap pointers.
+    // Havoc all their bytes, including values written in earlier iterations.
+    for (const Value *v : heap.scalars) {
+      Term p = isa<AllocaInst>(v) ? enc.bound(v) : enc.value(v);
+      if (!p)
+        throw Unsupported("an unavailable heap-loop scalar object");
+      mem.havoc(st, p);
+    }
     size_t roots = heap.slots.size();
     for (PHINode &phi : header->phis())
       roots += phi.getType()->isPointerTy();
