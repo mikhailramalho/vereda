@@ -129,7 +129,123 @@ head:
   }
 }
 
+// Calls select a local pair even when the stores live in different callees.
+// A large writer is declined as a whole; escaping cells are never operands.
+static void globalCellRelations() {
+  auto make = [](unsigned count, bool escape) {
+    std::string ir;
+    for (unsigned n = 0; n < count; ++n)
+      ir += "@g" + std::to_string(n) + " = global i32 0\n";
+    ir += "declare void @escape(ptr)\n";
+    for (unsigned n = 0; n < count; ++n)
+      ir += "define void @write" + std::to_string(n) +
+            "() { store i32 2, ptr @g" + std::to_string(n) + " ret void }\n";
+    ir += "define void @main() { entry: br label %head\nhead:\n";
+    for (unsigned n = 0; n < count; ++n)
+      ir += "call void @write" + std::to_string(n) + "()\n";
+    if (escape)
+      ir += "call void @escape(ptr @g0)\n";
+    ir += "br label %head }\n";
+    return parse(ir);
+  };
+  for (auto [count, escape, expected] : {
+           std::tuple{2u, false, 4u}, {8u, false, 112u},
+           {9u, false, 0u}, {2u, true, 0u}}) {
+    auto module = make(count, escape);
+    auto eager = reachableCandidates(*module->getFunction("main"));
+    assert(none_of(eager, [](const Candidate &c) { return c.terms.size() == 2; }));
+    auto cs = reachableCandidates(*module->getFunction("main"), true);
+    unsigned relations = 0;
+    for (const Candidate &c : cs)
+      if (c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
+          isa<GlobalVariable>(c.terms[1].first)) {
+        ++relations;
+        assert(c.allowed.front() == ConstantRange(APInt(32, 0), APInt(32, 3)));
+      }
+    assert(relations == expected);
+  }
+  // Filtering a singleton must not turn a nine-cell writer into an
+  // eight-cell writer and thereby introduce pairs the old cap declined.
+  auto capped = make(9, false);
+  capped->getGlobalVariable("g8")->setInitializer(ConstantInt::get(Type::getInt32Ty(ctx), 2));
+  auto cappedClaims = reachableCandidates(*capped->getFunction("main"), true);
+  assert(none_of(cappedClaims, [](const Candidate &c) {
+    return c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
+           isa<GlobalVariable>(c.terms[1].first);
+  }));
+  auto mixed = parse(R"(
+@g = global i32 0
+define void @main() {
+entry:
+  br label %head
+head:
+  %p = phi i32 [0, %entry], [2, %head]
+  store i32 2, ptr @g
+  %more = icmp ule i32 %p, 2
+  br i1 %more, label %head, label %exit
+exit:
+  ret void
+}
+)");
+  auto cs = described(reachableCandidates(*mixed->getFunction("main"), true));
+  assert(is_contained(cs, std::string("%p + -2*@g in [0,3)")));
+  assert(is_contained(cs, std::string("@g + -2*%p in [0,3)")));
+  auto *header = &*std::next(mixed->getFunction("main")->begin());
+  auto *phi = &*header->phis().begin();
+  auto *global = mixed->getGlobalVariable("g");
+  Candidate probe{header, {{phi, APInt(32, 1)}, {global, APInt(32, -2, true)}},
+                  {ConstantRange(APInt(32, 0), APInt(32, 3))}};
+  CandidateValues values{{phi, APInt(32, 2)}, {global, APInt(32, 2)}};
+  assert(refutedByValues(probe, values));
+  values.erase(global);
+  assert(!refutedByValues(probe, values));
+  values.emplace(global, APInt::getSignedMaxValue(32));
+  values.at(phi) = APInt(32, 0); // Wrapping -2*INT_MAX is 2, which is allowed.
+  assert(!refutedByValues(probe, values));
+  probe.allowed = {ConstantRange(APInt(32, 0)), ConstantRange(APInt(32, 2))};
+  assert(!refutedByValues(probe, values));
+  probe.modulus = APInt(32, 2);
+  probe.allowed = {ConstantRange(APInt(32, 1))};
+  assert(refutedByValues(probe, values));
+  probe.ifSignedLE = {{phi, global}};
+  assert(!refutedByValues(probe, values));
+  auto eligibility = parse(R"(
+@g = global i32 0
+@other = global i32 0
+@fixed = global i32 1
+@unbounded = global i32 0
+define i32 @main(i32 %input, i1 %more) {
+entry:
+  br label %head
+head:
+  %used = phi i32 [0, %entry], [2, %head]
+  %dead = phi i32 [0, %entry], [1, %head]
+  store i32 2, ptr @g
+  store i32 %used, ptr @other
+  store i32 1, ptr @fixed
+  store i32 %input, ptr @unbounded
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %dead
+}
+)");
+  bool mixedUsed = false;
+  for (const Candidate &c : reachableCandidates(*eligibility->getFunction("main"), true)) {
+    if (c.terms.size() != 2 || !any_of(c.terms, [](const auto &t) {
+          return isa<GlobalVariable>(t.first);
+        }))
+      continue;
+    for (const auto &[value, coefficient] : c.terms) {
+      assert(value->getName() != "fixed" && value->getName() != "unbounded" &&
+             value->getName() != "dead");
+      mixedUsed |= value->getName() == "used";
+    }
+  }
+  assert(mixedUsed);
+}
+
 int main() {
+  globalCellRelations();
   descriptionText();
   conditionalCounterBounds();
   // Joint path equalities are optional refinements, not eager obligations.

@@ -1,10 +1,10 @@
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction --max-k-step 7 --no-summarize-array-loops
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction --max-k-step 7 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: a loop transition writing an object that may hold pointers
+// EXPECT: Deferring inductive step while finite base unwinding remains
 // EXPECT-NOT: Proved by k-induction
-// The difference reaches inttoptr through an integer return. Treating that
-// use as non-exposing would admit aliases outside the checked use graph.
+// The difference escapes through inttoptr after the loop. Finite base
+// unwinding must find the counter overflow before reaching that escape.
 char * volatile escaped;
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assume(int);

@@ -1,7 +1,7 @@
 // RUN: -m32 --incremental-bmc --k-induction --max-k-step 16 --property-file %S/properties/no-overflow.prp
 // RUN: -m64 --incremental-bmc --k-induction --max-k-step 16 --property-file %S/properties/no-overflow.prp
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Solving inductive step
+// EXPECT: Deferring inductive step while finite base unwinding remains
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // The checked allocation does not justify ignoring the sixth iteration.
 extern void *malloc(__SIZE_TYPE__);

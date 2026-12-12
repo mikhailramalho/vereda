@@ -1,8 +1,7 @@
 // The reachable loop headers satisfy pump => water == 2. Scalar intervals
 // allow pump == 1, water == 0: a spurious state can wait arbitrarily long
-// before methane becomes critical. This missing relation is KNOWNBUG #1580.
+// before methane becomes critical. Affine header candidates close the proof (#1580).
 // RUN: --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 7
-// MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION FAILED
 extern int __VERIFIER_nondet_int(void);

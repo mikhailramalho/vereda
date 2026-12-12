@@ -62,7 +62,24 @@ struct Candidates {
   // The headers at which the walk evaluated list, checked or assumed. Its
   // formula reads no other candidate of list.
   std::vector<const llvm::BasicBlock *> headers;
+  // One concrete, unguarded base-header observation. Only exact constants
+  // are copied; no symbolic term outlives its owning base state.
+  std::map<const llvm::BasicBlock *, analysis::CandidateValues> entryValues;
+  struct BaseVisit {
+    encode::Term guard;
+    std::map<const llvm::Value *, encode::Term> values;
+  };
+  // Last base visit, consumed by the initiation check on the same base solver.
+  std::map<const llvm::BasicBlock *, std::vector<BaseVisit>> baseVisits;
+  // Disabled once the one-shot producer has consumed the observations.
+  bool observeBaseHeaders = true;
 };
+
+// Encode an extra candidate's violation on a recorded reachable base visit.
+// Missing operands or unsupported guards leave it for the ordinary step.
+std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &candidate,
+                                               const Candidates::BaseVisit &visit,
+                                               encode::Terms &terms);
 
 struct Options {
   unsigned unwind = 0;             // loop iterations and recursion depth; 0 = until unreachable

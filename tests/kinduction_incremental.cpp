@@ -479,7 +479,99 @@ exit:
   }
 }
 
+static void baseHeaderObservations(bool guarded) {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  std::string ir = R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+@g = global i32 3
+declare i32 @__VERIFIER_nondet_uint()
+define i32 @main() {
+entry:
+  %unknown = call i32 @__VERIFIER_nondet_uint()
+  %take = icmp ne i32 %unknown, 0
+  br label %loop
+loop:
+  %x = phi i32 [0, %entry], [%next, %body]
+  %y = phi i32 [%unknown, %entry], [%y, %body]
+  %more = icmp ult i32 %x, 3
+  br i1 %more, label %body, label %exit
+body:
+  store i32 9, ptr @g
+  %next = add i32 %x, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)";
+  if (guarded)
+    ir.replace(ir.find("br label %loop"), std::string("br label %loop").size(),
+               "br i1 %take, label %loop, label %exit");
+  auto module = llvm::parseAssemblyString(ir, diagnostic, ctx);
+  assert(module);
+  auto &entry = *module->getFunction("main");
+  auto *header = &*std::next(entry.begin());
+  auto *x = &header->front();
+  auto *y = &*std::next(header->begin());
+  auto *g = module->getGlobalVariable("g");
+  walker::Candidates candidates;
+  for (const llvm::Value *v : std::vector<const llvm::Value *>{x, y, g})
+    candidates.list.push_back({header, {{v, llvm::APInt(32, 1)}},
+                              {llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 10))}});
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto solver = std::move(*created);
+  encode::Terms terms(*solver);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  checks::Checks checks;
+  walker::Trace trace;
+  walker::Options opts;
+  opts.unwind = 1;
+  opts.candidates = &candidates;
+  opts.showIterations = false;
+  opts.summarise = false;
+  walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
+  for (unsigned k : {1u, 2u}) {
+    auto error = walk.advance(k);
+    assert(!error);
+    const auto &visits = candidates.baseVisits.at(header);
+    assert(visits.size() == 1);
+    assert(*terms.constant(visits.front().values.at(x)) == llvm::APInt(32, k));
+    assert(*terms.constant(visits.front().values.at(g)) == llvm::APInt(32, 9));
+    assert(!terms.constant(visits.front().values.at(y)));
+    analysis::Candidate probe{header, {{g, llvm::APInt(32, 1)}},
+                              {llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 4))}};
+    auto violated = walker::candidateViolationAt(probe, visits.front(), terms);
+    assert(violated && *violated == visits.front().guard);
+    probe.modulus = llvm::APInt(32, 2);
+    probe.allowed = {llvm::ConstantRange(llvm::APInt(32, 1))};
+    violated = walker::candidateViolationAt(probe, visits.front(), terms);
+    assert(violated && terms.isFalse(*violated));
+    probe.ifSignedLE = {{x, y}};
+    assert(!walker::candidateViolationAt(probe, visits.front(), terms));
+    if (guarded) {
+      assert(!candidates.entryValues.contains(header));
+      assert(!terms.isTrue(visits.front().guard));
+    } else {
+      const auto &values = candidates.entryValues.at(header);
+      assert(values.at(x) == llvm::APInt(32, 0));
+      assert(values.at(g) == llvm::APInt(32, 3));
+      assert(!values.contains(y));
+    }
+  }
+  candidates.observeBaseHeaders = false;
+  candidates.entryValues.clear();
+  candidates.baseVisits.clear();
+  auto error = walk.advance(4);
+  assert(!error);
+  assert(candidates.entryValues.empty() && candidates.baseVisits.empty());
+  assert(terms.constraintsEpoch() == 0);
+}
+
 int main() {
+  baseHeaderObservations(false);
+  baseHeaderObservations(true);
   resumesAcrossUnrelatedCandidateListChange();
   baseCandidates();
   baseCandidates(true);

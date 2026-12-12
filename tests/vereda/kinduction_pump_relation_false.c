@@ -3,6 +3,7 @@
 // the error. This is the FAILED twin of the safe pump relation (#1384).
 // RUN: --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 7
 // EXPECT: ^VERIFICATION FAILED$
+// EXPECT: Dropped loop invariant candidate .*water.*-2[*].*pump
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_error(void);

@@ -1,6 +1,6 @@
 // Stage analysis: loop-header invariant candidates, the one interface between
 // whatever proposes an invariant (intervals.h, recurrences.h, differences.h,
-// path_equalities.h) and the
+// path_equalities.h, and local global-cell affine proposals) and the
 // k-induction step that uses it (walker::Options::candidates). A candidate is
 // a claim, never a fact: the step checks it where the loop is entered and one
 // iteration after its havoc, and drops one that either check refutes, so a
@@ -16,6 +16,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -107,6 +108,12 @@ struct Candidate {
   }
 };
 
+// Exact values observed together at a reachable header visit.
+using CandidateValues = std::map<const llvm::Value *, llvm::APInt>;
+// A concrete counterexample to a candidate, not an invariant assumption.
+// Missing operands or unsupported guards leave the proposal unchecked.
+bool refutedByValues(const Candidate &candidate, const CandidateValues &values);
+
 // Under unreach-call the walker checks reach_error before entering its body.
 // Multi-property execution continues past ordinary assertion failures.
 struct CandidateCallOptions {
@@ -116,8 +123,8 @@ struct CandidateCallOptions {
 
 // Propose candidates in the entry function and its reachable direct callees.
 // The walker separately audits whether their loop shape admits induction.
-// additionalRecurrences returns further equalities and recurrences for a
-// retry after the ordinary candidates leave a step inconclusive.
+// additionalRecurrences returns global-cell relations, further equalities and
+// recurrences for a retry after the ordinary candidates leave a step inconclusive.
 std::vector<Candidate> reachableCandidates(llvm::Function &entry,
                                            bool additionalRecurrences = false,
                                            bool quotientProducts = false,
