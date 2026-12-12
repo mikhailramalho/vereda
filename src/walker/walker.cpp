@@ -2794,16 +2794,20 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
-    if (!opts.induction && opts.candidates->observeBaseHeaders) {
-      auto &visits = opts.candidates->baseVisits[l->getHeader()];
-      visits.clear();
+    bool base = !opts.induction && opts.candidates->observeBaseHeaders;
+    auto *step = opts.candidateTransition;
+    if (base || (step && assume && opts.induction == 1)) {
+      auto &visits = base ? opts.candidates->baseVisits[l->getHeader()]
+                          : (check ? step->goals : step->hypotheses)[l->getHeader()];
+      if (base)
+        visits.clear();
       for (Arrival &a : arrivals) {
         auto previousContext = mem.getContext();
         mem.setContext(a.guard);
         llvm::scope_exit restoreContext([&] { mem.setContext(previousContext); });
         Candidates::BaseVisit visit{a.guard, {}};
         analysis::CandidateValues constants;
-        bool captureConstants = t.isTrue(a.guard) &&
+        bool captureConstants = base && t.isTrue(a.guard) &&
                                 !opts.candidates->entryValues.contains(l->getHeader());
         for (const auto &c : opts.candidates->list) {
           if (c.header != l->getHeader() || !evaluable(c, l, fi))
@@ -2834,7 +2838,8 @@ private:
           opts.candidates->entryValues.try_emplace(l->getHeader(), std::move(constants));
         visits.push_back(std::move(visit));
       }
-      opts.candidates->firstBaseVisits.try_emplace(l->getHeader(), visits);
+      if (base)
+        opts.candidates->firstBaseVisits.try_emplace(l->getHeader(), visits);
     }
     if (!is_contained(opts.candidates->headers, l->getHeader()))
       opts.candidates->headers.push_back(l->getHeader());

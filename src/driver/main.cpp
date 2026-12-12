@@ -466,6 +466,7 @@ static std::string checkFamilies(const Module &m) {
 
 struct BMCState {
   vereda::walker::Candidates baseCandidates;
+  vereda::walker::CandidateTransition transition;
   std::set<const BasicBlock *> finishedLoops;
   std::map<const BasicBlock *, vereda::encode::Term> reachedHeaders;
   camada::SMTSolverRef solver;
@@ -568,6 +569,57 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
   return open ? LassoResult::Open : LassoResult::Finished;
 }
 
+// Screen new claims on the transition we just solved. At depth one the
+// checked back edge precedes the second hypothesis. The original path
+// already includes the old hypotheses and safety of the assumed iteration.
+// Conjoin every extra hypothesis on its guarded input before looking for
+// a counterexample to any output. Dropping claims only weakens this premise.
+// No UNSAT answer here discharges an obligation of the expanded proof.
+static void refuteOnTransition(BMCState &state, std::vector<vereda::analysis::Candidate> &extra,
+                               ModuleSlotTracker &slots) {
+  auto &t = state.terms;
+  auto &step = state.transition;
+  if (step.goals.empty() || t.hasAbstractDivisions() || t.hasAbstractFloatingPoint())
+    return;
+  auto premise = t.boolean(true);
+  for (const auto &c : extra) {
+    auto it = step.hypotheses.find(c.header);
+    if (it == step.hypotheses.end())
+      continue;
+    for (const auto &input : it->second) {
+      auto bad = vereda::walker::candidateViolationAt(c, input, t);
+      if (!bad)
+        return;
+      premise = t.land(premise, t.lnot(*bad));
+    }
+  }
+  vereda::checks::Checks goals;
+  std::vector<size_t> indices;
+  for (const auto &c : extra) {
+    auto bad = t.boolean(false);
+    if (auto it = step.goals.find(c.header); it != step.goals.end())
+      for (const auto &output : it->second)
+        if (auto failure = vereda::walker::candidateViolationAt(c, output, t))
+          bad = t.lor(bad, *failure);
+    indices.push_back(goals.size());
+    goals.push_back({vereda::checks::Property::Assertion, {}, "candidate preservation",
+                     "", 0, t.land(premise, bad)});
+  }
+  if (t.hasAbstractDivisions() || t.hasAbstractFloatingPoint())
+    return;
+  vereda::solver::Verdict checked;
+  checked.status.assign(goals.size(), vereda::solver::Status::NotChecked);
+  vereda::solver::refuteRemaining(t, goals, checked, indices);
+  size_t n = 0;
+  llvm::erase_if(extra, [&](const auto &c) {
+    if (checked.status[n++] != vereda::solver::Status::Fails)
+      return false;
+    info() << "Dropped loop invariant candidate " << c.describe(slots)
+           << " on the original transition\n";
+    return true;
+  });
+}
+
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
@@ -655,6 +707,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.pragmaBounds = false;
       opts.induction = k;
       opts.candidates = &candidates;
+      if (k == 1 && abstractInner.empty())
+        opts.candidateTransition = &state.transition;
       opts.inductionHeader = header;
       opts.abstractInner = abstractInner;
       opts.candidateInner = candidateInner;
@@ -2192,6 +2246,9 @@ static int run(int argc, char **argv) {
         }
         for (const auto &c : extra)
           info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
+        if (!extra.empty() && depth == 1 && retainedSteps[blockedStep] &&
+            stepSettled[blockedStep] && solvedDepth[blockedStep] == depth)
+          refuteOnTransition(*retainedSteps[blockedStep], extra, candidateSlots);
         if (!extra.empty()) {
           additionalHypotheses = true;
           firstStep = blockedStep;
