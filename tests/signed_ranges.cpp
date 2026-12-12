@@ -619,4 +619,83 @@ int main() {
     assert(t.decide(t.land(first, second), known) == 1);
   }
   return 0;
+  // Repeated root queries have identical fresh-query budgets. Facts (including
+  // absent facts) are fetched once per version, and a set inside narrow must
+  // invalidate both kinds of cached answer before the next literal.
+  {
+    Term x = t.symbol("reuse_x", word), y = t.symbol("reuse_y", word);
+    Term expr = t.add(x, y), cond = t.ule(expr, t.bv(100, 32));
+    Terms::NarrowMemo memo;
+    uint64_t version = 1;
+    unsigned reads = 0;
+    llvm::DenseMap<const void *, unsigned> calls;
+    llvm::DenseMap<const void *, Terms::Bounds> facts;
+    auto known = [&](const Term &v) -> std::optional<Terms::Bounds> {
+      ++reads;
+      assert(++calls[v.id()] == 1);
+      auto it = facts.find(v.id());
+      return it == facts.end() ? std::nullopt : std::optional<Terms::Bounds>(it->second);
+    };
+    auto query = [&] {
+      t.narrow(cond, true, known, [&](const Term &, const Terms::Bounds &) {},
+               &memo, [&] { return version; });
+    };
+    query();
+    unsigned first = reads;
+    uint64_t clears = t.scratchClears;
+    assert(first > 0);
+    query();
+    assert(reads == first && t.scratchClears == clears);
+    // An intervening query replaces scratch even when it leaves the facts
+    // version alone. The cached answer must invalidate that generation.
+    t.decide(cond, {});
+    clears = t.scratchClears;
+    query();
+    assert(reads == first && t.scratchClears > clears);
+    facts[x.id()] = Terms::Bounds{0, 10, 0, 10};
+    ++version;
+    calls.clear();
+    query();
+    assert(reads > first);
+    first = reads;
+    facts.clear();
+    ++version;
+    calls.clear();
+    query();
+    assert(reads > first);
+    // Global symbol bounds are independent of the path-facts version.
+    first = reads;
+    t.bound(y, 8);
+    calls.clear();
+    query();
+    assert(reads > first);
+    // Same root after a mutation inside set must see the new version.
+    Term pair = t.land(t.ule(x, t.bv(10, 32)), t.ule(x, t.bv(5, 32)));
+    t.narrow(pair, true, known, [&](const Term &v, const Terms::Bounds &b) {
+      facts[v.id()] = b;
+      ++version;
+      calls.clear();
+    }, &memo, [&] { return version; });
+    assert(facts.lookup(x.id()).uhi == 5);
+    // Reusing a completed answer past the operand budgets agrees with a
+    // fresh query, including when another root was queried in between.
+    Term deep = x;
+    for (unsigned i = 0; i < 400; ++i)
+      deep = t.add(deep, t.symbol("reuse_deep_" + std::to_string(i), word));
+    Term limit = t.ule(deep, t.bv(1000, 32));
+    auto plain = [&](const Term &v) -> std::optional<Terms::Bounds> {
+      auto it = facts.find(v.id());
+      return it == facts.end() ? std::nullopt : std::optional<Terms::Bounds>(it->second);
+    };
+    auto ignore = [&](const Term &, const Terms::Bounds &) {};
+    memo.results.clear();
+    t.narrow(limit, true, plain, ignore, &memo, [&] { return version; });
+    auto expected = memo.results;
+    t.narrow(cond, true, plain, ignore, &memo, [&] { return version; });
+    t.narrow(limit, true, plain, ignore, &memo, [&] { return version; });
+    Terms::NarrowMemo fresh;
+    t.narrow(limit, true, plain, ignore, &fresh, [&] { return version; });
+    for (auto &[id, b] : expected)
+      assert(memo.results.lookup(id) == b && fresh.results.lookup(id) == b);
+  }
 }

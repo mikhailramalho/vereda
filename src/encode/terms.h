@@ -320,8 +320,20 @@ public:
   // constant c on the other, which moves off c when c is an end of its
   // range and is excluded otherwise. A bound on an extension also bounds
   // its operand.
+  // Completed root answers, not operand scratch: reusing operand scratch
+  // across roots would change which operands fit the existing query budgets.
+  // version must change whenever known changes, including inside set. Without
+  // a version callback the memo is local and every set invalidates it.
+  struct NarrowMemo {
+    uint64_t version = 0, boundsVersion = 0;
+    uint64_t scratchClears = ~uint64_t(0);
+    llvm::DenseMap<const void *, Bounds> results;
+    llvm::DenseMap<const void *, std::optional<Bounds>> facts;
+  };
   void narrow(const Ref &cond, bool holds, Known known,
-              llvm::function_ref<void(const Ref &, const Bounds &)> set);
+              llvm::function_ref<void(const Ref &, const Bounds &)> set,
+              NarrowMemo *memo = nullptr,
+              llvm::function_ref<uint64_t()> version = {});
   // e as known's path sees it: every comparison and overflow test decide
   // settles there is its constant, an ite whose condition it settles is
   // that side, and a read past a store whose index the read's is never
@@ -348,6 +360,7 @@ public:
   // under its guard. A new bound may give bounds where narrow found none.
   void bound(const Ref &x, uint64_t limit) {
     if (bounds.try_emplace(x.id(), x, limit).second) {
+      ++boundsVersion;
       noBounds.clear();
       givenBounds.clear();
     }
@@ -672,6 +685,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // set stable across recursive substitute calls).
   llvm::DenseMap<const void *, std::unique_ptr<llvm::DenseSet<const void *>>> freeOf;
   std::vector<camada::SMTExprRef> constraints; // what addConstraint asserted
+  uint64_t boundsVersion = 0;
   uint64_t epoch = 0;
   bool walkDone = false;
   bool keepQueries = false;
