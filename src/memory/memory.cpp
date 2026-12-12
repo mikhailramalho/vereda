@@ -2230,6 +2230,24 @@ State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bo
     else
       allSeparate = false;
   }
+  // These partitions use the same whole-pointer index. Dispatch arrays
+  // before selecting a byte: select(ite(c, a, b), i) is exactly
+  // ite(c, select(a, i), select(b, i)). Successive bytes then share the
+  // array dispatch instead of building one select per object per byte.
+  // Offset-indexed and element arrays still need readOwn's projection.
+  if (!sep.empty() && llvm::all_of(sep, [&](const auto &entry) {
+        return !owned.count(entry.first) && !shifts.lookup(entry.first);
+      })) {
+    Term data = allSeparate ? sep.front().second->data : st.data;
+    Term prov = withProvenance ? (allSeparate ? sep.front().second->prov : st.prov) : Term();
+    for (const auto &[o, own] : sep) {
+      Term is = t.eq(objTerm, t.bv(o, ObjBits));
+      data = t.ite(is, own->data, data);
+      if (withProvenance)
+        prov = t.ite(is, own->prov, prov);
+    }
+    return {t.select(data, at), withProvenance ? t.select(prov, at) : Term()};
+  }
   State::Cell r;
   if (!allSeparate)
     r = {t.select(st.data, at), withProvenance ? t.select(st.prov, at) : Term()};
