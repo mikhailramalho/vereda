@@ -546,9 +546,12 @@ static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
     };
     // These are modular signed differences, not mathematical integers.
     // Entry and preservation checks reject a range crossed by wrapping.
-    if (!guardEntry && preheader)
-      propose(phi.getIncomingValueForBlock(preheader),
-              ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w)));
+    if (preheader) {
+      // The guard can be false at entry for a negative limit. Keep the
+      // distance from the counter's start available on that path too.
+      out.push_back({header, {{&phi, one}, {phi.getIncomingValueForBlock(preheader), -one}},
+                     {ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w))}});
+    }
     // A disequality guard may jump past its limit. Preservation must
     // reject the proposed upper bound in that case too.
     APInt upper = step->getAPInt();
