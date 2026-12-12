@@ -1,6 +1,6 @@
 # Proving a shared loop at each call path
 
-The example in #1134 has changed since the issue was filed. On the supplied
+The example in #1134 has changed since the issue was filed. On the
 main binary, both widths of `interval_calls_contexts_safe.c` already prove at
 bound 1. The inliner from #1475 gives each direct call a separate header.
 It deliberately leaves wrappers without loops intact. In
@@ -74,4 +74,4 @@ retain their verdicts at both widths. The constant-call reduction still
 finishes by complete unwinding at bound 65. The division example now
 proves at bound 1 and still reports a single passing division check.
 
-Follow-up issues: Support loops called both inside and outside another loop, and summaries for repeated wrappers with exponentially many paths.
+Follow-up issues: #1729 (loops called both inside and outside another loop, repeated wrappers with exponentially many paths, and the step skipped when the base has a large finite bound).
