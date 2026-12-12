@@ -1751,7 +1751,6 @@ static int run(int argc, char **argv) {
       for (auto &step : retainedSteps)
         step.reset();
       std::fill(solvedDepth.begin(), solvedDepth.end(), 0);
-      std::fill(stepSettled.begin(), stepSettled.end(), false);
     }
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
@@ -1842,7 +1841,6 @@ static int run(int argc, char **argv) {
               retainedSteps[i].reset();
               if (any_of(changed, [&](const BasicBlock *h) { return is_contained(cs.headers, h); })) {
                 solvedDepth[i] = 0;
-                stepSettled[i] = false;
               }
             }
           // A step that did not settle may hold under the new list, or when
@@ -1872,7 +1870,6 @@ static int run(int argc, char **argv) {
             retainedSteps[j].reset();
           }
           std::fill(solvedDepth.begin(), solvedDepth.end(), 0);
-          std::fill(stepSettled.begin(), stepSettled.end(), false);
           retry = true;
         }
       }

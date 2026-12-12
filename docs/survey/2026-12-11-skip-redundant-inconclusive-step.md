@@ -60,12 +60,20 @@ non-empty during the call (recorded on every exit path). The driver tracks
 `stepSettled[j] = !assumedRetired && (*holds || !abstracted)`. When a candidate
 list change restarts the round, only unsettled steps (and steps whose evaluated
 `headers` intersect the changed headers) have `solvedDepth` cleared. Loop
-retirement and `additionalRecurrences` still clear `solvedDepth` and
-`stepSettled` for all steps.
+retirement and `additionalRecurrences` still clear `solvedDepth` for all
+steps. Resetting `stepSettled` there or when a changed header invalidates a
+step is unnecessary: its only read can only clear `solvedDepth`, and every
+nonzero assignment to `solvedDepth` also rewrites `stepSettled`.
+
+The survey on main, `docs/survey/2026-12-11-repeated-step-solves.md`,
+measured this redundant solve at about 1 ms and did not adopt a skip. This PR
+adopts the simpler flag-based skip anyway because it removes a redundant
+solve at little code cost. A skipped inconclusive step still counts as not
+holding; skipping does not turn its result into a proof.
 
 ## Numbers
 
-`--k-induction --max-k-step 2 --property unreach-call`, pinned to CPUs 0-9.
+`--k-induction --max-k-step 2 --property unreach-call`.
 `gen4` is #1306's two-loop probe (loop in `main`, second loop in a callee, `F`
 wrong `[0,4)` candidates per loop, all counters incremented together; `#1239`
 and `#1305` have since landed, reducing `gen4` at `F = 32` from 23 s to 37 ms).
@@ -97,9 +105,21 @@ Every probe drops the redundant `Resuming inductive step at bound 1` solve
   suspended candidate); asserts the step is retried at bound 1 and proves
   safety.
 - `tests/vereda/kinduction_settled_inconclusive_earlier_affected.c` (-m32 and
-  -m64): two sequential loops in `main` where step 0 initially holds using
-  step 1's wrong candidate; when step 1 drops it and stays inconclusive, step 0
-  is unsettled and re-solved while step 1 is not solved again.
+  -m64): two sequential loops in `main`. The original test had only the `x`
+  candidate; after its removal step 0 became inconclusive, ending the round
+  before step 1 could be reached. Both versions took 4 solves, so its solve
+  limit did not test the skip. The second loop now keeps `y` below 3 with
+  `(y + 1) % 3`, so step 0 holds even after the `x` candidate is removed.
+  The restarted round reaches step 1, which remains settled-inconclusive.
+  Reverting `!stepSettled[i]` to `!stepHolds[i]` takes 5 solves and 1 resume;
+  the PR takes 4 solves and 0 resumes, both UNKNOWN at bound 1. The test
+  requires exactly 4 solves and two holding results, as well as no resume.
+  Native ASan/UBSan execution reaches the first loop's error after a million
+  iterations, consistent with the bounded UNKNOWN result (the program is
+  unsafe; UNKNOWN makes no safety claim).
+
+Validation: all six focused CTest runs pass (-m32 and -m64). The two suite
+halves pass with 0 failures across 4,863 tests (10 skipped).
 
 Follow-up issues: #1331 (keep a settled step's solver across a list change)
 remains open.
