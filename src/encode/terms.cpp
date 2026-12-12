@@ -3018,15 +3018,48 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 }
 
 void Terms::narrow(const Ref &cond, bool holds, Known known,
-                   llvm::function_ref<void(const Ref &, const Bounds &)> set) {
+                   llvm::function_ref<void(const Ref &, const Bounds &)> set,
+                   NarrowMemo *memo, llvm::function_ref<uint64_t()> version) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
+  assert((!memo || version) && "a retained narrow memo needs a facts version");
+  NarrowMemo local;
+  if (!memo)
+    memo = &local;
+  uint64_t localVersion = 0;
+  auto sync = [&] {
+    uint64_t v = version ? version() : localVersion;
+    if (memo->version != v || memo->boundsVersion != boundsVersion) {
+      memo->results.clear();
+      memo->facts.clear();
+      memo->scratchClears = ~uint64_t(0);
+      memo->version = v;
+      memo->boundsVersion = boundsVersion;
+    }
+  };
+  auto facts = [&](const Ref &x) -> std::optional<Bounds> {
+    auto [it, fresh] = memo->facts.try_emplace(x.id());
+    if (fresh && known)
+      it->second = known(x);
+    return it->second;
+  };
   // e's bounds under known as they are now.
   auto now = [&](const Ref &e) {
+    sync();
+    if (auto it = memo->results.find(e.id()); it != memo->results.end()) {
+      // Keep scratch only when no other query or facts change replaced it.
+      // Otherwise invalidate assuming's generation even without a new walk.
+      if (!constant(e)) {
+        if (memo->scratchClears != scratchClears)
+          clearScratch();
+        memo->scratchClears = scratchClears;
+      }
+      return it->second;
+    }
     unsigned w = e.width();
     Bounds b{0, umax(w), smin(w), smax(w)};
-    std::optional<Bounds> f = known ? known(e) : std::nullopt;
+    std::optional<Bounds> f = facts(e);
     if (const APInt *c = constant(e)) {
       // Match rangeOf's point and srange's signed intersection without
       // touching scratch. Other srange callers retain constant entries:
@@ -3037,13 +3070,16 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
         b.slo = b.shi = v;
     } else {
       clearScratch(); // set may have moved a bound since the last query
-      if (std::optional<Range> r = rangeOf(e, known, &f))
+      if (std::optional<Range> r = rangeOf(e, known ? Known(facts) : Known(), &f))
         b.ulo = r->lo, b.uhi = r->hi;
-      if (auto s = srange(e, known, &f))
+      if (auto s = srange(e, known ? Known(facts) : Known(), &f))
         b.slo = s->first, b.shi = s->second;
     }
     if (f)
       b.excluded = f->excluded;
+    if (!constant(e))
+      memo->scratchClears = scratchClears;
+    memo->results[e.id()] = b;
     return b;
   };
   // Gives e the bounds b, when they are tighter than was and hold some
@@ -3080,6 +3116,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     if (b.ulo > b.uhi || b.slo > b.shi || b == was || constant(e))
       return;
     set(e, b);
+    ++localVersion;
     // zext(x) <= 9 is x <= 9, and sext(x) >= -3 is x >= -3 as signed numbers;
     // zext(x) != 5 is x != 5, and sext(x) != -3 is x != -3.
     const Node *x = node(e);

@@ -2324,8 +2324,15 @@ private:
     return true;
   }
 
-  // Whether c holds at an arrival on its header.
+  // Whether c holds at an arrival on its header, read under the arrival's
+  // own facts. The encoder's are those of the block walked last, in the
+  // step the code after the loop or the end of a resumed walk: another
+  // path's, which would narrow the candidate's values that are not header
+  // phis and so assume more than was checked
+  // (docs/survey/2026-12-11-step-candidate-facts.md).
   Term holds(const analysis::Candidate &c, Arrival &a) {
+    std::swap(enc.facts, a.facts);
+    auto restore = make_scope_exit([&] { std::swap(enc.facts, a.facts); });
     SmallVector<std::pair<Term, APInt>, 4> terms;
     unsigned w = c.allowed[0].getBitWidth();
     APInt constantSum(w, 0);
