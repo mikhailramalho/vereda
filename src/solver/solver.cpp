@@ -285,6 +285,56 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
   return v;
 }
 
+void refuteRemaining(encode::Terms &t, const checks::Checks &checks, Verdict &verdict,
+                     ArrayRef<size_t> subset) {
+  camada::SMTSolver &s = t.solver();
+  DenseMap<const void *, Status> byId;
+  for (size_t i : subset) {
+    if (i == SIZE_MAX || i >= checks.size())
+      continue;
+    if (verdict.status[i] != Status::NotChecked) {
+      byId.try_emplace(checks[i].violated.id(), verdict.status[i]);
+    } else if (t.isFalse(checks[i].violated)) {
+      verdict.status[i] = Status::Holds;
+      byId.try_emplace(checks[i].violated.id(), Status::Holds);
+    }
+  }
+  for (size_t i : subset) {
+    if (i == SIZE_MAX || i >= checks.size() || verdict.status[i] != Status::NotChecked)
+      continue;
+    const encode::Term &violated = checks[i].violated;
+    if (auto it = byId.find(violated.id()); it != byId.end()) {
+      if (it->second != Status::NotChecked)
+        verdict.status[i] = it->second;
+      continue;
+    }
+    switch (encode::checked(s, s.checkSatAssuming({t.solverTerm(violated)}))) {
+    case camada::CheckResult::SAT: {
+      verdict.status[i] = Status::Fails;
+      byId[violated.id()] = Status::Fails;
+      Model model(s, t);
+      model.assumeTrue(violated);
+      for (size_t j : subset) {
+        if (j == SIZE_MAX || j >= checks.size() || verdict.status[j] != Status::NotChecked)
+          continue;
+        if (const APInt *v = model.value(checks[j].violated); v && v->isOne()) {
+          verdict.status[j] = Status::Fails;
+          byId[checks[j].violated.id()] = Status::Fails;
+        }
+      }
+      break;
+    }
+    case camada::CheckResult::UNSAT:
+      verdict.status[i] = Status::Holds;
+      byId[violated.id()] = Status::Holds;
+      break;
+    case camada::CheckResult::UNKNOWN:
+      byId[violated.id()] = Status::NotChecked;
+      break;
+    }
+  }
+}
+
 Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, bool all,
                              bool skipUnwindModel,
                              function_ref<void(const checks::Check &, Model &)> violated,

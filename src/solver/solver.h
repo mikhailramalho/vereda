@@ -3,6 +3,7 @@
 #include "checks/checks.h"
 #include "solver/model.h"
 #include <camada/camada.h>
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/Support/Error.h>
 #include <string>
@@ -41,6 +42,14 @@ struct Verdict {
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                llvm::function_ref<void(const checks::Check &, Model &)> violated,
                llvm::function_ref<size_t(size_t, Model &)> selectViolation = {});
+
+// Checks every still-unchecked check in subset (indices into checks, SIZE_MAX
+// ignored) individually with checkSatAssuming, skipping any already marked
+// Holds or Fails in verdict.status. Each SAT model also sweeps the remaining
+// entries of subset and marks every violated one Fails. An UNKNOWN answer
+// leaves that check's status unchanged.
+void refuteRemaining(encode::Terms &t, const checks::Checks &checks, Verdict &verdict,
+                     llvm::ArrayRef<size_t> subset);
 
 // Non-incremental mode: asserts each phase's disjunction directly and calls
 // check() without assumptions or push/pop. When a further query is needed
