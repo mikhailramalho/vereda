@@ -1734,13 +1734,37 @@ static int streamArgument(StringRef name) {
       .Default(-1);
 }
 
+// Checks that arg, a contracted argument, is not null.
+static void checkNonnull(IRBuilder<> &b, Value *arg) {
+  Module &m = *b.GetInsertBlock()->getModule();
+  FunctionCallee check =
+      m.getOrInsertFunction("__vereda_check_nonnull", b.getVoidTy(), arg->getType());
+  auto *fn = cast<Function>(check.getCallee());
+  fn->setDoesNotThrow();
+  fn->setOnlyAccessesInaccessibleMemory();
+  fn->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+  b.CreateCall(check, {arg});
+}
+
 // Clang's nonnull-attribute checks retain source declaration contracts that
 // are not represented by LLVM parameter attributes. Raw IR may instead carry
 // nonnull on a declaration or call. Preserve those contracts before stripping
 // UB assumptions, and leave definitions (including later library models) alone.
 // The stream of a stdio call (streamArgument) is checked whatever the
-// declaration says.
+// declaration says. An indirect call's target is known only after mem2reg,
+// which may make the call direct, or once lowerCalls has. Until then the
+// call is marked vereda.indirect and the declaration's contract stays a
+// vereda.nonnull mark on its parameter, which lowerCalls checks for each of
+// the call's targets (#1536) unless the call's own nonnull was checked here.
 static void checkNonnullArguments(Module &m, bool enabled) {
+  if (enabled)
+    for (Function &f : m)
+      if (f.isDeclaration() && !f.isIntrinsic())
+        for (unsigned n = 0; n < f.arg_size(); ++n)
+          if (f.getArg(n)->getType()->isPointerTy() &&
+              (f.hasParamAttribute(n, Attribute::NonNull) ||
+               int(n) == streamArgument(f.getName())))
+            f.addParamAttr(n, Attribute::get(m.getContext(), "vereda.nonnull"));
   // The arguments clang's handlers check, by the location of their call: a
   // stream so checked, declared nonnull by <stdio.h>, needs no second check.
   DenseSet<std::pair<const DILocation *, const Value *>> handled;
@@ -1777,16 +1801,12 @@ static void checkNonnullArguments(Module &m, bool enabled) {
              (int(n) != stream || handled.contains({c->getDebugLoc().get(), arg}))))
           continue;
         IRBuilder<> b(c);
-        b.SetCurrentDebugLocation(c->getDebugLoc());
-        FunctionCallee check = m.getOrInsertFunction(
-            "__vereda_check_nonnull", b.getVoidTy(), arg->getType());
-        auto *fn = cast<Function>(check.getCallee());
-        fn->setDoesNotThrow();
-        fn->setOnlyAccessesInaccessibleMemory();
-        fn->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(),
-                                                          CaptureInfo::none()));
-        b.CreateCall(check, {arg});
+        checkNonnull(b, arg);
+        if (!callee) // checked whatever the target
+          c->addParamAttr(n, Attribute::get(m.getContext(), "vereda.nonnull"));
       }
+      if (!callee)
+        c->setMetadata("vereda.indirect", MDNode::get(m.getContext(), {}));
     }
 }
 
@@ -2330,7 +2350,7 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
   for (Function &f : m)
     for (Instruction &inst : instructions(f))
       if (auto *c = dyn_cast<CallInst>(&inst))
-        if (!c->isInlineAsm() && !c->getCalledFunction())
+        if (!c->isInlineAsm() && (!c->getCalledFunction() || c->getMetadata("vereda.indirect")))
           calls.push_back(c);
   if (calls.empty())
     return;
@@ -2354,8 +2374,22 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
   // block moved K^2 instructions and made K^2 bytes of names.
   for (CallInst *c : reverse(calls)) {
     IRBuilder<> b(c);
+    // The contracts checkNonnullArguments marked on target f and did not
+    // check at c. The mark goes first, so that the calls cloned from c lack it.
+    bool indirect = c->getMetadata("vereda.indirect");
+    c->setMetadata("vereda.indirect", nullptr);
+    auto checkContracts = [&](Function &f) {
+      if (!indirect)
+        return;
+      for (unsigned n = 0; n < c->arg_size(); ++n)
+        if (c->getArgOperand(n)->getType()->isPointerTy() &&
+            f.getAttributes().hasParamAttr(n, "vereda.nonnull") &&
+            !c->getAttributes().hasParamAttr(n, "vereda.nonnull"))
+          checkNonnull(b, c->getArgOperand(n));
+    };
     if (auto *f = calledFunction(*c)) {
-      if (f->isDeclaration() || !compatible(*c, *f, dl))
+      checkContracts(*f); // the call mem2reg made direct
+      if (f->isDeclaration() || c->getCalledFunction() || !compatible(*c, *f, dl))
         continue; // bodyless ones go by name; the walker rejects the others
       Value *r = callAs(b, *c, *f, dl).second;
       if (!c->use_empty())
@@ -2390,6 +2424,7 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
       result = PHINode::Create(c->getType(), 0, "", tail->begin());
     auto branch = [&](Function &f, BasicBlock *from) {
       b.SetInsertPoint(from);
+      checkContracts(f);
       auto [direct, r] = callAs(b, *c, f, dl);
       if (certificate)
         direct->setMetadata("vereda.closed.targets", certificate);
@@ -5400,8 +5435,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return createStringError(inconvertibleErrorCode(), StringRef(msg).rtrim());
   }
   for (Function &f : *module)
-    for (Instruction &i : instructions(f))
+    for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
+      i.setMetadata("vereda.indirect", nullptr);
+    }
   if (hasMustProgress(*module))
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
