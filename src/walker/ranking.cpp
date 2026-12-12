@@ -2,6 +2,7 @@
 #include "ir/callee.h"
 #include "analysis/loops.h"
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -11,6 +12,178 @@
 
 using namespace llvm;
 namespace vereda::walker {
+
+namespace {
+// A finite dataflow proof over SSA definitions. A bit denotes a possible
+// sign of *any* dynamic instance, including later enclosing iterations.
+// Start with no instances and add signs until every incoming edge and
+// transfer is closed. Thus induction on the executed instructions covers
+// every visit, even for mutually recursive phis. Unknown producers (in
+// particular loads and calls) supply all signs. Never consult nowrap flags.
+class EntrySigns {
+  enum : unsigned { Negative = 1, Zero = 2, Positive = 4, All = 7 };
+  DominatorTree &dt;
+  DenseMap<Value *, unsigned> signs;
+  DenseSet<Value *> unaudited;
+
+  static unsigned classify(const ConstantRange &r) {
+    if (r.isEmptySet())
+      return 0;
+    return (r.getSignedMin().isNegative() ? Negative : 0) |
+           (r.contains(APInt(r.getBitWidth(), 0)) ? Zero : 0) |
+           (r.getSignedMax().isStrictlyPositive() ? Positive : 0);
+  }
+
+  unsigned possible(Value *v) const {
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      return classify(ConstantRange(c->getValue()));
+    return isa<Instruction>(v) ? signs.lookup(v) : All;
+  }
+
+  // A branch testing this very SSA value constrains it on its taken
+  // edge and at uses dominated by that edge. The definition dominates
+  // the test, so re-executing the definition en route to such a use
+  // would require passing the test again. No facts transfer to a reload.
+  unsigned at(Value *v, BasicBlock *block, BasicBlock *to = nullptr) const {
+    unsigned mask = possible(v);
+    if (!isa<Instruction, Argument>(v) || unaudited.contains(v))
+      return mask;
+    for (User *user : v->users()) {
+      auto *cmp = dyn_cast<ICmpInst>(user);
+      if (!cmp)
+        continue;
+      bool swapped = cmp->getOperand(1) == v;
+      auto *c = dyn_cast<ConstantInt>(cmp->getOperand(swapped ? 0 : 1));
+      if (!c)
+        continue;
+      auto pred = swapped ? cmp->getSwappedPredicate() : cmp->getPredicate();
+      for (User *test : cmp->users()) {
+        auto *br = dyn_cast<CondBrInst>(test);
+        if (!br || br->getSuccessor(0) == br->getSuccessor(1))
+          continue;
+        for (unsigned edge : {0u, 1u}) {
+          auto *dest = br->getSuccessor(edge);
+          if ((br->getParent() == block && dest == to) ||
+              dt.dominates(BasicBlockEdge(br->getParent(), dest), block))
+            mask &= classify(ConstantRange::makeExactICmpRegion(
+                edge ? CmpInst::getInversePredicate(pred) : pred, c->getValue()));
+        }
+      }
+    }
+    return mask;
+  }
+
+  // Keep literals exact. Apply modular operations to each pair of sign
+  // classes separately, so adding a sign can only add possible outputs.
+  template <class Fn> void ranges(Value *v, Fn visit) const {
+    if (auto *c = dyn_cast<ConstantInt>(v)) {
+      visit(ConstantRange(c->getValue()));
+      return;
+    }
+    unsigned mask = possible(v), width = v->getType()->getIntegerBitWidth();
+    APInt zero(width, 0), min = APInt::getSignedMinValue(width);
+    if (mask & Negative)
+      visit(ConstantRange(min, zero));
+    if (mask & Zero)
+      visit(ConstantRange(zero));
+    if ((mask & Positive) && width > 1)
+      visit(ConstantRange(APInt(width, 1), min));
+  }
+
+  unsigned transfer(Instruction *inst) const {
+    unsigned result = 0;
+    if (auto *phi = dyn_cast<PHINode>(inst)) {
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+        result |= at(phi->getIncomingValue(i), phi->getIncomingBlock(i), phi->getParent());
+      return result;
+    }
+    if (auto *s = dyn_cast<SelectInst>(inst))
+      return possible(s->getTrueValue()) | possible(s->getFalseValue());
+    switch (inst->getOpcode()) {
+    case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
+      ranges(inst->getOperand(0), [&](const ConstantRange &x) {
+        result |= classify(x.castOp(cast<CastInst>(inst)->getOpcode(),
+                                    inst->getType()->getIntegerBitWidth()));
+      });
+      return result;
+    case Instruction::Add: case Instruction::Sub: case Instruction::Mul:
+    case Instruction::And: case Instruction::Or: case Instruction::Xor:
+      ranges(inst->getOperand(0), [&](const ConstantRange &x) {
+        ranges(inst->getOperand(1), [&](const ConstantRange &y) {
+          result |= classify(x.binaryOp(cast<BinaryOperator>(inst)->getOpcode(), y));
+        });
+      });
+      return result;
+    default:
+      return All;
+    }
+  }
+
+public:
+  EntrySigns(DominatorTree &dt, function_ref<bool(Instruction &)> total) : dt(dt) {
+    // Preserve the guard audit through the full dependency graph, including
+    // phi cycles. A simple load is an opaque SSA root. Its address and the
+    // contents of memory never participate in the proof.
+    SmallVector<Instruction *> work, invalid;
+    for (Instruction &i : instructions(*dt.getRoot()->getParent())) {
+      if (!i.getType()->isIntegerTy())
+        continue;
+      work.push_back(&i);
+      auto *load = dyn_cast<LoadInst>(&i);
+      if (!(load && load->isSimple()) && !total(i))
+        invalid.push_back(&i);
+    }
+    while (!invalid.empty()) {
+      Instruction *i = invalid.pop_back_val();
+      if (!unaudited.insert(i).second)
+        continue;
+      for (User *u : i->users())
+        if (auto *use = dyn_cast<Instruction>(u); use && use->getType()->isIntegerTy())
+          invalid.push_back(use);
+    }
+    while (!work.empty()) {
+      Instruction *i = work.pop_back_val();
+      unsigned added = transfer(i) & ~signs.lookup(i);
+      if (!added)
+        continue;
+      signs[i] |= added;
+      for (User *u : i->users())
+        if (auto *use = dyn_cast<Instruction>(u); use && use->getType()->isIntegerTy())
+          work.push_back(use);
+    }
+  }
+
+  void constrain(Loop &loop, Transition &tr, encode::Encoder &enc, bool prefix) const {
+    auto &t = enc.terms();
+    BasicBlock *header = loop.getHeader();
+    auto restrict = [&](unsigned mask, encode::Term x) {
+      if (!mask || mask == All || !x || !x.isBV() || x.width() == 1)
+        return;
+      auto zero = t.bv(0, x.width());
+      if (!(mask & Negative))
+        tr.next = t.land(tr.next, t.lnot(t.slt(x, zero)));
+      if (!(mask & Zero))
+        tr.next = t.land(tr.next, t.lnot(t.eq(x, zero)));
+      if (!(mask & Positive))
+        tr.next = t.land(tr.next, t.lnot(t.slt(zero, x)));
+    };
+    unsigned index = 0;
+    for (PHINode &phi : header->phis())
+      restrict(possible(&phi), tr.pre[index++]);
+    // Only the scalar walk keeps outside inputs as stable fresh bindings.
+    if (prefix)
+      return;
+    DenseSet<Value *> seen;
+    for (BasicBlock *b : loop.blocks())
+      for (Instruction &i : *b)
+        for (Value *v : i.operands())
+          if (v->getType()->isIntegerTy() && isa<Instruction, Argument>(v) &&
+              loop.isLoopInvariant(v) && dt.dominates(v, header->getTerminator()) &&
+              seen.insert(v).second)
+            restrict(at(v, header), enc.bound(v));
+  }
+};
+} // namespace
 
 bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
              memory::Memory &mem,
@@ -179,6 +352,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (relations.size() != 1)
     return false;
   auto &tr = relations.front();
+  EntrySigns(analysis->dt, total).constrain(target, tr, enc, prefix);
   auto &t = enc.terms();
   // The transitions that refuted earlier candidates: the values of every
   // pre term, then of every post term. One that also fails a later candidate
