@@ -19,10 +19,11 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
     for width in (32, 64):
         witness = root / "witness.yml"
         result = subprocess.run([
-            "gnutimeout", "-s", "KILL", "30", sys.executable, frontend,
+            sys.executable, frontend,
             "--bin", binary, "--clang", clang, f"-m{width}", str(fixture),
             "--k-induction", "--max-k-step", "4", "--property", "unreach-call",
-            "--witness", str(witness)], cwd=root, capture_output=True, text=True)
+            "--witness", str(witness)], cwd=root, capture_output=True, text=True,
+            timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr
         (root / f"run-{width}.log").write_text(result.stdout + result.stderr)
         entries = [(int(line), json.loads(value)) for line, value in re.findall(
