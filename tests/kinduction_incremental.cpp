@@ -143,13 +143,19 @@ secondexit:
     opts.inductionHeader = headers[target];
   }
   walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
-  bool anyFails = false;
+  // The step learns an assumed equality (a one-value range) as a fact, so
+  // the havoc iteration folds to constants; when that equality fails, the
+  // next header's assumption folds to false, no path reaches the last
+  // iteration and the walk keeps no checkpoint from bound 2 on. The driver
+  // drops a failing candidate and starts a fresh step anyway. Any other
+  // candidate keeps the walk resumable.
+  bool equalityFails = false;
   for (const Claim &c : claims)
-    anyFails |= c.fails && !c.ignored;
+    equalityFails |= c.fails && !c.ignored && c.hi == c.lo + 1;
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
     assert(!error);
-    assert(walk.resumable() || (k > 1 && anyFails));
+    assert(walk.resumable() || (k > 1 && equalityFails));
     memory::Memory freshMemory(terms, module->getDataLayout());
     encode::Encoder freshEncoder(terms, freshMemory);
     checks::Checks freshChecks;
