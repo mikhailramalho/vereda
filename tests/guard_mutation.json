@@ -327,7 +327,8 @@
     "file": "src/walker/walker.cpp",
     "anchor": "      frame.arrivals.erase(in);\n      candidates(l, fi, arrivals, true, false);",
     "replacement": "      frame.arrivals.erase(in);\n      candidates(l, fi, arrivals, false, false);",
-    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+    "test": "tests/vereda/kinduction_inner_comparison_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "candidate-after-havoc",
@@ -346,6 +347,29 @@
     "baseline": "FAILED"
   },
   {
+    "name": "candidate-inner-entry",
+    "file": "src/walker/walker.cpp",
+    "anchor": "    if (refine)\n      candidates(l, fi, arrivals, true, false);",
+    "replacement": "    if (refine)\n      candidates(l, fi, arrivals, false, false);",
+    "test": "tests/vereda/kinduction_inner_comparison_false.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "candidate-inner-preservation",
+    "file": "src/walker/walker.cpp",
+    "anchor": "    if (refine)\n      candidates(l, fi, frame.arrivals[l->getHeader()], true, false);",
+    "replacement": "    if (refine)\n      candidates(l, fi, frame.arrivals[l->getHeader()], false, false);",
+    "test": "tests/vereda/kinduction_inner_comparison_false.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "candidate-base",
+    "file": "src/walker/walker.cpp",
+    "anchor": "      if (baseCandidates)\n        candidates(l, fi, it->second, true, false);",
+    "replacement": "      if (baseCandidates)\n        candidates(l, fi, it->second, false, false);",
+    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+  },
+  {
     "name": "claim-unwinding",
     "file": "src/walker/walker.cpp",
     "anchor": "if (assumingIteration && property != checks::Property::Unwinding &&\n        property != checks::Property::Recursion) {",
@@ -358,7 +382,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "if (assumingIteration && property != checks::Property::Unwinding &&\n        property != checks::Property::Recursion) {",
     "replacement": "if (assumingIteration && property != checks::Property::Unwinding) {",
-    "test": "tests/vereda/kinduction_callee_loop_false.c"
+    "test": "tests/vereda/kinduction_guard_recursion_false.c"
   },
   {
     "name": "cross-step-drop",
