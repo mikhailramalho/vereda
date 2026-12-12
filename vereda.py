@@ -116,6 +116,29 @@ extern void __vereda_assert_fail(const char *__restrict, const char *__restrict,
 ERROR_EXIT = 6
 
 
+class Stopped(Exception):
+    """A SIGTERM or SIGHUP, raised so that the temporary directory is removed."""
+
+
+def stop(signum, _frame):
+    raise Stopped(signum)
+
+
+def remove_stale_temporaries():
+    """Remove the temporary directories of runs that a SIGKILL stopped."""
+    for path in glob.glob(os.path.join(tempfile.gettempdir(), "vereda-py-*-*")):
+        match = re.fullmatch(r"vereda-py-(\d+)-\w+", os.path.basename(path))
+        try:
+            if not match or os.stat(path).st_uid != os.getuid():
+                continue
+            pid = int(match.group(1))
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            continue
+
+
 def fail(message):
     print(message, file=sys.stderr)
     sys.exit(ERROR_EXIT)
@@ -521,7 +544,8 @@ def main():
     args.clang = args.clang or find_clang(binary)
     if any(i.endswith((".c", ".i")) for i in inputs):
         check_clang(args.clang, version.stdout)
-    with tempfile.TemporaryDirectory() as tmp:
+    remove_stale_temporaries()
+    with tempfile.TemporaryDirectory(prefix=f"vereda-py-{os.getpid()}-") as tmp:
         if multi_property and any(i.endswith((".c", ".i")) for i in inputs):
             assert_dir = os.path.join(tmp, "_vereda_assert")
             os.makedirs(assert_dir)
@@ -539,8 +563,13 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
     try:
-        code = main()
+        try:
+            code = main()
+        except Stopped as e:
+            code = -e.args[0]
         # A binary a signal stopped (a crash) stops this the same way, so that
         # BenchExec and the shell report the signal, not an exit code.
         if code is not None and code < 0:

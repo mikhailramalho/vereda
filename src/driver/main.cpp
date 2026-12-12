@@ -2218,32 +2218,37 @@ static int run(int argc, char **argv) {
         // visit in the reachable base walk. Later sequential steps can reach
         // a header that the bounded base case has not yet reached.
         auto &state = *retained;
+        std::vector<const vereda::analysis::Candidate *> checked;
+        auto emit = [&](const auto &candidate) {
+          if (auto source = vereda::analysis::sourceInvariant(candidate))
+            invariants.push_back({source->first, source->second});
+        };
         for (auto &cs : stepCandidates) {
           for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n) {
             const auto &e = cs.evidence[n];
             if (!e.entryChecked || !e.stepChecked)
               continue;
-            auto source = vereda::analysis::sourceInvariant(cs.list[n]);
-            if (!source)
-              continue;
-            if (witnessReached.contains(cs.list[n].header)) {
-              if (witnessReached[cs.list[n].header])
-                invariants.push_back({source->first, source->second});
-              continue;
+            const auto &candidate = cs.list[n];
+            if (!witnessReached.contains(candidate.header)) {
+              auto arrival = state.reachedHeaders.find(candidate.header);
+              if (arrival == state.reachedHeaders.end())
+                continue;
+              auto guard = state.terms.solverTerm(arrival->second);
+              state.solver->push();
+              state.terms.constrainDivisions();
+              auto reached = vereda::encode::checked(*state.solver,
+                  state.solver->checkSatAssuming({guard}));
+              state.solver->pop();
+              witnessReached[candidate.header] = reached == camada::CheckResult::SAT;
             }
-            auto arrival = state.reachedHeaders.find(cs.list[n].header);
-            if (arrival == state.reachedHeaders.end())
-              continue;
-            auto guard = state.terms.solverTerm(arrival->second);
-            state.solver->push();
-            state.terms.constrainDivisions();
-            auto reached = vereda::encode::checked(*state.solver,
-                state.solver->checkSatAssuming({guard}));
-            state.solver->pop();
-            if (reached == camada::CheckResult::SAT)
-              invariants.push_back({source->first, source->second});
+            if (witnessReached[candidate.header]) {
+              checked.push_back(&candidate);
+              emit(candidate);
+            }
           }
         }
+        for (const auto &derived : vereda::analysis::carriedInvariants(checked))
+          emit(derived);
       }
       return finish(successful(invariants));
     }

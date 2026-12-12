@@ -10,8 +10,70 @@
 using namespace llvm;
 using namespace vereda::analysis;
 
+// Check modular elimination independently of which proposals the walker
+// generates. An odd pivot has an inverse, even when it isn't +/-1.
+static void checkCarried() {
+  LLVMContext context;
+  SMDiagnostic diagnostic;
+  auto module = parseAssemblyString(R"(
+define void @f(i1 %more, i8 %n) {
+entry:
+  br label %first
+first:
+  %old = phi i8 [ %n, %entry ], [ %old, %first ]
+  br i1 %more, label %first, label %exit
+exit:
+  %copy = phi i8 [ %old, %first ]
+  br label %second
+second:
+  %now = phi i8 [ %copy, %exit ], [ %now, %second ]
+  br i1 %more, label %second, label %end
+end:
+  ret void
+}
+)", diagnostic, context);
+  assert(module);
+  auto &f = *module->getFunction("f");
+  auto *first = f.getEntryBlock().getSingleSuccessor();
+  auto *exit = first->getTerminator()->getSuccessor(1);
+  auto *second = exit->getSingleSuccessor();
+  auto *n = f.getArg(1);
+  APInt one(8, 1), three(8, 3);
+  Candidate fact{first, {{&first->front(), one}}, {ConstantRange(one)}, three};
+  fact.ifSignedLE = std::pair{ConstantInt::get(context, one), n};
+  Candidate link{second, {{&exit->front(), three}, {&second->front(), -one}},
+                 {ConstantRange(one)}};
+  auto carried = carriedInvariants({&fact, &link});
+  assert(carried.size() == 1);
+  const auto &c = carried.front();
+  assert(c.header == second && c.allowed == fact.allowed &&
+         c.modulus == three && c.ifSignedLE == fact.ifSignedLE);
+  assert(c.terms.size() == 2 && c.terms[0].first == &second->front() &&
+         c.terms[0].second * three == one &&
+         cast<ConstantInt>(c.terms[1].first)->isOne() && c.terms[1].second * three == one);
+  assert(carriedInvariants({&fact}).empty());
+  assert(carriedInvariants({&link}).empty());
+  auto reject = [&](Candidate invalid) {
+    assert(carriedInvariants({&fact, &invalid}).empty());
+  };
+  auto invalid = link;
+  invalid.terms[0].second = APInt(8, 2);
+  reject(invalid);
+  invalid = link;
+  invalid.modulus = three;
+  reject(invalid);
+  invalid = link;
+  invalid.ifSignedLE = fact.ifSignedLE;
+  reject(invalid);
+  invalid = link;
+  invalid.allowed = {ConstantRange(one, three)};
+  reject(invalid);
+}
+
 int main() {
-  std::cout << "#include <assert.h>\nint main(void) {\n";
+  checkCarried();
+  std::cout << "#include <assert.h>\n";
+  std::string calls;
   for (unsigned width : {8u, 16u, 32u, 64u}) {
     for (bool uns : {false, true}) {
       LLVMContext context;
@@ -125,6 +187,12 @@ exit:
         assert(!sourceInvariant(missing));
       }
       for (unsigned guard : {0u, 1u, 2u}) {
+        // Keep the sanitizer pass from instrumenting thousands of locals
+        // in one stack frame. Each group has independent test inputs.
+        auto group = std::string(uns ? "u" : "s") + std::to_string(width) +
+                     "_guard" + std::to_string(guard);
+        std::cout << "static void " << group << "(void) {\n";
+        calls += group + "();\n";
         c.ifSignedLE = guard ? guarded.ifSignedLE : std::nullopt;
         if (guard == 2)
           c.ifSignedLE = std::pair{n, module->getFunction("f")->getArg(2)};
@@ -167,8 +235,9 @@ exit:
             }
           }
         }
+        std::cout << "}\n";
       }
     }
   }
-  std::cout << "return 0; }\n";
+  std::cout << "int main(void) {\n" << calls << "return 0; }\n";
 }
