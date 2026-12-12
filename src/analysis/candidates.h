@@ -95,12 +95,20 @@ struct Candidate {
   }
 };
 
+// Under unreach-call the walker checks reach_error before entering its body.
+// Multi-property execution continues past ordinary assertion failures.
+struct CandidateCallOptions {
+  bool unreachCall = false;
+  bool multiProperty = false;
+};
+
 // Propose candidates in the entry function and its reachable direct callees.
 // The walker separately audits whether their loop shape admits induction.
 // additionalRecurrences returns further equalities and recurrences for a
 // retry after the ordinary candidates leave a step inconclusive.
 std::vector<Candidate> reachableCandidates(llvm::Function &entry,
-                                           bool additionalRecurrences = false);
+                                           bool additionalRecurrences = false,
+                                           CandidateCallOptions calls = {});
 
 // Comparison ranges at a selected inner header, including counters whose
 // conditional updates are not affine recurrences. Every proposal is checked.
