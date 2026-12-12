@@ -597,7 +597,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       }
       auto &state = *retained;
       state.terms.abstractDivisions();
-      state.terms.abstractProducts();
+      if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
+        state.terms.abstractProducts();
       state.terms.abstractFloatingPoint();
       if (state.resumable())
         info() << "Resuming inductive step at bound " << k << "\n";
@@ -1727,7 +1728,8 @@ static int run(int argc, char **argv) {
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(
-        *fn, false, {property == Property::UnreachCall, multiProperty});
+        *fn, false, property == Property::NoOverflow,
+        {property == Property::UnreachCall, multiProperty});
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);
@@ -1776,7 +1778,7 @@ static int run(int argc, char **argv) {
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         if (retired[j] && c.header == stepHeaders[j]) {
           auto original = llvm::find_if(candidates.list, [&](const auto &base) {
-            return base.header == c.header && base.terms == c.terms && base.allowed == c.allowed;
+            return base == c;
           });
           return original == candidates.list.end() ||
                  !retiredBaseHolds[original - candidates.list.begin()];
