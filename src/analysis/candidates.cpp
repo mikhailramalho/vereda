@@ -409,6 +409,92 @@ static void quotientProductCandidates(Function &f, std::vector<Candidate> &out) 
   }
 }
 
+// Follow exit values through LCSSA, bypass merges and constant offsets to
+// phis on entry to a sibling loop. A merge or an offset can invalidate the
+// source range, so each receiving phi needs its own checked claim.
+static SmallVector<PHINode *> receivingCounters(Value *counter, Value *tested,
+                                                  Loop &source, LoopInfo &loops) {
+  SmallVector<PHINode *> receivers;
+  SmallVector<Value *> work{counter, tested};
+  SmallPtrSet<Value *, 16> seen;
+  while (!work.empty()) {
+    Value *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (Use &use : v->uses()) {
+      auto *i = dyn_cast<Instruction>(use.getUser());
+      if (!i || source.contains(i))
+        continue;
+      auto *phi = dyn_cast<PHINode>(i);
+      Loop *owner = loops.getLoopFor(i->getParent());
+      if (owner != source.getParentLoop()) {
+        if (phi && owner && owner->getParentLoop() == source.getParentLoop() &&
+            owner->getHeader() == phi->getParent() && !owner->contains(phi->getIncomingBlock(use)) &&
+            !llvm::is_contained(receivers, phi))
+          receivers.push_back(phi);
+        continue;
+      }
+      if (phi || (i->getOpcode() == Instruction::Add && isa<ConstantInt>(i->getOperand(1))))
+        work.push_back(i);
+    }
+  }
+  return receivers;
+}
+
+static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
+                             std::vector<Candidate> &out) {
+  BasicBlock *entry = loop.getLoopPreheader();
+  if (!entry)
+    return;
+  SmallVector<BasicBlock *> exits;
+  loop.getExitingBlocks(exits);
+  for (BasicBlock *exit : exits) {
+    auto *branch = dyn_cast<CondBrInst>(exit->getTerminator());
+    auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+    if (!cmp)
+      continue;
+    auto pred = loop.contains(branch->getSuccessor(0)) ? cmp->getPredicate() : cmp->getInversePredicate();
+    Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
+    if (loop.isLoopInvariant(tested)) {
+      std::swap(tested, limit);
+      pred = ICmpInst::getSwappedPredicate(pred);
+    }
+    if (!loop.isLoopInvariant(limit) || (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_SLT))
+      continue;
+    Value *counter = tested;
+    if (auto *inc = dyn_cast<BinaryOperator>(tested); inc && inc->getOpcode() == Instruction::Add)
+      if (auto *stride = dyn_cast<ConstantInt>(inc->getOperand(1)); stride && stride->isOne())
+        counter = inc->getOperand(0);
+    auto *phi = dyn_cast<PHINode>(counter);
+    if (!phi || phi->getParent() != loop.getHeader() || !phi->getType()->isIntegerTy())
+      continue;
+    auto *start = dyn_cast<ConstantInt>(phi->getIncomingValueForBlock(entry));
+    if (!start)
+      continue;
+    auto receivers = receivingCounters(phi, tested, loop, loops);
+    if (receivers.empty())
+      continue;
+    auto step = constantStep(*phi, loop);
+    if (!step || !step->isOne())
+      continue;
+    APInt one = *step;
+    auto propose = [&](PHINode *value, ICmpInst::Predicate upper) {
+      BasicBlock *header = value->getParent();
+      out.push_back({header, {{value, one}},
+                     {ConstantRange::makeExactICmpRegion(ICmpInst::ICMP_SGE, start->getValue())}});
+      if (auto *def = dyn_cast<Instruction>(limit); def && !dt.properlyDominates(def->getParent(), header))
+        return;
+      out.push_back({header, {{value, one}, {limit, -one}},
+                     {ConstantRange::makeExactICmpRegion(upper, APInt(one.getBitWidth(), 0))}});
+    };
+    // A test of the increment can keep the source strictly below the
+    // limit. Its exit value, or a later header value, may equal the limit.
+    propose(phi, counter == tested ? ICmpInst::ICMP_SLE : ICmpInst::ICMP_SLT);
+    for (PHINode *receiver : receivers)
+      propose(receiver, ICmpInst::ICMP_SLE);
+  }
+}
+
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
                                            bool quotientProducts,
                                            CandidateCallOptions calls) {
@@ -442,6 +528,8 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
             out.push_back(std::move(c));
+      for (Loop *loop : loops.getLoopsInPreorder())
+        sequentialRanges(*loop, loops, dt, out);
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
     }
