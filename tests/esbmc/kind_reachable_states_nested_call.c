@@ -53,6 +53,4 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/kind_reachable_states_nested_call
 // RUN: --k-induction --max-inductive-step 3
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN
