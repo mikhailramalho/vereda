@@ -4,6 +4,7 @@
 #include "util/unsupported.h"
 
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -356,6 +357,7 @@ struct Writes {
   DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
   SmallVector<const CallBase *, 8> callSites;
   SmallSetVector<const Argument *, 4> formals;
+  SmallSetVector<const Value *, 4> foreignRoots;
   SmallPtrSet<const Function *, 8> walked;
   SmallVector<const Function *, 8> pending;
 
@@ -442,7 +444,9 @@ struct Writes {
               result.pointerRoots.insert(o);
               continue;
             }
-            rejectExtended("a loop transition writing through a foreign callee pointer");
+            result.usesMappedRoots = true;
+            foreignRoots.insert(o);
+            continue;
           }
           result.pointerRoots.insert(o);
         }
@@ -659,10 +663,15 @@ struct Writes {
             }
             f.roots.insert(found->second.begin(), found->second.end());
           } else {
-            if (auto *i = dyn_cast<Instruction>(v);
-                i && !isa<AllocaInst>(i) && i->getFunction() != owner)
-              throw Unsupported("a loop transition mapping a foreign instruction root");
-            f.roots.insert(v);
+            if (auto *op = dyn_cast<Operator>(v);
+                op && op->getOpcode() == Instruction::IntToPtr) {
+              foreignRoots.insert(v);
+            } else {
+              if (auto *i = dyn_cast<Instruction>(v);
+                  i && !isa<AllocaInst>(i) && i->getFunction() != owner)
+                throw Unsupported("a loop transition mapping a foreign instruction root");
+              f.roots.insert(v);
+            }
           }
           ++f.next;
         }
@@ -677,6 +686,148 @@ struct Writes {
           result.objects.insert(v);
         else
           result.pointerRoots.insert(v);
+      }
+    }
+  }
+
+  // Integer arithmetic has lost LLVM pointer provenance. Recover it only
+  // from fixed storage, through every call site, proving every intermediate
+  // address remains in that storage (one-past is allowed as an address).
+  void mapForeignRoots() {
+    struct Address {
+      const Value *object;
+      uint64_t low, high, size;
+    };
+    using Addresses = SmallVector<Address, 4>;
+    const DataLayout &dl = l.getHeader()->getModule()->getDataLayout();
+    unsigned bits = dl.getPointerSizeInBits();
+    SmallPtrSet<const Value *, 16> active;
+    DenseMap<const Value *, Addresses> memo;
+    const Value *unresolved = nullptr;
+    auto refuse = [&]() -> void {
+      std::string detail;
+      raw_string_ostream out(detail);
+      if (auto *i = dyn_cast_or_null<Instruction>(unresolved))
+        out << " in " << i->getFunction()->getName() << ": " << *i;
+      else if (unresolved)
+        out << ": " << *unresolved;
+      throw Unsupported("a loop transition writing through a foreign callee pointer" + detail);
+    };
+    std::function<Addresses(const Value *)> resolve = [&](const Value *v) -> Addresses {
+      if (auto found = memo.find(v); found != memo.end())
+        return found->second;
+      if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())
+        refuse();
+      if (!active.insert(v).second)
+        refuse();
+      auto cleanup = scope_exit([&] { active.erase(v); });
+      Addresses out;
+      if (auto *a = dyn_cast<AllocaInst>(v)) {
+        auto size = a->getAllocationSize(dl);
+        if (!a->isStaticAlloca() || !size || size->isScalable())
+          refuse();
+        if (a->getFunction() == l.getHeader()->getParent() && l.contains(a))
+          refuse();
+        out.push_back({a, 0, 0, size->getFixedValue()});
+      } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
+        if (!g->getValueType()->isSized() || g->isDeclaration())
+          refuse();
+        TypeSize size = dl.getTypeAllocSize(g->getValueType());
+        if (size.isScalable())
+          refuse();
+        out.push_back({g, 0, 0, size.getFixedValue()});
+      } else if (auto *a = dyn_cast<Argument>(v)) {
+        if (a->getParent() == l.getHeader()->getParent())
+          refuse();
+        for (const CallBase *call : callSites)
+          if (ir::calledFunction(*call) == a->getParent()) {
+            const Value *actual = ir::calledArgument(*call, *a);
+            if (!actual)
+              refuse();
+            out.append(resolve(actual));
+          }
+        if (out.empty())
+          refuse();
+      } else if (auto *g = dyn_cast<GEPOperator>(v)) {
+        APInt offset(bits, 0);
+        if (g->getPointerAddressSpace() || !g->accumulateConstantOffset(dl, offset) ||
+            offset.isNegative() || bits > 64)
+          refuse();
+        out = resolve(g->getPointerOperand());
+        uint64_t delta = offset.getZExtValue();
+        for (Address &a : out) {
+          if (delta > a.size - a.high)
+            refuse();
+          a.low += delta;
+          a.high += delta;
+        }
+      } else if (auto *s = dyn_cast<SelectInst>(v)) {
+        out = resolve(s->getTrueValue());
+        out.append(resolve(s->getFalseValue()));
+      } else if (auto *op = dyn_cast<Operator>(v)) {
+        unsigned code = op->getOpcode();
+        if (code == Instruction::PtrToInt || code == Instruction::IntToPtr) {
+          Type *integer = code == Instruction::PtrToInt ? v->getType()
+                                                       : op->getOperand(0)->getType();
+          Type *pointer = code == Instruction::PtrToInt ? op->getOperand(0)->getType()
+                                                       : v->getType();
+          if (!integer->isIntegerTy(bits) || bits > 64 ||
+              pointer->getPointerAddressSpace())
+            refuse();
+          out = resolve(op->getOperand(0));
+        } else if (code == Instruction::Add || code == Instruction::Sub) {
+          if (!v->getType()->isIntegerTy(bits) || bits > 64)
+            refuse();
+          const Value *base = op->getOperand(0), *delta = op->getOperand(1);
+          try {
+            out = resolve(base);
+          } catch (const Unsupported &) {
+            if (code != Instruction::Add)
+              throw;
+            // Addition is commutative. LLVM can move a bounded index to
+            // the left of the address; both orientations need the same proof.
+            std::swap(base, delta);
+            out = resolve(base);
+          }
+          KnownBits known = computeKnownBits(delta, dl, nullptr, nullptr, nullptr,
+                                            /*UseInstrInfo=*/false);
+          if (known.hasConflict())
+            refuse();
+          uint64_t low = known.getMinValue().getZExtValue();
+          uint64_t high = known.getMaxValue().getZExtValue();
+          if (low > high)
+            refuse();
+          for (Address &a : out) {
+            if (code == Instruction::Add) {
+              if (high > a.size - a.high)
+                refuse();
+              a.low += low;
+              a.high += high;
+            } else {
+              if (high > a.low)
+                refuse();
+              a.low -= high;
+              a.high -= low;
+            }
+          }
+        } else if (code == Instruction::BitCast && v->getType()->isPointerTy()) {
+          out = resolve(op->getOperand(0));
+        } else {
+          refuse();
+        }
+      } else {
+        refuse();
+      }
+      memo.try_emplace(v, out);
+      return out;
+    };
+    for (const Value *v : foreignRoots) {
+      unresolved = v;
+      for (const Address &a : resolve(v)) {
+        auto *local = dyn_cast<AllocaInst>(a.object);
+        if (!local || local->getFunction() == l.getHeader()->getParent())
+          result.objects.insert(a.object);
+        // Private callee objects do not exist in the header pre-state.
       }
     }
   }
@@ -729,8 +880,10 @@ LoopWrites scan(const Loop &l) {
     for (const AllocaInst *a : w.calleeLocals)
       if (!framePrivateLocal(a))
         throw Unsupported("a loop transition with an allocation in its body");
-    if (w.result.usesMappedRoots)
+    if (w.result.usesMappedRoots) {
       w.mapFormals();
+      w.mapForeignRoots();
+    }
   }
   // A string call does not add its own target to the write set. Require
   // every possible object to be covered by an independent loop write.
