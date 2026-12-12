@@ -167,18 +167,46 @@ static bool unreadLocal(const Value *slot, const Function *owner) {
   return true;
 }
 
+// LLVM allows a volatile access to expose its address to the environment.
+// The walker models these stack accesses as ordinary memory operations.
+// Only the address operand stays private. Even in a self-store, the value
+// operand must still be visited independently.
+bool volatileAddressUse(const Use *u) {
+  if (auto *load = dyn_cast<LoadInst>(u->getUser()))
+    return load->isVolatile() && !load->isAtomic();
+  if (auto *store = dyn_cast<StoreInst>(u->getUser()))
+    return store->isVolatile() && !store->isAtomic() &&
+           u == &store->getOperandUse(StoreInst::getPointerOperandIndex());
+  return false;
+}
+
+namespace {
+struct LocalCaptureTracker : CaptureTracker {
+  bool escaped = false;
+  void tooManyUses() override { escaped = true; }
+  bool shouldExplore(const Use *u) override { return !volatileAddressUse(u); }
+  Action captured(const Use *, UseCaptureInfo ci) override {
+    escaped |= capturesAnything(ci.UseCC);
+    return escaped ? Stop : Continue;
+  }
+};
+} // namespace
+
+bool localAddressCaptured(const AllocaInst *a) {
+  LocalCaptureTracker tracker;
+  PointerMayBeCaptured(a, &tracker);
+  return tracker.escaped;
+}
+
 bool framePrivateLocal(const AllocaInst *a) {
   if (!a->isStaticAlloca())
     return false;
-  if (!capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
-                                           capturesAnything).WithRet))
+  if (!localAddressCaptured(a))
     return true;
-  struct Tracker : CaptureTracker {
+  struct Tracker : LocalCaptureTracker {
     const AllocaInst *a;
     SmallPtrSet<const Value *, 32> seen;
-    bool escaped = false;
     explicit Tracker(const AllocaInst *a) : a(a) {}
-    void tooManyUses() override { escaped = true; }
     bool addresses(const Value *root) {
       SmallVector<const Value *, 8> work{root};
       SmallPtrSet<const Value *, 16> pointers;
@@ -241,8 +269,7 @@ bool framePrivateLocal(const AllocaInst *a) {
           store && u == &store->getOperandUse(0) &&
           unreadLocal(store->getPointerOperand(), a->getFunction()))
         return ContinueIgnoringReturn;
-      escaped |= capturesAnything(ci.UseCC);
-      return escaped ? Stop : Continue;
+      return LocalCaptureTracker::captured(u, ci);
     }
   } tracker(a);
   PointerMayBeCaptured(a, &tracker);

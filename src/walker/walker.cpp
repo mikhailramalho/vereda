@@ -815,7 +815,12 @@ private:
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
     struct Tracker : CaptureTracker {
+      bool local;
       bool exposed = false;
+      explicit Tracker(bool local) : local(local) {}
+      bool shouldExplore(const Use *u) override {
+        return !local || !analysis::volatileAddressUse(u);
+      }
       SmallVector<const Value *, 8> work;
       SmallPtrSet<const Value *, 16> seen;
       void tooManyUses() override { exposed = true; }
@@ -857,7 +862,7 @@ private:
     };
     auto [it, inserted] = exposes.try_emplace(v, true);
     if (inserted) {
-      Tracker tracker;
+      Tracker tracker(isa<AllocaInst>(v));
       tracker.work.push_back(v);
       while (!tracker.work.empty() && !tracker.exposed) {
         const Value *p = tracker.work.pop_back_val();
@@ -2510,9 +2515,18 @@ private:
         throw Unsupported("k-induction with an indirect call");
       StringRef n = callee->getName();
       if (inside) {
-        // Its markers change the life of that private object only.
-        if (isa<LifetimeIntrinsic>(c) && privateLocal(c->getArgOperand(0)))
-          continue;
+        if (isa<LifetimeIntrinsic>(c)) {
+          const Value *v = c->getArgOperand(0);
+          if (privateLocal(v))
+            continue;
+          // In the loop's own frame the allocation survives the backedge.
+          // Admit only private storage whose markers leave both lifetime
+          // and leak state untouched. loopWrites still audits its bytes.
+          auto *a = dyn_cast<AllocaInst>(v);
+          if (!body && a && a->isStaticAlloca() && !trackExitRoots && !mortal(*a) &&
+              !analysis::localAddressCaptured(a))
+            continue;
+        }
         if (n.starts_with("llvm.lifetime") || n.starts_with("llvm.stacksave") ||
             n.starts_with("llvm.stackrestore"))
           throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
@@ -3905,9 +3919,7 @@ private:
                     // Other symbolic roots require the local to remain private.
                     auto *a = dyn_cast<AllocaInst>(o);
                     return !a || a->getFunction() != header->getParent() ||
-                           (!symbolicRootsAreArguments &&
-                            capturesAnything(PointerMayBeCaptured(
-                                a, CaptureComponents::All, capturesAnything).WithRet));
+                           (!symbolicRootsAreArguments && analysis::localAddressCaptured(a));
                   }))
                 throw Unsupported("a loop transition with a pointer phi and lifetime effects");
             }
