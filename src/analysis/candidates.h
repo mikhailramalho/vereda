@@ -56,9 +56,14 @@ struct Candidate {
   // integer of their width. This is independent of the affine representation.
   std::optional<std::pair<const llvm::Value *, const llvm::Value *>> positiveProduct = std::nullopt;
 
+  // A separate pointwise claim over the entry snapshot, instantiated and
+  // checked locally by each step that uses this store.
+  const llvm::Value *prefixStore = nullptr;
+
   bool operator==(const Candidate &other) const {
-    return header == other.header && terms == other.terms && allowed == other.allowed &&
-           positiveProduct == other.positiveProduct && modulus == other.modulus && ifSignedLE == other.ifSignedLE;
+    return header == other.header && prefixStore == other.prefixStore && terms == other.terms &&
+           allowed == other.allowed && positiveProduct == other.positiveProduct &&
+           modulus == other.modulus && ifSignedLE == other.ifSignedLE;
   }
 
   // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
@@ -73,6 +78,11 @@ struct Candidate {
     slots.incorporateFunction(*header->getParent());
     std::string out;
     llvm::raw_string_ostream os(out);
+    if (prefixStore) {
+      os << "written prefix at ";
+      header->printAsOperand(os, false, slots);
+      return out;
+    }
     if (positiveProduct) {
       os << "positive signed product in range (";
       positiveProduct->first->printAsOperand(os, false, slots);

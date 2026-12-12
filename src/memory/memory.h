@@ -162,8 +162,9 @@ public:
   // Pointer slots of a returned value, including ABI-coerced aggregates.
   std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
                                      const llvm::DIType *debugType = nullptr);
-  // Set where the program compares pointers converted to integers, the
-  // only way it can see two objects share an address.
+  // Set where the program can see two objects share an address: it compares
+  // pointers converted to integers, or carries one beyond integer arithmetic
+  // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
   // Even with every conditional allocation present, the induction step
   // must fit in the reserved layout without reuse or fixed code addresses.
@@ -290,6 +291,11 @@ public:
   bool canSummariseFields(encode::Term first, uint64_t stride, encode::Term count, unsigned bytes);
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
                  encode::Term count, Iteration iteration);
+  // Install only the data of a proposed summary, or compare it at an
+  // arbitrary offset. Never narrow provenance or initialization flags.
+  bool prefixObject(State &st, encode::Term p, unsigned bytes);
+  encode::Term prefixData(State &st, State &expected, encode::Term p,
+                          encode::Term checkOffset = {});
   // Gives the n bytes at p nondet contents (__VERIFIER_nondet_memory), or
   // without n the whole object at p, as a call to a function without a body
   // may write any of it; for p into one of several objects, each where p

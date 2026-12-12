@@ -61,11 +61,12 @@ on:
         description: ID or URL of an earlier run of this workflow to compare with
         default: ''
       strategy:
-        description: How Vereda runs; incremental leaves out --k-induction, to show what the inductive step answers and what it costs
+        description: How Vereda runs; incremental leaves out --k-induction, to show what the inductive step answers and what it costs; k-induction-parallel runs the base case and the step in two processes
         type: choice
         options:
           - k-induction
           - incremental
+          - k-induction-parallel
         default: k-induction
       tools:
         description: Tools to run on each shard; ESBMC doubles the time
@@ -255,6 +256,8 @@ jobs:
           echo $$ | sudo tee /sys/fs/cgroup/benchexec-vereda/cgroup.procs > /dev/null
           if [ "$STRATEGY" = incremental ]; then
             sed -i '/<option name="--k-induction"\/>/d' contrib/benchexec/vereda.xml
+          elif [ "$STRATEGY" = k-induction-parallel ]; then
+            sed -i 's/<option name="--k-induction"\/>/<option name="--k-induction-parallel"\/>/' contrib/benchexec/vereda.xml
           fi
           exec benchexec contrib/benchexec/vereda.xml --name "$SHARD" --tool-directory tool \
             -r "$(contrib/benchexec/ci.py property "$SHARD")" \
