@@ -283,7 +283,10 @@ std::vector<Candidate> differenceCandidates(Function &f) {
                            });
             unsigned id = allSame ? children.front().second
                                   : table.phi(p->getParent(), std::move(children));
-            if (!allSame && depth > 0 && sv != se.getUnknown(p))
+            // A simplified SCEV can match directly on this latch while
+            // another latch requires structural recursion. This also applies
+            // at depth zero: whole-loop tree/leaf keys cannot mix per latch.
+            if (!allSame && sv != se.getUnknown(p))
               ambiguous = true;
             if (depth > 0)
               memo[v] = id;
@@ -297,7 +300,7 @@ std::vector<Candidate> differenceCandidates(Function &f) {
             unsigned fId = self(self, s->getFalseValue(), depth + 1);
             visiting.erase(s);
             unsigned id = (tId == fId) ? tId : table.select(s->getCondition(), tId, fId);
-            if (tId != fId && depth > 0 && sv != se.getUnknown(s))
+            if (tId != fId && sv != se.getUnknown(s))
               ambiguous = true;
             if (depth > 0)
               memo[v] = id;

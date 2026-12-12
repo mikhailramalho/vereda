@@ -60,8 +60,8 @@ matching non-header `PHINode`s in the same block inside `L` or matching
      `trueSig == falseSig`.
    - Every phi is inserted into its `treeKey` bucket and, when different, also
      into its top-level `leafKey` bucket. Any phi that encounters a
-     non-collapsed interior `PHINode`/`SelectInst` (`depth > 0`) whose SCEV
-     simplified away from `SCEVUnknown` (for instance an interior `smin`/`smax`
+     non-collapsed `PHINode`/`SelectInst` at any depth whose SCEV
+     simplified away from `SCEVUnknown` (for instance a `smin`/`smax`
      select) is marked `ambiguous` and also checked against all same-width phis.
 
    Every pair `(a, b)` that `preserved()` accepts therefore shares at least one
@@ -98,7 +98,7 @@ identical to the dense implementation.
 
 ## Measurements
 
-All runs pinned to CPU cores 10–19 (`taskset -c 10-19`).
+
 
 ### Difference candidates: end-to-end `vereda` time to first `Checking bound`
 
@@ -147,3 +147,26 @@ shared `ModuleSlotTracker` (rebuilding module slot numbering per candidate).
 - Full `vereda` suite (`ctest --test-dir build -L vereda -j8`) passes.
 
 Follow-up issues: #1569
+
+Review correction for PR #1570: whole-loop tree and leaf keys cannot cover a
+pair that matches by direct SCEV delta on one latch and merge-phi recursion on
+another. The two-latch `select true, a+1, a+5` versus `b+1`, followed by
+matching merges of steps 1 and 2, reproduced this omission (zero candidates
+versus one from the old pairwise reference). Removing the depth guard from
+both ambiguity checks covers simplified selects and merge phis at depth zero
+on every latch as well as interior nodes. A non-collapsed node whose SCEV is
+simplified can bypass its structural children in `preserved()`, so its header
+phi must use the existing all-pairs fallback regardless of depth; a collapsed
+node already has the common child signature. The exact predicate still checks
+every fallback pair. Tests now exercise the reported case with either latch
+holding the select, plus 400 fixed-seed (1570) generated loops with two to four
+latches, four to eight counters, constant/variable steps, direct updates,
+constant/variable-condition selects, and ordinary/collapsed/reordered merge
+phis. LLVM verifies every test module, and candidate equality includes order. This
+also exposed an existing fixture with an add between merge phis; moving the
+add below all phis makes that IR valid without changing its computation.
+The 400-phi and sparse-row count checks remain, but wall-clock assertions were
+removed because load and debug builds can exceed those limits.
+
+The corrected focused test passes, with no further mismatches in the 400
+randomized comparisons. The full `vereda` suite passes.
