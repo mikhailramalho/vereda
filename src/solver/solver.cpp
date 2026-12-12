@@ -296,6 +296,8 @@ void refuteRemaining(encode::Terms &t, const checks::Checks &checks, Verdict &ve
   for (size_t i : subset) {
     if (i == SIZE_MAX || i >= checks.size())
       continue;
+    // A SAT model is also used to evaluate the other candidate checks.
+    t.observeLayout(checks[i].violated);
     if (verdict.status[i] != Status::NotChecked) {
       byId.try_emplace(checks[i].violated.id(), verdict.status[i]);
     } else if (t.isFalse(checks[i].violated)) {
