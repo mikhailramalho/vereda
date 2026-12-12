@@ -728,6 +728,42 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
   }
 }
 
+// Only propose a single pointwise store indexed by the sole header phi.
+// A conditional store is a proposal too. Preservation has to rule out holes.
+static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
+  auto *header = loop.getHeader();
+  if (loop.getParentLoop() || !loop.getSubLoops().empty() ||
+      !hasSingleElement(header->phis()))
+    return;
+  auto &counter = *header->phis().begin();
+  if (!counter.getType()->isIntegerTy() || counter.getType()->getIntegerBitWidth() < 8 ||
+      counter.getType()->getIntegerBitWidth() > 64)
+    return;
+  StoreInst *store = nullptr;
+  for (BasicBlock *bb : loop.blocks())
+    for (Instruction &i : *bb)
+      if (auto *w = dyn_cast<StoreInst>(&i)) {
+        if (store || !w->isSimple())
+          return;
+        store = w;
+      }
+  if (!store || !store->getValueOperand()->getType()->isIntegerTy())
+    return;
+  auto *gep = dyn_cast<GetElementPtrInst>(store->getPointerOperand());
+  if (!gep || gep->getNumIndices() != 1 || !loop.isLoopInvariant(gep->getPointerOperand()))
+    return;
+  Value *index = gep->getOperand(1);
+  if (isa<TruncInst, SExtInst, ZExtInst>(index))
+    index = cast<Instruction>(index)->getOperand(0);
+  unsigned bits = store->getValueOperand()->getType()->getIntegerBitWidth();
+  if (index != &counter || bits < 8 || bits > 64 || !isPowerOf2_32(bits) ||
+      header->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != bits / 8)
+    return;
+  Candidate c{header, {}, {}};
+  c.prefixStore = store;
+  out.push_back(std::move(c));
+}
+
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
                                            bool quotientProducts,
                                            CandidateCallOptions calls) {
@@ -771,6 +807,8 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
             out.push_back(std::move(c));
       for (Loop *loop : loops.getLoopsInPreorder())
         sequentialRanges(*loop, loops, dt, out);
+      for (Loop *loop : loops)
+        writtenPrefix(*loop, out);
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
     }

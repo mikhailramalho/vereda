@@ -36,8 +36,5 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/k-induction-parallel/digital-controller
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

@@ -12,8 +12,5 @@ int main() {
   assert(x==0);
 }
 // Imported from ESBMC regression/k-induction-parallel/while_infinite_loop_2
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

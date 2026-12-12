@@ -17,8 +17,5 @@ int main() {
 	}
 }
 // Imported from ESBMC regression/k-induction-parallel/dirkex_unsafe
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
