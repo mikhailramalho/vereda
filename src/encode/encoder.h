@@ -286,8 +286,10 @@ public:
   };
   OutsideInputs *outsideInputs = nullptr;
   // A fresh unconstrained term of v's type, named after its origin (nondet
-  // calls, arguments); for a pointer, a fresh address converted to one.
-  Term fresh(llvm::Type *ty, const std::string &name);
+  // calls, arguments); for a pointer, a fresh address converted to one,
+  // which, for an outside one (from the environment rather than a pre-state
+  // left arbitrary), is null or past the first page (memory.h).
+  Term fresh(llvm::Type *ty, const std::string &name, bool outside = false);
   // Encodes arithmetic, comparison, cast, select, freeze, extractvalue,
   // insertvalue and getelementptr, binding the result.
   void encode(llvm::Instruction &inst);

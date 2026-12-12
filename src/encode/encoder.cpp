@@ -119,7 +119,7 @@ SMTSortRef Encoder::sort(Type *ty) {
   throw Unsupported("type " + describe(ty));
 }
 
-Term Encoder::fresh(Type *ty, const std::string &name) {
+Term Encoder::fresh(Type *ty, const std::string &name, bool outside) {
   // Inputs are numbered per name, and restoring a checkpoint rewinds the
   // numbers, so the walk after it, its replayed header included, gives
   // each input the name the abandoned walk gave the same one: the retained
@@ -134,8 +134,11 @@ Term Encoder::fresh(Type *ty, const std::string &name) {
   std::string id = name + "#" + std::to_string(n);
   // A pointer from outside the program is an address converted to one, so
   // it points to no object the program kept to itself (memory.h, #137).
-  if (ty->isPointerTy())
-    return mem.fromAddress(t.symbol(id, s.mkBVSort(mem.pointerBits())));
+  if (ty->isPointerTy()) {
+    unsigned bits = mem.pointerBits();
+    Term a = t.symbol(id, s.mkBVSort(bits));
+    return outside ? mem.outsideAddress(a) : mem.fromAddress(a);
+  }
   // A canonical x86_fp80 has 79 independent bits; bit 63 is 1 iff exp != 0.
   if (ty->isX86_FP80Ty())
     return ieee79ToFP80(t.symbol(id, s.mkBVSort(79)));

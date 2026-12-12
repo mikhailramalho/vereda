@@ -26,6 +26,15 @@ static const int64_t IntProvenance = -1; // a byte that holds no pointer
 // it points into this pseudo-object unless it is null: dereferencing it is
 // undefined (Memory::garbage). Elsewhere it reads as an integer's.
 static const int64_t GarbageProvenance = -2;
+// A byte the environment wrote: the outside memory and argv's at the
+// program's start, and what a call without a body or
+// __VERIFIER_nondet_memory writes. It holds no pointer to an object, as an
+// integer's, but a pointer read from it is null or past the first page.
+static const int64_t EnvProvenance = -3;
+// A pointer the program made from an address that names no object, a
+// constant one or one in the first page (Memory::firstPage): its bytes read
+// as an integer's, but a pointer read from them is invalid.
+static const int64_t NoObjectProvenance = -4;
 
 static unsigned storeBits(const DataLayout &dl, Type *ty) {
   return 8 * dl.getTypeStoreSize(ty).getFixedValue();
@@ -36,7 +45,7 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   if (dl.isBigEndian())
     throw Unsupported("big-endian targets");
   objects.push_back({t.bv(0, ptrBits), t.bv(0, ptrBits), t.boolean(true), 0, false, true});
-  end = t.bv(1, ptrBits); // no object at address 0
+  end = t.bv(FirstPage - 1, ptrBits); // no object in the first page
 }
 
 SMTSortRef Memory::pointerSort() { return s.mkBVSort(ObjBits + ptrBits); }
@@ -117,7 +126,8 @@ Term Memory::base(Term obj) {
   auto ids = candidates(obj, true, &unknown);
   for (uint64_t id : ids)
     if (id >= objects.size() && id != uint32_t(IntProvenance) &&
-        id != uint32_t(GarbageProvenance))
+        id != uint32_t(GarbageProvenance) && id != uint32_t(EnvProvenance) &&
+        id != uint32_t(NoObjectProvenance))
       unknown = true;
   if (!bases) {
     // Preserve the exposed-object layout policy; only row publication is
@@ -529,6 +539,16 @@ int Memory::addressSide(const Term &condition) {
   return answer;
 }
 
+Term Memory::outsideAddress(Term a) {
+  // A constraint on the fresh address, not ite(a < FirstPage, 0, a): the
+  // choice made the driver formulas twice as slow to solve.
+  t.addConstraint(t.lor(t.eq(a, t.bv(0, ptrBits)), t.uge(a, t.bv(FirstPage, ptrBits))));
+  Term r = fromAddress(a);
+  if (!t.constant(r))
+    firstPageOf.try_emplace(r.id(), r, t.boolean(false));
+  return r;
+}
+
 Term Memory::fromCodeAddress(Term a) {
   if (llvm::is_contained(codeAddresses, a))
     return fromAddress(a);
@@ -586,6 +606,18 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
 }
 
 Term Memory::fromAddress(Term a) {
+  Term r = convertAddress(a);
+  // A constant address names an object only where one lies (#629): where
+  // the result is object 0, the program made up the address.
+  if (const APInt *c = t.constant(a); c && !c->isZero() && !t.constant(r)) {
+    Term none = t.eq(object(r), t.bv(0, ObjBits));
+    firstPageOf.try_emplace(r.id(), r, none);
+    constantOf.try_emplace(r.id(), r, none);
+  }
+  return r;
+}
+
+Term Memory::convertAddress(Term a) {
   if (!slotAddresses) {
     unsigned budget = 32;
     llvm::DenseMap<const void *, Term> memo;
@@ -844,11 +876,11 @@ Term Memory::fromAddress(Term root, unsigned &budget,
   return memo.lookup(root.id());
 }
 
-State Memory::initial() {
+State Memory::initial(bool environment) {
   SMTSortRef index = pointerSort();
   std::string n = std::to_string(fresh++);
   State st{t.symbol("memory#" + n, s.mkArraySort(index, s.mkBVSort(8))),
-           t.constArray(index, t.bv(IntProvenance, ObjBits))};
+           t.constArray(index, t.bv(environment ? EnvProvenance : IntProvenance, ObjBits))};
   if (trackInit)
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
@@ -917,6 +949,7 @@ Memory::InvalidCode Memory::invalidCode(Term p) {
 Term Memory::garbage(Term p) {
   if (!trackGarbage)
     return t.boolean(false);
+  Term low = firstPage(p);
   // Through every choice, also one under a pointer's object bits (atoi's
   // p + 1 past a sign), down to constants and loaded objects; an unknown
   // leaf may be garbage. A worklist, as isNullMemo: the choices can chain
@@ -952,7 +985,124 @@ Term Memory::garbage(Term p) {
     Term r = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
     memo[o.id()] = r;
   }
+  return t.lor(low, memo.lookup(root.id()));
+}
+
+Term Memory::firstPage(Term root, bool constantOnly) {
+  auto &loaded = constantOnly ? constantOf : firstPageOf;
+  // A worklist, as isNullMemo: the choices can chain once per iteration.
+  DenseMap<const void *, Term> memo;
+  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
+  while (!work.empty()) {
+    auto [p, ready] = work.pop_back_val();
+    if (memo.contains(p.id()))
+      continue;
+    if (auto it = loaded.find(p.id()); it != loaded.end()) {
+      memo[p.id()] = it->second.second;
+      continue;
+    }
+    Term c, x, y;
+    if (!t.choice(p, c, x, y)) {
+      // An object that is a choice of objects in the program, as one under
+      // a pointer's object bits (atoi's p + 1 past a sign), is never 0.
+      Term obj = object(p);
+      bool program = true;
+      SmallVector<Term, 8> objs{obj};
+      SmallPtrSet<const void *, 16> seen;
+      while (program && !objs.empty()) {
+        Term o = objs.pop_back_val(), oc, ox, oy;
+        if (!seen.insert(o.id()).second)
+          continue;
+        if (t.projectedChoice(o, oc, ox, oy))
+          objs.append({ox, oy});
+        else if (const APInt *id = t.constant(o); !id || id->isZero())
+          program = false;
+      }
+      // A constant address in object 0 names none of the program's objects
+      // (fromAddress would have picked one), wherever it lies: no
+      // environment gave it, as its pointers have symbolic addresses.
+      const APInt *off = t.constant(offset(p));
+      if (program)
+        memo[p.id()] = t.boolean(false);
+      else if (off && !off->isZero())
+        memo[p.id()] = t.eq(obj, t.bv(0, ObjBits));
+      else if (constantOnly)
+        memo[p.id()] = t.boolean(false);
+      else
+        memo[p.id()] = t.land(t.eq(obj, t.bv(0, ObjBits)),
+                              t.ult(t.sub(offset(p), t.bv(1, ptrBits)),
+                                    t.bv(FirstPage - 1, ptrBits)));
+      continue;
+    }
+    if (!ready) {
+      work.push_back({p, true});
+      if (!memo.contains(y.id()))
+        work.push_back({y, false});
+      if (!memo.contains(x.id()))
+        work.push_back({x, false});
+      continue;
+    }
+    memo[p.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+  }
   return memo.lookup(root.id());
+}
+
+bool Memory::mayBe(Term root, int64_t v) {
+  Term value = t.bv(v, ObjBits);
+  SmallVector<Term, 16> work{root};
+  SmallPtrSet<const void *, 32> seen;
+  while (!work.empty()) {
+    Term e = work.pop_back_val(), c, x, y, a, i;
+    if (!seen.insert(e.id()).second)
+      continue;
+    if (t.constant(e)) {
+      if (e == value)
+        return true;
+    } else if (t.projectedChoice(e, c, x, y)) {
+      work.append({x, y});
+    } else if (t.selected(e, a, i)) {
+      if (arrayMayBe(a, v))
+        return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Memory::arrayMayBe(Term root, int64_t v) {
+  // A store chain once, from its newest store down to what a cached answer
+  // or its base settles; every array on the way keeps its answer, so the
+  // loads of one memory walk each store once.
+  SmallVector<Term, 32> chain;
+  Term e = root, a, i, x, c, y;
+  std::optional<bool> below;
+  while (true) {
+    if (auto it = arrayMayBeCache.find({e.id(), v}); it != arrayMayBeCache.end()) {
+      below = it->second.second;
+      break;
+    }
+    if (t.stored(e, a, i, x)) {
+      chain.push_back(e);
+      e = a;
+      continue;
+    }
+    if (Term f = t.filledWith(e))
+      below = mayBe(f, v);
+    else if (t.choice(e, c, x, y))
+      below = arrayMayBe(x, v) || arrayMayBe(y, v);
+    else
+      below = true; // a symbol or lambda: unknown
+    arrayMayBeCache[{e.id(), v}] = {e, *below};
+    break;
+  }
+  bool r = *below;
+  for (Term n : llvm::reverse(chain)) {
+    t.stored(n, a, i, x);
+    r = r || mayBe(x, v);
+    arrayMayBeCache[{n.id(), v}] = {n, r};
+  }
+  return r;
 }
 
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
@@ -2877,7 +3027,10 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
     // ite(ok, p, null).
     Term obj = object(v);
     Term made = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(t.eq(offset(v), t.bv(0, ptrBits))));
-    storeBytes(st, p, address(v), t.ite(made, t.bv(IntProvenance, ObjBits), obj));
+    // One at a constant address keeps that it names no object.
+    Term madeProv = t.ite(firstPage(v, true), t.bv(NoObjectProvenance, ObjBits),
+                          t.bv(IntProvenance, ObjBits));
+    storeBytes(st, p, address(v), t.ite(made, madeProv, obj));
     return;
   }
   if (!ty->isIntegerTy() && !ty->isFloatingPointTy()) // a float is its bits
@@ -3062,18 +3215,38 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // Bytes of an integer, among them a pointer made from one (see store),
       // which an object allocated since may now cover: the address is
       // converted now, as a fresh conversion would be (#75).
-      Term isInt = t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), tame);
-      Term r = t.isTrue(isInt)  ? fromAddress(bits)
+      // The environment's bytes give null or an address past the first
+      // page, as a fresh outside pointer does (Encoder::fresh).
+      Term env = t.eq(obj, t.bv(EnvProvenance, ObjBits)), a = bits;
+      if (!t.isFalse(env))
+        a = t.ite(t.land(env, t.ult(bits, t.bv(FirstPage, ptrBits))), t.bv(0, ptrBits), bits);
+      Term noObject = t.eq(obj, t.bv(NoObjectProvenance, ObjBits));
+      Term isInt = t.lor(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), noObject), tame);
+      Term r = t.isTrue(isInt)  ? fromAddress(a)
                : t.isFalse(isInt) ? ptr(obj, t.sub(bits, base(obj)))
-                                  : t.ite(isInt, fromAddress(bits), ptr(obj, t.sub(bits, base(obj))));
-      // r == null() iff bits == 0 and (isInt || obj == 0): avoids both
-      // fromAddress(bits) and select(bases, obj), while still distinguishing
-      // a wild out-of-bounds pointer (obj != 0, bits == 0) from null.
+                                  : t.ite(isInt, fromAddress(a), ptr(obj, t.sub(bits, base(obj))));
+      // r == null() iff a == 0 and isInt, or bits == 0 and obj == 0: avoids
+      // both fromAddress(a) and select(bases, obj), while still
+      // distinguishing a wild out-of-bounds pointer (obj != 0, bits == 0)
+      // from null.
       if (!t.isTrue(isInt) && !t.constant(r) && !nullEq.count(r.id()))
-        nullEq[r.id()] = {r, t.land(t.eq(bits, t.bv(0, ptrBits)),
-                                    t.lor(isInt, t.eq(obj, t.bv(0, ObjBits))))};
+        nullEq[r.id()] = {r, t.lor(t.land(isInt, t.eq(a, t.bv(0, ptrBits))),
+                                   t.land(t.eq(obj, t.bv(0, ObjBits)),
+                                          t.eq(bits, t.bv(0, ptrBits))))};
       if (Term o = object(r); trackGarbage && !t.constant(o))
         garbageOf.try_emplace(o.id(), o, wild);
+      // In the first page only as an integer's or garbage's bytes: a stored
+      // null has provenance 0 and bits 0, the environment's map past it.
+      if (!t.constant(r)) {
+        Term low = t.boolean(false);
+        if (mayBe(obj, IntProvenance) || mayBe(obj, GarbageProvenance))
+          low = t.land(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), tame),
+                       t.ult(t.sub(bits, t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
+        if (!mayBe(obj, NoObjectProvenance))
+          noObject = t.boolean(false);
+        firstPageOf.try_emplace(r.id(), r, t.lor(low, noObject));
+        constantOf.try_emplace(r.id(), r, noObject);
+      }
       return r;
     }
     if (ty->isIntegerTy(1))
@@ -3302,7 +3475,9 @@ Term Memory::load(State &st, Term p, Type *ty) {
             }
             const APInt *obj = provenance ? t.constant(provenance) : nullptr;
             if (!complete || !obj || obj->getSExtValue() == IntProvenance ||
-                obj->getSExtValue() == GarbageProvenance) {
+                obj->getSExtValue() == GarbageProvenance ||
+                obj->getSExtValue() == EnvProvenance ||
+                obj->getSExtValue() == NoObjectProvenance) {
               complete = false;
               break;
             }
@@ -3383,7 +3558,8 @@ void Memory::fill(State &st, uint64_t o, Term byte) {
 }
 
 bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *name,
-                        const std::function<Term(const Term &j, const Term &d)> &valueAt) {
+                        const std::function<Term(const Term &j, const Term &d)> &valueAt,
+                        Term prov) {
   using U = unsigned __int128;
   if (n < MinSeparate || o == 0 || o >= objects.size() || fieldStorage.count(o))
     return false;
@@ -3403,7 +3579,7 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
   bool byOffset = owned.count(o);
   SMTSortRef index = !byOffset ? pointerSort() : s.mkBVSort(ptrBits - shift);
   SMTSortRef dataSort = s.mkArraySort(index, s.mkBVSort(8u << shift));
-  Term objectId = t.bv(o, ObjBits), intProv = t.bv(IntProvenance, ObjBits);
+  Term objectId = t.bv(o, ObjBits), intProv = prov ? prov : t.bv(IntProvenance, ObjBits);
   std::function<bool(const Term &)> misses;
   std::function<std::pair<Term, Term>(const Term &)> inRange;
   if (shift) {
@@ -3541,7 +3717,7 @@ bool Memory::fillElementRange(State &st, Term p, Term elem, uint64_t stride, uin
                     });
 }
 
-bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n) {
+bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n, Term prov) {
   using U = unsigned __int128;
   if (n < MinSeparate || o == 0 || o >= objects.size() || fieldStorage.count(o))
     return false;
@@ -3560,11 +3736,12 @@ bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n) {
   return applyRange(st, o, p, n, "havoc",
                     [this, freshArr](const Term &j, const Term &) {
                       return t.select(freshArr, j);
-                    });
+                    },
+                    prov);
 }
 
-void Memory::havoc(State &st, Term p, std::optional<uint64_t> n) {
-  havocWith(st, p, n, t.bv(IntProvenance, ObjBits), true);
+void Memory::havoc(State &st, Term p, std::optional<uint64_t> n, bool environment) {
+  havocWith(st, p, n, t.bv(environment ? EnvProvenance : IntProvenance, ObjBits), true);
 }
 
 std::vector<Memory::LoopScalarObject>
@@ -3660,7 +3837,8 @@ Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard,
     SmallPtrSet<const void *, 16> seen;
     while (!work.empty()) {
       Term e = work.pop_back_val();
-      if (!seen.insert(e.id()).second || e == integer)
+      if (!seen.insert(e.id()).second || e == integer || e == t.bv(EnvProvenance, ObjBits) ||
+          e == t.bv(NoObjectProvenance, ObjBits))
         continue;
       if (e == garbage)
         hasGarbage = true;
@@ -3810,7 +3988,7 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
   for (Term p : ps) {
     uint64_t id = t.constant(object(p))->getZExtValue();
     if (!objects[id].constant) {
-      havocObject(st, id, t.bv(IntProvenance, ObjBits));
+      havocObject(st, id, t.bv(EnvProvenance, ObjBits));
       pending.push_back(id);
     }
   }
@@ -3834,7 +4012,7 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
                          [this, selectors, targets = std::vector<Term>(ps.begin(), ps.end()),
                           width](Term j) {
                            Term pick = t.select(selectors, j);
-                           Term value = t.bv(IntProvenance, ObjBits);
+                           Term value = t.bv(EnvProvenance, ObjBits);
                            unsigned tag = 0;
                            for (Term p : targets)
                              value = t.ite(t.eq(pick, t.bv(++tag, width)), object(p), value);
@@ -3909,7 +4087,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   // Every object written may then hold a pointer to any of them, where the
   // call holds one, so that a later call reaches them again.
   auto provenance = [&] {
-    Term prov = t.bv(IntProvenance, ObjBits);
+    Term prov = t.bv(EnvProvenance, ObjBits);
     if (held.empty())
       return prov;
     std::string id = std::to_string(fresh++);
@@ -3935,7 +4113,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
     for (const auto &[x, where] : held)
       edges.push_back({t.constArray(pointerSort(),
                                     t.ite(where, t.bv(x, ObjBits),
-                                          t.bv(IntProvenance, ObjBits))),
+                                          t.bv(EnvProvenance, ObjBits))),
                        std::nullopt, false});
     provenanceEdges(array) = {array, std::move(edges)};
     return array;
@@ -4012,14 +4190,14 @@ void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
   if (n && !(k && k->second == 0 && size && *size == *n)) { // part of the object
     if (trackInit)
       writeInitRange(st, p, *n, t.boolean(true));
-    if (havocRange(st, o, p, *n))
+    if (havocRange(st, o, p, *n, prov))
       return;
     if (*n > MaxBytes)
       throw Unsupported("nondet contents for " + std::to_string(*n) + " bytes");
     prepare(st, p);
     for (uint64_t i = 0; i < *n; ++i)
       writeByte(st, bytePtr(p, i), {t.symbol("havoc#" + std::to_string(fresh++), s.mkBVSort(8)),
-                                     t.bv(IntProvenance, ObjBits)});
+                                     prov});
     return;
   }
   havocObject(st, o, prov);
@@ -4159,8 +4337,9 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   };
   // A pointer's bytes share one provenance: add each once per object.
   llvm::DenseSet<std::pair<uint64_t, const void *>> added;
+  Term envProv = t.bv(EnvProvenance, ObjBits), noObjProv = t.bv(NoObjectProvenance, ObjBits);
   st.known.forEach([&](Key k, const State::Cell &c) {
-    if (c.prov != intProv && added.insert({k.first, c.prov.id()}).second)
+    if (c.prov != intProv && c.prov != envProv && c.prov != noObjProv && added.insert({k.first, c.prov.id()}).second)
       add(k.first, c.prov);
   });
   // The provenance stored in the arrays: in those indexed by pointer, each
@@ -4182,7 +4361,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (!seen.insert(e.id()).second || (dest && source == dest && shared.count(e.id())))
             continue;
           if (Term f = t.filledWith(e)) {
-            if (f == intProv || f == t.bv(GarbageProvenance, ObjBits)) // no pointer
+            if (f == intProv || f == envProv || f == noObjProv ||
+                f == t.bv(GarbageProvenance, ObjBits)) // no pointer
               continue;
             if (!dest)
               throw Unsupported("memory whose provenance is not known");
@@ -4195,7 +4375,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             std::optional<Key> k = byOffset ? std::nullopt : key(i);
             if (const APInt *off = byOffset ? t.constant(i) : nullptr)
               k = Key{*dest, off->getZExtValue()};
-            if (v != intProv && !replaced.count(e.id()) && !(k && st.known.find(*k))) {
+            if (v != intProv && v != envProv && v != noObjProv && !replaced.count(e.id()) &&
+                !(k && st.known.find(*k))) {
               if (byOffset) {
                 add(*dest, v);
               } else if (source && dest) {
@@ -4552,14 +4733,16 @@ void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t>
   writeBytes(st, p, std::vector<State::Cell>(*bound, c), len);
 }
 
-void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound) {
+void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound,
+                   bool environment) {
   noteWrite(p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   Term bytes =
       t.symbol("havoc#" + std::to_string(fresh++), s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(8)));
-  auto value = [this, bytes](const Term &d, bool) {
-    return State::Cell{t.select(bytes, d), t.bv(IntProvenance, ObjBits)};
+  Term prov = t.bv(environment ? EnvProvenance : IntProvenance, ObjBits);
+  auto value = [this, bytes, prov](const Term &d, bool) {
+    return State::Cell{t.select(bytes, d), prov};
   };
   const char *why = nullptr;
   if ((!bound || *bound >= MinSeparate) && !(why = writeRange(st, p, len, "havoc", value, {}, true)))

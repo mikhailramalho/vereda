@@ -11,3 +11,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/memspace_low_address_fail
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// Vereda: no object lies in the first page, as with ESBMC's --reserve-first-page
+// MODE: FUTURE
+// Vereda: verdict SUCCESSFUL

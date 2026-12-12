@@ -9,7 +9,10 @@
 // exists.
 //
 // Object 0, at base 0, is null at offset 0 and the memory outside the
-// program at any other (issue #137): its offset is the address. A pointer
+// program at any other (issue #137): its offset is the address. No object
+// and no address Vereda makes up for the outside lies in the first page,
+// below FirstPage, so an access there, at an address the program made from
+// an integer, is invalid (garbage). A pointer
 // the program did not make (a call without a body returns one, main gets
 // argv, a nondet or undef pointer) is an integer address converted to a
 // pointer, and fromAddress gives an object only if the program exposed its
@@ -18,7 +21,10 @@
 // such a pointer cannot reach an object the program kept to itself. Bytes
 // nothing wrote (uninitialised memory, or havocked memory that held no
 // pointer) hold integers, so a pointer read from them is converted the same
-// way.
+// way. Those the environment wrote (the outside memory and argv at the
+// start, what a call without a body or __VERIFIER_nondet_memory writes)
+// have a provenance of their own, otherwise an integer's: a pointer read
+// from them is null or past the first page, as a fresh outside one.
 //
 // A byte written at a constant pointer stays in the state's map of known
 // bytes and reaches the arrays only when an access at a pointer that may
@@ -122,7 +128,7 @@ public:
   // incremental BMC when no layout, bases, or sizes constraints were emitted.
   struct ObjectMark {
     size_t objects = 0;
-    uint64_t reserved = 1;
+    uint64_t reserved = FirstPage;
     bool endBounded = true;
     size_t codeAddresses = 0;
   };
@@ -202,6 +208,10 @@ public:
   // object only, its base plus an offset proved within it, gives an ordinary
   // pointer into it, not one made from an integer.
   encode::Term fromAddress(encode::Term a);
+  encode::Term convertAddress(encode::Term a); // fromAddress, before the maps
+  // fromAddress of a fresh address from the environment, constrained to be
+  // null or past the first page.
+  encode::Term outsideAddress(encode::Term a);
   // A return address may be null or code, but cannot name a data byte.
   encode::Term fromCodeAddress(encode::Term a);
   // Bounds of the current path, supplied by the encoder. Saved address reads
@@ -217,7 +227,9 @@ public:
   encode::Term getContext() const { return context; }
   void setContext(encode::Term guard) { context = std::move(guard); }
 
-  State initial(); // nondet contents
+  // Nondet contents: the environment's at the program's start, an
+  // integer's for a pre-state left arbitrary.
+  State initial(bool environment = true);
   State ite(encode::Term c, const State &a, const State &b);
   // Multi-way merge of pairwise mutually exclusive (guard, state) arms whose
   // disjunction holds; groups matching cell and array values with Terms::choose.
@@ -290,11 +302,14 @@ public:
   // Gives the n bytes at p nondet contents (__VERIFIER_nondet_memory), or
   // without n the whole object at p, as a call to a function without a body
   // may write any of it; for p into one of several objects, each where p
-  // points into it.
-  void havoc(State &st, encode::Term p, std::optional<uint64_t> n = std::nullopt);
+  // points into it. Without environment, the bytes are an integer's, as
+  // the program's own scalar stores a loop summary stands for.
+  void havoc(State &st, encode::Term p, std::optional<uint64_t> n = std::nullopt,
+             bool environment = true);
   // The same for the len bytes at p, len a pointer-width term, as set
   // writes them (#760).
-  void havoc(State &st, encode::Term p, encode::Term len, std::optional<uint64_t> bound);
+  void havoc(State &st, encode::Term p, encode::Term len, std::optional<uint64_t> bound,
+             bool environment = true);
   struct LoopScalarObject {
     encode::Term pointer; // start of one complete possible destination
     bool garbage;        // some byte may retain GarbageProvenance
@@ -360,7 +375,8 @@ public:
   };
   InvalidFree invalidFree(const State &st, encode::Term p);
   // Where p was read from bytes of a heap or stack object that nothing
-  // wrote and is not null: dereferencing it is undefined.
+  // wrote and is not null, or is in the first page but not null, or is a
+  // constant address naming no object (#629): dereferencing it is undefined.
   encode::Term garbage(encode::Term p);
   bool mayHoldGarbage(uint64_t o) const;
   // Whether bytes nothing wrote are told apart from an integer's, which
@@ -425,6 +441,7 @@ public:
   // A pointer into the memory outside the program, for havoc.
   encode::Term outside() { return advance(null(), t.bv(1, ptrBits)); }
   static constexpr uint64_t MaxBytes = 1 << 20;
+  static constexpr uint64_t FirstPage = 4096;
   static constexpr uint64_t MinSeparate = 1024;
   // Nodes of a stored pointer's provenance up to which havocCall follows
   // it only where it points to an object (#505). Symbol-to-constant equalities
@@ -569,11 +586,12 @@ private:
   // at p in constant object o: returns true when handled.
   bool applyRange(State &st, uint64_t o, encode::Term p, uint64_t n, const char *name,
                   const std::function<encode::Term(const encode::Term &j,
-                                                   const encode::Term &d)> &valueAt);
+                                                   const encode::Term &d)> &valueAt,
+                  encode::Term prov = {});
   bool fillRange(State &st, encode::Term p, encode::Term byte, uint64_t n);
   bool fillElementRange(State &st, encode::Term p, encode::Term elem, uint64_t stride,
                         uint64_t count);
-  bool havocRange(State &st, uint64_t o, encode::Term p, uint64_t n);
+  bool havocRange(State &st, uint64_t o, encode::Term p, uint64_t n, encode::Term prov);
   void fill(State &st, uint64_t object, encode::Term byte);
   void setBytes(State &st, encode::Term p, encode::Term byte, uint64_t n);
   // set for initialisers: no limit, as they were written byte by byte before.
@@ -629,7 +647,7 @@ private:
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end;      // first address after the last object
-  uint64_t reserved = 1; // upper bound on the space needed for a packed layout
+  uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
   llvm::DenseMap<uint64_t, State::Cell> owned; // object id -> its initial arrays
@@ -699,6 +717,20 @@ private:
   // which load knows: comparing the object with the garbage id instead
   // makes the solver go through every provenance store before it.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> garbageOf;
+  // A pointer a load or outsideAddress made -> where it is in the first
+  // page, which they know: the environment's never is, nor a stored null.
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> firstPageOf;
+  // Where p is in object 0 at an offset in 1 .. FirstPage - 1, or at a
+  // constant nonzero one, through its choices; with constantOnly, only the
+  // latter.
+  encode::Term firstPage(encode::Term p, bool constantOnly = false);
+  // A pointer a load made -> where it was stored at a constant address.
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> constantOf;
+  // Whether a provenance term may be v, through choices, stores and fills.
+  bool mayBe(encode::Term prov, int64_t v);
+  bool arrayMayBe(encode::Term array, int64_t v);
+  // Keyed by array terms, each kept alive beside its answer.
+  llvm::DenseMap<std::pair<const void *, int64_t>, std::pair<encode::Term, bool>> arrayMayBeCache;
   unsigned fresh = 0;
   unsigned nextBase = 1;
   bool trackInit = false;

@@ -118,7 +118,9 @@ int main() {
       Term prov = t.filledWith(cell->prov);
       assert(prov);
       unsigned objBits = mem.object(root).width();
-      Term integer = t.bv(-1, objBits);
+      // Bytes a call without a body writes hold the environment's
+      // provenance (-3) where they hold no pointer to a target.
+      Term integer = t.bv(-3, objBits);
       auto unsat = [&](Term condition) {
         assert((*solver)->checkSatAssuming({t.solverTerm(condition)}) ==
                camada::CheckResult::UNSAT);

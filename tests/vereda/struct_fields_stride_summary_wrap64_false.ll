@@ -1,10 +1,12 @@
 ; EXPECT: ^VERIFICATION FAILED$
 ; The two valid stores straddle the pointer-width boundary and reach different columns.
 ; The almost-address-space-sized source is a sparse SMT array, not host storage.
+; It ends 4108 bytes short of the address space, as no object lies in the first
+; page: the last element and the one 344 past it, which wraps to offset 8.
 target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 %entry = type { i32, i32, i32 }
-@a = global [1537228672809129298 x %entry] zeroinitializer
+@a = global [1537228672809128959 x %entry] zeroinitializer
 declare void @__VERIFIER_assert(i1)
 declare i64 @__VERIFIER_nondet_ulonglong()
 declare void @__VERIFIER_assume(i1)
@@ -12,19 +14,19 @@ define i32 @main() {
 entry:
   br label %loop
 loop:
-  %i = phi i64 [1537228672809129297, %entry], [%inc, %body]
-  %more = icmp ult i64 %i, 1537228672809129307
+  %i = phi i64 [1537228672809128958, %entry], [%inc, %body]
+  %more = icmp ult i64 %i, 1537228672809129303
   br i1 %more, label %body, label %exit
 body:
-  %p = getelementptr [1537228672809129298 x %entry], ptr @a, i64 0, i64 %i, i32 0
+  %p = getelementptr [1537228672809128959 x %entry], ptr @a, i64 0, i64 %i, i32 0
   store i32 42, ptr %p
-  %inc = add i64 %i, 5
+  %inc = add i64 %i, 344
   br label %loop
 exit:
   %r = call i64 @__VERIFIER_nondet_ulonglong()
   %zero = icmp eq i64 %r, 0
   call void @__VERIFIER_assume(i1 %zero)
-  %q = getelementptr [1537228672809129298 x %entry], ptr @a, i64 0, i64 %r, i32 2
+  %q = getelementptr [1537228672809128959 x %entry], ptr @a, i64 0, i64 %r, i32 2
   %v = load i32, ptr %q
   %ok = icmp ne i32 %v, 42
   call void @__VERIFIER_assert(i1 %ok)
@@ -36,7 +38,7 @@ step_loop:
   %jmore = icmp ult i64 %j, 3074457345618258604
   br i1 %jmore, label %step_body, label %finish
 step_body:
-  %jp = getelementptr [1537228672809129298 x %entry], ptr @a, i64 0, i64 %j, i32 0
+  %jp = getelementptr [1537228672809128959 x %entry], ptr @a, i64 0, i64 %j, i32 0
   store i32 42, ptr %jp
   %jnext = add i64 %j, 1537228672809129302
   br label %step_loop

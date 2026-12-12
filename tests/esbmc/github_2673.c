@@ -9,6 +9,3 @@ int main() {
 // Imported from ESBMC regression/esbmc/github_2673
 // EXPECT: dereference failure: invalid pointer
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: dereference failure: invalid pointer
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
