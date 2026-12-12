@@ -221,6 +221,13 @@ void Encoder::learn(const Term &cond, Facts &into) {
     if (b)
       into.set(key(ry), {Term(), b});
   });
+  auto version = [&] {
+    if (!narrowFacts.same(into)) {
+      narrowFacts = into;
+      ++narrowVersion;
+    }
+    return narrowVersion;
+  };
   SmallVector<std::pair<Term, Terms::Bounds>, 4> choices;
   t.narrow(cond, true, [&](const Term &x) { return known(into, x); },
            [&](const Term &x, const Terms::Bounds &b) {
@@ -231,7 +238,7 @@ void Encoder::learn(const Term &cond, Facts &into) {
              // reshape later formulas enough to hurt solver preprocessing.
              if (t.choice(x, g, yes, no) && t.within(g, 4))
                choices.emplace_back(x, b);
-           });
+           }, &narrowMemo, version);
   // A bound excluding a choice arm also determines that choice's guard.
   for (auto &[x, b] : choices) {
     Term g, yes, no;
