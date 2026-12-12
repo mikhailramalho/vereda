@@ -11,8 +11,5 @@ int main() {
   return 0;
 }
 // Imported from ESBMC regression/k-induction-parallel/github_1528
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

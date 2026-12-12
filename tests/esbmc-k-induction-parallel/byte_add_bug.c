@@ -103,8 +103,5 @@ int main()
 }
 
 // Imported from ESBMC regression/k-induction-parallel/byte_add_bug
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
