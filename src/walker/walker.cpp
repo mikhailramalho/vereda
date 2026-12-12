@@ -4880,7 +4880,7 @@ private:
       // no lifetime markers. Keep object identities, since recursive calls
       // and renewed loop locals rebind the same alloca instruction.
       for (Term p : frame.locals)
-        mem.setLive(returned, p, false);
+        mem.returnLocal(returned, p);
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                std::move(returned), enc.facts});
       if (stack.size() == 1 || tracksLeaks())
@@ -6956,7 +6956,20 @@ private:
   // A new object of size bytes for local a, which exists where guard holds,
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
-    Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
+    const void *slot = nullptr;
+    if (mem.reuseFreed) {
+      for (const auto &candidate : stackSlots)
+        if (candidate->local == &a && candidate->callers == stack) {
+          slot = candidate.get();
+          break;
+        }
+      if (!slot) {
+        stackSlots.push_back(std::make_unique<StackSlot>(StackSlot{&a, stack}));
+        slot = stackSlots.back().get();
+      }
+    }
+    Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a),
+                          memory::Memory::Kind::Stack, &st, slot);
     mem.setRootType(p, a.getAllocatedType(),
                     ir::declaredVariable(a) ? ir::declaredVariable(a)->getType() : nullptr);
     if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
@@ -6974,7 +6987,7 @@ private:
     enc.bind(&a, p);
     if (trackExitRoots)
       frame.leakLocals.push_back({p, t.boolean(true)});
-    if (accessChecked() && mortal(a))
+    if ((accessChecked() && mortal(a)) || mem.reuseFreed)
       frame.locals.push_back(p);
   }
 
@@ -7945,6 +7958,10 @@ private:
   DenseMap<const CondBrInst *, std::optional<CachedBranchSite>> branchSites;
   DenseMap<const CallBase *, CachedNondetSite> nondetSites;
   SmallVector<Function *, 8> stack;
+  // The same local at another call depth or under another caller has a
+  // different frame layout. Only equal call chains share slot offers.
+  struct StackSlot { const AllocaInst *local; SmallVector<Function *, 8> callers; };
+  std::vector<std::unique_ptr<StackSlot>> stackSlots;
   SmallVector<VarArgs, 2> varArgs; // of the variadic frames on the stack, innermost last
   // The call to the reach_error being walked, if any: the witness puts a
   // violation inside it at the call, the violation unreach-call names.

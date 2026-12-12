@@ -200,7 +200,7 @@ Term Memory::fits(Term size) {
 }
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
-                      State *freed) {
+                      State *freed, const void *stackSite) {
   rootAddressReads.clear();
   if (objects.size() >= uint32_t(GarbageProvenance))
     throw Unsupported("object identity space exhausted");
@@ -264,6 +264,29 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     // Bind their layouts before registering them as possible occupants.
     defer = false;
   }
+  // A returned invocation can give its slot to the same local in a later
+  // invocation. Require equal extents and exclude every still-live occupant
+  // of that slot, including recursive invocations. Heap and stack offers
+  // remain separate. No extra constraints or state reads without the flag.
+  bool stackReuse = reuseFreed && stackSite && freed && !t.isFalse(exists);
+  if (stackReuse) {
+    t.publishLayout();
+    defer = false;
+    Term vacant = t.boolean(true);
+    for (unsigned old = 1; old < objects.size(); ++old) {
+      const Object &o = objects[old];
+      if (o.stackSite != stackSite)
+        continue;
+      ensureLayout(old);
+      Term same = t.eq(b, o.base);
+      Term returned = t.select(freed->stackReturned, t.bv(old, ObjBits));
+      Term offer = t.land(o.exists, t.land(returned, t.eq(size, o.size)));
+      reused = t.lor(reused, t.land(same, offer));
+      vacant = t.land(vacant, t.lnot(t.land(same,
+          t.land(o.exists, t.lnot(deadAt(*freed, old))))));
+    }
+    reused = t.land(reused, vacant);
+  }
   auto occupy = [&] {
     if (reuse) {
       Term old = t.select(freed->heapLive, b);
@@ -277,6 +300,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
       layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)), t.bv(0, ptrBits)));
     t.addConstraint(unconditional ? layout : t.implies(exists, layout));
     objects.push_back({b, size, exists, align, exposed, true, kind});
+    objects.back().stackSite = stackSite;
     if (allBaseRows)
       pinBase(id);
     // One that takes a freed object's start takes no new space.
@@ -297,6 +321,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
                                        t.bv(0, ptrBits)));
   t.addLayout(unconditional ? layout : t.implies(exists, layout));
   objects.push_back({b, size, exists, align, exposed, true, kind});
+  objects.back().stackSite = stackSite;
   if (allBaseRows)
     pinBase(id);
   end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space
@@ -792,9 +817,9 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       Term matchedWithin = within;
       // Fresh layouts guarantee a nonwrapping end whenever the object
       // exists. Compare their shared endpoints instead of subtracting at
-      // every address/object pair. Reused heaps have a disjunctive layout;
+      // every address/object pair. Reused objects have a disjunctive layout;
       // leave their modular containment test intact.
-      if ((!reuseFreed || o.kind != Kind::Heap) && !t.isTrue(within) && !t.isFalse(within))
+      if ((!reuseFreed || (o.kind != Kind::Heap && !o.stackSite)) && !t.isTrue(within) && !t.isFalse(within))
         within = t.land(t.ule(o.base, a), t.ule(a, t.add(o.base, o.size)));
       // An object smaller than its alignment stays in one block, including one past.
       // Compare that block and its low bits instead of range-testing a full subtraction.
@@ -856,6 +881,8 @@ State Memory::initial() {
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
   st.freedCapacity = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ptrBits + 1));
   st.heapLive = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ObjBits));
+  if (reuseFreed)
+    st.stackReturned = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
   return st;
 }
 
@@ -1434,6 +1461,8 @@ void Memory::setLive(State &st, Term p, bool live) {
     if (id >= objects.size())
       continue;
     through = std::max(through, id);
+    if (reuseFreed && !live && objects[id].stackSite)
+      objects[id].possiblyFreed = true;
     if (!reuseFreed || objects[id].kind != Kind::Heap)
       continue;
     Term chosen = t.eq(obj, t.bv(id, ObjBits));
@@ -1457,6 +1486,12 @@ void Memory::setLive(State &st, Term p, bool live) {
   }
   st.deadThrough = through;
   st.dead = t.store(st.dead, obj, t.boolean(!live));
+}
+
+void Memory::returnLocal(State &st, Term p) {
+  setLive(st, p, false);
+  if (reuseFreed)
+    st.stackReturned = t.store(st.stackReturned, object(p), t.boolean(true));
 }
 
 void Memory::havocHeapLifetime(State &st, Term p, Term dead) {
@@ -2631,6 +2666,8 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     r.dead = t.ite(c, a0.dead, b0.dead);
     r.freedCapacity = t.ite(c, a0.freedCapacity, b0.freedCapacity);
     r.heapLive = t.ite(c, a0.heapLive, b0.heapLive);
+    if (reuseFreed)
+      r.stackReturned = t.ite(c, a0.stackReturned, b0.stackReturned);
     r.deadThrough = std::max(a0.deadThrough, b0.deadThrough);
     return r;
   }
@@ -2690,6 +2727,8 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   r.dead = t.ite(c, a.dead, b.dead);
   r.freedCapacity = t.ite(c, a.freedCapacity, b.freedCapacity);
   r.heapLive = t.ite(c, a.heapLive, b.heapLive);
+  if (reuseFreed)
+    r.stackReturned = t.ite(c, a.stackReturned, b.stackReturned);
   r.deadThrough = std::max(a.deadThrough, b.deadThrough);
   trimKnown(r);
   return r;
@@ -2717,6 +2756,7 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
     if (s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
         s.deadThrough != base.deadThrough ||
         s.freedCapacity != base.freedCapacity || s.heapLive != base.heapLive ||
+        s.stackReturned != base.stackReturned ||
         !s.separate.same(base.separate))
       return fallbackPairwise();
   }

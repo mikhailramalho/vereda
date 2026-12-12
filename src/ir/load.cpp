@@ -13,6 +13,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/CycleAnalysis.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
 #include <llvm/Analysis/LazyValueInfo.h>
@@ -4631,8 +4632,201 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
   }
 }
 
-// A program sees that a heap block took a freed block's address (#753) only
-// through pointers converted to integers. The module flag
+// Find byte reads that can inspect a pointer representation. Distinct
+// identified storage objects and disjoint constant byte ranges do not alias.
+// Arguments are followed to their actuals; unresolved roots may alias. Copies
+// carry the representation too, even if LLVM has not lowered them to loads.
+static bool readsPointerBytes(Module &m) {
+  const DataLayout &dl = m.getDataLayout();
+  struct Region { Value *base; int64_t offset; uint64_t size; };
+  auto region = [&](Value *p, uint64_t size) {
+    int64_t offset = 0;
+    Value *base = GetPointerBaseWithConstantOffset(p, offset, dl);
+    return Region{base, offset, size};
+  };
+  auto roots = [&](Region initial) {
+    SmallVector<Region, 8> work{initial}, result;
+    SmallPtrSet<Value *, 16> seen;
+    while (!work.empty()) {
+      Region at = work.pop_back_val();
+      if (!isa<Argument>(at.base) && isIdentifiedObject(at.base)) {
+        result.push_back(at);
+        continue;
+      }
+      if (!seen.insert(at.base).second) {
+        // Recursive argument forwarding may change the offset. Retain an
+        // unknown root instead of silently dropping another possible range.
+        result.push_back({at.base, 0, UINT64_MAX});
+        continue;
+      }
+      if (auto *arg = dyn_cast<Argument>(at.base)) {
+        bool actual = false;
+        for (User *u : arg->getParent()->users()) {
+          auto *call = dyn_cast<CallBase>(u);
+          if (call && call->getCalledOperand() == arg->getParent()) {
+            Region next = region(call->getArgOperand(arg->getArgNo()), at.size);
+            __int128 offset = __int128(next.offset) + at.offset;
+            if (offset < INT64_MIN || offset > INT64_MAX)
+              result.push_back({at.base, 0, UINT64_MAX});
+            else {
+              next.offset = int64_t(offset);
+              work.push_back(next);
+            }
+            actual = true;
+          } else {
+            result.push_back({at.base, 0, UINT64_MAX});
+          }
+        }
+        // Entry arguments, and callbacks without a known caller, are unknown.
+        if (!actual)
+          result.push_back({at.base, 0, UINT64_MAX});
+        continue;
+      }
+      SmallVector<const Value *, 4> underlying;
+      getUnderlyingObjects(at.base, underlying);
+      for (const Value *root : underlying)
+        if (root == at.base)
+          result.push_back(at);
+        else
+          // A variable GEP or phi lost its constant offset. Distinct roots
+          // can still be excluded, but ranges within that root may overlap.
+          result.push_back({const_cast<Value *>(root), 0, UINT64_MAX});
+    }
+    return result;
+  };
+  auto rangesOverlap = [](const Region &a, const Region &b) {
+    using Wide = __int128;
+    return a.size == UINT64_MAX || b.size == UINT64_MAX ||
+           (Wide(a.offset) < Wide(b.offset) + b.size &&
+            Wide(b.offset) < Wide(a.offset) + a.size);
+  };
+  auto overlaps = [&](const Region &a, const Region &b) {
+    if (!a.size || !b.size)
+      return false;
+    if (a.base == b.base)
+      return rangesOverlap(a, b);
+    for (const Region &x : roots(a))
+      for (const Region &y : roots(b))
+        if (x.base == y.base ? rangesOverlap(x, y)
+                             : !isIdentifiedObject(x.base) || !isIdentifiedObject(y.base))
+          return true;
+    return false;
+  };
+  SmallVector<Region, 16> writes, reads;
+  SmallVector<std::pair<Region, Region>, 8> copies;
+  auto extent = [](Value *n) {
+    auto *c = dyn_cast<ConstantInt>(n);
+    return c ? c->getZExtValue() : UINT64_MAX;
+  };
+  auto bytes = [&](Type *ty) { return dl.getTypeStoreSize(ty).getFixedValue(); };
+  DenseMap<Type *, bool> pointerTypes;
+  auto containsPointer = [&](auto &self, Type *ty) -> bool {
+    if (auto it = pointerTypes.find(ty); it != pointerTypes.end())
+      return it->second;
+    bool found = ty->isPointerTy();
+    if (auto *st = dyn_cast<StructType>(ty))
+      for (Type *field : st->elements())
+        found |= self(self, field);
+    if (auto *ar = dyn_cast<ArrayType>(ty))
+      found |= self(self, ar->getElementType());
+    return pointerTypes[ty] = found;
+  };
+  // Aggregate stores and initializers retain each pointer field's range.
+  auto pointerFields = [&](auto &self, Type *ty, Region at, Constant *c) -> void {
+    if (!containsPointer(containsPointer, ty) ||
+        (c && (c->isNullValue() || isa<UndefValue, PoisonValue>(c))))
+      return;
+    if (ty->isPointerTy()) {
+      at.size = bytes(ty);
+      writes.push_back(at);
+    } else if (auto *st = dyn_cast<StructType>(ty)) {
+      for (unsigned i = 0; i < st->getNumElements(); ++i) {
+        Region field = at;
+        field.offset += dl.getStructLayout(st)->getElementOffset(i);
+        self(self, st->getElementType(i), field, c ? c->getAggregateElement(i) : nullptr);
+      }
+    } else if (auto *ar = dyn_cast<ArrayType>(ty)) {
+      for (unsigned i = 0; i < ar->getNumElements(); ++i) {
+        Region field = at;
+        field.offset += i * dl.getTypeAllocSize(ar->getElementType());
+        self(self, ar->getElementType(), field, c ? c->getAggregateElement(i) : nullptr);
+      }
+    }
+  };
+  for (GlobalVariable &g : m.globals())
+    if (g.hasInitializer())
+      pointerFields(pointerFields, g.getValueType(), {&g, 0, 0}, g.getInitializer());
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      auto stored = [&](Value *p, Value *v) {
+        pointerFields(pointerFields, v->getType(), region(p, 0), dyn_cast<Constant>(v));
+      };
+      if (auto *st = dyn_cast<StoreInst>(&i))
+        stored(st->getPointerOperand(), st->getValueOperand());
+      if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&i))
+        stored(cx->getPointerOperand(), cx->getNewValOperand());
+      if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
+        stored(rmw->getPointerOperand(), rmw->getValOperand());
+      if (auto *ld = dyn_cast<LoadInst>(&i); ld && ld->getType()->isIntegerTy())
+        reads.push_back(region(ld->getPointerOperand(), bytes(ld->getType())));
+      if (auto *mt = dyn_cast<MemTransferInst>(&i))
+        copies.push_back({region(mt->getSource(), extent(mt->getLength())),
+                          region(mt->getDest(), extent(mt->getLength()))});
+      auto *c = dyn_cast<CallBase>(&i);
+      Function *callee = c ? calledFunction(*c) : nullptr;
+      if (!callee)
+        continue;
+      StringRef name = callee->getName();
+      if ((name == "memcmp" || name == "bcmp") && c->arg_size() == 3) {
+        reads.push_back(region(c->getArgOperand(0), extent(c->getArgOperand(2))));
+        reads.push_back(region(c->getArgOperand(1), extent(c->getArgOperand(2))));
+      }
+      // realloc carries the old representation into a distinct IR root.
+      if (name == "realloc" && c->arg_size() == 2)
+        copies.push_back({region(c->getArgOperand(0), extent(c->getArgOperand(1))),
+                          region(c, extent(c->getArgOperand(1)))});
+      if ((name == "memcpy" || name == "memmove") && c->arg_size() == 3)
+        copies.push_back({region(c->getArgOperand(1), extent(c->getArgOperand(2))),
+                          region(c->getArgOperand(0), extent(c->getArgOperand(2)))});
+    }
+  if (reads.empty())
+    return false;
+  // Preserve the byte slice through a copy with a known common base.
+  // Unknown aliases retain the whole destination as a possible slice.
+  auto add = [&](Region r) {
+    for (const Region &old : writes)
+      if (old.base == r.base && old.offset <= r.offset &&
+          __int128(old.offset) + old.size >= __int128(r.offset) + r.size)
+        return;
+    writes.push_back(r);
+  };
+  for (size_t n = 0; n < writes.size(); ++n) {
+    Region source = writes[n];
+    for (const Region &read : reads)
+      if (overlaps(source, read))
+        return true;
+    for (const auto &[from, to] : copies) {
+      if (!overlaps(source, from))
+        continue;
+      if (source.base != from.base) {
+        add(to);
+      } else {
+        using Wide = __int128;
+        Wide lo = std::max(Wide(source.offset), Wide(from.offset));
+        Wide hi = std::min(Wide(source.offset) + source.size, Wide(from.offset) + from.size);
+        Wide dest = Wide(to.offset) + lo - from.offset;
+        if (dest < INT64_MIN || dest > INT64_MAX)
+          add(to);
+        else
+          add({to.base, int64_t(dest), uint64_t(hi - lo)});
+      }
+    }
+  }
+  return false;
+}
+
+// A program can observe reused storage through integer conversions or
+// reads of pointer representations (including memcmp and bcmp). The module flag
 // vereda.address-compares, which turns on Memory::reuseFreed, is set where
 // the value of a ptrtoint, through integer arithmetic, selects, phis, casts
 // other than inttoptr, freeze and the integer intrinsics InstCombine sees
@@ -4657,7 +4851,7 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 // InstCombine, which cannot see through memory, calls or returns; keeping
 // every conversion made IR-built pointer tables
 // (mem_roundtrip_table_safe.c) look each address up.
-static void keepAddressCompares(Module &m, bool keep) {
+static void keepAddressCompares(Module &m, bool keep, bool pointerBytes = false) {
   if (!keep) {
     for (Function &f : make_early_inc_range(m))
       if (f.getName().starts_with("__vereda_keep_address")) {
@@ -4723,7 +4917,7 @@ static void keepAddressCompares(Module &m, bool keep) {
     return false;
   };
   SetVector<PtrToIntInst *> kept;
-  bool escapes = false;
+  bool escapes = pointerBytes;
   for (Function &f : m) {
     // The values a converted pointer flows into, and the comparisons they
     // reach. The walk back from a comparison stays among these: without
@@ -5888,9 +6082,12 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // otherwise aborts when InstCombine needs more than one iteration.
   SmallVector<GlobalVariable *, 4> written = unconstantWritten(*module);
   StringSet<> modelledNames = modelled(models, module->getDataLayout());
+  // Inspect byte aliases before model-call and null-choice preservation
+  // remove allocation noalias attributes or obscure their pointer roots.
+  bool pointerBytes = readsPointerBytes(*module);
   keepModelledCalls(*module, modelledNames);
   keepNullChoices(*module, modelledNames);
-  keepAddressCompares(*module, true);
+  keepAddressCompares(*module, true, pointerBytes);
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
   if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)"))
     return std::move(e);

@@ -4,7 +4,7 @@
 // plus a provenance array giving, per byte, the object of a stored pointer.
 // Each object has a symbolic base address, above the previous object's end
 // with a gap of at least one byte; addresses matter only for ptrtoint,
-// inttoptr, ordered pointer comparison and comparison with a pointer outside
+// inttoptr, reads of pointer bytes, ordered pointer comparison and comparison with a pointer outside
 // the program. Layout constraints hold only on paths where the object
 // exists.
 //
@@ -108,6 +108,8 @@ struct State {
   // Only lifetime transitions change it: a repeated free cannot vacate
   // a newer object that took an older object's start.
   encode::Term heapLive;
+  // Stack objects whose invocation has returned on this path.
+  encode::Term stackReturned;
 };
 
 class Memory {
@@ -152,9 +154,12 @@ public:
   // *freed starts, as an allocator may hand a freed block back (#753): one
   // at least as large, where no object still live starts. In that mode a
   // heap allocation requires the state and records its live start there.
+  // A stackSite identifies one local and call chain. With reuse enabled,
+  // equal-sized instances can take a returned instance's unoccupied slot.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
-                              Kind kind = Kind::Stack, State *freed = nullptr);
+                              Kind kind = Kind::Stack, State *freed = nullptr,
+                              const void *stackSite = nullptr);
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -163,7 +168,8 @@ public:
   std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
                                      const llvm::DIType *debugType = nullptr);
   // Set where the program can see two objects share an address: it compares
-  // pointers converted to integers, or carries one beyond integer arithmetic
+  // pointer representations, converts pointers to integers, or carries an
+  // address beyond integer arithmetic
   // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
   // Even with every conditional allocation present, the induction step
@@ -422,6 +428,7 @@ public:
   encode::Term expired(const State &st, encode::Term p, std::vector<uint64_t> &locals);
   // Starts or ends the life of the local p points into (llvm.lifetime).
   void setLive(State &st, encode::Term p, bool live);
+  void returnLocal(State &st, encode::Term p);
   // Where an access of n bytes at p does not fit in the object p points
   // into: never object 0 (null, or memory outside the program), an object
   // fromAddress made, an unchecked one, or the exposed objects a pointer read
@@ -625,6 +632,7 @@ private:
     // Monotone across paths and lifetime restarts. A speculative free
     // retained after rollback can only disable an address shortcut.
     bool possiblyFreed = false;
+    const void *stackSite = nullptr;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
   };
