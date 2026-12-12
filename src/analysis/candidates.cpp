@@ -790,6 +790,35 @@ static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
       }
   if (!store || !store->getValueOperand()->getType()->isIntegerTy())
     return;
+  // A reduction into a single stack cell can count the elements read.
+  // Propose the count only for a direct add of an indexed load.
+  if (auto *cell = dyn_cast<AllocaInst>(store->getPointerOperand())) {
+    auto *array = dyn_cast<ArrayType>(cell->getAllocatedType());
+    auto *add = dyn_cast<BinaryOperator>(store->getValueOperand());
+    if (!isPowerOf2_32(counter.getType()->getIntegerBitWidth()) ||
+        !cell->isStaticAlloca() || !array || array->getNumElements() != 1 ||
+        array->getElementType() != counter.getType() || !add ||
+        add->getType() != counter.getType() || add->getOpcode() != Instruction::Add)
+      return;
+    auto *a = dyn_cast<LoadInst>(add->getOperand(0));
+    auto *b = dyn_cast<LoadInst>(add->getOperand(1));
+    if (!a || !b || !a->isSimple() || !b->isSimple())
+      return;
+    if (b->getPointerOperand() == cell)
+      std::swap(a, b);
+    auto *source = dyn_cast<GetElementPtrInst>(b->getPointerOperand());
+    if (a->getPointerOperand() != cell || !source || source->getNumIndices() != 1)
+      return;
+    Value *index = source->getOperand(1);
+    if (isa<TruncInst, SExtInst, ZExtInst>(index))
+      index = cast<Instruction>(index)->getOperand(0);
+    if (index != &counter)
+      return;
+    Candidate c{header, {}, {}};
+    c.prefixStore = store;
+    out.push_back(std::move(c));
+    return;
+  }
   auto *gep = dyn_cast<GetElementPtrInst>(store->getPointerOperand());
   if (!gep || gep->getNumIndices() != 1 || !loop.isLoopInvariant(gep->getPointerOperand()))
     return;

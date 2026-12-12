@@ -2883,7 +2883,6 @@ private:
     if (it == list.end())
       return {};
     auto *store = cast<StoreInst>(it->prefixStore);
-    auto *gep = cast<GetElementPtrInst>(store->getPointerOperand());
     auto *phi = &*l->getHeader()->phis().begin();
     Type *ty = store->getValueOperand()->getType();
     unsigned bytes = ty->getIntegerBitWidth() / 8, bits = mem.pointerBits();
@@ -2905,13 +2904,61 @@ private:
       }
       return p;
     };
+    size_t n = it - list.begin();
+    auto record = [this, l, n](Term bad) {
+      auto &cs = *opts.candidates;
+      cs.checks.resize(cs.list.size(), SIZE_MAX);
+      bool was = std::exchange(assumingIteration, false);
+      cs.checks[n] = claimCandidate(loopLocation(l), "written prefix", bad, cs.list[n], l);
+      assumingIteration = was;
+    };
+    if (auto *cell = dyn_cast<AllocaInst>(store->getPointerOperand())) {
+      // The sum of a prefix of ones is its length. Include the exit
+      // bound in the checked relation so an arbitrary header cannot
+      // overshoot the last element. Neither the values nor the bound
+      // are inferred from the shape of the loop alone.
+      auto *branch = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
+      auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+      if (!cmp || cmp->getOperand(0) != phi || cmp->getPredicate() != ICmpInst::ICMP_SLT)
+        return {};
+      Value *end = cmp->getOperand(1);
+      auto *ext = dyn_cast<SExtInst>(end);
+      if (ext)
+        end = ext->getOperand(0);
+      if (!l->isLoopInvariant(end))
+        return {};
+      Term bound = enc.resize(enc.value(end), width, true);
+      Term p = enc.value(cell);
+      Term initial = mem.load(snapshot, p, ty);
+      auto relation = [=, this](Arrival &a) {
+        auto context = mem.getContext();
+        mem.setContext(a.guard);
+        auto copy = a.mem;
+        Term x = mem.load(copy, p, ty);
+        mem.setContext(context);
+        Term cur = a.phiValues.front();
+        return t.land(t.sle(cur, bound), t.eq(x, t.add(initial, t.sub(cur, lo))));
+      };
+      auto check = [=, this](SmallVectorImpl<Arrival> &arrivals) {
+        Term bad = t.boolean(false);
+        for (Arrival &a : arrivals)
+          bad = t.lor(bad, t.land(a.guard, t.lnot(relation(a))));
+        record(bad);
+      };
+      check(entry);
+      pre.guard = t.land(pre.guard, relation(pre));
+      return check;
+    }
+    auto *gep = cast<GetElementPtrInst>(store->getPointerOperand());
     Term base = root(gep->getPointerOperand());
     if (!mem.prefixObject(pre.mem, base, bytes))
       return {};
 
     // Evaluate the proposal once at a fresh index. Loads are from the
     // immutable snapshot, never the assumed lambda or a previous iteration.
-    Term j = enc.fresh(phi->getType(), "prefix.index");
+    unsigned indexWidth = std::min(width, bits - Log2_32(bytes));
+    Term indexSymbol = enc.fresh(IntegerType::get(ty->getContext(), indexWidth), "prefix.index");
+    Term j = enc.resize(indexSymbol, width, false);
     Term off = t.mul(enc.resize(j, bits, false), t.bv(bytes, bits));
     DenseMap<const Value *, Term> values;
     values[phi] = j;
@@ -2951,6 +2998,52 @@ private:
       values[v] = result;
       return result;
     };
+    // Solve x[i] = x[i-1] + d from the entry seed x[lo-1].
+    // The seed remains in the frame. The first store and every later
+    // store must establish the proposed expression on the real back edge.
+    auto recurrence = [&]() -> Term {
+      auto *op = dyn_cast<BinaryOperator>(store->getValueOperand());
+      if (!op || t.constant(lo)->isZero() ||
+          (op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub))
+        return {};
+      const Value *prev = op->getOperand(0), *delta = op->getOperand(1);
+      if (op->getOpcode() == Instruction::Add && isa<ConstantInt>(prev))
+        std::swap(prev, delta);
+      auto *load = dyn_cast<LoadInst>(prev);
+      auto *step = dyn_cast<ConstantInt>(delta);
+      if (!load || !load->isSimple() || !step)
+        return {};
+      // LLVM can split a[i-1] into an indexed GEP and a negative
+      // byte displacement, especially when the index has pointer width.
+      const auto &dl = store->getModule()->getDataLayout();
+      auto *ptr = load->getPointerOperand();
+      APInt disp(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
+      auto *at = dyn_cast<GetElementPtrInst>(ptr->stripAndAccumulateConstantOffsets(dl, disp, true));
+      if (!at || at->getNumIndices() != 1 || at->getPointerOperand() != gep->getPointerOperand() ||
+          at->getSourceElementType() != gep->getSourceElementType())
+        return {};
+      const Value *index = at->getOperand(1);
+      if (isa<TruncInst, SExtInst, ZExtInst>(index))
+        index = cast<Instruction>(index)->getOperand(0);
+      if (index == phi) {
+        if (-disp != bytes)
+          return {};
+      } else {
+        auto *offset = dyn_cast<BinaryOperator>(index);
+        if (!disp.isZero() || !offset || offset->getOperand(0) != phi)
+          return {};
+        auto *k = dyn_cast<ConstantInt>(offset->getOperand(1));
+        if (!k || !((offset->getOpcode() == Instruction::Sub && k->isOne()) ||
+                    (offset->getOpcode() == Instruction::Add && k->isMinusOne())))
+          return {};
+      }
+      Term first = t.sub(lo, t.bv(1, width));
+      Term pos = t.mul(enc.resize(first, bits, false), t.bv(bytes, bits));
+      Term seed = mem.load(snapshot, mem.ptr(mem.object(base), pos), ty);
+      Term count = enc.resize(t.sub(j, first), bytes * 8, false);
+      Term change = t.mul(count, t.bv(step->getValue()));
+      return op->getOpcode() == Instruction::Add ? t.add(seed, change) : t.sub(seed, change);
+    };
     // A masked nondeterministic store has no single expected value. AND
     // proposes an unsigned upper bound, OR a lower bound. Clamp independent
     // fresh elements to that interval for the hypothesis. Every admissible
@@ -2971,7 +3064,11 @@ private:
     if (!limit && !value)
       value = rhs(store->getValueOperand());
     if (!limit && !value)
+      value = recurrence();
+    if (!limit && !value)
       return {};
+    if (value)
+      value = t.pointwisePolynomial(value);
     auto allowed = [&t = t, upper, limit](Term x) {
       return upper ? t.ule(x, limit) : t.ule(limit, x);
     };
@@ -2987,14 +3084,13 @@ private:
     auto expected = [=, this](Term cur) {
       memory::State state = snapshot;
       mem.summarise(state, base, bytes, ty, enc.resize(cur, bits, false),
-                    [&t = t, j, lo, value, bits, width](const Term &n) {
+                    [&t = t, indexSymbol, indexWidth, lo, value, bits, width](const Term &n) {
         Term index = width < bits ? t.extract(n, width - 1, 0)
                    : width > bits ? t.zext(n, width - bits) : n;
-        return std::make_pair(t.ule(lo, index), t.substitute(value, j, index));
+        return std::make_pair(t.ule(lo, index), t.substitute(value, indexSymbol, t.extract(index, indexWidth - 1, 0)));
       });
       return state;
     };
-    size_t n = it - list.begin();
     auto check = [=, this](SmallVectorImpl<Arrival> &arrivals) {
       Term bad = t.boolean(false);
       Term offset = enc.fresh(IntegerType::get(ty->getContext(), bits), "prefix.offset");
@@ -3015,11 +3111,7 @@ private:
         }
         bad = t.lor(bad, t.land(a.guard, t.lnot(t.land(bounds(cur), holds))));
       }
-      auto &cs = *opts.candidates;
-      cs.checks.resize(cs.list.size(), SIZE_MAX);
-      bool was = std::exchange(assumingIteration, false);
-      cs.checks[n] = claimCandidate(loopLocation(l), "written prefix", bad, cs.list[n], l);
-      assumingIteration = was;
+      record(bad);
     };
     check(entry);
     Term cur = pre.phiValues.front();
@@ -4786,6 +4878,11 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      // Normalize around this iteration's counter, even when its current
+      // value is the preceding counter plus one. Its square must remain
+      // the same monomial as a prefix instantiated at that counter.
+      if (phi.getType()->isIntegerTy())
+        t.polynomialVariable(r);
       // common() cannot transfer bounds between differently named values.
       learnPhiRange(arrivals, p, r);
       ++p;

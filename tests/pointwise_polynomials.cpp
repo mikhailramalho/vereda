@@ -1,0 +1,53 @@
+// Exact ring normalization, including coefficient wrap and unsupported atoms.
+#undef NDEBUG
+#include "encode/terms.h"
+#include "solver/solver.h"
+#include <cassert>
+#include <string>
+using vereda::encode::Term;
+using vereda::encode::Terms;
+int main() {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  auto &s = **solver;
+  Terms t(s);
+  t.normalisePolynomials();
+  for (unsigned w : {2u, 4u, 8u, 32u, 64u}) {
+    Term x = t.symbol("poly" + std::to_string(w), s.mkBVSort(w));
+    auto k = [&](uint64_t n) { return t.bv(llvm::APInt(64, n).trunc(w)); };
+    Term square = t.mul(x, x);
+    Term expanded = t.add(t.add(k(1), t.mul(x, t.bv(-llvm::APInt(w, 2)))), square);
+    Term shifted = t.sub(x, k(1));
+    assert(t.mul(shifted, shifted) == expanded);
+    // Full-width inputs include negative values and wrapping coefficients.
+    for (uint64_t a : {0ull, 1ull, 2ull, 7ull, ~0ull}) {
+      Term left = t.add(x, k(a)), right = t.sub(x, k(a));
+      Term product = t.mul(left, right);
+      if (w <= 8) {
+        auto raw = s.mkBVMul(s.mkBVAdd(t.solverTerm(x), t.solverTerm(k(a))),
+                            s.mkBVSub(t.solverTerm(x), t.solverTerm(k(a))));
+        assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(product), raw))}) ==
+               camada::CheckResult::UNSAT);
+      }
+      for (uint64_t b : {0ull, 1ull, 3ull, ~0ull}) {
+        Term value = t.substitute(product, x, k(b));
+        llvm::APInt av = llvm::APInt(64, a).trunc(w), bv = llvm::APInt(64, b).trunc(w);
+        assert(t.constant(value) && *t.constant(value) == (bv + av) * (bv - av));
+      }
+    }
+    // A current counter is atomic even if its SSA value is x+1. Prefix
+    // substitution and the reader must name that same square, not different
+    // uninterpreted squares related only by an arithmetic recurrence.
+    Term next = t.add(x, k(1));
+    Term expandedNext = t.add(t.add(k(1), t.mul(x, k(2))), square);
+    t.polynomialVariable(next);
+    assert(t.mul(next, next) != expandedNext);
+    assert(t.substitute(square, x, next) == t.mul(next, next));
+    // Different variables and extension boundaries retain exact semantics.
+    Term y = t.symbol("other" + std::to_string(w), s.mkBVSort(w));
+    Term mixed = t.mul(t.add(x, k(1)), y);
+    auto raw = s.mkBVMul(s.mkBVAdd(t.solverTerm(x), t.solverTerm(k(1))), t.solverTerm(y));
+    assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(mixed), raw))}) ==
+           camada::CheckResult::UNSAT);
+  }
+}

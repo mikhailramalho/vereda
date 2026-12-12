@@ -633,10 +633,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // Exact refinement can publish backend expressions in a temporary scope.
       state.terms.publishLayout();
       state.terms.abstractDivisions();
+      bool prefixes = any_of(candidates.list, [](const auto &c) { return c.prefixStore != nullptr; });
+      if (prefixes)
+        state.terms.normalisePolynomials();
       if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
-        state.terms.abstractProducts(any_of(candidates.list, [](const auto &c) {
-          return c.prefixStore != nullptr;
-        }));
+        state.terms.abstractProducts(prefixes);
       state.terms.abstractFloatingPoint();
       if (state.resumable())
         info() << "Resuming inductive step at bound " << k << "\n";
@@ -2027,6 +2028,13 @@ static int run(int argc, char **argv) {
           errs() << "vereda: " << toString(holds.takeError()) << "\n";
           return finish(ErrorExit);
         }
+        // Without a checkpoint the next call constructs a fresh walk.
+        // Keep the result and candidate evidence, but release this solver,
+        // trace and term arena before walking other steps or the next base.
+        if (retainedSteps[j] && !retainedSteps[j]->resumable())
+          retainedSteps[j].reset();
+        else if (retainedSteps[j] && additionalHypotheses)
+          retainedSteps[j]->terms.releaseQueryCaches();
         // A step may have assumed what it proposed at a retired header: its
         // result does not count, and it runs again without the claim.
         size_t proposed = stepCandidates[j].list.size();
