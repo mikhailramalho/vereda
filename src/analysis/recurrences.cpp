@@ -387,6 +387,33 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
 static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
                               ScalarEvolution &se, bool guardEntry);
 
+// A caller can observe a residue restored by a whole callee loop even
+// when the intermediate stores do not preserve it. Propose the observed
+// projection at the caller header. The initializer supplies a conjecture
+// only. Both entry and preservation must check the actual memory cell.
+static void globalResidues(Loop &loop, std::vector<Candidate> &out) {
+  for (BasicBlock *block : loop.blocks())
+    for (Instruction &i : *block) {
+      if (i.getOpcode() != Instruction::And && i.getOpcode() != Instruction::URem)
+        continue;
+      auto *load = dyn_cast<LoadInst>(i.getOperand(0));
+      auto *constant = dyn_cast<ConstantInt>(i.getOperand(1));
+      if (!load || !load->isSimple() || !constant)
+        continue;
+      auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+      if (!g || !g->hasInitializer() || g->getValueType() != load->getType())
+        continue;
+      auto *start = dyn_cast<ConstantInt>(g->getInitializer());
+      APInt modulus = constant->getValue();
+      if (i.getOpcode() == Instruction::And && !(++modulus).isPowerOf2())
+        continue;
+      if (!start || modulus.ule(1))
+        continue;
+      out.push_back({loop.getHeader(), {{g, APInt(modulus.getBitWidth(), 1)}},
+                     {ConstantRange(start->getValue().urem(modulus))}, modulus});
+    }
+}
+
 std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   if (f.isDeclaration())
     return {};
@@ -400,6 +427,8 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   for (Loop *l : li.getLoopsInPreorder()) {
     if (additional)
       remainderCandidates(out, *l, se);
+    else
+      globalResidues(*l, out);
     struct Recurrence {
       Value *value;
       const SCEV *start;

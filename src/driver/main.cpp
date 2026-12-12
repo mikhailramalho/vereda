@@ -26,6 +26,7 @@
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/WithColor.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -2218,12 +2219,17 @@ static int run(int argc, char **argv) {
         // visit in the reachable base walk. Later sequential steps can reach
         // a header that the bounded base case has not yet reached.
         auto &state = *retained;
+        std::unique_ptr<MemoryBuffer> declarations;
+        if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
+          if (auto buffer = MemoryBuffer::getFile(path))
+            declarations = std::move(*buffer);
         for (auto &cs : stepCandidates) {
           for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n) {
             const auto &e = cs.evidence[n];
             if (!e.entryChecked || !e.stepChecked)
               continue;
-            auto source = vereda::analysis::sourceInvariant(cs.list[n]);
+            auto source = vereda::analysis::sourceInvariant(
+                cs.list[n], declarations ? declarations->getBuffer() : StringRef());
             if (!source)
               continue;
             if (witnessReached.contains(cs.list[n].header)) {

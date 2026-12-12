@@ -1,5 +1,7 @@
 #include "analysis/source_invariant.h"
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
@@ -25,26 +27,125 @@ bool contains(const DIScope *outer, const DIScope *inner) {
   return false;
 }
 
-// A name with any other declaration in the function is deliberately omitted.
-// This also catches declarations whose live range debug optimisation removed.
+// The name denotes today's value at the annotation, even if the term
+// denotes a preheader snapshot. Walk backwards from all predecessors,
+// including backedges, stopping at the load on each path.
+const GlobalVariable *stableCell(const LoadInst &load, const BasicBlock *header) {
+  auto *g = dyn_cast<GlobalVariable>(load.getPointerOperand());
+  if (!g || !load.isSimple() || g->getValueType() != load.getType() ||
+      g->isThreadLocal() || g->isExternallyInitialized())
+    return nullptr;
+  // A private object with no address uses or stores cannot be clobbered
+  // even by an opaque call.
+  if (g->hasLocalLinkage() && all_of(g->users(), [](const User *u) {
+        auto *read = dyn_cast<LoadInst>(u);
+        return read && read->isSimple();
+      }))
+    return g;
+  SmallVector<const BasicBlock *> work;
+  SmallPtrSet<const BasicBlock *, 16> seen;
+  append_range(work, predecessors(header));
+  while (!work.empty()) {
+    auto *block = work.pop_back_val();
+    if (!seen.insert(block).second)
+      continue;
+    for (const Instruction &i : reverse(*block)) {
+      if (&i == &load)
+        break;
+      if (i.mayWriteToMemory())
+        return nullptr;
+    }
+    if (block != load.getParent())
+      append_range(work, predecessors(block));
+  }
+  return g;
+}
+
+std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
+                                    const DILocation *point, unsigned width) {
+  if (!var || !identifier(var->getName()))
+    return std::nullopt;
+  if (isa<DILocalScope>(var->getScope()) && !contains(var->getScope(), point->getScope()))
+    return std::nullopt;
+  if (auto *local = dyn_cast<DILocalVariable>(var)) {
+    // Validators insert the annotation before the loop keyword. A for
+    // initializer's declaration is not in scope at that insertion point.
+    if (auto *scope = dyn_cast<DILexicalBlock>(local->getScope());
+        scope && scope->getLine() == point->getLine() &&
+        scope->getColumn() == point->getColumn())
+      return std::nullopt;
+    if (local->isArtificial() || !contains(local->getScope(), point->getScope()) ||
+        local->getLine() > point->getLine())
+      return std::nullopt;
+  }
+  auto clashes = [&](const DILocalVariable *other) {
+    if (!other || other == var || other->getName() != var->getName())
+      return false;
+    // Only an enclosing scope can introduce a binding at this point.
+    // Keep rejecting incomplete or foreign scope information.
+    auto *scope = other->getScope();
+    return !scope || scope->getSubprogram() != f.getSubprogram() ||
+           contains(scope, point->getScope());
+  };
+  if (auto *sp = f.getSubprogram())
+    for (MDNode *node : sp->getRetainedNodes())
+      if (clashes(dyn_cast<DILocalVariable>(node)))
+        return std::nullopt;
+  for (const Instruction &i : instructions(f)) {
+    if (auto *a = dyn_cast<AllocaInst>(&i); a && clashes(ir::declaredVariable(*a)))
+      return std::nullopt;
+    for (const DbgRecord &rec : i.getDbgRecordRange())
+      if (auto *d = dyn_cast<DbgVariableRecord>(&rec); d && clashes(d->getVariable()))
+        return std::nullopt;
+  }
+  for (const GlobalVariable &global : f.getParent()->globals()) {
+    SmallVector<DIGlobalVariableExpression *, 2> debug;
+    global.getDebugInfo(debug);
+    for (const auto *d : debug)
+      if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
+        return std::nullopt;
+  }
+  const DIType *qualified = var->getType();
+  while (auto *derived = dyn_cast_or_null<DIDerivedType>(qualified)) {
+    if (derived->getTag() == dwarf::DW_TAG_volatile_type ||
+        derived->getTag() == dwarf::DW_TAG_atomic_type)
+      return std::nullopt;
+    qualified = derived->getBaseType();
+  }
+  auto *type = dyn_cast_or_null<DIBasicType>(ir::stripTypedefs(var->getType()));
+  if (!type || type->getSizeInBits() != width)
+    return std::nullopt;
+  unsigned encoding = type->getEncoding();
+  bool uns = encoding == dwarf::DW_ATE_unsigned || encoding == dwarf::DW_ATE_unsigned_char;
+  if (!uns && encoding != dwarf::DW_ATE_signed && encoding != dwarf::DW_ATE_signed_char)
+    return std::nullopt;
+  return Variable{var->getName().str(), uns};
+}
+
 std::optional<Variable> variable(const Value *value, const Candidate &c,
                                  const DILocation *point, unsigned width,
-                                 const DominatorTree &dt) {
+                                 const DominatorTree &dt,
+                                 StringRef declarations) {
   const Function &f = *c.header->getParent();
-  const DIVariable *var = nullptr;
+  const DILocalVariable *var = nullptr;
   if (auto *g = dyn_cast<GlobalVariable>(value)) {
     SmallVector<DIGlobalVariableExpression *, 2> debug;
     g->getDebugInfo(debug);
     if (debug.size() != 1 || debug[0]->getExpression()->getNumElements())
       return std::nullopt;
-    var = debug[0]->getVariable();
-    // Debug metadata records the definition, not an earlier extern declaration.
-    // Only a preceding definition in this file establishes source visibility.
-    if (var->getFile() != point->getFile() || !var->getLine() ||
-        var->getLine() >= point->getLine())
+    auto *global = debug[0]->getVariable();
+    if (g->getName() != global->getName() && !g->hasLocalLinkage())
       return std::nullopt;
-    if (!g->hasLocalLinkage() && g->getName() != var->getName())
-      return std::nullopt;
+    // Debug metadata records the definition. Earlier file-scope declarations
+    // in this translation unit come from Clang in declaration order.
+    if (global->getFile() != point->getFile() || !global->getLine() ||
+        global->getLine() >= point->getLine()) {
+      if (!isa<DICompileUnit>(global->getScope()) ||
+          g->getName() != global->getName() || !identifier(f.getName()) ||
+          !declarations.contains(("\n" + f.getName() + " " + g->getName() + "\n").str()))
+        return std::nullopt;
+    }
+    return checkedName(global, f, point, width);
   } else {
     auto *phi = dyn_cast<PHINode>(value);
     bool headerPhi = phi && phi->getParent() == c.header;
@@ -87,8 +188,14 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
             d->getVariableLocationOp(0) != value || !d->getDebugLoc() ||
             d->getDebugLoc().getInlinedAt())
           continue;
-        if (!headerPhi && !unchanged(d->getVariable()))
+        if (!headerPhi) {
+          // Multiple immutable aliases are interchangeable. Check each
+          // independently so an out-of-scope copy cannot hide a valid one.
+          if (unchanged(d->getVariable()))
+            if (auto name = checkedName(d->getVariable(), f, point, width))
+              return name;
           continue;
+        }
         if (var && var != d->getVariable())
           return std::nullopt;
         var = d->getVariable();
@@ -97,57 +204,11 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
         break;
     }
   }
-  if (!var || !identifier(var->getName()))
-    return std::nullopt;
-  if (isa<DILocalScope>(var->getScope()) && !contains(var->getScope(), point->getScope()))
-    return std::nullopt;
-  if (auto *local = dyn_cast<DILocalVariable>(var)) {
-    // Validators insert the annotation before the loop keyword. A for
-    // initializer's declaration is not in scope at that insertion point.
-    if (auto *scope = dyn_cast<DILexicalBlock>(local->getScope());
-        scope && scope->getLine() == point->getLine() &&
-        scope->getColumn() == point->getColumn())
-      return std::nullopt;
-    if (local->isArtificial() || !contains(local->getScope(), point->getScope()) ||
-        local->getLine() > point->getLine())
-      return std::nullopt;
-  }
-  auto clashes = [&](const DILocalVariable *other) {
-    return other && other != var && other->getName() == var->getName();
-  };
-  if (auto *sp = f.getSubprogram())
-    for (MDNode *node : sp->getRetainedNodes())
-      if (clashes(dyn_cast<DILocalVariable>(node)))
-        return std::nullopt;
-  for (const Instruction &i : instructions(f)) {
-    if (auto *a = dyn_cast<AllocaInst>(&i); a && clashes(ir::declaredVariable(*a)))
-      return std::nullopt;
-    for (const DbgRecord &rec : i.getDbgRecordRange())
-      if (auto *d = dyn_cast<DbgVariableRecord>(&rec); d && clashes(d->getVariable()))
-        return std::nullopt;
-  }
-  for (const GlobalVariable &global : f.getParent()->globals()) {
-    SmallVector<DIGlobalVariableExpression *, 2> debug;
-    global.getDebugInfo(debug);
-    for (const auto *d : debug)
-      if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
-        return std::nullopt;
-  }
-  const DIType *qualified = var->getType();
-  while (auto *derived = dyn_cast_or_null<DIDerivedType>(qualified)) {
-    if (derived->getTag() == dwarf::DW_TAG_volatile_type ||
-        derived->getTag() == dwarf::DW_TAG_atomic_type)
-      return std::nullopt;
-    qualified = derived->getBaseType();
-  }
-  auto *type = dyn_cast_or_null<DIBasicType>(ir::stripTypedefs(var->getType()));
-  if (!type || type->getSizeInBits() != width)
-    return std::nullopt;
-  unsigned encoding = type->getEncoding();
-  bool uns = encoding == dwarf::DW_ATE_unsigned || encoding == dwarf::DW_ATE_unsigned_char;
-  if (!uns && encoding != dwarf::DW_ATE_signed && encoding != dwarf::DW_ATE_signed_char)
-    return std::nullopt;
-  return Variable{var->getName().str(), uns};
+  if (!var)
+    if (auto *load = dyn_cast<LoadInst>(value))
+      if (auto *cell = stableCell(*load, c.header))
+        return variable(cell, c, point, width, dt, declarations);
+  return checkedName(var, f, point, width);
 }
 
 std::string number(const APInt &x, bool uns) {
@@ -160,7 +221,8 @@ std::string number(const APInt &x, bool uns) {
 }
 }
 
-std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candidate &c) {
+std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candidate &c,
+                                                                       StringRef declarations) {
   if (!c.header || c.allowed.empty() || c.terms.empty() ||
       c.positiveProduct || c.prefixStore)
     return std::nullopt;
@@ -189,7 +251,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
         return std::nullopt;
       term = number(constant->getValue(), true);
     } else {
-      auto var = variable(v, c, point.get(), width, dt);
+      auto var = variable(v, c, point.get(), width, dt, declarations);
       if (!var)
         return std::nullopt;
       term = "((unsigned long long)" + var->name + ")";
@@ -239,7 +301,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
       // Global cells are range operands, not loop-invariant guard values.
       if (isa<GlobalVariable>(v))
         return std::nullopt;
-      auto var = variable(v, c, point.get(), width, dt);
+      auto var = variable(v, c, point.get(), width, dt, declarations);
       if (!var)
         return std::nullopt;
       if (!var->isUnsigned)

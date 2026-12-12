@@ -6,6 +6,7 @@ place. Inputs are recognised by extension (.c .i .rs .ll .bc)."""
 import argparse
 import glob
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -270,6 +271,61 @@ def rust_std_bitcode(args, run):
     return cache
 
 
+def witness_declarations(cmd, path):
+    """File-scope objects declared before each function definition.
+
+    Use the same Clang arguments, including the target, macros and includes.
+    Only a single C translation unit has an unambiguous mapping by name.
+    Omit potential local conflicts even when optimization erased their IR.
+    """
+    try:
+        result = subprocess.run(cmd + ["-fsyntax-only", "-Xclang", "-ast-dump=json"],
+                                capture_output=True, check=False)
+        if result.returncode:
+            return
+        nodes = json.loads(result.stdout)["inner"]
+        # A declaration alone cannot make an object-like macro safe to
+        # spell. Clang's -dD emits definitions even when later undefined.
+        macros = set()
+        if cmd[-1].endswith(".c"):
+            preprocessed = subprocess.run(cmd + ["-E", "-dD"], capture_output=True, check=False)
+            if preprocessed.returncode:
+                return
+            macros = set(re.findall(rb"^#define ([a-zA-Z_][a-zA-Z_0-9]*)",
+                                    preprocessed.stdout, re.MULTILINE))
+        objects = set()
+        with open(path, "w", encoding="ascii") as output:
+            output.write("\n")
+            for node in nodes:
+                name = node.get("name", "")
+                if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
+                    continue
+                if node.get("mangledName") != name:
+                    continue
+                if node["kind"] == "VarDecl" and name.encode() not in macros:
+                    objects.add(name)
+                elif node["kind"] == "FunctionDecl":
+                    pending = list(node.get("inner", []))
+                    if not any(n["kind"] == "CompoundStmt" for n in pending):
+                        continue
+                    has_loop = False
+                    hidden = set()
+                    while pending:
+                        child = pending.pop()
+                        if child.get("kind") in ("WhileStmt", "DoStmt", "ForStmt"):
+                            has_loop = True
+                        if child.get("kind", "").endswith("Decl"):
+                            hidden.add(child.get("name"))
+                        pending.extend(child.get("inner", []))
+                    if not has_loop:
+                        continue
+                    for obj in sorted(objects - hidden):
+                        output.write(f"{name} {obj}\n")
+    except (OSError, ValueError, KeyError, RecursionError, MemoryError):
+        return
+    return path
+
+
 def compile_and_link(args, flags, inputs, tmp, run):
     """Compiles C with clang and Rust with rustc, and links several modules with
     llvm-link. Returns the IR file to verify, or None on failure."""
@@ -303,6 +359,8 @@ def compile_and_link(args, flags, inputs, tmp, run):
                    + ["-D" + d for d in args.D] + textual + [compiled, "-o", ir])
         if run(cmd) != 0:
             return None
+        if args.witness_names and len(inputs) == 1 and source.endswith((".c", ".i")):
+            args.declarations = witness_declarations(cmd[:-2], ir + ".decls")
         irs.append(ir)
     if len(irs) == 1:
         return irs[0]
@@ -506,10 +564,17 @@ def main():
         # not turn the nonnull contract into an assumption.
         flags += ["-fsanitize=nonnull-attribute", "-fsanitize-recover=nonnull-attribute"]
 
+    os.environ.pop("VEREDA_WITNESS_DECLS", None)
+    args.declarations = None
+    names = {a.partition("=")[0] for a in forwarded}
+    args.witness_names = selected.property == "unreach-call" and {"--witness", "--k-induction"} <= names
+
     def run(cmd):
         if args.verbose:
             print("+", " ".join(cmd), file=sys.stderr)
         sys.stdout.flush()
+        if args.declarations:
+            return subprocess.call(cmd, env=dict(os.environ, VEREDA_WITNESS_DECLS=args.declarations))
         return subprocess.call(cmd)
 
     version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=False)
