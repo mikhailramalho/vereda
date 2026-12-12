@@ -118,7 +118,21 @@ public:
   // Enable only on the inductive step, before building any terms. A product
   // of two non-constant terms, and its overflow test, become unknown functions
   // of the operands. Nothing asserts their exact equations afterwards (#1363).
-  void abstractProducts() { productAbstraction = true; }
+  void abstractProducts(bool preserveWidth = false) {
+    productAbstraction = true;
+    preserveProductWidth = preserveWidth;
+  }
+  // Keep products at their original width and expand univariate polynomial
+  // factors over constant coefficients modulo 2^w. A current counter stays
+  // atomic even when its value is an expression from a preceding iteration.
+  void normalisePolynomials() { preserveProductWidth = true; }
+  void polynomialVariable(Ref value) {
+    if (preserveProductWidth && value.isBV())
+      polynomialVariables.insert(value.id());
+  }
+  // Collect a composed pointwise value, separately under its frame choices.
+  // Unsupported leaves and casts retain their exact expressions.
+  Ref pointwisePolynomial(Ref value);
   // Enable only on the inductive step. Each function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -616,6 +630,10 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   };
   std::vector<Division> divisions;
   bool productAbstraction = false;
+  bool preserveProductWidth = false;
+  bool buildingPolynomial = false;
+  llvm::DenseSet<const void *> polynomialVariables;
+  Ref polynomialBinary(Ref a, Ref b, Op op);
   llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat

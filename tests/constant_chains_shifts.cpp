@@ -65,5 +65,33 @@ int main() {
   Term b = t.symbol("b", s.mkBVSort(1));
   assert(t.shl(b, t.bv(1, 1)) == t.bv(0, 1));
   assert(t.ashr(b, t.bv(1, 1)) == b);
+  // Every byte of an aligned word must have the same element index.
+  // Compare with raw SMT shifts, including modular address wrap and the
+  // first displacement that carries into the next element.
+  for (unsigned w : {8u, 32u, 64u}) {
+    Term address = t.symbol("address" + std::to_string(w), s.mkBVSort(w));
+    for (unsigned shift : {1u, 2u, 3u}) {
+      Term scale = t.bv(1u << shift, w), amount = t.bv(shift, w);
+      Term aligned = t.mul(address, scale);
+      Term index = t.zext(t.extract(address, w - shift - 1, 0), shift);
+      assert(t.lshr(aligned, amount) == index);
+      for (unsigned offset = 0; offset <= (1u << shift); ++offset) {
+        Term displaced = t.add(aligned, t.bv(offset, w));
+        Term folded = t.lshr(displaced, amount);
+        auto raw = s.mkBVLshr(s.mkBVAdd(s.mkBVMul(t.solverTerm(address), t.solverTerm(scale)),
+                                       t.solverTerm(t.bv(offset, w))), t.solverTerm(amount));
+        assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(folded), raw))}) ==
+               camada::CheckResult::UNSAT);
+        if (offset < (1u << shift))
+          assert(folded == index);
+        auto lowMask = llvm::APInt::getLowBitsSet(w, shift);
+        assert(t.extract(displaced, shift - 1, 0) ==
+               t.bv((llvm::APInt(w, offset) & lowMask).trunc(shift)));
+        Term backwards = t.sub(aligned, t.bv(offset, w));
+        assert(t.extract(backwards, shift - 1, 0) ==
+               t.bv((-llvm::APInt(w, offset)).trunc(shift)));
+      }
+    }
+  }
   return 0;
 }

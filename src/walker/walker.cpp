@@ -2792,11 +2792,187 @@ private:
       }
   }
 
+  // Each use gets its own entry snapshot and checks, even in a transition
+  // through a writer that the base case already finished. Only data changes.
+  // Equality claims also check the frame, including the unwritten suffix,
+  // so a same-index update can use the element as it was on entry.
+  using PrefixCheck = std::function<void(SmallVectorImpl<Arrival> &)>;
+  PrefixCheck writtenPrefix(Loop *l, SmallVectorImpl<Arrival> &entry,
+                            memory::State snapshot, Arrival &pre) {
+    if (!opts.induction || !opts.candidates || opts.uninitCheck)
+      return {};
+    auto &list = opts.candidates->list;
+    auto it = find_if(list, [&](const auto &c) {
+      return c.header == l->getHeader() && c.prefixStore;
+    });
+    if (it == list.end())
+      return {};
+    auto *store = cast<StoreInst>(it->prefixStore);
+    auto *gep = cast<GetElementPtrInst>(store->getPointerOperand());
+    auto *phi = &*l->getHeader()->phis().begin();
+    Type *ty = store->getValueOperand()->getType();
+    unsigned bytes = ty->getIntegerBitWidth() / 8, bits = mem.pointerBits();
+    unsigned width = phi->getType()->getIntegerBitWidth();
+    Term lo = entry.front().phiValues.front();
+    if (!t.constant(lo) || t.constant(lo)->isNegative())
+      return {};
+    auto saved = std::exchange(enc.facts, pre.facts);
+    llvm::scope_exit restore([&] { enc.facts = std::move(saved); });
+    // For a nullable allocation propose its non-null object. The real
+    // iteration still executes with the original pointer on both arms.
+    auto root = [&](const Value *v) {
+      Term p = enc.value(v), condition, yes, no;
+      if (pointerChoice(p, condition, yes, no)) {
+        if (auto *x = t.constant(yes); x && x->isZero())
+          return no;
+        if (auto *x = t.constant(no); x && x->isZero())
+          return yes;
+      }
+      return p;
+    };
+    Term base = root(gep->getPointerOperand());
+    if (!mem.prefixObject(pre.mem, base, bytes))
+      return {};
+
+    // Evaluate the proposal once at a fresh index. Loads are from the
+    // immutable snapshot, never the assumed lambda or a previous iteration.
+    unsigned indexWidth = std::min(width, bits - Log2_32(bytes));
+    Term indexSymbol = enc.fresh(IntegerType::get(ty->getContext(), indexWidth), "prefix.index");
+    Term j = enc.resize(indexSymbol, width, false);
+    Term off = t.mul(enc.resize(j, bits, false), t.bv(bytes, bits));
+    DenseMap<const Value *, Term> values;
+    values[phi] = j;
+    std::function<Term(const Value *)> rhs = [&](const Value *v) -> Term {
+      if (auto found = values.find(v); found != values.end())
+        return found->second;
+      auto *i = dyn_cast<Instruction>(v);
+      Term result;
+      if (isa<ConstantInt, Argument>(v) || (i && !l->contains(i))) {
+        result = enc.value(v);
+      } else if (auto *load = dyn_cast_or_null<LoadInst>(i)) {
+        auto *at = dyn_cast<GetElementPtrInst>(load->getPointerOperand());
+        if (!load->isSimple() || load->getType() != ty || !at ||
+            at->getNumIndices() != 1 ||
+            !l->isLoopInvariant(at->getPointerOperand()))
+          return {};
+        const Value *index = at->getOperand(1);
+        if (isa<TruncInst, SExtInst, ZExtInst>(index))
+          index = cast<Instruction>(index)->getOperand(0);
+        if (index != phi)
+          return {};
+        Term p = root(at->getPointerOperand());
+        if (!mem.prefixObject(snapshot, p, bytes))
+          return {};
+        result = mem.load(snapshot, mem.ptr(mem.object(p), off), ty);
+      } else if (i && (i->getOpcode() == Instruction::Add ||
+                       i->getOpcode() == Instruction::Sub ||
+                       i->getOpcode() == Instruction::Mul)) {
+        Term x = rhs(i->getOperand(0)), y = rhs(i->getOperand(1));
+        if (!x || !y)
+          return {};
+        result = i->getOpcode() == Instruction::Add ? t.add(x, y)
+               : i->getOpcode() == Instruction::Sub ? t.sub(x, y) : t.mul(x, y);
+      } else {
+        return {};
+      }
+      values[v] = result;
+      return result;
+    };
+    // A masked nondeterministic store has no single expected value. AND
+    // proposes an unsigned upper bound, OR a lower bound. Clamp independent
+    // fresh elements to that interval for the hypothesis. Every admissible
+    // array is a fixed point of this mapping.
+    Term limit, value;
+    bool upper = false;
+    if (auto *op = dyn_cast<BinaryOperator>(store->getValueOperand());
+        op && (op->getOpcode() == Instruction::And || op->getOpcode() == Instruction::Or))
+      if (auto *mask = dyn_cast<ConstantInt>(op->getOperand(1))) {
+        upper = op->getOpcode() == Instruction::And;
+        Term c = t.bv(mask->getValue());
+        // Retain the exact relation when possible (e.g. i % 2 becomes i & 1).
+        if (Term x = rhs(op->getOperand(0)))
+          value = upper ? t.bvand(x, c) : t.bvor(x, c);
+        else
+          limit = c;
+      }
+    if (!limit && !value)
+      value = rhs(store->getValueOperand());
+    if (!limit && !value)
+      return {};
+    if (value)
+      value = t.pointwisePolynomial(value);
+    auto allowed = [&t = t, upper, limit](Term x) {
+      return upper ? t.ule(x, limit) : t.ule(limit, x);
+    };
+
+    // No signed counter wrap or address truncation within the prefix.
+    unsigned capacity = bits - Log2_32(bytes);
+    APInt maximum = APInt::getSignedMaxValue(width);
+    if (capacity < width - 1)
+      maximum = APInt::getOneBitSet(width, capacity);
+    auto bounds = [this, lo, maximum](Term cur) {
+      return t.land(t.ule(lo, cur), t.ule(cur, t.bv(maximum)));
+    };
+    auto expected = [=, this](Term cur) {
+      memory::State state = snapshot;
+      mem.summarise(state, base, bytes, ty, enc.resize(cur, bits, false),
+                    [&t = t, indexSymbol, indexWidth, lo, value, bits, width](const Term &n) {
+        Term index = width < bits ? t.extract(n, width - 1, 0)
+                   : width > bits ? t.zext(n, width - bits) : n;
+        return std::make_pair(t.ule(lo, index), t.substitute(value, indexSymbol, t.extract(index, indexWidth - 1, 0)));
+      });
+      return state;
+    };
+    size_t n = it - list.begin();
+    auto check = [=, this](SmallVectorImpl<Arrival> &arrivals) {
+      Term bad = t.boolean(false);
+      Term offset = enc.fresh(IntegerType::get(ty->getContext(), bits), "prefix.offset");
+      for (Arrival &a : arrivals) {
+        Term cur = a.phiValues.front();
+        Term holds;
+        if (limit) {
+          Term in = t.land(t.ule(lo, j), t.ult(j, cur));
+          auto context = mem.getContext();
+          mem.setContext(a.guard);
+          auto copy = a.mem;
+          Term x = mem.load(copy, mem.ptr(mem.object(base), off), ty);
+          mem.setContext(context);
+          holds = t.lor(t.lnot(in), allowed(x));
+        } else {
+          auto state = expected(cur);
+          holds = mem.prefixData(a.mem, state, base, offset);
+        }
+        bad = t.lor(bad, t.land(a.guard, t.lnot(t.land(bounds(cur), holds))));
+      }
+      auto &cs = *opts.candidates;
+      cs.checks.resize(cs.list.size(), SIZE_MAX);
+      bool was = std::exchange(assumingIteration, false);
+      cs.checks[n] = claimCandidate(loopLocation(l), "written prefix", bad, cs.list[n], l);
+      assumingIteration = was;
+    };
+    check(entry);
+    Term cur = pre.phiValues.front();
+    auto state = limit ? pre.mem : expected(cur);
+    if (limit) {
+      Term data = t.symbol("prefix.data#" + std::to_string(prefixCount++),
+                           s.mkArraySort(s.mkBVSort(bits), s.mkBVSort(bytes * 8)));
+      mem.summarise(state, base, bytes, ty, enc.resize(cur, bits, false),
+                    [&t = t, data, allowed, limit, lower = enc.resize(lo, bits, false)](Term n) {
+        Term x = t.select(data, n);
+        return std::make_pair(t.ule(lower, n), t.ite(allowed(x), x, limit));
+      });
+    }
+    pre.guard = t.land(pre.guard, bounds(cur));
+    mem.prefixData(pre.mem, state, base);
+    return check;
+  }
+
   void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
     if (in == frame.arrivals.end() || in->second.empty())
       return;
+    PrefixCheck prefix;
     if (!start) {
       auto arrivals = std::move(in->second);
       frame.arrivals.erase(in);
@@ -2804,8 +2980,10 @@ private:
       Term guard = anyGuard(arrivals);
       memory::State st = merged(arrivals, guard);
       mem.setContext(guard);
+      auto snapshot = st;
       auto pre = anyIteration(frame, fi, l, st, guard, common(arrivals));
       frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
+      prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
     }
     Transition iteration;
     // Also disables optimisations that assume an iteration starts at entry.
@@ -2828,6 +3006,8 @@ private:
       // Keep the back edge aside while walking the function's suffix.
       SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
       frame.arrivals.erase(header);
+      if (!i && prefix)
+        prefix(back);
       size_t returns = frame.returns.size();
       region(frame, fi, nullptr, header);
       drive(frame, nullptr, depth);
@@ -3385,11 +3565,15 @@ private:
     Term guard = anyGuard(arrivals);
     Transition tr;
     tr.preMem = merged(arrivals, guard);
+    auto snapshot = tr.preMem;
     mem.setContext(guard);
     SmallVector<Term, 2> pre = anyIteration(frame, fi, l, tr.preMem, guard, common(arrivals));
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
+    PrefixCheck prefix;
+    if (opts.inductionHeader)
+      prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
     // A loop before the sequential step's loop: its candidates hold at every
     // header a run reaches, justified by its step or its completed base walk.
     if (opts.inductionHeader)
@@ -3401,6 +3585,8 @@ private:
     iterating = nullptr;
     SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
     frame.arrivals.erase(header);
+    if (prefix)
+      prefix(back);
     tr.next = t.boolean(false);
     tr.post = tr.pre;
     tr.postMem = tr.preMem;
@@ -4523,6 +4709,11 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      // Normalize around this iteration's counter, even when its current
+      // value is the preceding counter plus one. Its square must remain
+      // the same monomial as a prefix instantiated at that counter.
+      if (phi.getType()->isIntegerTy())
+        t.polynomialVariable(r);
       // common() cannot transfer bounds between differently named values.
       learnPhiRange(arrivals, p, r);
       ++p;
@@ -7795,6 +7986,7 @@ private:
   // The terms of the values the loop being summarised takes from outside
   // it, by their SCEVs.
   DenseMap<const SCEV *, Term> inputs;
+  unsigned prefixCount = 0;
   unsigned summaryCount = 0; // names each summary's fresh symbols
   SmallPtrSet<const Loop *, 8> summarised;
   // The loop walked as transitions (iterate()), and the one being walked.
