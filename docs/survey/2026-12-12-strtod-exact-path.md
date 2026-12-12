@@ -24,7 +24,7 @@ unreach-call property and RUN lines for both widths. The earlier symbolic-digit,
 fixed-fraction test remains useful coverage for exact significands and division;
 its comment no longer refers to the rejected walk-time constant mechanism.
 
-The comparison is against the original worktree before either variant, not the
+The comparison is against the model before either variant, not the
 older head measured by the December 11 audit. Timings are single observations, guides only.
 
 The original exploration measured three rounds of the nonstring tests. The
