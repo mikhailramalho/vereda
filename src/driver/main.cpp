@@ -542,7 +542,10 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
 // inner header at most once. Other retries drop a candidate from a finite family.
 static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
                                     bool &unavailable, vereda::walker::Candidates &candidates,
-                                    const BasicBlock *header = nullptr, size_t loop = 0) {
+                                    const BasicBlock *header = nullptr, size_t loop = 0,
+                                    bool *abstracted = nullptr) {
+  if (abstracted)
+    *abstracted = false;
   if (unavailable)
     return false;
   // Overflow checks are hypotheses in assumed iterations, just like assertions.
@@ -552,6 +555,14 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     return false;
   ModuleSlotTracker candidateSlots(fn.getParent(), false);
   std::vector<const BasicBlock *> abstractInner;
+  struct RecordAbstracted {
+    bool *out;
+    const std::vector<const BasicBlock *> &abstractInner;
+    ~RecordAbstracted() {
+      if (out)
+        *out = !abstractInner.empty();
+    }
+  } recordAbstracted{abstracted, abstractInner};
   std::vector<const BasicBlock *> candidateInner;
   // A candidate refuted while an inner loop is replaced by its transition
   // may fail only against that overapproximation. If the step still does
@@ -1706,7 +1717,8 @@ static int run(int argc, char **argv) {
                      reached.contains(stepHeaders[j])))
         stepPredecessors[j].push_back(i);
   }
-  std::vector<bool> retired(stepHeaders.size(), false), stepHolds(stepHeaders.size(), false);
+  std::vector<bool> retired(stepHeaders.size(), false), stepHolds(stepHeaders.size(), false),
+      stepSettled(stepHeaders.size(), false);
   std::vector<unsigned> solvedDepth(stepHeaders.size(), 0);
   bool stepUnavailable = false;
   bool additionalRecurrences = false;
@@ -1785,12 +1797,13 @@ static int run(int argc, char **argv) {
     // The proof needs every unretired loop's step, so the first inconclusive
     // one ends the round. A step assumes the candidates of the loops before
     // its own, which their steps check. A changed candidate list is shared
-    // with every step and restarts the round, but a step that held at this
-    // depth stays solved unless the list changed at a header its walk
-    // evaluated: its formula reads no other candidate, so solving it again
-    // could only repeat its answer. Lazy producers visit each header once;
-    // other changes drop a candidate. Rejection history survives these
-    // restarts.
+    // with every step and restarts the round, but a settled step (one that
+    // held, or was inconclusive without abstracting an inner loop) stays solved
+    // at this depth unless the list changed at a header its walk evaluated: its
+    // formula reads no other candidate, restore() had nothing to put back and
+    // no lazy inner producer ran, so solving it again could only repeat its
+    // answer. Lazy producers visit each header once; other changes drop a
+    // candidate. Rejection history survives these restarts.
     bool stepsHold, retry;
     do {
       retry = false;
@@ -1805,8 +1818,9 @@ static int run(int argc, char **argv) {
           continue;
         }
         auto before = stepCandidates[j].list;
+        bool abstracted = false;
         auto holds = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable, stepCandidates[j],
-                                   stepHeaders[j], j);
+                                   stepHeaders[j], j, &abstracted);
         if (!holds) {
           errs() << "vereda: " << toString(holds.takeError()) << "\n";
           return finish(ErrorExit);
@@ -1822,6 +1836,7 @@ static int run(int argc, char **argv) {
         }
         solvedDepth[j] = assumedRetired ? 0 : depth;
         stepHolds[j] = stepsHold = *holds && !assumedRetired;
+        stepSettled[j] = !assumedRetired && (*holds || !abstracted);
         auto sameCandidate = [](const auto &left, const auto &right) { return left == right; };
         const auto &after = stepCandidates[j].list;
         if (!std::equal(before.begin(), before.end(), after.begin(), after.end(), sameCandidate)) {
@@ -1884,9 +1899,10 @@ static int run(int argc, char **argv) {
                   stepCandidates[i].relationalOuterHeaders.push_back(generated);
               }
             }
-          // A step that did not hold may hold under the new list.
+          // A step that did not settle may hold under the new list, or when
+          // retried from scratch after restore() or inner-loop refinement.
           for (size_t i = 0; i < stepHeaders.size(); ++i)
-            if (!stepHolds[i])
+            if (!stepSettled[i])
               solvedDepth[i] = 0;
           stepsHold = kInduction;
           j = SIZE_MAX; // the loop's increment makes it 0
