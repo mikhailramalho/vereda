@@ -749,7 +749,7 @@ private:
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
-  static constexpr char callInvalidCheck = 0;
+  static constexpr char callInvalidCheck = 0, callOffsetCheck = 0, divisorCheck = 0;
   static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
@@ -3760,9 +3760,13 @@ private:
                                  : "recursion unwinding assertion";
     claim(isLoop ? checks::Property::Unwinding : checks::Property::Recursion, loc, comment, "",
           number, reached, {key, nullptr});
+    auto &cut = checks[claims.lookup({key, nullptr})];
+    const Instruction *origin = isLoop
+        ? static_cast<const Loop *>(key)->getHeader()->getTerminator()
+        : static_cast<const Instruction *>(key);
+    cut.origin = origin->getMetadata("vereda.check.origin");
     if (isLoop)
-      checks[claims.lookup({key, nullptr})].loopHeader =
-          static_cast<const Loop *>(key)->getHeader();
+      cut.loopHeader = static_cast<const Loop *>(key)->getHeader();
     if (isLoop && opts.innerCuts) {
       auto *l = static_cast<const Loop *>(key);
       if (inductionInnerLoops.contains(const_cast<Loop *>(l))) {
@@ -3775,7 +3779,7 @@ private:
 
   static ir::SourceLoc loopLocation(Loop *l) {
     DebugLoc loc = l->getStartLoc();
-    return ir::location(loc, l->getHeader()->getParent()->getName());
+    return ir::location(loc, ir::sourceFunction(*l->getHeader()->getTerminator()));
   }
 
   // Whether no path satisfies guard. A constant needs no solver call; a
@@ -4501,7 +4505,7 @@ private:
         divisor = mem.load(st, mem.fromAddress(divisor), IntegerType::get(c.getContext(), width));
       Term zero = enc.assuming(t.eq(divisor, t.bv(0, divisor.width())));
       if (counts(false) && !t.isFalse(zero))
-        assertion(c, t.land(guard, zero), "division by zero", "", c.getArgOperand(2),
+        assertion(c, t.land(guard, zero), "division by zero", "", &divisorCheck,
                   checks::Property::DivisionByZero);
       if (counts(true) && !t.isTrue(zero))
         assertion(c, t.land(guard, t.lnot(zero)),
@@ -4724,7 +4728,7 @@ private:
       if (!t.isFalse(offset))
         assertion(at, t.land(guard, offset),
                   "dereference failure: nonzero offset in function pointer", "",
-                  c.getArgOperand(0), checks::Property::CodeDereference);
+                  &callOffsetCheck, checks::Property::CodeDereference);
       if (!t.isFalse(invalid))
         assertion(at, t.land(guard, invalid), "dereference failure: invalid code pointer", "",
                   &callInvalidCheck, checks::Property::InvalidPointer);
@@ -5846,11 +5850,17 @@ private:
   // A check at inst, violated when violated holds; comment names it. An
   // instruction with several checks tells them apart by what. The driver
   // numbers the checks (checks::number).
+  static std::pair<const void *, const void *> assertionKey(const Instruction &inst,
+                                                            const void *what) {
+    const void *origin = inst.getMetadata("vereda.check.origin");
+    return {origin ? origin : &inst, what};
+  }
+
   void assertion(const Instruction &inst, Term violated, std::string comment,
                  std::string expr, const void *what = nullptr,
                  checks::Property kind = checks::Property::Assertion) {
     claim(kind, ir::location(inst), std::move(comment), std::move(expr), 0, violated,
-          {&inst, what});
+          assertionKey(inst, what));
   }
 
   // Whether the expired-local and bounds checks are made: gated as the
@@ -5996,7 +6006,7 @@ private:
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     bool deferred = tracksLeaks() && defer;
-    auto previous = claims.find({&at, &leakCheck});
+    auto previous = claims.find(assertionKey(at, &leakCheck));
     unsigned index = previous == claims.end() ? checks.size() : previous->second;
     Term was = index < checks.size() ? checks[index].violated : t.boolean(false);
     assertion(at, violated, "dereference failure: forgotten memory", "", &leakCheck,

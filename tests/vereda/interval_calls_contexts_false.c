@@ -3,6 +3,8 @@
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: Loop invariant candidate @status in \[0,3\)
 // EXPECT: Loop invariant candidate @status in \[3,4\)
+// EXPECT: FAILED +\[loop\.assertion\.2\]
+// EXPECT-NOT: \[loop\.assertion\.3\]
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);
 int status;

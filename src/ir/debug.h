@@ -92,8 +92,15 @@ inline SourceLoc location(const llvm::DebugLoc &loc, llvm::StringRef function) {
           functionAt(loc, function).str()};
 }
 
+// Also preserve the source function when the input has no debug locations.
+inline llvm::StringRef sourceFunction(const llvm::Instruction &inst) {
+  if (auto *origin = inst.getMetadata("vereda.check.origin"))
+    return llvm::cast<llvm::MDString>(origin->getOperand(0))->getString();
+  return inst.getFunction()->getName();
+}
+
 inline SourceLoc location(const llvm::Instruction &inst) {
-  return location(inst.getDebugLoc(), inst.getFunction()->getName());
+  return location(inst.getDebugLoc(), sourceFunction(inst));
 }
 
 inline std::optional<std::string>

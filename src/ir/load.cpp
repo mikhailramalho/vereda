@@ -4707,6 +4707,7 @@ Error separateInductionCalls(Function &entry) {
     });
   }
   bool changed = false, promote = false;
+  SmallPtrSet<Function *, 16> tagged;
   // Only a function with such a loop of its own is expanded, never a wrapper
   // that only calls one: wrappers nested N deep would make 2^N copies. Calls
   // inside loops stay in the nested-step audit and unrolling. Single-entry
@@ -4734,10 +4735,24 @@ Error separateInductionCalls(Function &entry) {
           (!g->getSubprogram() &&
            is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
         continue;
+      // Only copied functions need origins. Retain tags inherited from
+      // inner callees, which were expanded earlier in this order.
+      SmallVector<Instruction *, 16> added;
+      if (!tagged.contains(g))
+        for (Instruction &i : instructions(*g))
+          if (!i.getMetadata("vereda.check.origin")) {
+            i.setMetadata("vereda.check.origin", MDNode::getDistinct(
+                i.getContext(), {MDString::get(i.getContext(), g->getName())}));
+            added.push_back(&i);
+          }
       InlineFunctionInfo info;
       if (InlineFunction(*c, info).isSuccess()) {
+        tagged.insert(g);
         changed = true;
         promote |= singleAlloca;
+      } else {
+        for (Instruction *i : added)
+          i->setMetadata("vereda.check.origin", nullptr);
       }
     }
   if (!changed)
