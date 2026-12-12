@@ -397,17 +397,43 @@ bool copiedInitialisation(const Value *root) {
 
 // A scalar type alone does not exclude provenance: an integer load or a
 // ptrtoint followed by arithmetic can carry an object ID into memory. Only
-// expressions built from literal scalars and SSA operations on them supply
-// a structural proof that stores cannot add edges to the external closure.
-bool storedProvenance(const Value *root) {
+// expressions built from literal/fresh scalars and SSA operations on them
+// supply a structural proof that stores cannot add edges to the external
+// closure. Callee formals require every actual in the complete loop call
+// graph; the loop owner's formals have no such proof.
+using Callers = DenseMap<const Function *, SmallVector<const CallBase *, 4>>;
+bool storedProvenance(const Value *root, const Function *owner, const Callers &callers) {
   SmallVector<const Value *, 8> work{root};
   SmallPtrSet<const Value *, 16> seen;
   while (!work.empty()) {
     const Value *v = work.pop_back_val();
     if (!seen.insert(v).second || isa<BasicBlock, ConstantInt, ConstantFP>(v))
       continue;
-    if (v->getType()->isPointerTy() || isa<LoadInst, Argument, CallBase>(v))
+    if (v->getType()->isPointerTy() || isa<LoadInst>(v))
       return true;
+    if (auto *a = dyn_cast<Argument>(v)) {
+      auto found = callers.find(a->getParent());
+      if (a->getParent() == owner || found == callers.end())
+        return true;
+      for (const CallBase *call : found->second) {
+        const Value *actual = ir::calledArgument(*call, *a);
+        if (!actual)
+          return true;
+        work.push_back(actual);
+      }
+      continue;
+    }
+    if (auto *c = dyn_cast<CallBase>(v)) {
+      const Function *f = ir::calledFunction(*c);
+      // The walker gives these builtins a fresh value of the call's type.
+      // Integer and floating results have no pointer provenance. Ordinary
+      // calls, defined functions and pointer-valued nondeterminism still
+      // require a separate proof.
+      if (!f || !f->isDeclaration() || !f->getName().starts_with("__VERIFIER_nondet_") ||
+          !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
+        return true;
+      continue;
+    }
     if (auto *i = dyn_cast<Instruction>(v)) {
       for (const Value *op : i->operands())
         work.push_back(op);
@@ -452,7 +478,6 @@ struct Writes {
       result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
                            s->getValueOperand()->getType()->isFloatingPointTy();
       result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
-      result.mayStoreProvenance |= storedProvenance(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
     }
     else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
@@ -993,6 +1018,14 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
+  // Do this only after discovering all callees and call sites. In particular,
+  // a scalar first actual cannot hide a pointer-derived second actual.
+  Callers callers;
+  for (const CallBase *c : w.callSites)
+    callers[ir::calledFunction(*c)].push_back(c);
+  for (const StoreInst *s : w.result.stores)
+    w.result.mayStoreProvenance |=
+        storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
   if (w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
       w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())
