@@ -12,7 +12,7 @@ The local benchmark corpus contains 1,084 relevant YAML property entries. The lo
 | loop-lit | 32 | 6 | 19 | 6 |
 | loop-new | 11 | 6 | 4 | 4 |
 
-Each invocation used the YAML input, property and data model, LLVM 23 clang, and `--incremental-bmc --k-induction`. Wall time includes the front end. Each invocation had a 60-second external kill limit, with at most two running concurrently on CPUs 70–79. The supplied comparison binary is from `bd20445e2`. The control and trial were built from `d7f01e9cb`, which includes #1644.
+Each invocation used the YAML input, property and data model, LLVM 23 clang, and `--incremental-bmc --k-induction`. Wall time includes the front end. Each invocation had a 60-second external kill limit, with at most two running concurrently. The first comparison is main at `bd20445e2`. The control and trial were built from `d7f01e9cb`, which includes #1644.
 
 | Binary | TRUE | FALSE | TIMEOUT | Other |
 |---|---:|---:|---:|---:|
@@ -44,7 +44,7 @@ All definite answers agreed with their YAML verdicts.
 
 The trial proved the unreach-call property of `ps6-ll` by induction at bound 1 in 17.72 s. On both lost unreach-call properties the trial was still solving the first inductive step at the deadline. Main reached complete base unwinding at bound 5 for `prod4br-ll_valuebound5` (0.52 s) and bound 3 for `sqrt1-ll_valuebound2` (0.17 s). The finite-base scheduling in #1644 applies to no-overflow. It gives neither reachability task an opportunity to progress past that first step.
 
-The trial lost two answers and gained one against the main at the same revision. The product abstraction was restored. The four additional proofs common to the control and trial compared with main at bd20445e predate this change.
+The trial lost two answers and gained one against main at the same revision. The product abstraction was restored. The four additional proofs common to main and the trial at the same revision compared with main at bd20445e predate this change.
 
 ## Extending finite-base priority to reachability
 
