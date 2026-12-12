@@ -1203,6 +1203,46 @@ static void recordSanitizers(Module &m) {
     md->addOperand(MDNode::get(m.getContext(), MDString::get(m.getContext(), name)));
 }
 
+// Clang omits the trap location for parameter VLA bounds. Recover the
+// checked expression before optimization removes its load and debug records.
+static void locateVlaBound(CallBase &call) {
+  if (call.getDebugLoc())
+    return;
+  if (BasicBlock *pred = call.getParent()->getSinglePredecessor())
+    if (auto *br = dyn_cast<CondBrInst>(pred->getTerminator()))
+      if (auto *cmp = dyn_cast<ICmpInst>(br->getCondition()))
+        if (cmp->getPredicate() == ICmpInst::ICMP_SGT &&
+            br->getSuccessor(1) == call.getParent() &&
+            br->getSuccessor(0) != call.getParent())
+          if (auto *zero = dyn_cast<ConstantInt>(cmp->getOperand(1)); zero && zero->isZero())
+            if (auto *bound = dyn_cast<Instruction>(cmp->getOperand(0)))
+              if (bound->getDebugLoc()) {
+                call.setDebugLoc(bound->getDebugLoc());
+                return;
+              }
+  // A parameter line is unambiguous only when all parameter declarations
+  // agree. DILocalVariable has no column; do not invent one.
+  const DILocalVariable *parameter = nullptr;
+  bool ambiguous = false;
+  for (Instruction &i : instructions(call.getFunction()))
+    for (DbgRecord &record : i.getDbgRecordRange())
+      if (auto *value = dyn_cast<DbgVariableRecord>(&record)) {
+        auto *var = value->getVariable();
+        if (var->isParameter() && var->getLine()) {
+          if (parameter && (parameter->getLine() != var->getLine() ||
+                            parameter->getFile() != var->getFile()))
+            ambiguous = true;
+          parameter = var;
+        }
+      }
+  auto *sp = call.getFunction()->getSubprogram();
+  if (parameter && !ambiguous)
+    call.setDebugLoc(DILocation::get(call.getContext(), parameter->getLine(), 0,
+                                   parameter->getScope()));
+  else if (sp)
+    call.setDebugLoc(DILocation::get(call.getContext(), sp->getLine(), 0, sp));
+}
+
 // Names clang's division-overflow, shift and float-cast checks as ESBMC
 // does, by the operation each guards, which InstCombine may move or merge
 // later. Clang checks a signed shl's exponent and base in one branch; ESBMC
@@ -1219,6 +1259,8 @@ static void nameSanitizerChecks(Module &m) {
   for (CallBase *c : calls) {
     StringRef callee = calledFunction(*c)->getName();
     auto *code = callee == "llvm.ubsantrap" ? cast<ConstantInt>(c->getArgOperand(0)) : nullptr;
+    if (code && code->equalsInt(24)) // VLABoundNotPositive
+      locateVlaBound(*c);
     if (code && code->equalsInt(13) && guardsAbs(*c)) { // NegateOverflow
       nameCheck(*c, "arithmetic overflow on abs");
       continue;
