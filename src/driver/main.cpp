@@ -484,7 +484,27 @@ struct BMCState {
       : solver(std::move(solver)), terms(*this->solver),
         memory(std::make_unique<vereda::memory::Memory>(terms, fn.getParent()->getDataLayout(),
                                                         trackInit)),
-        encoder(std::make_unique<vereda::encode::Encoder>(terms, *memory, fp2bv)) {}
+        encoder(std::make_unique<vereda::encode::Encoder>(terms, *memory, fp2bv)) {
+    terms.delayLayout();
+  }
+
+  void observeOutputs() {
+    for (const auto &check : checks)
+      terms.observeLayout(check.violated);
+    for (const auto &step : trace) {
+      if (!terms.delayingLayout())
+        return;
+      for (auto term : {step.guard, step.value, step.offset})
+        terms.observeLayout(term);
+    }
+    for (const auto &range : trace.summaryRanges())
+      for (auto term : {range.guard, range.index, range.trips})
+        terms.observeLayout(term);
+    for (const auto &arrival : reachedHeaders)
+      terms.observeLayout(arrival.second);
+    for (auto term : checkedLassoCandidates)
+      terms.observeLayout(term);
+  }
 
   bool resumable() const { return walk && walk->resumable(); }
 };
@@ -517,6 +537,7 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
     info() << "Checked lasso unavailable: " << toString(std::move(e)) << "\n";
     return LassoResult::Finished;
   }
+  state->observeOutputs();
   vereda::checks::number(state->checks);
   vereda::checks::Checks claims;
   std::vector<size_t> indices;
@@ -608,6 +629,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         candidates.innerChecks.clear();
       }
       auto &state = *retained;
+      // Exact refinement can publish backend expressions in a temporary scope.
+      state.terms.publishLayout();
       state.terms.abstractDivisions();
       if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
         state.terms.abstractProducts();
@@ -1029,6 +1052,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       return finish(unknown(toString(std::move(e))));
     }
   }
+  state->observeOutputs();
   if (!state->resumable()) {
     state->walk.reset();
     state->encoder.reset();
@@ -1574,6 +1598,9 @@ static int run(int argc, char **argv) {
       bool proven = vereda::walker::ranking(loop, options, *rank.encoder, *rank.memory,
           [&](vereda::encode::Term bad, ArrayRef<vereda::encode::Term> watch,
               std::vector<APInt> &values) {
+            for (auto term : watch)
+              rank.terms.observeLayout(term);
+            rank.terms.observeLayout(bad);
             auto answer = vereda::encode::checked(*rank.solver,
                 rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)}));
             if (answer == camada::CheckResult::SAT) {

@@ -106,6 +106,52 @@ camada::SMTExprRef Terms::solverTerm(const Ref &e) {
   return c->term;
 }
 
+void Terms::addLayout(Ref constraint) {
+  if (!layoutDelayed)
+    return addConstraint(constraint);
+  if (!isTrue(constraint)) {
+    pendingLayout.push_back(constraint);
+    // Checkpoints cannot roll back a placement or its effect on Memory::end.
+    ++epoch;
+  }
+}
+
+void Terms::publishLayout() {
+  if (!layoutDelayed)
+    return;
+  layoutDelayed = false;
+  for (Ref row : pendingLayout)
+    addConstraint(row);
+  pendingLayout.clear();
+  baseFree.clear();
+  layoutBases.clear();
+}
+
+void Terms::observeLayout(Ref root) {
+  if (!layoutDelayed || !root)
+    return;
+  llvm::SmallVector<Ref, 16> work{root};
+  while (!work.empty()) {
+    Ref x = work.pop_back_val();
+    if (constant(x) || !baseFree.insert(x.id()).second)
+      continue;
+    if (layoutBases.contains(x.id()))
+      return publishLayout();
+    if (symbols.contains(x.id()))
+      continue;
+    if (auto it = filled.find(x.id()); it != filled.end() && it->second.first == x) {
+      work.push_back(it->second.second);
+      continue;
+    }
+    const Node *n = node(x);
+    if (!n) // Opaque backend operation: its operands may include an address.
+      return publishLayout();
+    for (Ref child : {n->a, n->b, n->c})
+      if (child)
+        work.push_back(child);
+  }
+}
+
 void Terms::releaseWalkTables() {
   decltype(literalCache)().swap(literalCache);
   decltype(noBounds)().swap(noBounds);
@@ -2433,6 +2479,13 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
         }
       }
       Ref x = read(a, i, steps, Join::Same), y = x ? read(b, i, steps, Join::Same) : Ref();
+      // A flushed object can use a constant array for its most common
+      // byte. The other bytes fold through stores, but this byte may come
+      // from the array default on either side. Recover the outer choice
+      // when each side has a single value, so concat can reassemble the
+      // word. Nested Same searches must still agree without a guard.
+      if (join == Join::Top && y)
+        return ite(guard, x, y);
       return y && x == y ? x : Ref();
     }
     if (!n || n->op != Op::Store)

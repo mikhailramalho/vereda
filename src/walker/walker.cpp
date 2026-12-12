@@ -4021,7 +4021,7 @@ private:
     } else if (satGuards.contains(id)) {
       return false;
     }
-    bool unsat = encode::checked(s, s.checkSatAssuming({t.solverTerm(guard)})) ==
+    bool unsat = encode::checked(s, s.checkSatAssuming({t.queryTerm(guard)})) ==
                  camada::CheckResult::UNSAT;
     if (unsat)
       unsatGuards.insert(id);
@@ -6480,8 +6480,9 @@ private:
     Term different = t.lnot(t.eq(v, t.bv(candidate, v.width())));
     // An UNSAT result proves the candidate on every feasible execution.
     // A SAT result supplies the witness for the ordinary uniqueness check.
+    t.observeLayout(v);
     auto feasible = encode::checked(s, s.checkSatAssuming(
-        {t.solverTerm(guard), t.solverTerm(different)}));
+        {t.queryTerm(guard), t.queryTerm(different)}));
     if (feasible == camada::CheckResult::UNSAT) {
       if (unreachable(guard)) {
         guard = t.boolean(false);
@@ -6497,11 +6498,11 @@ private:
       satEpoch = epoch;
     }
     satGuards.insert(guard.id());
-    auto model = s.getBVUnsigned(t.solverTerm(v));
+    auto model = s.getBVUnsigned(t.queryTerm(v));
     if (!model)
       return std::nullopt;
     Term other = t.lnot(t.eq(v, t.bv(model.value(), v.width())));
-    if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(other)})) !=
+    if (encode::checked(s, s.checkSatAssuming({t.queryTerm(guard), t.queryTerm(other)})) !=
         camada::CheckResult::UNSAT)
       return std::nullopt;
     return model.value();
@@ -7281,7 +7282,7 @@ private:
             mem.advance(p, t.bv(bound, mem.pointerBits())), 1, heap, scalar)));
     if (!checksEnd && !t.isFalse(missing)) {
       t.preserveQueryState();
-      if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(missing)})) !=
+      if (encode::checked(s, s.checkSatAssuming({t.queryTerm(guard), t.queryTerm(missing)})) !=
           camada::CheckResult::UNSAT)
         return false;
     }
@@ -7355,7 +7356,7 @@ private:
     if (t.isFalse(over))
       return bound;
     t.preserveQueryState();
-    if (encode::checked(s, s.checkSatAssuming({t.solverTerm(guard), t.solverTerm(over)})) !=
+    if (encode::checked(s, s.checkSatAssuming({t.queryTerm(guard), t.queryTerm(over)})) !=
         camada::CheckResult::UNSAT)
       return std::nullopt;
     return bound;
