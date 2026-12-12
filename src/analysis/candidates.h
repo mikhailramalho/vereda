@@ -11,6 +11,8 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/ConstantRange.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/IR/Value.h>
 #include <llvm/Support/raw_ostream.h>
 #include <optional>
@@ -46,14 +48,17 @@ struct Candidate {
 
   // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
   // where upper is below lower.
-  std::string describe() const {
+  std::string describe(llvm::ModuleSlotTracker &mst) const {
+    if (header)
+      if (const llvm::Function *f = header->getParent())
+        mst.incorporateFunction(*f);
     std::string out;
     llvm::raw_string_ostream os(out);
     if (ifSignedLE) {
       os << "if ";
-      ifSignedLE->first->printAsOperand(os, false);
+      ifSignedLE->first->printAsOperand(os, false, mst);
       os << " <=s ";
-      ifSignedLE->second->printAsOperand(os, false);
+      ifSignedLE->second->printAsOperand(os, false, mst);
       os << " then ";
     }
     for (const auto &[value, coefficient] : terms) {
@@ -63,7 +68,7 @@ struct Candidate {
         coefficient.print(os, true);
         os << "*";
       }
-      value->printAsOperand(os, false);
+      value->printAsOperand(os, false, mst);
     }
     if (modulus) {
       os << " urem ";
@@ -73,6 +78,13 @@ struct Candidate {
     for (const llvm::ConstantRange &r : allowed)
       os << (&r == &allowed.front() ? "" : " or ") << r;
     return out;
+  }
+
+  std::string describe() const {
+    const llvm::Module *m =
+        header && header->getParent() ? header->getParent()->getParent() : nullptr;
+    llvm::ModuleSlotTracker mst(m, /*ShouldInitializeAllMetadata=*/false);
+    return describe(mst);
   }
 };
 

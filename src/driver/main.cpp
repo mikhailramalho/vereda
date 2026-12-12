@@ -21,6 +21,7 @@
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
@@ -542,6 +543,7 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
 // inner header at most once. Other retries drop a candidate from a finite family.
 static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
                                     bool &unavailable, vereda::walker::Candidates &candidates,
+                                    ModuleSlotTracker &candidateSlots,
                                     const BasicBlock *header = nullptr, size_t loop = 0) {
   if (unavailable)
     return false;
@@ -719,7 +721,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (size_t n = failed - candidates.checks.begin(); !is_contained(refuted, n))
           refuted = {n};
         for (size_t n : reverse(refuted)) {
-          info() << "Dropped loop invariant candidate " << candidates.list[n].describe() << "\n";
+          info() << "Dropped loop invariant candidate "
+                 << candidates.list[n].describe(candidateSlots) << "\n";
           if (!abstractInner.empty())
             suspended.push_back({n, candidates.list[n]});
           candidates.list.erase(candidates.list.begin() + n);
@@ -735,7 +738,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                              : candidates.innerChecks.end();
       if (innerFailed != candidates.innerChecks.end()) {
         auto dropped = candidates.innerBounds.begin() + (innerFailed - candidates.innerChecks.begin());
-        info() << "Dropped loop invariant candidate " << dropped->describe() << "\n";
+        info() << "Dropped loop invariant candidate " << dropped->describe(candidateSlots) << "\n";
         candidates.innerBounds.erase(dropped);
         candidates.innerChecks.clear();
         retained.reset();
@@ -1672,11 +1675,12 @@ static int run(int argc, char **argv) {
   std::vector<unsigned> solvedDepth(stepHeaders.size(), 0);
   bool stepUnavailable = false;
   bool additionalRecurrences = false;
+  ModuleSlotTracker candidateSlots(module->get(), /*ShouldInitializeAllMetadata=*/false);
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(*fn);
   for (const auto &c : candidates.list)
-    info() << "Loop invariant candidate " << c.describe() << "\n";
+    info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);
   // One copy per loop's step: each records the indices of its own checks.
   std::vector<vereda::walker::Candidates> stepCandidates(stepHeaders.size(), candidates);
@@ -1709,8 +1713,8 @@ static int run(int argc, char **argv) {
             if (candidates.list[n].header == stepHeaders[j]) {
               retiredBaseHolds[n] = baseHolds[n];
               info() << (baseHolds[n] ? "Kept" : "Dropped")
-                     << " finished loop invariant candidate " << candidates.list[n].describe()
-                     << "\n";
+                     << " finished loop invariant candidate "
+                     << candidates.list[n].describe(candidateSlots) << "\n";
             }
         }
       }
@@ -1767,7 +1771,7 @@ static int run(int argc, char **argv) {
         }
         auto before = stepCandidates[j].list;
         auto holds = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable, stepCandidates[j],
-                                   stepHeaders[j], j);
+                                   candidateSlots, stepHeaders[j], j);
         if (!holds) {
           errs() << "vereda: " << toString(holds.takeError()) << "\n";
           return finish(ErrorExit);
@@ -1843,7 +1847,7 @@ static int run(int argc, char **argv) {
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
         llvm::erase_if(extra, atRetired);
         for (const auto &c : extra)
-          info() << "Loop invariant candidate " << c.describe() << "\n";
+          info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
         if (!extra.empty()) {
           // A fresh walk checks the added claims before assuming any of them.
           for (size_t j = 0; j < stepHeaders.size(); ++j) {
