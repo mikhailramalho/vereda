@@ -1,7 +1,8 @@
-// Stage ir: closed static memory addresses for exact recurrent-state proofs.
+// Stage ir: closed memory addresses for exact recurrent-state proofs.
 #pragma once
 #include "util/assert.h"
 #include <cstdint>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
@@ -72,11 +73,8 @@ inline bool recurrentOverflowField(const llvm::Instruction &i) {
 }
 // Every intermediate address stays within the same statically sized object.
 // Thus an inbounds promise on these constant GEPs cannot introduce poison.
-inline const llvm::GlobalVariable *recurrentGlobal(const llvm::Value *v,
-                                                   const llvm::DataLayout &dl,
-                                                   uint64_t bytes = 0,
-                                                   uint64_t align = 1) {
-  uint64_t offset = 0;
+inline const llvm::Value *recurrentBase(const llvm::Value *v, const llvm::DataLayout &dl,
+                                        uint64_t &offset) {
   while (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
     unsigned bits = dl.getIndexTypeSizeInBits(gep->getType());
     if (!bits || bits > 64 || gep->getInRange() ||
@@ -97,6 +95,20 @@ inline const llvm::GlobalVariable *recurrentGlobal(const llvm::Value *v,
     }
     v = gep->getPointerOperand();
   }
+  return v;
+}
+
+using RecurrentHeap = llvm::SmallPtrSet<const llvm::Instruction *, 16>;
+bool recurrentHeap(llvm::Function &f, RecurrentHeap &heap, bool input);
+
+inline const llvm::GlobalVariable *recurrentGlobal(const llvm::Value *v,
+                                                   const llvm::DataLayout &dl,
+                                                   uint64_t bytes = 0,
+                                                   uint64_t align = 1) {
+  uint64_t offset = 0;
+  v = recurrentBase(v, dl, offset);
+  if (!v)
+    return nullptr;
   auto *g = llvm::dyn_cast<llvm::GlobalVariable>(v);
   if (!g || !g->hasInitializer() || g->isThreadLocal() ||
       g->isExternallyInitialized() ||

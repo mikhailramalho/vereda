@@ -9,6 +9,7 @@
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SCCIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
@@ -3854,10 +3855,158 @@ static bool checkedCycleCandidate(Module &m) {
   return false;
 }
 
+// Follow the entire use graph, including clang's single-assignment spill
+// before promotion. No other call (even a path-ending one) may see a pointer.
+bool recurrentHeap(Function &f, RecurrentHeap &heap, bool input) {
+  CallInst *allocation = nullptr;
+  for (Instruction &i : instructions(f)) {
+    auto *c = dyn_cast<CallInst>(&i);
+    Function *fn = c ? c->getCalledFunction() : nullptr;
+    if (!fn || !fn->isDeclaration() || !is_contained({"malloc", "calloc"}, fn->getName()))
+      continue;
+    if (allocation)
+      return false;
+    allocation = c;
+  }
+  if (!allocation)
+    return true;
+  CallInst &c = *allocation;
+  Function &fn = *c.getCalledFunction();
+  const DataLayout &dl = f.getDataLayout();
+  unsigned bits = dl.getPointerSizeInBits();
+  bool zeroed = fn.getName() == "calloc";
+  if (f.getName() != "main" || (bits != 32 && bits != 64) ||
+      c.getType() != PointerType::get(f.getContext(), 0) ||
+      c.getFunctionType() != fn.getFunctionType() || fn.isVarArg() ||
+      c.arg_size() != (zeroed ? 2u : 1u) || c.hasOperandBundles() ||
+      c.getCallingConv() != CallingConv::C || fn.getCallingConv() != CallingConv::C)
+    return false;
+  uint64_t size = 1, max = (uint64_t(1) << (bits - 1)) - 1;
+  for (Value *arg : c.args()) {
+    auto *n = dyn_cast<ConstantInt>(arg);
+    if (!n || !n->getType()->isIntegerTy(bits) || n->isZero() ||
+        n->getZExtValue() > max / size)
+      return false;
+    size *= n->getZExtValue();
+  }
+  // Do not let a promise on the original allocation erase the null path
+  // or change the meaning of a successful return during preparation.
+  if (input) {
+    AttributeMask result, param;
+    result.addAttribute(Attribute::NoAlias).addAttribute(Attribute::NoUndef);
+    param.addAttribute(Attribute::NoUndef);
+    for (auto attrs : {c.getAttributes(), fn.getAttributes()}) {
+      if (attrs.getRetAttrs().removeAttributes(f.getContext(), result).hasAttributes())
+        return false;
+      for (unsigned i = 0; i < c.arg_size(); ++i)
+        if (attrs.getParamAttrs(i).removeAttributes(f.getContext(), param).hasAttributes())
+          return false;
+      for (Attribute a : attrs.getFnAttrs()) {
+        if (a.isStringAttribute() || a.hasAttribute(Attribute::NoUnwind))
+          continue;
+        if (!a.hasAttribute(Attribute::AllocSize))
+          return false;
+        auto [first, second] = a.getAllocSizeArgs();
+        if (first != 0 || (zeroed ? second != 1 : second.has_value()))
+          return false;
+      }
+    }
+  }
+  DominatorTree dt(f);
+  if (!dt.isReachableFromEntry(c.getParent()))
+    return false;
+  heap.insert(&c);
+  SmallVector<Value *> pointers{&c};
+  CondBrInst *branch = nullptr;
+  unsigned success = 0;
+  struct Access {
+    Instruction *inst;
+    uint64_t offset, width;
+  };
+  SmallVector<Access> accesses;
+  while (!pointers.empty()) {
+    Value *p = pointers.pop_back_val();
+    for (User *u : p->users()) {
+      auto *i = dyn_cast<Instruction>(u);
+      if (!i || !heap.insert(i).second)
+        return false;
+      if (auto *cmp = dyn_cast<ICmpInst>(i)) {
+        if (branch || isa<GetElementPtrInst>(p) || !cmp->isEquality() ||
+            !isa<ConstantPointerNull>(cmp->getOperand(cmp->getOperand(0) == p ? 1 : 0)) ||
+            !cmp->hasOneUse())
+          return false;
+        branch = dyn_cast<CondBrInst>(*cmp->user_begin());
+        if (!branch || branch->getSuccessor(0) == branch->getSuccessor(1))
+          return false;
+        success = cmp->getPredicate() == ICmpInst::ICMP_EQ;
+        continue;
+      }
+      auto *st = dyn_cast<StoreInst>(i);
+      if (input && st && st->getValueOperand() == &c) {
+        auto *slot = dyn_cast<AllocaInst>(st->getPointerOperand());
+        if (!slot || slot->getAllocatedType() != c.getType() || !st->isSimple())
+          return false;
+        heap.insert(slot);
+        // The ordinary alloca audit also checks lifetime and alignment.
+        for (User *user : slot->users()) {
+          if (user == st)
+            continue;
+          if (auto *marker = dyn_cast<IntrinsicInst>(user); marker && marker->isLifetimeStartOrEnd())
+            continue;
+          auto *ld = dyn_cast<LoadInst>(user);
+          if (!ld || !ld->isSimple() || ld->getType() != c.getType() || !dt.dominates(st, ld))
+            return false;
+          heap.insert(ld);
+          pointers.push_back(ld);
+        }
+        continue;
+      }
+      uint64_t offset = 0;
+      bool gep = isa<GetElementPtrInst>(i);
+      if (!recurrentBase(gep ? i : p, dl, offset) || offset > size)
+        return false;
+      if (gep) {
+        pointers.push_back(i);
+        accesses.push_back({i, offset, 0});
+        continue;
+      }
+      auto *ld = dyn_cast<LoadInst>(i);
+      if (!(ld && ld->isSimple()) && !(st && st->isSimple() && st->getPointerOperand() == p))
+        return false;
+      Type *ty = ld ? ld->getType() : st->getValueOperand()->getType();
+      uint64_t align = (ld ? ld->getAlign() : st->getAlign()).value();
+      if (!ty->isIntegerTy() || ty->getIntegerBitWidth() % 8 || align > 16 ||
+          offset % align || dl.getTypeStoreSize(ty) > size - offset)
+        return false;
+      accesses.push_back({i, offset, dl.getTypeStoreSize(ty)});
+    }
+  }
+  if (!branch)
+    return false;
+  BasicBlockEdge ok(branch->getParent(), branch->getSuccessor(success));
+  // Include irreducible cycles too. A header snapshot must always refer
+  // to the same successful dynamic allocation, even after a checkpoint.
+  for (auto it = scc_begin(&f); !it.isAtEnd(); ++it)
+    if (it.hasCycle())
+      for (BasicBlock *bb : *it)
+        if (bb == c.getParent() || !dt.dominates(ok, bb))
+          return false;
+  for (auto [inst, offset, width] : accesses) {
+    if (!dt.dominates(ok, inst->getParent()))
+      return false;
+    if (!zeroed && isa<LoadInst>(inst) && !any_of(accesses, [&](Access a) {
+          return isa<StoreInst>(a.inst) && a.offset <= offset &&
+                 offset + width <= a.offset + a.width && dt.dominates(a.inst, inst);
+        }))
+      return false;
+  }
+  return true;
+}
+
 // A SAT cycle needs concrete reachability, unlike the overapproximation
 // sufficient for safety. Audit before any operation or promise can be
-// weakened or erased. Only initialized, private integer slots may disappear
-// during promotion; the walker separately audits the resulting registers.
+// weakened or erased. Promotion may remove initialized private integer
+// slots and audited allocation spills. The walker rechecks the result.
 // A callee with a body is audited as the entry is, and so are its callees;
 // audited[g] is false while g is being audited, so recursion is refused. Its
 // integer parameters and result may only carry noundef and the extension
@@ -3890,11 +4039,14 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
             .removeAttributes(f.getContext(), plain)
             .hasAttributes())
       return false;
+  RecurrentHeap heap;
+  if (entry && !recurrentHeap(f, heap, true))
+    return false;
   DominatorTree dt(f);
   const DataLayout &dl = f.getParent()->getDataLayout();
   for (Instruction &inst : instructions(f)) {
     if (inst.hasPoisonGeneratingAnnotations() &&
-        !(isa<GetElementPtrInst>(inst) && ir::recurrentGlobal(&inst, dl)) &&
+        !(isa<GetElementPtrInst>(inst) && (heap.contains(&inst) || ir::recurrentGlobal(&inst, dl))) &&
         !(checkedArithmetic && canCheckOverflow(inst)))
       return false;
     auto ends = [](Instruction *i) {
@@ -3905,10 +4057,14 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     // unreachable is only what follows a call that ends the run.
     if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
       continue;
+    if (heap.contains(&inst) && isa<ICmpInst>(inst))
+      continue; // audited comparison against null
     for (Value *v : inst.operands())
       if (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
           !ir::recurrentGlobal(v, dl))
         return false;
+    if (heap.contains(&inst) && !isa<AllocaInst>(inst))
+      continue;
     if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
         !isa<AllocaInst, GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
       return false;
@@ -3917,7 +4073,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       auto &a = cast<AllocaInst>(inst);
       auto *count = dyn_cast<ConstantInt>(a.getArraySize());
       if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
-          !a.getAllocatedType()->isIntegerTy())
+          (!a.getAllocatedType()->isIntegerTy() && !heap.contains(&a)))
         return false;
       bool marked = false, whole = true;
       for (User *u : a.users()) {

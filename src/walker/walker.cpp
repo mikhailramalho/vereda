@@ -1903,7 +1903,7 @@ private:
   }
   std::optional<bool> recurrentAudit;
 
-  // All reachable functions must have exact integer operations, closed static
+  // All reachable functions must have exact integer operations, closed
   // memory and no recursion (audited[g] is false while g is being audited).
   // Other loops may occur in the prefix or in calls: only paths returning to
   // the candidate header participate in its repeated-state claim.
@@ -1911,6 +1911,9 @@ private:
     auto [it, fresh] = audited.try_emplace(&f, false);
     if (!fresh)
       return it->second;
+    ir::RecurrentHeap heap;
+    if (&f == stack.front() && !ir::recurrentHeap(f, heap, false))
+      return false;
     for (Argument &a : f.args())
       if (!a.getType()->isIntegerTy())
         return false;
@@ -1933,11 +1936,15 @@ private:
       };
       if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
         continue;
+      if (heap.contains(&inst) && isa<ICmpInst>(inst))
+        continue;
       for (Value *v : inst.operands())
         if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
              !ir::recurrentGlobal(v, dl)))
           return false;
+      if (heap.contains(&inst))
+        continue;
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
           !isa<GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
         return false;
@@ -2054,15 +2061,15 @@ private:
     if (state.phis.empty())
       state.phis = phis;
     // Between two header visits only the loop body and the audited functions
-    // it calls run, storing only to constant global addresses, so a byte none
+    // it calls run, storing only to fixed global or heap addresses, so a byte none
     // of their stores writes keeps its value and initialisation at both
-    // visits, and no admitted operation ends a global's lifetime. Compare only
+    // visits, and no admitted operation ends an object's lifetime. Compare only
     // the stored bytes, collected once per loop.
     if (!state.saved) {
       state.saved = t.boolean(false);
       Function &f = *l->getHeader()->getParent();
       const DataLayout &dl = f.getParent()->getDataLayout();
-      DenseSet<std::pair<const GlobalVariable *, uint64_t>> seen;
+      DenseSet<std::pair<const Value *, uint64_t>> seen;
       SmallVector<BasicBlock *, 32> blocks(l->blocks());
       SmallPtrSet<Function *, 8> callees;
       for (size_t b = 0; b < blocks.size(); ++b)
@@ -2070,18 +2077,18 @@ private:
           if (auto *c = dyn_cast<CallInst>(&inst))
             if (Function *callee = ir::calledFunction(*c);
                 callee && !callee->isDeclaration() && callees.insert(callee).second)
-              for (BasicBlock &block : *callee)
-                blocks.push_back(&block);
+              for (BasicBlock *block : ReversePostOrderTraversal<Function *>(callee))
+                blocks.push_back(block);
           auto *st = dyn_cast<StoreInst>(&inst);
           if (!st)
             continue;
           APInt offset(dl.getIndexTypeSizeInBits(st->getPointerOperandType()), 0);
-          auto *g = cast<GlobalVariable>(
-              st->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, offset, true));
-          Term pointer = mem.global(g);
+          Value *base = st->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, offset, true);
+          auto *g = dyn_cast<GlobalVariable>(base);
+          Term pointer = g ? mem.global(g) : enc.value(base);
           uint64_t size = dl.getTypeStoreSize(st->getValueOperand()->getType());
           for (uint64_t i = offset.getZExtValue(); i < offset.getZExtValue() + size; ++i)
-            if (seen.insert({g, i}).second)
+            if (seen.insert({base, i}).second)
               state.addresses.push_back(mem.advance(pointer, t.bv(i, mem.pointerBits())));
         }
     }
