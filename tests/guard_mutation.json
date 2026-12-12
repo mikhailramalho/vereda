@@ -25,7 +25,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "        throw Unsupported(\"k-induction with allocation in the loop or its calls: \" +\n                          f.getName().str() + \": \" + i.getName().str());",
     "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_check_lifetime_false.c"
+    "test": "tests/vereda/kinduction_loop_alloca_unknown.c"
   },
   {
     "name": "call-refusal-08",
@@ -123,7 +123,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "      throw Unsupported(\"a loop transition with a pointer phi copying uninitialised bytes\");",
     "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
+    "test": "tests/vereda/kinduction_guard_copy_init_false.c"
   },
   {
     "name": "havoc-refusal-10",
@@ -144,7 +144,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "      throw Unsupported(\"a loop transition that may copy uninitialised bytes\");",
     "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_scalar_false.c"
+    "test": "tests/vereda/kinduction_guard_copied_init_false.c"
   },
   {
     "name": "havoc-refusal-13",
@@ -417,7 +417,7 @@
     "file": "src/analysis/writes.cpp",
     "anchor": "result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());",
     "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_checks_false.c"
+    "test": "tests/vereda/kinduction_guard_copied_init_false.c"
   },
   {
     "name": "scalar-store",
@@ -494,7 +494,7 @@
     "file": "src/analysis/writes.cpp",
     "anchor": "result.mayCopyInitialisation |= copy;",
     "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_memcpy_false.c"
+    "test": "tests/vereda/kinduction_guard_copy_init_false.c"
   },
   {
     "name": "mapped-root-policy",
@@ -522,7 +522,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "!enteredOnce(f, inductionLoop->getHeader()->getParent(), done))",
     "replacement": "false)",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
+    "test": "tests/vereda/kinduction_guard_entry_once_false.c"
   },
   {
     "name": "prefix-no-assume",
@@ -557,7 +557,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "b = t.lor(b, enc.fresh(flag, \"pre.init\"));",
     "replacement": "b = t.boolean(true);",
-    "test": "tests/vereda/kinduction_checks_false.c"
+    "test": "tests/vereda/kinduction_guard_init_flags_false.c"
   },
   {
     "name": "nondet-memory-exclusion",
@@ -823,7 +823,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "    if (!extended && writes.directStoresOnly && !assumes) {",
     "replacement": "    if (!extended && !assumes) {",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
+    "test": "tests/vereda/kinduction_guard_prefix_direct_false.c"
   },
   {
     "name": "prefix-limit-width",
@@ -837,7 +837,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "            if (!isa<AllocaInst, GlobalVariable>(root)) {",
     "replacement": "            if (false && !isa<AllocaInst, GlobalVariable>(root)) {",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
+    "test": "tests/vereda/kinduction_guard_prefix_root_false.c"
   },
   {
     "name": "prefix-simple",
@@ -851,7 +851,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "            if (!store->isSimple() || !ar || ar->getLoop() != l || !step ||",
     "replacement": "            if (!store->isSimple() || !ar || !step ||",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
+    "test": "tests/vereda/kinduction_guard_prefix_loop_false.c"
   },
   {
     "name": "prefix-affine",
@@ -879,7 +879,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "                step->getAPInt().ult(bytes)) {",
     "replacement": "                false) {",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
+    "test": "tests/vereda/kinduction_guard_prefix_overlap_false.c"
   },
   {
     "name": "prefix-object",
@@ -928,7 +928,7 @@
     "file": "src/driver/main.cpp",
     "anchor": "            llvm::all_of(stepPredecessors[j], [&](size_t i) { return retired[i]; })) {",
     "replacement": "            (true || llvm::all_of(stepPredecessors[j], [&](size_t i) { return retired[i]; }))) {",
-    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+    "test": "tests/vereda/kinduction_guard_retirement_false.c"
   },
   {
     "name": "driver-retired-candidate",
