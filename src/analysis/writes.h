@@ -35,6 +35,8 @@ struct LoopWrites {
   bool scalarOnly = true;
   // Integer-typed stores can still copy pointer provenance. Generic external
   // header havoc requires that the loop cannot introduce such pointer edges.
+  // Fresh scalar nondeterminism and callee formals proved scalar at every
+  // loop call site do not introduce edges.
   bool mayStoreProvenance = false;
   bool mayCopyInitialisation = false;
 };

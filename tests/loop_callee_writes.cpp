@@ -87,6 +87,70 @@ int main() {
     store i32 %offset, ptr @g)", [](auto &w, auto &, auto &) {
     assert(w.externalEffects && w.scalarOnly && w.mayStoreProvenance);
   });
+  const std::string scalarForwarding = R"(
+  declare i32 @__VERIFIER_nondet_int()
+  declare void @external()
+  define void @record(i32 %value) {
+    store i32 %value, ptr @g
+    ret void
+  }
+  define void @forward(i32 %value) {
+    call void @record(i32 %value)
+    ret void
+  })";
+  inspect(scalarForwarding, R"(
+    %fresh = call i32 @__VERIFIER_nondet_int()
+    %masked = and i32 %fresh, 1
+    call void @forward(i32 %masked)
+    call void @record(i32 0)
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.scalarOnly && !w.mayStoreProvenance);
+  });
+  // Every site matters, including one reached after a proved scalar site.
+  for (const std::string &value : {
+           std::string("%value = ptrtoint ptr %p to i32"),
+           std::string("%value = load i32, ptr %p")})
+    inspect(scalarForwarding, R"(
+      call void @forward(i32 0)
+      )" + value + R"(
+      call void @forward(i32 %value)
+      call void @external())", [](auto &w, auto &, auto &) {
+      assert(w.externalEffects && w.mayStoreProvenance);
+    });
+  inspect(scalarForwarding, R"(
+    call void @forward(i32 %value)
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  }, "i32 %value");
+  // A scalar result from an ordinary call has not been proved provenance-free.
+  inspect(scalarForwarding + "\ndeclare i32 @ordinary()", R"(
+    %value = call i32 @ordinary()
+    call void @forward(i32 %value)
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  });
+  inspect(R"(
+    declare float @__VERIFIER_nondet_float()
+    declare void @external()
+    @scalar_float = global float 0.0
+  )", R"(
+    %value = call float @__VERIFIER_nondet_float()
+    store float %value, ptr @scalar_float
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.scalarOnly && !w.mayStoreProvenance);
+  });
+  inspect(R"(
+    declare void @external()
+    define i32 @__VERIFIER_nondet_defined(ptr %p) {
+      %bits = ptrtoint ptr %p to i32
+      ret i32 %bits
+    }
+  )", R"(
+    %value = call i32 @__VERIFIER_nondet_defined(ptr %p)
+    store i32 %value, ptr @g
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  });
   // Allocation is excluded even when its declaration promises no memory writes.
   inspect("declare ptr @malloc(i64) memory(none)",
           "%allocated = call ptr @malloc(i64 4)", [](auto &, auto &, auto &m) {
