@@ -137,6 +137,8 @@ struct Options {
   std::vector<const llvm::BasicBlock *> abstractInner;
   // Transitions whose inconclusive obligations requested checked hypotheses.
   std::vector<const llvm::BasicBlock *> candidateInner;
+  // Use a checked prefix and k back-edge hypotheses at abstract inner headers.
+  bool inductInner = false;
   // Check indices and headers of inner unwinding obligations in this walk.
   std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
   // Header candidates: checked without assumptions at every base visit,

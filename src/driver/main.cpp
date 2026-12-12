@@ -599,6 +599,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     }
   } recordAbstracted{abstracted, abstractInner};
   std::vector<const BasicBlock *> candidateInner;
+  bool inductInner = false;
   // A candidate refuted while an inner loop is replaced by its transition
   // may fail only against that overapproximation. If the step still does
   // not hold, the next bound gets it back and checks it again, now with the
@@ -658,6 +659,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.inductionHeader = header;
       opts.abstractInner = abstractInner;
       opts.candidateInner = candidateInner;
+      opts.inductInner = inductInner;
       opts.innerCuts = &state.innerCuts;
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
@@ -944,6 +946,14 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         }
         if (relations) {
           info() << "Inconclusive inner transition; retrying with relational candidates\n";
+          retained.reset();
+          continue;
+        }
+        // An arbitrary iteration may need several predecessor visits to
+        // exclude an unreachable state, even with the surviving invariants.
+        if (!abstractInner.empty() && !inductInner) {
+          info() << "Retrying with inner back-edge hypotheses at bound " << k << "\n";
+          inductInner = true;
           retained.reset();
           continue;
         }

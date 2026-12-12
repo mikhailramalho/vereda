@@ -2669,7 +2669,13 @@ private:
   // (docs/survey/2026-12-11-step-candidate-facts.md).
   Term holds(const analysis::Candidate &c, Arrival &a) {
     std::swap(enc.facts, a.facts);
-    auto restore = make_scope_exit([&] { std::swap(enc.facts, a.facts); });
+    // A preceding prefix visit can also leave a disjoint memory context.
+    Term context = mem.getContext();
+    mem.setContext(a.guard);
+    auto restore = make_scope_exit([&] {
+      mem.setContext(context);
+      std::swap(enc.facts, a.facts);
+    });
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;
       Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
@@ -3606,19 +3612,65 @@ private:
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
-    auto pre = anyIteration(frame, fi, l, st, guard, common(arrivals));
-    frame.arrivals[l->getHeader()].push_back({guard, pre, st, common(arrivals)});
-    if (refine)
-      candidates(l, fi, frame.arrivals[l->getHeader()], false, true);
+    auto facts = common(arrivals);
+    auto pre = anyIteration(frame, fi, l, st, guard, facts);
+    BasicBlock *header = l->getHeader();
     Transition iteration;
     auto *outer = std::exchange(iterating, &iteration);
     bool assuming = std::exchange(assumingIteration, false);
+    Term violations = assumedViolations;
     size_t depth = callStack.size();
-    region(frame, fi, l);
-    drive(frame, l, depth);
+    auto visit = [&] {
+      region(frame, fi, l);
+      drive(frame, l, depth);
+    };
+
+    // The enclosing step may start after an arbitrarily long prefix. Its
+    // inner entries need their own base case, even in an assumed iteration.
+    // Make the two sets of exits disjoint for the ordinary LCSSA/memory join.
+    unsigned k = opts.inductInner ? opts.induction : 0;
+    if (k) {
+      Term prefix = enc.fresh(Type::getInt1Ty(header->getContext()), "inner.prefix");
+      guard = t.land(guard, t.lnot(prefix));
+      for (auto &a : arrivals)
+        a.guard = t.land(a.guard, prefix);
+      frame.arrivals[header] = std::move(arrivals);
+      for (unsigned i = 0; i < k && !frame.arrivals[header].empty(); ++i)
+        visit();
+      frame.arrivals.erase(header);
+    }
+
+    // Only the checked visit can continue after the loop. Keep pending
+    // arrivals (including short exits) out of the hypothesis walks.
+    SmallVector<Arrival, 2> visits{{guard, pre, st, facts}};
     if (refine)
-      candidates(l, fi, frame.arrivals[l->getHeader()], true, false);
-    frame.arrivals.erase(l->getHeader());
+      candidates(l, fi, visits, false, true);
+    if (k) {
+      decltype(frame.arrivals) pending;
+      pending.swap(frame.arrivals);
+      assumingIteration = true;
+      for (unsigned i = 0; i < k && !visits.empty(); ++i) {
+        frame.arrivals[header] = std::move(visits);
+        assumedViolations = t.boolean(false);
+        visit();
+        visits = std::move(frame.arrivals[header]);
+        frame.arrivals.clear();
+        // Prove preservation before filtering the first back edge.
+        if (!i && refine)
+          candidates(l, fi, visits, true, false);
+        for (auto &a : visits)
+          a.guard = t.land(a.guard, t.lnot(assumedViolations));
+      }
+      pending.swap(frame.arrivals);
+    }
+    frame.arrivals[header] = std::move(visits);
+    assumingIteration = false;
+    if (!frame.arrivals[header].empty())
+      visit();
+    if (!k && refine)
+      candidates(l, fi, frame.arrivals[header], true, false);
+    frame.arrivals.erase(header);
+    assumedViolations = violations;
     assumingIteration = assuming;
     iterating = outer;
   }
