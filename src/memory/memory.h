@@ -165,6 +165,9 @@ public:
   // Set where the program compares pointers converted to integers, the
   // only way it can see two objects share an address.
   bool reuseFreed = false;
+  // Even with every conditional allocation present, the induction step
+  // must fit in the reserved layout without reuse or fixed code addresses.
+  bool inductionHeapFits() const { return endBounded && !reuseFreed && codeAddresses.empty(); }
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
@@ -405,6 +408,9 @@ public:
   encode::Term untracked(const LeakGraph &graph);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
+  // A header may retain a live or dangling generation. The heap audit
+  // excludes address reuse, so there is no vacancy summary to update.
+  void havocHeapLifetime(State &st, encode::Term p, encode::Term dead);
   // Where p points into a local whose life ended (setLive); locals gets
   // the locals it may point into.
   encode::Term expired(const State &st, encode::Term p, std::vector<uint64_t> &locals);

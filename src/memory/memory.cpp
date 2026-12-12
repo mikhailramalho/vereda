@@ -202,6 +202,8 @@ Term Memory::fits(Term size) {
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
                       State *freed) {
   rootAddressReads.clear();
+  if (objects.size() >= uint32_t(GarbageProvenance))
+    throw Unsupported("object identity space exhausted");
   unsigned id = objects.size();
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   baseToObj[b.id()] = id;
@@ -1452,6 +1454,19 @@ void Memory::setLive(State &st, Term p, bool live) {
   }
   st.deadThrough = through;
   st.dead = t.store(st.dead, obj, t.boolean(!live));
+}
+
+void Memory::havocHeapLifetime(State &st, Term p, Term dead) {
+  if (reuseFreed)
+    throw Unsupported("address reuse at a historical heap header");
+  for (uint64_t id : candidates(p)) {
+    if (!id)
+      continue;
+    if (id >= objects.size() || objects[id].kind != Kind::Heap)
+      throw Unsupported("non-heap object in historical heap");
+    st.deadThrough = std::max(st.deadThrough, id);
+    st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
+  }
 }
 
 void Memory::free(State &st, Term p) {
