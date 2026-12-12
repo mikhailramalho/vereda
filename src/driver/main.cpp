@@ -936,8 +936,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
     try {
       state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit);
-      if (candidates)
+      if (candidates) {
         state->baseCandidates.list = candidates->list;
+        state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
+      }
     } catch (const vereda::Unsupported &e) {
       return unknown(Twine("unsupported: ") + e.what());
     }
@@ -1968,6 +1970,70 @@ static int run(int argc, char **argv) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
         llvm::erase_if(extra, atRetired);
+        // A proposal already false at a concrete base visit cannot be an
+        // invariant. Retire it before adding any step hypotheses or checks.
+        // This is a counterexample, not a scalar-range assumption. The lazy
+        // producer runs once, so rejected proposals are not regenerated.
+        size_t entryRefuted = 0;
+        if (retained)
+          llvm::erase_if(extra, [&](const auto &c) {
+            auto rejects = [&](const auto &points) {
+              auto it = points.find(c.header);
+              return it != points.end() && vereda::analysis::refutedByValues(c, it->second);
+            };
+            bool refuted = rejects(retained->baseCandidates.entryValues);
+            entryRefuted += refuted;
+            return refuted;
+          });
+        if (entryRefuted)
+          info() << "Base-header refuted loop invariant candidates: " << entryRefuted << "\n";
+        if (retained && !extra.empty()) {
+          vereda::util::Stopwatch initiationTime;
+          vereda::checks::Checks initiation;
+          std::vector<size_t> positions, subset;
+          for (size_t n = 0; n < extra.size(); ++n) {
+            auto it = retained->baseCandidates.baseVisits.find(extra[n].header);
+            if (it == retained->baseCandidates.baseVisits.end())
+              continue;
+            auto bad = retained->terms.boolean(false);
+            bool observed = false;
+            for (const auto &visit : it->second)
+              if (auto violated = vereda::walker::candidateViolationAt(extra[n], visit, retained->terms)) {
+                bad = retained->terms.lor(bad, *violated);
+                observed = true;
+              }
+            if (observed) {
+              subset.push_back(initiation.size());
+              positions.push_back(n);
+              initiation.push_back({vereda::checks::Property::Assertion, {},
+                                    "candidate initiation", "", 0, bad});
+            }
+          }
+          vereda::solver::Verdict checked;
+          checked.status.assign(initiation.size(), vereda::solver::Status::NotChecked);
+          // No candidate is assumed in this base solver. Holds results stay
+          // valid while refuted proposals are removed; unknowns survive for
+          // the full step, including its ordinary initiation obligations.
+          vereda::solver::refuteRemaining(retained->terms, initiation, checked, subset);
+          std::vector<bool> rejected(extra.size(), false);
+          size_t count = 0;
+          for (size_t i = 0; i < positions.size(); ++i)
+            if (checked.status[i] == vereda::solver::Status::Fails) {
+              rejected[positions[i]] = true;
+              ++count;
+            }
+          size_t n = 0;
+          llvm::erase_if(extra, [&](const auto &) { return rejected[n++]; });
+          info() << "Base-prefix candidate checking time: " << initiationTime.elapsed()
+                 << " (" << initiation.size() << " checks, " << count << " refuted)\n";
+        }
+        candidates.observeBaseHeaders = false;
+        if (retained) {
+          auto &base = retained->baseCandidates;
+          base.observeBaseHeaders = false;
+          base.entryValues.clear();
+          base.baseVisits.clear();
+        }
         for (const auto &c : extra)
           info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
         if (!extra.empty()) {
