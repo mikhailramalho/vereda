@@ -3951,16 +3951,13 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
                                 cast<LoadInst>(inst).getAlign().value())))
         return false;
       break;
-    case Instruction::Store:
-      if (!cast<StoreInst>(inst).isSimple() ||
-          (!isa<AllocaInst>(cast<StoreInst>(inst).getPointerOperand()) &&
-           !ir::recurrentGlobal(
-               cast<StoreInst>(inst).getPointerOperand(), dl,
-               dl.getTypeStoreSize(
-                   cast<StoreInst>(inst).getValueOperand()->getType()),
-               cast<StoreInst>(inst).getAlign().value())))
+    case Instruction::Store: {
+      auto &st = cast<StoreInst>(inst);
+      if (isa<AllocaInst>(st.getPointerOperand()) ? !st.isSimple()
+                                                  : !ir::recurrentStore(st, dl))
         return false;
       break;
+    }
     case Instruction::GetElementPtr:
       if (!ir::recurrentGlobal(&inst, dl))
         return false;

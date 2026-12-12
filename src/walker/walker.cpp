@@ -1951,16 +1951,10 @@ private:
           return false;
         break;
       }
-      case Instruction::Store: {
-        auto &st = cast<StoreInst>(inst);
-        if (!st.isSimple() || !st.getValueOperand()->getType()->isIntegerTy() ||
-            !ir::recurrentGlobal(
-                st.getPointerOperand(), dl,
-                dl.getTypeStoreSize(st.getValueOperand()->getType()),
-                st.getAlign().value()))
+      case Instruction::Store:
+        if (!ir::recurrentStore(cast<StoreInst>(inst), dl))
           return false;
         break;
-      }
       case Instruction::GetElementPtr:
         if (!ir::recurrentGlobal(&inst, dl))
           return false;
@@ -2053,11 +2047,9 @@ private:
       phis.push_back(balancedPhi(arrivals, reached, p++));
     if (state.phis.empty())
       state.phis = phis;
-    // Between two header visits only the loop body and the audited functions
-    // it calls run, storing only to constant global addresses, so a byte none
-    // of their stores writes keeps its value and initialisation at both
-    // visits, and no admitted operation ends a global's lifetime. Compare only
-    // the stored bytes, collected once per loop.
+    // Only stores in this loop and its transitive callees can change
+    // global bytes between visits. A variable store contributes its
+    // entire root, including bytes outside this visit's actual access.
     if (!state.saved) {
       state.saved = t.boolean(false);
       Function &f = *l->getHeader()->getParent();
@@ -2070,18 +2062,17 @@ private:
           if (auto *c = dyn_cast<CallInst>(&inst))
             if (Function *callee = ir::calledFunction(*c);
                 callee && !callee->isDeclaration() && callees.insert(callee).second)
-              for (BasicBlock &block : *callee)
-                blocks.push_back(&block);
+              for (BasicBlock *block : ReversePostOrderTraversal<Function *>(callee))
+                blocks.push_back(block);
           auto *st = dyn_cast<StoreInst>(&inst);
           if (!st)
             continue;
-          APInt offset(dl.getIndexTypeSizeInBits(st->getPointerOperandType()), 0);
-          auto *g = cast<GlobalVariable>(
-              st->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, offset, true));
-          Term pointer = mem.global(g);
-          uint64_t size = dl.getTypeStoreSize(st->getValueOperand()->getType());
-          for (uint64_t i = offset.getZExtValue(); i < offset.getZExtValue() + size; ++i)
-            if (seen.insert({g, i}).second)
+          auto address = ir::recurrentStore(*st, dl);
+          assert(address && "store must have passed the recurrent audit");
+          auto [root, start, size] = *address;
+          Term pointer = mem.global(root);
+          for (uint64_t i = start; i < start + size; ++i)
+            if (seen.insert({root, i}).second)
               state.addresses.push_back(mem.advance(pointer, t.bv(i, mem.pointerBits())));
         }
     }

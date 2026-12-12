@@ -2,6 +2,8 @@
 #pragma once
 #include "util/assert.h"
 #include <cstdint>
+#include <optional>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
@@ -9,6 +11,7 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/Support/KnownBits.h>
 
 namespace vereda::ir {
 inline bool recurrentIntegerObject(llvm::Type *ty) {
@@ -70,44 +73,78 @@ inline bool recurrentOverflowField(const llvm::Instruction &i) {
   return e && e->getNumIndices() == 1 && *e->idx_begin() < 2 &&
          recurrentOverflow(e->getAggregateOperand());
 }
-// Every intermediate address stays within the same statically sized object.
-// Thus an inbounds promise on these constant GEPs cannot introduce poison.
-inline const llvm::GlobalVariable *recurrentGlobal(const llvm::Value *v,
-                                                   const llvm::DataLayout &dl,
-                                                   uint64_t bytes = 0,
-                                                   uint64_t align = 1) {
-  uint64_t offset = 0;
+struct RecurrentAddress {
+  const llvm::GlobalVariable *root;
+  // A constant access covers just its bytes. A variable access covers
+  // the whole allocation, even if the inferred range is a singleton.
+  uint64_t start, size;
+};
+
+// Each admitted pointer has a single root. Follow only GEPs all the way
+// to a defined global, both before preparation and in the walked IR.
+inline std::optional<RecurrentAddress>
+recurrentGlobal(const llvm::Value *v, const llvm::DataLayout &dl,
+                uint64_t bytes = 0, uint64_t align = 1) {
+  uint64_t upper = 0;
+  bool variable = false;
   while (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
     unsigned bits = dl.getIndexTypeSizeInBits(gep->getType());
-    if (!bits || bits > 64 || gep->getInRange() ||
-        !recurrentIntegerObject(gep->getSourceElementType()))
-      return nullptr;
+    if (!bits || bits > 64 || bits != dl.getPointerSizeInBits() ||
+        gep->getInRange() || !recurrentIntegerObject(gep->getSourceElementType()))
+      return std::nullopt;
     uint64_t max = (uint64_t(1) << (bits - 1)) - 1;
     for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep);
          it != end; ++it) {
-      auto *index = llvm::dyn_cast<llvm::ConstantInt>(it.getOperand());
-      if (!index || index->isNegative() ||
-          index->getValue().getActiveBits() >= bits)
-        return nullptr;
+      auto *index = it.getOperand();
+      // Only SSA indices undergo the instruction audit. Reject hidden
+      // constant expressions and undef just as for ordinary operands.
+      if (!index->getType()->isIntegerTy() ||
+          (llvm::isa<llvm::Constant>(index) && !llvm::isa<llvm::ConstantInt>(index)))
+        return std::nullopt;
       uint64_t stride = dl.getTypeAllocSize(it.getIndexedType());
-      uint64_t n = index->getZExtValue();
-      if (offset > max || (stride && n > (max - offset) / stride))
-        return nullptr;
-      offset += n * stride;
+      // Use no instruction promises to justify an inbounds or nowrap
+      // promise. The maximum must fit signed both before GEP sign
+      // extension and after truncation to the target index width.
+      auto known = llvm::computeKnownBits(index, dl, nullptr, nullptr, nullptr,
+                                          /*UseInstrInfo=*/false);
+      auto high = known.getMaxValue();
+      if (known.hasConflict() || high.isNegative() || high.getActiveBits() >= bits)
+        return std::nullopt;
+      uint64_t n = high.getZExtValue();
+      if (upper > max || (stride && n > (max - upper) / stride))
+        return std::nullopt;
+      // All contributions are nonnegative, so the final bound covers
+      // every intermediate address. Every bit that can vary must leave
+      // the same residue modulo the power-of-two access alignment.
+      if (((n ^ known.getMinValue().getZExtValue()) * stride) % align)
+        return std::nullopt;
+      upper += n * stride;
+      variable |= !llvm::isa<llvm::ConstantInt>(index);
     }
     v = gep->getPointerOperand();
   }
   auto *g = llvm::dyn_cast<llvm::GlobalVariable>(v);
-  if (!g || !g->hasInitializer() || g->isThreadLocal() ||
+  if (!g || g->getAddressSpace() || !g->hasInitializer() || g->isThreadLocal() ||
       g->isExternallyInitialized() ||
       !recurrentIntegerObject(g->getValueType()) ||
       !recurrentInitialiser(g->getInitializer()))
-    return nullptr;
+    return std::nullopt;
   uint64_t size = dl.getTypeAllocSize(g->getValueType());
-  return offset <= size && bytes <= size - offset &&
-                 g->getAlign().valueOrOne().value() >= align &&
-                 offset % align == 0
-             ? g
-             : nullptr;
+  if (upper > size || bytes > size - upper ||
+      g->getAlign().valueOrOne().value() < align || upper % align)
+    return std::nullopt;
+  return variable ? RecurrentAddress{g, 0, size} : RecurrentAddress{g, upper, bytes};
+}
+
+inline std::optional<RecurrentAddress>
+recurrentStore(const llvm::StoreInst &st, const llvm::DataLayout &dl) {
+  auto *type = st.getValueOperand()->getType();
+  if (!st.isSimple() || !type->isIntegerTy())
+    return std::nullopt;
+  auto address = recurrentGlobal(st.getPointerOperand(), dl, dl.getTypeStoreSize(type),
+                                 st.getAlign().value());
+  if (!address || address->root->isConstant())
+    return std::nullopt;
+  return address;
 }
 } // namespace vereda::ir
