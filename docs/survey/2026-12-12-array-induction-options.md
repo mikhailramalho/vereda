@@ -35,12 +35,11 @@ Checked all 60 YAML inputs at sv-benchmarks `eb5dbd4c2173` with Clang 23,
 `-m32 --property-file properties/unreach-call.prp --incremental-bmc --k-induction
 --max-k-step 1`, 30 s KILL guard and 8 GiB address space per run. The bound
 isolates the first step including retries. UNKNOWN here says nothing about
-later bounds. Compare the supplied main `d7e67cdc8` and the unchanged
-worktree verifier `79346ef2b`. Both already include the
+later bounds. Main `d7e67cdc8` already includes the
 [checked prefixes](2026-12-12-written-prefixes.md) missing in #1409.
 
-Both runs gave one SUCCESSFUL and 59 UNKNOWN, with identical per-task
-verdicts and no disagreement with the YAML on the sole answer. All 51
+Main gave one SUCCESSFUL and 59 UNKNOWN, and the one answer agrees with
+the YAML. All 51
 had an inconclusive step before retries. Among the other nine, sep and
 xor5 now also reach that step, max40-1 and xor4 still stop on structure,
 and the five external calls still block induction.
@@ -245,4 +244,4 @@ value. Refinement could then supply the same 13 affine obligations as above.
   a narrowed accumulator. Require both machine models and concrete sanitizer
   runs before counting new proofs.
 
-Follow-up issues: choose between checked affine reductions, wider range predicates, polynomial recurrence synthesis and array abstraction for #1439. Track aggregate cancellation and cross-scan count relations separately.
+Follow-up issues: #1736 (choose and implement the technique, recommended: checked affine reductions over proven fills), #1737 (aggregate cancellation and cross-scan count relations).
