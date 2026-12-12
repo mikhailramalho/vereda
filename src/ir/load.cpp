@@ -3854,6 +3854,224 @@ static bool checkedCycleCandidate(Module &m) {
   return false;
 }
 
+// Nonnegative indices keep every intermediate offset in the same object.
+// Check the signed index limit before each multiplication and addition.
+const Value *recurrentAddress(const Value *v, const DataLayout &dl, uint64_t bytes,
+                              uint64_t align, RecurrentRange *range) {
+  uint64_t first = 0, last = 0;
+  bool variable = false;
+  while (auto *gep = dyn_cast<GEPOperator>(v)) {
+    unsigned bits = dl.getIndexTypeSizeInBits(gep->getType());
+    if (!gep->getType()->isPointerTy() || !bits || bits > 64 || gep->getInRange() ||
+        !recurrentIntegerObject(gep->getSourceElementType()))
+      return nullptr;
+    uint64_t max = (uint64_t(1) << (bits - 1)) - 1;
+    for (auto it = gep_type_begin(gep), end = gep_type_end(gep);
+         it != end; ++it) {
+      uint64_t stride = dl.getTypeAllocSize(it.getIndexedType());
+      Value *index = it.getOperand();
+      uint64_t n;
+      auto *c = dyn_cast<ConstantInt>(index);
+      if (c) {
+        if (c->isNegative() || c->getValue().getActiveBits() >= bits)
+          return nullptr;
+        n = c->getZExtValue();
+      } else {
+        // A mask bounds the unsigned index independently of the current
+        // iteration. It must also be nonnegative after GEP sign extension.
+        unsigned width = index->getType()->getIntegerBitWidth();
+        if (auto *z = dyn_cast<ZExtInst>(index))
+          index = z->getOperand(0);
+        auto *op = dyn_cast<BinaryOperator>(index);
+        auto *mask = op && op->getOpcode() == Instruction::And
+                         ? dyn_cast<ConstantInt>(op->getOperand(1))
+                         : nullptr;
+        if (!mask || mask->getValue().getActiveBits() >= std::min(width, bits) ||
+            stride % align)
+          return nullptr;
+        n = mask->getZExtValue();
+        variable = true;
+      }
+      if (last > max || (stride && n > (max - last) / stride))
+        return nullptr;
+      if (c)
+        first += n * stride;
+      last += n * stride;
+    }
+    v = gep->getPointerOperand();
+  }
+  uint64_t size;
+  if (auto *g = dyn_cast<GlobalVariable>(v)) {
+    if (variable || !g->hasInitializer() || g->isThreadLocal() ||
+        g->isExternallyInitialized() || !recurrentIntegerObject(g->getValueType()) ||
+        !recurrentInitialiser(g->getInitializer()) ||
+        g->getAlign().valueOrOne().value() < align)
+      return nullptr;
+    size = dl.getTypeAllocSize(g->getValueType());
+  } else if (auto *a = dyn_cast<AllocaInst>(v)) {
+    if (!a->getAllocatedType()->isArrayTy() || a->getAlign().value() < align)
+      return nullptr;
+    size = dl.getTypeAllocSize(a->getAllocatedType());
+  } else
+    return nullptr;
+  if (last > size || bytes > size - last || first % align)
+    return nullptr;
+  if (range)
+    *range = {first, last};
+  return v;
+}
+
+// Only whole-array initialisers in the entry block. The alloca audit
+// checks their position relative to lifetime.start and the loads.
+bool recurrentArrayCall(CallInst &c, bool prepared) {
+  if (!c.arg_size() || c.hasOperandBundles())
+    return false;
+  auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+  if (!a || !a->getAllocatedType()->isArrayTy())
+    return false;
+  if (c.isLifetimeStartOrEnd())
+    return true;
+  if (c.getParent() != &a->getFunction()->getEntryBlock())
+    return false;
+  if (prepared && c.getCalledFunction() &&
+      c.getCalledFunction()->getName() == "__vereda_uninitialised")
+    return c.arg_size() == 1 && c.getType()->isVoidTy();
+  auto *m = dyn_cast<MemIntrinsic>(&c);
+  if (!m || m->isVolatile() || m->getDestAlign().valueOrOne() > a->getAlign())
+    return false;
+  // Clang attaches alignment promises to the pointer operands. Discharge
+  // exactly those promises against the objects, keeping all other poison
+  // annotations out of the input proof.
+  if (!prepared) {
+    if (c.hasPoisonGeneratingFlags() || c.hasPoisonGeneratingMetadata() ||
+        c.doesNotReturn() || c.getCalledFunction()->doesNotReturn() ||
+        c.getAttributes().getRetAttrs().hasAttributes())
+      return false;
+    for (unsigned i = 0; i < c.arg_size(); ++i) {
+      AttributeMask allowed;
+      if (c.getArgOperand(i)->getType()->isPointerTy())
+        allowed.addAttribute(Attribute::Alignment);
+      if (c.getAttributes().getParamAttrs(i).removeAttributes(c.getContext(), allowed)
+              .hasAttributes() ||
+          c.getCalledFunction()->getAttributes().getParamAlignment(i))
+        return false;
+    }
+  }
+  auto *len = dyn_cast<ConstantInt>(m->getLength());
+  if (!len || !len->equalsInt(a->getDataLayout().getTypeAllocSize(a->getAllocatedType())))
+    return false;
+  if (isa<MemSetInst>(m))
+    return true;
+  auto *copy = dyn_cast<MemCpyInst>(m);
+  auto *g = copy ? dyn_cast<GlobalVariable>(copy->getRawSource()) : nullptr;
+  return g && g->isConstant() && g->getValueType() == a->getAllocatedType() &&
+         g->getAlign().valueOrOne() >= copy->getSourceAlign().valueOrOne() &&
+         recurrentAddress(g, a->getDataLayout());
+}
+
+// Repeat this audit after preparation. Only private entry arrays survive,
+// with one lifetime and a definite write to every byte a load may observe.
+bool recurrentArray(AllocaInst &a, const DominatorTree &dt, bool prepared) {
+  Type *ty = a.getAllocatedType();
+  const DataLayout &dl = a.getDataLayout();
+  if (!a.isStaticAlloca() || a.isArrayAllocation() || a.getAddressSpace() ||
+      a.isUsedWithInAlloca() || a.isSwiftError() || !ty->isArrayTy())
+    return false;
+  while (auto *array = dyn_cast<ArrayType>(ty))
+    ty = array->getElementType();
+  if (!ty->isIntegerTy() || dl.getTypeAllocSizeInBits(ty) != ty->getIntegerBitWidth())
+    return false;
+
+  struct Access {
+    Instruction *inst;
+    uint64_t begin, end;
+    bool read;
+  };
+  SmallVector<Access, 8> accesses;
+  SmallVector<Instruction *, 2> ends;
+  Instruction *start = nullptr;
+  SmallVector<Value *, 8> pointers{&a};
+  while (!pointers.empty()) {
+    Value *p = pointers.pop_back_val();
+    for (User *u : p->users()) {
+      if (auto *gep = dyn_cast<GetElementPtrInst>(u)) {
+        if (gep->getPointerOperand() != p || !recurrentAddress(gep, dl))
+          return false;
+        pointers.push_back(gep);
+        continue;
+      }
+      if (auto *c = dyn_cast<CallInst>(u)) {
+        if (p != &a || !recurrentArrayCall(*c, prepared))
+          return false;
+        if (c->getIntrinsicID() == Intrinsic::lifetime_start) {
+          if (start || c->getParent() != a.getParent())
+            return false;
+          start = c;
+        } else if (c->getIntrinsicID() == Intrinsic::lifetime_end)
+          ends.push_back(c);
+        else if (isa<MemIntrinsic>(c))
+          accesses.push_back({c, 0, dl.getTypeAllocSize(a.getAllocatedType()), false});
+        continue;
+      }
+      auto *ld = dyn_cast<LoadInst>(u);
+      auto *st = dyn_cast<StoreInst>(u);
+      if (!ld && (!st || st->getPointerOperand() != p))
+        return false;
+      Type *type = ld ? ld->getType() : st->getValueOperand()->getType();
+      if (!type->isIntegerTy() || type->getIntegerBitWidth() % 8)
+        return false;
+      RecurrentRange r;
+      uint64_t size = dl.getTypeStoreSize(type);
+      if (recurrentAddress(p, dl, size, (ld ? ld->getAlign() : st->getAlign()).value(),
+                           &r) != &a)
+        return false;
+      // Reads need the union of possible slices. A store guarantees only
+      // their intersection, which can be empty for a variable index.
+      accesses.push_back({cast<Instruction>(u), ld ? r.first : r.last,
+                          (ld ? r.last : r.first) + size, ld != nullptr});
+    }
+  }
+  // An end on an exit path is fine. Reject an end on any cycle or
+  // with a path to another access, including later in its own block.
+  SmallPtrSet<BasicBlock *, 16> expired;
+  SmallVector<BasicBlock *, 16> work;
+  for (auto *end : ends) {
+    if (!start || !dt.dominates(start, end))
+      return false;
+    append_range(work, successors(end->getParent()));
+  }
+  while (!work.empty()) {
+    BasicBlock *bb = work.pop_back_val();
+    if (expired.insert(bb).second)
+      append_range(work, successors(bb));
+  }
+  for (auto *end : ends)
+    if (expired.contains(end->getParent()))
+      return false;
+  for (auto &access : accesses) {
+    if ((start && !dt.dominates(start, access.inst)) ||
+        expired.contains(access.inst->getParent()))
+      return false;
+    for (auto *end : ends)
+      if (end->getParent() == access.inst->getParent() && end->comesBefore(access.inst))
+        return false;
+    if (!access.read)
+      continue;
+    uint64_t covered = access.begin;
+    while (covered < access.end) {
+      uint64_t next = covered;
+      for (auto &write : accesses)
+        if (!write.read && write.inst->getParent() == a.getParent() &&
+            write.begin <= covered && write.end > next && dt.dominates(write.inst, access.inst))
+          next = write.end;
+      if (next == covered)
+        return false;
+      covered = next;
+    }
+  }
+  return true;
+}
+
 // A SAT cycle needs concrete reachability, unlike the overapproximation
 // sufficient for safety. Audit before any operation or promise can be
 // weakened or erased. Only initialized, private integer slots may disappear
@@ -3894,7 +4112,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
   const DataLayout &dl = f.getParent()->getDataLayout();
   for (Instruction &inst : instructions(f)) {
     if (inst.hasPoisonGeneratingAnnotations() &&
-        !(isa<GetElementPtrInst>(inst) && ir::recurrentGlobal(&inst, dl)) &&
+        !(isa<GetElementPtrInst>(inst) && ir::recurrentAddress(&inst, dl)) &&
+        !(isa<MemIntrinsic>(inst) && recurrentArrayCall(cast<CallInst>(inst), false)) &&
         !(checkedArithmetic && canCheckOverflow(inst)))
       return false;
     auto ends = [](Instruction *i) {
@@ -3907,7 +4126,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       continue;
     for (Value *v : inst.operands())
       if (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
-          !ir::recurrentGlobal(v, dl))
+          !ir::recurrentAddress(v, dl))
         return false;
     if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
         !isa<AllocaInst, GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
@@ -3915,6 +4134,11 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     switch (inst.getOpcode()) {
     case Instruction::Alloca: {
       auto &a = cast<AllocaInst>(inst);
+      if (a.getAllocatedType()->isArrayTy()) {
+        if (!recurrentArray(a, dt, false))
+          return false;
+        break;
+      }
       auto *count = dyn_cast<ConstantInt>(a.getArraySize());
       if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
           !a.getAllocatedType()->isIntegerTy())
@@ -3946,7 +4170,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     case Instruction::Load:
       if (!cast<LoadInst>(inst).isSimple() ||
           (!isa<AllocaInst>(cast<LoadInst>(inst).getPointerOperand()) &&
-           !ir::recurrentGlobal(cast<LoadInst>(inst).getPointerOperand(), dl,
+           !ir::recurrentAddress(cast<LoadInst>(inst).getPointerOperand(), dl,
                                 dl.getTypeStoreSize(inst.getType()),
                                 cast<LoadInst>(inst).getAlign().value())))
         return false;
@@ -3954,7 +4178,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     case Instruction::Store:
       if (!cast<StoreInst>(inst).isSimple() ||
           (!isa<AllocaInst>(cast<StoreInst>(inst).getPointerOperand()) &&
-           !ir::recurrentGlobal(
+           !ir::recurrentAddress(
                cast<StoreInst>(inst).getPointerOperand(), dl,
                dl.getTypeStoreSize(
                    cast<StoreInst>(inst).getValueOperand()->getType()),
@@ -3962,7 +4186,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
         return false;
       break;
     case Instruction::GetElementPtr:
-      if (!ir::recurrentGlobal(&inst, dl))
+      if (!ir::recurrentAddress(&inst, dl))
         return false;
       break;
     case Instruction::ICmp:
@@ -4001,7 +4225,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       break;
     case Instruction::Call: {
       auto &c = cast<CallInst>(inst);
-      if (ir::recurrentOverflow(&c))
+      if (ir::recurrentOverflow(&c) || recurrentArrayCall(c, false))
         break;
       Function *callee = calledFunction(c);
       if (!callee || c.hasOperandBundles())
