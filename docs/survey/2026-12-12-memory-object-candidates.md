@@ -9,8 +9,8 @@ can observe. A field value at a read does not by itself justify an
 invariant at an earlier loop header.
 
 The [generator survey](2026-12-07-invariant-generators.md) predates
-[checked written prefixes](2026-12-12-written-prefixes.md). On this
-checkout, `analysis::Candidate::prefixStore` already carries a store from
+[checked written prefixes](2026-12-12-written-prefixes.md). On main,
+`analysis::Candidate::prefixStore` already carries a store from
 the retry in `reachableCandidates`. The walker checks a proposal against
 the actual memory and the snapshot for that particular entry. This gives
 us an in-tree source and a checker for a subset of the one-object case.
@@ -171,22 +171,21 @@ preserves the claim. Changing just that write to 2 must reach the error.
 The tests exercise bounded execution and protect against a future unsound
 assumption. They do not demonstrate induction over an unbounded list.
 
-I compared main `d7e67cdc8` and checkout `79346ef2b` using LLVM 23,
-`--k-induction --max-k-step 8` and the unreach-call property.
-The five benchmark inputs came from sv-benchmarks `eb5dbd4c217`.
-I reconstructed the pointer walk from the generator survey, with
-reach_error on a failed assertion and free after the read loop.
+With main `d7e67cdc8`, LLVM 23, `--k-induction --max-k-step 8` and the
+unreach-call property (sv-benchmarks `eb5dbd4c217`; the pointer walk is
+rebuilt from the generator survey, with reach_error on a failed assertion
+and free after the read loop):
 
-| Input | Width | Main | Checkout |
-| --- | --- | --- | --- |
-| const, eq1, conflict_branch4 | 32 | SUCCESSFUL | SUCCESSFUL |
-| simple-2, s1if | 32 | UNKNOWN | UNKNOWN |
-| heap_ptr_walk | 32, 64 | UNKNOWN | UNKNOWN |
-| kinduction_site_field | 32, 64 | SUCCESSFUL | SUCCESSFUL |
-| kinduction_site_field_false | 32, 64 | FAILED | FAILED |
+| Input | Width | Verdict |
+| --- | --- | --- |
+| const, eq1, conflict_branch4 | 32 | SUCCESSFUL |
+| simple-2, s1if | 32 | UNKNOWN |
+| heap_ptr_walk | 32, 64 | UNKNOWN |
+| kinduction_site_field | 32, 64 | SUCCESSFUL |
+| kinduction_site_field_false | 32, 64 | FAILED |
 
-The checkout reports that the heap audit needs one entry loop for
+Vereda reports that the heap audit needs one entry loop for
 simple-2. Removing that gate alone would still leave the historical-link
 problem. The bounded safe twin completes at bound 4. No answer changed.
 
-Follow-up issues: Extend checked prefixes to pointer walks and reader transfer, prototype an Eva site exporter, and prove historical heap coverage and link closure before enabling site candidates.
+Follow-up issues: #1732 (checked prefixes for pointer walks and reader transfer), #1733 (an allocation-site exporter), #1734 (historical heap coverage and link closure before site candidates).
