@@ -6,6 +6,7 @@
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 unsigned char a[8], b[8];
+unsigned char *slot = b;
 void update(unsigned char *base, unsigned n) {
   unsigned char *p = (unsigned char *)((unsigned long)base + 2 + (n & 1U));
   if (*p < 3) ++*p;
@@ -16,7 +17,7 @@ void forward(unsigned n) {
     p = a;
     n = __VERIFIER_nondet_uint();
   } else {
-    p = b;
+    p = slot;
     n = __VERIFIER_nondet_uint();
   }
   update(p, n);
