@@ -769,7 +769,8 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
   }
 }
 
-// Only propose a single pointwise store indexed by the sole header phi.
+// Propose one indexed store or a reduction over an indexed load.
+// In both cases the index comes from the sole header phi.
 // A conditional store is a proposal too. Preservation has to rule out holes.
 static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
