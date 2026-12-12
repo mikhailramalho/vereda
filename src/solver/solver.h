@@ -35,7 +35,7 @@ struct Verdict {
   std::vector<Status> status;           // per check, by index
 };
 
-// Incremental mode: asks one solver about each check under its own assumption,
+// Incremental mode: asks one solver about individual or disjoined checks,
 // assertions before unwinding assertions. Calls violated on each satisfiable
 // one while its model is available, and stops there unless all is set.
 // In incremental BMC, split eligible safety queries and skip the solver call

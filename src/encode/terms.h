@@ -394,6 +394,9 @@ public:
   // Two sufficient clauses whose disjunction is cond == holds. Only small
   // Boolean connectives are split; forced single-arm choices stay opaque.
   bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
+  // Whether every guard starts with the same literal or its negation,
+  // with both polarities present, including through path joins.
+  bool oppositeBranches(llvm::ArrayRef<Ref> guards) const;
   // For a failed test after a multi-way join, return its common condition
   // and the incoming paths. An empty result keeps the original query.
   Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;

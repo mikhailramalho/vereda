@@ -143,8 +143,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       v.status[idx] = Status::Fails;
       v.kind = Verdict::Violated;
       v.check = &checks[idx];
-      // Clear any constant-false checks after idx in this phase so !all
-      // reports the exact same checked prefix as sequential solving.
+      // As in sequential solving, omit constant-false checks after idx
+      // in this phase. Earlier unchecked groups retain their status.
       for (size_t j = idx + 1; j < checks.size(); ++j)
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
@@ -219,13 +219,22 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       return false;
     };
 
-    // In single-property mode (!all), solve deduplicated groups in order:
+    // If all open safety claims split across opposite branches, ask for
+    // either branch's failure. Otherwise keep single-property walk order:
     // combining unrelated checks into one OR forces Bitwuzla to bit-blast
     // every check's cone of influence at once, which hurts both early failures
     // (e.g. 23_picosat-846_01: 2.5x slower, 1.9x memory) and multi-check UNSAT
     // proofs (e.g. lib_strtok) where bv-cnf-scope=permanent already shares
     // common clauses across sequential queries.
-    if (!all) {
+    auto oppositeBranches = [&] {
+      if (!incrementalBMC || unwinding || groups.size() < 2)
+        return false;
+      SmallVector<encode::Term, 16> guards;
+      for (const Group &g : groups)
+        guards.push_back(checks[g.indices.front()].violated);
+      return t.oppositeBranches(guards);
+    };
+    if (!all && !oppositeBranches()) {
       if (checkIndividuallyPhase(groups))
         return v;
       continue;
@@ -254,6 +263,11 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
         std::vector<Group> next;
         for (Group &g : groups) {
           if (auto b = s.getBool(g.expr); b && b.value()) {
+            if (!all) {
+              // Earlier groups false in this model remain unchecked.
+              reportFirst(g.indices.front());
+              return v;
+            }
             failed.insert(failed.end(), g.indices.begin(), g.indices.end());
           } else {
             next.push_back(std::move(g));
@@ -452,7 +466,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
           const Group *first = firstViolated(phase);
           if (first == phase.end())
             return unknown(pending[0], "the solver's model violates no check");
-          // Report the lowest failing check, as decide() does. Groups are
+          // Search for the lowest failing check. Groups are
           // in index order, so binary search over [lo, hi) for an earlier
           // failing group: each slice's disjunction implies the one asserted,
           // and popping after each step keeps the solver at push depth 1.
