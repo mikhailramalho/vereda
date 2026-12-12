@@ -633,7 +633,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       state.terms.publishLayout();
       state.terms.abstractDivisions();
       if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
-        state.terms.abstractProducts();
+        state.terms.abstractProducts(any_of(candidates.list, [](const auto &c) {
+          return c.prefixStore != nullptr;
+        }));
       state.terms.abstractFloatingPoint();
       if (state.resumable())
         info() << "Resuming inductive step at bound " << k << "\n";
@@ -1918,11 +1920,13 @@ static int run(int argc, char **argv) {
         }
       }
     } while (retiredMore);
-    // No step checks a candidate at a retired loop's header, so only those
-    // the base case proved at its every visit may stay there to be assumed:
-    // not others from before its retirement, nor ones a step or the extra
-    // recurrences propose later.
+    // No step checks scalar candidates at a retired loop's header. Keep
+    // only those the base case proved at every visit.
     auto atRetired = [&](const auto &c) {
+      // A prefix is checked again inside each preceding-loop transition,
+      // including when a base summary skipped the writer's header visits.
+      if (c.prefixStore)
+        return false;
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         if (retired[j] && c.header == stepHeaders[j]) {
           auto original = llvm::find_if(candidates.list, [&](const auto &base) {
