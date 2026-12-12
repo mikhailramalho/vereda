@@ -2331,13 +2331,21 @@ private:
             !isa<ConstantPointerNull>(cmp->getOperand(1)))
           return nullptr;
       } else if (auto *c = dyn_cast<CallInst>(&i)) {
-        auto *fn = c->getCalledFunction();
+        auto *fn = ir::calledFunction(*c);
         heap.refusal = fn && !fn->isDeclaration() ? "call to a defined function" :
                                                        "unsupported heap call";
         if (!fn || !fn->isDeclaration() || c->hasOperandBundles())
           return nullptr;
         StringRef n = fn->getName();
         heap.refusal = n; // The module owns this name until the audit is done.
+        // Clang can call an old-style declaration T (...) as T (). The
+        // walker supplies a fresh integer by name for either call type.
+        if (n.starts_with("__VERIFIER_nondet_") && n != "__VERIFIER_nondet_memory" &&
+            c->arg_empty() && fn->arg_empty() && c->getType()->isIntegerTy() &&
+            c->getType() == fn->getReturnType())
+          continue;
+        if (!c->getCalledFunction())
+          return nullptr;
         if (n == "realloc") {
           heap.refusal = "heap reallocation";
           return nullptr;
@@ -2368,11 +2376,9 @@ private:
           if (!c->getType()->isVoidTy() || c->arg_size() != 1 || !base(c->getArgOperand(0)))
             return nullptr;
         } else {
-          bool scalarInput = n.starts_with("__VERIFIER_nondet_") && c->arg_empty() &&
-                             c->getType()->isIntegerTy() && n != "__VERIFIER_nondet_memory";
           bool intrinsic = fn->isIntrinsic() && (c->doesNotAccessMemory() ||
                                                  fn->getIntrinsicID() == Intrinsic::ubsantrap);
-          if (!(n == "reach_error" || n == "abort" || scalarInput || intrinsic) ||
+          if (!(n == "reach_error" || n == "abort" || intrinsic) ||
               containsPointer(i.getType()) || llvm::any_of(c->args(), [](Value *v) {
                 return containsPointer(v->getType());
               }))
