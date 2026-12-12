@@ -322,4 +322,117 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
   }
   return std::pair{ir::location(point, f.getName()), expression};
 }
+
+namespace {
+// Solve an unconditional equality for x in Z/(2^width). Only odd
+// coefficients are units. A checked range, implication or remainder
+// constraint can consume this substitution but cannot supply it.
+using Sum = decltype(Candidate::terms);
+std::optional<Sum> solveFor(const Candidate &eq, const Value *x) {
+  if (eq.modulus || eq.ifSignedLE || eq.positiveProduct || eq.prefixStore ||
+      eq.allowed.size() != 1 || !eq.allowed.front().isSingleElement())
+    return std::nullopt;
+  APInt rhs = eq.allowed.front().getLower();
+  APInt coefficient(rhs.getBitWidth(), 0);
+  Sum result;
+  for (const auto &[v, a] : eq.terms) {
+    if (isa<GlobalVariable>(v))
+      return std::nullopt;
+    if (v == x)
+      coefficient += a;
+    else
+      result.emplace_back(v, -a);
+  }
+  if (!coefficient[0])
+    return std::nullopt;
+  if (!rhs.isZero())
+    result.emplace_back(ConstantInt::get(x->getContext(), rhs), APInt(rhs.getBitWidth(), 1));
+  APInt inverse = coefficient.multiplicativeInverse();
+  for (auto &term : result)
+    term.second *= inverse;
+  return result;
+}
+
+bool substitute(Sum &terms, const Value *x, const Sum &replacement) {
+  APInt scale(x->getType()->getIntegerBitWidth(), 0);
+  llvm::erase_if(terms, [&](const auto &term) {
+    if (term.first != x)
+      return false;
+    scale += term.second;
+    return true;
+  });
+  if (scale.isZero())
+    return false;
+  for (const auto &[v, a] : replacement) {
+    auto existing = llvm::find_if(terms, [v](const auto &term) { return term.first == v; });
+    if (existing == terms.end())
+      terms.emplace_back(v, scale * a);
+    else
+      existing->second += scale * a;
+  }
+  llvm::erase_if(terms, [](const auto &term) { return term.second.isZero(); });
+  return true;
+}
+} // namespace
+
+std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
+  std::vector<Candidate> result;
+  for (const Candidate *link : checked) {
+    for (const auto &[v, coefficient] : link->terms) {
+      // A single incoming LCSSA copy identifies the precise earlier
+      // header visit. The later equality recovers that snapshot in terms
+      // of current counters, even when its old C name has been overwritten.
+      auto *copy = dyn_cast<PHINode>(v);
+      if (!copy || copy->getNumIncomingValues() != 1 ||
+          copy->getParent() == link->header)
+        continue;
+      auto *old = dyn_cast<PHINode>(copy->getIncomingValue(0));
+      if (!old || old->getParent() != copy->getIncomingBlock(0))
+        continue;
+      auto snapshot = solveFor(*link, copy);
+      if (!snapshot)
+        continue;
+      DominatorTree dt(*const_cast<Function *>(link->header->getParent()));
+      LoopInfo loops(dt);
+      auto *prior = loops.getLoopFor(old->getParent());
+      if (!prior || prior->getHeader() != old->getParent() ||
+          prior->contains(copy->getParent()) || prior->contains(link->header) ||
+          !dt.dominates(copy->getParent(), link->header))
+        continue;
+
+      for (const Candidate *fact : checked) {
+        if (fact->header != old->getParent() || fact->positiveProduct || fact->prefixStore ||
+            fact->allowed.front().getBitWidth() != coefficient.getBitWidth() ||
+            llvm::any_of(fact->terms, [](const auto &t) { return isa<GlobalVariable>(t.first); }))
+          continue;
+        auto carry = [&](Sum terms) {
+          if (!substitute(terms, old, *snapshot) || terms.empty())
+            return;
+          Candidate derived{link->header, std::move(terms), fact->allowed,
+                            fact->modulus, fact->ifSignedLE};
+          if (!llvm::is_contained(result, derived))
+            result.push_back(std::move(derived));
+        };
+        carry(fact->terms);
+        // A second counter may have no live debug name at the later
+        // header. Eliminate it using a checked equality at the first one.
+        for (const auto &[other, a] : fact->terms) {
+          auto *phi = dyn_cast<PHINode>(other);
+          if (!phi || phi == old || phi->getParent() != fact->header)
+            continue;
+          for (const Candidate *eq : checked) {
+            if (eq == fact || eq->header != fact->header)
+              continue;
+            if (auto replacement = solveFor(*eq, phi)) {
+              Sum terms = fact->terms;
+              substitute(terms, phi, *replacement);
+              carry(std::move(terms));
+            }
+          }
+        }
+      }
+    }
+  }
+  return result;
+}
 } // namespace vereda::analysis
