@@ -49,7 +49,7 @@ loop and a guarded load inside an outer loop. The zero-step twin still
 reports FALSE_TERMINATION at both widths. A wrapped step and a reload
 after a store of zero stay UNKNOWN. ASan+UBSan runs agreed with these
 behaviors, with native 64-bit execution and emulated 32-bit execution
-because the sandbox rejected native i386.
+because native i386 execution was not available.
 
 The five named examples already passed on main. Bangalore-2, Stockholm-1,
 AliasDarteFeautrierGonnord-SAS2010-speedpldi4 and both available variants
@@ -60,4 +60,4 @@ values. The existing prefix proof remains useful for such relations. A
 guarded scalar load also does not establish a persistent memory invariant.
 The target loop body still has to pass the total integer audit.
 
-Follow-up issues: infer relational invariants across re-entry and prove memory invariants across stores and reloads.
+Follow-up issues: #1714 (relational invariants across re-entry), #1715 (invariants over memory across stores and reloads), #1716 (caching the analysis).
