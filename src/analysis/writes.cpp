@@ -372,6 +372,9 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "__vereda_library_held" ||
          // The walker turns this trap into a check, with no memory write.
          name == "llvm.ubsantrap" ||
+         // The failing branch carries the nonnull test. The walker reports
+         // it without reading the diagnostic descriptor or changing memory.
+         name == "__ubsan_handle_nonnull_arg" ||
          name == "__ubsan_handle_divrem_overflow_abort" ||
          name == "__ubsan_handle_invalid_builtin_abort" ||
          name == "__ubsan_handle_float_cast_overflow_abort" || name.starts_with("llvm.lifetime") ||
@@ -397,17 +400,43 @@ bool copiedInitialisation(const Value *root) {
 
 // A scalar type alone does not exclude provenance: an integer load or a
 // ptrtoint followed by arithmetic can carry an object ID into memory. Only
-// expressions built from literal scalars and SSA operations on them supply
-// a structural proof that stores cannot add edges to the external closure.
-bool storedProvenance(const Value *root) {
+// expressions built from literal/fresh scalars and SSA operations on them
+// supply a structural proof that stores cannot add edges to the external
+// closure. Callee formals require every actual in the complete loop call
+// graph; the loop owner's formals have no such proof.
+using Callers = DenseMap<const Function *, SmallVector<const CallBase *, 4>>;
+bool storedProvenance(const Value *root, const Function *owner, const Callers &callers) {
   SmallVector<const Value *, 8> work{root};
   SmallPtrSet<const Value *, 16> seen;
   while (!work.empty()) {
     const Value *v = work.pop_back_val();
     if (!seen.insert(v).second || isa<BasicBlock, ConstantInt, ConstantFP>(v))
       continue;
-    if (v->getType()->isPointerTy() || isa<LoadInst, Argument, CallBase>(v))
+    if (v->getType()->isPointerTy() || isa<LoadInst>(v))
       return true;
+    if (auto *a = dyn_cast<Argument>(v)) {
+      auto found = callers.find(a->getParent());
+      if (a->getParent() == owner || found == callers.end())
+        return true;
+      for (const CallBase *call : found->second) {
+        const Value *actual = ir::calledArgument(*call, *a);
+        if (!actual)
+          return true;
+        work.push_back(actual);
+      }
+      continue;
+    }
+    if (auto *c = dyn_cast<CallBase>(v)) {
+      const Function *f = ir::calledFunction(*c);
+      // The walker gives these builtins a fresh value of the call's type.
+      // Integer and floating results have no pointer provenance. Ordinary
+      // calls, defined functions and pointer-valued nondeterminism still
+      // require a separate proof.
+      if (!f || !f->isDeclaration() || !f->getName().starts_with("__VERIFIER_nondet_") ||
+          !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
+        return true;
+      continue;
+    }
     if (auto *i = dyn_cast<Instruction>(v)) {
       for (const Value *op : i->operands())
         work.push_back(op);
@@ -452,7 +481,6 @@ struct Writes {
       result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
                            s->getValueOperand()->getType()->isFloatingPointTy();
       result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
-      result.mayStoreProvenance |= storedProvenance(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
     }
     else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
@@ -665,8 +693,9 @@ struct Writes {
       size_t next = 0;
       Roots roots;
     };
-    SmallPtrSet<const Value *, 16> checkedActuals;
     auto checkActual = [&](const Value *actual) {
+      bool phi = false;
+      SmallPtrSet<const Value *, 16> checkedActuals;
       SmallVector<const Value *, 8> work{actual};
       while (!work.empty()) {
         const Value *v = work.pop_back_val();
@@ -675,9 +704,13 @@ struct Writes {
         if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())
           throw Unsupported("a loop transition mapping a non-default address space");
         if (auto *i = dyn_cast<Instruction>(v);
-            i && i->getFunction() != owner && isa<LoadInst, CallBase, PHINode, FreezeInst>(i))
+            i && i->getFunction() != owner && isa<CallBase, FreezeInst>(i))
           throw Unsupported("a loop transition mapping a foreign instruction root");
-        if (auto *g = dyn_cast<GEPOperator>(v))
+        if (auto *p = dyn_cast<PHINode>(v)) {
+          phi |= p->getFunction() != owner;
+          for (const Value *incoming : p->incoming_values())
+            work.push_back(incoming);
+        } else if (auto *g = dyn_cast<GEPOperator>(v))
           work.push_back(g->getPointerOperand());
         else if (auto *s = dyn_cast<SelectInst>(v)) {
           work.push_back(s->getTrueValue());
@@ -687,6 +720,7 @@ struct Writes {
                          c->getOpcode() == Instruction::AddrSpaceCast))
           work.push_back(c->getOperand(0));
       }
+      return phi;
     };
     auto frame = [&](const Argument *a) {
       Frame f{a};
@@ -700,7 +734,12 @@ struct Writes {
         const Value *actual = ir::calledArgument(*call, *a);
         if (!actual)
           throw Unsupported("a loop transition with incompatible callee arguments");
-        checkActual(actual);
+        if (checkActual(actual)) {
+          // Do not let underlying-object stripping hide a cyclic or
+          // unexplained incoming address. Resolve the entire expression.
+          foreignRoots.insert(actual);
+          continue;
+        }
         SmallVector<const Value *, 4> roots;
         getUnderlyingObjects(actual, roots);
         if (roots.empty())
@@ -733,7 +772,8 @@ struct Writes {
             f.roots.insert(found->second.begin(), found->second.end());
           } else {
             if (auto *op = dyn_cast<Operator>(v);
-                op && op->getOpcode() == Instruction::IntToPtr) {
+                op && (op->getOpcode() == Instruction::IntToPtr ||
+                       (isa<LoadInst>(v) && cast<Instruction>(v)->getFunction() != owner))) {
               foreignRoots.insert(v);
             } else {
               if (auto *i = dyn_cast<Instruction>(v);
@@ -759,9 +799,10 @@ struct Writes {
     }
   }
 
-  // Integer arithmetic has lost LLVM pointer provenance. Recover it only
-  // from fixed storage, through every call site, proving every intermediate
-  // address remains in that storage (one-past is allowed as an address).
+  // Resolve foreign addresses through every call site and every phi arm.
+  // Integer arithmetic requires fixed storage with every intermediate in
+  // range (including one-past). Loads instead describe fixed source slots;
+  // the walker proves their complete target set and stability.
   void mapForeignRoots() {
     struct Address {
       const Value *object;
@@ -772,6 +813,7 @@ struct Writes {
     unsigned bits = dl.getPointerSizeInBits();
     SmallPtrSet<const Value *, 16> active;
     DenseMap<const Value *, Addresses> memo;
+    DenseMap<const LoadInst *, SmallVector<LoopWrites::PointerSlot, 4>> slots;
     const Value *unresolved = nullptr;
     auto refuse = [&]() -> void {
       std::string detail;
@@ -830,6 +872,36 @@ struct Writes {
           a.low += delta;
           a.high += delta;
         }
+      } else if (auto *load = dyn_cast<LoadInst>(v)) {
+        if (!load->isSimple() || !load->getType()->isPointerTy() ||
+            load->getPointerAddressSpace())
+          refuse();
+        // A saved SSA load may predate a change to its source slot. Only
+        // loads executed by this iteration can use a header-slot snapshot;
+        // earlier loads require their original binding, not another read.
+        if (load->getFunction() == l.getHeader()->getParent() && !l.contains(load))
+          refuse();
+        auto locations = resolve(load->getPointerOperand());
+        SmallVector<LoopWrites::PointerSlot, 4> mapped;
+        for (const Address &a : locations) {
+          // Only fixed storage exists in the header frame. A loaded slot
+          // address would need a separate transitive link-stability proof.
+          auto *local = dyn_cast<AllocaInst>(a.object);
+          if ((!isa<GlobalVariable>(a.object) &&
+               !(local && local->getFunction() == l.getHeader()->getParent())) ||
+              a.low != a.high || bits / 8 > a.size - a.high)
+            refuse();
+          mapped.push_back({a.object, a.low, load});
+        }
+        slots.try_emplace(load, std::move(mapped));
+        // Zero size is a marker for a runtime target, not a byte bound.
+        // Only its complete object closure is established by the walker.
+        out.push_back({load, 0, 0, 0});
+      } else if (auto *phi = dyn_cast<PHINode>(v)) {
+        for (const Value *incoming : phi->incoming_values())
+          out.append(resolve(incoming));
+        if (out.empty())
+          refuse();
       } else if (auto *s = dyn_cast<SelectInst>(v)) {
         out = resolve(s->getTrueValue());
         out.append(resolve(s->getFalseValue()));
@@ -844,6 +916,13 @@ struct Writes {
               pointer->getPointerAddressSpace())
             refuse();
           out = resolve(op->getOperand(0));
+          // A loaded pointer's object closure does not establish that its
+          // offset is in range. An integer conversion could reassign an
+          // out-of-range numeric address to a different object, even at +0.
+          if (code == Instruction::PtrToInt && llvm::any_of(out, [](const Address &a) {
+                return isa<LoadInst>(a.object);
+              }))
+            refuse();
         } else if (code == Instruction::Add || code == Instruction::Sub) {
           if (!v->getType()->isIntegerTy(bits) || bits > 64)
             refuse();
@@ -893,6 +972,10 @@ struct Writes {
     for (const Value *v : foreignRoots) {
       unresolved = v;
       for (const Address &a : resolve(v)) {
+        if (auto *load = dyn_cast<LoadInst>(a.object)) {
+          result.pointerSlots.append(slots.find(load)->second);
+          continue;
+        }
         auto *local = dyn_cast<AllocaInst>(a.object);
         if (!local || local->getFunction() == l.getHeader()->getParent())
           result.objects.insert(a.object);
@@ -938,6 +1021,14 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
+  // Do this only after discovering all callees and call sites. In particular,
+  // a scalar first actual cannot hide a pointer-derived second actual.
+  Callers callers;
+  for (const CallBase *c : w.callSites)
+    callers[ir::calledFunction(*c)].push_back(c);
+  for (const StoreInst *s : w.result.stores)
+    w.result.mayStoreProvenance |=
+        storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
   if (w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
       w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())

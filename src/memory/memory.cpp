@@ -112,7 +112,7 @@ Term Memory::base(Term obj) {
 
   // Ask for completeness explicitly. candidates()'s ordinary exposed-only
   // fallback is not a proof that a symbolic ID cannot name a private row.
-  // Unexplained arrays and traversal-budget exhaustion must retain all rows.
+  // An unexplained read must retain all rows.
   bool unknown = false;
   auto ids = candidates(obj, true, &unknown);
   for (uint64_t id : ids)
@@ -820,7 +820,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // then subtract once, rather than selecting one subtraction per object.
     Term r = ptr(obj, t.sub(a, selectedBase));
     if (Term o = object(r); !t.constant(o)) {
-      fromInteger[o.id()] = o;
+      if (fromInteger.try_emplace(o.id(), o).second)
+        arrayCandidates[false].clear();
       // Heap and non-heap layouts are disjoint. For heap targets, this
       // smaller selector therefore gives the same object, retaining heap
       // order so allocations reusing an address still select the latest.
@@ -2183,7 +2184,7 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
                             return old == intProv ? old : t.ite(at(j).first, intProv, old);
                           },
                           below.prov, misses);
-    provBelow[after.prov.id()] = {after.prov, {{below.prov, std::nullopt, byOffset}}}; // the pointers it may hold
+    provenanceEdges(after.prov) = {after.prov, {{below.prov, std::nullopt, byOffset}}}; // the pointers it may hold
   }
   updateArrays(st, o, after);
 }
@@ -2329,18 +2330,48 @@ void Memory::prepare(State &st, Term p) {
   }
 }
 
-std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
-  std::vector<uint64_t> r;
-  std::vector<Term> work{p};
+Memory::ProvEntry &Memory::provenanceEdges(Term array) {
+  // A new explanation for a previously queried leaf can change every
+  // summary above it. Fresh, unseen lambdas leave those summaries valid.
+  if (candidateLeaves.contains(array.id())) {
+    candidateLeaves.clear();
+    for (auto &memo : arrayCandidates)
+      memo.clear();
+  }
+  return provBelow[array.id()];
+}
+
+void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, CandidateSet &result) {
+  llvm::SmallVector<Term, 8> work;
   llvm::SmallVector<Term, 8> arrayWork;
   llvm::SmallPtrSet<const void *, 16> seen;
-  bool fromMemory = false;
+  if (arrayRoot)
+    arrayWork.push_back(root);
+  else
+    work.push_back(root);
   while (!work.empty() || !arrayWork.empty()) {
     Term e, c, x, y;
     if (!arrayWork.empty()) {
       e = arrayWork.pop_back_val();
       if (!seen.insert(e.id()).second)
         continue;
+      auto &memo = arrayCandidates[integers];
+      auto cached = memo.find(e.id());
+      if (cached == memo.end() && !arrayRoot) {
+        // Compute this read's summary independently of the rest of the
+        // pointer choice. Publish only a complete traversal, even if the
+        // provenance edges revisit an array already on its worklist.
+        CandidateSet below;
+        collectCandidates(e, integers, true, below);
+        llvm::sort(below.ids);
+        below.ids.erase(std::unique(below.ids.begin(), below.ids.end()), below.ids.end());
+        cached = memo.try_emplace(e.id(), std::move(below)).first;
+      }
+      if (cached != memo.end()) {
+        result.ids.append(cached->second.ids);
+        result.fromMemory |= cached->second.fromMemory;
+        continue;
+      }
       // Follow the possible values of a provenance read, independent of
       // its index. Explained lambdas can name private objects, so neither
       // a lambda leaf nor a long explained DAG may use the exposed-only
@@ -2353,14 +2384,18 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
       } else if (t.choice(e, c, x, y)) {
         arrayWork.push_back(x);
         arrayWork.push_back(y);
-      } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
+      } else {
+        candidateLeaves.insert(e.id());
+        auto it = provBelow.find(e.id());
+        if (it == provBelow.end()) {
+          result.fromMemory = true;
+          continue;
+        }
         // The summaries include every pointer the lambda may contain.
         // Ignoring copy-source/destination filters is conservative for a
         // query independent of the selected index.
         for (const ProvEdge &edge : it->second.second)
           arrayWork.push_back(edge.array);
-      } else {
-        fromMemory = true;
       }
       continue;
     }
@@ -2379,7 +2414,7 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
     if (!integers && fromInteger.count(e.id()))
       continue;
     if (const APInt *id = t.constant(e)) {
-      r.push_back(id->getZExtValue());
+      result.ids.push_back(id->getZExtValue());
     } else if (t.projectedChoice(e, c, x, y)) {
       // Object IDs may be extracts of nested pointer choices. They still
       // name private objects; do not fall back to exposed objects only.
@@ -2390,18 +2425,22 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
     } else if (t.selected(e, x, y)) {
       arrayWork.push_back(x);
     } else {
-      fromMemory = true;
+      result.fromMemory = true;
     }
   }
+}
+
+std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
+  CandidateSet result;
+  collectCandidates(p, integers, false, result);
   if (read)
-    *read = fromMemory;
-  else if (fromMemory) // where only pointers to exposed objects are stored
+    *read = result.fromMemory;
+  else if (result.fromMemory) // where only pointers to exposed objects are stored
     for (uint64_t id = 0; id < objects.size(); ++id)
       if (id == 0 || objects[id].exposed)
-        r.push_back(id);
-  llvm::sort(r);
-  r.erase(std::unique(r.begin(), r.end()), r.end());
-  return r;
+        result.ids.push_back(id);
+  llvm::sort(result.ids);
+  return {result.ids.begin(), std::unique(result.ids.begin(), result.ids.end())};
 }
 
 int Memory::side(const Term &c, bool writing) {
@@ -3423,7 +3462,7 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
                                                                    : t.ite(in, intProv, old);
                           },
                           below.prov, misses);
-    provBelow[after.prov.id()] = {after.prov, {{below.prov, std::nullopt, byOffset}}};
+    provenanceEdges(after.prov) = {after.prov, {{below.prov, std::nullopt, byOffset}}};
   }
   updateArrays(st, o, after);
   return true;
@@ -3801,7 +3840,7 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
     // Each possible edge is unconditional in the conservative graph. A
     // fresh selector here would be unrelated to the bytes' selectors and
     // could incorrectly suppress a subsequent body call's writes.
-    auto &below = provBelow[cell.prov.id()];
+    auto &below = provenanceEdges(cell.prov);
     below.first = cell.prov;
     for (Term p : ps)
       below.second.push_back({t.constArray(index, object(p)), std::nullopt,
@@ -3895,7 +3934,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
                                     t.ite(where, t.bv(x, ObjBits),
                                           t.bv(IntProvenance, ObjBits))),
                        std::nullopt, false});
-    provBelow[array.id()] = {array, std::move(edges)};
+    provenanceEdges(array) = {array, std::move(edges)};
     return array;
   };
   Term prov = independentProvenance ? Term{} : provenance();
@@ -4004,7 +4043,7 @@ void Memory::havocObject(State &st, uint64_t o, Term prov) {
                      "header_object_provenance#" + id, [this, prov, o](Term j) {
                        return t.select(prov, ptr(t.bv(o, ObjBits), j));
                      });
-    provBelow[bytes.id()] = {bytes, {{prov, std::nullopt, false}}};
+    provenanceEdges(bytes) = {bytes, {{prov, std::nullopt, false}}};
   }
   st.separate.set({o, 0}, {t.symbol("havoc#" + id, s.mkArraySort(index, s.mkBVSort(8 << shift))),
                            bytes});
@@ -4433,7 +4472,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
         wholeDst ? Term() : below.prov, misses);
     if (!wholeDst)
       provEdges.push_back({below.prov, std::nullopt, byOffset});
-    provBelow[newProv.id()] = {newProv, std::move(provEdges)};
+    provenanceEdges(newProv) = {newProv, std::move(provEdges)};
   }
 
   st.separate.set({dstObj, 0}, {newData, newProv});
@@ -4644,7 +4683,7 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
               edges.push_back({e.array, e.fromObject, e.byOffset, to});
       }
       edges.push_back({below.prov, std::nullopt, byOffset});
-      provBelow[after.prov.id()] = {after.prov, std::move(edges)};
+      provenanceEdges(after.prov) = {after.prov, std::move(edges)};
     }
     return after;
   };

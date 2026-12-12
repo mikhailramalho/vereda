@@ -524,13 +524,29 @@ camada::SMTExprRef Terms::build(const Node &n) {
     }
     auto result = s.mkApply(function, {a, b});
     divisions.push_back({n.op, a, b, result});
-    if (n.op == Op::UDiv)
+    if (n.op == Op::UDiv || n.op == Op::SDiv)
       if (const APInt *divisor = constant(n.b); divisor && !divisor->isZero()) {
-        // The quotient bound prevents its product with the divisor wrapping.
-        // A true unsigned quotient's product never exceeds its dividend.
-        auto maximum = solverTerm(bv(APInt::getMaxValue(n.a.width()).udiv(*divisor)));
-        addConstraint(fromSolver(s.mkBVUle(result, maximum)));
-        addConstraint(fromSolver(s.mkBVUle(s.mkBVMul(result, b), a)));
+        auto dividend = a, quotient = result;
+        APInt magnitude = *divisor;
+        if (n.op == Op::SDiv) {
+          // Truncation toward zero divides the unsigned magnitudes. Apply
+          // the expected sign to the proposed quotient to recover its magnitude.
+          // Modular negation also represents |INT_MIN| as an unsigned value.
+          auto zero = solverTerm(bv(0, n.a.width()));
+          auto negative = s.mkBVSlt(a, zero);
+          magnitude = divisor->abs();
+          dividend = s.mkIte(negative, s.mkBVNeg(a), a);
+          auto negate = divisor->isNegative() ? s.mkNot(negative) : negative;
+          quotient = s.mkIte(negate, s.mkBVNeg(result), result);
+        }
+        auto d = solverTerm(bv(magnitude));
+        auto maximum = solverTerm(bv(APInt::getMaxValue(n.a.width()).udiv(magnitude)));
+        auto product = s.mkBVMul(quotient, d);
+        // Neither the product nor the subtraction can wrap under these
+        // bounds. The residual is the unique remainder in [0, d).
+        addConstraint(fromSolver(s.mkBVUle(quotient, maximum)));
+        addConstraint(fromSolver(s.mkBVUle(product, dividend)));
+        addConstraint(fromSolver(s.mkBVUlt(s.mkBVSub(dividend, product), d)));
       }
     return result;
   }

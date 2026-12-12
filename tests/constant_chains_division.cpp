@@ -49,26 +49,38 @@ static void quotientAbstraction() {
         assert(!t.hasAbstractDivisions()); // identity or shift, unchanged
         continue;
       }
-      assert(t.constraintsEpoch() == 2);
+      auto exact = s.mkBVUDiv(t.solverTerm(a), value(divisor));
+      assert(s.checkSatAssuming({s.mkNot(s.mkEqual(q, exact))}) == camada::CheckResult::UNSAT);
       assert(fixed(0, 1) == camada::CheckResult::UNSAT);
       unsigned cap = ((1u << w) - 1) / divisor;
       unsigned wrapped = ((cap + 1) * divisor) & ((1u << w) - 1);
       assert(fixed(wrapped, cap + 1) == camada::CheckResult::UNSAT);
-      // Smaller quotients remain possible: these are bounds, not an exact
-      // equation leaked out of the caller's temporary refinement scope.
-      assert(fixed(divisor, 0) == camada::CheckResult::SAT);
-      s.push();
-      t.constrainDivisions();
       assert(fixed(divisor, 0) == camada::CheckResult::UNSAT);
-      s.pop();
-      assert(fixed(divisor, 0) == camada::CheckResult::SAT);
       t.renew();
       assert(fixed(0, 1) == camada::CheckResult::UNSAT);
-      assert(fixed(divisor, 0) == camada::CheckResult::SAT);
+      assert(fixed(divisor, 0) == camada::CheckResult::UNSAT);
     }
-  // Signed division, remainders and a symbolic divisor retain their old
-  // abstraction even when a query fixes the divisor to three.
-  for (unsigned op = 0; op != 4; ++op) {
+  // Check the whole signed input and output domain, including the minimum
+  // signed value as dividend or divisor and the SMT minimum / -1 result.
+  for (int d = -8; d <= 7; ++d) {
+    if (!d)
+      continue;
+    auto created = vereda::solver::create(camada::SolverKind::Bitwuzla, true);
+    assert(created);
+    auto &s = **created;
+    Terms t(s);
+    t.abstractDivisions();
+    Term a = t.symbol("signed_dividend", s.mkBVSort(4));
+    Term divisor = t.bv(d, 4);
+    auto q = t.solverTerm(t.sdiv(a, divisor));
+    auto exact = s.mkBVSDiv(t.solverTerm(a), t.solverTerm(divisor));
+    assert(s.checkSatAssuming({s.mkNot(s.mkEqual(q, exact))}) == camada::CheckResult::UNSAT);
+    for (int n = -8; n <= 7; ++n)
+      assert(s.checkSatAssuming({s.mkEqual(t.solverTerm(a), t.solverTerm(t.bv(n, 4)))})
+             == camada::CheckResult::SAT);
+  }
+  // Remainders and symbolic divisors still require exact confirmation.
+  for (unsigned op = 1; op != 4; ++op) {
     auto created = vereda::solver::create(camada::SolverKind::Bitwuzla, true);
     assert(created);
     auto &s = **created;
@@ -76,7 +88,7 @@ static void quotientAbstraction() {
     t.abstractDivisions();
     Term a = t.symbol("dividend", s.mkBVSort(8));
     Term b = op == 3 ? t.symbol("divisor", s.mkBVSort(8)) : t.bv(3, 8);
-    Term result = op == 0 ? t.sdiv(a, b) : op == 1 ? t.urem(a, b) :
+    Term result = op == 1 ? t.urem(a, b) :
                   op == 2 ? t.srem(a, b) : t.udiv(a, b);
     auto q = t.solverTerm(result);
     assert(t.constraintsEpoch() == 0);
