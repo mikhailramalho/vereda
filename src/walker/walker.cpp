@@ -5346,7 +5346,7 @@ private:
                      digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX, true);
         // Whether stringRead checks that the string ends inside its object,
         // or makes the run incomplete where it cannot (unchecked).
-        checked &= !opts.uninitCheck && accessChecked();
+        checked &= accessChecked();
         // Examined at the next %n, so none after the last.
         if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
           wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
@@ -6832,12 +6832,25 @@ private:
   // (Options::incomplete): the run ends UNKNOWN unless a check fails.
   static constexpr uint64_t MaxStringRead = 4096, MaxSymbolicStringRead = 32;
   static constexpr unsigned MaxStringChoices = 64;
+  // Under --ub-uninit-check, the bytes a library call reads at p where
+  // guard holds must be initialised, as a load's are (checkInitRead).
+  // Returns when they are, so that the read stops on a path where not.
+  Term initialisedRead(const Instruction &c, Term guard, Term p, uint64_t bytes,
+                       memory::State &st) {
+    if (!opts.uninitCheck || !counts(false))
+      return t.boolean(true);
+    Term ok = mem.isInitialised(st, p, bytes);
+    if (!t.isTrue(ok))
+      assertion(c, t.land(guard, t.lnot(ok)), "read of uninitialised memory", "", nullptr,
+                checks::Property::UninitialisedRead);
+    return ok;
+  }
   void stringRead(const Instruction &c, Term guard, Term p, memory::State &st,
                   uint64_t limit = UINT64_MAX, bool first = false) {
     unsigned leaves = MaxStringChoices;
-    // This traversal only emits access checks and incompleteness reports;
-    // neither affects a property that does not count memory accesses.
-    if (accessChecked() && !opts.uninitCheck && limit)
+    // This traversal only emits access, initialisation and incompleteness
+    // checks; none affects a property that does not count memory accesses.
+    if (accessChecked() && limit)
       stringRead(c, guard, p, st, limit, first, leaves);
   }
   void stringRead(const Instruction &c, Term guard, Term p, memory::State &st, uint64_t limit,
@@ -6904,6 +6917,8 @@ private:
       if ((bounded = t.isFalse(within) || (n && n->ule(i))))
         break;
       Term at = mem.advance(p, t.bv(i, w)), zero = t.boolean(false);
+      Term initialised = initialisedRead(c, t.land(all, within), at, 1, st);
+      all = t.land(all, t.lor(t.lnot(within), initialised));
       if (!zeros)
         zero = t.eq(enc.assuming(mem.load(st, at, i8)), t.bv(0, 8));
       for (uint64_t k : zeros ? *zeros : SmallVector<uint64_t, 1>())
@@ -6957,13 +6972,14 @@ private:
   // or envp: POSIX makes each an array of pointers to strings ending with
   // a null pointer. Each pointer is read, through the null one, with the
   // checks storeChecks makes but the write's, so it must lie within the
-  // array's object, and each string through stringRead. A null array is
+  // array's object, and initialised (initialisedRead), and each string
+  // through stringRead. A null array is
   // not read: Linux takes it as empty. The walk must be exact, so an array
   // whose object, size or offset is not known (main's argv, whose size
   // follows argc), or with more than MaxStringRead bytes to walk, ends the
   // run UNKNOWN.
   void stringArrayRead(const Instruction &c, Term guard, Value *a, memory::State &st) {
-    if (!accessChecked() || opts.uninitCheck)
+    if (!accessChecked())
       return;
     Type *ptrTy = a->getType();
     uint64_t w = mem.layout().getTypeStoreSize(ptrTy).getFixedValue();
@@ -6993,6 +7009,7 @@ private:
         return;
       if (i * w >= MaxStringRead)
         throw Unsupported("an exec array of strings too long to read");
+      guard = t.land(guard, initialisedRead(c, guard, at, w, st));
       Term e = enc.assuming(mem.load(st, at, ptrTy));
       guard = t.land(guard, enc.assuming(t.lnot(mem.equal(e, mem.null()))));
       stringRead(c, guard, e, st, UINT64_MAX, true);
