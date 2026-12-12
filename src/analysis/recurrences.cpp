@@ -51,10 +51,13 @@ static std::optional<APInt> executions(Instruction &i, Loop *outer, LoopInfo &li
   return count;
 }
 
+static bool constants(Value *v, SmallPtrSetImpl<Value *> &active,
+                      SmallVectorImpl<APInt> &out);
+
 struct GlobalStep {
   GlobalVariable *global;
-  APInt step;
-  bool valid = true;
+  // Empty for an unrecognized write. Only a single delta is affine.
+  SmallVector<APInt, 4> deltas;
 };
 
 // Follow direct calls, rejecting recursion and multiple stores to a cell.
@@ -65,7 +68,7 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
     std::vector<GlobalStep> invalid;
     for (GlobalVariable &g : f.getParent()->globals())
       if (g.getValueType()->isIntegerTy())
-        invalid.push_back({&g, APInt(g.getValueType()->getIntegerBitWidth(), 0), false});
+        invalid.push_back({&g, {}});
     return invalid;
   }
   DominatorTree dt(f);
@@ -78,6 +81,25 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
   Loop *scope = outer ? li.getLoopFor(outer->getHeader()) : nullptr;
   DenseMap<GlobalVariable *, unsigned> stores;
   std::vector<GlobalStep> out;
+  auto record = [&](Instruction &i, GlobalStep effect) {
+    auto &deltas = effect.deltas;
+    unsigned w = effect.global->getValueType()->getIntegerBitWidth();
+    auto count = executions(i, scope, li, dt, se, w);
+    if (!count) {
+      // A conditional store or call at this loop depth may be skipped.
+      // Do not infer a trip count for a nested loop.
+      if (li.getLoopFor(i.getParent()) != scope)
+        return;
+      deltas.emplace_back(w, 0);
+    } else if (!count->isOne()) {
+      // Repeated choices can mix strides. Scaling a single choice would
+      // miss the mixed sums.
+      if (deltas.size() != 1)
+        return;
+      deltas.front() *= *count;
+    }
+    out.push_back(std::move(effect));
+  };
   for (Instruction &i : instructions(f)) {
     if (scope && !scope->contains(&i))
       continue;
@@ -89,31 +111,34 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
       if (store->getValueOperand()->getType() != g->getValueType())
         continue;
       auto *add = dyn_cast<BinaryOperator>(store->getValueOperand());
-      if (!add || add->getOpcode() != Instruction::Add || store->isVolatile() || store->isAtomic())
+      if (!add || (add->getOpcode() != Instruction::Add && add->getOpcode() != Instruction::Sub) ||
+          store->isVolatile() || store->isAtomic())
         continue;
       auto *load = dyn_cast<LoadInst>(add->getOperand(0));
-      auto *constant = dyn_cast<ConstantInt>(add->getOperand(1));
-      if (!load || !constant) {
+      Value *increment = add->getOperand(1);
+      if (!load && add->getOpcode() == Instruction::Add) {
         load = dyn_cast<LoadInst>(add->getOperand(1));
-        constant = dyn_cast<ConstantInt>(add->getOperand(0));
+        increment = add->getOperand(0);
       }
-      if (!load || !constant || load->isVolatile() || load->isAtomic() ||
+      if (!load || load->isVolatile() || load->isAtomic() ||
           load->getPointerOperand()->stripPointerCasts() != g)
         continue;
-      auto count = executions(i, scope, li, dt, se, constant->getBitWidth());
-      if (count)
-        out.push_back({g, constant->getValue() * *count});
+      GlobalStep effect{g, {}};
+      SmallPtrSet<Value *, 16> choices;
+      if (!constants(increment, choices, effect.deltas) || effect.deltas.empty())
+        continue;
+      if (add->getOpcode() == Instruction::Sub)
+        for (APInt &d : effect.deltas)
+          d = -d;
+      record(i, std::move(effect));
     } else if (auto *call = dyn_cast<CallBase>(&i)) {
       Function *callee = ir::calledFunction(*call);
       if (!callee || callee->isDeclaration())
         continue;
       for (auto effect : globalSteps(*callee, nullptr, active)) {
-        stores[effect.global] += effect.valid ? 1 : 2;
-        auto count = executions(i, scope, li, dt, se, effect.step.getBitWidth());
-        if (count) {
-          effect.step *= *count;
-          out.push_back(std::move(effect));
-        }
+        ++stores[effect.global];
+        if (!effect.deltas.empty())
+          record(i, std::move(effect));
       }
     }
   }
@@ -123,7 +148,7 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
     GlobalVariable *g = entry.first;
     bool found = llvm::any_of(out, [&](const GlobalStep &s) { return s.global == g; });
     if (!found)
-      out.push_back({g, APInt(g->getValueType()->getIntegerBitWidth(), 0), false});
+      out.push_back({g, {}});
   }
   return out;
 }
@@ -148,7 +173,7 @@ static void congruence(std::vector<Candidate> &out, BasicBlock *header, Value *v
   out.push_back(std::move(c));
 }
 
-// A conditional increment can merge constants before adding to the phi.
+// A conditional increment can merge constants before adding to a counter.
 static bool constants(Value *v, SmallPtrSetImpl<Value *> &active,
                       SmallVectorImpl<APInt> &out) {
   if (auto *constant = dyn_cast<ConstantInt>(v)) {
@@ -324,12 +349,32 @@ static bool proposeRemainders(std::vector<Candidate> &out, Loop &loop, Value *va
   return !moduli.empty();
 }
 
+static void conditionalBounds(std::vector<Candidate> &out, Loop &loop,
+                              const std::optional<ExitCounter> &counter, Value *value,
+                              ConstantInt *initial, ArrayRef<APInt> deltas) {
+  unsigned w = deltas.front().getBitWidth();
+  if (counter && !counter->signedGuard && value != counter->phi && w > 1 &&
+      counter->step.getBitWidth() == w && initial &&
+      initial->getValue() == counter->start &&
+      llvm::any_of(deltas, [&](const APInt &d) { return d != deltas.front(); }) &&
+      llvm::all_of(deltas, [&](const APInt &d) {
+        return !d.isNegative() && d.ule(counter->step);
+      })) {
+    // Conditional counters can otherwise admit high-bit modular aliases.
+    // Propose both ranges together, but assume neither without checking it.
+    ConstantRange nonnegative(APInt(w, 0), APInt::getSignedMinValue(w));
+    APInt one(w, 1);
+    out.push_back({loop.getHeader(), {{value, one}}, {nonnegative}});
+    out.push_back({loop.getHeader(), {{counter->phi, one}, {value, -one}}, {nonnegative}});
+  }
+}
+
 // Remainders are checked claims, including for unsigned updates that can wrap.
 // Signed source values use the same integer IR types. Their unsigned view can
 // lose a congruence at zero or on wrapping; the preservation check must reject
 // it.
-static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarEvolution &se) {
-  auto counter = exitCounter(loop, se);
+static void remainderCandidates(std::vector<Candidate> &out, Loop &loop,
+                                const std::optional<ExitCounter> &counter) {
   for (PHINode &phi : loop.getHeader()->phis()) {
     if (!phi.getType()->isIntegerTy())
       continue;
@@ -366,21 +411,8 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
       out.push_back({loop.getHeader(), {{counter->phi, one}, {&phi, -one}, {start, one}},
                      {nonnegative.add(counter->start)}});
     }
-    if (hasModulus && counter && !counter->signedGuard && &phi != counter->phi && w > 1 &&
-        counter->step.getBitWidth() == w && initial &&
-        initial->getValue() == counter->start &&
-        llvm::any_of(deltas, [](const APInt &d) { return d.isZero(); }) &&
-        llvm::any_of(deltas, [](const APInt &d) { return !d.isZero(); }) &&
-        llvm::all_of(deltas, [&](const APInt &d) {
-          return !d.isNegative() && d.ule(counter->step);
-        })) {
-      // Conditional counters can otherwise admit high-bit modular aliases.
-      // Propose both ranges together, but assume neither without checking it.
-      ConstantRange nonnegative(APInt(w, 0), APInt::getSignedMinValue(w));
-      APInt one(w, 1);
-      out.push_back({loop.getHeader(), {{&phi, one}}, {nonnegative}});
-      out.push_back({loop.getHeader(), {{counter->phi, one}, {&phi, -one}}, {nonnegative}});
-    }
+    if (hasModulus)
+      conditionalBounds(out, loop, counter, &phi, initial, deltas);
   }
 }
 
@@ -398,8 +430,9 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   ScalarEvolution se(f, tli, ac, dt, li);
   std::vector<Candidate> out;
   for (Loop *l : li.getLoopsInPreorder()) {
+    auto counter = additional ? exitCounter(*l, se) : std::nullopt;
     if (additional)
-      remainderCandidates(out, *l, se);
+      remainderCandidates(out, *l, counter);
     struct Recurrence {
       Value *value;
       const SCEV *start;
@@ -462,7 +495,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
       continue;
     SmallPtrSet<Function *, 8> active;
     for (auto &effect : globalSteps(f, l, active)) {
-      if (!effect.valid)
+      if (effect.deltas.empty())
         continue;
       // Initializers are merely proposed starts. Entry checks reject them
       // if code before the loop has changed the cell.
@@ -484,11 +517,16 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
                     ? se.getSCEV(latest->getValueOperand())
                     : nullptr;
       if (start && isa<SCEVConstant, SCEVUnknown>(start)) {
-        propose(effect.global, start, effect.step);
+        auto &deltas = effect.deltas;
+        if (deltas.size() == 1) {
+          propose(effect.global, start, deltas.front());
+          if (deltas.front().isZero() || deltas.front().abs().isPowerOf2())
+            continue;
+        }
         Value *entry = isa<SCEVConstant>(start) ? cast<SCEVConstant>(start)->getValue()
                                                 : cast<SCEVUnknown>(start)->getValue();
-        if (!effect.step.isZero() && !effect.step.abs().isPowerOf2())
-          proposeRemainders(out, *l, effect.global, entry, {effect.step});
+        if (proposeRemainders(out, *l, effect.global, entry, deltas))
+          conditionalBounds(out, *l, counter, effect.global, dyn_cast<ConstantInt>(entry), deltas);
       }
     }
   }
