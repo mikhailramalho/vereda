@@ -2398,12 +2398,19 @@ private:
                  terms[0].second == -terms[1].second) {
         in = t.eq(terms[0].first, terms[1].first);
       } else {
-        Term sum;
+        // Move negative coefficients to the right in the same bit-vector
+        // width. Negation is modular even for the minimum signed coefficient.
+        Term left, right;
+        if (!rhsConst.isZero())
+          right = t.bv(rhsConst);
         for (const auto &[x, coeff] : terms) {
-          Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
-          sum = sum ? t.add(sum, term) : term;
+          bool negative = coeff.isNegative();
+          APInt magnitude = negative ? -coeff : coeff;
+          Term term = magnitude.isOne() ? x : t.mul(t.bv(magnitude), x);
+          Term &side = negative ? right : left;
+          side = side ? t.add(side, term) : term;
         }
-        in = t.ult(t.sub(sum, t.bv(rhsConst)), t.bv(1, w));
+        in = t.eq(left ? left : t.bv(0, w), right ? right : t.bv(0, w));
       }
     } else {
       Term sum;
