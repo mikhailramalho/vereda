@@ -1,7 +1,7 @@
 # Solver scopes for the checked induction suffix (#1078)
 
 The FAILED example in `kinduction_rebuild_false.c` takes two steps on
-main. At both pointer widths it walks bounds 1 and 3 from scratch. The
+main. At both pointer widths it walks bounds 1 and 3 afresh. The
 safe example already proves at 1. The new `kinduction_scope` pair makes
 both outcomes go through a second step. On the safe path the reachable
 values alternate between 0 and 5. A single arbitrary iteration still
@@ -69,4 +69,4 @@ the two halves of the Vereda label, 5,364 tests passed and eight
 existing KNOWNBUG or FUTURE cases were skipped. No test failed after
 rerunning the native sanitizer check without the verifier's memory cap.
 
-Follow-up issues: None for #1078. Base BMC still rebuilds after suffix assertions.
+Follow-up issues: #1728 (base BMC still rebuilds after suffix assertions).
