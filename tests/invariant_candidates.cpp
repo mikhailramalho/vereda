@@ -406,7 +406,7 @@ exit:
   exported.allowed = {ConstantRange(APInt(32, 1))};
   assert(sourceInvariant(exported));
   exported.ifSignedLE = std::make_pair(one, zero);
-  assert(!sourceInvariant(exported));
+  assert(sourceInvariant(exported)->second == "!(1LL <= 0LL) || ((s == 1LL))");
 
   // The exit test is a widening threshold, and narrowing recovers the bound;
   // the branch on c > 1000 is then never taken, so st stays 0.

@@ -28,7 +28,8 @@ bool contains(const DIScope *outer, const DIScope *inner) {
 // A name with any other declaration in the function is deliberately omitted.
 // This also catches declarations whose live range debug optimisation removed.
 std::optional<Variable> variable(const Value *value, const Candidate &c,
-                                 const DILocation *point, unsigned width) {
+                                 const DILocation *point, unsigned width,
+                                 const DominatorTree &dt) {
   const Function &f = *c.header->getParent();
   const DIVariable *var = nullptr;
   if (auto *g = dyn_cast<GlobalVariable>(value)) {
@@ -45,12 +46,40 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
     if (!g->hasLocalLinkage() && g->getName() != var->getName())
       return std::nullopt;
   } else {
-    // Only header phis name the current source value. A dominating instruction
-    // can retain an earlier value of a source variable that has since changed.
     auto *phi = dyn_cast<PHINode>(value);
-    if (!phi || phi->getParent() != c.header)
-      return std::nullopt;
-    for (const Instruction &i : *c.header) {
+    bool headerPhi = phi && phi->getParent() == c.header;
+    if (!headerPhi) {
+      if (auto *arg = dyn_cast<Argument>(value)) {
+        if (arg->getParent() != &f)
+          return std::nullopt;
+      } else if (auto *inst = dyn_cast<Instruction>(value)) {
+        if (inst->getFunction() != &f || inst->getParent() == c.header ||
+            !dt.dominates(inst->getParent(), c.header))
+          return std::nullopt;
+      } else {
+        return std::nullopt;
+      }
+    }
+    // A dominating SSA value may be an old source value. Ignore a debug
+    // alias if any assignment to that source variable names a different value.
+    auto unchanged = [&](const DILocalVariable *local) {
+      for (const Instruction &i : instructions(f))
+        for (const DbgRecord &rec : i.getDbgRecordRange())
+          if (auto *d = dyn_cast<DbgVariableRecord>(&rec);
+              d && d->getVariable() == local &&
+              (!d->isDbgValue() || d->hasArgList() ||
+               d->getNumVariableLocationOps() != 1 ||
+               d->getExpression()->getNumElements() ||
+               d->getVariableLocationOp(0) != value))
+            return false;
+      return true;
+    };
+    for (const Instruction &i : instructions(f)) {
+      if (headerPhi && i.getParent() != c.header)
+        continue;
+      if (!headerPhi && (i.getParent() == c.header ||
+          !dt.dominates(i.getParent(), c.header)))
+        continue;
       for (const DbgRecord &rec : i.getDbgRecordRange()) {
         auto *d = dyn_cast<DbgVariableRecord>(&rec);
         if (!d || !d->isDbgValue() || d->hasArgList() ||
@@ -58,11 +87,13 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
             d->getVariableLocationOp(0) != value || !d->getDebugLoc() ||
             d->getDebugLoc().getInlinedAt())
           continue;
+        if (!headerPhi && !unchanged(d->getVariable()))
+          continue;
         if (var && var != d->getVariable())
           return std::nullopt;
         var = d->getVariable();
       }
-      if (!isa<PHINode>(i))
+      if (headerPhi && !isa<PHINode>(i))
         break;
     }
   }
@@ -130,8 +161,8 @@ std::string number(const APInt &x, bool uns) {
 }
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candidate &c) {
-  // The source exporter does not yet represent guarded implications.
-  if (!c.header || c.allowed.empty() || c.terms.empty() || c.ifSignedLE)
+  if (!c.header || c.allowed.empty() || c.terms.empty() ||
+      c.positiveProduct || c.prefixStore)
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();
   if (width != 8 && width != 16 && width != 32 && width != 64)
@@ -158,7 +189,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
         return std::nullopt;
       term = number(constant->getValue(), true);
     } else {
-      auto var = variable(v, c, point.get(), width);
+      auto var = variable(v, c, point.get(), width, dt);
       if (!var)
         return std::nullopt;
       term = "((unsigned long long)" + var->name + ")";
@@ -198,6 +229,34 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
              number(range.getUpper() - range.getLower(), true);
     }
     expression += (expression.empty() ? "" : " || ") + ("(" + part + ")");
+  }
+  if (c.ifSignedLE) {
+    auto signedOperand = [&](const Value *v) -> std::optional<std::string> {
+      if (!v || !v->getType()->isIntegerTy(width) || !loop->isLoopInvariant(v))
+        return std::nullopt;
+      if (auto *constant = dyn_cast<ConstantInt>(v))
+        return number(constant->getValue(), false);
+      // Global cells are range operands, not loop-invariant guard values.
+      if (isa<GlobalVariable>(v))
+        return std::nullopt;
+      auto var = variable(v, c, point.get(), width, dt);
+      if (!var)
+        return std::nullopt;
+      if (!var->isUnsigned)
+        return "((long long)" + var->name + ")";
+      // Interpret the IR bits as signed even for an unsigned source variable.
+      // Avoid implementation-defined out-of-range unsigned-to-signed casts.
+      std::string x = "((unsigned long long)" + var->name + ")";
+      std::string max = number(APInt::getSignedMaxValue(width), true);
+      std::string mask = number(APInt::getAllOnes(width), true);
+      return "(" + x + " <= " + max + " ? (long long)" + x +
+             " : (-1LL - (long long)(" + mask + " - " + x + ")))";
+    };
+    auto left = signedOperand(c.ifSignedLE->first);
+    auto right = signedOperand(c.ifSignedLE->second);
+    if (!left || !right)
+      return std::nullopt;
+    expression = "!(" + *left + " <= " + *right + ") || (" + expression + ")";
   }
   return std::pair{ir::location(point, f.getName()), expression};
 }
