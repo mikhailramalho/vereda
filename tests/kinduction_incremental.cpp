@@ -152,6 +152,7 @@ secondexit:
   bool equalityFails = false;
   for (const Claim &c : claims)
     equalityFails |= c.fails && !c.ignored && c.hi == c.lo + 1;
+  uint64_t expectedEpoch = 0;
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
     assert(!error);
@@ -183,7 +184,13 @@ secondexit:
              (claims[n].fails ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
     }
     // No suffix constraint may silently make that equivalence vacuous.
-    assert(terms.constraintsEpoch() == 0);
+    assert(terms.constraintsEpoch() == expectedEpoch);
+    assert(solver->checkSatAssuming({}) == camada::CheckResult::SAT);
+    // Even a contradiction added while querying this suffix must be gone
+    // before the next advance and its comparison with a fresh walk.
+    terms.addConstraint(terms.boolean(false));
+    expectedEpoch += 2; // one assertion and its retraction
+    assert(solver->checkSatAssuming({}) == camada::CheckResult::UNSAT);
     if (!walk.resumable())
       break;
   }
@@ -625,6 +632,12 @@ static void suffixConstraints(bool tablesInPrefix, bool renew) {
   assert(sat(zero) == camada::CheckResult::UNSAT);
   t.addConstraint(t.eq(x, word(7)));
   auto q = t.udiv(x, word(3));
+  auto bits = s->mkBVSort(64);
+  auto sort = s->mkArraySort(bits, bits);
+  auto array = t.lambda(sort, "identity", [](encode::Term i) { return i; });
+  auto choose = t.symbol("choose", s->mkBoolSort());
+  auto joined = t.ite(choose, array, t.symbol("other", sort));
+  auto read = t.select(joined, x);
   auto nine = t.eq(x, word(9));
   assert(sat(nine) == camada::CheckResult::UNSAT);
   if (renew)
@@ -637,6 +650,8 @@ static void suffixConstraints(bool tablesInPrefix, bool renew) {
   assert(sat(t.eq(mem.address(prefix), word(0))) == camada::CheckResult::UNSAT);
   assert(sat(nine) == camada::CheckResult::SAT);
   assert(sat(t.eq(x, word(21))) == camada::CheckResult::UNSAT);
+  assert(t.select(joined, x) == read);
+  assert(sat(t.land(choose, t.lnot(t.eq(read, x)))) == camada::CheckResult::UNSAT);
   assert(t.udiv(x, word(3)) == q);
   assert(sat(t.land(nine, t.lnot(t.eq(q, word(3))))) == camada::CheckResult::UNSAT);
 }
