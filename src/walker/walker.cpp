@@ -6828,7 +6828,9 @@ private:
   void stringRead(const Instruction &c, Term guard, Term p, memory::State &st,
                   uint64_t limit = UINT64_MAX, bool first = false) {
     unsigned leaves = MaxStringChoices;
-    if (!opts.uninitCheck && limit)
+    // This traversal only emits access checks and incompleteness reports;
+    // neither affects a property that does not count memory accesses.
+    if (accessChecked() && !opts.uninitCheck && limit)
       stringRead(c, guard, p, st, limit, first, leaves);
   }
   void stringRead(const Instruction &c, Term guard, Term p, memory::State &st, uint64_t limit,
@@ -6954,7 +6956,7 @@ private:
   // follows argc), or with more than MaxStringRead bytes to walk, ends the
   // run UNKNOWN.
   void stringArrayRead(const Instruction &c, Term guard, Value *a, memory::State &st) {
-    if (opts.uninitCheck)
+    if (!accessChecked() || opts.uninitCheck)
       return;
     Type *ptrTy = a->getType();
     uint64_t w = mem.layout().getTypeStoreSize(ptrTy).getFixedValue();
@@ -6964,7 +6966,7 @@ private:
     Term p = enc.value(a), ok, x, y;
     const APInt *nullSide;
     if (t.choice(p, ok, x, y) && (nullSide = t.constant(mem.object(y))) && nullSide->isZero()) {
-      if (accessChecked() && !t.isTrue(mem.equal(y, mem.null())))
+      if (!t.isTrue(mem.equal(y, mem.null())))
         assertion(c, t.land(guard, t.lnot(ok)), "dereference failure: NULL pointer", "",
                   &nullCheck[0], checks::Property::NullDereference);
       p = x, guard = t.land(guard, ok);
