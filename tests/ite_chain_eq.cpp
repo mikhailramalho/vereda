@@ -95,6 +95,34 @@ int main() {
   assert(!t.constant(mixedEq));
   equivalent(mixedEq, mixed, c);
 
+  // Excluding a complete finite choice is impossible, even with symbolic
+  // leaves and shared subtrees. Keep raw solver formulas for the miter so
+  // that the test does not repeat the simplification being checked.
+  Term yLeaf = t.symbol("yLeaf", bits), zLeaf = t.symbol("zLeaf", bits);
+  Term dag = t.ite(g(90), x, yLeaf);
+  dag = t.ite(g(91), dag, t.ite(g(92), zLeaf, dag));
+  Term missingX = t.lnot(t.eq(dag, x));
+  Term missingY = t.lnot(t.eq(yLeaf, dag));
+  Term missingZ = t.lnot(t.eq(dag, zLeaf));
+  Term incomplete = t.land(missingX, missingY);
+  assert(!t.isFalse(incomplete));
+  auto rawIncomplete = (*solver)->mkAnd(t.solverTerm(missingX), t.solverTerm(missingY));
+  assert((*solver)->checkSatAssuming({rawIncomplete}) == camada::CheckResult::SAT);
+  Term complete = t.land(incomplete, missingZ);
+  assert(t.isFalse(complete));
+  auto rawComplete = (*solver)->mkAnd(rawIncomplete, t.solverTerm(missingZ));
+  assert((*solver)->checkSatAssuming({rawComplete}) == camada::CheckResult::UNSAT);
+  assert(t.isFalse(t.land(missingZ, incomplete)));
+  // A disjunction is not a set of simultaneous exclusions.
+  Term alternatives = t.land(t.lor(missingX, missingY), missingZ);
+  assert(!t.isFalse(alternatives));
+  assert((*solver)->checkSatAssuming({t.solverTerm(alternatives)}) == camada::CheckResult::SAT);
+  // Excluding an entire subtree also excludes every value it can return.
+  Term subtree = t.ite(g(93), x, yLeaf);
+  Term outerChoice = t.ite(g(94), subtree, zLeaf);
+  assert(t.isFalse(t.land(t.lnot(t.eq(outerChoice, subtree)),
+                         t.lnot(t.eq(outerChoice, zLeaf)))));
+
   // A path's Boolean facts settle the leaves of a Boolean decision, next to
   // the comparisons its bounds settle (#620): y is in [0, 3].
   Term b = g(50), y = t.symbol("y", bits);
