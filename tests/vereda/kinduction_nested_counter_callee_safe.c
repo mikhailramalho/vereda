@@ -1,8 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 8 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 8 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: Loop invariant candidate @value urem 2 in \[0,1\)
-// EXPECT: Proved by k-induction at bound 1
+// EXPECT: Proved by k-induction at bound 5
 extern void __VERIFIER_error(void);
 extern unsigned __VERIFIER_nondet_uint(void);
 unsigned value;

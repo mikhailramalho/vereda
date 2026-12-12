@@ -19,7 +19,10 @@
 
 namespace vereda::analysis {
 
-std::vector<Candidate> recurrenceCandidates(llvm::Function &f, bool additional = false);
+// For unreach-call, include observed scalar global residues in the initial
+// proposals so a proof can export them even when no retry is needed.
+std::vector<Candidate> recurrenceCandidates(llvm::Function &f, bool additional = false,
+                                             bool proposeGlobalResidues = false);
 
 // The constant c with phi's next value phi + c on every path through loop,
 // through adds and subs of constants, merges and selects; none when paths

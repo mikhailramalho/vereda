@@ -1,5 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 5 --no-summarize-array-loops --property-file %S/properties/unreach-call.prp --witness -
 // RUN: -m64 --k-induction --max-k-step 5 --no-summarize-array-loops --property-file %S/properties/unreach-call.prp --witness -
+// RUN: -m32 --k-induction-parallel --max-k-step 5 --no-summarize-array-loops --property-file %S/properties/unreach-call.prp --witness -
+// RUN: -m64 --k-induction-parallel --max-k-step 5 --no-summarize-array-loops --property-file %S/properties/unreach-call.prp --witness -
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // EXPECT: type: loop_invariant

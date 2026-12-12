@@ -271,7 +271,48 @@ def rust_std_bitcode(args, run):
     return cache
 
 
+def ast_declarations(stream):
+    """Decode one member of Clang's translation-unit inner array at a time."""
+    # Clang 23 prints each top-level member on its own indented lines.
+    # Decode complete JSON objects, including nested scopes, and fail closed
+    # on unexpected framing. A name filter would lose declaration order.
+    for line in stream:
+        if line == b'  "inner": [\n':
+            break
+    else:
+        raise ValueError("missing translation unit")
+    member = bytearray()
+    for line in stream:
+        if line == b"    },\n" or line == b"    }\n":
+            member.extend(b"}")
+            yield json.loads(member)
+            member.clear()
+            if line == b"    }\n":
+                if stream.read().strip() != b"]\n}":
+                    raise ValueError("unexpected translation unit trailer")
+                return
+        else:
+            member.extend(line)
+    raise ValueError("incomplete translation unit")
+
+
 def witness_declarations(cmd, path):
+    """Release all AST storage before launching the verifier."""
+    try:
+        pid = os.fork()
+    except OSError:
+        return None
+    if pid == 0:
+        status = 1
+        try:
+            if write_witness_declarations(cmd, path):
+                status = 0
+        finally:
+            os._exit(status)
+    return path if os.waitpid(pid, 0)[1] == 0 else None
+
+
+def write_witness_declarations(cmd, path):
     """File-scope objects declared before each function definition.
 
     Use the same Clang arguments, including the target, macros and includes.
@@ -279,11 +320,6 @@ def witness_declarations(cmd, path):
     Omit potential local conflicts even when optimization erased their IR.
     """
     try:
-        result = subprocess.run(cmd + ["-fsyntax-only", "-Xclang", "-ast-dump=json"],
-                                capture_output=True, check=False)
-        if result.returncode:
-            return
-        nodes = json.loads(result.stdout)["inner"]
         # A declaration alone cannot make an object-like macro safe to
         # spell. Clang's -dD emits definitions even when later undefined.
         macros = set()
@@ -294,9 +330,11 @@ def witness_declarations(cmd, path):
             macros = set(re.findall(rb"^#define ([a-zA-Z_][a-zA-Z_0-9]*)",
                                     preprocessed.stdout, re.MULTILINE))
         objects = set()
-        with open(path, "w", encoding="ascii") as output:
+        dump = cmd + ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
+        with open(path, "w", encoding="ascii") as output, subprocess.Popen(
+                dump, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as clang:
             output.write("\n")
-            for node in nodes:
+            for node in ast_declarations(clang.stdout):
                 name = node.get("name", "")
                 if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
                     continue
@@ -321,9 +359,9 @@ def witness_declarations(cmd, path):
                         continue
                     for obj in sorted(objects - hidden):
                         output.write(f"{name} {obj}\n")
+        return clang.returncode == 0
     except (OSError, ValueError, KeyError, RecursionError, MemoryError):
-        return
-    return path
+        return False
 
 
 def compile_and_link(args, flags, inputs, tmp, run):
@@ -567,7 +605,8 @@ def main():
     os.environ.pop("VEREDA_WITNESS_DECLS", None)
     args.declarations = None
     names = {a.partition("=")[0] for a in forwarded}
-    args.witness_names = selected.property == "unreach-call" and {"--witness", "--k-induction"} <= names
+    args.witness_names = (selected.property == "unreach-call" and "--witness" in names
+                          and bool({"--k-induction", "--k-induction-parallel"} & names))
 
     def run(cmd):
         if args.verbose:
