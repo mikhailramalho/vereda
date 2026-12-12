@@ -493,6 +493,7 @@ public:
       claims.erase({saved.loop, nullptr});
     } else {
       claims = std::move(saved.claims);
+      candidateClaims = std::move(saved.candidateClaims);
       recursionNumber = std::move(saved.recursionNumber);
       recursionsIn = std::move(saved.recursionsIn);
       summarised = std::move(saved.summarised);
@@ -555,6 +556,7 @@ private:
     for (const checks::Check &check : checks)
       cp.violated.push_back(check.violated);
     cp.claims = claims;
+    cp.candidateClaims = candidateClaims;
     cp.recursionNumber = recursionNumber;
     cp.recursionsIn = recursionsIn;
     cp.summarised = summarised;
@@ -747,7 +749,7 @@ private:
   static constexpr uint64_t MaxArgBytes = 4096;
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
-  static constexpr char callInvalidCheck = 0;
+  static constexpr char callInvalidCheck = 0, callOffsetCheck = 0, divisorCheck = 0;
   static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
@@ -2168,8 +2170,8 @@ private:
       bool inside = depth != 0;
       // A static local of a function called from the loop is made after the
       // arbitrary header state and dies at the return. When neither its
-      // address nor its provenance leaves the call (no store of it, no
-      // return, no capturing call, only bounded frame-local integer casts),
+      // address nor its provenance leaves the call (only unread private
+      // storage, no return or capturing call, bounded local integer casts),
       // no later header state can name it, so that state needs no object for
       // it. Dynamic allocas,
       // those of the loop's own function and captured ones remain refused.
@@ -2179,7 +2181,8 @@ private:
                analysis::framePrivateLocal(a);
       };
       if (inside && isa<AllocaInst>(i) && !privateLocal(&i))
-        throw Unsupported("k-induction with allocation in the loop or its calls");
+        throw Unsupported("k-induction with allocation in the loop or its calls: " +
+                          f.getName().str() + ": " + i.getName().str());
       auto *c = dyn_cast<CallBase>(&i);
       if (!c)
         continue;
@@ -2322,8 +2325,15 @@ private:
     return true;
   }
 
-  // Whether c holds at an arrival on its header.
+  // Whether c holds at an arrival on its header, read under the arrival's
+  // own facts. The encoder's are those of the block walked last, in the
+  // step the code after the loop or the end of a resumed walk: another
+  // path's, which would narrow the candidate's values that are not header
+  // phis and so assume more than was checked
+  // (docs/survey/2026-12-11-step-candidate-facts.md).
   Term holds(const analysis::Candidate &c, Arrival &a) {
+    std::swap(enc.facts, a.facts);
+    auto restore = make_scope_exit([&] { std::swap(enc.facts, a.facts); });
     SmallVector<std::pair<Term, APInt>, 4> terms;
     unsigned w = c.allowed[0].getBitWidth();
     APInt constantSum(w, 0);
@@ -2412,6 +2422,11 @@ private:
     // Only the ordinary candidates keep evidence, for witness invariants.
     auto collect = [&](const auto &list, auto &indices,
                        decltype(opts.candidates->evidence) *evidence) {
+#ifndef NDEBUG
+      DenseSet<uint64_t> ids;
+      for (const auto &candidate : list)
+        assert(ids.insert(candidate.id).second && "duplicate candidate id");
+#endif
       indices.resize(list.size(), SIZE_MAX);
       if (evidence)
         evidence->resize(list.size());
@@ -2428,11 +2443,9 @@ private:
           continue;
         // An ordinary check even in an assumed iteration.
         bool assuming = std::exchange(assumingIteration, false);
-        ClaimKey key{&list[n], l};
-        claim(checks::Property::Assertion, loopLocation(l), "loop invariant candidate", "", 0,
-              violated, key);
+        indices[n] = claimCandidate(loopLocation(l), "loop invariant candidate", violated,
+                                    list[n], l);
         assumingIteration = assuming;
-        indices[n] = claims.lookup(key);
         if (evidence) {
           if (!opts.induction)
             checks[indices[n]].baseCandidate = n;
@@ -2458,10 +2471,9 @@ private:
     auto &list = opts.candidates->list;
     for (size_t n = 0; n < list.size(); ++n)
       if (list[n].header == l->getHeader()) {
-        ClaimKey key{&list[n], l};
-        claim(checks::Property::Assertion, loopLocation(l), "unchecked loop invariant candidate",
-              "", 0, t.boolean(true), key);
-        checks[claims.lookup(key)].baseCandidate = n;
+        unsigned idx = claimCandidate(loopLocation(l), "unchecked loop invariant candidate",
+                                      t.boolean(true), list[n], l);
+        checks[idx].baseCandidate = n;
       }
   }
 
@@ -3098,6 +3110,13 @@ private:
                                   unsigned first = 0) {
     BasicBlock *header = l->getHeader();
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
+    DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
+    DenseSet<const void *> pointerReadObjects;
+    struct LoadedSlot {
+      Term pointer, value;
+      Type *type;
+    };
+    SmallVector<LoadedSlot, 4> linkSlots;
     SmallPtrSet<const Value *, 16> phiObjects;
     bool symbolicPointerObject = false;
     bool symbolicRootsAreArguments = true;
@@ -3110,6 +3129,8 @@ private:
       // integer round trip or freeze of poison. Already evaluated pointer
       // values are fixed roots regardless of their defining instruction.
       SmallVector<const Value *, 4> objects;
+      SmallVector<const LoadInst *, 2> links;
+      bool shiftedIncoming = false;
       auto fixed = [&](const Value *v) {
         if (isa<GlobalVariable, ConstantPointerNull>(v))
           return true;
@@ -3126,7 +3147,9 @@ private:
         if (!seen.insert(v).second)
           continue;
         if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
-          throw Unsupported("a loop transition with an unexplained pointer phi");
+          throw Unsupported("a loop transition with an unexplained pointer phi: " +
+                            header->getParent()->getName().str() + ": " + phi.getName().str() +
+                            " through " + v->getName().str());
         // Stop at an already evaluated value, even a load or allocation.
         // Its symbolic object term includes null and invalid provenance;
         // neither is filtered out of the arbitrary-iteration state.
@@ -3134,9 +3157,12 @@ private:
           objects.push_back(v);
           continue;
         }
-        if (auto *g = dyn_cast<GEPOperator>(v))
+        if (auto *g = dyn_cast<GEPOperator>(v)) {
+          APInt offset(mem.pointerBits(), 0);
+          shiftedIncoming |= !g->accumulateConstantOffset(header->getModule()->getDataLayout(),
+                                                        offset) || !offset.isZero();
           work.push_back(g->getPointerOperand());
-        else if (auto *p = dyn_cast<PHINode>(v))
+        } else if (auto *p = dyn_cast<PHINode>(v))
           for (const Value *incoming : p->incoming_values())
             work.push_back(incoming);
         else if (auto *s = dyn_cast<SelectInst>(v)) {
@@ -3145,11 +3171,94 @@ private:
         } else if (auto *op = dyn_cast<Operator>(v);
                    op && op->getOpcode() == Instruction::BitCast)
           work.push_back(op->getOperand(0));
+        else if (auto *load = dyn_cast<LoadInst>(v); load && load->isSimple())
+          links.push_back(load);
         else
-          throw Unsupported("a loop transition with an unexplained pointer phi");
+          throw Unsupported("a loop transition with an unexplained pointer phi: " +
+                            header->getParent()->getName().str() + ": " + phi.getName().str() +
+                            " through " + v->getName().str());
       }
       if (objects.empty())
         throw Unsupported("a loop transition with an unrooted pointer phi");
+      // A load recurrence is finite only when every pointer slot it can read
+      // is concrete and invariant. Follow constant address arithmetic back to
+      // this phi; integer casts must be full width and offset preserving.
+      if (!links.empty()) {
+        if (shiftedIncoming)
+          throw Unsupported("a loop pointer recurrence with a shifted incoming value");
+        if (opts.uninitCheck)
+          throw Unsupported("a loop pointer recurrence reading uninitialised bytes");
+        unsigned bits = mem.pointerBits();
+        std::function<std::optional<APInt>(const Value *)> displacement =
+            [&](const Value *v) -> std::optional<APInt> {
+          if (v == &phi)
+            return APInt(bits, 0);
+          auto *op = dyn_cast<Operator>(v);
+          if (!op)
+            return std::nullopt;
+          if (auto *g = dyn_cast<GEPOperator>(v)) {
+            APInt delta(bits, 0);
+            auto base = displacement(g->getPointerOperand());
+            if (base && g->accumulateConstantOffset(header->getModule()->getDataLayout(), delta))
+              return *base + delta;
+          } else if (op->getOpcode() == Instruction::PtrToInt ||
+                     op->getOpcode() == Instruction::IntToPtr ||
+                     op->getOpcode() == Instruction::BitCast) {
+            const Value *src = op->getOperand(0);
+            if ((src->getType()->isPointerTy() || src->getType()->isIntegerTy(bits)) &&
+                (v->getType()->isPointerTy() || v->getType()->isIntegerTy(bits)))
+              return displacement(src);
+          } else if (op->getOpcode() == Instruction::Add ||
+                     op->getOpcode() == Instruction::Sub) {
+            auto *delta = dyn_cast<ConstantInt>(op->getOperand(1));
+            auto base = displacement(op->getOperand(0));
+            if (delta && delta->getBitWidth() == bits && base)
+              return op->getOpcode() == Instruction::Add ? *base + delta->getValue()
+                                                         : *base - delta->getValue();
+          }
+          return std::nullopt;
+        };
+        SmallVector<APInt, 2> offsets;
+        for (const LoadInst *link : links) {
+          auto offset = displacement(link->getPointerOperand());
+          if (!offset)
+            throw Unsupported("a loop pointer recurrence with a varying link address");
+          offsets.push_back(*offset);
+        }
+        auto &values = pointerValues[&phi];
+        DenseSet<const void *> seenValues;
+        auto include = [&](Term p) {
+          if (!t.constant(mem.object(p)) || !t.constant(mem.offset(p)))
+            throw Unsupported("a loop pointer recurrence with an unknown object or offset");
+          if (seenValues.insert(p.id()).second)
+            values.push_back(p);
+        };
+        for (const Value *o : objects) {
+          Term p = isa<Instruction, Argument>(o) ? enc.bound(o) : enc.value(o);
+          if (!p)
+            throw Unsupported("a loop pointer recurrence with an unbound seed");
+          include(p);
+        }
+        for (size_t next = 0; next < values.size(); ++next) {
+          Term p = values[next];
+          for (const APInt &delta : offsets) {
+            const APInt *size = t.constant(mem.size(mem.object(p)));
+            APInt start = t.constant(mem.offset(p))->zext(bits + 1) + delta.sext(bits + 1);
+            if (!size || t.constant(mem.object(p))->isZero() || start.isNegative() ||
+                (start + APInt(bits + 1, bits / 8)).ugt(size->zextOrTrunc(bits + 1)))
+              throw Unsupported("a loop pointer recurrence reading outside a known object");
+            Term slot = mem.ptr(mem.object(p), t.bv(start.trunc(bits)));
+            pointerReadObjects.insert(mem.object(p).id());
+            memory::State copy = st;
+            Term value = mem.load(copy, slot, phi.getType());
+            linkSlots.push_back({slot, value, phi.getType()});
+            include(value);
+          }
+        }
+        // Treat reached objects conservatively in the lifetime audit too.
+        symbolicPointerObject = true;
+        symbolicRootsAreArguments = false;
+      }
       auto &pointers = pointerObjects[&phi];
       for (const Value *o : objects) {
         Term p = isa<Instruction, Argument>(o) ? enc.bound(o) : enc.value(o);
@@ -3187,6 +3296,12 @@ private:
             if (auto *life = dyn_cast<LifetimeIntrinsic>(c)) {
               SmallVector<const Value *, 4> objects;
               getUnderlyingObjects(life->getArgOperand(0), objects);
+              if (c->getFunction() != header->getParent() && !objects.empty() &&
+                  llvm::all_of(objects, [&](const Value *o) {
+                    auto *a = dyn_cast<AllocaInst>(o);
+                    return a && analysis::framePrivateLocal(a);
+                  }))
+                continue;
               if (c->getFunction() != header->getParent() || objects.empty() ||
                   llvm::any_of(objects, [&](const Value *o) {
                     if (!isa<GlobalVariable, AllocaInst>(o) || phiObjects.contains(o))
@@ -3254,10 +3369,6 @@ private:
       Term v = enc.assuming(c);
       enc.facts = std::move(saved);
       return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
-    };
-    struct LoadedSlot {
-      Term pointer, value;
-      Type *type;
     };
     SmallVector<LoadedSlot, 4> loadedSlots;
     // Validate every known object and snapshot init on a copy. An error in
@@ -3352,8 +3463,19 @@ private:
     for (const LoadedSlot &slot : loadedSlots)
       if (planned.contains(mem.object(slot.pointer).id()))
         throw Unsupported("a loop transition writing a loaded pointer's slot");
+    for (const void *object : pointerReadObjects)
+      if (planned.contains(object))
+        throw Unsupported("a loop pointer recurrence writing its link object");
     SmallVector<Term, 2> pre;
     for (PHINode &phi : header->phis()) {
+      if (auto values = pointerValues.find(&phi); values != pointerValues.end()) {
+        Term p = values->second.front();
+        for (unsigned i = 1; i < values->second.size(); ++i)
+          p = t.ite(enc.fresh(Type::getInt1Ty(header->getContext()), "pre.pointer"),
+                    values->second[i], p);
+        pre.push_back(p);
+        continue;
+      }
       auto found = pointerObjects.find(&phi);
       if (found == pointerObjects.end()) {
         pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
@@ -3527,6 +3649,16 @@ private:
       Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
       if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
         throw Unsupported("a loop transition changing a loaded pointer's slot");
+    }
+    // The closure was read before havoc. In addition to planned stores,
+    // external/format calls and asm can change its links through outside
+    // memory, external globals, errno or asmObjects. Validate every complete
+    // link pointer against the state after all those effects, too.
+    for (const LoadedSlot &slot : linkSlots) {
+      memory::State copy = after;
+      Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
+      if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
+        throw Unsupported("a loop pointer recurrence writing its link object");
     }
     st = mem.ite(guard, after, st);
     return pre;
@@ -3749,9 +3881,13 @@ private:
                                  : "recursion unwinding assertion";
     claim(isLoop ? checks::Property::Unwinding : checks::Property::Recursion, loc, comment, "",
           number, reached, {key, nullptr});
+    auto &cut = checks[claims.lookup({key, nullptr})];
+    const Instruction *origin = isLoop
+        ? static_cast<const Loop *>(key)->getHeader()->getTerminator()
+        : static_cast<const Instruction *>(key);
+    cut.origin = origin->getMetadata("vereda.check.origin");
     if (isLoop)
-      checks[claims.lookup({key, nullptr})].loopHeader =
-          static_cast<const Loop *>(key)->getHeader();
+      cut.loopHeader = static_cast<const Loop *>(key)->getHeader();
     if (isLoop && opts.innerCuts) {
       auto *l = static_cast<const Loop *>(key);
       if (inductionInnerLoops.contains(const_cast<Loop *>(l))) {
@@ -3764,7 +3900,7 @@ private:
 
   static ir::SourceLoc loopLocation(Loop *l) {
     DebugLoc loc = l->getStartLoc();
-    return ir::location(loc, l->getHeader()->getParent()->getName());
+    return ir::location(loc, ir::sourceFunction(*l->getHeader()->getTerminator()));
   }
 
   // Whether no path satisfies guard. A constant needs no solver call; a
@@ -4490,7 +4626,7 @@ private:
         divisor = mem.load(st, mem.fromAddress(divisor), IntegerType::get(c.getContext(), width));
       Term zero = enc.assuming(t.eq(divisor, t.bv(0, divisor.width())));
       if (counts(false) && !t.isFalse(zero))
-        assertion(c, t.land(guard, zero), "division by zero", "", c.getArgOperand(2),
+        assertion(c, t.land(guard, zero), "division by zero", "", &divisorCheck,
                   checks::Property::DivisionByZero);
       if (counts(true) && !t.isTrue(zero))
         assertion(c, t.land(guard, t.lnot(zero)),
@@ -4713,7 +4849,7 @@ private:
       if (!t.isFalse(offset))
         assertion(at, t.land(guard, offset),
                   "dereference failure: nonzero offset in function pointer", "",
-                  c.getArgOperand(0), checks::Property::CodeDereference);
+                  &callOffsetCheck, checks::Property::CodeDereference);
       if (!t.isFalse(invalid))
         assertion(at, t.land(guard, invalid), "dereference failure: invalid code pointer", "",
                   &callInvalidCheck, checks::Property::InvalidPointer);
@@ -5335,7 +5471,7 @@ private:
                      digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX, true);
         // Whether stringRead checks that the string ends inside its object,
         // or makes the run incomplete where it cannot (unchecked).
-        checked &= !opts.uninitCheck && accessChecked();
+        checked &= accessChecked();
         // Examined at the next %n, so none after the last.
         if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
           wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
@@ -5835,11 +5971,17 @@ private:
   // A check at inst, violated when violated holds; comment names it. An
   // instruction with several checks tells them apart by what. The driver
   // numbers the checks (checks::number).
+  static std::pair<const void *, const void *> assertionKey(const Instruction &inst,
+                                                            const void *what) {
+    const void *origin = inst.getMetadata("vereda.check.origin");
+    return {origin ? origin : &inst, what};
+  }
+
   void assertion(const Instruction &inst, Term violated, std::string comment,
                  std::string expr, const void *what = nullptr,
                  checks::Property kind = checks::Property::Assertion) {
     claim(kind, ir::location(inst), std::move(comment), std::move(expr), 0, violated,
-          {&inst, what});
+          assertionKey(inst, what));
   }
 
   // Whether the expired-local and bounds checks are made: gated as the
@@ -5985,7 +6127,7 @@ private:
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     bool deferred = tracksLeaks() && defer;
-    auto previous = claims.find({&at, &leakCheck});
+    auto previous = claims.find(assertionKey(at, &leakCheck));
     unsigned index = previous == claims.end() ? checks.size() : previous->second;
     Term was = index < checks.size() ? checks[index].violated : t.boolean(false);
     assertion(at, violated, "dereference failure: forgotten memory", "", &leakCheck,
@@ -6171,6 +6313,30 @@ private:
   }
 
   using ClaimKey = std::pair<const void *, const void *>;
+  using CandidateClaimKey = std::pair<uint64_t, const Loop *>;
+
+  unsigned recordClaim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
+                       std::string expr, unsigned index, Term violated, unsigned slot,
+                       bool inserted) {
+    if (!t.isFalse(violated))
+      ++openClaims;
+    bool viaReachError = reachError || comment == "reach_error";
+    trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
+              viaReachError ? "reach_error" : "", {}, false, slot);
+    if (iterating)
+      iterating->checks.push_back({slot, violated});
+    if (assumingIteration && property != checks::Property::Unwinding &&
+        property != checks::Property::Recursion) {
+      assumedViolations = t.lor(assumedViolations, violated);
+      violated = t.boolean(false);
+    }
+    if (!inserted) {
+      checks[slot].violated = t.lor(checks[slot].violated, violated);
+      return slot;
+    }
+    checks.push_back({property, loc, std::move(comment), std::move(expr), index, violated});
+    return slot;
+  }
 
   // One claim per source construct, keyed by its instruction or loop and
   // what it checks there: reaching it again, in another iteration or
@@ -6178,23 +6344,17 @@ private:
   void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
              std::string expr, unsigned index, Term violated, ClaimKey key) {
     auto [it, inserted] = claims.try_emplace(key, checks.size());
-    if (!t.isFalse(violated))
-      ++openClaims;
-    bool viaReachError = reachError || comment == "reach_error";
-    trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
-              viaReachError ? "reach_error" : "", {}, false, it->second);
-    if (iterating)
-      iterating->checks.push_back({it->second, violated});
-    if (assumingIteration && property != checks::Property::Unwinding &&
-        property != checks::Property::Recursion) {
-      assumedViolations = t.lor(assumedViolations, violated);
-      violated = t.boolean(false);
-    }
-    if (!inserted) {
-      checks[it->second].violated = t.lor(checks[it->second].violated, violated);
-      return;
-    }
-    checks.push_back({property, loc, std::move(comment), std::move(expr), index, violated});
+    recordClaim(property, loc, std::move(comment), std::move(expr), index, violated, it->second,
+                inserted);
+  }
+
+  // Keyed by the candidate's stable id rather than its address in the list,
+  // so an unaffected retained step can resume after another step edits the list.
+  unsigned claimCandidate(const ir::SourceLoc &loc, std::string comment, Term violated,
+                          const analysis::Candidate &c, const Loop *l) {
+    auto [it, inserted] = candidateClaims.try_emplace({c.id, l}, checks.size());
+    return recordClaim(checks::Property::Assertion, loc, std::move(comment), "", 0, violated,
+                       it->second, inserted);
   }
 
   // The one value v takes where guard holds (0 if it holds nowhere), when
@@ -6803,10 +6963,25 @@ private:
   // (Options::incomplete): the run ends UNKNOWN unless a check fails.
   static constexpr uint64_t MaxStringRead = 4096, MaxSymbolicStringRead = 32;
   static constexpr unsigned MaxStringChoices = 64;
+  // Under --ub-uninit-check, the bytes a library call reads at p where
+  // guard holds must be initialised, as a load's are (checkInitRead).
+  // Returns when they are, so that the read stops on a path where not.
+  Term initialisedRead(const Instruction &c, Term guard, Term p, uint64_t bytes,
+                       memory::State &st) {
+    if (!opts.uninitCheck || !counts(false))
+      return t.boolean(true);
+    Term ok = mem.isInitialised(st, p, bytes);
+    if (!t.isTrue(ok))
+      assertion(c, t.land(guard, t.lnot(ok)), "read of uninitialised memory", "", nullptr,
+                checks::Property::UninitialisedRead);
+    return ok;
+  }
   void stringRead(const Instruction &c, Term guard, Term p, memory::State &st,
                   uint64_t limit = UINT64_MAX, bool first = false) {
     unsigned leaves = MaxStringChoices;
-    if (!opts.uninitCheck && limit)
+    // This traversal only emits access, initialisation and incompleteness
+    // checks; none affects a property that does not count memory accesses.
+    if (accessChecked() && limit)
       stringRead(c, guard, p, st, limit, first, leaves);
   }
   void stringRead(const Instruction &c, Term guard, Term p, memory::State &st, uint64_t limit,
@@ -6873,6 +7048,8 @@ private:
       if ((bounded = t.isFalse(within) || (n && n->ule(i))))
         break;
       Term at = mem.advance(p, t.bv(i, w)), zero = t.boolean(false);
+      Term initialised = initialisedRead(c, t.land(all, within), at, 1, st);
+      all = t.land(all, t.lor(t.lnot(within), initialised));
       if (!zeros)
         zero = t.eq(enc.assuming(mem.load(st, at, i8)), t.bv(0, 8));
       for (uint64_t k : zeros ? *zeros : SmallVector<uint64_t, 1>())
@@ -6926,13 +7103,14 @@ private:
   // or envp: POSIX makes each an array of pointers to strings ending with
   // a null pointer. Each pointer is read, through the null one, with the
   // checks storeChecks makes but the write's, so it must lie within the
-  // array's object, and each string through stringRead. A null array is
+  // array's object, and initialised (initialisedRead), and each string
+  // through stringRead. A null array is
   // not read: Linux takes it as empty. The walk must be exact, so an array
   // whose object, size or offset is not known (main's argv, whose size
   // follows argc), or with more than MaxStringRead bytes to walk, ends the
   // run UNKNOWN.
   void stringArrayRead(const Instruction &c, Term guard, Value *a, memory::State &st) {
-    if (opts.uninitCheck)
+    if (!accessChecked())
       return;
     Type *ptrTy = a->getType();
     uint64_t w = mem.layout().getTypeStoreSize(ptrTy).getFixedValue();
@@ -6942,7 +7120,7 @@ private:
     Term p = enc.value(a), ok, x, y;
     const APInt *nullSide;
     if (t.choice(p, ok, x, y) && (nullSide = t.constant(mem.object(y))) && nullSide->isZero()) {
-      if (accessChecked() && !t.isTrue(mem.equal(y, mem.null())))
+      if (!t.isTrue(mem.equal(y, mem.null())))
         assertion(c, t.land(guard, t.lnot(ok)), "dereference failure: NULL pointer", "",
                   &nullCheck[0], checks::Property::NullDereference);
       p = x, guard = t.land(guard, ok);
@@ -6962,6 +7140,7 @@ private:
         return;
       if (i * w >= MaxStringRead)
         throw Unsupported("an exec array of strings too long to read");
+      guard = t.land(guard, initialisedRead(c, guard, at, w, st));
       Term e = enc.assuming(mem.load(st, at, ptrTy));
       guard = t.land(guard, enc.assuming(t.lnot(mem.equal(e, mem.null()))));
       stringRead(c, guard, e, st, UINT64_MAX, true);
@@ -7194,6 +7373,7 @@ private:
     size_t checks = 0, trace = 0;
     SmallVector<encode::Term, 16> violated;
     DenseMap<ClaimKey, unsigned> claims;
+    DenseMap<CandidateClaimKey, unsigned> candidateClaims;
     DenseMap<const CallBase *, unsigned> recursionNumber;
     DenseMap<const Function *, unsigned> recursionsIn;
     SmallPtrSet<const Loop *, 8> summarised;
@@ -7241,6 +7421,7 @@ private:
   // library model, which has none, is reported there.
   const CallBase *site = nullptr;
   DenseMap<ClaimKey, unsigned> claims; // source construct -> index in checks
+  DenseMap<CandidateClaimKey, unsigned> candidateClaims; // candidate id & loop -> index in checks
   const char literals = 0; // what the checks of writes into string literals check
   DenseMap<const CallBase *, unsigned> recursionNumber;
   DenseMap<const Function *, unsigned> recursionsIn;

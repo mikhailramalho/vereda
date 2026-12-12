@@ -1522,7 +1522,30 @@ static void settleOverflowChecks(Module &m) {
         }))
       continue;
     LazyValueInfo lvi(&f, &ac);
+    DominatorTree rangeDT(f);
+    // LVI can lose a loop-invariant operand's entry constraint while solving
+    // the cycle of an inner loop. Query its dominating contexts as well. The
+    // operand must already be defined there; otherwise a phi from a later
+    // iteration would not denote the value constrained at that context.
+    auto rangeAt = [&](const Use &use) {
+      ConstantRange range = lvi.getConstantRangeAtUse(use, false);
+      auto *at = cast<Instruction>(use.getUser());
+      Value *value = use.get();
+      if (isa<Constant>(value))
+        return range;
+      auto *definition = dyn_cast<Instruction>(value);
+      auto *block = rangeDT.getNode(at->getParent());
+      for (auto *node = block ? block->getIDom() : nullptr; node;
+           node = node->getIDom()) {
+        Instruction *context = node->getBlock()->getTerminator();
+        if (definition && !rangeDT.dominates(definition, context))
+          break;
+        range = range.intersectWith(lvi.getConstantRange(value, context, false));
+      }
+      return range;
+    };
     SmallVector<WeakVH, 8> settled;
+    SmallVector<WithOverflowInst *, 8> proved;
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *bit = dyn_cast<ExtractValueInst>(&i);
       auto *wo = bit ? dyn_cast<WithOverflowInst>(bit->getAggregateOperand()) : nullptr;
@@ -1530,16 +1553,38 @@ static void settleOverflowChecks(Module &m) {
         continue;
       ConstantRange left = lvi.getConstantRangeAtUse(wo->getArgOperandUse(0), false);
       ConstantRange right = lvi.getConstantRangeAtUse(wo->getArgOperandUse(1), false);
+      auto noWrap = [&] {
+        return ConstantRange::makeGuaranteedNoWrapRegion(wo->getBinaryOp(), right,
+                                                        wo->getNoWrapKind()).contains(left);
+      };
+      if (!left.isEmptySet() && !right.isEmptySet() && !noWrap()) {
+        left = rangeAt(wo->getArgOperandUse(0));
+        right = rangeAt(wo->getArgOperandUse(1));
+      }
       // An empty range is code LazyValueInfo holds unreachable; leave it.
-      if (left.isEmptySet() || right.isEmptySet() ||
-          !ConstantRange::makeGuaranteedNoWrapRegion(wo->getBinaryOp(), right, wo->getNoWrapKind())
-               .contains(left))
+      if (left.isEmptySet() || right.isEmptySet() || !noWrap())
         continue;
       for (User *u : bit->users())
         if (auto *br = dyn_cast<CondBrInst>(u))
           settled.push_back(br);
+      if (!is_contained(proved, wo))
+        proved.push_back(wo);
       bit->replaceAllUsesWith(ConstantInt::getFalse(m.getContext()));
       bit->eraseFromParent();
+    }
+    // Expose the proved arithmetic as CVP does. Its no-wrap flag lets the
+    // following passes derive a counter's lower bound through its phi, which
+    // clearing only the overflow extract cannot express.
+    for (WithOverflowInst *wo : proved) {
+      IRBuilder<> builder(wo);
+      Value *result = builder.CreateBinOp(wo->getBinaryOp(), wo->getLHS(), wo->getRHS());
+      if (auto *op = dyn_cast<BinaryOperator>(result)) {
+        op->setHasNoSignedWrap(wo->isSigned());
+        op->setHasNoUnsignedWrap(!wo->isSigned());
+      }
+      Value *aggregate = builder.CreateInsertValue(Constant::getNullValue(wo->getType()), result, 0);
+      wo->replaceAllUsesWith(aggregate);
+      wo->eraseFromParent();
     }
     for (WeakVH &handle : settled) {
       auto *br = cast_or_null<CondBrInst>(handle);
@@ -1689,13 +1734,37 @@ static int streamArgument(StringRef name) {
       .Default(-1);
 }
 
+// Checks that arg, a contracted argument, is not null.
+static void checkNonnull(IRBuilder<> &b, Value *arg) {
+  Module &m = *b.GetInsertBlock()->getModule();
+  FunctionCallee check =
+      m.getOrInsertFunction("__vereda_check_nonnull", b.getVoidTy(), arg->getType());
+  auto *fn = cast<Function>(check.getCallee());
+  fn->setDoesNotThrow();
+  fn->setOnlyAccessesInaccessibleMemory();
+  fn->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+  b.CreateCall(check, {arg});
+}
+
 // Clang's nonnull-attribute checks retain source declaration contracts that
 // are not represented by LLVM parameter attributes. Raw IR may instead carry
 // nonnull on a declaration or call. Preserve those contracts before stripping
 // UB assumptions, and leave definitions (including later library models) alone.
 // The stream of a stdio call (streamArgument) is checked whatever the
-// declaration says.
+// declaration says. An indirect call's target is known only after mem2reg,
+// which may make the call direct, or once lowerCalls has. Until then the
+// call is marked vereda.indirect and the declaration's contract stays a
+// vereda.nonnull mark on its parameter, which lowerCalls checks for each of
+// the call's targets (#1536) unless the call's own nonnull was checked here.
 static void checkNonnullArguments(Module &m, bool enabled) {
+  if (enabled)
+    for (Function &f : m)
+      if (f.isDeclaration() && !f.isIntrinsic())
+        for (unsigned n = 0; n < f.arg_size(); ++n)
+          if (f.getArg(n)->getType()->isPointerTy() &&
+              (f.hasParamAttribute(n, Attribute::NonNull) ||
+               int(n) == streamArgument(f.getName())))
+            f.addParamAttr(n, Attribute::get(m.getContext(), "vereda.nonnull"));
   // The arguments clang's handlers check, by the location of their call: a
   // stream so checked, declared nonnull by <stdio.h>, needs no second check.
   DenseSet<std::pair<const DILocation *, const Value *>> handled;
@@ -1732,16 +1801,12 @@ static void checkNonnullArguments(Module &m, bool enabled) {
              (int(n) != stream || handled.contains({c->getDebugLoc().get(), arg}))))
           continue;
         IRBuilder<> b(c);
-        b.SetCurrentDebugLocation(c->getDebugLoc());
-        FunctionCallee check = m.getOrInsertFunction(
-            "__vereda_check_nonnull", b.getVoidTy(), arg->getType());
-        auto *fn = cast<Function>(check.getCallee());
-        fn->setDoesNotThrow();
-        fn->setOnlyAccessesInaccessibleMemory();
-        fn->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(),
-                                                          CaptureInfo::none()));
-        b.CreateCall(check, {arg});
+        checkNonnull(b, arg);
+        if (!callee) // checked whatever the target
+          c->addParamAttr(n, Attribute::get(m.getContext(), "vereda.nonnull"));
       }
+      if (!callee)
+        c->setMetadata("vereda.indirect", MDNode::get(m.getContext(), {}));
     }
 }
 
@@ -2285,7 +2350,7 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
   for (Function &f : m)
     for (Instruction &inst : instructions(f))
       if (auto *c = dyn_cast<CallInst>(&inst))
-        if (!c->isInlineAsm() && !c->getCalledFunction())
+        if (!c->isInlineAsm() && (!c->getCalledFunction() || c->getMetadata("vereda.indirect")))
           calls.push_back(c);
   if (calls.empty())
     return;
@@ -2309,8 +2374,22 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
   // block moved K^2 instructions and made K^2 bytes of names.
   for (CallInst *c : reverse(calls)) {
     IRBuilder<> b(c);
+    // The contracts checkNonnullArguments marked on target f and did not
+    // check at c. The mark goes first, so that the calls cloned from c lack it.
+    bool indirect = c->getMetadata("vereda.indirect");
+    c->setMetadata("vereda.indirect", nullptr);
+    auto checkContracts = [&](Function &f) {
+      if (!indirect)
+        return;
+      for (unsigned n = 0; n < c->arg_size(); ++n)
+        if (c->getArgOperand(n)->getType()->isPointerTy() &&
+            f.getAttributes().hasParamAttr(n, "vereda.nonnull") &&
+            !c->getAttributes().hasParamAttr(n, "vereda.nonnull"))
+          checkNonnull(b, c->getArgOperand(n));
+    };
     if (auto *f = calledFunction(*c)) {
-      if (f->isDeclaration() || !compatible(*c, *f, dl))
+      checkContracts(*f); // the call mem2reg made direct
+      if (f->isDeclaration() || c->getCalledFunction() || !compatible(*c, *f, dl))
         continue; // bodyless ones go by name; the walker rejects the others
       Value *r = callAs(b, *c, *f, dl).second;
       if (!c->use_empty())
@@ -2345,6 +2424,7 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
       result = PHINode::Create(c->getType(), 0, "", tail->begin());
     auto branch = [&](Function &f, BasicBlock *from) {
       b.SetInsertPoint(from);
+      checkContracts(f);
       auto [direct, r] = callAs(b, *c, f, dl);
       if (certificate)
         direct->setMetadata("vereda.closed.targets", certificate);
@@ -4662,6 +4742,7 @@ Error separateInductionCalls(Function &entry) {
     });
   }
   bool changed = false, promote = false;
+  SmallPtrSet<Function *, 16> tagged;
   // Only a function with such a loop of its own is expanded, never a wrapper
   // that only calls one: wrappers nested N deep would make 2^N copies. Calls
   // inside loops stay in the nested-step audit and unrolling. Single-entry
@@ -4689,10 +4770,24 @@ Error separateInductionCalls(Function &entry) {
           (!g->getSubprogram() &&
            is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
         continue;
+      // Only copied functions need origins. Retain tags inherited from
+      // inner callees, which were expanded earlier in this order.
+      SmallVector<Instruction *, 16> added;
+      if (!tagged.contains(g))
+        for (Instruction &i : instructions(*g))
+          if (!i.getMetadata("vereda.check.origin")) {
+            i.setMetadata("vereda.check.origin", MDNode::getDistinct(
+                i.getContext(), {MDString::get(i.getContext(), g->getName())}));
+            added.push_back(&i);
+          }
       InlineFunctionInfo info;
       if (InlineFunction(*c, info).isSuccess()) {
+        tagged.insert(g);
         changed = true;
         promote |= singleAlloca;
+      } else {
+        for (Instruction *i : added)
+          i->setMetadata("vereda.check.origin", nullptr);
       }
     }
   if (!changed)
@@ -5340,8 +5435,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return createStringError(inconvertibleErrorCode(), StringRef(msg).rtrim());
   }
   for (Function &f : *module)
-    for (Instruction &i : instructions(f))
+    for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
+      i.setMetadata("vereda.indirect", nullptr);
+    }
   if (hasMustProgress(*module))
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");

@@ -440,6 +440,11 @@ private:
     Term x, sign; // sign: copysign's second operand
   };
   llvm::DenseMap<const void *, SignOp> signOps;
+  // Retaining the snapshot makes mutations copy on write, so identity is
+  // a version even when narrow calls set between two of its queries.
+  Facts narrowFacts;
+  uint64_t narrowVersion = 0;
+  Terms::NarrowMemo narrowMemo;
   // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id,
   // and the nodes its walks of data folded in full (Terms::assuming's memo):
   // a value built from an earlier one is walked down to that one only.

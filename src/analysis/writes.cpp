@@ -4,6 +4,7 @@
 #include "util/unsupported.h"
 
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -63,11 +64,12 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
     return LocalInteger{a, offset.getZExtValue(), offset.getZExtValue(),
                         size->getFixedValue()};
   }
-  if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub)
+  if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub &&
+      i->getOpcode() != Instruction::Or)
     return std::nullopt;
   auto base = localInteger(i->getOperand(0), depth + 1);
   const Value *delta = i->getOperand(1);
-  if (!base && i->getOpcode() == Instruction::Add) {
+  if (!base && (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or)) {
     base = localInteger(i->getOperand(1), depth + 1);
     delta = i->getOperand(0);
   }
@@ -77,7 +79,16 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
                                     /*UseInstrInfo=*/false);
   uint64_t low = known.getMinValue().getZExtValue();
   uint64_t high = known.getMaxValue().getZExtValue();
-  if (i->getOpcode() == Instruction::Add) {
+  if (i->getOpcode() == Instruction::Or) {
+    // OR is addition only when every set bit is known zero in the address.
+    // A fixed offset below the allocation's alignment determines its low bits;
+    // do not rely on the instruction's disjoint/poison promise.
+    uint64_t align = base->object->getAlign().value();
+    if (base->low != base->high || base->low >= align || high >= align ||
+        (base->low & ~known.Zero.getZExtValue()))
+      return std::nullopt;
+  }
+  if (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or) {
     if (high > base->size - base->high)
       return std::nullopt;
     base->low += low;
@@ -100,6 +111,60 @@ const AllocaInst *frameLocalAddress(const Value *v) {
   auto local = localInteger(cast->getOperand(0));
   return local && local->object->getFunction() == cast->getFunction()
              ? local->object : nullptr;
+}
+
+// A pointer stored here cannot be observed: no byte of the container is
+// read, and neither its pointer nor an integer address leaves this frame.
+// This also covers CIL's bounded integer addresses of fields. Merely proving
+// the container noncaptured would not suffice: a load could export its bytes.
+static bool unreadLocal(const Value *slot, const Function *owner) {
+  APInt offset(owner->getDataLayout().getPointerSizeInBits(), 0);
+  const Value *root = slot->stripAndAccumulateConstantOffsets(
+      owner->getDataLayout(), offset, true);
+  auto *a = dyn_cast<AllocaInst>(root);
+  if (!a)
+    a = frameLocalAddress(root);
+  if (!a || !a->isStaticAlloca() || a->getFunction() != owner)
+    return false;
+  SmallVector<const Value *, 8> work{a};
+  SmallPtrSet<const Value *, 32> seen;
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (const Use &use : v->uses()) {
+      auto *i = dyn_cast<Instruction>(use.getUser());
+      if (!i || i->getFunction() != owner)
+        return false;
+      if (isa<GetElementPtrInst, BitCastInst>(i)) {
+        work.push_back(i);
+      } else if (isa<PtrToIntInst>(i) || i->getOpcode() == Instruction::Add ||
+                 i->getOpcode() == Instruction::Sub || i->getOpcode() == Instruction::Or) {
+        auto local = localInteger(i);
+        if (!local || local->object != a)
+          return false;
+        work.push_back(i);
+      } else if (isa<IntToPtrInst>(i)) {
+        if (frameLocalAddress(i) != a)
+          return false;
+        work.push_back(i);
+      } else if (auto *store = dyn_cast<StoreInst>(i)) {
+        if (&use != &store->getOperandUse(1))
+          return false;
+      } else if (auto *call = dyn_cast<CallBase>(i)) {
+        if (isa<LifetimeIntrinsic>(call))
+          continue;
+        if (!call->isArgOperand(&use))
+          return false;
+        unsigned arg = call->getArgOperandNo(&use);
+        if (!call->doesNotCapture(arg) || !call->doesNotAccessMemory(arg))
+          return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 bool framePrivateLocal(const AllocaInst *a) {
@@ -153,7 +218,8 @@ bool framePrivateLocal(const AllocaInst *a) {
             if (frameLocalAddress(i) != a || !addresses(i))
               return false;
           } else if (i->getOpcode() == Instruction::Add ||
-                     i->getOpcode() == Instruction::Sub) {
+                     i->getOpcode() == Instruction::Sub ||
+                     i->getOpcode() == Instruction::Or) {
             auto local = localInteger(i);
             if (!local || local->object != a)
               return false;
@@ -171,6 +237,10 @@ bool framePrivateLocal(const AllocaInst *a) {
         escaped |= !local || local->object != a || !integers(cast);
         return escaped ? Stop : ContinueIgnoringReturn;
       }
+      if (auto *store = dyn_cast<StoreInst>(u->getUser());
+          store && u == &store->getOperandUse(0) &&
+          unreadLocal(store->getPointerOperand(), a->getFunction()))
+        return ContinueIgnoringReturn;
       escaped |= capturesAnything(ci.UseCC);
       return escaped ? Stop : Continue;
     }
@@ -356,6 +426,7 @@ struct Writes {
   DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
   SmallVector<const CallBase *, 8> callSites;
   SmallSetVector<const Argument *, 4> formals;
+  SmallSetVector<const Value *, 4> foreignRoots;
   SmallPtrSet<const Function *, 8> walked;
   SmallVector<const Function *, 8> pending;
 
@@ -442,7 +513,9 @@ struct Writes {
               result.pointerRoots.insert(o);
               continue;
             }
-            rejectExtended("a loop transition writing through a foreign callee pointer");
+            result.usesMappedRoots = true;
+            foreignRoots.insert(o);
+            continue;
           }
           result.pointerRoots.insert(o);
         }
@@ -659,10 +732,15 @@ struct Writes {
             }
             f.roots.insert(found->second.begin(), found->second.end());
           } else {
-            if (auto *i = dyn_cast<Instruction>(v);
-                i && !isa<AllocaInst>(i) && i->getFunction() != owner)
-              throw Unsupported("a loop transition mapping a foreign instruction root");
-            f.roots.insert(v);
+            if (auto *op = dyn_cast<Operator>(v);
+                op && op->getOpcode() == Instruction::IntToPtr) {
+              foreignRoots.insert(v);
+            } else {
+              if (auto *i = dyn_cast<Instruction>(v);
+                  i && !isa<AllocaInst>(i) && i->getFunction() != owner)
+                throw Unsupported("a loop transition mapping a foreign instruction root");
+              f.roots.insert(v);
+            }
           }
           ++f.next;
         }
@@ -677,6 +755,148 @@ struct Writes {
           result.objects.insert(v);
         else
           result.pointerRoots.insert(v);
+      }
+    }
+  }
+
+  // Integer arithmetic has lost LLVM pointer provenance. Recover it only
+  // from fixed storage, through every call site, proving every intermediate
+  // address remains in that storage (one-past is allowed as an address).
+  void mapForeignRoots() {
+    struct Address {
+      const Value *object;
+      uint64_t low, high, size;
+    };
+    using Addresses = SmallVector<Address, 4>;
+    const DataLayout &dl = l.getHeader()->getModule()->getDataLayout();
+    unsigned bits = dl.getPointerSizeInBits();
+    SmallPtrSet<const Value *, 16> active;
+    DenseMap<const Value *, Addresses> memo;
+    const Value *unresolved = nullptr;
+    auto refuse = [&]() -> void {
+      std::string detail;
+      raw_string_ostream out(detail);
+      if (auto *i = dyn_cast_or_null<Instruction>(unresolved))
+        out << " in " << i->getFunction()->getName() << ": " << *i;
+      else if (unresolved)
+        out << ": " << *unresolved;
+      throw Unsupported("a loop transition writing through a foreign callee pointer" + detail);
+    };
+    std::function<Addresses(const Value *)> resolve = [&](const Value *v) -> Addresses {
+      if (auto found = memo.find(v); found != memo.end())
+        return found->second;
+      if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())
+        refuse();
+      if (!active.insert(v).second)
+        refuse();
+      auto cleanup = scope_exit([&] { active.erase(v); });
+      Addresses out;
+      if (auto *a = dyn_cast<AllocaInst>(v)) {
+        auto size = a->getAllocationSize(dl);
+        if (!a->isStaticAlloca() || !size || size->isScalable())
+          refuse();
+        if (a->getFunction() == l.getHeader()->getParent() && l.contains(a))
+          refuse();
+        out.push_back({a, 0, 0, size->getFixedValue()});
+      } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
+        if (!g->getValueType()->isSized() || g->isDeclaration())
+          refuse();
+        TypeSize size = dl.getTypeAllocSize(g->getValueType());
+        if (size.isScalable())
+          refuse();
+        out.push_back({g, 0, 0, size.getFixedValue()});
+      } else if (auto *a = dyn_cast<Argument>(v)) {
+        if (a->getParent() == l.getHeader()->getParent())
+          refuse();
+        for (const CallBase *call : callSites)
+          if (ir::calledFunction(*call) == a->getParent()) {
+            const Value *actual = ir::calledArgument(*call, *a);
+            if (!actual)
+              refuse();
+            out.append(resolve(actual));
+          }
+        if (out.empty())
+          refuse();
+      } else if (auto *g = dyn_cast<GEPOperator>(v)) {
+        APInt offset(bits, 0);
+        if (g->getPointerAddressSpace() || !g->accumulateConstantOffset(dl, offset) ||
+            offset.isNegative() || bits > 64)
+          refuse();
+        out = resolve(g->getPointerOperand());
+        uint64_t delta = offset.getZExtValue();
+        for (Address &a : out) {
+          if (delta > a.size - a.high)
+            refuse();
+          a.low += delta;
+          a.high += delta;
+        }
+      } else if (auto *s = dyn_cast<SelectInst>(v)) {
+        out = resolve(s->getTrueValue());
+        out.append(resolve(s->getFalseValue()));
+      } else if (auto *op = dyn_cast<Operator>(v)) {
+        unsigned code = op->getOpcode();
+        if (code == Instruction::PtrToInt || code == Instruction::IntToPtr) {
+          Type *integer = code == Instruction::PtrToInt ? v->getType()
+                                                       : op->getOperand(0)->getType();
+          Type *pointer = code == Instruction::PtrToInt ? op->getOperand(0)->getType()
+                                                       : v->getType();
+          if (!integer->isIntegerTy(bits) || bits > 64 ||
+              pointer->getPointerAddressSpace())
+            refuse();
+          out = resolve(op->getOperand(0));
+        } else if (code == Instruction::Add || code == Instruction::Sub) {
+          if (!v->getType()->isIntegerTy(bits) || bits > 64)
+            refuse();
+          const Value *base = op->getOperand(0), *delta = op->getOperand(1);
+          try {
+            out = resolve(base);
+          } catch (const Unsupported &) {
+            if (code != Instruction::Add)
+              throw;
+            // Addition is commutative. LLVM can move a bounded index to
+            // the left of the address; both orientations need the same proof.
+            std::swap(base, delta);
+            out = resolve(base);
+          }
+          KnownBits known = computeKnownBits(delta, dl, nullptr, nullptr, nullptr,
+                                            /*UseInstrInfo=*/false);
+          if (known.hasConflict())
+            refuse();
+          uint64_t low = known.getMinValue().getZExtValue();
+          uint64_t high = known.getMaxValue().getZExtValue();
+          if (low > high)
+            refuse();
+          for (Address &a : out) {
+            if (code == Instruction::Add) {
+              if (high > a.size - a.high)
+                refuse();
+              a.low += low;
+              a.high += high;
+            } else {
+              if (high > a.low)
+                refuse();
+              a.low -= high;
+              a.high -= low;
+            }
+          }
+        } else if (code == Instruction::BitCast && v->getType()->isPointerTy()) {
+          out = resolve(op->getOperand(0));
+        } else {
+          refuse();
+        }
+      } else {
+        refuse();
+      }
+      memo.try_emplace(v, out);
+      return out;
+    };
+    for (const Value *v : foreignRoots) {
+      unresolved = v;
+      for (const Address &a : resolve(v)) {
+        auto *local = dyn_cast<AllocaInst>(a.object);
+        if (!local || local->getFunction() == l.getHeader()->getParent())
+          result.objects.insert(a.object);
+        // Private callee objects do not exist in the header pre-state.
       }
     }
   }
@@ -729,8 +949,10 @@ LoopWrites scan(const Loop &l) {
     for (const AllocaInst *a : w.calleeLocals)
       if (!framePrivateLocal(a))
         throw Unsupported("a loop transition with an allocation in its body");
-    if (w.result.usesMappedRoots)
+    if (w.result.usesMappedRoots) {
       w.mapFormals();
+      w.mapForeignRoots();
+    }
   }
   // A string call does not add its own target to the write set. Require
   // every possible object to be covered by an independent loop write.

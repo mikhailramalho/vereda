@@ -1,0 +1,17 @@
+// RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 8
+// EXPECT: ^VERIFICATION UNKNOWN
+extern unsigned __VERIFIER_nondet_uint(void);
+extern void reach_error(void);
+struct node { unsigned value; struct node *next; };
+struct node a, b;
+int main(void) {
+  a.next = &b;
+  b.next = &a;
+  struct node *p = &a;
+  while (__VERIFIER_nondet_uint()) {
+    p->next = __VERIFIER_nondet_uint() ? &a : &b;
+    p = p->next;
+    if (p != &a && p != &b) reach_error();
+  }
+  return 0;
+}

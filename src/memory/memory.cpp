@@ -2230,6 +2230,24 @@ State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bo
     else
       allSeparate = false;
   }
+  // These partitions use the same whole-pointer index. Dispatch arrays
+  // before selecting a byte: select(ite(c, a, b), i) is exactly
+  // ite(c, select(a, i), select(b, i)). Successive bytes then share the
+  // array dispatch instead of building one select per object per byte.
+  // Offset-indexed and element arrays still need readOwn's projection.
+  if (!sep.empty() && llvm::all_of(sep, [&](const auto &entry) {
+        return !owned.count(entry.first) && !shifts.lookup(entry.first);
+      })) {
+    Term data = allSeparate ? sep.front().second->data : st.data;
+    Term prov = withProvenance ? (allSeparate ? sep.front().second->prov : st.prov) : Term();
+    for (const auto &[o, own] : sep) {
+      Term is = t.eq(objTerm, t.bv(o, ObjBits));
+      data = t.ite(is, own->data, data);
+      if (withProvenance)
+        prov = t.ite(is, own->prov, prov);
+    }
+    return {t.select(data, at), withProvenance ? t.select(prov, at) : Term()};
+  }
   State::Cell r;
   if (!allSeparate)
     r = {t.select(st.data, at), withProvenance ? t.select(st.prov, at) : Term()};
@@ -3009,8 +3027,22 @@ Term Memory::load(State &st, Term p, Type *ty) {
   // Read a finite choice of fully known constant pointers before prepare()
   // flushes their bytes. Joining whole values preserves the pointer guards;
   // dispatching each byte over separate object arrays loses that sharing.
+  auto readChoice = [&](Term at, Term &c, Term &x, Term &y) {
+    if (t.choice(at, c, x, y))
+      return true;
+    // A field GEP can leave the object choice under an extract while its
+    // offset is constant. Project that choice without distributing a
+    // symbolic offset or separating correlated object/offset choices.
+    Term off = offset(at), obj = object(at);
+    if (t.constant(off) && t.projectedChoice(obj, c, x, y)) {
+      x = ptr(x, off);
+      y = ptr(y, off);
+      return true;
+    }
+    return false;
+  };
   Term choiceCond, choiceLeft, choiceRight;
-  if (!ty->isPointerTy() && t.choice(p, choiceCond, choiceLeft, choiceRight)) {
+  if (!ty->isPointerTy() && readChoice(p, choiceCond, choiceLeft, choiceRight)) {
     auto readKnownChoice = [&]() -> Term {
       SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
       llvm::DenseMap<const void *, Term> values;
@@ -3019,7 +3051,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
         if (values.contains(at.id()))
           continue;
         Term c, x, y;
-        if (t.choice(at, c, x, y)) {
+        if (readChoice(at, c, x, y)) {
           if (ready)
             values[at.id()] = t.ite(c, values.lookup(x.id()), values.lookup(y.id()));
           else {

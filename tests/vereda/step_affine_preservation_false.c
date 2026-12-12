@@ -2,8 +2,9 @@
 // RUN: -m64 --k-induction --max-k-step 16
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// A candidate equality (y == c) that breaks on a later iteration must be
-// refuted by its preservation check without assuming its own postcondition.
+// y == c breaks on the iteration where count is 4. The candidates propose
+// only c == count (one path changes y by 2), which the step assumes and
+// learns; that equality must not hide the broken y == c.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
 

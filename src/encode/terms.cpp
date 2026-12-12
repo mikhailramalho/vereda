@@ -1654,6 +1654,62 @@ bool Terms::negates(const Ref &c, const Ref &x, const Node *nx) const {
   return nc && nc->op == Op::Not && nc->a == x;
 }
 
+bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
+  auto unequal = [&](const Ref &term) -> const Node * {
+    const Node *n = node(term);
+    if (!n || n->op != Op::Not)
+      return nullptr;
+    n = node(n->a);
+    return n && n->op == Op::Eq && n->a.isBV() ? n : nullptr;
+  };
+  const Node *cmp = unequal(inequality);
+  if (!cmp)
+    return false;
+  // Either operand may be the choice. Never expand comparisons into a
+  // cross product of their arms: collect excluded values by term identity.
+  for (const Ref &value : {cmp->a, cmp->b}) {
+    const Node *root = node(value);
+    if (!root || root->op != Op::Ite)
+      continue;
+    llvm::DenseSet<const void *> excluded;
+    llvm::SmallVector<Ref, 16> work{guard, inequality};
+    llvm::DenseSet<const void *> seen;
+    while (!work.empty()) {
+      Ref at = work.pop_back_val();
+      if (!seen.insert(at.id()).second)
+        continue;
+      const Node *n = node(at);
+      if (n && n->op == Op::And) {
+        work.push_back(n->a);
+        work.push_back(n->b);
+      } else if (const Node *eq = unequal(at)) {
+        if (eq->a == value)
+          excluded.insert(eq->b.id());
+        if (eq->b == value)
+          excluded.insert(eq->a.id());
+      }
+    }
+    work.push_back(value);
+    seen.clear();
+    bool covered = true;
+    while (!work.empty()) {
+      Ref at = work.pop_back_val();
+      if (excluded.contains(at.id()) || !seen.insert(at.id()).second)
+        continue;
+      const Node *n = node(at);
+      if (!n || n->op != Op::Ite) {
+        covered = false;
+        break;
+      }
+      work.push_back(n->b);
+      work.push_back(n->c);
+    }
+    if (covered)
+      return true;
+  }
+  return false;
+}
+
 Ref Terms::land(const Ref &a, const Ref &b) {
   Ref lhs = a, rhs = b;
   for (;;) {
@@ -1687,6 +1743,8 @@ Ref Terms::land(const Ref &a, const Ref &b) {
     // false, which prunes the edge while it is walked.
     if (int k = settles(lhs, rhs))
       return k > 0 ? lhs : boolean(false);
+    if (excludesChoice(lhs, rhs) || excludesChoice(rhs, lhs))
+      return boolean(false);
     return make({Op::And, lhs, rhs});
   }
 }
@@ -2960,15 +3018,48 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 }
 
 void Terms::narrow(const Ref &cond, bool holds, Known known,
-                   llvm::function_ref<void(const Ref &, const Bounds &)> set) {
+                   llvm::function_ref<void(const Ref &, const Bounds &)> set,
+                   NarrowMemo *memo, llvm::function_ref<uint64_t()> version) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
+  assert((!memo || version) && "a retained narrow memo needs a facts version");
+  NarrowMemo local;
+  if (!memo)
+    memo = &local;
+  uint64_t localVersion = 0;
+  auto sync = [&] {
+    uint64_t v = version ? version() : localVersion;
+    if (memo->version != v || memo->boundsVersion != boundsVersion) {
+      memo->results.clear();
+      memo->facts.clear();
+      memo->scratchClears = ~uint64_t(0);
+      memo->version = v;
+      memo->boundsVersion = boundsVersion;
+    }
+  };
+  auto facts = [&](const Ref &x) -> std::optional<Bounds> {
+    auto [it, fresh] = memo->facts.try_emplace(x.id());
+    if (fresh && known)
+      it->second = known(x);
+    return it->second;
+  };
   // e's bounds under known as they are now.
   auto now = [&](const Ref &e) {
+    sync();
+    if (auto it = memo->results.find(e.id()); it != memo->results.end()) {
+      // Keep scratch only when no other query or facts change replaced it.
+      // Otherwise invalidate assuming's generation even without a new walk.
+      if (!constant(e)) {
+        if (memo->scratchClears != scratchClears)
+          clearScratch();
+        memo->scratchClears = scratchClears;
+      }
+      return it->second;
+    }
     unsigned w = e.width();
     Bounds b{0, umax(w), smin(w), smax(w)};
-    std::optional<Bounds> f = known ? known(e) : std::nullopt;
+    std::optional<Bounds> f = facts(e);
     if (const APInt *c = constant(e)) {
       // Match rangeOf's point and srange's signed intersection without
       // touching scratch. Other srange callers retain constant entries:
@@ -2979,13 +3070,16 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
         b.slo = b.shi = v;
     } else {
       clearScratch(); // set may have moved a bound since the last query
-      if (std::optional<Range> r = rangeOf(e, known, &f))
+      if (std::optional<Range> r = rangeOf(e, known ? Known(facts) : Known(), &f))
         b.ulo = r->lo, b.uhi = r->hi;
-      if (auto s = srange(e, known, &f))
+      if (auto s = srange(e, known ? Known(facts) : Known(), &f))
         b.slo = s->first, b.shi = s->second;
     }
     if (f)
       b.excluded = f->excluded;
+    if (!constant(e))
+      memo->scratchClears = scratchClears;
+    memo->results[e.id()] = b;
     return b;
   };
   // Gives e the bounds b, when they are tighter than was and hold some
@@ -3022,6 +3116,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     if (b.ulo > b.uhi || b.slo > b.shi || b == was || constant(e))
       return;
     set(e, b);
+    ++localVersion;
     // zext(x) <= 9 is x <= 9, and sext(x) >= -3 is x >= -3 as signed numbers;
     // zext(x) != 5 is x != 5, and sext(x) != -3 is x != -3.
     const Node *x = node(e);

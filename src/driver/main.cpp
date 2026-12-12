@@ -658,14 +658,17 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       info() << "Solving inductive step k = " << k << "\n";
       outs().flush();
       vereda::util::Stopwatch solveTime;
-      // Positions in candidates.list of every candidate whose check is true
-      // in the model of the first failing check. Each is refuted under the
-      // same hypotheses, and fewer hypotheses never rescue it, so they are
-      // dropped together. Only while no inner loop is replaced: a refined
-      // transition can keep a candidate that its unrefined one refutes
+      // Positions in candidates.list of every candidate refuted under the
+      // current hypotheses. Once a candidate check fails, the first model
+      // drops every candidate it violates, and any still-unchecked candidate
+      // is queried individually on the same solver (each SAT model sweeping
+      // the rest), avoiding a joined disjunction over holding candidates.
+      // Fewer hypotheses never rescue a refuted candidate, so all are dropped
+      // together. Only while no inner loop is replaced: a refined transition
+      // can keep a candidate that its unrefined one refutes
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
-      auto decideStep = [&]() {
+      auto decideStep = [&](bool exact) {
         auto ignore = [](const vereda::checks::Check &, vereda::solver::Model &) {};
         refuted.clear();
         auto collect = [&](const vereda::checks::Check &, vereda::solver::Model &model) {
@@ -674,8 +677,26 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
               if (const APInt *v = model.value(state.checks[i].violated); v && v->isOne())
                 refuted.push_back(n);
         };
-        if (abstractInner.empty())
-          return vereda::solver::decide(state.terms, state.checks, false, false, collect);
+        if (abstractInner.empty()) {
+          auto result = vereda::solver::decide(state.terms, state.checks, false, false, collect);
+          // Refute in a batch only on an exact model. The flags are read
+          // after the solve, so they cover every term built so far.
+          bool exactModel = exact || (!state.terms.hasAbstractDivisions() &&
+                                      !state.terms.hasAbstractFloatingPoint());
+          if (exactModel && result.kind == vereda::solver::Verdict::Violated &&
+              is_contained(candidates.checks, size_t(result.check - state.checks.data()))) {
+            for (size_t n : refuted)
+              if (size_t i = candidates.checks[n]; i != SIZE_MAX)
+                result.status[i] = vereda::solver::Status::Fails;
+            vereda::solver::refuteRemaining(state.terms, state.checks, result, candidates.checks);
+            refuted.clear();
+            for (size_t n = 0; n < candidates.checks.size(); ++n)
+              if (size_t i = candidates.checks[n];
+                  i != SIZE_MAX && result.status[i] == vereda::solver::Status::Fails)
+                refuted.push_back(n);
+          }
+          return result;
+        }
         if (candidateInner.empty())
           return vereda::solver::decide(state.terms, state.checks, false, false, ignore);
         // A failing property already makes the abstract step inconclusive.
@@ -703,8 +724,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         }
         return result;
       };
-      auto verdict = decideStep();
-      if (state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint()) {
+      auto verdict = decideStep(/*exact=*/false);
+      bool hasAbstract = state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint();
+      if (hasAbstract) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
           info() << (state.terms.hasAbstractFloatingPoint()
               ? "Inductive step FP abstraction SAT; solving exact step\n"
@@ -713,7 +735,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           state.solver->push();
           state.terms.constrainDivisions();
           state.terms.constrainFloatingPoint();
-          verdict = decideStep();
+          verdict = decideStep(/*exact=*/true);
           state.solver->pop();
         } else if (verdict.kind == vereda::solver::Verdict::Safe) {
           info() << (state.terms.hasAbstractFloatingPoint()
@@ -1254,11 +1276,25 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
       return vereda::checks::before(checks[a], checks[b]);
     });
+    // A copied cut remains independent for retirement and induction. Report
+    // its source property once: any failure wins, otherwise every copy must
+    // have been checked before the property can be reported as passed.
+    std::map<std::string, std::vector<size_t>> copies;
+    for (size_t i : order)
+      if (checks[i].baseCandidate == SIZE_MAX)
+        copies[checks[i].id()].push_back(i);
+    std::set<std::string> reported;
     for (size_t i : order) {
-      if (verdict.status[i] == Status::NotChecked)
-        continue;
       const vereda::checks::Check &c = checks[i];
-      bool fails = verdict.status[i] == Status::Fails;
+      if (c.baseCandidate != SIZE_MAX || !reported.insert(c.id()).second)
+        continue;
+      bool fails = llvm::any_of(copies[c.id()], [&](size_t n) {
+        return verdict.status[n] == Status::Fails;
+      });
+      if (!fails && llvm::any_of(copies[c.id()], [&](size_t n) {
+            return verdict.status[n] == Status::NotChecked;
+          }))
+        continue;
       ++checked;
       failed += fails;
       std::string unit = c.loc.file + ", function " + llvm::demangle(c.loc.function);
@@ -1271,7 +1307,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       outs() << (fails ? "       [" : "      [") << c.id() << "]  line " << c.loc.line << "  " << c.comment << "\n";
     }
     outs() << "\nProperties: " << checked << " checked, " << checked - failed
-           << " passed, " << failed << " failed, " << llvm::count_if(checks, [](const auto &c) { return c.baseCandidate == SIZE_MAX; }) - checked
+           << " passed, " << failed << " failed, " << copies.size() - checked
            << " not checked\n";
   }
   outs() << "\n";
@@ -1822,14 +1858,35 @@ static int run(int argc, char **argv) {
           for (size_t i = 0; i < stepHeaders.size(); ++i)
             if (i != j) {
               auto &cs = stepCandidates[i];
-              // A settled step keeps its evidence, now by position in after.
+              bool affected = any_of(changed, [&](const BasicBlock *h) {
+                return is_contained(cs.headers, h);
+              });
+              // A settled step keeps its evidence, check positions and retained
+              // walk/solver across a change it cannot read.
               decltype(cs.evidence) evidence(after.size());
               for (size_t m = 0; m < after.size(); ++m)
                 if (from[m] < cs.evidence.size())
                   evidence[m] = cs.evidence[from[m]];
               cs.evidence = std::move(evidence);
-              cs.list = after;
-              cs.checks.clear();
+              if (affected) {
+                cs.list = after;
+                cs.checks.clear();
+                retainedSteps[i].reset();
+                solvedDepth[i] = 0;
+              } else {
+                decltype(cs.checks) checks(after.size(), SIZE_MAX);
+                for (size_t m = 0; m < after.size(); ++m)
+                  if (from[m] < cs.checks.size())
+                    checks[m] = cs.checks[from[m]];
+                cs.checks = std::move(checks);
+                // Keep each paired candidate's id so retained candidateClaims
+                // stay aligned even if another step dropped and re-proposed it.
+                auto updated = after;
+                for (size_t m = 0; m < updated.size(); ++m)
+                  if (from[m] < cs.list.size())
+                    updated[m].id = cs.list[from[m]].id;
+                cs.list = std::move(updated);
+              }
               // Preserve local rejection history across another loop's update.
               // Enclosing proposals are shared, so their history is shared too.
               for (const BasicBlock *generated : stepCandidates[j].relationalOuterHeaders) {
@@ -1837,10 +1894,6 @@ static int run(int argc, char **argv) {
                   stepCandidates[i].relationalHeaders.push_back(generated);
                 if (!is_contained(stepCandidates[i].relationalOuterHeaders, generated))
                   stepCandidates[i].relationalOuterHeaders.push_back(generated);
-              }
-              retainedSteps[i].reset();
-              if (any_of(changed, [&](const BasicBlock *h) { return is_contained(cs.headers, h); })) {
-                solvedDepth[i] = 0;
               }
             }
           // A step that did not settle may hold under the new list, or when

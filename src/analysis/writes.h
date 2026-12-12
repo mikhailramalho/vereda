@@ -43,7 +43,8 @@ struct LoopWrites {
 // This proves its destination, not that the address stays private.
 const llvm::AllocaInst *frameLocalAddress(const llvm::Value *v);
 
-// Capture proof allowing only bounded integer round trips within this frame.
+// Capture proof allowing bounded integer round trips and stores into frame
+// locals whose bytes and addresses cannot be observed.
 bool framePrivateLocal(const llvm::AllocaInst *a);
 
 // Recognize the constant, non-positional printf form handled by the walker.
@@ -67,7 +68,10 @@ bool inductionExternal(const llvm::CallBase &c);
 // readonly-call handling. Unplaced roots require runtime validation and
 // reject allocation/lifetime effects and recursion. Callee formals map through
 // every direct call site; other foreign instruction roots than a
-// load from a global slot remain unsupported.
+// load from a global slot remain unsupported unless full-width integer address
+// arithmetic resolves through every call site to fixed storage with every
+// intermediate offset bounded within that storage. Those objects are havocked
+// in full, just like direct known-object writes.
 // Unknown writes always reject. Copies are not scalar-only and may reset
 // initialization, as can copied load/argument results.
 LoopWrites loopWrites(const llvm::Loop &l);
