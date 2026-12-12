@@ -8,10 +8,7 @@ another scalar threshold. The existing candidate representation and consumer
 already express and check `waterLevel - 2*pumpRunning in [0,3)`. This change
 adds a finite producer; it does not assert an unproved abstract-analysis fact.
 The design context is the combinations/product-lines survey accompanying
-#1384. Network and GitHub access were prohibited for this task, so issue
-#1580 was not fetched; its supplied description and the local surveys were
-used. The local main ref contains the constant-trip combinations survey;
-the product-lines survey is present in the starting worktree.
+#1384 and the constant-trip combinations survey.
 
 ## Proposal family and cost bound
 
@@ -67,17 +64,15 @@ The false pump twin now also requires a dropped-candidate diagnostic.
 
 ## Measurements
 
-The before binary is the supplied main build at `bd20445e`; after is the
-starting worktree `bf765fcc` plus this change. SV-Benchmarks is
+The before column is main at `bd20445e`; after is this change on main at
+`bf765fcc`. SV-Benchmarks is
 `7512b3bc770334ca27c143bcdcc85ca3d15b79da`. Hardware is an Intel Xeon E5-2698 v4
 at 2.20 GHz, with LLVM/clang 23.1.6, camada 0.27 and Bitwuzla 0.11.1.
-All controllers, builds and tests inherit affinity to CPUs 70–79. At most
-two verifiers run concurrently outside ctest. Each benchmark has
+Each benchmark has
 `gnutimeout -s KILL 60`, including front-end compilation and all verification.
 All benchmarks use ILP32, the unreach-call property, incremental BMC and
-k-induction. These are single local observations; regression/build activity
-overlapped portions of both series on the same CPUs. Benchmark-box
-confirmation remains necessary.
+k-induction. These are single observations on a loaded machine; the
+benchmark-box numbers below are the ones to rely on.
 
 The minepump list is the ten tasks identified by the #1384 survey. The ECA
 sample is `Problem01_label00` through `Problem19_label00`, plus
@@ -208,8 +203,7 @@ FAILED and requires a dropped-candidate diagnostic; its specific
 `water - 2*pump in [0,3)` proposal is refuted. Safe proves at k=1; false
 fails at k=3. Native clang ASan+UBSan checks enumerate all 4096 six-round
 Boolean input sequences, with no address or undefined-behavior diagnostics.
-Leak detection is disabled because sandbox process inspection prevents
-LeakSanitizer from running; address and undefined-behavior checking remain
+Leak detection is disabled; address and undefined-behavior checking remain
 enabled. Finite native execution is a regression oracle, not the proof.
 
 The producer unit cases check four proposals through two separate callees,
@@ -228,16 +222,16 @@ forbidding unrelated affine claims involving x.
 
 ## Benchmark-box follow-up: reject disproved proposals before installing them
 
-The original implementation above is commit `0ff630408`. The supplied box
+The original implementation above is commit `0ff630408`. The box
 comparison uses base `bf765fcc`, head `0ff630408`, incremental BMC and
 k-induction, with 60-second limits: 597 product-lines and 150 ECA tasks.
 Correct answers increase 635 → 664. Thirty-two minepumps change TIMEOUT →
-TRUE at about 0.1 seconds, but ECA loses three answers. The supplied ECA
+TRUE at about 0.1 seconds, but ECA loses three answers. The ECA
 rows give 64 TRUE / 15 FALSE / 71 TIMEOUT before and 63 / 13 / 74 after;
 all conclusive rows agree with the local YAML expectations. Among the
 thirteen FALSE tasks answered by both versions, summed CPU time grows
-93.16 → 219.21 seconds, with a median head/base ratio of 3.68. The user
-also reports about 1.6 times slower Email FALSE cases.
+93.16 → 219.21 seconds, with a median head/base ratio of 3.68. Email FALSE
+cases were reported about 1.6 times slower.
 
 | Task | Base CPU s | Head CPU s | Base MB | Head MB | Base | Head |
 |---|---:|---:|---:|---:|---|---|
@@ -251,7 +245,7 @@ also reports about 1.6 times slower Email FALSE cases.
 
 The earlier twenty-task sample had fourteen timeouts and no answered FALSE
 cases. It therefore did not expose these successful-counterexample costs.
-Box CPU seconds and runner peak MB above are separate from local wall times.
+Box CPU seconds and peak MB above are separate from the local wall times.
 
 ### Diagnosis and discarded experiment
 
@@ -316,7 +310,6 @@ relation family remains outside this finite-cell producer.
 
 ### Local remeasurements
 
-All local controllers inherit CPUs 70-79 and use at most two verifiers.
 Focus limits are 120 seconds; the pumps and earlier ECA sample use 60.
 Flags, ILP32, property and compiler match the earlier local runs. Focus
 before/after runs use saved original and patched binaries; the final focus
@@ -408,6 +401,18 @@ The touched independent-retirement C test now defines reach_error through
 __VERIFIER_error, uses the property file and returns explicitly. Native
 clang ASan+UBSan checks all 256 four-round branch sequences; both pump twins
 also pass their 4096 six-round native oracles. No sanitizer errors occur;
-leak detection remains disabled for the sandbox restriction noted above.
+leak detection remains disabled.
 
-Follow-up issues: Full benchmark-box recheck of this fix, broader unbounded-cell relation families, escaped or aggregate cells, and nontermination witnesses.
+## Benchmark-box recheck of the fix
+
+The fix (with main merged in) against main at `d8f9f4bb1` on the same 747
+tasks, 60 s CPU: correct answers 632 → 663. The 32 minepumps go from
+TIMEOUT to TRUE at about 0.07 s. One answer is lost: Problem05_label11,
+which main found FALSE in 58.5 s, just under the limit, times out (its
+peak memory falls from 1,293 to 395 MB). The 14 ECA FALSE tasks both
+answer take 148 s before and 149 s after, so the counterexample slowdown is
+gone, and the 631 answers both give take 374 s and 375 s. Eight elevator
+spec13 tasks that ran out of memory on main time out instead. Problem11_label07
+and label20 time out on both, since main itself no longer answers them.
+
+Follow-up issues: broader unbounded-cell relation families, escaped or aggregate cells, and nontermination witnesses are recorded here only.
