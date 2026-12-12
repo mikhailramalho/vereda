@@ -127,6 +127,24 @@ int main() {
   for (unsigned bits : {32u, 64u}) {
     Term x = t.symbol("nested-x-" + std::to_string(bits), (*solver)->mkBVSort(bits));
     Term y = t.symbol("nested-y-" + std::to_string(bits), (*solver)->mkBVSort(bits));
+    // A flush can store the low byte as the array default. Recover
+    // the same guard for that byte as for the explicitly stored bytes.
+    auto flushed = [&](Term value) {
+      Term arr = t.constArray(indexSort, t.extract(value, 7, 0));
+      for (unsigned byte = 1; byte < bits / 8; ++byte)
+        arr = t.store(arr, t.bv(byte, 64), t.extract(value, 8 * byte + 7, 8 * byte));
+      return arr;
+    };
+    Term merged = t.ite(c, flushed(x), flushed(y));
+    Term recovered;
+    for (unsigned byte = 0; byte < bits / 8; ++byte) {
+      Term at = t.bv(byte, 64);
+      Term part = t.select(merged, at);
+      equal(part, t.fromSolver((*solver)->mkArraySelect(t.solverTerm(merged), t.solverTerm(at))));
+      recovered = recovered ? t.concat(part, recovered) : part;
+    }
+    assert(recovered == t.ite(c, x, y));
+
     Term bytes = t.symbol("nested-bytes-" + std::to_string(bits), byteArrays);
     Term a = bytes, b = bytes;
     for (unsigned byte = 0; byte < bits / 8; ++byte) {

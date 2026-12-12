@@ -2479,6 +2479,13 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
         }
       }
       Ref x = read(a, i, steps, Join::Same), y = x ? read(b, i, steps, Join::Same) : Ref();
+      // A flushed object can use a constant array for its most common
+      // byte. The other bytes fold through stores, but this byte may come
+      // from the array default on either side. Recover the outer choice
+      // when each side has a single value, so concat can reassemble the
+      // word. Nested Same searches must still agree without a guard.
+      if (join == Join::Top && y)
+        return ite(guard, x, y);
       return y && x == y ? x : Ref();
     }
     if (!n || n->op != Op::Store)
