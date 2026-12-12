@@ -1,14 +1,14 @@
-// RUN: --k-induction --max-k-step 8 --no-summarize-array-loops
+// RUN: -m32 --k-induction --max-k-step 6 --no-summarize-array-loops
+// RUN: -m64 --k-induction --max-k-step 6 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// The destination written through this effect must belong to the havoc plan.
 extern void __VERIFIER_error(void);
 #include <stdio.h>
-static void advance(int *p) { printf("x%n", p); }
+static int count;
 int main(void) {
-  int value = 0;
+  // A later iteration observes the count stored by the first call.
   for (unsigned i = 0; i < 100; ++i) {
-    if (value == 1) __VERIFIER_error();
-    advance(&value);
+    if (i == 0) printf("x%n", &count);
+    if (i == 5 && count == 1) __VERIFIER_error();
   }
 }
