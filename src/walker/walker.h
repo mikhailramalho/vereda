@@ -71,6 +71,9 @@ struct Candidates {
   };
   // Last base visit, consumed by the initiation check on the same base solver.
   std::map<const llvm::BasicBlock *, std::vector<BaseVisit>> baseVisits;
+  // Keep the first arrival as well: the latest one can satisfy a proposal
+  // that already failed at entry, especially behind a symbolic branch.
+  std::map<const llvm::BasicBlock *, std::vector<BaseVisit>> firstBaseVisits;
   // Disabled once the one-shot producer has consumed the observations.
   bool observeBaseHeaders = true;
 };

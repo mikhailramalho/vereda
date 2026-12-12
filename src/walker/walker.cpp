@@ -2730,6 +2730,7 @@ private:
           opts.candidates->entryValues.try_emplace(l->getHeader(), std::move(constants));
         visits.push_back(std::move(visit));
       }
+      opts.candidates->firstBaseVisits.try_emplace(l->getHeader(), visits);
     }
     if (!is_contained(opts.candidates->headers, l->getHeader()))
       opts.candidates->headers.push_back(l->getHeader());

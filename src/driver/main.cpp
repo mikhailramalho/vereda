@@ -577,7 +577,8 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
 static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
                                     bool &unavailable, vereda::walker::Candidates &candidates,
                                     const BasicBlock *header = nullptr, size_t loop = 0,
-                                    bool *abstracted = nullptr, bool linearOnly = false) {
+                                    bool *abstracted = nullptr, bool linearOnly = false,
+                                    bool propertyFirst = false) {
   if (abstracted)
     *abstracted = false;
   if (unavailable)
@@ -734,6 +735,28 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                 refuted.push_back(n);
         };
         if (abstractInner.empty()) {
+          // Even unchecked hypotheses strengthen the step. If an ordinary
+          // property still fails under all of them, no subset can exclude
+          // that counterexample. Checking their entry and preservation first
+          // cannot turn this step into a proof; leave them for a step that
+          // can use them, and let the reachable base case advance.
+          if (propertyFirst) {
+            vereda::checks::Checks properties;
+            std::vector<size_t> positions;
+            for (size_t i = 0; i < state.checks.size(); ++i)
+              if (!state.checks[i].isUnwinding() &&
+                  !is_contained(candidates.checks, i) &&
+                  !is_contained(candidates.innerChecks, i)) {
+                properties.push_back(state.checks[i]);
+                positions.push_back(i);
+              }
+            auto property = vereda::solver::decide(state.terms, properties, false, false, ignore);
+            if (property.kind != vereda::solver::Verdict::Safe) {
+              if (property.check)
+                property.check = &state.checks[positions[property.check - properties.data()]];
+              return property;
+            }
+          }
           auto result = vereda::solver::decide(state.terms, state.checks, false, false, collect);
           // Refute in a batch only on an exact model. The flags are read
           // after the solve, so they cover every term built so far.
@@ -1816,6 +1839,11 @@ static int run(int argc, char **argv) {
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);
   // One copy per loop's step: each records the indices of its own checks.
   std::vector<vereda::walker::Candidates> stepCandidates(stepHeaders.size(), candidates);
+  // Retry the step that blocked the previous round before validating new
+  // hypotheses in steps whose safety goals already held.
+  size_t firstStep = 0;
+  size_t blockedStep = 0;
+  bool additionalHypotheses = false;
   std::map<const BasicBlock *, bool> witnessReached;
   for (unsigned k = initialBound; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if (!workers.step() && (unlimitedKSteps || k + kStep <= maxKStep) &&
@@ -1981,7 +2009,8 @@ static int run(int argc, char **argv) {
       // If every loop retired, the base case must give the verdict: it may
       // still have an open recursion obligation, which loop retirement cannot prove.
       stepsHold = kInduction && depth != 0 && llvm::any_of(retired, [](bool done) { return !done; });
-      for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
+      for (size_t offset = 0; stepsHold && offset < stepHeaders.size(); ++offset) {
+        size_t j = (firstStep + offset) % stepHeaders.size();
         if (retired[j])
           continue;
         if (solvedDepth[j] == depth &&
@@ -1992,7 +2021,8 @@ static int run(int argc, char **argv) {
         auto before = stepCandidates[j].list;
         bool abstracted = false;
         auto holds = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable, stepCandidates[j],
-                                   stepHeaders[j], j, &abstracted, linearOnly);
+                                   stepHeaders[j], j, &abstracted, linearOnly,
+                                   additionalHypotheses && stepHeaders.size() > 1);
         if (!holds) {
           errs() << "vereda: " << toString(holds.takeError()) << "\n";
           return finish(ErrorExit);
@@ -2009,6 +2039,11 @@ static int run(int argc, char **argv) {
         solvedDepth[j] = assumedRetired ? 0 : depth;
         stepLimited[j] = linearOnly;
         stepHolds[j] = stepsHold = *holds && !assumedRetired;
+        if (!stepsHold) {
+          blockedStep = j;
+          if (additionalHypotheses)
+            firstStep = j;
+        }
         stepSettled[j] = !assumedRetired && (*holds || !abstracted);
         auto sameCandidate = [](const auto &left, const auto &right) { return left == right; };
         const auto &after = stepCandidates[j].list;
@@ -2078,7 +2113,7 @@ static int run(int argc, char **argv) {
             if (!stepSettled[i])
               solvedDepth[i] = 0;
           stepsHold = kInduction;
-          j = SIZE_MAX; // the loop's increment makes it 0
+          offset = SIZE_MAX; // the loop's increment restarts the round
         }
       }
       if (!stepsHold && kInduction && depth != 0 && !stepUnavailable && !additionalRecurrences &&
@@ -2115,11 +2150,13 @@ static int run(int argc, char **argv) {
               continue;
             auto bad = retained->terms.boolean(false);
             bool observed = false;
-            for (const auto &visit : it->second)
-              if (auto violated = vereda::walker::candidateViolationAt(extra[n], visit, retained->terms)) {
-                bad = retained->terms.lor(bad, *violated);
-                observed = true;
-              }
+            for (const auto *visits : {&it->second,
+                   &retained->baseCandidates.firstBaseVisits[extra[n].header]})
+              for (const auto &visit : *visits)
+                if (auto violated = vereda::walker::candidateViolationAt(extra[n], visit, retained->terms)) {
+                  bad = retained->terms.lor(bad, *violated);
+                  observed = true;
+                }
             if (observed) {
               subset.push_back(initiation.size());
               positions.push_back(n);
@@ -2151,10 +2188,13 @@ static int run(int argc, char **argv) {
           base.observeBaseHeaders = false;
           base.entryValues.clear();
           base.baseVisits.clear();
+          base.firstBaseVisits.clear();
         }
         for (const auto &c : extra)
           info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
         if (!extra.empty()) {
+          additionalHypotheses = true;
+          firstStep = blockedStep;
           // A fresh walk checks the added claims before assuming any of them.
           for (size_t j = 0; j < stepHeaders.size(); ++j) {
             auto &list = stepCandidates[j].list;

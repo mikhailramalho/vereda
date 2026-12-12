@@ -372,6 +372,46 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         if (Function *callee = ir::calledFunction(*call))
           work.push_back(callee);
   }
+  // This family uses one-iteration checks. A nested loop (also through a
+  // call) instead needs an exit relation: assuming header correlations
+  // there triggers the inner-transition refinement machinery and its much
+  // larger obligations. Keep these templates in flat loop components.
+  // This is a CFG/call-graph test, independent of task size or solve time.
+  // Mark descendants too: proposing at the inner header would reintroduce
+  // the same obligations into its enclosing step.
+  SmallPtrSet<const BasicBlock *, 32> nestedHeaders;
+  for (Function *f : reachable) {
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    for (Loop *outer : li) {
+      SmallPtrSet<const BasicBlock *, 16> headers;
+      for (Loop *loop : outer->getLoopsInPreorder())
+        headers.insert(loop->getHeader());
+      SmallVector<Function *, 16> callees;
+      auto callsIn = [&](const BasicBlock &block) {
+        for (const Instruction &i : block)
+          if (auto *call = dyn_cast<CallBase>(&i))
+            if (Function *callee = ir::calledFunction(*call); callee && !callee->isDeclaration())
+              callees.push_back(callee);
+      };
+      for (const BasicBlock *block : outer->blocks())
+        callsIn(*block);
+      SmallPtrSet<Function *, 16> seen;
+      while (!callees.empty()) {
+        Function *callee = callees.pop_back_val();
+        if (!seen.insert(callee).second)
+          continue;
+        DominatorTree calleeDT(*callee);
+        LoopInfo calleeLI(calleeDT);
+        for (Loop *loop : calleeLI.getLoopsInPreorder())
+          headers.insert(loop->getHeader());
+        for (const BasicBlock &block : *callee)
+          callsIn(block);
+      }
+      if (headers.size() > 1 || seen.contains(f))
+        nestedHeaders.insert(headers.begin(), headers.end());
+    }
+  }
   for (GlobalVariable &g : entry.getParent()->globals()) {
     if (g.isConstant() || !g.getValueType()->isIntegerTy())
       continue;
@@ -461,7 +501,8 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
   std::vector<Candidate> out;
   auto propose = [&](const BasicBlock *header, const Value *left, const Value *right,
                      const std::vector<APInt> &constants) {
-    if (!varyingAtHeader.contains({header, left}) ||
+    if (nestedHeaders.contains(header) ||
+        !varyingAtHeader.contains({header, left}) ||
         !varyingAtHeader.contains({header, right}) ||
         (isa<PHINode>(left) && !live.contains(left)) ||
         (isa<PHINode>(right) && !live.contains(right)))

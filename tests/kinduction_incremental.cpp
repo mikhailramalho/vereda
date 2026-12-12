@@ -540,6 +540,19 @@ exit:
     assert(*terms.constant(visits.front().values.at(x)) == llvm::APInt(32, k));
     assert(*terms.constant(visits.front().values.at(g)) == llvm::APInt(32, 9));
     assert(!terms.constant(visits.front().values.at(y)));
+    const auto &first = candidates.firstBaseVisits.at(header);
+    assert(first.size() == 1);
+    assert(*terms.constant(first.front().values.at(x)) == llvm::APInt(32, 0));
+    assert(*terms.constant(first.front().values.at(g)) == llvm::APInt(32, 3));
+    analysis::Candidate entryFailure{header, {{g, llvm::APInt(32, 1)}},
+        {llvm::ConstantRange(llvm::APInt(32, 5), llvm::APInt(32, 10))}};
+    auto firstBad = walker::candidateViolationAt(entryFailure, first.front(), terms);
+    auto lastBad = walker::candidateViolationAt(entryFailure, visits.front(), terms);
+    assert(firstBad && *firstBad == first.front().guard);
+    assert(lastBad && terms.isFalse(*lastBad));
+    checks::Checks entryChecks{{checks::Property::Assertion, {}, "entry", "", 0, *firstBad}};
+    auto ignore = [](const checks::Check &, solver::Model &) {};
+    assert(solver::decide(terms, entryChecks, false, false, ignore).kind == solver::Verdict::Violated);
     analysis::Candidate probe{header, {{g, llvm::APInt(32, 1)}},
                               {llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 4))}};
     auto violated = walker::candidateViolationAt(probe, visits.front(), terms);
@@ -563,9 +576,11 @@ exit:
   candidates.observeBaseHeaders = false;
   candidates.entryValues.clear();
   candidates.baseVisits.clear();
+  candidates.firstBaseVisits.clear();
   auto error = walk.advance(4);
   assert(!error);
   assert(candidates.entryValues.empty() && candidates.baseVisits.empty());
+  assert(candidates.firstBaseVisits.empty());
   assert(terms.constraintsEpoch() == 0);
 }
 
