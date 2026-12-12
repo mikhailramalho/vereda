@@ -635,7 +635,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       state.terms.abstractDivisions();
       bool prefixes = any_of(candidates.list, [](const auto &c) { return c.prefixStore != nullptr; });
       if (prefixes)
-        state.terms.normalisePolynomials();
+        state.terms.preserveProductWidths();
       if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
         state.terms.abstractProducts(prefixes);
       state.terms.abstractFloatingPoint();

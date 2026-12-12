@@ -42,7 +42,7 @@ with products exact, reduces that walk to 0.314 s and 47 MB and the dump to
 only the initial product also leaves the composed claim uncollected and
 does not prove the task within 60 seconds, with either product encoding.
 
-## Implementation and validation
+## Original implementation and validation
 
 The term builder expands products and collects powers of one atom with
 constant APInt coefficients. Arithmetic stays at the claim's original width;
@@ -121,7 +121,7 @@ The conditional conda/condg/condm/condn and s*if/s*lif families have same-index
 updates, but branch-dependent contents are a separate candidate shape. mods,
 sina*, ss* and ssina also feed scalar sums into their array updates.
 
-## Requested Arrays sample
+## Original Arrays sample
 
 The corpus is sv-benchmarks revision
 eb5dbd4c21732c7a6bea1d66a81ac32d29cc8c26. The sample includes every array-fpi
@@ -203,5 +203,88 @@ follow-up work.
 | `array-fpi/s4lif` | 1717.9 | 2708.9 | 511 → 511 |
 | `array-fpi/s5lif` | 1706.8 | 2298.9 | 511 → 511 |
 
-Follow-up issues: #1684 (preceding-index recurrences, scalar accumulators, indp5,
-retained-state peak memory), #1363 (exact-product step scheduling), #1439.
+
+## Review follow-up: scoped and bounded normalization
+
+The original sample results above did not include the independent p11 stress
+case. That case exposed a lost FALSE: the step-wide multiplication hook
+expanded an unrelated chain of sixteen squares once any prefix candidate was
+present. Its degree reaches 65536, with 65537 coefficients at width 32. A
+15-second pre-fix reproduction reached 3852076 KiB peak RSS without completing
+the strengthened step. This was a performance failure, with no wrong verdict.
+
+Normalization is now explicit. The walker selects multiplication instructions
+in the backward value slice of candidate stores and comparisons reading those
+array objects. The traversal stops at phis and loads, excludes addresses, and
+follows select data arms. Only marked results and the composed claim value
+are normalized. The ordinary multiplication builder retains its DAG and
+product-width preservation is a separate operation.
+
+Expansion has two fixed representation bounds: degree 64 and 64 coefficients.
+The product's degree is checked before convolution, and coefficient maps are
+checked on every operation. Larger or unsupported expressions keep an exact
+unexpanded operation. Refusing the rewrite preserves the bit-vector meaning;
+coefficients still wrap modulo the original width. No elapsed
+time or solver outcome changes the encoding.
+
+The unit tests check both representation limits, ordinary unexpanded products,
+and exact constant substitutions through a refused sixteen-square expression.
+New FALSE and safe p11 tests run on ILP32 and LP64. The safe twin sends h to
+a volatile sink, keeping the full chain live without requiring an unrelated
+scalar invariant for the original final n==0 assertion. Native address and
+undefined-behavior sanitizer runs with input 3 trap at reach_error for FALSE
+and return 0 for safe. Those native runs preceded the new 8 GiB policy.
+
+An initial attempt was interrupted by host memory pressure. Resumed builds use
+at most eight jobs, CTest at most six, and every verifier/task has an 8 GiB
+address-space cap on CPUs 20–29. Early SIGKILLs are repeated alone; ordinary
+60-second deadline kills remain timeouts. Benchmark and CTest phases are kept
+separate. The comparison main is d7e67cdc8, which already has #1675; the
+worktree base is 875bafb23 with main merged. Timings are guides on this shared
+machine and are not optimization criteria.
+
+The final build and all nine targeted unit/C regression runs pass. The
+original FALSE probe now returns FAILED in both data models at approximately
+48 MiB peak RSS; the safe twin proves in both models. Both controls agree
+with main. Indp2, indp3 and indp4 prove at bound 1, at 78.7, 104.6 and 82.9 MiB
+peak RSS respectively. The pre-fix feature's p11 timeout is therefore repaired
+without losing those proofs.
+
+The complete vereda label was run in two alternating halves at six jobs. The
+odd half initially reported two failures out of 2656: memory_addresses hit its
+test deadline and out_of_memory encountered a missing build symlink. Both
+passed when repeated alone after restoring the symlink. The even half reports
+100% tests passed, 0 tests failed out of 2655. Eight runs are existing KNOWNBUG
+or FUTURE skips; there are no unresolved failures.
+
+The new comparison uses all 137 array-fpi unreach-call tasks and the same seven
+#1675 gains, with ILP32, incremental BMC, k-induction, 60 seconds and two
+verifiers at a time. Every definitive result agrees with its YAML property.
+There is no wrong verdict or lost answer. All seven #1675 gains still prove.
+
+| Binary | SUCCESSFUL | FAILED | TIMEOUT | Peak RSS MiB |
+|---|---:|---:|---:|---:|
+| main | 7 | 69 | 68 | 5685.4 |
+| head | 10 | 69 | 65 | 1640.1 |
+
+The only verdict changes are:
+
+| Task | Main | Change | Main s | Change s | Main MiB | Change MiB |
+|---|---|---|---:|---:|---:|---:|
+| array-fpi/indp2 | TIMEOUT | SUCCESSFUL | 60.09 | 9.79 | 5487.5 | 78.7 |
+| array-fpi/indp3 | TIMEOUT | SUCCESSFUL | 60.10 | 34.01 | 1822.6 | 104.6 |
+| array-fpi/indp4 | TIMEOUT | SUCCESSFUL | 60.15 | 17.63 | 5685.4 | 82.9 |
+
+The 76 common definitive answers take 31.58 s in total for main and 27.71 s
+for the change. Their maximum measured RSS is 100.1 and 54.4 MiB respectively.
+These are shared-host observations, not a performance claim. Overall peak RSS
+occurs on array-fpi/indp4 for main (5685.4 MiB) and array-fpi/conda for the
+change (1640.1 MiB). Timeout memory depends on how far unrolling progressed.
+
+No early SIGKILL or resource-error retry was needed in the capped sample.
+
+The historical uncapped measurements above and the interrupted pilot are not
+used as this comparison. The review report retains all 144 per-task verdicts,
+wall observations and peak resident memory for both binaries.
+
+Follow-up issues: #1684 (preceding-index recurrences, scalar accumulators, indp5, retained-state peak memory), #1363 (exact-product step scheduling), #1439 (remaining array recurrences).

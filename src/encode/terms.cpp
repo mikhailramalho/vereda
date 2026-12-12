@@ -1051,6 +1051,9 @@ unsigned Terms::unsignedBits(const Ref &root) {
 // APInt coefficients implement exactly Z/(2^w), including negative constants.
 Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
   using Polynomial = std::map<uint64_t, APInt>;
+  // These bound only an optional exact rewrite, never a program value.
+  constexpr uint64_t MaxDegree = 64;
+  constexpr size_t MaxTerms = 64;
   unsigned w = a.width();
   Ref variable;
   llvm::DenseMap<const void *, Polynomial> done;
@@ -1068,11 +1071,14 @@ Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
   };
   auto product = [&](const Polynomial &p, const Polynomial &q) -> std::optional<Polynomial> {
     Polynomial r;
+    if (!p.empty() && !q.empty() &&
+        (p.rbegin()->first > MaxDegree - q.rbegin()->first))
+      return std::nullopt;
     for (const auto &[i, x] : p)
       for (const auto &[j, y] : q) {
-        if (i > std::numeric_limits<uint64_t>::max() - j)
-          return std::nullopt;
         coefficient(r, i + j, x * y);
+        if (r.size() > MaxTerms)
+          return std::nullopt;
       }
     return r;
   };
@@ -1107,8 +1113,11 @@ Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
         r = std::move(*pq);
       } else {
         r = p;
-        for (const auto &[i, c] : q)
+        for (const auto &[i, c] : q) {
           coefficient(r, i, n.op == Op::Add ? c : -c);
+          if (r.size() > MaxTerms)
+            return {};
+        }
       }
       done.try_emplace(x.id(), std::move(r));
     } else {
@@ -1125,12 +1134,14 @@ Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
     p = product(left, right);
   else {
     p = left;
-    for (const auto &[i, c] : right)
+    for (const auto &[i, c] : right) {
       coefficient(*p, i, op == Op::Add ? c : -c);
+      if (p->size() > MaxTerms)
+        return {};
+    }
   }
   if (!p)
     return {};
-  buildingPolynomial = true;
   Ref result = bv(0, w);
   for (const auto &[degree, c] : *p) {
     Ref power = bv(1, w), factor = variable;
@@ -1142,7 +1153,6 @@ Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
     }
     result = add(result, mul(power, bv(c)));
   }
-  buildingPolynomial = false;
   return result;
 }
 
@@ -1171,6 +1181,8 @@ Ref Terms::pointwisePolynomial(Ref value) {
     return op == Op::Add ? add(a, b) : op == Op::Sub ? sub(a, b) : mul(a, b);
   };
   std::function<Ref(Ref)> visit = [&](Ref x) -> Ref {
+    if (polynomialVariables.count(x.id()))
+      return x;
     if (auto it = done.find(x.id()); it != done.end())
       return it->second;
     Ref r = x;
@@ -1200,9 +1212,6 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     // constant regrouping shapes used by division and remainder folds.
     // A prefix select can expose more leading zeros than the store's
     // counter. Keep their products in the same uninterpreted function.
-    if (preserveProductWidth && !buildingPolynomial)
-      if (Ref r = polynomialBinary(a, b, Op::Mul))
-        return r;
     if (!ca && !cb && !preserveProductWidth) {
       uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
       if (k < a.width())
