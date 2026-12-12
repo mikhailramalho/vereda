@@ -407,3 +407,15 @@ foreach(suite IN LISTS suites)
     endforeach()
   endforeach()
 endforeach()
+
+# Explicit target because each guard needs a separate rebuild. Use the
+# configured dependencies even when they live outside the copied sources.
+if(TARGET libvereda)
+  add_custom_target(check-guard-mutation
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/check_guard_mutation.py" --ci
+            --work "${CMAKE_BINARY_DIR}/scratch/guard-mutation"
+            --clang "${LLVM_TOOLS_BINARY_DIR}/clang" --cxx "${CMAKE_CXX_COMPILER}"
+            --llvm-dir "${LLVM_DIR}" --rustc "${RUSTC_EXECUTABLE}"
+            --camada "${camada_DIR}" --mimalloc "${MIMALLOC_SOURCE_DIR}"
+    USES_TERMINAL VERBATIM)
+endif()
