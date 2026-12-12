@@ -2215,6 +2215,7 @@ private:
       // Keep this list explicit: a new helper needs its effects reviewed here.
       if (callee->isDeclaration() &&
           (n == "__vereda_check_deref" || n == "__vereda_check_nonnull" ||
+           n == "__ubsan_handle_nonnull_arg" ||
            n == "__vereda_check_access" || n == "__vereda_check_alignment" ||
            n == "__vereda_check_same_object" || n == "__vereda_check_call" ||
            n == "__vereda_check_divisor" || n == "__vereda_check_count_zero" ||
@@ -3222,8 +3223,8 @@ private:
       if (objects.empty())
         throw Unsupported("a loop transition with an unrooted pointer phi");
       // A load recurrence is finite only when every pointer slot it can read
-      // is concrete and invariant. Follow constant address arithmetic back to
-      // this phi; integer casts must be full width and offset preserving.
+      // is invariant and has finitely many concrete targets. Follow constant
+      // address arithmetic back to this phi; integer casts must be full width and offset preserving.
       if (!links.empty()) {
         if (shiftedIncoming)
           throw Unsupported("a loop pointer recurrence with a shifted incoming value");
@@ -3268,17 +3269,32 @@ private:
         }
         auto &values = pointerValues[&phi];
         DenseSet<const void *> seenValues;
-        auto include = [&](Term p) {
-          if (!t.constant(mem.object(p)) || !t.constant(mem.offset(p)))
-            throw Unsupported("a loop pointer recurrence with an unknown object or offset");
-          if (seenValues.insert(p.id()).second)
-            values.push_back(p);
+        auto include = [&](Term value, StringRef source) {
+          SmallVector<Term, 4> pending{value};
+          while (!pending.empty()) {
+            Term p = pending.pop_back_val();
+            if (!seenValues.insert(p.id()).second)
+              continue;
+            if (t.constant(mem.object(p)) && t.constant(mem.offset(p))) {
+              values.push_back(p);
+              continue;
+            }
+            // Keep both complete pointers, including their offsets. The
+            // closure follows links from either arm, regardless of guard.
+            Term condition, yes, no;
+            if (!pointerChoice(p, condition, yes, no))
+              throw Unsupported("a loop pointer recurrence with an unknown object or offset: " +
+                                header->getParent()->getName().str() + ": " + phi.getName().str() +
+                                " (" + source.str() + ")");
+            pending.push_back(yes);
+            pending.push_back(no);
+          }
         };
         for (const Value *o : objects) {
           Term p = isa<Instruction, Argument>(o) ? enc.bound(o) : enc.value(o);
           if (!p)
             throw Unsupported("a loop pointer recurrence with an unbound seed");
-          include(p);
+          include(p, "seed");
         }
         for (size_t next = 0; next < values.size(); ++next) {
           Term p = values[next];
@@ -3293,7 +3309,7 @@ private:
             memory::State copy = st;
             Term value = mem.load(copy, slot, phi.getType());
             linkSlots.push_back({slot, value, phi.getType()});
-            include(value);
+            include(value, "loaded link");
           }
         }
         // Treat reached objects conservatively in the lifetime audit too.
@@ -3436,6 +3452,21 @@ private:
         init = mem.initBytes(copy, p, size->getZExtValue());
       }
       add(p, std::move(init));
+    }
+    for (const auto &slot : writes.pointerSlots) {
+      if (slot.load->getFunction() == header->getParent() && !l->contains(slot.load))
+        throw Unsupported("a loop transition reloading a pointer saved before the loop");
+      auto *a = dyn_cast<AllocaInst>(slot.object);
+      if (a && !current(fi.li, a, l))
+        throw Unsupported("a loop transition loading a slot made in another loop");
+      Term p = a ? enc.bound(a) : enc.value(slot.object);
+      if (!p)
+        throw Unsupported("a loop transition loading an unbound pointer slot");
+      p = mem.advance(p, t.bv(slot.offset, mem.pointerBits()));
+      memory::State copy = st;
+      Term value = mem.load(copy, p, slot.load->getType());
+      loadedSlots.push_back({p, value, slot.load->getType()});
+      roots.push_back(value);
     }
     for (const Value *v : writes.pointerRoots) {
       bool invariant = false;

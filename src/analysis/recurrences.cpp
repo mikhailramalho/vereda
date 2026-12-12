@@ -283,6 +283,45 @@ std::optional<APInt> constantStep(PHINode &phi, Loop &loop) {
   return step;
 }
 
+static bool proposeRemainders(std::vector<Candidate> &out, Loop &loop, Value *value,
+                              Value *start, ArrayRef<APInt> deltas) {
+  unsigned w = deltas.front().getBitWidth();
+  APInt gcd(w, 0);
+  for (const APInt &delta : deltas)
+    gcd = APIntOps::GreatestCommonDivisor(gcd, delta.isNegative() ? -delta
+                                                                  : delta);
+  SmallVector<APInt, 4> moduli;
+  auto addModulus = [&](const APInt &m) {
+    if (m.ugt(1) &&
+        llvm::all_of(deltas,
+                     [&](const APInt &d) {
+                       return (d.isNegative() ? -d : d).urem(m).isZero();
+                     }) &&
+        !llvm::is_contained(moduli, m))
+      moduli.push_back(m);
+  };
+  addModulus(gcd);
+  for (BasicBlock *block : loop.blocks())
+    for (Instruction &i : *block)
+      if (i.getOpcode() == Instruction::URem ||
+          i.getOpcode() == Instruction::SRem)
+        if (auto *m = dyn_cast<ConstantInt>(i.getOperand(1));
+            m && m->getValue().getActiveBits() <= w)
+          addModulus(m->getValue().zextOrTrunc(w));
+  for (const APInt &m : moduli) {
+    Candidate c{loop.getHeader(), {{value, APInt(w, 1)}}, {}};
+    APInt remainder(w, 0);
+    if (auto *constant = dyn_cast<ConstantInt>(start))
+      remainder = constant->getValue().urem(m);
+    else
+      c.terms.push_back({start, APInt::getAllOnes(w)});
+    c.modulus = m;
+    c.allowed.push_back(ConstantRange(remainder));
+    out.push_back(std::move(c));
+  }
+  return !moduli.empty();
+}
+
 // Remainders are checked claims, including for unsigned updates that can wrap.
 // Signed source values use the same integer IR types. Their unsigned view can
 // lose a congruence at zero or on wrapping; the preservation check must reject
@@ -310,41 +349,9 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
     }
     if (!valid || !start || deltas.empty())
       continue;
-    APInt gcd(w, 0);
-    for (const APInt &delta : deltas)
-      gcd = APIntOps::GreatestCommonDivisor(gcd, delta.isNegative() ? -delta
-                                                                    : delta);
-    SmallVector<APInt, 4> moduli;
-    auto addModulus = [&](const APInt &m) {
-      if (m.ugt(1) &&
-          llvm::all_of(deltas,
-                       [&](const APInt &d) {
-                         return (d.isNegative() ? -d : d).urem(m).isZero();
-                       }) &&
-          !llvm::is_contained(moduli, m))
-        moduli.push_back(m);
-    };
-    addModulus(gcd);
-    for (BasicBlock *block : loop.blocks())
-      for (Instruction &i : *block)
-        if (i.getOpcode() == Instruction::URem ||
-            i.getOpcode() == Instruction::SRem)
-          if (auto *m = dyn_cast<ConstantInt>(i.getOperand(1));
-              m && m->getValue().getActiveBits() <= w)
-            addModulus(m->getValue().zextOrTrunc(w));
-    for (const APInt &m : moduli) {
-      Candidate c{loop.getHeader(), {{&phi, APInt(w, 1)}}, {}};
-      APInt remainder(w, 0);
-      if (auto *constant = dyn_cast<ConstantInt>(start))
-        remainder = constant->getValue().urem(m);
-      else
-        c.terms.push_back({start, APInt::getAllOnes(w)});
-      c.modulus = m;
-      c.allowed.push_back(ConstantRange(remainder));
-      out.push_back(std::move(c));
-    }
+    bool hasModulus = proposeRemainders(out, loop, &phi, start, deltas);
     auto *initial = dyn_cast<ConstantInt>(start);
-    if (!moduli.empty() && counter && &phi != counter->phi && w > 1 &&
+    if (hasModulus && counter && &phi != counter->phi && w > 1 &&
         counter->step.getBitWidth() == w && initial &&
         initial->getValue() == counter->start &&
         llvm::any_of(deltas, [](const APInt &d) { return d.isZero(); }) &&
@@ -461,8 +468,13 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
         start = latest->getValueOperand()->getType() == effect.global->getValueType()
                     ? se.getSCEV(latest->getValueOperand())
                     : nullptr;
-      if (start && isa<SCEVConstant, SCEVUnknown>(start))
+      if (start && isa<SCEVConstant, SCEVUnknown>(start)) {
         propose(effect.global, start, effect.step);
+        Value *entry = isa<SCEVConstant>(start) ? cast<SCEVConstant>(start)->getValue()
+                                                : cast<SCEVUnknown>(start)->getValue();
+        if (!effect.step.isZero() && !effect.step.abs().isPowerOf2())
+          proposeRemainders(out, *l, effect.global, entry, {effect.step});
+      }
     }
   }
   return out;

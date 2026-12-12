@@ -1777,6 +1777,38 @@ static int streamArgument(StringRef name) {
       .Default(-1);
 }
 
+// The format argument of the formatted input and output calls (C17 7.21.6,
+// 7.29.2) and of syslog, wcsftime and strfmon, with glibc's __isoc99_,
+// __isoc23_ and _chk names, or -1. glibc declares none of them nonnull, yet
+// reads each format at once, so a null one crashes (#1596). sprintf,
+// snprintf, asprintf, their v-forms and strftime are not here: their models
+// read the format, which checks it at the call already.
+static int formatArgument(StringRef name) {
+  if (!name.consume_front("__isoc99_"))
+    name.consume_front("__isoc23_");
+  return StringSwitch<int>(name)
+      .Cases({"printf", "vprintf", "scanf", "vscanf", "wprintf", "vwprintf", "wscanf",
+              "vwscanf"},
+             0)
+      .Cases({"fprintf", "vfprintf", "dprintf", "vdprintf", "fscanf", "vfscanf", "sscanf",
+              "vsscanf", "fwprintf", "vfwprintf", "fwscanf", "vfwscanf", "swscanf", "vswscanf",
+              "syslog", "vsyslog", "__printf_chk", "__vprintf_chk", "__wprintf_chk",
+              "__vwprintf_chk"},
+             1)
+      .Cases({"swprintf", "vswprintf", "wcsftime", "strfmon", "__fprintf_chk",
+              "__vfprintf_chk", "__dprintf_chk", "__vdprintf_chk", "__fwprintf_chk",
+              "__vfwprintf_chk", "__syslog_chk", "__vsyslog_chk"},
+             2)
+      .Cases({"__swprintf_chk", "__vswprintf_chk"}, 4)
+      .Default(-1);
+}
+
+// Whether argument n of the C library function called name must not be
+// null whatever its declaration says: its stream or its format.
+static bool contracted(StringRef name, unsigned n) {
+  return int(n) == streamArgument(name) || int(n) == formatArgument(name);
+}
+
 // Checks that arg, a contracted argument, is not null.
 static void checkNonnull(IRBuilder<> &b, Value *arg) {
   Module &m = *b.GetInsertBlock()->getModule();
@@ -1793,8 +1825,8 @@ static void checkNonnull(IRBuilder<> &b, Value *arg) {
 // are not represented by LLVM parameter attributes. Raw IR may instead carry
 // nonnull on a declaration or call. Preserve those contracts before stripping
 // UB assumptions, and leave definitions (including later library models) alone.
-// The stream of a stdio call (streamArgument) is checked whatever the
-// declaration says. An indirect call's target is known only after mem2reg,
+// The stream and format of a stdio call (contracted) are checked whatever
+// the declaration says. An indirect call's target is known only after mem2reg,
 // which may make the call direct, or once lowerCalls has. Until then the
 // call is marked vereda.indirect and the declaration's contract stays a
 // vereda.nonnull mark on its parameter, which lowerCalls checks for each of
@@ -1805,11 +1837,10 @@ static void checkNonnullArguments(Module &m, bool enabled) {
       if (f.isDeclaration() && !f.isIntrinsic())
         for (unsigned n = 0; n < f.arg_size(); ++n)
           if (f.getArg(n)->getType()->isPointerTy() &&
-              (f.hasParamAttribute(n, Attribute::NonNull) ||
-               int(n) == streamArgument(f.getName())))
+              (f.hasParamAttribute(n, Attribute::NonNull) || contracted(f.getName(), n)))
             f.addParamAttr(n, Attribute::get(m.getContext(), "vereda.nonnull"));
   // The arguments clang's handlers check, by the location of their call: a
-  // stream so checked, declared nonnull by <stdio.h>, needs no second check.
+  // stream or format so checked, as one declared nonnull, needs no second check.
   DenseSet<std::pair<const DILocation *, const Value *>> handled;
   for (Function &f : m)
     for (Instruction &i : instructions(f))
@@ -1836,12 +1867,12 @@ static void checkNonnullArguments(Module &m, bool enabled) {
       if (!enabled ||
           (callee && (!callee->isDeclaration() || callee->isIntrinsic())))
         continue;
-      int stream = callee ? streamArgument(callee->getName()) : -1;
       for (unsigned n = 0; n < c->arg_size(); ++n) {
         Value *arg = c->getArgOperand(n);
         if (!arg->getType()->isPointerTy() ||
             (!c->paramHasAttr(n, Attribute::NonNull) &&
-             (int(n) != stream || handled.contains({c->getDebugLoc().get(), arg}))))
+             (!callee || !contracted(callee->getName(), n) ||
+              handled.contains({c->getDebugLoc().get(), arg}))))
           continue;
         IRBuilder<> b(c);
         checkNonnull(b, arg);
