@@ -2416,6 +2416,47 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
+    if (!opts.induction && opts.candidates->observeBaseHeaders) {
+      auto &visits = opts.candidates->baseVisits[l->getHeader()];
+      visits.clear();
+      for (Arrival &a : arrivals) {
+        auto previousContext = mem.getContext();
+        mem.setContext(a.guard);
+        llvm::scope_exit restoreContext([&] { mem.setContext(previousContext); });
+        Candidates::BaseVisit visit{a.guard, {}};
+        analysis::CandidateValues constants;
+        bool captureConstants = t.isTrue(a.guard) &&
+                                !opts.candidates->entryValues.contains(l->getHeader());
+        for (const auto &c : opts.candidates->list) {
+          if (c.header != l->getHeader() || !evaluable(c, l, fi))
+            continue;
+          for (const auto &[value, coefficient] : c.terms) {
+            Term x;
+            if (auto *phi = dyn_cast<PHINode>(value); phi && phi->getParent() == c.header) {
+              unsigned p = 0;
+              for (const PHINode &other : c.header->phis()) {
+                if (&other == phi)
+                  break;
+                ++p;
+              }
+              x = a.phiValues[p];
+            } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
+              memory::State st = a.mem;
+              x = mem.load(st, mem.global(g), g->getValueType());
+            }
+            if (x) {
+              visit.values.try_emplace(value, x);
+              if (captureConstants)
+                if (const APInt *constant = t.constant(x))
+                  constants.try_emplace(value, *constant);
+            }
+          }
+        }
+        if (captureConstants)
+          opts.candidates->entryValues.try_emplace(l->getHeader(), std::move(constants));
+        visits.push_back(std::move(visit));
+      }
+    }
     if (!is_contained(opts.candidates->headers, l->getHeader()))
       opts.candidates->headers.push_back(l->getHeader());
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
@@ -7509,6 +7550,41 @@ Error Incremental::advance(unsigned bound) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }
   return Error::success();
+}
+
+std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
+                                               const Candidates::BaseVisit &visit,
+                                               encode::Terms &t) {
+  if (c.allowed.empty() || c.ifSignedLE)
+    return std::nullopt;
+  unsigned width = c.allowed.front().getBitWidth();
+  auto sum = t.bv(0, width);
+  for (const auto &[value, coefficient] : c.terms) {
+    encode::Term x;
+    if (auto *constant = dyn_cast<ConstantInt>(value))
+      x = t.bv(constant->getValue());
+    else if (auto it = visit.values.find(value); it != visit.values.end())
+      x = it->second;
+    if (!x || x.width() != width || coefficient.getBitWidth() != width)
+      return std::nullopt;
+    if (width == 1)
+      x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
+    sum = t.add(sum, t.mul(t.bv(coefficient), x));
+  }
+  if (c.modulus) {
+    if (c.modulus->getBitWidth() != width || c.modulus->isZero())
+      return std::nullopt;
+    sum = t.urem(sum, t.bv(*c.modulus));
+  }
+  auto in = t.boolean(false);
+  for (const auto &range : c.allowed) {
+    if (range.getBitWidth() != width)
+      return std::nullopt;
+    in = t.lor(in, range.isFullSet() ? t.boolean(true) :
+                      t.ult(t.sub(sum, t.bv(range.getLower())),
+                            t.bv(range.getUpper() - range.getLower())));
+  }
+  return t.land(visit.guard, t.lnot(in));
 }
 
 Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,

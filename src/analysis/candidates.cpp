@@ -18,6 +18,31 @@ using namespace llvm;
 
 namespace vereda::analysis {
 
+bool refutedByValues(const Candidate &c, const CandidateValues &values) {
+  if (c.allowed.empty() || c.ifSignedLE)
+    return false;
+  unsigned width = c.allowed.front().getBitWidth();
+  APInt sum(width, 0);
+  for (const auto &[value, coefficient] : c.terms) {
+    const APInt *known = nullptr;
+    if (auto *constant = dyn_cast<ConstantInt>(value))
+      known = &constant->getValue();
+    else if (auto it = values.find(value); it != values.end())
+      known = &it->second;
+    if (!known || known->getBitWidth() != width || coefficient.getBitWidth() != width)
+      return false;
+    sum += coefficient * *known;
+  }
+  if (c.modulus) {
+    if (c.modulus->getBitWidth() != width || c.modulus->isZero())
+      return false;
+    sum = sum.urem(*c.modulus);
+  }
+  return all_of(c.allowed, [&](const ConstantRange &range) {
+    return range.getBitWidth() == width && !range.contains(sum);
+  });
+}
+
 std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
   Function &f = *const_cast<Function *>(selected.getParent());
   DominatorTree dt(f);
@@ -314,15 +339,21 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
     std::vector<APInt> constants;
   };
   std::vector<Cell> cells;
-  // Avoid speculative templates for unbounded arithmetic counters. The
-  // scalar proposals select a cheap finite-state vocabulary; they are not
-  // assumed here or by the reachable base check.
+  // This finite-cell family relates two varying, bounded cells. A full
+  // scalar range supplies no finite vocabulary; a singleton contributes
+  // only a unary threshold on its partner, not a correlation. Use the same
+  // eligibility for globals and phis. These scalar proposals select operands
+  // only: they are never assumed here or by the reachable base check.
   SmallPtrSet<const Value *, 16> bounded;
+  std::set<std::pair<const BasicBlock *, const Value *>> varyingAtHeader;
   for (const Candidate &c : scalarCandidates)
     if (c.terms.size() == 1 && c.terms.front().second.isOne() &&
         !c.modulus && !c.ifSignedLE && !c.allowed.empty() &&
-        !c.allowed.front().isFullSet())
+        !c.allowed.front().isFullSet()) {
       bounded.insert(c.terms.front().first);
+      if (!c.allowed.front().isSingleElement())
+        varyingAtHeader.emplace(c.header, c.terms.front().first);
+    }
   SmallPtrSet<Function *, 16> reachable;
   SmallVector<Function *, 16> work{&entry};
   while (!work.empty()) {
@@ -373,6 +404,27 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       cells.push_back(std::move(cell));
     }
   }
+  // Main's exit status is not a safety check. Keep phis only if their
+  // value can reach control flow, a call argument, a store, or a callee's
+  // return. Follow operands to a fixed point, including phi cycles; a
+  // return-only carried value must not generate memory-cell relations.
+  SmallPtrSet<const Value *, 32> live;
+  SmallVector<const Value *, 32> pending;
+  for (Function *f : reachable)
+    for (Instruction &i : instructions(f)) {
+      if (isa<CallBase, StoreInst, CondBrInst, SwitchInst>(i) ||
+          (isa<ReturnInst>(i) && f != &entry))
+        for (const Value *operand : i.operand_values())
+          pending.push_back(operand);
+    }
+  while (!pending.empty()) {
+    const Value *value = pending.pop_back_val();
+    if (!live.insert(value).second)
+      continue;
+    if (auto *i = dyn_cast<Instruction>(value))
+      for (const Value *operand : i->operand_values())
+        pending.push_back(operand);
+  }
   std::set<std::pair<unsigned, unsigned>> pairs;
   for (Function *f : reachable) {
     SmallVector<unsigned, 8> writes;
@@ -402,6 +454,11 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
   std::vector<Candidate> out;
   auto propose = [&](const BasicBlock *header, const Value *left, const Value *right,
                      const std::vector<APInt> &constants) {
+    if (!varyingAtHeader.contains({header, left}) ||
+        !varyingAtHeader.contains({header, right}) ||
+        (isa<PHINode>(left) && !live.contains(left)) ||
+        (isa<PHINode>(right) && !live.contains(right)))
+      return;
     unsigned width = left->getType()->isIntegerTy()
                          ? left->getType()->getIntegerBitWidth()
                          : cast<GlobalVariable>(left)->getValueType()->getIntegerBitWidth();
@@ -432,6 +489,8 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       if (phis.size() > maxCellsPerWriter)
         continue;
       for (const PHINode *phi : phis) {
+        if (!live.contains(phi) || !varyingAtHeader.contains({loop->getHeader(), phi}))
+          continue;
         std::vector<APInt> constants;
         SmallPtrSet<const Value *, 32> seen;
         SmallVector<const Value *, 16> values{phi};

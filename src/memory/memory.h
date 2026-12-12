@@ -214,6 +214,7 @@ public:
 
   // The guard of the code being walked: an access at ite(c, p, q) whose c
   // or not c it implies goes to one side only.
+  encode::Term getContext() const { return context; }
   void setContext(encode::Term guard) { context = std::move(guard); }
 
   State initial(); // nondet contents

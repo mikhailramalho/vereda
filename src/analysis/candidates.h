@@ -16,6 +16,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -95,10 +96,16 @@ struct Candidate {
   }
 };
 
+// Exact values observed together at a reachable header visit.
+using CandidateValues = std::map<const llvm::Value *, llvm::APInt>;
+// A concrete counterexample to a candidate, not an invariant assumption.
+// Missing operands or unsupported guards leave the proposal unchecked.
+bool refutedByValues(const Candidate &candidate, const CandidateValues &values);
+
 // Propose candidates in the entry function and its reachable direct callees.
 // The walker separately audits whether their loop shape admits induction.
-// additionalRecurrences returns global-cell relations, further equalities and recurrences for a
-// retry after the ordinary candidates leave a step inconclusive.
+// additionalRecurrences returns global-cell relations, further equalities and
+// recurrences for a retry after the ordinary candidates leave a step inconclusive.
 std::vector<Candidate> reachableCandidates(llvm::Function &entry,
                                            bool additionalRecurrences = false);
 

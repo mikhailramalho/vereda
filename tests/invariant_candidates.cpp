@@ -164,6 +164,15 @@ static void globalCellRelations() {
       }
     assert(relations == expected);
   }
+  // Filtering a singleton must not turn a nine-cell writer into an
+  // eight-cell writer and thereby introduce pairs the old cap declined.
+  auto capped = make(9, false);
+  capped->getGlobalVariable("g8")->setInitializer(ConstantInt::get(Type::getInt32Ty(ctx), 2));
+  auto cappedClaims = reachableCandidates(*capped->getFunction("main"), true);
+  assert(none_of(cappedClaims, [](const Candidate &c) {
+    return c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
+           isa<GlobalVariable>(c.terms[1].first);
+  }));
   auto mixed = parse(R"(
 @g = global i32 0
 define void @main() {
@@ -172,12 +181,67 @@ entry:
 head:
   %p = phi i32 [0, %entry], [2, %head]
   store i32 2, ptr @g
-  br label %head
+  %more = icmp ule i32 %p, 2
+  br i1 %more, label %head, label %exit
+exit:
+  ret void
 }
 )");
   auto cs = described(reachableCandidates(*mixed->getFunction("main"), true));
   assert(is_contained(cs, std::string("%p + -2*@g in [0,3)")));
   assert(is_contained(cs, std::string("@g + -2*%p in [0,3)")));
+  auto *header = &*std::next(mixed->getFunction("main")->begin());
+  auto *phi = &*header->phis().begin();
+  auto *global = mixed->getGlobalVariable("g");
+  Candidate probe{header, {{phi, APInt(32, 1)}, {global, APInt(32, -2, true)}},
+                  {ConstantRange(APInt(32, 0), APInt(32, 3))}};
+  CandidateValues values{{phi, APInt(32, 2)}, {global, APInt(32, 2)}};
+  assert(refutedByValues(probe, values));
+  values.erase(global);
+  assert(!refutedByValues(probe, values));
+  values.emplace(global, APInt::getSignedMaxValue(32));
+  values.at(phi) = APInt(32, 0); // Wrapping -2*INT_MAX is 2, which is allowed.
+  assert(!refutedByValues(probe, values));
+  probe.allowed = {ConstantRange(APInt(32, 0)), ConstantRange(APInt(32, 2))};
+  assert(!refutedByValues(probe, values));
+  probe.modulus = APInt(32, 2);
+  probe.allowed = {ConstantRange(APInt(32, 1))};
+  assert(refutedByValues(probe, values));
+  probe.ifSignedLE = {{phi, global}};
+  assert(!refutedByValues(probe, values));
+  auto eligibility = parse(R"(
+@g = global i32 0
+@other = global i32 0
+@fixed = global i32 1
+@unbounded = global i32 0
+define i32 @main(i32 %input, i1 %more) {
+entry:
+  br label %head
+head:
+  %used = phi i32 [0, %entry], [2, %head]
+  %dead = phi i32 [0, %entry], [1, %head]
+  store i32 2, ptr @g
+  store i32 %used, ptr @other
+  store i32 1, ptr @fixed
+  store i32 %input, ptr @unbounded
+  br i1 %more, label %head, label %exit
+exit:
+  ret i32 %dead
+}
+)");
+  bool mixedUsed = false;
+  for (const Candidate &c : reachableCandidates(*eligibility->getFunction("main"), true)) {
+    if (c.terms.size() != 2 || !any_of(c.terms, [](const auto &t) {
+          return isa<GlobalVariable>(t.first);
+        }))
+      continue;
+    for (const auto &[value, coefficient] : c.terms) {
+      assert(value->getName() != "fixed" && value->getName() != "unbounded" &&
+             value->getName() != "dead");
+      mixedUsed |= value->getName() == "used";
+    }
+  }
+  assert(mixedUsed);
 }
 
 int main() {

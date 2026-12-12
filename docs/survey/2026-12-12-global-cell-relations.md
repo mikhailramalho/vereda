@@ -1,5 +1,8 @@
 # Checked affine relations between global cells (#1580)
 
+The original design and measurements describe `0ff630408`; the benchmark-box
+follow-up below records the subsequent uncommitted performance fix.
+
 The pump needs a relation between water and the running flag, rather than
 another scalar threshold. The existing candidate representation and consumer
 already express and check `waterLevel - 2*pumpRunning in [0,3)`. This change
@@ -223,4 +226,188 @@ forbidding unrelated affine claims involving x.
 | First alternating partition | 2552 | 5 | 0 | 142.32 |
 | Second alternating partition | 2552 | 5 | 0 | 183.71 |
 
-Follow-up issues: Benchmark-box validation and broader relation vocabularies remain; escaped and aggregate cells and relational nontermination witnesses require separate mechanisms.
+## Benchmark-box follow-up: reject disproved proposals before installing them
+
+The original implementation above is commit `0ff630408`. The supplied box
+comparison uses base `bf765fcc`, head `0ff630408`, incremental BMC and
+k-induction, with 60-second limits: 597 product-lines and 150 ECA tasks.
+Correct answers increase 635 → 664. Thirty-two minepumps change TIMEOUT →
+TRUE at about 0.1 seconds, but ECA loses three answers. The supplied ECA
+rows give 64 TRUE / 15 FALSE / 71 TIMEOUT before and 63 / 13 / 74 after;
+all conclusive rows agree with the local YAML expectations. Among the
+thirteen FALSE tasks answered by both versions, summed CPU time grows
+93.16 → 219.21 seconds, with a median head/base ratio of 3.68. The user
+also reports about 1.6 times slower Email FALSE cases.
+
+| Task | Base CPU s | Head CPU s | Base MB | Head MB | Base | Head |
+|---|---:|---:|---:|---:|---|---|
+| `Problem11_label15` | 6.51 | 44.77 | 556.10 | 611.69 | FALSE_REACH | FALSE_REACH |
+| `Problem11_label07` | 36.62 | 60.06 | 902.28 | 606.30 | TRUE | TIMEOUT |
+| `Problem10_label47` | 0.95 | 7.02 | 254.28 | 256.54 | FALSE_REACH | FALSE_REACH |
+| `Problem11_label20` | 33.49 | 60.04 | 688.81 | 638.57 | FALSE_REACH | TIMEOUT |
+| `Problem05_label11` | 59.22 | 60.22 | 1295.41 | 458.97 | FALSE_REACH | TIMEOUT |
+| `Problem11_label29` | 6.61 | 52.23 | 598.91 | 606.00 | FALSE_REACH | FALSE_REACH |
+| `Problem01_label37` | 0.93 | 3.88 | 114.12 | 264.32 | FALSE_REACH | FALSE_REACH |
+
+The earlier twenty-task sample had fourteen timeouts and no answered FALSE
+cases. It therefore did not expose these successful-counterexample costs.
+Box CPU seconds and runner peak MB above are separate from local wall times.
+
+### Diagnosis and discarded experiment
+
+The producer runs once, guarded by `additionalRecurrences`, not at every
+bound. Refuted candidates already remain retired in these unnested cases.
+In the box head, new proposals enter only `stepCandidates`, not the
+reachable base list or its solver. Original local runs at 120 seconds time out on both Problem11
+cases while still solving the k=1 step; Problem10_label47 returns FALSE in
+43.133 seconds. The latter's completed base solves total only 0.037 seconds;
+the expanded-step solves consume the extra time. Candidate construction and
+walking are small compared with solving the initiation/consecution claims.
+
+Temporary timing around `refuteRemaining` shows that its extra sweep is
+not the main cost: on the instrumented Problem10 run, sweeps take 1.774
+seconds out of 32.465 total. Ordinary solves of the remaining obligations
+still take 14.769 and 9.198 seconds after earlier batches are removed. A
+model-only retirement experiment still times out on the Problem11 cases
+and slows Problem10 to 66.761 seconds. It is discarded; production query
+order and the existing retirement algorithm remain unchanged.
+
+### Structural cut
+
+Require both operands to have non-full, non-singleton scalar proposals at
+the selected header, consistently for globals and phis. A singleton partner
+adds only a unary threshold; full-range arithmetic cells are outside this
+finite-cell family. No scalar proposal becomes an assumption. Follow value
+operands backward from calls, stores, conditional branches, switches and
+callee returns; omit header phis used only for the entry function's return
+status. Keep the original writer/constant caps before applying these filters,
+so pruning a singleton cannot accidentally enable a previously oversized
+writer. The new family is a subset of the original one.
+
+Operand filtering alone reduces the Problem11 family from 173 proposals to
+17, but still wastes checks: twelve claims contradict the actual initial
+header values a4=1, a25=10. For example, a4+a25 is 11, outside [0,2).
+
+The base walk now records exact operand constants at an unconditional
+header visit and the guarded operands of its latest header visits. Reject
+literal contradictions first. Check surviving proposals on the already
+encoded bounded prefix, before installing step hypotheses. Its arithmetic
+starts from actual initial values, rather than arbitrary havoc states, so
+these initiation queries are much smaller. An exact prefix SAT model sweeps
+other refuted proposals through the existing `refuteRemaining` utility.
+Here UNSAT results remain valid when proposals are removed: the base solver
+assumes none of them. Missing operands, unknown answers and conditional
+candidate antecedents leave a proposal for the ordinary full-step checks.
+Wrapping sums, remainder and alternative ranges match the consumer.
+
+Constant-true unwinding cuts provide no model; screening obtains its own
+SAT answers instead of reading an absent model. Initiation failures are
+internal counterexamples to invariants, never program failures or new
+assumptions. Observation storage is bounded per header and stops/frees once
+the one-shot producer consumes it. Reads use the arrival's memory context,
+restoring the previous context afterwards. The full step still checks every
+accepted candidate, including its original initiation obligations.
+
+This also screens ordinary lazy proposals when a concrete contradiction is
+available. It does not impose a time limit, alter the bound schedule, guess
+coefficients, or weaken proof obligations. Requiring bounded operands can
+forego relations that would themselves bound full-range cells; that broader
+relation family remains outside this finite-cell producer.
+
+### Local remeasurements
+
+All local controllers inherit CPUs 70-79 and use at most two verifiers.
+Focus limits are 120 seconds; the pumps and earlier ECA sample use 60.
+Flags, ILP32, property and compiler match the earlier local runs. Focus
+before/after runs use saved original and patched binaries; the final focus
+batch does not overlap broad ctest. Sample before columns are historical
+local head measurements above, not new paired runs. Local wall times are
+not box CPU times. S/F/T mean SUCCESSFUL/FAILED/TIMEOUT; C counts installed
+proposal log entries, including original scalar claims. R counts pre-step
+rejections, separated into literal and symbolic-prefix screening below.
+
+| Focus task | Original: verdict wall / C | Fix: verdict wall / C | Literal R | Prefix R / seconds |
+|---|---|---|---:|---|
+| `Problem11_label15` | T 120.006 / 173 | F 25.192 / 5 | 12 | 0 / 0.000 |
+| `Problem11_label07` | T 120.005 / 173 | S 97.717 / 5 | 12 | 0 / 0.000 |
+| `Problem10_label47` | F 43.133 / 107 | F 4.150 / 5 | 8 | 10 / 0.001 |
+
+Problem11 now installs no additional step candidates: all twelve surviving
+finite-cell templates fail the literal entry point. Problem10 rejects eight
+literal contradictions and ten more on the encoded prefix. Those ten
+initiation checks take 0.001 seconds, avoiding all added consecution checks
+and retaining the already-solved ordinary step instead of rebuilding it.
+Reported final focus peaks are 539, 906 and 253 MB respectively. The old
+Problem11 runs time out at k=1, so their smaller peaks do not measure the
+same progress as the successful k=3 proof. Local variation matters: an earlier screened run of the TRUE Problem11 case
+finished in 97.083 seconds; another reached the 120-second limit with only
+five ordinary proposals. The final run above completes in 97.717 seconds.
+
+#### Ten minepumps
+
+| Task | Historical head: verdict wall / C | Fix: verdict wall / C | Literal R | Prefix R |
+|---|---|---|---:|---:|
+| `minepump_spec1_product57.cil` | S 0.232 / 16 | S 0.208 / 8 | 1 | 7 |
+| `minepump_spec1_product58.cil` | S 0.285 / 27 | S 0.210 / 8 | 1 | 7 |
+| `minepump_spec1_product59.cil` | S 0.292 / 27 | S 0.231 / 10 | 5 | 12 |
+| `minepump_spec1_product60.cil` | S 0.284 / 27 | S 0.227 / 10 | 5 | 12 |
+| `minepump_spec2_product49.cil` | S 0.292 / 28 | S 0.224 / 11 | 2 | 15 |
+| `minepump_spec2_product50.cil` | S 0.359 / 42 | S 0.222 / 11 | 2 | 15 |
+| `minepump_spec2_product51.cil` | S 0.356 / 42 | S 0.258 / 14 | 7 | 21 |
+| `minepump_spec2_product52.cil` | S 0.363 / 42 | S 0.255 / 14 | 7 | 21 |
+| `minepump_spec2_product57.cil` | S 0.313 / 28 | S 0.247 / 16 | 2 | 10 |
+| `minepump_spec2_product58.cil` | S 0.386 / 42 | S 0.247 / 16 | 2 | 10 |
+
+All ten remain SUCCESSFUL at k=1; summed wall time is 2.329 seconds.
+Installed proposals total 118, down from 321 in the historical local head.
+
+#### Earlier twenty ECA tasks
+
+| Task | Historical head: verdict wall / C | Fix: verdict wall / C | Literal R | Prefix R |
+|---|---|---|---:|---:|
+| `Problem01_label00` | S 0.191 / 0 | S 0.192 / 0 | 0 | 0 |
+| `Problem02_label00` | S 0.186 / 0 | S 0.187 / 0 | 0 | 0 |
+| `Problem03_label00` | S 0.320 / 0 | S 0.321 / 0 | 0 | 0 |
+| `Problem04_label00` | S 1.201 / 0 | S 1.211 / 0 | 0 | 0 |
+| `Problem05_label00` | T 60.006 / 236 | T 60.007 / 11 | 173 | 4 |
+| `Problem06_label00` | T 60.008 / 31 | T 60.006 / 31 | 0 | 0 |
+| `Problem07_label00` | T 60.009 / 0 | T 60.004 / 0 | 0 | 0 |
+| `Problem08_label00` | T 60.005 / 0 | T 60.029 / 0 | 0 | 0 |
+| `Problem09_label00` | T 60.004 / 0 | T 60.024 / 0 | 0 | 0 |
+| `Problem10_label00` | S 1.173 / 5 | S 1.087 / 5 | 0 | 0 |
+| `Problem11_label00` | T 60.005 / 173 | T 60.006 / 5 | 12 | 0 |
+| `Problem12_label00` | T 60.008 / 4 | T 60.005 / 4 | 0 | 0 |
+| `Problem13_label00` | T 60.006 / 5 | T 60.010 / 5 | 0 | 0 |
+| `Problem14_label00` | S 1.809 / 4 | S 1.638 / 4 | 0 | 0 |
+| `Problem15_label00` | T 60.003 / 3 | T 60.003 / 3 | 0 | 0 |
+| `Problem16_label00` | T 60.014 / 4 | T 60.012 / 4 | 0 | 0 |
+| `Problem17_label00` | T 60.008 / 3 | T 60.007 / 3 | 0 | 0 |
+| `Problem18_label00` | T 60.010 / 164 | T 60.005 / 4 | 48 | 0 |
+| `Problem19_label00` | T 60.004 / 3 | T 60.011 / 3 | 0 | 0 |
+| `Problem19_label01` | T 60.003 / 3 | T 60.007 / 3 | 0 | 0 |
+
+The ECA sample retains six SUCCESSFUL answers and fourteen timeouts, with
+no lost or wrong conclusive answers. Summed wall time is 844.772 seconds;
+installed proposals total 85, down from 638 in the historical local head.
+
+### Validation
+
+Producer/walker units cover bounded and singleton operands, return-only
+phis, the unchanged nine-cell cap, wrapping arithmetic, remainder, disjoint
+ranges, missing operands, guarded arrivals, resumed observations, memory
+context restoration, prefix encoding and stopping dead observations. Pump
+safe stays CORE; its false twin stays FAILED.
+
+| Ctest selection | Entries | Skipped | Failures | Wall s |
+|---|---:|---:|---:|---:|
+| Targeted | 13 | 0 | 0 | 5.77 |
+| First alternating partition | 2552 | 5 | 0 | 162.45 |
+| Second alternating partition | 2552 | 5 | 0 | 180.78 |
+
+The touched independent-retirement C test now defines reach_error through
+__VERIFIER_error, uses the property file and returns explicitly. Native
+clang ASan+UBSan checks all 256 four-round branch sequences; both pump twins
+also pass their 4096 six-round native oracles. No sanitizer errors occur;
+leak detection remains disabled for the sandbox restriction noted above.
+
+Follow-up issues: Full benchmark-box recheck of this fix, broader unbounded-cell relation families, escaped or aggregate cells, and nontermination witnesses.
