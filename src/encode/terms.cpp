@@ -2392,6 +2392,37 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
   return it != filled.end() ? it->second.second : Ref();
 }
 
+bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
+  llvm::DenseSet<const void *> seen;
+  llvm::SmallVector<Ref, 32> pending(roots.begin(), roots.end());
+  while (!pending.empty()) {
+    Ref r = pending.pop_back_val();
+    if (!r || !seen.insert(r.id()).second)
+      continue;
+    const Node *n = node(r);
+    if (!n || n->op == Op::Select)
+      continue;
+    switch (n->op) {
+    case Op::Mul: case Op::UMulO: case Op::SMulO: {
+      const APInt *a = constant(n->a), *b = constant(n->b);
+      if (!((a && a->isPowerOf2()) || (b && b->isPowerOf2())))
+        return false;
+      break;
+    }
+    case Op::UDiv: case Op::SDiv: case Op::URem: case Op::SRem:
+      return false;
+    case Op::Shl: case Op::LShr: case Op::AShr:
+      if (!constant(n->b))
+        return false;
+      break;
+    default:
+      break;
+    }
+    pending.append({n->a, n->b, n->c});
+  }
+  return true;
+}
+
 bool Terms::guardStrides(const Ref &e, bool guard, bool *hasArithmetic) {
   enum : unsigned {
     Nonlinear = 1, ValueArithmetic = 2, ComplexChoice = 4, AnyArithmetic = 8,

@@ -543,7 +543,7 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
 static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
                                     bool &unavailable, vereda::walker::Candidates &candidates,
                                     const BasicBlock *header = nullptr, size_t loop = 0,
-                                    bool *abstracted = nullptr) {
+                                    bool *abstracted = nullptr, bool linearOnly = false) {
   if (abstracted)
     *abstracted = false;
   if (unavailable)
@@ -655,6 +655,22 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           return createStringError(inconvertibleErrorCode(), "cannot write inductive step formula");
         if (dumpSMTOnly)
           return false;
+      }
+      // When finite base progress is available, first try the step only when
+      // its safety goals are in the syntactic linear class. Candidate and cut
+      // obligations still use the ordinary solver and refinement protocol.
+      // No obligation or encoding is removed from a successful proof.
+      if (linearOnly) {
+        SmallVector<vereda::encode::Term, 16> roots;
+        for (size_t i = 0; i < state.checks.size(); ++i)
+          if (!state.checks[i].isUnwinding() &&
+              !is_contained(candidates.checks, i) && !is_contained(candidates.innerChecks, i))
+            roots.push_back(state.checks[i].violated);
+        if (state.terms.hasAbstractFloatingPoint() || state.terms.hasAbstractDivisions() ||
+            !state.terms.linearStep(roots)) {
+          info() << "Deferring nonlinear step obligations at bound " << k << "\n";
+          return false;
+        }
       }
       info() << "Solving inductive step k = " << k << "\n";
       outs().flush();
@@ -1733,6 +1749,7 @@ static int run(int argc, char **argv) {
   std::vector<bool> retired(stepHeaders.size(), false), stepHolds(stepHeaders.size(), false),
       stepSettled(stepHeaders.size(), false);
   std::vector<unsigned> solvedDepth(stepHeaders.size(), 0);
+  std::vector<bool> stepLimited(stepHeaders.size(), false);
   bool stepUnavailable = false;
   bool additionalRecurrences = false;
   ModuleSlotTracker candidateSlots(fn->getParent(), false);
@@ -1806,15 +1823,24 @@ static int run(int argc, char **argv) {
         step.reset();
       std::fill(solvedDepth.begin(), solvedDepth.end(), 0);
     }
+    // An untried configuration must get its step before finite base priority
+    // applies. A settled inconclusive active step prevents a proof of the
+    // whole program; candidate invalidation clears its solvedDepth. Inner
+    // transition approximations that may still refine do not select the order.
+    bool inconclusive = false;
+    for (size_t j = 0; j < stepHeaders.size(); ++j)
+      inconclusive |= !retired[j] && solvedDepth[j] != 0 && stepSettled[j] && !stepHolds[j];
     // Keep an induction opportunity at the final configured bound, even if
     // the finite horizon lies beyond it. No solver budget selects the order.
-    if (finiteBase && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep)) {
+    if (finiteBase && inconclusive &&
+        (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep)) {
       info() << "Deferring inductive step while finite base unwinding remains\n";
       continue;
     }
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
     unsigned depth = std::min(k, unsigned(maxInductiveStep));
+    bool linearOnly = finiteBase && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
     // The proof needs every unretired loop's step, so the first inconclusive
     // one ends the round. A step assumes the candidates of the loops before
     // its own, which their steps check. A changed candidate list is shared
@@ -1834,14 +1860,15 @@ static int run(int argc, char **argv) {
       for (size_t j = 0; stepsHold && j < stepHeaders.size(); ++j) {
         if (retired[j])
           continue;
-        if (solvedDepth[j] == depth) {
+        if (solvedDepth[j] == depth &&
+            !(stepLimited[j] && !stepHolds[j] && !linearOnly)) {
           stepsHold = stepHolds[j];
           continue;
         }
         auto before = stepCandidates[j].list;
         bool abstracted = false;
         auto holds = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable, stepCandidates[j],
-                                   stepHeaders[j], j, &abstracted);
+                                   stepHeaders[j], j, &abstracted, linearOnly);
         if (!holds) {
           errs() << "vereda: " << toString(holds.takeError()) << "\n";
           return finish(ErrorExit);
@@ -1856,6 +1883,7 @@ static int run(int argc, char **argv) {
           retainedSteps[j].reset();
         }
         solvedDepth[j] = assumedRetired ? 0 : depth;
+        stepLimited[j] = linearOnly;
         stepHolds[j] = stepsHold = *holds && !assumedRetired;
         stepSettled[j] = !assumedRetired && (*holds || !abstracted);
         auto sameCandidate = [](const auto &left, const auto &right) { return left == right; };

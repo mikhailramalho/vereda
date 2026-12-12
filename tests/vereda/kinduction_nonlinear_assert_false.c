@@ -4,7 +4,7 @@
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --k-induction
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --k-induction
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Deferring inductive step while finite base unwinding remains
+// EXPECT: Deferring nonlinear step obligations at bound 1
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 #include <limits.h>
 extern short __VERIFIER_nondet_short(void);

@@ -1,11 +1,12 @@
-// Every reachable overflow check folds. A finite cut lets the base finish
-// before an arbitrary-state step pays for the cubic identity (#1349).
+// After the initial inconclusive step, finite base progress must precede
+// stronger arbitrary-state queries for the cubic identity (#1349).
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --k-induction
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Deferring inductive step while finite base unwinding remains
 // EXPECT: Proved by base case \(complete unwinding\) at bound 31
-// EXPECT-NOT: Solving inductive step
+// EXPECT: Deferring nonlinear step obligations at bound 1
+// EXPECT-NOT: Solving inductive step k = (3|7|15|31)
 // EXPECT-NOT: VERIFICATION FAILED
 extern short __VERIFIER_nondet_short(void);
 extern void __VERIFIER_assume(int);

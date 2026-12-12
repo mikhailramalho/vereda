@@ -1,5 +1,8 @@
 # No-overflow induction: prioritize a finite reachable prefix (#1349)
 
+The benchmark-box follow-up at the end supersedes the finite-prefix rule
+selected in the initial local study below.
+
 ## Current diagnosis
 
 The starting source is main `957c9a28e`, including #1603. SV-Benchmarks is
@@ -317,4 +320,144 @@ iterations for the nondet loop, 1,000 for the finite loop). Leak detection is di
 environment prevents LeakSanitizer's ptrace operation; ASan and UBSan
 remain enabled. Native runs use the host's 64-bit ABI.
 
-Follow-up issues: nonlinear reachable-base solving; induction through unbounded or recursified cuts; timed proof retention for large finite loops outside this sample; the full benchmark-box comparison.
+## Benchmark-box follow-up and early-step refinement
+
+The supplied box comparison uses main `957c9a28e` and head `48e06b459`,
+672 tasks, no-overflow with incremental BMC and induction, 60 CPU seconds,
+and a 6 GB memory limit. Correct answers rise from 551 to 575. About 60
+tasks become much faster; `ps5-ll_valuebound50` drops from 55.82 to 0.06
+CPU seconds. Time on common answers falls from approximately 1,356 to
+852 seconds. However, five early TRUE proofs become timeouts or OOM:
+three alloca sorting tasks and both plain and recursified `geo1-ll`.
+Both `ps2-ll` variants change from TIMEOUT to OOM.
+
+These observations supersede the earlier choice to prioritize every finite
+base prefix. A finite certificate can describe hundreds of millions of
+iterations: the allocation-size range in sorting, or the machine range of
+the nondeterministic loop limit in geo/ps2. It certifies finiteness, not a
+nearby completion. The previous condition fired before giving induction
+any opportunity. In geo, unsigned polynomial arithmetic is outside the
+signed no-overflow property, and the remaining obligations are trivial or
+linear. Sorting similarly has inexpensive counter/cut obligations.
+
+Simply always attempting an untried step restores the five proofs but
+reintroduces expensive first-step solves on cohencu tasks. Conversely,
+allowing an early step only when every safety goal folds to false misses
+Java BubbleSort, which has a symbolic linear safety obligation.
+
+The refined rule gives each untried candidate configuration an early step
+opportunity when its safety goals are in a syntactic linear arithmetic class.
+It inspects those goals including their guards. Candidate and cut obligations
+still use the full existing proof protocol; applying the classifier to those
+as well rejects the two geo proofs because of unsigned polynomial guards.
+Multiplication and its overflow
+predicates are excluded except power-of-two scaling; division, remainder,
+variable shifts and recorded abstract floating-point operations are excluded.
+Array reads are opaque, as in the existing guard-stride classifier. This
+class selects work order, not a proof or a changed arithmetic encoding.
+Every selected step still discharges all original obligations. A declined
+step drops no candidates and supplies no program counterexample.
+
+After a settled inconclusive or declined active step, the existing finite
+base priority applies. Candidate invalidation clears the cached depth;
+loop retirement is processed before scheduling. An unsettled inner-loop
+approximation does not suppress further refinement. At the final configured
+bound the ordinary full step remains available. A limited inconclusive
+attempt is marked separately, so a capped depth cannot mistake it for a
+completed full query when the unrestricted step becomes necessary.
+
+Local comparison: 27 tasks, `-m32`, property file, incremental BMC and induction,
+60-second external wall limit, at most two verifiers on CPUs 50–59.
+A 6 GiB address-space limit protects the local runs; it is not the box’s
+6 GB measured-memory limit. Wall timings include compilation and differ
+from the supplied CPU timings. Some builds and focused tests overlap.
+The 20 gain cases are selected from the supplied box table: seven forced
+representatives (including ps2 false cases and ps5 valuebound50), then
+the largest CPU reductions among correctly answered cases with a new
+answer or at least a threefold speedup. The complete selection is below.
+The original main CPU values come from the supplied box, not new local runs.
+
+| Candidate | Five lost proofs recovered | 20 gains retained | Total answers / 27 |
+|---|---:|---:|---:|
+| old | 0 | 20 | 20 |
+| new | 5 | 17 | 22 |
+| structural | 4 | 20 | 24 |
+| linear | 3 | 20 | 23 |
+| safety-linear | 5 | 20 | 25 |
+
+`old` = 48e06b459; `new` = unconditional untried-step opportunity;
+`structural` = early safety goals must fold false; `linear` = classify
+every obligation, including candidates and cuts; `safety-linear` =
+retained safety-goal-only classification. The unconditional attempt loses:
+`nla-digbench-scaling/cohencu-ll_unwindbound20.c`, `nla-digbench-scaling/cohencu-ll_unwindbound5.c`, `nla-digbench-scaling/cohencu-ll_unwindbound50.c`.
+The fold-only rule misses Java BubbleSort; classifying candidates/cuts
+also misses both geo proofs. The retained rule restores
+all five early proofs and keeps all 20 measured gains. No wrong answer occurs.
+
+| Task | Group | Box main CPU s | Box 48 CPU s | Local 48: verdict@bound / wall / phase | Refined: verdict@bound / wall / phase | Refined proof |
+|---|---|---:|---:|---|---|---|
+| array-memsafety/bubblesort-alloca-2.c | loss | 0.06 | 60.11 | TIMEOUT@255 / 60.006s / base | TRUE@1 / 1.114s / step | step |
+| array-memsafety/java_BubbleSort-alloca-1.c | loss | 0.06 | 60.10 | TIMEOUT@255 / 60.005s / base | TRUE@1 / 1.183s / step | step |
+| array-memsafety/selectionsort-alloca-1.c | loss | 0.06 | 55.17 | TIMEOUT@63 / 60.005s / base | TRUE@1 / 0.176s / step | step |
+| nla-digbench/geo1-ll.c | loss | 0.04 | 60.06 | TIMEOUT@63 / 60.005s / base | TRUE@1 / 0.152s / step | step |
+| recursified_nla-digbench/recursified_geo1-ll.c | loss | 0.05 | 60.05 | TIMEOUT@63 / 60.006s / base | TRUE@1 / 0.161s / step | step |
+| nla-digbench/ps2-ll.c | oom | 60.13 | 25.02 | TIMEOUT@524287 / 60.005s / base | TIMEOUT@524287 / 60.005s / base | base |
+| recursified_nla-digbench/recursified_ps2-ll.c | oom | 60.11 | 26.43 | TIMEOUT@524287 / 60.005s / base | TIMEOUT@524287 / 60.005s / base | base |
+| nla-digbench-scaling/ps5-ll_valuebound50.c | gain | 55.82 | 0.06 | TRUE@63 / 0.218s / base | TRUE@63 / 0.213s / base | base |
+| nla-digbench/ps2.c | gain | 37.10 | 1.83 | FALSE@46343 / 5.163s / base | FALSE@46343 / 4.847s / base | base |
+| recursified_nla-digbench/recursified_ps2.c | gain | 60.11 | 1.70 | FALSE@46343 / 5.274s / base | FALSE@46343 / 6.021s / base | base |
+| nla-digbench/ps3-ll.c | gain | 60.06 | 1.23 | TRUE@32769 / 3.486s / base | TRUE@32769 / 3.315s / base | base |
+| recursified_nla-digbench/recursified_ps3-ll.c | gain | 60.08 | 1.16 | TRUE@32769 / 3.427s / base | TRUE@32769 / 3.285s / base | base |
+| recursified_nla-digbench/recursified_sqrt1.c | gain | 60.06 | 1.25 | FALSE@23171 / 4.006s / base | FALSE@23171 / 3.837s / base | base |
+| termination-nla/ps2-both-nt.c | gain | 37.99 | 0.26 | FALSE@46343 / 0.882s / base | FALSE@46343 / 0.856s / base | base |
+| nla-digbench-scaling/cohencu-ll_unwindbound10.c | gain | 60.04 | 0.05 | TRUE@11 / 0.172s / base | TRUE@11 / 0.181s / base | base |
+| nla-digbench-scaling/ps5-ll_unwindbound100.c | gain | 60.04 | 0.05 | TRUE@101 / 0.192s / base | TRUE@101 / 0.199s / base | base |
+| termination-nla/cohencu1-both-nt.c | gain | 60.04 | 0.05 | FALSE@2047 / 0.172s / base | FALSE@2047 / 0.171s / base | base |
+| termination-nla/cohencu2-both-nt.c | gain | 60.04 | 0.05 | FALSE@2047 / 0.179s / base | FALSE@2047 / 0.181s / base | base |
+| nla-digbench-scaling/ps3-ll_unwindbound100.c | gain | 60.05 | 0.06 | TRUE@101 / 0.171s / base | TRUE@101 / 0.181s / base | base |
+| nla-digbench-scaling/cohencu-ll_unwindbound20.c | gain | 60.03 | 0.05 | TRUE@21 / 0.175s / base | TRUE@21 / 0.187s / base | base |
+| nla-digbench-scaling/cohencu-ll_unwindbound5.c | gain | 60.03 | 0.05 | TRUE@7 / 0.176s / base | TRUE@7 / 0.183s / base | base |
+| nla-digbench-scaling/cohencu-ll_unwindbound50.c | gain | 60.03 | 0.05 | TRUE@51 / 0.182s / base | TRUE@51 / 0.192s / base | base |
+| termination-nla/cohencu5-both-nt.c | gain | 60.03 | 0.05 | FALSE@2047 / 0.181s / base | FALSE@2047 / 0.182s / base | base |
+| nla-digbench-scaling/ps5-ll_valuebound100.c | gain | 60.04 | 0.06 | TRUE@127 / 0.202s / base | TRUE@127 / 0.200s / base | base |
+| recursified_nla-digbench/recursified_ps5-ll.c | gain | 60.04 | 0.06 | TRUE@511 / 0.225s / base | TRUE@511 / 0.231s / base | base |
+| recursified_nla-digbench/recursified_ps6-ll.c | gain | 60.04 | 0.06 | TRUE@511 / 0.259s / base | TRUE@511 / 0.247s / base | base |
+| termination-nla/cohencu3-both-nt.c | gain | 60.02 | 0.05 | FALSE@2047 / 0.179s / base | FALSE@2047 / 0.173s / base | base |
+
+The two ps2-ll runs remain base-phase timeouts locally; their recorded
+peaks are only completed log observations, not sampled peak RSS.
+`nla-digbench/ps2-ll.c` reaches bound 524287 with 4486 MB in its last/highest completed memory log.
+`recursified_nla-digbench/recursified_ps2-ll.c` reaches bound 524287 with 4216 MB in its last/highest completed memory log.
+
+The two ps2-ll memory risks are explicitly not solved by an early-opportunity
+rule. Their first steps are inconclusive; the finite base still grows toward
+a machine-range horizon. Local runs can time out before the faster box
+reaches its memory limit. A different finite-horizon eligibility certificate
+or a memory-efficient reachable-prefix mechanism is still needed. No
+arbitrary iteration, memory, or time switch was introduced to disguise this.
+
+Regression validation covers both pointer widths:
+* The cubic safe test reaches complete base bound 31 without a nonlinear step solve; its false twin still fails at bound 3.
+* The new finite-early test requires a proof at bound one despite a machine-range finite horizon.
+* The final-bound test attempts the first step, defers at bound two, then proves at bound three.
+* The new capped test declines a product-by-three query initially, then must run the full query at the same capped depth one at final base bound three.
+The focused selection passes 10/10 registered runs.
+Both new C sources compile and run cleanly with native ASan/UBSan for 1,000 loop iterations; LeakSanitizer is disabled for this environment’s ptrace restriction. Native ABI is 64-bit.
+
+Final requested ctest halves (CPUs 50–59, ten jobs, 295-second external limit):
+
+```text
+-I 1,,2
+100% tests passed, 0 tests failed out of 2514
+Total Test time (real) = 142.29 sec
+Skipped: 5
+
+-I 2,,2
+100% tests passed, 0 tests failed out of 2513
+Total Test time (real) = 142.05 sec
+Skipped: 6
+
+```
+Total: 5016 passed, 11 skipped, 0 failed. Both halves finish before the external limit.
+
+Follow-up issues: ps2-ll and recursified_ps2-ll large finite-prefix memory growth; nonlinear reachable-base solving; step ordering outside the measured query class; the full benchmark-box comparison of the refined rule.
