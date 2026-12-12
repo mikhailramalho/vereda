@@ -679,6 +679,8 @@ private:
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
+  // Exact inverse of a completed address-range decode; keep both terms alive.
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> decodedAddresses;
   // The object of a pointer load made (kept alive) -> where it is garbage,
   // which load knows: comparing the object with the garbage id instead
   // makes the solver go through every provenance store before it.
