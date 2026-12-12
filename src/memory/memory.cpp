@@ -648,11 +648,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     bool ready;
     bool picked;
   };
-  // An object whose start a later one may share, after it was freed, does
-  // not end the search: the later one, alive where both started, wins it.
-  auto alone = [&](uint64_t id) {
-    return !reuseFreed || objects[id].kind != Kind::Heap;
-  };
+  // A matched object wins over all earlier objects, even if it reused
+  // their start. Until a possible free, its live count blocks every later
+  // taker. Once freed, keep searching for the newest matching allocation.
+  auto wins = [&](uint64_t id) { return !objects[id].possiblyFreed; };
   SmallVector<Frame, 16> work;
   work.push_back({root, {}, {}, {}, false, false});
   while (!work.empty()) {
@@ -684,7 +683,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
           within = t.boolean(d);
       }
       Term inside = t.land(o.exists, within);
-      if (alone(*id) && (t.isTrue(inside) || addressEntails(inside))) {
+      if (wins(*id) && (t.isTrue(inside) || addressEntails(inside))) {
         memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
         continue;
       }
@@ -790,7 +789,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       // exists. Compare their shared endpoints instead of subtracting at
       // every address/object pair. Reused heaps have a disjunctive layout;
       // leave their modular containment test intact.
-      if (alone(id) && !t.isTrue(within) && !t.isFalse(within))
+      if ((!reuseFreed || o.kind != Kind::Heap) && !t.isTrue(within) && !t.isFalse(within))
         within = t.land(t.ule(o.base, a), t.ule(a, t.add(o.base, o.size)));
       // An object smaller than its alignment stays in one block, including one past.
       // Compare that block and its low bits instead of range-testing a full subtraction.
@@ -804,7 +803,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       }
       Term inside = t.land(o.exists, within);
       Term matchedInside = t.land(o.exists, matchedWithin);
-      if (alone(id) && (t.isTrue(matchedInside) || addressEntails(matchedInside))) {
+      if (wins(id) && (t.isTrue(matchedInside) || addressEntails(matchedInside))) {
         memo[a.id()] = ptr(t.bv(id, ObjBits), x);
         matched = true;
         break;
@@ -1445,6 +1444,7 @@ void Memory::setLive(State &st, Term p, bool live) {
     st.heapLive = t.store(st.heapLive, base, t.ite(transition, updated, count));
     if (live)
       continue;
+    objects[id].possiblyFreed = true;
     Term old = t.select(st.freedCapacity, base);
     Term capacity = t.add(t.zext(objects[id].size, 1), t.bv(1, ptrBits + 1));
     st.freedCapacity = t.store(st.freedCapacity, base,
