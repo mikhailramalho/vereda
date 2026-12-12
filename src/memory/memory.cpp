@@ -309,6 +309,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
+  decodedAddresses.clear();
   addressTables.clear(); // base identities removed by rollback must be reclassified
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
@@ -373,7 +374,14 @@ Term Memory::globalIfAny(const GlobalValue *g) const {
   return it == globals.end() ? Term() : it->second;
 }
 
-Term Memory::address(Term p) { return t.add(base(object(p)), offset(p)); }
+Term Memory::address(Term p) {
+  if (auto it = decodedAddresses.find(p.id()); it != decodedAddresses.end()) {
+    // Keep row publication and lazy-layout effects of observing this base.
+    base(object(p));
+    return it->second.second;
+  }
+  return t.add(base(object(p)), offset(p));
+}
 
 Term Memory::alignedMemo(Term root, uint64_t align, DenseMap<const void *, Term> &memo) {
   SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
@@ -760,10 +768,9 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         continue;
       }
     }
-    // One comparison per exposed object created so far. The object and the
-    // offset are built apart, so that object() of the result is a choice
-    // among constants.
-    Term obj = t.bv(0, ObjBits), off = a; // null, or outside the program
+    // Test each exposed object created so far. Keep the object selector
+    // separate from the offset, so object() remains a choice of constants.
+    Term obj = t.bv(0, ObjBits), selectedBase = t.bv(0, ptrBits); // outside the program
     Term heaps = obj;
     bool matched = false;
     for (unsigned id = 1; id < objects.size(); ++id) {
@@ -785,17 +792,27 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         if (d >= 0)
           within = t.boolean(d);
       }
+      // Preserve the original shortcut's condition and lazy layout order.
+      Term matchedWithin = within;
+      // Fresh layouts guarantee a nonwrapping end whenever the object
+      // exists. Compare their shared endpoints instead of subtracting at
+      // every address/object pair. Reused heaps have a disjunctive layout;
+      // leave their modular containment test intact.
+      if (alone(id) && !t.isTrue(within) && !t.isFalse(within))
+        within = t.land(t.ule(o.base, a), t.ule(a, t.add(o.base, o.size)));
       // An object smaller than its alignment stays in one block, including one past.
       // Compare that block and its low bits instead of range-testing a full subtraction.
       if (const APInt *size = t.constant(o.size);
           size && o.align > 1 && llvm::isPowerOf2_64(o.align) && size->ult(o.align) &&
-          llvm::Log2_64(o.align) < ptrBits && !t.isTrue(within) && !t.isFalse(within)) {
+          llvm::Log2_64(o.align) < ptrBits && !t.isTrue(matchedWithin) && !t.isFalse(matchedWithin)) {
         unsigned low = llvm::Log2_64(o.align);
         within = t.land(t.eq(t.extract(a, ptrBits - 1, low), t.extract(o.base, ptrBits - 1, low)),
                         t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
+        matchedWithin = within;
       }
       Term inside = t.land(o.exists, within);
-      if (alone(id) && (t.isTrue(inside) || addressEntails(inside))) {
+      Term matchedInside = t.land(o.exists, matchedWithin);
+      if (alone(id) && (t.isTrue(matchedInside) || addressEntails(matchedInside))) {
         memo[a.id()] = ptr(t.bv(id, ObjBits), x);
         matched = true;
         break;
@@ -803,13 +820,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       if (recordingAddress && o.kind == Kind::Heap)
         heaps = t.ite(inside, t.bv(id, ObjBits), heaps);
       obj = t.ite(inside, t.bv(id, ObjBits), obj);
-      off = t.ite(inside, x, off);
+      selectedBase = t.ite(inside, o.base, selectedBase);
     }
     if (matched)
       continue;
-    // What object() of the result folds to, which concat may have joined
-    // with the offset's choices.
-    Term r = ptr(obj, off);
+    // Subtraction distributes over the same choices. Select a base first,
+    // then subtract once, rather than selecting one subtraction per object.
+    Term r = ptr(obj, t.sub(a, selectedBase));
     if (Term o = object(r); !t.constant(o)) {
       fromInteger[o.id()] = o;
       // Heap and non-heap layouts are disjoint. For heap targets, this
@@ -818,6 +835,12 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       if (recordingAddress)
         recordingAddress->heapSelectors.push_back({o, heaps});
     }
+    // Every selected object has offset a - base(object); the outside arm
+    // has base zero and offset a. Re-encoding this complete decode therefore
+    // returns a, including wraparound arithmetic and conditional allocations.
+    // Record only the full search, never a path-specialized direct-base fold.
+    if (!t.constant(r))
+      decodedAddresses[r.id()] = {r, a};
     // No allocated object holds address 0, so fromAddress(a) == null() iff a == 0.
     if (!t.constant(r))
       nullEq[r.id()] = {r, t.eq(a, t.bv(0, ptrBits))};
