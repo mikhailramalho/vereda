@@ -43,7 +43,8 @@ struct LoopWrites {
 // This proves its destination, not that the address stays private.
 const llvm::AllocaInst *frameLocalAddress(const llvm::Value *v);
 
-// Capture proof allowing only bounded integer round trips within this frame.
+// Capture proof allowing bounded integer round trips and stores into frame
+// locals whose bytes and addresses cannot be observed.
 bool framePrivateLocal(const llvm::AllocaInst *a);
 
 // Recognize the constant, non-positional printf form handled by the walker.
