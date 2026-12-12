@@ -28,6 +28,9 @@ struct Check {
   unsigned unwindsAt = 0;
   const void *loopHeader = nullptr; // loop unwinding claims only
 
+  // Copied loop cuts remain separate proof obligations but share a public id.
+  const void *origin = nullptr;
+
   // Internal base-walk candidate obligation; excluded from program verdicts.
   size_t baseCandidate = SIZE_MAX;
 
@@ -92,8 +95,18 @@ inline void number(Checks &checks) {
   std::stable_sort(order.begin(), order.end(),
                    [](const Check *a, const Check *b) { return before(*a, *b); });
   std::map<std::pair<std::string, std::string>, unsigned> counts;
-  for (Check *c : order)
-    c->index = ++counts[{c->loc.function, c->kind()}];
+  std::map<std::tuple<const void *, std::string, std::string>, unsigned> originals;
+  for (Check *c : order) {
+    auto kind = std::make_pair(c->loc.function, std::string(c->kind()));
+    if (c->origin) {
+      auto [it, inserted] = originals.try_emplace(
+          std::make_tuple(c->origin, kind.first, kind.second), 0);
+      if (inserted)
+        it->second = ++counts[kind];
+      c->index = it->second;
+    } else
+      c->index = ++counts[kind];
+  }
 }
 
 } // namespace vereda::checks

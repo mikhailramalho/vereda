@@ -1265,11 +1265,25 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
       return vereda::checks::before(checks[a], checks[b]);
     });
+    // A copied cut remains independent for retirement and induction. Report
+    // its source property once: any failure wins, otherwise every copy must
+    // have been checked before the property can be reported as passed.
+    std::map<std::string, std::vector<size_t>> copies;
+    for (size_t i : order)
+      if (checks[i].baseCandidate == SIZE_MAX)
+        copies[checks[i].id()].push_back(i);
+    std::set<std::string> reported;
     for (size_t i : order) {
-      if (verdict.status[i] == Status::NotChecked)
-        continue;
       const vereda::checks::Check &c = checks[i];
-      bool fails = verdict.status[i] == Status::Fails;
+      if (c.baseCandidate != SIZE_MAX || !reported.insert(c.id()).second)
+        continue;
+      bool fails = llvm::any_of(copies[c.id()], [&](size_t n) {
+        return verdict.status[n] == Status::Fails;
+      });
+      if (!fails && llvm::any_of(copies[c.id()], [&](size_t n) {
+            return verdict.status[n] == Status::NotChecked;
+          }))
+        continue;
       ++checked;
       failed += fails;
       std::string unit = c.loc.file + ", function " + llvm::demangle(c.loc.function);
@@ -1282,7 +1296,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       outs() << (fails ? "       [" : "      [") << c.id() << "]  line " << c.loc.line << "  " << c.comment << "\n";
     }
     outs() << "\nProperties: " << checked << " checked, " << checked - failed
-           << " passed, " << failed << " failed, " << llvm::count_if(checks, [](const auto &c) { return c.baseCandidate == SIZE_MAX; }) - checked
+           << " passed, " << failed << " failed, " << copies.size() - checked
            << " not checked\n";
   }
   outs() << "\n";
