@@ -60,6 +60,11 @@ std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
           out.push_back(c);
       }
     }
+  // The predicate and its inverse are distinct claims even though they were
+  // built by changing the same Candidate. Copies retained between steps keep
+  // their ids; proposals in this newly built list each need their own.
+  for (Candidate &c : out)
+    c.id = nextCandidateId();
   return out;
 }
 

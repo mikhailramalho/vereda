@@ -309,6 +309,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
+  addressTables.clear(); // base identities removed by rollback must be reclassified
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
   // entries. Add any new per-object map to this loop.
@@ -540,6 +541,47 @@ Term Memory::fromCodeAddress(Term a) {
   return fromAddress(a);
 }
 
+const Memory::AddressTable &Memory::addressTable(Term array) {
+  auto [it, inserted] = addressTables.try_emplace(array.id());
+  if (!inserted)
+    return *it->second;
+  auto table = std::make_unique<AddressTable>();
+  table->array = array; // keep the identity alive, including an empty store chain
+  SmallVector<uint64_t, 16> indices;
+  bool constantIndices = true;
+  Term below, at, value;
+  while (t.stored(array, below, at, value)) {
+    table->entries.push_back({at, value});
+    bool isBase = bool(directBase(value));
+    const APInt *literal = t.constant(value);
+    table->foldable |= isBase;
+    table->allBases &= isBase || (literal && literal->isZero());
+    if (isBase)
+      table->direct.push_back({at, value});
+    if (const APInt *k = t.constant(at); k && k->getActiveBits() <= 64)
+      indices.push_back(k->getZExtValue());
+    else
+      constantIndices = false;
+    array = below;
+  }
+  table->below = array;
+  if (constantIndices && !indices.empty()) {
+    llvm::sort(indices);
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    table->distinct = indices.size() == table->entries.size();
+    if (table->distinct)
+      for (const auto &entry : table->entries)
+        if (entry.second != table->entries.back().second)
+          table->choices.push_back(entry);
+    // Sorting makes subtraction safe; this span has no holes exactly when
+    // it has one fewer steps than distinct stored indices.
+    if (indices.back() - indices.front() == indices.size() - 1)
+      table->interval = {indices.front(), indices.back()};
+  }
+  it->second = std::move(table);
+  return *it->second;
+}
+
 Term Memory::fromAddress(Term a) {
   if (!slotAddresses) {
     unsigned budget = 32;
@@ -600,7 +642,7 @@ Term Memory::fromAddress(Term a) {
 }
 
 Term Memory::fromAddress(Term root, unsigned &budget,
-                         llvm::DenseMap<const void *, Term> &memo) {
+                         llvm::DenseMap<const void *, Term> &memo, bool splitTables) {
   struct Frame {
     Term a, cond, left, right;
     bool ready;
@@ -644,6 +686,43 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       Term inside = t.land(o.exists, within);
       if (alone(*id) && (t.isTrue(inside) || addressEntails(inside))) {
         memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
+        continue;
+      }
+    }
+    // Distribute a table read over its stores before interpreting its integer
+    // entries as addresses. Keep the original range search for the underlying
+    // array unless constant stores cover every possible index of this read.
+    Term array, index;
+    if (splitTables && t.selected(a, array, index)) {
+      const AddressTable &table = addressTable(array);
+      if (table.foldable) {
+        bool covered = false;
+        if (table.interval) {
+          auto [lo, hi] = *table.interval;
+          Term within = t.land(t.ule(t.bv(lo, index.width()), index),
+                               t.ule(index, t.bv(hi, index.width())));
+          auto facts = [&](const Term &term) { return known ? known(term) : std::nullopt; };
+          covered = t.isTrue(within) || t.decide(within, facts) == 1 || addressEntails(within);
+        }
+        // At distinct constant indices, base entries can be peeled off while
+        // every other entry keeps one range test of the original select.
+        if (table.distinct && !table.allBases) {
+          Term result = fromAddress(a, budget, memo, false);
+          for (auto [at, value] : llvm::reverse(table.direct))
+            result = t.ite(t.eq(index, at), fromAddress(value, budget, memo), result);
+          memo[a.id()] = result;
+          continue;
+        }
+        // An unreachable default may reuse an entry, avoiding a spurious null
+        // arm in later pointer checks. It is never selected by a covered read.
+        Term result = fromAddress(covered ? table.entries.back().second : t.select(table.below, index),
+                                  budget, memo);
+        // Disjoint guards whose values equal the covered default add nothing.
+        // Otherwise preserve every store, oldest first, so the newest wins.
+        const auto &entries = covered && table.distinct ? table.choices : table.entries;
+        for (auto [at, value] : llvm::reverse(entries))
+          result = t.ite(t.eq(index, at), fromAddress(value, budget, memo), result);
+        memo[a.id()] = result;
         continue;
       }
     }
@@ -2221,7 +2300,6 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   std::vector<uint64_t> r;
   std::vector<Term> work{p};
   llvm::SmallVector<Term, 8> arrayWork;
-  unsigned arrays = 0;
   llvm::SmallPtrSet<const void *, 16> seen;
   bool fromMemory = false;
   while (!work.empty() || !arrayWork.empty()) {
@@ -2231,12 +2309,10 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
       if (!seen.insert(e.id()).second)
         continue;
       // Follow the possible values of a provenance read, independent of
-      // its index. Unexplained arrays and budget exhaustion retain a
-      // conservative fallback.
-      if (++arrays > 256) {
-        // Use the same exposed-object fallback as an unexplained array.
-        fromMemory = true;
-      } else if (Term value = t.filledWith(e)) {
+      // its index. Explained lambdas can name private objects, so neither
+      // a lambda leaf nor a long explained DAG may use the exposed-only
+      // fallback. The visited set bounds traversal without dropping IDs.
+      if (Term value = t.filledWith(e)) {
         work.push_back(value);
       } else if (t.stored(e, x, c, y)) {
         arrayWork.push_back(x);
@@ -2244,6 +2320,12 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
       } else if (t.choice(e, c, x, y)) {
         arrayWork.push_back(x);
         arrayWork.push_back(y);
+      } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
+        // The summaries include every pointer the lambda may contain.
+        // Ignoring copy-source/destination filters is conservative for a
+        // query independent of the selected index.
+        for (const ProvEdge &edge : it->second.second)
+          arrayWork.push_back(edge.array);
       } else {
         fromMemory = true;
       }
@@ -2740,6 +2822,45 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
   storeBytes(st, p, v, t.bv(IntProvenance, ObjBits));
 }
 
+Memory::TableBytes Memory::tableBytes(Term root) {
+  struct Store {
+    Key key;
+    Term value;
+  };
+  SmallVector<Store, 16> stores;
+  Term array = root;
+  TableBytes result;
+  while (true) {
+    if (auto it = tableByteCache.find(array.id()); it != tableByteCache.end()) {
+      result = it->second;
+      break;
+    }
+    Term below, at, value;
+    if (!t.stored(array, below, at, value)) {
+      result.fill = t.filledWith(array);
+      break;
+    }
+    std::optional<Key> k;
+    if (at.width() == ptrBits) {
+      if (const APInt *off = t.constant(at))
+        k = Key{0, off->getZExtValue()};
+    } else {
+      k = key(at);
+    }
+    if (!k)
+      break;
+    stores.push_back({*k, value});
+    array = below;
+  }
+  // Replay oldest first so the newest store wins. A symbolic store is a
+  // barrier, not a reason to discard the constant stores above it.
+  for (const Store &store : llvm::reverse(stores))
+    result.bytes.set(store.key, {store.value, {}});
+  result.array = root;
+  tableByteCache.try_emplace(root.id(), result);
+  return result;
+}
+
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
   // Distribute only choices of slots in fixed objects. Other leaves can be
@@ -2885,6 +3006,46 @@ Term Memory::load(State &st, Term p, Type *ty) {
     unsigned width = ty->getPrimitiveSizeInBits();
     return width < bits.width() ? t.extract(bits, width - 1, 0) : bits;
   };
+  // Read a finite choice of fully known constant pointers before prepare()
+  // flushes their bytes. Joining whole values preserves the pointer guards;
+  // dispatching each byte over separate object arrays loses that sharing.
+  Term choiceCond, choiceLeft, choiceRight;
+  if (!ty->isPointerTy() && t.choice(p, choiceCond, choiceLeft, choiceRight)) {
+    auto readKnownChoice = [&]() -> Term {
+      SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
+      llvm::DenseMap<const void *, Term> values;
+      while (!work.empty()) {
+        auto [at, ready] = work.pop_back_val();
+        if (values.contains(at.id()))
+          continue;
+        Term c, x, y;
+        if (t.choice(at, c, x, y)) {
+          if (ready)
+            values[at.id()] = t.ite(c, values.lookup(x.id()), values.lookup(y.id()));
+          else {
+            work.push_back({at, true});
+            work.push_back({y, false});
+            work.push_back({x, false});
+          }
+          continue;
+        }
+        auto k = key(at);
+        if (!k || nonPowerFields(at) || fieldPointer(at, n) != at)
+          return {};
+        Term bits;
+        for (unsigned i = 0; i < n; ++i) {
+          const State::Cell *cell = st.known.find({k->first, (k->second + i) & mask});
+          if (!cell)
+            return {};
+          bits = i ? t.concat(cell->data, bits) : cell->data;
+        }
+        values[at.id()] = bits;
+      }
+      return values.lookup(p.id());
+    };
+    if (Term bits = readKnownChoice())
+      return finishLoad({}, bits);
+  }
   // Fold loads from a known object whose symbolic offset is bounded to a
   // finite domain of known bytes (before prepare() flushes st.known): when all
   // candidates hold the same value (e.g. a pointer table pointing to one
@@ -2931,12 +3092,16 @@ Term Memory::load(State &st, Term p, Type *ty) {
                 allKnown = false;
                 break;
               }
+              if (needChoices && !t.constant(first->prov)) {
+                allKnown = false;
+                break;
+              }
               cur.clear();
               cur.push_back(first->data);
               bool bytesMatch = i > 0 && !needChoices && first->data == bytes0[0];
               for (unsigned b = 1; b < n; ++b) {
                 const State::Cell *c = st.known.find({objId, (pos + b) & mask});
-                if (!c) {
+                if (!c || (needChoices && c->prov != first->prov)) {
                   allKnown = false;
                   break;
                 }
@@ -2995,6 +3160,71 @@ Term Memory::load(State &st, Term p, Type *ty) {
                 return res;
               }
             }
+          }
+        }
+      }
+    }
+  }
+  // Recover a pointer table after its bytes moved to arrays. Collect only
+  // explicit constant-index stores, newest first; unexplained arrays and
+  // symbolic stores are barriers. A complete bounded domain is required,
+  // including every data byte and one constant provenance shared by all
+  // bytes of each entry. Mixed representations keep the original load.
+  // The domain cannot exceed the byte stores collected, so no size cutoff or
+  // enumeration of a large, sparsely covered offset range is needed.
+  if (ty->isPointerTy() && !key(p) && !nonPowerFields(p)) {
+    const APInt *owner = t.constant(object(p));
+    auto range = t.range(offset(p));
+    if (owner && range && range->hi <= mask - (n - 1)) {
+      uint64_t id = owner->getZExtValue();
+      const State::Cell *own = st.separate.find({id, 0});
+      bool byOffset = own && owned.count(id);
+      // Element arrays do not hold pointer bytes.
+      if (!shifts.lookup(id)) {
+        TableBytes data = tableBytes(own ? own->data : st.data);
+        TableBytes prov = tableBytes(own ? own->prov : st.prov);
+        uint64_t storage = byOffset ? 0 : id;
+        auto value = [&](const TableBytes &array, uint64_t pos) {
+          const Cell *cell = array.bytes.find({storage, pos});
+          return cell ? cell->data : array.fill;
+        };
+        uint64_t stride = range->stride ? range->stride : 1;
+        uint64_t last = (range->hi - range->lo) / stride;
+        // Known bytes overlay the arrays. Count them before enumerating.
+        uint64_t available = data.bytes.objectSize(storage) + st.known.objectSize(id);
+        if (last < available) {
+          SmallVector<std::pair<Term, Term>, 8> entries;
+          bool complete = true;
+          for (uint64_t i = 0; i <= last; ++i) {
+            uint64_t pos = range->lo + i * stride;
+            Term bits, provenance;
+            for (unsigned b = 0; b < n; ++b) {
+              const State::Cell *cell = st.known.find({id, pos + b});
+              Term byte = cell ? cell->data : value(data, pos + b);
+              Term byteProv = cell ? cell->prov : value(prov, pos + b);
+              if (!byte || !byteProv || !t.constant(byteProv) ||
+                  (b && byteProv != provenance)) {
+                complete = false;
+                break;
+              }
+              bits = b ? t.concat(byte, bits) : byte;
+              if (!b)
+                provenance = byteProv;
+            }
+            const APInt *obj = provenance ? t.constant(provenance) : nullptr;
+            if (!complete || !obj || obj->getSExtValue() == IntProvenance ||
+                obj->getSExtValue() == GarbageProvenance) {
+              complete = false;
+              break;
+            }
+            entries.emplace_back(t.eq(offset(p), t.bv(pos, ptrBits)),
+                                 finishLoad({{}, provenance}, bits));
+          }
+          if (complete) {
+            Term result = entries.back().second;
+            for (size_t i = entries.size() - 1; i > 0; --i)
+              result = t.ite(entries[i - 1].first, entries[i - 1].second, result);
+            return result;
           }
         }
       }
@@ -3454,8 +3684,87 @@ Term Memory::into(Term obj, uint64_t o, bool integers,
   return walk(obj);
 }
 
+llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Term> roots) {
+  auto edges = pointers(st);
+  llvm::DenseSet<uint64_t> seen;
+  SmallVector<uint64_t, 8> pending;
+  for (Term p : roots)
+    for (uint64_t id : candidates(p))
+      if (seen.insert(id).second)
+        pending.push_back(id);
+  SmallVector<Term, 8> result;
+  while (!pending.empty()) {
+    uint64_t id = pending.pop_back_val();
+    if (id >= objects.size())
+      throw Unsupported("a loop asm write into an unknown object");
+    // Field storage shares its containing object's pointer edges. Include
+    // the owner so forgetting a field cannot hide an edge in a later header.
+    if (auto owner = fieldOwners.find(id); owner != fieldOwners.end())
+      if (seen.insert(owner->second).second)
+        pending.push_back(owner->second);
+    // Constant objects can carry pointers too: follow before skipping writes.
+    auto found = edges.find(id);
+    if (found != edges.end())
+      for (const auto &[next, condition] : found->second)
+        if (seen.insert(next).second)
+          pending.push_back(next);
+    result.push_back(ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)));
+  }
+  return result;
+}
+
+void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
+  if (ps.empty())
+    return;
+  unsigned width = std::max(1u, llvm::Log2_64_Ceil(ps.size() + 1));
+  SmallVector<uint64_t, 8> pending;
+  for (Term p : ps) {
+    uint64_t id = t.constant(object(p))->getZExtValue();
+    if (!objects[id].constant) {
+      havocObject(st, id, t.bv(IntProvenance, ObjBits));
+      pending.push_back(id);
+    }
+  }
+  llvm::DenseSet<uint64_t> seen;
+  while (!pending.empty()) {
+    uint64_t id = pending.pop_back_val();
+    if (!seen.insert(id).second)
+      continue;
+    if (auto fields = fieldStorage.find(id); fields != fieldStorage.end())
+      for (const FieldStorage &field : fields->second.fields)
+        pending.push_back(field.object);
+    if (shifts.lookup(id))
+      continue; // Element arrays cannot contain pointers.
+    SMTSortRef index = owned.count(id) ? s.mkBVSort(ptrBits) : pointerSort();
+    std::string name = "loop_asm_provenance#" + std::to_string(fresh++);
+    Term selectors = t.symbol(name, s.mkArraySort(index, s.mkBVSort(width)));
+    State::Cell cell = *st.separate.find({id, 0});
+    // Independent choices per byte and object cover mixed pointers already
+    // present at the header, as well as different histories of asm calls.
+    cell.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)), name + ".ids",
+                         [this, selectors, targets = std::vector<Term>(ps.begin(), ps.end()),
+                          width](Term j) {
+                           Term pick = t.select(selectors, j);
+                           Term value = t.bv(IntProvenance, ObjBits);
+                           unsigned tag = 0;
+                           for (Term p : targets)
+                             value = t.ite(t.eq(pick, t.bv(++tag, width)), object(p), value);
+                           return value;
+                         });
+    // Each possible edge is unconditional in the conservative graph. A
+    // fresh selector here would be unrelated to the bytes' selectors and
+    // could incorrectly suppress a subsequent body call's writes.
+    auto &below = provBelow[cell.prov.id()];
+    below.first = cell.prov;
+    for (Term p : ps)
+      below.second.push_back({t.constArray(index, object(p)), std::nullopt,
+                              owned.count(id) != 0});
+    st.separate.set({id, 0}, cell);
+  }
+}
+
 void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
-                       llvm::ArrayRef<Term> read, bool reach) {
+                       llvm::ArrayRef<Term> read, bool reach, bool independentProvenance) {
   std::vector<Term> ps(written.begin(), written.end());
   ps.insert(ps.end(), read.begin(), read.end());
   // For each pointer, the objects it may point into, and each object
@@ -3510,32 +3819,52 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   }
   // Every object written may then hold a pointer to any of them, where the
   // call holds one, so that a later call reaches them again.
-  Term prov = t.bv(IntProvenance, ObjBits);
-  std::string id = std::to_string(fresh++);
-  // One selector gives the same values as independent Boolean choices:
-  // each held object where available. Zero, unused codes and choices whose
-  // availability guard is false all fall back to integer provenance.
-  // Keeping the guarded ID arms preserves private targets for candidates().
-  if (!held.empty()) {
+  auto provenance = [&] {
+    Term prov = t.bv(IntProvenance, ObjBits);
+    if (held.empty())
+      return prov;
+    std::string id = std::to_string(fresh++);
     unsigned width = std::max(1u, llvm::Log2_64_Ceil(held.size() + 1));
     Term pick = t.symbol("havoc_provenance#" + id, s.mkBVSort(width));
     uint64_t tag = 0;
     for (const auto &[x, where] : held)
       prov = t.ite(t.land(where, t.eq(pick, t.bv(++tag, width))),
                    t.bv(x, ObjBits), prov);
-  }
+    if (!independentProvenance)
+      return prov;
+    // Earlier iterations may have retained different pointers in different
+    // bytes and objects. One shared selector cannot represent their union.
+    Term choices = t.symbol("header_provenance_choices#" + id,
+                            s.mkArraySort(pointerSort(), s.mkBVSort(width)));
+    Term array = t.lambda(s.mkArraySort(pointerSort(), s.mkBVSort(ObjBits)),
+                          "header_provenance#" + id,
+                          [this, prov, pick, choices](Term j) {
+                            return t.substitute(prov, pick, t.select(choices, j));
+                          });
+    // Reachability may conservatively follow every held destination.
+    SmallVector<ProvEdge, 2> edges;
+    for (const auto &[x, where] : held)
+      edges.push_back({t.constArray(pointerSort(),
+                                    t.ite(where, t.bv(x, ObjBits),
+                                          t.bv(IntProvenance, ObjBits))),
+                       std::nullopt, false});
+    provBelow[array.id()] = {array, std::move(edges)};
+    return array;
+  };
+  Term prov = independentProvenance ? Term{} : provenance();
+  auto choice = [&] { return independentProvenance ? provenance() : prov; };
   for (size_t i = 0; i < ps.size(); ++i) {
     if (i < written.size())
-      havocWith(st, ps[i], std::nullopt, prov, false);
+      havocWith(st, ps[i], std::nullopt, choice(), false);
     for (const auto &[x, in] : from[i]) {
       if (objects[x].constant)
         continue;
       if (t.isTrue(in)) {
-        havocObject(st, x, prov);
+        havocObject(st, x, choice());
         continue;
       }
       State a = st;
-      havocObject(a, x, prov);
+      havocObject(a, x, choice());
       st = ite(in, a, st);
     }
   }
@@ -3617,9 +3946,21 @@ void Memory::havocObject(State &st, uint64_t o, Term prov) {
   SMTSortRef index = owned.count(o) ? s.mkBVSort(ptrBits - shift) : pointerSort();
   std::string id = std::to_string(fresh++);
   st.known.eraseObject(o);
+  // Element summaries have no per-byte provenance representation.
+  if (shift && !prov.isBV())
+    throw Unsupported("an arbitrary-header external havoc of an object of elements");
   // An object of elements holds no pointer.
+  Term bytes = shift ? t.bv(IntProvenance, ObjBits)
+                     : prov.isBV() ? t.constArray(index, prov) : prov;
+  if (!shift && !prov.isBV() && owned.count(o)) {
+    bytes = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)),
+                     "header_object_provenance#" + id, [this, prov, o](Term j) {
+                       return t.select(prov, ptr(t.bv(o, ObjBits), j));
+                     });
+    provBelow[bytes.id()] = {bytes, {{prov, std::nullopt, false}}};
+  }
   st.separate.set({o, 0}, {t.symbol("havoc#" + id, s.mkArraySort(index, s.mkBVSort(8 << shift))),
-                           shift ? t.bv(IntProvenance, ObjBits) : t.constArray(index, prov)});
+                           bytes});
 }
 
 llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {

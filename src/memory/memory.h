@@ -71,6 +71,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Module.h>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -316,6 +317,13 @@ public:
   std::vector<LoopScalarObject> loopScalarObjects(
       const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard,
       const std::function<int(const encode::Term &)> &invariantCondition = {});
+  // Guard-independent finite closure using the bodyless-call candidate and
+  // stored-pointer rules. Havoc may redistribute any ID in the closure;
+  // therefore subsequent calls cannot enlarge it without another pointer
+  // store. The walker must exclude such stores and varying roots.
+  llvm::SmallVector<encode::Term, 8> loopCallObjects(
+      const State &st, llvm::ArrayRef<encode::Term> roots);
+  void havocLoopCall(State &st, llvm::ArrayRef<encode::Term> objects);
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is
@@ -337,8 +345,11 @@ public:
   // may point to it only there, as far as a stored pointer's provenance has
   // at most MaxReachCondition logical nodes (symbol-to-constant equalities
   // count as literals); past that, on every path (#505).
+  // Arbitrary headers need independent provenance choices for each byte:
+  // different earlier calls may have retained different pointers.
   void havocCall(State &st, llvm::ArrayRef<encode::Term> written,
-                 llvm::ArrayRef<encode::Term> read, bool reach);
+                 llvm::ArrayRef<encode::Term> read, bool reach,
+                 bool independentProvenance = false);
   // Where free(p) is undefined in st (C17 7.22.3.3p2), by ESBMC's reasons:
   // p made from an integer, into an object not from the heap, not at the
   // start of its heap object, or into one the path already freed. All are
@@ -431,6 +442,17 @@ private:
     std::vector<std::pair<encode::Term, bool>> entails;
     std::vector<std::pair<encode::Term, encode::Term>> heapSelectors;
   };
+  // Immutable store-chain facts, shared by reads at different indices. Base
+  // exposure is fixed for an allocation; rollback clears these classifications.
+  struct AddressTable {
+    encode::Term array, below;
+    std::vector<std::pair<encode::Term, encode::Term>> entries, choices, direct;
+    std::optional<std::pair<uint64_t, uint64_t>> interval;
+    bool distinct = false;
+    bool foldable = false, allBases = true;
+  };
+  llvm::DenseMap<const void *, std::unique_ptr<AddressTable>> addressTables;
+  const AddressTable &addressTable(encode::Term array);
   llvm::DenseMap<const void *, AddressRead> rootAddressReads;
   AddressRead *recordingAddress = nullptr;
   int addressSide(const encode::Term &condition);
@@ -440,7 +462,7 @@ private:
   llvm::DenseMap<const void *, encode::Term> *slotHeapSelectors = nullptr;
   encode::Term fieldPointer(encode::Term p, unsigned bytes = 1);
   encode::Term fromAddress(encode::Term a, unsigned &budget,
-                           llvm::DenseMap<const void *, encode::Term> &memo);
+                           llvm::DenseMap<const void *, encode::Term> &memo, bool splitTables = true);
   std::optional<uint64_t> directBase(encode::Term a, unsigned depth = 0) const;
   bool hasFoldableAddress(encode::Term a, unsigned &budget,
                           llvm::DenseSet<const void *> &seen) const;
@@ -468,8 +490,9 @@ private:
   // of the objects p may point into.
   void prepare(State &st, encode::Term p);
   // The objects p may point into, through choices and explained array reads.
-  // An unexplained read includes object 0 and every exposed object, or sets
-  // *read so the caller adds those. Budget exhaustion uses the same fallback.
+  // Follow provenance summaries through explained lambdas too, including
+  // private IDs. An unexplained read includes object 0 and every exposed
+  // object, or sets *read so the caller adds those.
   // Without integers, none for an object fromAddress made.
   std::vector<uint64_t> candidates(encode::Term p, bool integers = true,
                                    bool *read = nullptr);
@@ -633,6 +656,15 @@ private:
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
   llvm::DenseMap<const void *, std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>> provBelow;
+  // Constant-index stores above an array's first unexplained write. The
+  // immutable array is retained as the cache key; newer versions share the
+  // persistent byte map of a cached prefix. Offset arrays use object zero.
+  struct TableBytes {
+    encode::Term array, fill;
+    CellMap bytes;
+  };
+  llvm::DenseMap<const void *, TableBytes> tableByteCache;
+  TableBytes tableBytes(encode::Term array);
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
   // from. Null when done, else why it cannot be, having changed nothing: dst

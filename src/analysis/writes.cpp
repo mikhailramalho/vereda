@@ -27,14 +27,7 @@ bool inductionExternal(const CallBase &c) {
   if (n == "malloc" || n == "calloc" || n == "realloc" || n == "free" ||
       (n.starts_with("__vereda_") && !n.starts_with("__vereda_unknown_target")))
     return false;
-  return c.onlyReadsMemory() || llvm::all_of(c.args(), [](const Use &arg) {
-    if (!arg->getType()->isPointerTy() || isa<ConstantPointerNull>(arg.get()))
-      return true;
-    // A constant byte string cannot hold a pointer for the call to follow.
-    auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(arg.get()));
-    return g && g->isConstant() && g->hasInitializer() &&
-           isa<ConstantDataSequential>(g->getInitializer());
-  });
+  return true;
 }
 
 namespace {
@@ -459,8 +452,45 @@ struct Writes {
 
   void call(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
     if (c.isInlineAsm()) {
-      if (!ir::registerOnlyAsm(c))
-        throw Unsupported("a loop transition over inline assembly that may write memory or jump");
+      if (ir::registerOnlyAsm(c))
+        return;
+      if (!isa<CallInst>(c))
+        throw Unsupported("a loop transition over jumping inline assembly");
+      auto *ia = cast<InlineAsm>(c.getCalledOperand());
+      bool other = false;
+      unsigned arg = 0;
+      for (const auto &ci : ia->ParseConstraints()) {
+        if (ci.Type == InlineAsm::isLabel)
+          throw Unsupported("a loop transition over jumping inline assembly");
+        if (ci.Type == InlineAsm::isClobber) {
+          other |= ci.Codes[0] == "{memory}";
+          continue;
+        }
+        if (ci.Type == InlineAsm::isOutput && ci.isIndirect)
+          targets.push_back(c.getArgOperand(arg));
+        if (ci.isIndirect || ci.Type == InlineAsm::isInput)
+          ++arg;
+      }
+      if (other) {
+        targets.clear();
+        unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
+        for (const Value *a : c.args()) {
+          if (a->getType()->isPointerTy())
+            targets.push_back(a);
+          else if (a->getType()->isIntegerTy() && !isa<ConstantInt>(a) &&
+                   a->getType()->getIntegerBitWidth() >= width)
+            throw Unsupported("a loop transition over inline assembly with an integer address");
+        }
+        SmallVector<StringRef, 8> names;
+        ir::asmNames(ia->getAsmString(), names);
+        for (StringRef name : names)
+          if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(*c.getModule(), name));
+              g && !g->isConstant())
+            targets.push_back(g);
+      }
+      result.asmEffects = true;
+      result.asmExternal |= other;
+      result.directStoresOnly = false;
       return;
     }
     auto *f = ir::calledFunction(c);
@@ -511,6 +541,18 @@ struct Writes {
     }
     if (inductionExternal(c)) {
       result.externalEffects |= !c.onlyReadsMemory();
+      if (!c.onlyReadsMemory())
+        for (const Use &arg : c.args()) {
+          if (!arg->getType()->isPointerTy() || isa<ConstantPointerNull>(arg.get()))
+            continue;
+          auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(arg.get()));
+          // Constant byte strings contain no pointer edges to follow.
+          if (g && g->isConstant() && g->hasInitializer() &&
+              isa<ConstantDataSequential>(g->getInitializer()))
+            continue;
+          // Even a readonly argument may contain pointers the call follows.
+          targets.push_back(arg.get());
+        }
       return;
     }
     if (c.onlyReadsMemory()) {
@@ -676,9 +718,8 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  if (w.result.printfEffects || w.result.scanfEffects || w.result.externalEffects ||
-      w.result.usesMappedRoots ||
-      !w.result.pointerRoots.empty()) {
+  if (w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
+      w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
     w.rejectRecursion();

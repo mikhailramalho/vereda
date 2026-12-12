@@ -1807,14 +1807,35 @@ static int run(int argc, char **argv) {
           for (size_t i = 0; i < stepHeaders.size(); ++i)
             if (i != j) {
               auto &cs = stepCandidates[i];
-              // A settled step keeps its evidence, now by position in after.
+              bool affected = any_of(changed, [&](const BasicBlock *h) {
+                return is_contained(cs.headers, h);
+              });
+              // A settled step keeps its evidence, check positions and retained
+              // walk/solver across a change it cannot read.
               decltype(cs.evidence) evidence(after.size());
               for (size_t m = 0; m < after.size(); ++m)
                 if (from[m] < cs.evidence.size())
                   evidence[m] = cs.evidence[from[m]];
               cs.evidence = std::move(evidence);
-              cs.list = after;
-              cs.checks.clear();
+              if (affected) {
+                cs.list = after;
+                cs.checks.clear();
+                retainedSteps[i].reset();
+                solvedDepth[i] = 0;
+              } else {
+                decltype(cs.checks) checks(after.size(), SIZE_MAX);
+                for (size_t m = 0; m < after.size(); ++m)
+                  if (from[m] < cs.checks.size())
+                    checks[m] = cs.checks[from[m]];
+                cs.checks = std::move(checks);
+                // Keep each paired candidate's id so retained candidateClaims
+                // stay aligned even if another step dropped and re-proposed it.
+                auto updated = after;
+                for (size_t m = 0; m < updated.size(); ++m)
+                  if (from[m] < cs.list.size())
+                    updated[m].id = cs.list[from[m]].id;
+                cs.list = std::move(updated);
+              }
               // Preserve local rejection history across another loop's update.
               // Enclosing proposals are shared, so their history is shared too.
               for (const BasicBlock *generated : stepCandidates[j].relationalOuterHeaders) {
@@ -1823,9 +1844,6 @@ static int run(int argc, char **argv) {
                 if (!is_contained(stepCandidates[i].relationalOuterHeaders, generated))
                   stepCandidates[i].relationalOuterHeaders.push_back(generated);
               }
-              retainedSteps[i].reset();
-              if (any_of(changed, [&](const BasicBlock *h) { return is_contained(cs.headers, h); }))
-                solvedDepth[i] = 0;
             }
           // A step that did not hold may hold under the new list.
           for (size_t i = 0; i < stepHeaders.size(); ++i)

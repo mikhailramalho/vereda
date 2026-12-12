@@ -2996,6 +2996,77 @@ static AsmDefiners asmDefiners(Module &m) {
   return definers;
 }
 
+// Read literal data in the target's little-endian order, then decode only
+// x86 NOPs. Keep operand punctuation: splitting expressions into words could
+// accidentally turn a relocation or arithmetic expression into accepted bytes.
+static bool asmDataNops(StringRef statement, const Triple &triple) {
+  if (!triple.isX86())
+    return false;
+  statement = statement.trim();
+  // Labels may be glued to the directive.
+  if (statement.contains(':'))
+    statement = statement.substr(statement.rfind(':') + 1).ltrim();
+  size_t blank = statement.find_first_of(" \t");
+  StringRef directive = statement.take_front(blank);
+  StringRef operands = blank == StringRef::npos ? StringRef() : statement.substr(blank);
+  unsigned width = StringSwitch<unsigned>(directive.lower())
+                       .Case(".byte", 1).Case(".word", 2).Case(".long", 4).Default(0);
+  if (!width)
+    return false;
+  SmallVector<uint8_t, 16> bytes;
+  do {
+    auto [operand, rest] = operands.split(',');
+    operand = operand.trim();
+    uint64_t value;
+    if (operand.empty() || !isDigit(operand.front()) || operand.getAsInteger(0, value) ||
+        value >= (uint64_t(1) << (width * 8)))
+      return false;
+    for (unsigned i = 0; i < width; ++i)
+      bytes.push_back(value >> (8 * i));
+    if (rest.empty()) {
+      if (operands.ends_with(","))
+        return false;
+      break;
+    }
+    operands = rest;
+  } while (true);
+  size_t i = 0;
+  while (i < bytes.size()) {
+    size_t start = i;
+    while (i < bytes.size() && bytes[i] == 0x66)
+      ++i;
+    if (i == bytes.size())
+      return false;
+    if (bytes[i] == 0x90) {
+      ++i;
+    } else {
+      if (bytes.size() - i < 3 || bytes[i] != 0x0f || bytes[i + 1] != 0x1f)
+        return false;
+      unsigned modrm = bytes[i + 2], mod = modrm >> 6, rm = modrm & 7;
+      if ((modrm & 0x38) != 0) // Only /0 is NOP.
+        return false;
+      i += 3;
+      unsigned displacement = mod == 1 ? 1 : mod == 2 ? 4 : 0;
+      if (mod != 3 && rm == 4) {
+        if (i == bytes.size())
+          return false;
+        unsigned base = bytes[i++] & 7;
+        if (mod == 0 && base == 5)
+          displacement = 4;
+      } else if (mod == 0 && rm == 5) {
+        displacement = 4;
+      }
+      if (bytes.size() - i < displacement)
+        return false;
+      i += displacement;
+    }
+    // Longer instructions fault, even if their opcode would otherwise be NOP.
+    if (i - start > 15)
+      return false;
+  }
+  return true;
+}
+
 // Consume plain leading labels, including whitespace before the colon.
 // Colons in operands and comments do not introduce labels.
 static StringRef asmWithoutLabels(StringRef statement,
@@ -3166,12 +3237,14 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
         continue;
       std::string first = (glued.empty() ? w[0] : glued).lower();
       // Data where the asm stands is code no one reads here (.byte 0xff,
-      // 0xd0 is call *%rax), and so is what any directive but these makes.
+      // 0xd0 is call *%rax), and so is what any directive but these makes,
+      // literal x86 NOPs and NOP padding aside.
       bool sectionDirective = section.update(first, w);
       bool code = !section.away(*c->getFunction()) || section.alternative();
       if (!sectionDirective && first[0] == '.' && code &&
           !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
                                     ".global", ".type", ".size"}, StringRef(first)) &&
+          !asmDataNops(statement, m.getTargetTriple()) &&
           !(first == ".skip" && asmNopPadding(statement, numericLabels,
                                               m.getTargetTriple().isX86())))
         indirect = true;
@@ -4533,7 +4606,8 @@ Error separateInductionCalls(Function &entry) {
       StringRef name = g->getName();
       bool verifier = name.starts_with("__VERIFIER_nondet_") ||
                       name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
-                      name == "__VERIFIER_error" || name == "reach_error";
+                      name == "__VERIFIER_error" || name == "reach_error" ||
+                      name == "abort" || isAssertFail(name, c->arg_size());
       bool intrinsic = g->isIntrinsic() && !name.starts_with("llvm.lifetime") &&
                        !name.starts_with("llvm.stack") && !name.starts_with("llvm.va") &&
                        name != "llvm.returnaddress" && name != "llvm.frameaddress";
@@ -4587,16 +4661,24 @@ Error separateInductionCalls(Function &entry) {
       return !isa<SCEVConstant>(se.getBackedgeTakenCount(l));
     });
   }
-  bool changed = false;
+  bool changed = false, promote = false;
   // Only a function with such a loop of its own is expanded, never a wrapper
   // that only calls one: wrappers nested N deep would make 2^N copies. Calls
-  // inside loops stay in the nested-step audit and unrolling.
+  // inside loops stay in the nested-step audit and unrolling. Single-entry
+  // loop callees receiving a caller's alloca (e.g. tail-recursive loops over
+  // local arrays and counters) are inlined too so mem2reg and array summaries
+  // see the original local objects and scalar recurrences.
   for (Function *f : order)
     for (CallBase *c : calls[f]) {
       Function *g = calledFunction(*c);
-      if (!needsStep[g] || !expandable[g] || frameCalls.contains(c) || entries[g] < 2 ||
+      if (!hasLoops[g] || !expandable[g] || frameCalls.contains(c) ||
           c->getCalledFunction() != g ||
           c->getFunctionType() != g->getFunctionType())
+        continue;
+      bool singleAlloca = entries[g] == 1 && any_of(c->args(), [](const Use &u) {
+        return u->getType()->isPointerTy() && isa<AllocaInst>(getUnderlyingObject(u.get()));
+      });
+      if (!singleAlloca && (entries[g] < 2 || !needsStep[g]))
         continue;
       // The walker checks these call boundaries even when a body exists.
       // Inlining must not erase reach_error or a model's whole-range checks.
@@ -4608,14 +4690,18 @@ Error separateInductionCalls(Function &entry) {
            is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
         continue;
       InlineFunctionInfo info;
-      if (InlineFunction(*c, info).isSuccess())
+      if (InlineFunction(*c, info).isSuccess()) {
         changed = true;
+        promote |= singleAlloca;
+      }
     }
   if (!changed)
     return Error::success();
   // Restore the shape expected by LoopInfo, candidates and the walker;
   // no combining pass may discard the copied property checks.
-  if (Error e = runPipeline(*entry.getParent(), "function(loop-simplify,lcssa)"))
+  if (Error e = runPipeline(*entry.getParent(),
+                            promote ? "function(mem2reg,loop-simplify,lcssa)"
+                                    : "function(loop-simplify,lcssa)"))
     return e;
   stripUBAssumptions(*entry.getParent());
   return Error::success();
