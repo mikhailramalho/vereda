@@ -66,6 +66,7 @@ static cl::opt<std::string> dumpDir("dump-dir",
                                     cl::desc("Write the --dump-* output to files in this directory "
                                              "(ir.ll, formula.smt2) instead of printing it"));
 static cl::opt<std::string> entry("entry", cl::desc("Entry function"), cl::init("main"));
+static cl::alias functionAlias("function", cl::desc("Alias for --entry"), cl::aliasopt(entry));
 static cl::opt<unsigned> unwind("unwind",
                                 cl::desc("Loop iterations and recursion depth (default: "
                                          "unroll until the next iteration is unreachable)"),
