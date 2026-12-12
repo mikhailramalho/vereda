@@ -314,6 +314,8 @@ public:
       inductionLoop = nullptr;
       inductionInnerLoops.clear();
       inductionContexts.clear();
+      heap = {};
+      heap.loop = auditHeap(f);
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
@@ -2138,6 +2140,244 @@ private:
       inductionInner(inner);
   }
 
+  // Only header phis and fixed global slots can carry heap identities.
+  // Audit the suffix too: a load through an old link there would invalidate
+  // the bound just as it would in the loop.
+  struct HeapLoop {
+    Loop *loop = nullptr;
+    SmallSetVector<uint64_t, 4> sizes;
+    SmallVector<CallInst *, 2> entry;
+    SmallSetVector<std::pair<const GlobalVariable *, uint64_t>, 4> slots;
+    StringRef refusal = "unsupported heap traffic or escaping allocation";
+  } heap;
+
+  Loop *auditHeap(Function &f) {
+    if (opts.memoryLeakCheck || opts.uninitCheck ||
+        (opts.property != Property::UnreachCall && opts.property != Property::NoOverflow)) {
+      heap.refusal = "historical heap leak or memory checks";
+      return nullptr;
+    }
+    if (f.getParent()->getModuleFlag("vereda.address-compares")) {
+      heap.refusal = "observable heap address reuse";
+      return nullptr;
+    }
+    auto &fi = info(f);
+    if (!llvm::hasSingleElement(fi.li))
+      return nullptr;
+    Loop *l = *fi.li.begin();
+    if (!l->getSubLoops().empty())
+      return nullptr;
+    const DataLayout &dl = f.getParent()->getDataLayout();
+    unsigned bits = mem.pointerBits();
+    auto allocation = [](const Value *v) -> const CallInst * {
+      auto *c = dyn_cast<CallInst>(v);
+      auto *fn = c ? c->getCalledFunction() : nullptr;
+      if (!fn || !fn->isDeclaration())
+        return nullptr;
+      return fn->getName() == "malloc" || fn->getName() == "calloc" ? c : nullptr;
+    };
+    // These producers are each checked below, including cyclic phis.
+    auto base = [&](const Value *v) {
+      return v->getType()->isPointerTy() && !v->getType()->getPointerAddressSpace() &&
+             (isa<ConstantPointerNull, PHINode, SelectInst, LoadInst>(v) || allocation(v));
+    };
+    auto guarded = [&](const CallInst *a, Instruction &access) {
+      for (const User *u : a->users()) {
+        auto *cmp = dyn_cast<ICmpInst>(u);
+        if (!cmp || !cmp->isEquality() || !isa<ConstantPointerNull>(cmp->getOperand(1)))
+          continue;
+        for (const User *test : cmp->users()) {
+          auto *br = dyn_cast<CondBrInst>(test);
+          if (!br || br->getCondition() != cmp)
+            continue;
+          unsigned success = cmp->getPredicate() == ICmpInst::ICMP_EQ ? 1 : 0;
+          BasicBlockEdge edge(br->getParent(), br->getSuccessor(success));
+          if (br->getSuccessor(0) != br->getSuccessor(1) &&
+              fi.dt.dominates(edge, access.getParent()))
+            return true;
+        }
+      }
+      return false;
+    };
+    // Scalar reads must never expose the bits of a stored pointer, even
+    // through another alias. Compare ranges across all heap sites.
+    SmallVector<std::pair<uint64_t, uint64_t>, 4> reads, links;
+    auto access = [&](Instruction &i, const Value *p, Type *ty, Value *stored) {
+      bool pointer = ty->isPointerTy() && !ty->getPointerAddressSpace();
+      if ((!pointer && !ty->isIntegerTy()) || (pointer && stored && !base(stored)))
+        return false;
+      APInt off(bits, 0);
+      if (auto *g = dyn_cast<GEPOperator>(p)) {
+        if (g->getPointerAddressSpace() || !g->accumulateConstantOffset(dl, off))
+          return false;
+        p = g->getPointerOperand();
+      }
+      uint64_t n = dl.getTypeStoreSize(ty), start = off.getZExtValue();
+      if (off.isNegative() || n > APInt::getSignedMaxValue(bits).getZExtValue() - start)
+        return false;
+      if (auto *global = dyn_cast<GlobalVariable>(p)) {
+        if (!pointer || !global->hasInitializer() || !global->getInitializer()->isNullValue() ||
+            global->isConstant() || global->getAddressSpace() || start % n ||
+            start + n > dl.getTypeAllocSize(global->getValueType()))
+          return false;
+        heap.slots.insert({global, start});
+        return true;
+      }
+      if (!base(p))
+        return false;
+      if (!stored) {
+        if (pointer) {
+          heap.refusal = "loading a pointer through a historical heap link";
+          return false;
+        }
+        reads.emplace_back(start, start + n);
+        return true;
+      }
+      // Never assume a write through null is impossible. Only the
+      // allocation's own success edge licenses a heap write. An entry
+      // allocation's bytes stay fixed once the loop starts.
+      auto *a = allocation(p);
+      if (!a || !guarded(a, i))
+        return false;
+      if (!l->contains(a) &&
+          (l->contains(&i) || !fi.dt.dominates(i.getParent(), l->getHeader())))
+        return false;
+      if (pointer)
+        links.emplace_back(start, start + n);
+      return true;
+    };
+    for (Instruction &i : instructions(f)) {
+      // Constant expressions can hide address observations as well.
+      for (Value *op : i.operands())
+        if (isa<ConstantExpr>(op) && !isa<GEPOperator>(op)) {
+          heap.refusal = "constant address expression in a heap loop";
+          return nullptr;
+        }
+      if (auto *load = dyn_cast<LoadInst>(&i)) {
+        if (!load->isSimple() || !access(i, load->getPointerOperand(), i.getType(), nullptr))
+          return nullptr;
+      } else if (auto *store = dyn_cast<StoreInst>(&i)) {
+        Value *v = store->getValueOperand();
+        if (!store->isSimple() || !access(i, store->getPointerOperand(), v->getType(), v))
+          return nullptr;
+      } else if (isa<GetElementPtrInst>(i)) {
+        // Only access() accepts a GEP operand. It cannot become a root.
+        continue;
+      } else if (auto *phi = dyn_cast<PHINode>(&i); phi && i.getType()->isPointerTy()) {
+        if (!llvm::all_of(phi->incoming_values(), base))
+          return nullptr;
+      } else if (auto *sel = dyn_cast<SelectInst>(&i); sel && i.getType()->isPointerTy()) {
+        if (!base(sel->getTrueValue()) || !base(sel->getFalseValue()))
+          return nullptr;
+      } else if (auto *cmp = dyn_cast<ICmpInst>(&i);
+                 cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
+        if (!cmp->isEquality() || !base(cmp->getOperand(0)) ||
+            !isa<ConstantPointerNull>(cmp->getOperand(1)))
+          return nullptr;
+      } else if (auto *c = dyn_cast<CallInst>(&i)) {
+        auto *fn = c->getCalledFunction();
+        if (!fn || !fn->isDeclaration() || c->hasOperandBundles())
+          return nullptr;
+        StringRef n = fn->getName();
+        if (n == "realloc") {
+          heap.refusal = "heap reallocation";
+          return nullptr;
+        }
+        if (allocation(c)) {
+          if (!base(c) || c->arg_size() != (n == "malloc" ? 1u : 2u) ||
+              !llvm::all_of(c->args(), [bits](Value *v) {
+                return isa<ConstantInt>(v) && v->getType()->isIntegerTy(bits);
+              }))
+            return nullptr;
+          APInt size = cast<ConstantInt>(c->getArgOperand(0))->getValue();
+          if (n == "calloc") {
+            bool overflow;
+            size = size.umul_ov(cast<ConstantInt>(c->getArgOperand(1))->getValue(), overflow);
+            if (overflow)
+              return nullptr;
+          }
+          if (size.isNegative())
+            return nullptr;
+          if (l->contains(c))
+            heap.sizes.insert(size.getZExtValue());
+          else if (fi.dt.dominates(c->getParent(), l->getHeader()))
+            heap.entry.push_back(c);
+          else
+            return nullptr;
+        } else if (n == "free") {
+          if (!c->getType()->isVoidTy() || c->arg_size() != 1 || !base(c->getArgOperand(0)))
+            return nullptr;
+        } else {
+          bool scalarInput = n.starts_with("__VERIFIER_nondet_") && c->arg_empty() &&
+                             c->getType()->isIntegerTy() && n != "__VERIFIER_nondet_memory";
+          bool intrinsic = fn->isIntrinsic() && (c->doesNotAccessMemory() ||
+                                                 fn->getIntrinsicID() == Intrinsic::ubsantrap);
+          if (!(n == "reach_error" || n == "abort" || scalarInput || intrinsic) ||
+              containsPointer(i.getType()) || llvm::any_of(c->args(), [](Value *v) {
+                return containsPointer(v->getType());
+              }))
+            return nullptr;
+        }
+      } else if (isa<PtrToIntInst, IntToPtrInst>(i)) {
+        heap.refusal = "observable heap address conversion";
+        return nullptr;
+      } else if (i.mayReadOrWriteMemory() || isa<CallBase>(i) || containsPointer(i.getType()) ||
+                 llvm::any_of(i.operands(), [](Value *v) { return containsPointer(v->getType()); }))
+        return nullptr;
+    }
+    for (auto [a, b] : reads)
+      for (auto [x, y] : links)
+        if (a < y && x < b)
+          return nullptr;
+    return heap.sizes.empty() ? nullptr : l;
+  }
+
+  // Each phi or slot names at most one generation. No historical link
+  // can be loaded, so R representatives per size cover all alias partitions
+  // throughout the step, independently of the number of earlier iterations.
+  SmallVector<Term, 2> heapHeader(BasicBlock *header, memory::State &st) {
+    size_t roots = heap.slots.size();
+    for (PHINode &phi : header->phis())
+      roots += phi.getType()->isPointerTy();
+    auto bit = [&](StringRef name) {
+      return enc.fresh(Type::getInt1Ty(header->getContext()), name.str());
+    };
+    SmallVector<Term, 4> objects;
+    for (CallInst *c : heap.entry) {
+      Term p = enc.bound(c);
+      if (!p)
+        throw Unsupported("an unavailable entry heap allocation");
+      mem.havocHeapLifetime(st, p, bit("entry.dead"));
+      objects.push_back(p);
+    }
+    for (uint64_t size : heap.sizes)
+      for (size_t i = 0; i < roots; ++i) {
+        Term p = mem.allocate(t.bv(size, mem.pointerBits()), 16, t.boolean(true),
+                              true, memory::Memory::Kind::Heap, &st);
+        if (!mem.inductionHeapFits())
+          throw Unsupported("historical induction heap layout");
+        mem.havoc(st, p);
+        mem.havocHeapLifetime(st, p, bit("historical.dead"));
+        objects.push_back(p);
+      }
+    auto choose = [&] {
+      Term p = mem.null();
+      for (Term object : objects)
+        p = t.ite(bit("pre.heap"), object, p);
+      return p;
+    };
+    for (auto [global, offset] : heap.slots) {
+      Term address = mem.advance(mem.global(global), t.bv(offset, mem.pointerBits()));
+      mem.store(st, address, choose(), PointerType::getUnqual(header->getContext()));
+    }
+    SmallVector<Term, 2> pre;
+    for (PHINode &phi : header->phis())
+      pre.push_back(phi.getType()->isPointerTy()
+                        ? choose()
+                        : enc.fresh(phi.getType(), "pre." + phi.getName().str()));
+    return pre;
+  }
+
   // Admit one outer loop across the reachable functions, with checked inner
   // unrolling at every depth, or several outer loops across functions entered
   // once (inductionHeaders).
@@ -2209,9 +2449,9 @@ private:
             throw Unsupported("k-induction with an implicit argument allocation");
       }
       // These helpers only check their arguments and the current memory state.
-      // Allocation, release and lifetime changes remain rejected by this audit,
-      // so object sizes and liveness stay fixed across the arbitrary pre-state.
-      // Mutable bytes and pointer values are covered by anyIteration's havoc.
+      // The separate heap audit excludes these helpers. In the ordinary
+      // audit object sizes and liveness stay fixed across the pre-state,
+      // and anyIteration covers mutable bytes and pointer values.
       // Keep this list explicit: a new helper needs its effects reviewed here.
       if (callee->isDeclaration() &&
           (n == "__vereda_check_deref" || n == "__vereda_check_nonnull" ||
@@ -2245,6 +2485,13 @@ private:
         SmallVector<const Value *, 2> strings;
         if (analysis::printfWrites(*c, targets) || analysis::scanfWrites(*c, targets, strings))
           continue;
+        if (inside && (n == "malloc" || n == "calloc" || n == "free" || n == "realloc")) {
+          if (heap.loop && local == heap.loop && n != "realloc")
+            continue;
+          StringRef why = n == "realloc" ? "heap reallocation" : heap.refusal;
+          throw Unsupported("k-induction with an external call in the loop: " + n.str() +
+                            " (" + why.str() + ")");
+        }
         if (analysis::inductionExternal(*c))
           continue;
         if (inside)
@@ -3177,6 +3424,8 @@ private:
                                   Term &guard, const encode::Encoder::Facts &facts,
                                   unsigned first = 0) {
     BasicBlock *header = l->getHeader();
+    if (l == heap.loop)
+      return heapHeader(header, st);
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
     DenseSet<const void *> pointerReadObjects;
@@ -7422,6 +7671,8 @@ private:
       ok = t.land(ok, enc.fresh(Type::getInt1Ty(c.getContext()), "malloc_succeeds"));
     size_t firstObject = mem.objectCount();
     Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap, &st);
+    if (heap.loop && !mem.inductionHeapFits())
+      throw Unsupported("induction heap layout");
     trace.heapObjects(firstObject, mem.objectCount());
     if (isCalloc) {
       // A size that is not constant gets a constant array of zeros, whatever
