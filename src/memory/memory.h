@@ -615,6 +615,9 @@ private:
     bool scalar = false, unchecked = false;
     // Kept by the C library (setLibraryHeld).
     bool libraryHeld = false;
+    // Monotone across paths and lifetime restarts. A speculative free
+    // retained after rollback can only disable an address shortcut.
+    bool possiblyFreed = false;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
   };
@@ -631,7 +634,7 @@ private:
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end;      // first address after the last object
-  uint64_t reserved = 1; // upper bound on end while endBounded holds
+  uint64_t reserved = 1; // upper bound on the space needed for a packed layout
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
   llvm::DenseMap<uint64_t, State::Cell> owned; // object id -> its initial arrays
