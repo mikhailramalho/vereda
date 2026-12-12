@@ -896,7 +896,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<const BasicBlock *> *finishedLoops = nullptr,
                const vereda::walker::Candidates *candidates = nullptr,
                std::vector<bool> *baseHolds = nullptr,
-               function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr) {
+               function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
+               bool *finiteBase = nullptr) {
+  if (finiteBase)
+    *finiteBase = false;
   if (checkedCandidate)
     *checkedCandidate = false;
   if (finishedLoops)
@@ -1058,6 +1061,16 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       if (!(incrementalBMC && terms.isTrue(c.violated)))
         hasNonConstUnwind = true;
     }
+  }
+  // These are certificates for the cuts exposed by this prefix, not a bound
+  // on code beyond them. Advance a no-overflow base with no pending program
+  // checks through finite cuts; reconsider as soon as another check or an
+  // unbounded cut appears. Candidate obligations cannot give a program verdict.
+  if (finiteBase && property == Property::NoOverflow && hasOpenUnwind && !hasNonConstAssert) {
+    *finiteBase = llvm::all_of(checks, [&](const auto &c) {
+      return c.baseCandidate != SIZE_MAX || !c.isUnwinding() || terms.isFalse(c.violated) ||
+             c.unwindsAt > bound;
+    });
   }
   bool solverUsed = false;
   // The original walk uses modular arithmetic after dropping poison flags.
@@ -1741,10 +1754,12 @@ static int run(int argc, char **argv) {
     std::vector<const BasicBlock *> finishedLoops;
     std::vector<bool> baseHolds;
     bool checkedCandidate = false;
+    bool finiteBase = false;
     if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
                     kInduction ? &finishedLoops : nullptr,
                     kInduction ? &candidates : nullptr,
-                    kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate); r != BoundTooSmall)
+                    kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
+                    kInduction ? &finiteBase : nullptr); r != BoundTooSmall)
       return r;
     bool changed = false, retiredMore;
     do {
@@ -1790,6 +1805,12 @@ static int run(int argc, char **argv) {
       for (auto &step : retainedSteps)
         step.reset();
       std::fill(solvedDepth.begin(), solvedDepth.end(), 0);
+    }
+    // Keep an induction opportunity at the final configured bound, even if
+    // the finite horizon lies beyond it. No solver budget selects the order.
+    if (finiteBase && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep)) {
+      info() << "Deferring inductive step while finite base unwinding remains\n";
+      continue;
     }
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.

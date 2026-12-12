@@ -1,9 +1,9 @@
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction --max-k-step 7 --no-summarize-array-loops
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction --max-k-step 7 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Solving inductive step
+// EXPECT: Deferring inductive step while finite base unwinding remains
 // The fifth increment overflows even though the character object is safe
-// to havoc. Admitting the step must not turn an inconclusive step into a proof.
+// to havoc. Finite base unwinding reaches the overflow before any havoc.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assume(int);
 #ifdef NATIVE_TEST

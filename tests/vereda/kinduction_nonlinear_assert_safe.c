@@ -1,21 +1,20 @@
-// The loop keeps a cubic identity that ends the path when it fails. The step
-// treats the products as unknown functions, so it is inconclusive at once
-// and the base case unwinds the loop (#1349).
+// Every reachable overflow check folds. A finite cut lets the base finish
+// before an arbitrary-state step pays for the cubic identity (#1349).
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --k-induction
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: Solving inductive step
+// EXPECT: Deferring inductive step while finite base unwinding remains
+// EXPECT: Proved by base case \(complete unwinding\) at bound 31
+// EXPECT-NOT: Solving inductive step
 // EXPECT-NOT: VERIFICATION FAILED
 extern short __VERIFIER_nondet_short(void);
-extern void abort(void);
+extern void __VERIFIER_assume(int);
 int main(void) {
   short k = __VERIFIER_nondet_short();
-  if (k < 0 || k > 2)
-    return 0;
+  __VERIFIER_assume(k >= 0 && k <= 20);
   long long x = 0, y = 0, c = 0;
   while (1) {
-    if (6 * x - 2 * y * y * y - 3 * y * y - y != 0)
-      abort();
+    __VERIFIER_assume(6 * x - 2 * y * y * y - 3 * y * y - y == 0);
     if (!(c < k))
       break;
     c = c + 1;
