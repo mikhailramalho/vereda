@@ -72,7 +72,8 @@ end:
 
 int main() {
   checkCarried();
-  std::cout << "#include <assert.h>\nint main(void) {\n";
+  std::cout << "#include <assert.h>\n";
+  std::string calls;
   for (unsigned width : {8u, 16u, 32u, 64u}) {
     for (bool uns : {false, true}) {
       LLVMContext context;
@@ -186,6 +187,12 @@ exit:
         assert(!sourceInvariant(missing));
       }
       for (unsigned guard : {0u, 1u, 2u}) {
+        // Keep the sanitizer pass from instrumenting thousands of locals
+        // in one stack frame. Each group has independent test inputs.
+        auto group = std::string(uns ? "u" : "s") + std::to_string(width) +
+                     "_guard" + std::to_string(guard);
+        std::cout << "static void " << group << "(void) {\n";
+        calls += group + "();\n";
         c.ifSignedLE = guard ? guarded.ifSignedLE : std::nullopt;
         if (guard == 2)
           c.ifSignedLE = std::pair{n, module->getFunction("f")->getArg(2)};
@@ -228,8 +235,9 @@ exit:
             }
           }
         }
+        std::cout << "}\n";
       }
     }
   }
-  std::cout << "return 0; }\n";
+  std::cout << "int main(void) {\n" << calls << "return 0; }\n";
 }
