@@ -16,8 +16,5 @@ int main()
   assert(sn == n * a || sn == 0);
 }
 // Imported from ESBMC regression/k-induction-parallel/sum06_bug
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

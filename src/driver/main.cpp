@@ -2,6 +2,7 @@
 #include "analysis/termination.h"
 #include "analysis/explicit_state.h"
 #include "driver/bounds.h"
+#include "driver/parallel.h"
 #include "analysis/candidates.h"
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
@@ -156,6 +157,9 @@ static cl::opt<bool> unlimitedScanfCheck(
 static cl::opt<bool> explicitStateSearch("explicit-state-search",
     cl::desc("Prove concrete finite-input reactive loops by exhaustive state search"),
     cl::init(true));
+static vereda::driver::Parallel workers;
+static cl::opt<bool> kInductionParallel("k-induction-parallel",
+    cl::desc("Run k-induction with concurrent base and inductive steps"));
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
 static cl::opt<bool> incrementalBMC(
     "incremental-bmc",
@@ -291,6 +295,7 @@ static const int ErrorExit = 6;
 }
 
 static int unknown(const Twine &reason) {
+  workers.claim(false);
   results();
   outs() << "\nVERIFICATION UNKNOWN: " << reason << "\n";
   svcomp("UNKNOWN");
@@ -360,13 +365,20 @@ static const vereda::util::Stopwatch runTime;
 // usual, so that its leak check still runs, and so does a run whose standard
 // output failed, for outs()'s destructor to report it.
 static int finish(int code) {
+  workers.claim(code == 0 || code == 1);
   // Also cover runs that stop before walking. ASan returns through main after
   // an inner finish(), so emit the totals only once. Keep stdout-only dumps
   // parseable as LLVM IR or SMT-LIB.
   static bool reported = false;
   if (!reported && !((dumpIROnly || dumpSMTOnly) && dumpDir.empty())) {
     info() << "Total time: " << runTime.elapsed() << "\n";
-    info() << "Peak memory: " << vereda::util::peakMemory() << "\n";
+    if (workers.base())
+      info() << "Base-only peak memory: " << vereda::util::peakMemory() << "\n";
+    else {
+      rusage usage{};
+      getrusage(RUSAGE_SELF, &usage);
+      info() << "Peak memory: " << (usage.ru_maxrss + workers.peak) / 1024 << " MB\n";
+    }
     reported = true;
   }
   outs().flush();
@@ -1224,6 +1236,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     // it is not a bug to show.
     if (incrementalBMC && !isAssertion(c))
       return;
+    workers.claim();
     solvingTime();
     traced = true;
     progress("Building error trace");
@@ -1347,6 +1360,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       addFalse && requestChecked() && addFalse(bound))
     return finish(1);
 
+  workers.claim(bug || incomplete.empty());
   {
     results();
     std::string lastUnit;
@@ -1447,6 +1461,12 @@ static int run(int argc, char **argv) {
   // With an error stream, a bad option returns false instead of exiting with 1.
   if (!cl::ParseCommandLineOptions(argc, argv, "Vereda: LLVM-IR verifier\n", &errs()))
     return ErrorExit;
+  if (kInductionParallel)
+    kInduction = true;
+  if (kInductionParallel && dumpSMTToo && dumpDir.empty()) {
+    errs() << "vereda: --k-induction-parallel with --dump-smt-too requires --dump-dir\n";
+    return ErrorExit;
+  }
   if ((memoryLeakCheck || noReachableMemoryLeak) && property != Property::All) {
     errs() << "vereda: --memory-leak-check and --no-reachable-memory-leak require "
               "--property all\n";
@@ -1822,23 +1842,90 @@ static int run(int argc, char **argv) {
   size_t firstStep = 0;
   size_t blockedStep = 0;
   bool additionalHypotheses = false;
+  std::map<const BasicBlock *, bool> witnessReached;
   for (unsigned k = initialBound; unlimitedKSteps || k <= maxKStep; k += kStep) {
-    if ((unlimitedKSteps || k + kStep <= maxKStep) && k < std::min(unwindsAt, 2 * walked))
+    if (!workers.step() && (unlimitedKSteps || k + kStep <= maxKStep) &&
+        k < std::min(unwindsAt, 2 * walked))
       continue;
-    walked = k;
     // Extend the prefix stopped at the cut loop or recursive call when the walk
     // kept one (see walker::Incremental); otherwise start afresh.
-    progress("Checking bound k = " + std::to_string(k));
+    if (!workers.step())
+      progress("Checking bound k = " + std::to_string(k));
     std::vector<const BasicBlock *> finishedLoops;
     std::vector<bool> baseHolds;
     bool checkedCandidate = false;
     bool finiteBase = false;
-    if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
-                    kInduction ? &finishedLoops : nullptr,
-                    kInduction ? &candidates : nullptr,
-                    kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
-                    kInduction ? &finiteBase : nullptr); r != BoundTooSmall)
-      return r;
+    // Fork on the first open bound. Both sides inherit the same base
+    // prefix for candidate initiation. Only the base extends it thereafter,
+    // except when the step needs the exact solver state for a witness.
+    const size_t flags = sizeof(k) + 2;
+    const size_t width = flags + 2 * stepHeaders.size() + candidates.list.size();
+    if (workers.step()) {
+      auto data = workers.next();
+      if (data.empty())
+        return finish(unknown("base worker lost after completed bounds"));
+      std::memcpy(&k, data.data(), sizeof(k));
+      if (data[sizeof(k) + 1])
+        incomplete = "base case incomplete";
+      finiteBase = data[sizeof(k)];
+      for (size_t j = 0; j < stepHeaders.size(); ++j)
+        if (data[flags + j])
+          finishedLoops.push_back(stepHeaders[j]);
+      baseHolds.assign(data.begin() + flags + 2 * stepHeaders.size(), data.end());
+      for (size_t j = 0; j < stepHeaders.size(); ++j)
+        witnessReached[stepHeaders[j]] = data[flags + stepHeaders.size() + j];
+    } else {
+      if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
+                      kInduction ? &finishedLoops : nullptr,
+                      kInduction ? &candidates : nullptr,
+                      kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
+                      kInduction ? &finiteBase : nullptr); r != BoundTooSmall)
+        return r;
+    }
+    walked = k;
+    if (workers.base()) {
+      std::vector<char> data(width);
+      std::memcpy(data.data(), &k, sizeof(k));
+      data[sizeof(k)] = finiteBase;
+      data[sizeof(k) + 1] = !incomplete.empty();
+      if (witnessInfo && property == Property::UnreachCall && retained)
+        for (size_t j = 0; j < stepHeaders.size(); ++j) {
+          auto &state = *retained;
+          auto arrival = state.reachedHeaders.find(stepHeaders[j]);
+          if (arrival == state.reachedHeaders.end())
+            continue;
+          auto guard = state.terms.solverTerm(arrival->second);
+          state.solver->push();
+          state.terms.constrainDivisions();
+          auto reached = vereda::encode::checked(*state.solver,
+              state.solver->checkSatAssuming({guard}));
+          state.solver->pop();
+          data[flags + stepHeaders.size() + j] = reached == camada::CheckResult::SAT;
+        }
+      for (size_t j = 0; j < stepHeaders.size(); ++j)
+        data[flags + j] = llvm::is_contained(finishedLoops, stepHeaders[j]);
+      std::copy(baseHolds.begin(), baseHolds.end(), data.begin() + flags + 2 * stepHeaders.size());
+      workers.publish(data);
+      continue;
+    }
+    if (kInductionParallel && !workers.step() && !dumpSMTOnly && maxInductiveStep &&
+        incomplete.empty() && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep) &&
+        (property == Property::All || property == Property::NoOverflow ||
+         property == Property::UnreachCall)) {
+      outs().flush();
+      errs().flush();
+      std::fflush(nullptr);
+      if (!workers.start(width)) {
+        errs() << "vereda: cannot start parallel induction: " << strerror(errno) << "\n";
+        return ErrorExit;
+      }
+      if (workers.base()) {
+        candidates.observeBaseHeaders = false;
+        if (retained)
+          retained->baseCandidates.observeBaseHeaders = false;
+        continue;
+      }
+    }
     bool changed = false, retiredMore;
     do {
       retiredMore = false;
@@ -2117,6 +2204,7 @@ static int run(int argc, char **argv) {
       }
     } while (retry);
     if (stepsHold) {
+      workers.claim();
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       std::vector<vereda::witness::LoopInvariant> invariants;
       // Without a retained base walk (as with --k-step above 1) there is no
@@ -2134,6 +2222,11 @@ static int run(int argc, char **argv) {
             auto source = vereda::analysis::sourceInvariant(cs.list[n]);
             if (!source)
               continue;
+            if (witnessReached.contains(cs.list[n].header)) {
+              if (witnessReached[cs.list[n].header])
+                invariants.push_back({source->first, source->second});
+              continue;
+            }
             auto arrival = state.reachedHeaders.find(cs.list[n].header);
             if (arrival == state.reachedHeaders.end())
               continue;
