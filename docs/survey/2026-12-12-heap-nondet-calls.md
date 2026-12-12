@@ -29,12 +29,12 @@ reject a diagnostic that the inductive step was unavailable.
 With a maximum bound of 8 the safe i386 twin changes from UNKNOWN to
 SUCCESSFUL by induction at bound 1. Its failing twin still fails at
 bound 2, now after attempting induction. On x86-64 the two answers stay
-SUCCESSFUL and FAILED. Clang 21 ASan and UBSan runs with inputs 1, 1, 1,
+SUCCESSFUL and FAILED. Clang ASan and UBSan runs with inputs 1, 1, 1,
 1, 0 gave exit 0 and a call to `reach_error` respectively at each width.
-The sandbox blocked native i386 system calls, so those two binaries ran
+Native i386 system calls were not available, so those two binaries ran
 under qemu-i386. Leak detection was disabled.
 
-I compared the supplied main binary d7e67cdc8 with the patched worktree
+I compared the main binary d7e67cdc8 with the patched build
 based on 7e3b39f2b. The two revisions also differ by intervening changes
 including #1691. I selected every unreach-call YAML in the local
 `Heap.set` and `LinkedLists.set` to cover both heap and list families.
