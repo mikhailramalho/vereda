@@ -657,7 +657,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // can keep a candidate that its unrefined one refutes
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
-      auto decideStep = [&](bool batchRefute) {
+      auto decideStep = [&](bool exact) {
         auto ignore = [](const vereda::checks::Check &, vereda::solver::Model &) {};
         refuted.clear();
         auto collect = [&](const vereda::checks::Check &, vereda::solver::Model &model) {
@@ -668,7 +668,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         };
         if (abstractInner.empty()) {
           auto result = vereda::solver::decide(state.terms, state.checks, false, false, collect);
-          if (batchRefute && result.kind == vereda::solver::Verdict::Violated &&
+          // Refute in a batch only on an exact model. The flags are read
+          // after the solve, so they cover every term built so far.
+          bool exactModel = exact || (!state.terms.hasAbstractDivisions() &&
+                                      !state.terms.hasAbstractFloatingPoint());
+          if (exactModel && result.kind == vereda::solver::Verdict::Violated &&
               is_contained(candidates.checks, size_t(result.check - state.checks.data()))) {
             for (size_t n : refuted)
               if (size_t i = candidates.checks[n]; i != SIZE_MAX)
@@ -709,8 +713,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         }
         return result;
       };
+      auto verdict = decideStep(/*exact=*/false);
       bool hasAbstract = state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint();
-      auto verdict = decideStep(/*batchRefute=*/!hasAbstract);
       if (hasAbstract) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
           info() << (state.terms.hasAbstractFloatingPoint()
@@ -720,7 +724,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           state.solver->push();
           state.terms.constrainDivisions();
           state.terms.constrainFloatingPoint();
-          verdict = decideStep(/*batchRefute=*/true);
+          verdict = decideStep(/*exact=*/true);
           state.solver->pop();
         } else if (verdict.kind == vereda::solver::Verdict::Safe) {
           info() << (state.terms.hasAbstractFloatingPoint()

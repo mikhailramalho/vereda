@@ -27,6 +27,24 @@ holding candidates is constructed. When abstract divisions or floating-point
 operations are active, the extra refutation runs only on the exact solve inside
 the constrained `push`/`pop` scope, not on the discarded abstract pre-pass.
 
+A review asked whether the abstraction flags (`hasAbstractDivisions`,
+`hasAbstractFloatingPoint`) could still be empty before the first step solve,
+since they fill as divisions and floating-point operations are converted for
+the solver: an abstract model would then pass for exact and drop candidates
+that only the abstraction violates. They cannot: `Terms` builds the solver's
+term (and records its abstraction) when the walk creates a node, and `decide`
+builds no new division or floating-point term. An instrumented build that
+compared the flags before and after the first solve found no difference on
+the Vereda suite and on the 584 imported tests run with `--k-induction`. The
+flags are still read after the first solve, as before this change, so batch
+refutation runs on the first model only when no abstraction was used and
+otherwise only in the exact re-solve. `kinduction_independent_drop_abstract_safe.c`
+covers a candidate the abstract remainder violates and the exact step keeps,
+and `kinduction_independent_drop_dependent_false.c` a candidate that holds in
+its single query only under a candidate refuted in the same round: it
+survives that round, falls in the next without the other's hypothesis, and
+the program still ends FAILED.
+
 ## Why the result is the same
 
 The soundness argument from `2026-12-09-batch-candidate-drop.md` carries over
