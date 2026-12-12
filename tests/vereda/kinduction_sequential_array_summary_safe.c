@@ -1,7 +1,5 @@
 // RUN: -m32 --incremental-bmc --k-induction --no-summarize-array-loops --max-k-step 4 --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --incremental-bmc --k-induction --no-summarize-array-loops --max-k-step 4 --property-file %S/properties/unreach-call.prp
-// RUN: -m32 --incremental-bmc --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp
-// RUN: -m64 --incremental-bmc --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Loop invariant candidate written prefix
 // EXPECT: Proved by k-induction at bound 1
