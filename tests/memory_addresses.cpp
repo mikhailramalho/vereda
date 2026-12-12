@@ -48,6 +48,12 @@ int main() {
         Term base = mem.address(p);
         Term a = t.symbol("address", (*solver)->mkBVSort(bits));
         Term recovered = mem.fromAddress(a);
+        // Repeated CIL ptrtoint/inttoptr field accesses must not rebuild the
+        // base-table lookup and all object-range tests at every conversion.
+        assert(mem.address(recovered) == a);
+        Term expanded = t.add(mem.address(mem.ptr(mem.object(recovered), t.bv(0, bits))), mem.offset(recovered));
+        assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(expanded, a)))}) ==
+               camada::CheckResult::UNSAT);
         Term offset = t.sub(a, base);
         Term inside = t.land(exists, t.ule(offset, t.bv(size, bits)));
         Term expected = t.ite(inside, mem.ptr(mem.object(p), offset),
@@ -87,6 +93,33 @@ int main() {
     auto rolled = mem.invalidCode(external);
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(rolled.data, nextInside)))}) ==
            camada::CheckResult::UNSAT);
+  }
+
+  // Reused heaps retain modular containment and latest-object priority,
+  // including when the earlier allocation was conditional or freed.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.reuseFreed = true;
+    auto state = mem.initial();
+    Term exists = t.symbol("heap_exists", (*solver)->mkBoolSort());
+    Term p = mem.allocate(t.bv(8, bits), 8, exists, true,
+                          vereda::memory::Memory::Kind::Heap, &state);
+    mem.free(state, t.ite(exists, p, mem.null()));
+    Term q = mem.allocate(t.bv(4, bits), 4, t.boolean(true), true,
+                          vereda::memory::Memory::Kind::Heap, &state);
+    Term a = t.symbol("heap_address", (*solver)->mkBVSort(bits));
+    Term dp = t.sub(a, mem.address(p)), dq = t.sub(a, mem.address(q));
+    Term expected = t.ite(t.land(exists, t.ule(dp, t.bv(8, bits))),
+                         mem.advance(p, dp), mem.ptr(mem.object(mem.null()), a));
+    expected = t.ite(t.ule(dq, t.bv(4, bits)), mem.advance(q, dq), expected);
+    Term recovered = mem.fromAddress(a);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(recovered, expected)))}) ==
+           camada::CheckResult::UNSAT);
+    assert(mem.address(recovered) == a);
   }
 
   // Deep pointer-choice chains must not overflow the stack in aligned, isNull,

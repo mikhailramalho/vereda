@@ -79,9 +79,9 @@ projection grew the 64-bit field test from 50 to 171 terms, because the
 preserved choice hid the offset from range queries; the projection fold
 removed that.
 
-On the benchmark box, the 396 valid-memsafety tasks most likely to combine
-pointer choices with offsets (list-ext, list-ext2, list-ext3, forester-heap,
-memsafety, array-memsafety and uthash families) gave the same 217 correct
+On the benchmark box, 396 memory-safety tasks likely to combine pointer
+choices with offsets (192 uthash, 60 array-memsafety, 40 memsafety, 34
+memsafety-ext*, 32 list*-properties, 25 forester-heap, 7 heap-manipulation) gave the same 217 correct
 answers before and after, under `--incremental-bmc` at 60 s, with no task
 changing time or memory beyond noise. The one difference, memsafety/test-0237,
 ran out of memory at 57 s before and times out now at the same peak. The

@@ -66,6 +66,7 @@ static cl::opt<std::string> dumpDir("dump-dir",
                                     cl::desc("Write the --dump-* output to files in this directory "
                                              "(ir.ll, formula.smt2) instead of printing it"));
 static cl::opt<std::string> entry("entry", cl::desc("Entry function"), cl::init("main"));
+static cl::alias functionAlias("function", cl::desc("Alias for --entry"), cl::aliasopt(entry));
 static cl::opt<unsigned> unwind("unwind",
                                 cl::desc("Loop iterations and recursion depth (default: "
                                          "unroll until the next iteration is unreachable)"),
@@ -542,7 +543,10 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
 // inner header at most once. Other retries drop a candidate from a finite family.
 static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
                                     bool &unavailable, vereda::walker::Candidates &candidates,
-                                    const BasicBlock *header = nullptr, size_t loop = 0) {
+                                    const BasicBlock *header = nullptr, size_t loop = 0,
+                                    bool *abstracted = nullptr) {
+  if (abstracted)
+    *abstracted = false;
   if (unavailable)
     return false;
   // Overflow checks are hypotheses in assumed iterations, just like assertions.
@@ -550,7 +554,16 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
   if (property != Property::All && property != Property::UnreachCall &&
       property != Property::NoOverflow)
     return false;
+  ModuleSlotTracker candidateSlots(fn.getParent(), false);
   std::vector<const BasicBlock *> abstractInner;
+  struct RecordAbstracted {
+    bool *out;
+    const std::vector<const BasicBlock *> &abstractInner;
+    ~RecordAbstracted() {
+      if (out)
+        *out = !abstractInner.empty();
+    }
+  } recordAbstracted{abstracted, abstractInner};
   std::vector<const BasicBlock *> candidateInner;
   // A candidate refuted while an inner loop is replaced by its transition
   // may fail only against that overapproximation. If the step still does
@@ -741,7 +754,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (size_t n = failed - candidates.checks.begin(); !is_contained(refuted, n))
           refuted = {n};
         for (size_t n : reverse(refuted)) {
-          info() << "Dropped loop invariant candidate " << candidates.list[n].describe() << "\n";
+          info() << "Dropped loop invariant candidate " << candidates.list[n].describe(candidateSlots) << "\n";
           if (!abstractInner.empty())
             suspended.push_back({n, candidates.list[n]});
           candidates.list.erase(candidates.list.begin() + n);
@@ -757,7 +770,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                              : candidates.innerChecks.end();
       if (innerFailed != candidates.innerChecks.end()) {
         auto dropped = candidates.innerBounds.begin() + (innerFailed - candidates.innerChecks.begin());
-        info() << "Dropped loop invariant candidate " << dropped->describe() << "\n";
+        info() << "Dropped loop invariant candidate " << dropped->describe(candidateSlots) << "\n";
         candidates.innerBounds.erase(dropped);
         candidates.innerChecks.clear();
         retained.reset();
@@ -1485,13 +1498,14 @@ static int run(int argc, char **argv) {
 
   if (property == Property::Termination) {
     bool ranked = false;
-    // The prover visits each function once and calls its loop proofs together.
+    // Each proof stage calls a function's loop proofs together. A fresh
+    // analysis set must discard metadata from any earlier stage.
     Function *rankingFunction = nullptr;
     std::unique_ptr<vereda::walker::RankingAnalysis> rankingAnalysis;
     auto proveLoop = [&](Loop &loop, DominatorTree &dt, LoopInfo &li,
-                         vereda::analysis::Loops &loops) {
+                         vereda::analysis::Loops &loops, bool fresh) {
       Function *function = loop.getHeader()->getParent();
-      if (rankingFunction != function) {
+      if (fresh || rankingFunction != function) {
         rankingFunction = function;
         rankingAnalysis = std::make_unique<vereda::walker::RankingAnalysis>(
             *function, dt, li, loops);
@@ -1704,15 +1718,17 @@ static int run(int argc, char **argv) {
                      reached.contains(stepHeaders[j])))
         stepPredecessors[j].push_back(i);
   }
-  std::vector<bool> retired(stepHeaders.size(), false), stepHolds(stepHeaders.size(), false);
+  std::vector<bool> retired(stepHeaders.size(), false), stepHolds(stepHeaders.size(), false),
+      stepSettled(stepHeaders.size(), false);
   std::vector<unsigned> solvedDepth(stepHeaders.size(), 0);
   bool stepUnavailable = false;
   bool additionalRecurrences = false;
+  ModuleSlotTracker candidateSlots(fn->getParent(), false);
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(*fn);
   for (const auto &c : candidates.list)
-    info() << "Loop invariant candidate " << c.describe() << "\n";
+    info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);
   // One copy per loop's step: each records the indices of its own checks.
   std::vector<vereda::walker::Candidates> stepCandidates(stepHeaders.size(), candidates);
@@ -1745,7 +1761,7 @@ static int run(int argc, char **argv) {
             if (candidates.list[n].header == stepHeaders[j]) {
               retiredBaseHolds[n] = baseHolds[n];
               info() << (baseHolds[n] ? "Kept" : "Dropped")
-                     << " finished loop invariant candidate " << candidates.list[n].describe()
+                     << " finished loop invariant candidate " << candidates.list[n].describe(candidateSlots)
                      << "\n";
             }
         }
@@ -1782,12 +1798,13 @@ static int run(int argc, char **argv) {
     // The proof needs every unretired loop's step, so the first inconclusive
     // one ends the round. A step assumes the candidates of the loops before
     // its own, which their steps check. A changed candidate list is shared
-    // with every step and restarts the round, but a step that held at this
-    // depth stays solved unless the list changed at a header its walk
-    // evaluated: its formula reads no other candidate, so solving it again
-    // could only repeat its answer. Lazy producers visit each header once;
-    // other changes drop a candidate. Rejection history survives these
-    // restarts.
+    // with every step and restarts the round, but a settled step (one that
+    // held, or was inconclusive without abstracting an inner loop) stays solved
+    // at this depth unless the list changed at a header its walk evaluated: its
+    // formula reads no other candidate, restore() had nothing to put back and
+    // no lazy inner producer ran, so solving it again could only repeat its
+    // answer. Lazy producers visit each header once; other changes drop a
+    // candidate. Rejection history survives these restarts.
     bool stepsHold, retry;
     do {
       retry = false;
@@ -1802,8 +1819,9 @@ static int run(int argc, char **argv) {
           continue;
         }
         auto before = stepCandidates[j].list;
+        bool abstracted = false;
         auto holds = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable, stepCandidates[j],
-                                   stepHeaders[j], j);
+                                   stepHeaders[j], j, &abstracted);
         if (!holds) {
           errs() << "vereda: " << toString(holds.takeError()) << "\n";
           return finish(ErrorExit);
@@ -1819,6 +1837,7 @@ static int run(int argc, char **argv) {
         }
         solvedDepth[j] = assumedRetired ? 0 : depth;
         stepHolds[j] = stepsHold = *holds && !assumedRetired;
+        stepSettled[j] = !assumedRetired && (*holds || !abstracted);
         auto sameCandidate = [](const auto &left, const auto &right) { return left == right; };
         const auto &after = stepCandidates[j].list;
         if (!std::equal(before.begin(), before.end(), after.begin(), after.end(), sameCandidate)) {
@@ -1881,9 +1900,10 @@ static int run(int argc, char **argv) {
                   stepCandidates[i].relationalOuterHeaders.push_back(generated);
               }
             }
-          // A step that did not hold may hold under the new list.
+          // A step that did not settle may hold under the new list, or when
+          // retried from scratch after restore() or inner-loop refinement.
           for (size_t i = 0; i < stepHeaders.size(); ++i)
-            if (!stepHolds[i])
+            if (!stepSettled[i])
               solvedDepth[i] = 0;
           stepsHold = kInduction;
           j = SIZE_MAX; // the loop's increment makes it 0
@@ -1897,7 +1917,7 @@ static int run(int argc, char **argv) {
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
         llvm::erase_if(extra, atRetired);
         for (const auto &c : extra)
-          info() << "Loop invariant candidate " << c.describe() << "\n";
+          info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
         if (!extra.empty()) {
           // A fresh walk checks the added claims before assuming any of them.
           for (size_t j = 0; j < stepHeaders.size(); ++j) {

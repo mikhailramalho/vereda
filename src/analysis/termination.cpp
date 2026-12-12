@@ -24,6 +24,7 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Scalar/IndVarSimplify.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LoopPeel.h>
@@ -44,7 +45,7 @@ struct Prover {
   Termination result{};
   bool countLoops = true;
   MDNode *verifierOrigin = nullptr;
-  function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &)> proveLoop = {};
+  function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &, bool)> proveLoop = {};
 
   void visit(Function &entry);
   static void boundInclusive(Loop &l, const DominatorTree &dt);
@@ -305,9 +306,9 @@ static bool promoteProofCells(Function &f) {
   SmallVector<AllocaInst *, 8> cells;
   SmallVector<CallInst *, 8> markers;
   SmallVector<StoreInst *, 8> overwritten;
-  for (Instruction &inst : f.getEntryBlock()) {
+  for (Instruction &inst : instructions(f)) {
     auto *a = dyn_cast<AllocaInst>(&inst);
-    if (!a || !a->isStaticAlloca())
+    if (!a || !isa<ConstantInt>(a->getArraySize()))
       continue;
     SmallVector<LoadInst *, 8> loads;
     SmallVector<StoreInst *, 8> stores;
@@ -375,6 +376,19 @@ static bool promoteProofCells(Function &f) {
   llvm::erase_if(cells, [](AllocaInst *a) { return !isAllocaPromotable(a); });
   if (cells.empty())
     return false;
+  // A body allocation denotes a new object on each execution. Its address
+  // never escapes, and an initializer dominates every read, so an entry
+  // register slot can represent its value without retaining an earlier
+  // activation's contents. Keep the allocation itself on the walked IR.
+  for (AllocaInst *&cell : cells)
+    if (!cell->isStaticAlloca()) {
+      IRBuilder<> builder(&*f.getEntryBlock().getFirstInsertionPt());
+      auto *slot = builder.CreateAlloca(cell->getAllocatedType(), cell->getArraySize(),
+                                        "termination.private");
+      cell->replaceAllUsesWith(slot);
+      cell->eraseFromParent();
+      cell = slot;
+    }
   PromoteMemToReg(cells, dt);
   return true;
 }
@@ -1013,6 +1027,12 @@ void Prover::boundInclusive(Loop &l, const DominatorTree &dt) {
   }
 }
 
+// Whether l terminates without a ranking: SCEV counts it or it walks an object.
+static bool boundedAlone(Loop &l, Loops &loops, const DominatorTree &dt) {
+  return !isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(&l)) ||
+         walksObject(l, loops.scev(), dt);
+}
+
 void Prover::visit(Function &entry) {
   SmallVector<std::pair<Function *, bool>, 16> work{{&entry, false}};
   while (!work.empty()) {
@@ -1038,10 +1058,10 @@ void Prover::visit(Function &entry) {
       Loops loops(*f, dt, li, tlii, {}, false);
       for (Loop *l : li.getLoopsInPreorder())
         boundInclusive(*l, dt);
+      bool freshProof = true;
       for (Loop *l : li.getLoopsInPreorder())
-        if (isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(l)) &&
-            !walksObject(*l, loops.scev(), dt) &&
-            !(proveLoop && proveLoop(*l, dt, li, loops)))
+        if (!boundedAlone(*l, loops, dt) &&
+            !(proveLoop && proveLoop(*l, dt, li, loops, std::exchange(freshProof, false))))
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
     }
@@ -1054,7 +1074,7 @@ void Prover::visit(Function &entry) {
   }
 }
 
-Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &)> proveLoop) {
+Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &, bool)> proveLoop) {
   Module &m = *entry.getParent();
   Prover p{TargetLibraryInfoImpl(m.getTargetTriple()), addressTaken(m)};
   // ir keeps them all, used or not.
@@ -1273,6 +1293,105 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
     Prover::note(raw.result.unbounded, raw.result.unseen);
     if (raw.result.unbounded.empty())
       return raw.result;
+  }
+  // A private memory counter is now an SSA value denoting exactly the
+  // cell's reads. Prove the innermost loops before simplifying their exit
+  // values: induction simplification can then expose their complete effects
+  // (for example a drained counter is zero) to the existing outer ranking.
+  // No truncated transition of an outer loop is ever accepted.
+  if (promoted && proveLoop && all_of(reached, [&](Function *f) {
+        return LoopInfo(DominatorTree(*f)).empty() || totalIntegerSSA(*f, origin);
+      })) {
+    auto nestedCopy = CloneModule(*copy);
+    SmallVector<Function *, 16> rankedFunctions;
+    for (Function *f : reached)
+      rankedFunctions.push_back(nestedCopy->getFunction(f->getName()));
+    bool nested = false, ranked = true;
+    for (Function *f : rankedFunctions) {
+      DominatorTree dt(*f);
+      LoopInfo li(dt);
+      TargetLibraryInfoImpl tli(copy->getTargetTriple());
+      Loops loops(*f, dt, li, tli, {}, false);
+      bool freshProof = true;
+      for (Loop *loop : li.getLoopsInPreorder()) {
+        nested |= !loop->getSubLoops().empty();
+        ranked = !loop->isInnermost() || boundedAlone(*loop, loops, dt) ||
+                 proveLoop(*loop, dt, li, loops, std::exchange(freshProof, false));
+        if (!ranked)
+          break;
+      }
+      if (!ranked)
+        break;
+    }
+    if (nested && ranked) {
+      LoopAnalysisManager lam;
+      FunctionAnalysisManager fam;
+      CGSCCAnalysisManager cgam;
+      ModuleAnalysisManager mam;
+      PassBuilder pb;
+      pb.registerModuleAnalyses(mam);
+      pb.registerCGSCCAnalyses(cgam);
+      pb.registerFunctionAnalyses(fam);
+      pb.registerLoopAnalyses(lam);
+      pb.crossRegisterProxies(lam, fam, cgam, mam);
+      // Strip inferred poison promises between passes, as on every proof copy.
+      for (Function *f : rankedFunctions) {
+        if (!totalIntegerSSA(*f, origin))
+          continue;
+        FunctionPassManager induction;
+        induction.addPass(createFunctionToLoopPassAdaptor(IndVarSimplifyPass()));
+        induction.run(*f, fam);
+        weakenCopy(*f, origin);
+        FunctionPassManager simplify;
+        simplify.addPass(SimplifyCFGPass());
+        simplify.run(*f, fam);
+        weakenCopy(*f, origin);
+        FunctionPassManager combine;
+        combine.addPass(InstCombinePass());
+        combine.run(*f, fam);
+        weakenCopy(*f, origin);
+        // SCEV materializes clamped trip counts as min/max intrinsics.
+        // Express these total integer operations in the ranking subset.
+        SmallVector<CallInst *, 8> extrema;
+        for (Instruction &inst : instructions(*f))
+          if (auto *call = dyn_cast<CallInst>(&inst))
+            switch (call->getIntrinsicID()) {
+            case Intrinsic::smin: case Intrinsic::smax:
+            case Intrinsic::umin: case Intrinsic::umax:
+              extrema.push_back(call);
+              break;
+            default: break;
+            }
+        for (CallInst *call : extrema) {
+          auto id = call->getIntrinsicID();
+          bool signedValue = id == Intrinsic::smin || id == Intrinsic::smax;
+          bool minimum = id == Intrinsic::smin || id == Intrinsic::umin;
+          IRBuilder<> builder(call);
+          Value *a = call->getArgOperand(0), *b = call->getArgOperand(1);
+          Value *less = signedValue ? builder.CreateICmpSLT(a, b) : builder.CreateICmpULT(a, b);
+          call->replaceAllUsesWith(builder.CreateSelect(less, minimum ? a : b, minimum ? b : a));
+          call->eraseFromParent();
+        }
+      }
+      bool valid = all_of(rankedFunctions, [](Function *f) {
+        return !verifyFunction(*f) && all_of(instructions(*f), [](Instruction &inst) {
+          return all_of(inst.operands(), [](Value *value) {
+            return !isa<Constant>(value) || isGuaranteedNotToBeUndefOrPoison(value);
+          });
+        });
+      });
+      Prover raw{TargetLibraryInfoImpl(copy->getTargetTriple()), p.callbacks};
+      raw.result = p.result;
+      raw.verifierOrigin = origin;
+      raw.proveLoop = proveLoop;
+      if (valid)
+        raw.visit(*nestedCopy->getFunction(main->getName()));
+      else
+        raw.result.unbounded = "induction simplification introduced an undefined value";
+      Prover::note(raw.result.unbounded, raw.result.unseen);
+      if (raw.result.unbounded.empty())
+        return raw.result;
+    }
   }
   if (safeToPromote) {
     // Leave every existing proof route available if peeling or promotion

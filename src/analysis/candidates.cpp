@@ -341,7 +341,8 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
   // candidates with constant terms of the sum's width folded into the allowed
   // values (exact under wrapping, but not under a remainder) and the terms
   // sorted. The first form proposed stays.
-  auto normal = [](Candidate c) {
+  ModuleSlotTracker slots(entry.getParent(), false);
+  auto normal = [&](Candidate c) {
     unsigned w = c.allowed.empty() ? 1 : c.allowed.front().getBitWidth();
     if (!c.modulus &&
         all_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() == w; })) {
@@ -357,7 +358,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
         r = r.subtract(offset);
     }
     stable_sort(c.terms, [](const auto &l, const auto &r) { return l.first < r.first; });
-    return c.describe();
+    return c.describe(slots);
   };
   std::set<std::pair<const BasicBlock *, std::string>> unique;
   erase_if(out, [&](const Candidate &c) { return !unique.emplace(c.header, normal(c)).second; });

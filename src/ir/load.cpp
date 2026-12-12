@@ -4,6 +4,7 @@
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
 #include "util/assert.h"
+#include "util/unsupported.h"
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
@@ -1203,6 +1204,46 @@ static void recordSanitizers(Module &m) {
     md->addOperand(MDNode::get(m.getContext(), MDString::get(m.getContext(), name)));
 }
 
+// Clang omits the trap location for parameter VLA bounds. Recover the
+// checked expression before optimization removes its load and debug records.
+static void locateVlaBound(CallBase &call) {
+  if (call.getDebugLoc())
+    return;
+  if (BasicBlock *pred = call.getParent()->getSinglePredecessor())
+    if (auto *br = dyn_cast<CondBrInst>(pred->getTerminator()))
+      if (auto *cmp = dyn_cast<ICmpInst>(br->getCondition()))
+        if (cmp->getPredicate() == ICmpInst::ICMP_SGT &&
+            br->getSuccessor(1) == call.getParent() &&
+            br->getSuccessor(0) != call.getParent())
+          if (auto *zero = dyn_cast<ConstantInt>(cmp->getOperand(1)); zero && zero->isZero())
+            if (auto *bound = dyn_cast<Instruction>(cmp->getOperand(0)))
+              if (bound->getDebugLoc()) {
+                call.setDebugLoc(bound->getDebugLoc());
+                return;
+              }
+  // A parameter line is unambiguous only when all parameter declarations
+  // agree. DILocalVariable has no column; do not invent one.
+  const DILocalVariable *parameter = nullptr;
+  bool ambiguous = false;
+  for (Instruction &i : instructions(call.getFunction()))
+    for (DbgRecord &record : i.getDbgRecordRange())
+      if (auto *value = dyn_cast<DbgVariableRecord>(&record)) {
+        auto *var = value->getVariable();
+        if (var->isParameter() && var->getLine()) {
+          if (parameter && (parameter->getLine() != var->getLine() ||
+                            parameter->getFile() != var->getFile()))
+            ambiguous = true;
+          parameter = var;
+        }
+      }
+  auto *sp = call.getFunction()->getSubprogram();
+  if (parameter && !ambiguous)
+    call.setDebugLoc(DILocation::get(call.getContext(), parameter->getLine(), 0,
+                                   parameter->getScope()));
+  else if (sp)
+    call.setDebugLoc(DILocation::get(call.getContext(), sp->getLine(), 0, sp));
+}
+
 // Names clang's division-overflow, shift and float-cast checks as ESBMC
 // does, by the operation each guards, which InstCombine may move or merge
 // later. Clang checks a signed shl's exponent and base in one branch; ESBMC
@@ -1219,6 +1260,8 @@ static void nameSanitizerChecks(Module &m) {
   for (CallBase *c : calls) {
     StringRef callee = calledFunction(*c)->getName();
     auto *code = callee == "llvm.ubsantrap" ? cast<ConstantInt>(c->getArgOperand(0)) : nullptr;
+    if (code && code->equalsInt(24)) // VLABoundNotPositive
+      locateVlaBound(*c);
     if (code && code->equalsInt(13) && guardsAbs(*c)) { // NegateOverflow
       nameCheck(*c, "arithmetic overflow on abs");
       continue;
@@ -4991,6 +5034,192 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   return Error::success();
 }
 
+// The err family prints as warn does, then performs normal exit. Expose that
+// exit before installing runtime shutdown, including calls through pointers.
+static void lowerErrorExits(Module &m, StringSet<> &unchanged) {
+  for (auto names : {std::pair{"err", "warn"}, {"errx", "warnx"},
+                     {"verr", "vwarn"}, {"verrx", "vwarnx"}}) {
+    Function *f = m.getFunction(names.first);
+    if (!f || !f->isDeclaration() || f->arg_empty() ||
+        !f->getArg(0)->getType()->isIntegerTy(32))
+      continue;
+    // libc's err implementation does not call an interposed warn body.
+    // Preserve the original err call when its diagnostic counterpart is
+    // program-defined, rather than changing behavior or rejecting it.
+    if (unchanged.contains(names.first))
+      continue;
+    if (Function *warn = m.getFunction(names.second); warn && !warn->isDeclaration()) {
+      // Pruning may remove the unused diagnostic before the second lowering.
+      unchanged.insert(names.first);
+      continue;
+    }
+    FunctionCallee terminate = m.getOrInsertFunction("exit", Type::getVoidTy(m.getContext()),
+                                                    Type::getInt32Ty(m.getContext()));
+    if (Function *adapter = m.getFunction("__vereda_global_exit"))
+      terminate = adapter;
+    SmallVector<CallInst *, 4> calls;
+    for (User *u : f->users())
+      if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == f)
+        calls.push_back(c);
+    for (CallInst *c : calls) {
+      IRBuilder<> b(c);
+      SmallVector<Value *, 4> args;
+      SmallVector<Type *, 3> params;
+      for (unsigned i = 1; i < c->arg_size(); ++i)
+        args.push_back(c->getArgOperand(i));
+      for (unsigned i = 1; i < f->arg_size(); ++i)
+        params.push_back(f->getArg(i)->getType());
+      b.CreateCall(m.getOrInsertFunction(names.second,
+          FunctionType::get(b.getVoidTy(), params, f->isVarArg())), args);
+      b.CreateCall(terminate, {c->getArgOperand(0)});
+      c->eraseFromParent();
+    }
+  }
+}
+
+// Materialise the runtime entry before any reachability or termination audit.
+// Keep the public signature so argv initialisation and --function still select
+// the same entry. Inline the source main so induction sees its loops directly.
+static CallInst *lowerGlobalInitializers(Module &m, StringRef entry) {
+  Function *main = m.getFunction("main");
+  if (entry != "main" || !main || main->isDeclaration())
+    return nullptr;
+  using Initializer = std::pair<uint64_t, Constant *>;
+  auto read = [&](StringRef name) {
+    SmallVector<Initializer, 8> list;
+    if (GlobalVariable *g = m.getGlobalVariable(name)) {
+      if (g->hasInitializer()) {
+        Constant *array = g->getInitializer();
+        for (unsigned i = 0; i < array->getType()->getArrayNumElements(); ++i) {
+          Constant *item = array->getAggregateElement(i);
+          auto *priority = dyn_cast<ConstantInt>(item->getAggregateElement(0u));
+          Constant *callee = item->getAggregateElement(1u);
+          if (!priority || !callee)
+            throw Unsupported("malformed global initializer list");
+          if (!callee->isNullValue())
+            list.emplace_back(priority->getZExtValue(), callee);
+        }
+      }
+      g->eraseFromParent();
+    }
+    llvm::stable_sort(list, [](const Initializer &a, const Initializer &b) {
+      return a.first < b.first;
+    });
+    return list;
+  };
+  auto ctors = read("llvm.global_ctors");
+  auto dtors = read("llvm.global_dtors");
+  if (ctors.empty() && dtors.empty())
+    return nullptr;
+  main->setName("__vereda_source_main");
+  SmallVector<Type *, 3> parameters(main->getFunctionType()->params());
+  bool ctorArguments = llvm::any_of(ctors, [](const Initializer &i) {
+    auto *f = dyn_cast<Function>(i.second->stripPointerCasts());
+    return f && !f->arg_empty();
+  });
+  if (ctorArguments)
+    while (parameters.size() < 3)
+      parameters.push_back(parameters.empty() ? static_cast<Type *>(Type::getInt32Ty(m.getContext()))
+                                             : PointerType::getUnqual(m.getContext()));
+  Function *root = Function::Create(FunctionType::get(main->getReturnType(), parameters,
+      main->isVarArg()), main->getLinkage(), "main", m);
+  DebugLoc start, returned;
+  if (DISubprogram *sp = main->getSubprogram()) {
+    root->setSubprogram(cast<DISubprogram>(MDNode::replaceWithDistinct(sp->clone())));
+    start = DILocation::get(m.getContext(), sp->getLine(), 0, root->getSubprogram());
+    for (BasicBlock &bb : *main)
+      if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()); ret && ret->getDebugLoc()) {
+        returned = DILocation::get(m.getContext(), ret->getDebugLoc().getLine(),
+            ret->getDebugLoc().getCol(), root->getSubprogram());
+        break;
+      }
+  }
+  if (!returned)
+    returned = start;
+  root->setCallingConv(main->getCallingConv());
+  IRBuilder<> b(BasicBlock::Create(m.getContext(), "entry", root));
+  auto *voidFn = FunctionType::get(b.getVoidTy(), false);
+  b.SetCurrentDebugLocation(start);
+  for (auto [priority, callee] : ctors) {
+    auto *f = dyn_cast<Function>(callee->stripPointerCasts());
+    if (!f || f->arg_size() > 3)
+      throw Unsupported("unsupported constructor signature");
+    SmallVector<Value *, 3> arguments;
+    for (unsigned i = 0; i < f->arg_size(); ++i) {
+      Value *a = root->getArg(i);
+      Type *ty = f->getArg(i)->getType();
+      if (a->getType() != ty) {
+        if (a->getType()->isIntegerTy() && ty->isIntegerTy())
+          a = b.CreateIntCast(a, ty, true);
+        else if (a->getType()->isPointerTy() && ty->isPointerTy())
+          a = b.CreatePointerCast(a, ty);
+        else
+          throw Unsupported("unsupported constructor argument");
+      }
+      arguments.push_back(a);
+    }
+    b.CreateCall(f->getFunctionType(), callee, arguments);
+  }
+  SmallVector<Value *, 3> args;
+  for (unsigned i = 0; i < main->arg_size(); ++i)
+    args.push_back(root->getArg(i));
+  CallInst *call = b.CreateCall(main, args);
+  call->setCallingConv(main->getCallingConv());
+  b.SetCurrentDebugLocation(returned);
+  if (root->getReturnType()->isVoidTy())
+    b.CreateRetVoid();
+  else
+    b.CreateRet(call);
+
+  // Insert after the atexit runner (added later), before actual termination.
+  // Keep the sites explicit until atexit insertion, then inline the adapter.
+  if (!dtors.empty()) {
+    Function *finish = Function::Create(voidFn, GlobalValue::InternalLinkage,
+                                        "__vereda_global_dtors", m);
+    auto *started = new GlobalVariable(m, b.getInt1Ty(), false,
+        GlobalValue::InternalLinkage, b.getFalse(), "__vereda_dtors_started");
+    BasicBlock *begin = BasicBlock::Create(m.getContext(), "entry", finish);
+    BasicBlock *run = BasicBlock::Create(m.getContext(), "run", finish);
+    BasicBlock *done = BasicBlock::Create(m.getContext(), "done", finish);
+    IRBuilder<> d(begin);
+    d.SetCurrentDebugLocation(returned);
+    d.CreateCondBr(d.CreateLoad(d.getInt1Ty(), started), done, run);
+    d.SetInsertPoint(run);
+    // The entire fini array is one runtime handler. A nested exit abandons
+    // its suspended invocation; it must not restart or resume the array.
+    d.CreateStore(d.getTrue(), started);
+    for (auto it = dtors.rbegin(); it != dtors.rend(); ++it)
+      d.CreateCall(voidFn, it->second);
+    d.CreateBr(done);
+    d.SetInsertPoint(done);
+    d.CreateRetVoid();
+    SmallVector<ReturnInst *, 4> returns;
+    for (BasicBlock &bb : *root)
+      if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+        returns.push_back(ret);
+    for (ReturnInst *ret : returns)
+      CallInst::Create(finish, "", ret->getIterator())->setDebugLoc(returned);
+
+    // Redirect every use, including function pointers. The only remaining
+    // call of the library exit is in this adapter, where the existing exit
+    // model and atexit insertion still see it.
+    if (Function *exit = m.getFunction("exit"); exit && exit->isDeclaration()) {
+      Function *adapter = Function::Create(exit->getFunctionType(),
+          GlobalValue::InternalLinkage, "__vereda_global_exit", m);
+      adapter->setCallingConv(exit->getCallingConv());
+      exit->replaceAllUsesWith(adapter);
+      IRBuilder<> e(BasicBlock::Create(m.getContext(), "entry", adapter));
+      e.CreateCall(finish);
+      SmallVector<Value *, 1> status;
+      for (Argument &a : adapter->args())
+        status.push_back(&a);
+      e.CreateCall(exit, status)->setCallingConv(exit->getCallingConv());
+      e.CreateUnreachable();
+    }
+  }
+  return call;
+}
+
 // When the program calls atexit, the models' __vereda_atexit_run, which
 // calls the handlers it registered, runs before each call of exit and each
 // return of the entry function (C17 7.22.4.4p3, 5.1.2.2.3). _Exit, abort and
@@ -5001,17 +5230,26 @@ static void runAtexitHandlers(Module &m, StringRef entry) {
     return;
   FunctionCallee run =
       m.getOrInsertFunction("__vereda_atexit_run", Type::getVoidTy(m.getContext()));
+  Function *dtors = m.getFunction("__vereda_global_dtors");
+  Function *exitAdapter = m.getFunction("__vereda_global_exit");
   SmallVector<Instruction *, 4> at;
   for (Function &g : m)
     for (Instruction &i : instructions(g)) {
       auto *c = dyn_cast<CallInst>(&i);
       Function *callee = c ? calledFunction(*c) : nullptr;
-      if ((callee && callee->isDeclaration() && callee->getName() == "exit") ||
-          (&g == f && isa<ReturnInst>(i)))
+      if ((dtors && callee == dtors) ||
+          (callee && callee->isDeclaration() && callee->getName() == "exit" &&
+           &g != exitAdapter) ||
+          (!dtors && &g == f && isa<ReturnInst>(i)))
         at.push_back(&i);
     }
-  for (Instruction *i : at)
+  for (Instruction *i : at) {
     CallInst::Create(run, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
+    // A destructor can register another exit handler. The runtime drains
+    // those registrations after the finalizer list has returned too.
+    if (auto *call = dyn_cast<CallInst>(i); call && calledFunction(*call) == dtors)
+      CallInst::Create(run, "", std::next(i->getIterator()));
+  }
 }
 
 // A call to a bodyless ioctl whose third argument is a pointer goes to the
@@ -5126,6 +5364,10 @@ static void pruneUnreachable(Module &m, StringRef entry) {
   };
 
   mark(root);
+  // Library exits are exposed after indirect-call lowering. Keep their
+  // runtime target even when no direct exit currently references it.
+  if (Function *exit = m.getFunction("__vereda_global_exit"))
+    mark(exit);
   for (StringRef special : {"llvm.used", "llvm.compiler.used"})
     if (GlobalVariable *g = m.getNamedGlobal(special))
       mark(g);
@@ -5443,6 +5685,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
 
+  StringSet<> unchangedErrorExits;
+  lowerErrorExits(*module, unchangedErrorExits);
+  CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
+
   if (endOverflows)
     endOverflowPaths(*module);
 
@@ -5470,6 +5716,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (derefCheck && compiledByClang(*module))
     checkIndexWraps(*module);
   stripUBAssumptions(*module, /*input=*/true);
+  if (runtimeMain) {
+    InlineFunctionInfo info;
+    InlineFunction(*runtimeMain, info);
+  }
   dropSanitizerChecks(*module, uncheckedSanitizers);
   recordSanitizers(*module);
   nameSanitizerChecks(*module);
@@ -5590,7 +5840,18 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   stripUBAssumptions(*module);
   dropUninitialisedRecords(*module);
+  lowerErrorExits(*module, unchangedErrorExits);
   runAtexitHandlers(*module, entry);
+  if (Function *dtors = module->getFunction("__vereda_global_dtors")) {
+    SmallVector<CallInst *, 4> calls;
+    for (User *u : dtors->users())
+      if (auto *call = dyn_cast<CallInst>(u))
+        calls.push_back(call);
+    for (CallInst *call : calls) {
+      InlineFunctionInfo info;
+      InlineFunction(*call, info);
+    }
+  }
   redirectIoctl(*module);
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck, entry))

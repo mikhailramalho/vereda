@@ -2,9 +2,10 @@
 // RUN: -m64 -DCALLBACK=0 --max-k-step 2
 // RUN: -m32 -DCALLBACK=1 --max-k-step 2
 // RUN: -m64 -DCALLBACK=1 --max-k-step 2
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // EXPECT-NOT: Explicit-state search exhausted
+// Startup and shutdown callbacks are now walked, so their errors are reachable.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_error(void);
 #if CALLBACK == 0
