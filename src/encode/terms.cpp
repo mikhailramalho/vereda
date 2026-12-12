@@ -1665,6 +1665,11 @@ bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
   const Node *cmp = unequal(inequality);
   if (!cmp)
     return false;
+  // This is an optional contradiction proof. Bound all guard and choice
+  // visits, including repeats and both operands, so growing a path cannot
+  // cause quadratic rescans. An unfinished proof leaves the conjunction for
+  // the solver. The budget leaves room for 128-arm membership checks.
+  unsigned remaining = 1024;
   // Either operand may be the choice. Never expand comparisons into a
   // cross product of their arms: collect excluded values by term identity.
   for (const Ref &value : {cmp->a, cmp->b}) {
@@ -1675,6 +1680,9 @@ bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
     llvm::SmallVector<Ref, 16> work{guard, inequality};
     llvm::DenseSet<const void *> seen;
     while (!work.empty()) {
+      if (!remaining)
+        return false;
+      --remaining;
       Ref at = work.pop_back_val();
       if (!seen.insert(at.id()).second)
         continue;
@@ -1693,6 +1701,9 @@ bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
     seen.clear();
     bool covered = true;
     while (!work.empty()) {
+      if (!remaining)
+        return false;
+      --remaining;
       Ref at = work.pop_back_val();
       if (excluded.contains(at.id()) || !seen.insert(at.id()).second)
         continue;

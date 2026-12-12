@@ -123,6 +123,48 @@ int main() {
   assert(t.isFalse(t.land(t.lnot(t.eq(outerChoice, subtree)),
                          t.lnot(t.eq(outerChoice, zLeaf)))));
 
+  // Leave enough budget for the finite membership folds this bounds.
+  std::vector<Term> members;
+  for (unsigned i = 0; i < 128; ++i)
+    members.push_back(t.symbol("member" + std::to_string(i), bits));
+  Term wideChoice = members.front();
+  for (unsigned i = 1; i < members.size(); ++i)
+    wideChoice = t.ite(g(4000 + i), members[i], wideChoice);
+  Term membershipGuard = t.boolean(true);
+  for (const Term &member : members)
+    membershipGuard = t.land(membershipGuard, t.lnot(t.eq(wideChoice, member)));
+  assert(t.isFalse(membershipGuard));
+
+  // Exhausting the guard budget must leave the exact conjunction for the
+  // solver, even when the exclusions encountered before exhaustion cover it.
+  Term longGuard = incomplete;
+  for (unsigned i = 0; i < 1100; ++i)
+    longGuard = t.land(longGuard, g(1000 + i));
+  Term boundedComplete = t.land(longGuard, missingZ);
+  assert(!t.isFalse(boundedComplete));
+  assert((*solver)->checkSatAssuming({t.solverTerm(boundedComplete)}) ==
+         camada::CheckResult::UNSAT);
+  Term boundedReverse = t.land(missingZ, longGuard);
+  assert(!t.isFalse(boundedReverse));
+  assert((*solver)->checkSatAssuming({t.solverTerm(boundedReverse)}) ==
+         camada::CheckResult::UNSAT);
+
+  // The choice DAG shares the same budget. An uncovered leaf beyond the
+  // limit must not be mistaken for a completed contradiction proof.
+  Term deepChoice = dag;
+  for (unsigned i = 0; i < 1100; ++i)
+    deepChoice = t.ite(g(2200 + i), x, deepChoice);
+  Term deepMissingY = t.lnot(t.eq(deepChoice, yLeaf));
+  Term deepMissingZ = t.lnot(t.eq(deepChoice, zLeaf));
+  Term deepIncomplete = t.land(deepMissingY, deepMissingZ);
+  assert(!t.isFalse(deepIncomplete));
+  assert((*solver)->checkSatAssuming({t.solverTerm(deepIncomplete)}) ==
+         camada::CheckResult::SAT);
+  Term deepComplete = t.land(deepIncomplete, t.lnot(t.eq(deepChoice, x)));
+  assert(!t.isFalse(deepComplete));
+  assert((*solver)->checkSatAssuming({t.solverTerm(deepComplete)}) ==
+         camada::CheckResult::UNSAT);
+
   // A path's Boolean facts settle the leaves of a Boolean decision, next to
   // the comparisons its bounds settle (#620): y is in [0, 3].
   Term b = g(50), y = t.symbol("y", bits);
