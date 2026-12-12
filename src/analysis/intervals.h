@@ -15,6 +15,7 @@ namespace vereda::analysis {
 // Function inputs join call sites and widen on growth. Recursive calls read
 // the callee's current summary, repeated until no summary changes;
 // unsupported calls forget effects.
-std::vector<Candidate> intervalCandidates(const llvm::Function &f);
+std::vector<Candidate> intervalCandidates(const llvm::Function &f,
+                                          CandidateCallOptions calls = {});
 
 } // namespace vereda::analysis

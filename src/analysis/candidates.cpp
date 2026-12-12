@@ -19,15 +19,10 @@ using namespace llvm;
 
 namespace vereda::analysis {
 
-std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
-  Function &f = *const_cast<Function *>(selected.getParent());
-  DominatorTree dt(f);
-  LoopInfo li(dt);
-  Loop *loop = li.getLoopFor(&selected);
-  if (!loop || loop->getHeader() != &selected)
-    return {};
+static std::vector<Candidate> comparisonRanges(Loop &loop, bool variableBoundsOnly) {
+  const BasicBlock &selected = *loop.getHeader();
   std::vector<Candidate> out;
-  for (BasicBlock *block : loop->blocks())
+  for (BasicBlock *block : loop.blocks())
     for (Instruction &inst : *block) {
       auto *cmp = dyn_cast<ICmpInst>(&inst);
       if (!cmp || !cmp->isSigned() || !cmp->getOperand(0)->getType()->isIntegerTy())
@@ -42,7 +37,8 @@ std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
         std::swap(value, base);
         predicate = ICmpInst::getSwappedPredicate(predicate);
       }
-      if (!atHeader(value) || !loop->isLoopInvariant(base))
+      if (!atHeader(value) || !loop.isLoopInvariant(base) ||
+          (variableBoundsOnly && isa<ConstantInt>(base)))
         continue;
       unsigned width = value->getType()->getIntegerBitWidth();
       APInt one(width, 1), right(width, 0);
@@ -67,6 +63,16 @@ std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
   for (Candidate &c : out)
     c.id = nextCandidateId();
   return out;
+}
+
+std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
+  Function &f = *const_cast<Function *>(selected.getParent());
+  DominatorTree dt(f);
+  LoopInfo li(dt);
+  Loop *loop = li.getLoopFor(&selected);
+  if (!loop || loop->getHeader() != &selected)
+    return {};
+  return comparisonRanges(*loop, false);
 }
 
 // Follow carried phis through nested exits. Resets on a nested loop's entry
@@ -404,9 +410,10 @@ static void quotientProductCandidates(Function &f, std::vector<Candidate> &out) 
 }
 
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
-                                           bool quotientProducts) {
+                                           bool quotientProducts,
+                                           CandidateCallOptions calls) {
   std::vector<Candidate> out =
-      additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry);
+      additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry, calls);
   // A counting loop's phi reaches the object's size on its last test, so the
   // size bound would be wrong there and cost a restart; the intervals bound
   // such a phi already. Only a phi they leave unbounded gets a size bound.
@@ -426,6 +433,15 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       for (auto &c : differenceCandidates(*f))
         out.push_back(std::move(c));
     } else {
+      // A property inside the nest may fail in the abstract step before it
+      // reaches an inner cut. Propose the enclosing counter comparisons at
+      // their own header, where entry and preservation can check them.
+      DominatorTree dt(*f);
+      LoopInfo loops(dt);
+      for (Loop *loop : loops.getLoopsInPreorder())
+        if (!loop->getSubLoops().empty())
+          for (auto &c : comparisonRanges(*loop, true))
+            out.push_back(std::move(c));
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
     }

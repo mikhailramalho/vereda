@@ -1727,7 +1727,9 @@ static int run(int argc, char **argv) {
   ModuleSlotTracker candidateSlots(fn->getParent(), false);
   vereda::walker::Candidates candidates;
   if (kInduction)
-    candidates.list = vereda::analysis::reachableCandidates(*fn, false, property == Property::NoOverflow);
+    candidates.list = vereda::analysis::reachableCandidates(
+        *fn, false, property == Property::NoOverflow,
+        {property == Property::UnreachCall, multiProperty});
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);

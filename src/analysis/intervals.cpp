@@ -1,5 +1,6 @@
 #include "analysis/intervals.h"
 #include "ir/callee.h"
+#include "util/assert.h"
 #include "util/persistent_array.h"
 #include <climits>
 #include <llvm/ADT/DenseMap.h>
@@ -110,7 +111,7 @@ struct FunctionState {
 
 class Program {
 public:
-  explicit Program(const Module &module) {
+  explicit Program(const Module &module, CandidateCallOptions calls = {}) : calls(calls) {
     // Only whole scalar cells whose addresses never escape are tracked.
     // Unsupported uses leave a cell permanently unknown.
     for (const GlobalVariable &g : module.globals()) {
@@ -148,6 +149,20 @@ public:
     });
   }
 
+  // A stopped path contributes no globals to a return or backedge. Follow
+  // ordinary defined callees even when noreturn, for candidates in their loops.
+  bool stopsAt(const CallBase &call, const Function &callee) const {
+    if (!isa<CallInst>(call)) // An invoke can still unwind.
+      return false;
+    StringRef name = callee.getName();
+    if (calls.unreachCall && name == "reach_error")
+      return true;
+    if (!callee.isDeclaration())
+      return false;
+    return call.doesNotReturn() || name == "abort" || name == "exit" || name == "_Exit" ||
+           (!calls.multiProperty && (name == "__VERIFIER_error" || isAssertFail(name, call.arg_size())));
+  }
+
   std::optional<uint32_t> indexOf(const Value *v) const {
     auto *g = dyn_cast<GlobalVariable>(v);
     if (!g)
@@ -165,6 +180,7 @@ public:
 
   const FunctionState &analyse(const Function &f, Env seed);
 
+  CandidateCallOptions calls;
   SmallPtrSet<const Function *, 16> active;
   bool recursive = false;
   bool changed = false;
@@ -544,6 +560,10 @@ private:
           // iteration narrowed the same call instruction on a branch.
           e.locals.erase(&i);
           const Function *callee = ir::calledFunction(*call);
+          if (callee && program.stopsAt(*call, *callee)) {
+            reached = false;
+            break;
+          }
           if (callee && !callee->isDeclaration()) {
             Env seed;
             seed.globals = e.globals;
@@ -710,10 +730,10 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
 
 } // namespace
 
-std::vector<Candidate> intervalCandidates(const Function &f) {
+std::vector<Candidate> intervalCandidates(const Function &f, CandidateCallOptions calls) {
   if (f.isDeclaration())
     return {};
-  Program program(*f.getParent());
+  Program program(*f.getParent(), calls);
   Env seed;
   seed.globals = program.fullGlobals;
   for (uint32_t i = 0; i < program.globals.size(); ++i)

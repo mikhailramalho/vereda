@@ -227,9 +227,10 @@ struct ExitCounter {
   PHINode *phi;
   APInt start;
   APInt step;
+  bool signedGuard;
 };
 
-// Find an unsigned affine counter in the header's exit test. Its bounds,
+// Find an affine counter in the header's exit test. Its bounds,
 // and every relation proposed from it below, still need induction checks.
 static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
   auto *branch = dyn_cast<CondBrInst>(loop.getHeader()->getTerminator());
@@ -249,9 +250,10 @@ static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
   }
   if (!loop.contains(branch->getSuccessor(0)))
     predicate = ICmpInst::getInversePredicate(predicate);
+  bool unsignedGuard = predicate == ICmpInst::ICMP_ULT || predicate == ICmpInst::ICMP_ULE;
+  bool signedGuard = predicate == ICmpInst::ICMP_SLT || predicate == ICmpInst::ICMP_SLE;
   if (!phi || phi->getParent() != loop.getHeader() || !phi->getType()->isIntegerTy() ||
-      !loop.isLoopInvariant(limit) ||
-      (predicate != ICmpInst::ICMP_ULT && predicate != ICmpInst::ICMP_ULE))
+      !loop.isLoopInvariant(limit) || !(unsignedGuard || (signedGuard && !loop.getSubLoops().empty())))
     return std::nullopt;
   auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(phi));
   if (!rec || rec->getLoop() != &loop || !rec->isAffine())
@@ -261,7 +263,7 @@ static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
   if (!start || !step || start->getAPInt().isNegative() ||
       !step->getAPInt().isStrictlyPositive())
     return std::nullopt;
-  return ExitCounter{phi, start->getAPInt(), step->getAPInt()};
+  return ExitCounter{phi, start->getAPInt(), step->getAPInt(), signedGuard};
 }
 
 std::optional<APInt> constantStep(PHINode &phi, Loop &loop) {
@@ -351,7 +353,20 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
       continue;
     bool hasModulus = proposeRemainders(out, loop, &phi, start, deltas);
     auto *initial = dyn_cast<ConstantInt>(start);
-    if (hasModulus && counter && &phi != counter->phi && w > 1 &&
+    if (counter && counter->signedGuard && counter->phi != &phi &&
+        counter->phi->getType() == phi.getType() && counter->step.isOne() &&
+        llvm::is_contained(deltas, APInt(w, 0)) && llvm::is_contained(deltas, APInt(w, 1)) &&
+        llvm::all_of(deltas, [](const APInt &d) { return d.isZero() || d.isOne(); })) {
+      // The conditional counter advances at most once per outer iteration.
+      // Both distances are modular: entry and preservation must rule out
+      // wraparound before the inner loop may rely on the outer start.
+      APInt one(w, 1);
+      ConstantRange nonnegative(APInt(w, 0), APInt::getSignedMinValue(w));
+      out.push_back({loop.getHeader(), {{&phi, one}, {start, -one}}, {nonnegative}});
+      out.push_back({loop.getHeader(), {{counter->phi, one}, {&phi, -one}, {start, one}},
+                     {nonnegative.add(counter->start)}});
+    }
+    if (hasModulus && counter && !counter->signedGuard && &phi != counter->phi && w > 1 &&
         counter->step.getBitWidth() == w && initial &&
         initial->getValue() == counter->start &&
         llvm::any_of(deltas, [](const APInt &d) { return d.isZero(); }) &&
