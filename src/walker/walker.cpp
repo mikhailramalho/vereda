@@ -3193,8 +3193,9 @@ private:
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
-    if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start)) {
+    if (!pragma && opts.summarise && !(opts.induction && inductionInnerLoops.contains(l)) &&
+        ((!opts.uninitCheck && summarise(frame, fi, l, start)) ||
+         (!start && summariseSearch(frame, fi, l)))) {
       uncheckedCandidates(l);
       return;
     }
@@ -3585,6 +3586,216 @@ private:
     enc.facts = facts;
     arrive(frame, header, sum.exit, guard, st);
     ++summaryCount;
+    summarised.insert(l);
+    return true;
+  }
+
+  // A transition over formal header values, live-ins and read results.
+  // Never cache a memory state, path fact or guard from a particular call.
+  struct Search {
+    struct Event {
+      Instruction *source;
+      Term operand; // load address, check input or exit condition
+      Term result;
+      BasicBlock *exit = nullptr;
+      SmallVector<Term, 2> values;
+    };
+    SmallVector<std::pair<Value *, Term>, 4> inputs;
+    SmallVector<Term, 2> phis, next;
+    SmallVector<Event, 4> events;
+  };
+  DenseMap<const Loop *, Search> searches;
+  unsigned searchSymbols = 0;
+
+  Search searchTransition(analysis::Loops &loops, Loop *l) {
+    auto chain = loops.search(l);
+    if (chain.empty())
+      return {};
+    Search step;
+    auto mark = enc.markBindings();
+    auto outside = enc.facts;
+    enc.facts = {};
+    llvm::scope_exit restore([&] {
+      enc.restoreBindings(mark);
+      enc.facts = outside;
+    });
+    auto formal = [&](Value *v) {
+      Term x = t.symbol("search_arg#" + std::to_string(searchSymbols++), enc.sort(v->getType()));
+      enc.bind(v, x);
+      return x;
+    };
+    SmallPtrSet<Value *, 8> inputs;
+    auto input = [&](Value *v) {
+      if (!isa<BasicBlock, ConstantInt, ConstantPointerNull>(v) &&
+          l->isLoopInvariant(v) && inputs.insert(v).second)
+        step.inputs.emplace_back(v, formal(v));
+    };
+    for (BasicBlock *bb : chain) {
+      for (Instruction &i : *bb) {
+        if (isa<PHINode>(i)) {
+          step.phis.push_back(formal(&i));
+          continue;
+        }
+        if (auto *call = dyn_cast<CallInst>(&i)) {
+          Value *arg = call->getArgOperand(0);
+          input(arg);
+          Term check = arg->getType()->isPointerTy() ? enc.value(arg) : enc.isTrue(arg);
+          step.events.push_back({call, check, {}, nullptr, {}});
+          continue;
+        }
+        for (Value *op : i.operands())
+          input(op);
+        if (auto *load = dyn_cast<LoadInst>(&i)) {
+          Term address = enc.value(load->getPointerOperand());
+          step.events.push_back({load, address, formal(load), nullptr, {}});
+        } else if (auto *br = dyn_cast<CondBrInst>(&i)) {
+          bool invert = l->contains(br->getSuccessor(0));
+          BasicBlock *exit = br->getSuccessor(invert);
+          Term c = enc.value(br->getCondition());
+          Search::Event edge{br, invert ? t.lnot(c) : c, {}, exit, {}};
+          for (PHINode &phi : exit->phis()) {
+            Value *v = phi.getIncomingValueForBlock(bb);
+            if (!v->getType()->isIntOrPtrTy() || isa<ConstantExpr, UndefValue>(v))
+              return {};
+            input(v);
+            edge.values.push_back(enc.value(v));
+          }
+          step.events.push_back(std::move(edge));
+        } else if (!i.isTerminator()) {
+          enc.encode(i);
+        }
+      }
+    }
+    for (PHINode &phi : l->getHeader()->phis()) {
+      Value *v = phi.getIncomingValueForBlock(l->getLoopLatch());
+      input(v);
+      step.next.push_back(enc.value(v));
+    }
+    return step;
+  }
+
+  // Instantiate successive prefixes over materialised bytes. Progress is
+  // finite: every continuing iteration must visit a new cell. Exhaustion
+  // never implies an exit. Only a false continuation completes a summary.
+  bool summariseSearch(Frame &frame, FunctionInfo &fi, Loop *l) {
+    auto *header = l->getHeader();
+    auto in = frame.arrivals.find(header);
+    if (summary || iterating || iterated || threads || opts.induction || opts.multiProperty ||
+        opts.property == Property::Termination || trackExitRoots ||
+        in == frame.arrivals.end() || in->second.size() != 1)
+      return false;
+    auto [it, inserted] = searches.try_emplace(l);
+    if (inserted && l->isLCSSAForm(fi.dt))
+      it->second = searchTransition(loopsFor(fi, *header->getParent()), l);
+    const Search &step = it->second;
+    if (step.events.empty())
+      return false;
+    const Arrival &entry = in->second.front();
+    auto outside = enc.facts;
+    Term context = mem.getContext();
+    llvm::scope_exit restore([&] {
+      enc.facts = outside;
+      mem.setContext(context);
+    });
+    enc.facts = entry.facts;
+    memory::State st = entry.mem;
+    Term guard = entry.guard;
+    auto phis = entry.phiValues;
+    SmallVector<std::pair<Term, Term>, 8> args;
+    for (auto &[v, x] : step.inputs)
+      args.emplace_back(x, enc.value(v));
+    size_t invariant = args.size();
+    auto apply = [&](Term v) {
+      for (auto &[x, actual] : args)
+        v = t.substitute(v, x, actual);
+      return enc.assuming(v);
+    };
+    struct Read {
+      LoadInst *load;
+      Term guard, pointer;
+    };
+    SmallVector<Read, 8> reads;
+    SmallVector<std::pair<BasicBlock *, Arrival>, 4> exits;
+    DenseSet<std::pair<uint64_t, uint64_t>> visited;
+    while (!t.isFalse(guard)) {
+      size_t before = visited.size();
+      args.resize(invariant);
+      for (auto [x, actual] : zip(step.phis, phis))
+        args.emplace_back(x, actual);
+      for (auto &event : step.events) {
+        Term v = apply(event.operand);
+        if (event.exit) {
+          Term leave = t.land(guard, v);
+          if (!t.isFalse(leave)) {
+            Arrival out{leave, {}, entry.mem, entry.facts};
+            for (Term value : event.values)
+              out.phiValues.push_back(apply(value));
+            exits.emplace_back(event.exit, std::move(out));
+          }
+          guard = t.land(guard, t.lnot(v));
+          if (t.isFalse(guard))
+            break;
+          continue;
+        }
+        mem.setContext(guard);
+        if (auto *call = dyn_cast<CallInst>(event.source)) {
+          if (call->getCalledFunction()->getName() == "__vereda_check_memory_extent") {
+            if (!t.isTrue(v))
+              return false;
+            continue;
+          }
+          // Discharge all three __vereda_check_deref predicates, even
+          // when the helper would omit null or test a zero length.
+          if (!t.isFalse(enc.assuming(mem.equal(v, mem.null()))) ||
+              !t.isFalse(enc.assuming(mem.freed(st, v))) ||
+              !t.isFalse(enc.assuming(mem.garbage(v))))
+            return false;
+          continue;
+        }
+        // Count concrete locations only. Keep the original joined pointer
+        // for both the read and its checks, including the choice of object.
+        if (auto *offset = t.constant(mem.offset(v))) {
+          SmallVector<Term, 4> work{mem.object(v)};
+          DenseSet<const void *> seen;
+          while (!work.empty()) {
+            Term obj = work.pop_back_val(), c, a, b;
+            if (!seen.insert(obj.id()).second)
+              continue;
+            if (auto *id = t.constant(obj)) {
+              auto key = std::make_pair(id->getZExtValue(), offset->getZExtValue());
+              if (entry.mem.known.find(key))
+                visited.insert(key);
+            } else if (t.projectedChoice(obj, c, a, b)) {
+              work.push_back(a);
+              work.push_back(b);
+            }
+          }
+        }
+        Type *ty = event.source->getType();
+        if (opts.uninitCheck && counts(false) &&
+            !t.isTrue(mem.isInitialised(st, v, mem.layout().getTypeStoreSize(ty))))
+          return false;
+        reads.push_back({cast<LoadInst>(event.source), guard, v});
+        args.emplace_back(event.result, enc.fromBits(mem.load(st, v, ty), ty));
+      }
+      if (t.isFalse(guard))
+        break;
+      if (visited.size() == before)
+        return false;
+      for (auto [value, next] : zip(phis, step.next))
+        value = apply(next);
+    }
+    // Commit only after proving completeness. No failed attempt leaves
+    // checks or arrivals behind. Every read includes its short-circuit guard.
+    trace.add(Step::ScalarSummary, entry.guard,
+              ir::location(l->getStartLoc(), header->getParent()->getName()), "");
+    for (auto &r : reads) {
+      mem.setContext(r.guard);
+      accessChecks(*r.load, r.guard, r.pointer, r.load->getType(), st);
+    }
+    frame.arrivals.erase(header);
+    for (auto &[bb, out] : exits)
+      frame.arrivals[bb].push_back(std::move(out));
     summarised.insert(l);
     return true;
   }

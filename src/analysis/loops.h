@@ -55,6 +55,8 @@ public:
   llvm::ScalarEvolution &scev() { return se; }
   // l's summary, or null when l may not have the shape above.
   const Summary *summary(const llvm::Loop *l);
+  // Ordered blocks of a read-only search, or empty if unsupported.
+  llvm::SmallVector<llvm::BasicBlock *, 4> search(const llvm::Loop *l);
   // SCEV with l's recovered header recurrences substituted.
   const llvm::SCEV *evolution(llvm::Value *v, const llvm::Loop *l);
 

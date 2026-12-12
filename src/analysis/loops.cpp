@@ -16,6 +16,76 @@ Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryIn
              Counted counted, bool threads)
     : tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
 
+// A sequence of tests with one path to the latch. Each conditional
+// branch can leave by a different edge. Only the header merges values.
+// Keep the vocabulary to total operations rebuilt by Terms::substitute.
+SmallVector<BasicBlock *, 4> Loops::search(const Loop *l) {
+  if (threads || !l->isInnermost() || !l->getLoopLatch() || !l->getLoopPreheader())
+    return {};
+  SmallVector<BasicBlock *, 4> chain;
+  bool read = false, exits = false;
+  BasicBlock *bb = l->getHeader();
+  do {
+    chain.push_back(bb);
+    for (Instruction &i : *bb) {
+      if (isa<UncondBrInst>(i))
+        continue;
+      for (Value *v : i.operands())
+        if (isa<UndefValue, ConstantExpr>(v) ||
+            (!v->getType()->isIntOrPtrTy() && !isa<BasicBlock>(v)))
+          return {};
+      if (isa<CondBrInst>(i))
+        continue;
+      if (auto *call = dyn_cast<CallInst>(&i)) {
+        auto *callee = call->getCalledFunction();
+        if (!callee || !callee->isDeclaration() || !call->getType()->isVoidTy() ||
+            call->hasOperandBundles())
+          return {};
+        if (callee->getName() == "__vereda_check_deref" && call->arg_size() == 4 &&
+            call->getArgOperand(0)->getType()->isPointerTy() &&
+            isa<ConstantInt>(call->getArgOperand(1)) && isa<ConstantInt>(call->getArgOperand(3)))
+          continue;
+        if (callee->getName() == "__vereda_check_memory_extent" && call->arg_size() == 2 &&
+            call->getArgOperand(0)->getType()->isIntegerTy())
+          if (auto *kind = dyn_cast<ConstantInt>(call->getArgOperand(1));
+              kind && kind->getValue().ule(2))
+            continue;
+        return {};
+      }
+      if (isa<PHINode>(i)) {
+        if (bb != l->getHeader())
+          return {};
+      } else if (auto *load = dyn_cast<LoadInst>(&i)) {
+        if (!load->isSimple() || !load->getType()->isIntegerTy())
+          return {};
+        read = true;
+      } else if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
+        if (!cmp->getOperand(0)->getType()->isIntegerTy())
+          return {};
+      } else if (!isa<GetElementPtrInst, SExtInst, ZExtInst, TruncInst, SelectInst>(i) &&
+                 i.getOpcode() != Instruction::Add && i.getOpcode() != Instruction::Sub &&
+                 i.getOpcode() != Instruction::Mul && i.getOpcode() != Instruction::And &&
+                 i.getOpcode() != Instruction::Or && i.getOpcode() != Instruction::Xor) {
+        return {};
+      }
+    }
+    if (auto *br = dyn_cast<CondBrInst>(bb->getTerminator())) {
+      bool first = l->contains(br->getSuccessor(0));
+      if (first == l->contains(br->getSuccessor(1)))
+        return {};
+      exits = true;
+      bb = br->getSuccessor(first ? 0 : 1);
+    } else {
+      bb = bb->getSingleSuccessor();
+      if (!bb || !l->contains(bb))
+        return {};
+    }
+  } while (bb != l->getHeader());
+  if (!exits || !read || chain.size() != l->getNumBlocks())
+    return {};
+  return chain;
+}
+
 const Summary *Loops::summary(const Loop *l) {
   if (auto it = cache.find(l); it != cache.end())
     return it->second ? &*it->second : nullptr;
