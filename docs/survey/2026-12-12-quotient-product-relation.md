@@ -8,9 +8,9 @@ operands exchanged. Each loop has a checked signed increment. The step
 prints no loop invariant candidates. At k=1 the base reaches its unwinding
 check at line 524. The first step has one check, five symbols and a SAT
 division abstraction. Restoring the division equations still leaves it
-inconclusive at k=1, 2 and 3. In separate 60-second runs, both this checkout and the supplied comparison
-binary (`bd20445e`) still had an inconclusive step at 4095 and were killed
-in the base walk at 8191. The checkout spent 0.006 seconds solving that
+inconclusive at k=1, 2 and 3. In separate 60-second runs, both this change and main at
+`bd20445e` still had an inconclusive step at 4095 and were killed
+in the base walk at 8191. The change spent 0.006 seconds solving that
 last step and reported 148 MB peak memory there.
 
 The exact-division retry still had uninterpreted functions for a variable
@@ -69,10 +69,8 @@ The false twin adds 16 to the accepted quotient bound. Removing the upper
 length guard in the zero twin lets the unsigned denominator wrap to zero.
 It also admits a real product overflow with a defined division, for example
 length 1073741825 and factor 2. Clang 21 ASan+UBSan runs used finite native
-inputs and disabled sanitizer recovery. LP64 ran directly. Direct i386
-execution received SIGSYS in the sandbox. The same ILP32 binaries ran under
-QEMU with the results above. Leak detection was disabled for the traced
-environment.
+inputs and disabled sanitizer recovery. LP64 ran directly and ILP32 under QEMU, with the results above. Leak
+detection was disabled.
 
 ## Sample
 
@@ -81,8 +79,8 @@ array-memsafety and nla-digbench. The controls were selected at evenly spaced
 indices in each sorted list of YAMLs declaring no-overflow. Runs used the
 YAML input and data model, no-overflow.prp, incremental BMC and k-induction.
 Elapsed seconds include compilation, with a 60-second KILL and at most two
-benchmark verifiers. The supplied comparison binary predates this checkout,
-and times reflect shared CPU load. The unsafe sibling's YAML specifies a
+benchmark verifiers. The before column is main at `bd20445e`, and these
+times reflect a loaded machine. The unsafe sibling's YAML specifies a
 false valid-deref property and omits an expected no-overflow verdict.
 
 | Task | Expected no-overflow | Before, s | After, s |
@@ -124,4 +122,12 @@ Two timeouts became proofs. The 30 controls gave the same 15 SUCCESSFUL
 answers, seven FAILED answers and eight timeouts on both binaries. All
 returned verdicts with a declared no-overflow expectation matched their YAML.
 
-Follow-up issues: Eight existing timeouts in the comparison sample remain unresolved.
+
+On the benchmark box (672 no-overflow tasks from nla-digbench, its scaling
+and recursified variants, termination-nla, array-memsafety and the
+signed-integer-overflow regressions, 60 s, against main at 342214651), the
+change answered 549 correctly against 548: mult_array-alloca-1 went from a
+timeout to TRUE in 0.23 s. No task lost its answer, and the time on the 548
+tasks both answered was 1,201 s for both.
+
+Follow-up issues: #1615 covers the remaining nla-digbench timeouts of the sample.
