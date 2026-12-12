@@ -1031,6 +1031,8 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
   for (;;) {
     const APInt *ca = constant(a), *cb = constant(b);
     if (ca && cb && !cb->isZero()) return bv(ca->udiv(*cb));
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return udiv(x, y); }))
+      return r;
     if (cb && cb->isOne()) return a;
     // x * c / c is x when x * c does not wrap.
     if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
@@ -1091,6 +1093,8 @@ Ref Terms::urem(const Ref &a0, const Ref &b0) {
   for (;;) {
     const APInt *ca = constant(a), *cb = constant(b);
     if (ca && cb && !cb->isZero()) return bv(ca->urem(*cb));
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return urem(x, y); }))
+      return r;
     if (cb && cb->isOne()) return bv(0, a.width());
     if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
       if (const APInt *c = constant(n->b); c && *c == *cb)
@@ -1261,6 +1265,29 @@ Ref Terms::bvnot(const Ref &a) {
   return make({Op::BVNot, a});
 }
 
+Ref Terms::advancePointer(const Ref &p, const Ref &delta) {
+  unsigned w = delta.width();
+  auto advancePair = [&](const Ref &pair) {
+    return concat(extract(pair, pair.width() - 1, w),
+                  add(extract(pair, w - 1, 0), delta));
+  };
+  auto pair = [&](const Ref &arm) {
+    if (constant(arm))
+      return true;
+    const Node *n = node(arm);
+    return n && n->op == Op::Concat && n->a.width() == 32 && n->b.width() == w;
+  };
+  Ref c, x, y;
+  // Only immediate pairs: never recursively distribute over a choice tree.
+  // Bound each arm to 32 nodes and the repeated delta to 16. This admits
+  // ordinary GEP arithmetic but does not expand large offset expressions.
+  // Existing operand DAGs remain shared; at most two pair operations result.
+  if (choice(p, c, x, y) && pair(x) && pair(y) &&
+      within(x, 32) && within(y, 32) && within(delta, 16))
+    return ite(c, advancePair(x), advancePair(y));
+  return advancePair(p);
+}
+
 Ref Terms::concat(const Ref &hi, const Ref &lo) {
   const APInt *ch = constant(hi), *cl = constant(lo);
   if (ch && cl) return bv(ch->concat(*cl));
@@ -1271,8 +1298,8 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
   // merged global reads as ite(c, v, w), not as four byte-wise ites.
   // The result is remembered: a merged global's ite chain grows by one
   // level per join, and every load would otherwise walk all of it.
-  // Past 1000 levels the join stops, which only loses a fold and
-  // keeps the recursion off the end of the stack.
+  // At 64 levels or 64 visited joins the join stops, which only loses a
+  // fold and keeps the recursion off the end of the stack.
   if (nh && nl && nh->op == Op::Ite && nl->op == Op::Ite && nh->a == nl->a &&
       joinDepth < 64 && (joinDepth == 0 || joinBudget > 0)) {
     Key k{Op::Concat, hi.id(), lo.id(), nullptr, 0, 0};
@@ -1402,6 +1429,20 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
         const Node *b = node(n->b), *c = node(n->c);
         if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
           break;
+        // A projected pointer choice must expose its symbolic offsets too,
+        // so range queries and finite-domain loads still see those offsets.
+        // As in advancePointer, only immediate small object/offset pairs.
+        if (a.width() == 64 || a.width() == 96) {
+          unsigned w = a.width() - 32;
+          auto pair = [&](const Ref &arm, const Node *shape) {
+            return constant(arm) || (shape && shape->op == Op::Concat &&
+                                    shape->a.width() == 32 && shape->b.width() == w);
+          };
+          if (pair(n->b, b) && pair(n->c, c) && within(n->b, 32) && within(n->c, 32)) {
+            Ref guard = n->a, yes = n->b, no = n->c;
+            return ite(guard, extract(yes, hi, lo), extract(no, hi, lo));
+          }
+        }
         if (Ref x = extractConst(n->b, hi, lo))
           if (Ref y = extractConst(n->c, hi, lo))
             return ite(n->a, x, y);
