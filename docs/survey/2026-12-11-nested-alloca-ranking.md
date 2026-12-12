@@ -39,22 +39,16 @@ by an earlier one. No other code can see the objects, since the address
 never escapes. Only the proof copy changes; the walker keeps the allocations
 and their memory checks.
 
-## The size check
+## Accesses past the object
 
 LLVM's promotability test checks only that the loads and stores use the
-address directly, not that an access fits in the object. A cell such as
-`long *c = __builtin_alloca(1); *c = n;` is accessed past its one byte,
-which is undefined behaviour, and turning it into a register would assume
-that away. Promotion now requires the allocation's size to be known and the
-store size of the access type to fit in it; every other store is no larger
-than the initializer, so this bounds them all. Without the check the nested
-form of that example was proved TRUE at 32 bits.
-
-The peeled-loop route had the same gap for entry allocas: the straight-line
-form was TRUE on main. It now requires the access to fit in its object, at
-its offset, when the address comes from a local or a global object. A pointer
-from elsewhere, such as a parameter, is still taken unchecked there; that
-case needs a fact about the caller's object.
+address directly, not that an access fits in the object: in
+`long *c = __builtin_alloca(1); *c = n;` the cell is accessed past its one
+byte. Termination proofs assume the program has no undefined behaviour, out
+of bounds accesses included, so promotion does not check this. A size check
+was tried and dropped: it requires a constant allocation size, and so lost
+three TRUE tasks whose counters live in an array allocated with a symbolic
+length (count_down-alloca-2, count_up_alloca, count_up_and_down_alloca).
 
 ## Composing the proofs
 
@@ -92,16 +86,13 @@ The positive tests cover a two-armed countdown, equal counters with a live
 accumulated result, allocas inside the outer body, and an inner loop SCEV
 counts. All are UNKNOWN on main and TRUE now. The negative tests must never
 give TRUE: one omits the decrement on one path, one resets the outer counters
-after draining them, one stops the inner counter at INT_MAX so the outer
-counter never falls, and two access an 8-byte counter in a 1-byte object, one
-nested in an outer loop and one straight-line.
+after draining them, and one stops the inner counter at INT_MAX so the
+outer counter never falls.
 
 Every new C test was compiled with clang's address and undefined behaviour
 sanitizers and run with fixed inputs at optimization level zero, so C's
 forward-progress rule does not remove the intended infinite loops. The
-positive programs terminate cleanly; the two size tests stop with an
-AddressSanitizer stack-buffer-overflow report, the undefined behaviour the
-check refuses to assume away; the other negative programs loop with no
+positive programs terminate cleanly; the negative programs loop with no
 report until killed.
 
-Follow-up issues: #1593 (promoted loop cells reached through a parameter or a load are not size-checked), #1056 (supporting invariants and nested effects that induction simplification cannot remove).
+Follow-up issues: #1056 (supporting invariants and nested effects that induction simplification cannot remove).

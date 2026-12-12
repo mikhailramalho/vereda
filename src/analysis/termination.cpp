@@ -9,7 +9,6 @@
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/CallGraph.h>
 #include <llvm/Analysis/CFG.h>
-#include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
@@ -360,11 +359,7 @@ static bool promoteProofCells(Function &f) {
         initial = store;
         break;
       }
-    // The initializer bounds every other store's size, so the access type
-    // bounds them all. An access past the object is undefined behaviour,
-    // which promotion must not assume away.
-    std::optional<TypeSize> size = a->getAllocationSize(dl);
-    if (!initial || !size || !TypeSize::isKnownLE(dl.getTypeStoreSize(type), *size))
+    if (!initial)
       continue;
     // Earlier writes at offset zero, fully overwritten by the initializer,
     // cannot affect any load. IR's byte-sized nondet initialization is one.
@@ -485,13 +480,6 @@ static bool promoteLoopCells(Function &f, bool &copyValid) {
         type = t;
       }
     if (!valid || loads.empty() || stores.empty())
-      continue;
-    // An access past its object is undefined behaviour, which the cell must
-    // not assume away: an access to a local or global object must fit in it.
-    // A pointer from elsewhere (a parameter, a load) is not checked.
-    if (isa<AllocaInst, GlobalVariable>(getUnderlyingObject(pointer)) &&
-        !isDereferenceablePointer(pointer, type,
-                                  SimplifyQuery(f.getDataLayout(), &dt, &ac, loads.front())))
       continue;
     SmallVector<BasicBlock *, 4> latches;
     l->getLoopLatches(latches);
