@@ -52,9 +52,13 @@ struct Candidate {
   // Copies of the same claim between step lists preserve this identity.
   uint64_t id = nextCandidateId();
 
+  // Both operands are positive and their mathematical product fits a signed
+  // integer of their width. This is independent of the affine representation.
+  std::optional<std::pair<const llvm::Value *, const llvm::Value *>> positiveProduct = std::nullopt;
+
   bool operator==(const Candidate &other) const {
     return header == other.header && terms == other.terms && allowed == other.allowed &&
-           modulus == other.modulus && ifSignedLE == other.ifSignedLE;
+           positiveProduct == other.positiveProduct && modulus == other.modulus && ifSignedLE == other.ifSignedLE;
   }
 
   // "2*%i + -1*%j in [-5,-4)", ranges as half-open [lower,upper), wrapping
@@ -69,6 +73,14 @@ struct Candidate {
     slots.incorporateFunction(*header->getParent());
     std::string out;
     llvm::raw_string_ostream os(out);
+    if (positiveProduct) {
+      os << "positive signed product in range (";
+      positiveProduct->first->printAsOperand(os, false, slots);
+      os << ", ";
+      positiveProduct->second->printAsOperand(os, false, slots);
+      os << ")";
+      return out;
+    }
     if (ifSignedLE) {
       os << "if ";
       ifSignedLE->first->printAsOperand(os, false, slots);
@@ -107,7 +119,8 @@ bool refutedByValues(const Candidate &candidate, const CandidateValues &values);
 // additionalRecurrences returns global-cell relations, further equalities and
 // recurrences for a retry after the ordinary candidates leave a step inconclusive.
 std::vector<Candidate> reachableCandidates(llvm::Function &entry,
-                                           bool additionalRecurrences = false);
+                                           bool additionalRecurrences = false,
+                                           bool quotientProducts = false);
 
 // Comparison ranges at a selected inner header, including counters whose
 // conditional updates are not affine recurrences. Every proposal is checked.
