@@ -162,8 +162,9 @@ public:
   // Pointer slots of a returned value, including ABI-coerced aggregates.
   std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
                                      const llvm::DIType *debugType = nullptr);
-  // Set where the program compares pointers converted to integers, the
-  // only way it can see two objects share an address.
+  // Set where the program can see two objects share an address: it compares
+  // pointers converted to integers, or carries one beyond integer arithmetic
+  // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
   // Even with every conditional allocation present, the induction step
   // must fit in the reserved layout without reuse or fixed code addresses.
