@@ -1,14 +1,9 @@
 # Composed pointwise polynomials and byte-array sharing (#1674)
 
-At the start of this session the available main was `759f529f6`, without
-#1675. The written-prefix prerequisite was taken from `e3aacd58a` on
-`origin/feat/1439-written-prefixes` and applied over that checkout. The shared
-remote-tracking refs advanced during the run: `origin/main` now contains
-#1675 at `b4be2ea99`. All eight implementation-file deltas are identical to
-the prerequisite used here. The merged version also removes the summarized
-test runs with over-specific expectations; this change keeps their coverage
-and splits the prefix requirements into a separate test. The supplied
-comparison binary identifies `5d1c93fda`. This session fetched neither ref.
+The change builds on the written-prefix candidates of #1675. It keeps the
+summary-enabled runs of the sequential array test and moves the induction
+requirements into a separate test without summaries. The comparison binary
+is main at `5d1c93fda`, before #1675.
 
 ## Reproduction
 
@@ -100,7 +95,7 @@ base summaries disabled; the summary-enabled test only requires success.
 This split fixes an over-specific shared expectation found in the first label
 run. Native Clang address/undefined-behavior sanitizer runs agree with all
 seven C programs using nondeterministic values 2. Leak checking was disabled
-because it needs unavailable ptrace permissions; the requested sanitizers
+because it needs ptrace permissions; the address and undefined-behaviour sanitizers
 remain enabled.
 
 The polynomial unit checks modular coefficients, exact small-width equations,
@@ -113,7 +108,7 @@ with no failures and four skips each, in 214.12 and 188.78 seconds.
 
 The pointwise polynomial chain appears in indp1 through indp5 and their false
 twins. indp1 itself has a failing valid-memsafety property and no unreach-call
-entry, so it is excluded from the requested measurements; its allocation is
+entry, so it is excluded from the measurements; its allocation is
 smaller than the long-long accesses. indp2, indp3 and indp4 are the direct
 unreach-call identity targets. indp5 ends with an accumulating sum rather than
 a pointwise reader and still needs an accumulator/counter relation.
@@ -133,12 +128,12 @@ eb5dbd4c21732c7a6bea1d66a81ac32d29cc8c26. The sample includes every array-fpi
 YAML with an unreach-call entry (137 tasks), plus the seven earlier gains:
 144 total, all ILP32, with 75 expected true and 69 expected false. Each run
 uses its YAML input and property, LLVM 23.1.6, and incremental BMC with
-k-induction. The supplied main identifies commit 5d1c93fd; the change is built
-over 759f529f6 with the prerequisite described above.
+k-induction. Main is commit 5d1c93fd; the change is built over 759f529f6 with #1675's
+changes applied.
 
 Each invocation has a 60-second external KILL deadline including the front
-end. Two verifier slots are shared across controllers, all on CPUs 20–29.
-CTest is the explicitly allowed concurrency exception. Peak RSS is the largest
+end. Two verifier slots are shared across controllers, on ten cores; CTest
+sometimes ran at the same time. Peak RSS is the largest
 per-process ru_maxrss in an invocation; a child subreaper and wait4 retain
 statistics from killed verifier children. Compilation can dominate RSS for
 short answers. Times are local guides, including initial overlap with builds
@@ -208,4 +203,5 @@ follow-up work.
 | `array-fpi/s4lif` | 1717.9 | 2708.9 | 511 → 511 |
 | `array-fpi/s5lif` | 1706.8 | 2298.9 | 511 → 511 |
 
-Follow-up issues: #1439, preceding-index polynomial recurrences and scalar accumulator relations (including indp5); #1363, general exact-product step scheduling; later-bound retained-state peak memory on timed-out tasks.
+Follow-up issues: #1684 (preceding-index recurrences, scalar accumulators, indp5,
+retained-state peak memory), #1363 (exact-product step scheduling), #1439.

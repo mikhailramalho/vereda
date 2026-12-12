@@ -244,7 +244,70 @@ exit:
   assert(mixedUsed);
 }
 
+static void nestedCellRelations() {
+  // Both CFG nesting and nesting across several calls exclude the entire
+  // component. An independent flat loop still gets the original family.
+  for (bool throughCalls : {false, true}) {
+    std::string ir = R"(
+@x = global i32 0
+@y = global i32 0
+define void @main() {
+entry:
+  %choice = call i32 @__VERIFIER_nondet_uint()
+  %take = icmp ne i32 %choice, 0
+  br i1 %take, label %outer, label %flat
+outer:
+  BODY
+outer.back:
+  %n = call i32 @__VERIFIER_nondet_uint()
+  %more = icmp ne i32 %n, 0
+  br i1 %more, label %outer, label %flat
+flat:
+  store i32 2, ptr @x
+  store i32 2, ptr @y
+  br label %flat
+}
+)";
+    std::string body = throughCalls ? "call void @middle()\n br label %outer.back" : R"(
+  br label %inner
+inner:
+  store i32 2, ptr @x
+  store i32 2, ptr @y
+  %v = call i32 @__VERIFIER_nondet_uint()
+  %again = icmp ne i32 %v, 0
+  br i1 %again, label %inner, label %outer.back
+)";
+    ir.replace(ir.find("BODY"), 4, body);
+    if (throughCalls)
+      ir += R"(
+define void @middle() { call void @leaf() ret void }
+define void @leaf() {
+entry:
+  br label %inner
+inner:
+  store i32 2, ptr @x
+  store i32 2, ptr @y
+  %n = call i32 @__VERIFIER_nondet_uint()
+  %again = icmp ne i32 %n, 0
+  br i1 %again, label %inner, label %exit
+exit:
+  ret void
+}
+)";
+    auto module = parse(ir);
+    unsigned relations = 0;
+    for (const auto &c : reachableCandidates(*module->getFunction("main"), true))
+      if (c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
+          isa<GlobalVariable>(c.terms[1].first)) {
+        assert(c.header->getName() == "flat");
+        ++relations;
+      }
+    assert(relations == 4);
+  }
+}
+
 int main() {
+  nestedCellRelations();
   globalCellRelations();
   descriptionText();
   conditionalCounterBounds();

@@ -3,7 +3,9 @@
 # a baseline to compare pull requests against (benchexec.yml's compare
 # input). Only k-induction by default; with the incremental box ticked an
 # incremental run of the same commit starts too, and the two side by side
-# show what the inductive step answers and what it costs.
+# show what the inductive step answers and what it costs; with the parallel
+# box ticked a k-induction-parallel run (base case and step in two
+# processes) starts too.
 # Started by hand:
 # GitHub ran the schedule it had up to 17 hours late.
 # Each run compares itself with the last finished run on main of its
@@ -19,6 +21,10 @@ on:
         description: Also start an incremental BMC run (no k-induction) of the same commit, to see what the inductive step answers and costs
         type: boolean
         default: false
+      parallel:
+        description: Also start a k-induction run with --k-induction-parallel (base case and step in two processes) of the same commit
+        type: boolean
+        default: false
 
 permissions:
   actions: write
@@ -31,7 +37,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SETS: all
-          STRATEGIES: k-induction${{ inputs.incremental && ' incremental' || '' }}
+          STRATEGIES: k-induction${{ inputs.incremental && ' incremental' || '' }}${{ inputs.parallel && ' k-induction-parallel' || '' }}
         run: |
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
           all=$(gh run list -R "$GITHUB_REPOSITORY" --workflow benchexec.yml --branch main \
