@@ -2280,6 +2280,20 @@ private:
 
   // Whether the walk can evaluate c at l's header (analysis/candidates.h).
   static bool evaluable(const analysis::Candidate &c, Loop *l, FunctionInfo &fi) {
+    if (c.positiveProduct) {
+      auto [left, right] = *c.positiveProduct;
+      if (c.header != l->getHeader() || left->getType() != right->getType() ||
+          !left->getType()->isIntegerTy())
+        return false;
+      for (const Value *v : {left, right}) {
+        if (auto *i = dyn_cast<Instruction>(v)) {
+          if (i->getParent() == c.header || !fi.dt.dominates(i->getParent(), c.header))
+            return false;
+        } else if (!isa<Argument, ConstantInt>(v))
+          return false;
+      }
+      return true;
+    }
     unsigned w = c.allowed.empty() ? 0 : c.allowed[0].getBitWidth();
     auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
     if (!w || c.terms.empty() || c.header != l->getHeader())
@@ -2334,6 +2348,11 @@ private:
   Term holds(const analysis::Candidate &c, Arrival &a) {
     std::swap(enc.facts, a.facts);
     auto restore = make_scope_exit([&] { std::swap(enc.facts, a.facts); });
+    if (c.positiveProduct) {
+      auto [left, right] = *c.positiveProduct;
+      Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
+      return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
+    }
     SmallVector<std::pair<Term, APInt>, 4> terms;
     unsigned w = c.allowed[0].getBitWidth();
     APInt constantSum(w, 0);
