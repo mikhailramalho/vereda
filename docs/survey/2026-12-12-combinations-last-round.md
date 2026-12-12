@@ -18,7 +18,7 @@ All 25 specify ILP32 and false for unreach-call.
 
 Use clang 23 and `vereda.py -m32 --property-file ../properties/unreach-call.prp`
 from the combinations directory, with the YAML's C input. Compare these
-two controls on both supplied main (`d7e67cdc8`) and this tree (`79346ef2b`).
+two controls on main (`d7e67cdc8`).
 
 * `--max-k-step 1 --k-step 2` checks just the first incremental bound.
   This also sets the extra folding budget to zero. Check the ordinary
@@ -61,7 +61,7 @@ conclusive even when another loop is cut. A passing prefix cannot be.
 With the ordinary property defaults on main, N=5/01 cut main1 at 1 and
 3, then logged “Resuming main” at 7. Even a solo verifier run stopped at
 the 100-second external limit before reporting walk completion there.
-The worktree reproduced the reported phase as well as the depth. It
+A second run reproduced the reported phase as well as the depth. It
 cut main1 at 1 and 3, completed the walk at 7 with four checks and 31
 symbols, then was still in the Bitwuzla solve at the 75-second external
 limit. Neither run returned a verdict. A pending combined query alone
@@ -69,7 +69,7 @@ does not identify the expensive disjunct. The earlier study's control
 retaining both walks but suppressing only the Problem12 claim reached 11,
 whereas Problem12 alone stalled at 7.
 
-Changing just the scratch property's entry to `init(main1())` on main,
+Changing just a copy of the property file's entry to `init(main1())` on main,
 keeping the C input intact, gave FALSE_REACH on all five label01 inputs.
 Each visited 1, 3, 7 followed by H in the table, with an additional 15
 before 17 for N=8. This tests the isolated branch. The fixed-depth
@@ -136,4 +136,4 @@ Check the property verdict and trace as well as depth. Audit tests such
 as `incremental_bmc` that deliberately keep a loop cut via an open claim
 if the policy is extended beyond property-file reachability.
 
-Follow-up issues: #1416 choose the finite-loop allowance and accounting for callee work. #1415 investigate independent progress on blocked claims.
+Follow-up issues: #1742 (the finite-loop allowance and its accounting for callee work); #1415 (independent progress on blocked claims, PR #1740).
