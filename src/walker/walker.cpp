@@ -2753,12 +2753,16 @@ private:
     bool recurrent = opts.property == Property::Termination && recurrentRegisters(fi, l);
     Term entryGuard = t.boolean(false);
     uint64_t nextQuery = 0;
+    // A path a cut stops inside the body (an inner loop's or a callee's)
+    // never takes the back edge either. A header no path reaches again then
+    // says nothing about the loop finishing (#1658).
+    uint64_t cutsAtEntry = pathCuts;
     for (unsigned i = start;; ++i) {
       auto it = frame.arrivals.find(header);
       if (it == frame.arrivals.end() || it->second.empty()) {
         // This iteration reached the cut after the last back edge vanished.
         // An unvisited loop (i == 0) supplies no completion evidence.
-        if (i > 0 && unwind && i >= unwind && opts.finishedLoops)
+        if (i > 0 && unwind && i >= unwind && pathCuts == cutsAtEntry && opts.finishedLoops)
           opts.finishedLoops->insert(header);
         return;
       }
@@ -2824,7 +2828,7 @@ private:
           } else if (!checkpointable && !stopped && !t.isFalse(reached)) {
             truncatedInner = true;
           }
-          if (t.isFalse(reached) && opts.finishedLoops)
+          if (t.isFalse(reached) && pathCuts == cutsAtEntry && opts.finishedLoops)
             opts.finishedLoops->insert(header);
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max
@@ -3972,6 +3976,8 @@ private:
   // assumption that cuts the path. key is the loop or the recursive call.
   void unwound(Unwound kind, unsigned number, const ir::SourceLoc &loc, Term reached,
                const void *key) {
+    if (!t.isFalse(reached))
+      ++pathCuts;
     if (!opts.unwindingAssertions)
       return;
     bool isLoop = kind == Unwound::Loop;
@@ -7485,6 +7491,8 @@ private:
   SmallVector<Caller, 4> callStack;
   std::optional<PendingCall> pendingCall;
   bool truncatedInner = false;
+  // Cuts that stopped a reachable path, for the finished-loop evidence.
+  uint64_t pathCuts = 0;
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
