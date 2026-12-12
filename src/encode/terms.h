@@ -173,6 +173,9 @@ public:
   Ref bvxor(const Ref &a, const Ref &b);
   Ref bvnot(const Ref &a);
   Ref concat(const Ref &hi, const Ref &lo);
+  // Advance an object/offset pair, preserving a small two-arm pair choice.
+  // The low part has delta.width() bits; the high part is unchanged.
+  Ref advancePointer(const Ref &p, const Ref &delta);
   Ref extract(const Ref &a, unsigned hi, unsigned lo);
   Ref zext(const Ref &a, unsigned n);
   Ref sext(const Ref &a, unsigned n);
@@ -510,6 +513,12 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   Ref lift(const Ref &a, const Ref &b, F &&f) {
     Ref ca, cb, ax = a, ay = a, bx = b, by = b;
     bool sa = split(a, ca, ax, ay), sb = split(b, cb, bx, by);
+    // Equivalent choices can be interned on opposite guard orientations.
+    // Both still have constant arms, so aligning them adds no expansion.
+    if (sa && sb && ca != cb && negates(ca, cb, node(cb))) {
+      cb = ca;
+      std::swap(bx, by);
+    }
     if ((!sa && !sb) || (sa && sb && ca != cb) || (!sa && !constant(a)) ||
         (!sb && !constant(b)))
       return {};

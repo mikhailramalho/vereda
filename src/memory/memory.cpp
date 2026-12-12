@@ -47,7 +47,7 @@ Term Memory::object(Term p) {
 }
 Term Memory::offset(Term p) { return t.extract(p, ptrBits - 1, 0); }
 Term Memory::advance(Term p, Term delta) {
-  return ptr(object(p), t.add(offset(p), delta));
+  return t.advancePointer(p, delta);
 }
 Term Memory::mask(Term p, Term m) {
   if (const APInt *mv = t.constant(m); mv && mv->isAllOnes())
@@ -71,14 +71,6 @@ Term Memory::mask(Term p, Term m) {
 Term Memory::bytePtr(Term p, uint64_t i) {
   if (!i)
     return p;
-  // A choice of two constant pointers stays one: prepare leaves the known
-  // bytes of such a pointer in place, so each byte of the access must be read
-  // and written a side at a time too. advance may return an object and an
-  // offset that choose on opposite conditions, which split does not see as
-  // one choice (#1079).
-  Term c, x, y;
-  if (t.split(p, c, x, y))
-    return t.ite(c, bytePtr(x, i), bytePtr(y, i));
   return advance(p, t.bv(i, ptrBits));
 }
 void Memory::ensureLayout(uint64_t id) {
