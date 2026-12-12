@@ -11,8 +11,5 @@ int main()
   assert(x != 3);
 }
 // Imported from ESBMC regression/esbmc-unix/multi_property_kinduction_parallel_reject_scope
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel --max-k-step 10
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

@@ -212,6 +212,8 @@ Term Memory::fits(Term size) {
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
                       State *freed) {
   rootAddressReads.clear();
+  if (objects.size() >= uint32_t(GarbageProvenance))
+    throw Unsupported("object identity space exhausted");
   unsigned id = objects.size();
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   t.layoutBase(b);
@@ -1607,6 +1609,19 @@ void Memory::setLive(State &st, Term p, bool live) {
   st.dead = t.store(st.dead, obj, t.boolean(!live));
 }
 
+void Memory::havocHeapLifetime(State &st, Term p, Term dead) {
+  if (reuseFreed)
+    throw Unsupported("address reuse at a historical heap header");
+  for (uint64_t id : candidates(p)) {
+    if (!id)
+      continue;
+    if (id >= objects.size() || objects[id].kind != Kind::Heap)
+      throw Unsupported("non-heap object in historical heap");
+    st.deadThrough = std::max(st.deadThrough, id);
+    st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
+  }
+}
+
 void Memory::free(State &st, Term p) {
   // free(NULL) does nothing; object 0 stays live, the array constant.
   Term obj = object(p);
@@ -2340,6 +2355,33 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
     provenanceEdges(after.prov) = {after.prov, {{below.prov, std::nullopt, byOffset}}}; // the pointers it may hold
   }
   updateArrays(st, o, after);
+}
+
+bool Memory::prefixObject(State &st, Term p, unsigned bytes) {
+  auto k = key(p);
+  if (!k || !k->first || k->first >= objects.size() || k->second || fieldStorage.count(k->first))
+    return false;
+  unsigned shift = shifts.lookup(k->first);
+  if (shift && bytes != (1u << shift))
+    return false;
+  partition(st, k->first);
+  return st.separate.find({k->first, 0});
+}
+
+Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset) {
+  uint64_t o = key(p)->first;
+  flush(st, o);
+  flush(expected, o);
+  auto actual = partition(st, o);
+  Term data = partition(expected, o).data;
+  if (checkOffset) {
+    Term i = index(o, ptr(object(p), checkOffset));
+    return t.eq(t.select(actual.data, i), t.select(data, i));
+  }
+  assert(st.separate.find({o, 0}));
+  actual.data = data;
+  updateArrays(st, o, actual);
+  return {};
 }
 
 void Memory::noteWrite(Term p) {
