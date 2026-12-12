@@ -13,80 +13,166 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
-#include <llvm/IR/ValueSymbolTable.h>
+#include <llvm/IR/DebugProgramInstruction.h>
+#include <llvm/Support/Path.h>
+#include <tuple>
 #include <set>
 
 using namespace llvm;
 
 namespace vereda::analysis {
 
-// Only import a closed integer DAG. In particular, never walk a call, a
-// store, or a branch from the marked copy. Even a wrong correspondence
-// between SSA names merely proposes a different predicate for both checks.
-void witnessCandidates(Module &program, Module &marked, std::vector<Candidate> &out) {
-  for (Function &copy : marked) {
-    Function *f = program.getFunction(copy.getName());
-    if (!f || f->isDeclaration() || copy.isDeclaration())
-      continue;
-    DominatorTree dt(*f);
-    LoopInfo loops(dt);
-    for (Instruction &inst : instructions(copy)) {
-      auto *call = dyn_cast<CallInst>(&inst);
-      if (!call || !call->getCalledFunction() ||
-          call->getCalledFunction()->getName() != "__vereda_marker" ||
-          call->arg_size() != 1 || !call->getArgOperand(0)->getType()->isIntegerTy(1))
-        continue;
-      auto lookup = [&](Value *v) {
-        return v->hasName() ? f->getValueSymbolTable()->lookup(v->getName()) : nullptr;
-      };
-      auto *header = dyn_cast_or_null<BasicBlock>(lookup(call->getParent()));
-      if (!header || !loops.isLoopHeader(header))
-        continue;
-      auto expr = std::make_shared<WitnessExpression>();
-      expr->result = call->getArgOperand(0);
-      SmallPtrSet<Value *, 16> seen;
-      auto collect = [&](auto &self, Value *v) -> bool {
-        if (!v->getType()->isIntegerTy())
-          return false;
-        if (isa<ConstantInt>(v) || !seen.insert(v).second)
-          return true;
-        auto *i = dyn_cast<Instruction>(v);
-        if (i && i->getParent() == call->getParent() && !isa<PHINode>(i)) {
-          if (auto *load = dyn_cast<LoadInst>(i)) {
-            auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
-            auto *original = g ? program.getNamedGlobal(g->getName()) : nullptr;
-            if (!original || original->getValueType() != v->getType() || !load->isSimple())
-              return false;
-            expr->inputs.emplace_back(v, original);
-            return true;
-          }
-          if (!isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst>(i))
-            return false;
-          for (Value *op : i->operands())
-            if (!self(self, op))
-              return false;
-          expr->instructions.push_back(i);
-          return true;
-        }
-        Value *original = lookup(v);
-        if (!original || original->getType() != v->getType())
-          return false;
-        if (auto *def = dyn_cast<Instruction>(original)) {
+// Match source declarations, not LLVM's numbering of temporaries. Only
+// consider bindings available at the header, before its first instruction.
+// A header phi supersedes any value recorded on the preheader path.
+using Declaration = std::tuple<StringRef, unsigned, unsigned, unsigned>;
+using Bindings = std::map<Declaration, Value *>;
+
+static Declaration declaration(const DIVariable &var) {
+  auto *scope = dyn_cast_or_null<DILexicalBlock>(var.getScope());
+  return {var.getName(), var.getLine(), scope ? scope->getLine() : 0,
+          scope ? scope->getColumn() : 0};
+}
+
+static Bindings headerBindings(BasicBlock *header, DominatorTree &dt) {
+  Bindings result;
+  for (auto *node = dt.getNode(header); node; node = node->getIDom()) {
+    BasicBlock *block = node->getBlock();
+    Bindings local;
+    for (Instruction &inst : *block) {
+      for (DbgRecord &record : inst.getDbgRecordRange()) {
+        auto *d = dyn_cast<DbgVariableRecord>(&record);
+        if (!d || !d->isDbgValue() || !d->getDebugLoc() || d->getDebugLoc().getInlinedAt())
+          continue;
+        Value *v = nullptr;
+        if (!d->hasArgList() && d->getNumVariableLocationOps() == 1 &&
+            !d->getExpression()->getNumElements())
+          v = d->getVariableLocationOp(0);
+        if (auto *def = dyn_cast_or_null<Instruction>(v)) {
           if (def->getParent() == header ? !isa<PHINode>(def)
                                          : !dt.dominates(def->getParent(), header))
-            return false;
-        } else if (!isa<Argument>(original))
-          return false;
-        expr->inputs.emplace_back(v, original);
-        return true;
-      };
-      if (collect(collect, expr->result)) {
-        Candidate c{header, {}, {}};
-        c.witness = std::move(expr);
-        out.push_back(std::move(c));
+            v = nullptr;
+        } else if (!isa_and_nonnull<Argument, ConstantInt>(v))
+          v = nullptr;
+        local[declaration(*d->getVariable())] = v;
       }
+      if (block == header && !isa<PHINode>(inst))
+        break;
+    }
+    result.insert(local.begin(), local.end());
+  }
+  return result;
+}
+
+// The copy contains one marker. Only import a closed integer DAG. Neither
+// its control flow nor its memory operations are executed in the program.
+std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
+                             std::vector<Candidate> &out) {
+  auto *marker = marked.getFunction("__vereda_marker");
+  if (!marker || !marker->isDeclaration() || !marker->hasOneUse())
+    return "missing or ambiguous marker";
+  auto *call = dyn_cast<CallInst>(*marker->user_begin());
+  if (!call || call->arg_size() != 1 || !call->getArgOperand(0)->getType()->isIntegerTy(1))
+    return "invalid marker signature";
+  Function *copy = call->getFunction();
+  Function *f = program.getFunction(copy->getName());
+  if (!f || f->isDeclaration())
+    return "function unavailable in original program";
+  DominatorTree copyDT(*copy), dt(*f);
+  LoopInfo copyLoops(copyDT), loops(dt);
+  auto *loop = copyLoops.getLoopFor(call->getParent());
+  if (!loop || loop->getHeader() != call->getParent() || !loop->getStartLoc())
+    return "marker is not in a loop header with a start location";
+  DebugLoc start = loop->getStartLoc();
+  BasicBlock *header = nullptr;
+  for (Loop *other : loops.getLoopsInPreorder()) {
+    DebugLoc at = other->getStartLoc();
+    if (at && !at.getInlinedAt() && at.getLine() == start.getLine() &&
+        at.getCol() == start.getCol() &&
+        sys::path::filename(at->getFilename()) == sys::path::filename(start->getFilename())) {
+      if (header)
+        return "ambiguous loop start location";
+      header = other->getHeader();
     }
   }
+  if (!header)
+    return "no original loop at the marked start location";
+
+  auto inputs = headerBindings(call->getParent(), copyDT);
+  auto originals = headerBindings(header, dt);
+  auto expr = std::make_shared<WitnessExpression>();
+  expr->origin = origin.str();
+  expr->result = call->getArgOperand(0);
+  SmallPtrSet<Value *, 16> seen;
+  std::string reason = "unsupported integer expression";
+  auto collect = [&](auto &self, Value *v) -> bool {
+    if (!v->getType()->isIntegerTy())
+      return false;
+    if (isa<ConstantInt>(v) || !seen.insert(v).second)
+      return true;
+    auto *i = dyn_cast<Instruction>(v);
+    if (i && i->getParent() == call->getParent() && !isa<PHINode>(i)) {
+      if (auto *load = dyn_cast<LoadInst>(i)) {
+        auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+        if (!g || !load->isSimple()) {
+          reason = "unsupported memory read";
+          return false;
+        }
+        Value *original = program.getNamedGlobal(g->getName());
+        if (!original) {
+          // Entry globals promoted to local SSA carry the original declaration.
+          SmallVector<DIGlobalVariableExpression *, 2> debug;
+          g->getDebugInfo(debug);
+          if (debug.size() == 1)
+            original = originals[declaration(*debug[0]->getVariable())];
+        }
+        auto *global = dyn_cast_or_null<GlobalVariable>(original);
+        if (!original || (global ? global->getValueType() : original->getType()) != v->getType()) {
+          reason = "global unavailable at original width: " + g->getName().str();
+          return false;
+        }
+        expr->inputs.emplace_back(v, original);
+        return true;
+      }
+      if (!isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst>(i))
+        return false;
+      for (Value *op : i->operands())
+        if (!self(self, op))
+          return false;
+      expr->instructions.push_back(i);
+      return true;
+    }
+    Value *original = nullptr;
+    for (const auto &[key, value] : inputs) {
+      if (value != v)
+        continue;
+      Value *match = originals[key];
+      // A vanished header binding must not resolve to the initializer
+      // from a dominating block with the same declaration.
+      auto headerPhi = [](Value *value, BasicBlock *block) {
+        auto *phi = dyn_cast_or_null<PHINode>(value);
+        return phi && phi->getParent() == block;
+      };
+      if (!match || match->getType() != v->getType() || (original && original != match) ||
+          headerPhi(v, call->getParent()) != headerPhi(match, header)) {
+        reason = "missing, widened or ambiguous debug binding for " + std::get<0>(key).str();
+        return false;
+      }
+      original = match;
+    }
+    if (!original) {
+      reason = "no header debug variable for operand";
+      return false;
+    }
+    expr->inputs.emplace_back(v, original);
+    return true;
+  };
+  if (!collect(collect, expr->result))
+    return reason;
+  Candidate c{header, {}, {}};
+  c.witness = std::move(expr);
+  out.push_back(std::move(c));
+  return {};
 }
 
 bool refutedByValues(const Candidate &c, const CandidateValues &values) {

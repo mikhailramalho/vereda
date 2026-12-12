@@ -10,12 +10,20 @@ and one-based physical line and byte column select the loop keyword or
 the start of its condition. The default output witness is suppressed
 when it would overwrite the input.
 
-The reusable splice takes the original bytes, clang's JSON syntax tree
-and the claims. Clang supplies the condition range, including the scope
-of a for initializer. Inside that range the copy evaluates
-`(__vereda_marker((expr)), (cond))`. Several claims at the same position
-get separate calls. The parameter is C `_Bool`, so clang handles conversions,
-including a nonzero integer whose low bit is zero.
+The splice takes the original bytes, clang's JSON syntax tree and a
+claim. Clang gives the start of the controlling expression, including
+the scope of a for initializer. In a macro this is the expansion site.
+Inserting `__vereda_marker((expr)), ` there leaves the original closing
+delimiter intact, even if the final token comes from another macro.
+The parameter is C `_Bool`, so clang handles conversions, including a
+nonzero integer whose low bit is zero.
+
+Each claim has its own copy. This isolates an undeclared identifier or
+a target-specific type such as `__int128` on ILP32. The front end checks
+the argument AST before folding can erase an assignment, increment,
+call or division. It skips those forms. Diagnostics identify the
+one-based YAML entry and position in its content sequence. Omitting
+`--k-induction` now produces a warning.
 
 Running the modified program would let an assignment in a claim hide a
 failure. Even an apparently pure expression could introduce undefined
@@ -24,11 +32,17 @@ module for all verification and loads the marked module separately.
 Promotion and CFG simplification expose scalar operands and turn simple
 short-circuit diamonds into selects. The importer takes only integer
 expressions over constants, header phis, available dominating values,
-arguments and simple integer global loads. It looks up named functions,
-blocks and typed SSA inputs in the original module. A missing match drops
-the proposal. A different binding would still have to pass both checks
-over the original program. This correspondence alone cannot validate a
-witness for section 7.5.
+arguments and simple integer global loads. Adding an expression can change
+clang's block and SSA numbering in later loops. The importer therefore
+matches a unique loop start by debug file basename, line and column in
+the corresponding function. It matches local operands by `#dbg_value`
+declaration name, line and lexical block location. Bindings at the
+header take priority over those in dominating blocks. A header phi in
+the marked copy must still be a header phi at the original width.
+Global loads use the linked global or the corresponding promoted debug
+variable. Missing or ambiguous matches produce diagnostics. Even a
+different binding must pass both checks over the original program.
+This correspondence alone cannot validate a witness for section 7.5.
 
 On each header arrival the walker reads the original operands under that
 arrival's facts and evaluates the expression with temporary encoder
@@ -77,4 +91,16 @@ both widths. Changing the addend from eight to nine refutes preservation
 and exposes the original error at i equal to two. An assignment in a
 separate witness claim cannot reset x in the program.
 
-Follow-up issues: Generate fresh tool witnesses for the wider loop suite, support predicates that remain control flow or lose their named operands, and establish exact source correspondence for witness validation.
+## Review of draft #1709
+
+At bound four on ILP32 and LP64 the draft imported only the first
+claim on the two-loop reproducer. It imported none on the macro case
+or on the mixed file with an undeclared identifier. All three went
+from UNKNOWN to SUCCESSFUL after the changes above. The two-loop case
+imports both claims. The other two each import the single valid claim.
+The shadowed local and preprocessed input also give proofs at both
+widths. The regression suite combines two shadowed variables with
+macros at opposite ends of conditions, and checks a mixed file in
+which one expression is valid only on LP64.
+
+Follow-up issues: Support do-while, for(;;), widened variables and all-checks mode, recover predicates that remain control flow or lose debug bindings, measure fresh tool witnesses on the wider loop suite, and establish exact source correspondence for witness validation.

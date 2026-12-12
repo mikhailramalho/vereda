@@ -343,6 +343,13 @@ if(TARGET libvereda)
             "${LLVM_TOOLS_BINARY_DIR}/llvm-dis" "${CMAKE_BINARY_DIR}/models-32.bc"
             "${CMAKE_BINARY_DIR}/models-64.bc")
   set_tests_properties(vereda/model_attributes PROPERTIES LABELS vereda TIMEOUT 60)
+  foreach(width 32 64)
+    add_test(NAME vereda/witness_input_${width}
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/witness_input.py"
+              "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+              "${LLVM_TOOLS_BINARY_DIR}/clang" "-m${width}")
+    set_tests_properties(vereda/witness_input_${width} PROPERTIES LABELS vereda TIMEOUT 180)
+  endforeach()
   add_test(NAME vereda/frontend_options
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/frontend_options.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")

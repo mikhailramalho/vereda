@@ -210,8 +210,12 @@ def physical_lines(source, tmp):
     return copy, ["-fdebug-prefix-map=" + copy + "=" + source]
 
 
+def dropped(origin, reason):
+    print(f"vereda.py: Dropped witness {origin}: {reason}", file=sys.stderr)
+
+
 def loop_invariants(path, source):
-    """Yield the C loop claims for one translation unit."""
+    """Yield the C loop claims for one translation unit, with one-based YAML indices."""
     try:
         import yaml
     except ImportError:
@@ -223,39 +227,43 @@ def loop_invariants(path, source):
         fail(f"vereda.py: invalid YAML in {path}: {error}")
     if not isinstance(entries, list):
         fail(f"vereda.py: expected a YAML witness sequence in {path}")
-    for entry in entries:
+    for n, entry in enumerate(entries, 1):
         if not isinstance(entry, dict) or entry.get("entry_type") != "invariant_set":
             continue
         if not isinstance(entry.get("content"), list):
+            dropped(f"entry {n}", "expected a content sequence")
             continue
-        for item in entry["content"]:
+        for j, item in enumerate(entry["content"], 1):
+            origin = f"entry {n} claim {j}"
             inv = item.get("invariant") if isinstance(item, dict) else None
-            if not isinstance(inv, dict) or inv.get("type") != "loop_invariant" or \
-                    inv.get("format") != "c_expression":
+            if not isinstance(inv, dict) or inv.get("type") != "loop_invariant":
+                dropped(origin, "not a loop invariant")
+                continue
+            if inv.get("format") != "c_expression":
+                dropped(origin, "unsupported invariant format")
                 continue
             loc, value = inv.get("location"), inv.get("value")
             if not isinstance(loc, dict) or not isinstance(value, str):
+                dropped(origin, "invalid location or expression")
                 continue
             name = loc.get("file_name")
-            if isinstance(name, str) and os.path.basename(name) == os.path.basename(source):
-                yield loc, value
+            if not isinstance(name, str) or os.path.basename(name) != os.path.basename(source):
+                dropped(origin, "file does not match input")
+                continue
+            yield origin, loc, value
 
 
-def splice_loop_markers(text, tree, claims):
-    """Use clang's byte ranges, before any insertions. Match a witness at
-    the loop keyword or at the controlling expression. Never edit a macro
-    expansion, a header or an implicit condition."""
+def splice_loop_marker(text, tree, loc, value):
+    """Insert at clang's condition start. The comma needs no closing
+    delimiter, so the condition can end anywhere, including in a macro."""
     lines = [0] + [m.end() for m in re.finditer(b"\n", text)]
-    positions = {}
-    for loc, value in claims:
-        line, col = loc.get("line"), loc.get("column")
-        if type(line) is not int or type(col) is not int or not 1 <= line <= len(lines):
-            continue
-        offset = lines[line - 1] + col - 1
-        if col > 0 and offset < (lines[line] if line < len(lines) else len(text)):
-            positions.setdefault(offset, []).append((loc.get("function"), value))
+    line, col = loc.get("line"), loc.get("column")
+    if type(line) is not int or type(col) is not int or not 1 <= line <= len(lines):
+        raise ValueError("invalid line or column")
+    offset = lines[line - 1] + col - 1
+    if col <= 0 or offset >= (lines[line] if line < len(lines) else len(text)):
+        raise ValueError("invalid column")
 
-    edits = {}
     pending = [(tree, None)]
     while pending:
         node, function = pending.pop()
@@ -263,28 +271,18 @@ def splice_loop_markers(text, tree, claims):
         if kind == "FunctionDecl":
             function = node.get("name")
         pending.extend((child, function) for child in children)
-        index = {"WhileStmt": 0, "DoStmt": 1, "ForStmt": 2}.get(kind)
-        if index is None or index >= len(children):
+        index = {"WhileStmt": 0, "ForStmt": 2}.get(kind)
+        if index is None or index >= len(children) or loc.get("function", function) != function:
             continue
         begin = node["range"]["begin"]
-        cond = children[index].get("range", {})
-        first, last = cond.get("begin", {}), cond.get("end", {})
-        if any("offset" not in p or "includedFrom" in p for p in (begin, first, last)):
+        first = children[index].get("range", {}).get("begin", {})
+        first = first.get("expansionLoc", first)
+        if any("offset" not in p or "includedFrom" in p for p in (begin, first)):
             continue
-        start, end = first["offset"], last["offset"] + last["tokLen"]
-        for pos in (begin["offset"], start):
-            for fn, value in positions.get(pos, []):
-                if fn is None or fn == function:
-                    edits.setdefault((start, end), []).append(value)
-    if not edits:
-        return None
-    insertions = []
-    for (start, end), values in edits.items():
-        calls = "".join(f"__vereda_marker(({value})), " for value in values)
-        insertions.extend([(start, b"(" + calls.encode() + b"("), (end, b"))")])
-    for pos, data in sorted(insertions, reverse=True):
-        text = text[:pos] + data + text[pos:]
-    return b"extern void __vereda_marker(_Bool);\n" + text
+        start = first["offset"]
+        if offset in (begin["offset"], start):
+            return text[:start] + f"__vereda_marker(({value})), ".encode() + text[start:]
+    raise ValueError("location is not a supported loop or condition")
 
 
 def clang_command(args, flags, mapping):
@@ -292,30 +290,66 @@ def clang_command(args, flags, mapping):
             + ["-D" + d for d in args.D])
 
 
-def compile_markers(args, flags, source, tmp, run):
-    # Only the original compilation is verified. Even a C expression with
-    # side effects or undefined behaviour cannot change the program.
-    claims = list(loop_invariants(args.invariant_witness, source))
-    if not claims:
-        return None
-    compiled, mapping = physical_lines(source, tmp)
-    cmd = clang_command(args, flags, mapping)
+def clang_tree(cmd, source):
     syntax = [arg for arg in cmd if arg not in ("-c", "-emit-llvm")]
-    ast = subprocess.run(syntax + ["-fsyntax-only", "-Xclang", "-ast-dump=json", compiled],
+    ast = subprocess.run(syntax + ["-fsyntax-only", "-Xclang", "-ast-dump=json", source],
                          stdout=subprocess.PIPE, check=False)
     if ast.returncode:
-        return None
+        raise ValueError("clang rejected the source")
+    return json.loads(ast.stdout)
+
+
+def check_marker(tree):
+    # Reject these before promotion or folding can erase the offending operation.
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        children = node.get("inner", [])
+        pending.extend(children)
+        if node.get("kind") != "CallExpr" or len(children) != 2:
+            continue
+        callee = children[0]
+        while callee.get("kind") == "ImplicitCastExpr":
+            callee = callee["inner"][0]
+        if callee.get("referencedDecl", {}).get("name") != "__vereda_marker":
+            continue
+        args = [children[1]]
+        while args:
+            arg = args.pop()
+            if arg.get("kind") in ("CallExpr", "CompoundAssignOperator", "StmtExpr") or \
+                    arg.get("opcode") in ("=", "++", "--"):
+                raise ValueError("side effect or call in expression")
+            if arg.get("opcode") == "/":
+                raise ValueError("potentially undefined division")
+            args.extend(arg.get("inner", []))
+        return
+    raise ValueError("missing marker call")
+
+
+def compile_markers(args, flags, source, tmp, run):
+    # Compile independently so a malformed or target-specific claim cannot
+    # suppress its siblings. Only the unmodified module is ever verified.
+    compiled, mapping = physical_lines(source, tmp)
+    cmd = clang_command(args, flags, mapping)
     with open(compiled, "rb") as f:
-        marked = splice_loop_markers(f.read(), json.loads(ast.stdout), claims)
-    if marked is None:
-        return None
+        text = f.read()
+    tree = clang_tree(cmd, compiled)
+    cmd += ["-iquote", os.path.dirname(os.path.abspath(source))]
     copy = os.path.join(tmp, "marked" + os.path.splitext(source)[1])
-    ir = os.path.join(tmp, "markers.bc")
-    with open(copy, "wb") as f:
-        f.write(marked)
-    if run(cmd + ["-iquote", os.path.dirname(os.path.abspath(source)), copy, "-o", ir]):
-        return None
-    return ir
+    # Restore the original line numbers and filename for debug matching.
+    prefix = f'extern void __vereda_marker(_Bool);\n# 1 {json.dumps(source)}\n'.encode()
+    for i, (origin, loc, value) in enumerate(loop_invariants(args.invariant_witness, source)):
+        try:
+            marked = splice_loop_marker(text, tree, loc, value)
+            with open(copy, "wb") as f:
+                f.write(prefix + marked)
+            check_marker(clang_tree(cmd, copy))
+            ir = os.path.join(tmp, f"marker-{i}.bc")
+            if run(cmd + [copy, "-o", ir]):
+                raise ValueError("clang rejected the expression")
+            yield f"--invariant-markers={origin}:{ir}"
+        except ValueError as error:
+            dropped(origin, error)
 
 
 def mentions(path, word):
@@ -651,11 +685,18 @@ def main():
         if args.invariant_witness:
             if len(inputs) != 1 or not inputs[0].endswith((".c", ".i")):
                 fail("vereda.py: --invariant-witness requires one C input")
-            markers = compile_markers(args, flags, inputs[0], tmp, run)
-            if markers:
-                forwarded.append("--invariant-markers=" + markers)
+            if not any(boolean(flag) for flag in forwarded if flag.partition("=")[0] in
+                       ("--k-induction", "--k-induction-parallel")):
+                print("vereda.py: warning: --invariant-witness ignored without --k-induction",
+                      file=sys.stderr)
             else:
-                print("vereda.py: no witness markers compiled", file=sys.stderr)
+                try:
+                    markers = list(compile_markers(args, flags, inputs[0], tmp, run))
+                except ValueError as error:
+                    fail(f"vereda.py: cannot read loop locations: {error}")
+                if not markers:
+                    print("vereda.py: no witness markers compiled", file=sys.stderr)
+                forwarded.extend(markers)
         if args.keep_ir:
             shutil.copy(ir, inputs[0] + ".ll")
         return run([binary, "--no-banner"] + forwarded + [ir])

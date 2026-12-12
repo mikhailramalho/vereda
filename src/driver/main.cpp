@@ -160,7 +160,7 @@ static cl::opt<bool> explicitStateSearch("explicit-state-search",
 static vereda::driver::Parallel workers;
 static cl::opt<bool> kInductionParallel("k-induction-parallel",
     cl::desc("Run k-induction with concurrent base and inductive steps"));
-static cl::opt<std::string> invariantMarkers("invariant-markers", cl::Hidden);
+static cl::list<std::string> invariantMarkers("invariant-markers", cl::Hidden);
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
 static cl::opt<bool> incrementalBMC(
     "incremental-bmc",
@@ -832,7 +832,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (size_t n = failed - candidates.checks.begin(); !is_contained(refuted, n))
           refuted = {n};
         for (size_t n : reverse(refuted)) {
-          info() << "Dropped loop invariant candidate " << candidates.list[n].describe(candidateSlots) << "\n";
+          info() << "Dropped loop invariant candidate " << candidates.list[n].describe(candidateSlots)
+                 << (candidates.list[n].witness ? ": refuted by induction check" : "") << "\n";
           if (!abstractInner.empty())
             suspended.push_back({n, candidates.list[n]});
           candidates.list.erase(candidates.list.begin() + n);
@@ -1830,22 +1831,31 @@ static int run(int argc, char **argv) {
   bool stepUnavailable = false;
   bool additionalRecurrences = false;
   ModuleSlotTracker candidateSlots(fn->getParent(), false);
-  std::unique_ptr<Module> marked;
+  std::vector<std::unique_ptr<Module>> marked;
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(
         *fn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
   if (kInduction && !invariantMarkers.empty()) {
-    auto copy = vereda::ir::loadMarkers(invariantMarkers, ctx);
-    if (!copy) {
-      errs() << toString(copy.takeError()) << "\n";
-      return ErrorExit;
-    }
-    marked = std::move(*copy);
     size_t before = candidates.list.size();
-    vereda::analysis::witnessCandidates(**module, *marked, candidates.list);
-    info() << "Imported " << candidates.list.size() - before << " witness candidates\n";
+    for (const auto &spec : invariantMarkers) {
+      auto [origin, path] = StringRef(spec).split(':');
+      auto copy = vereda::ir::loadMarkers(path, ctx);
+      if (!copy) {
+        info() << "Dropped witness " << origin << ": " << toString(copy.takeError()) << "\n";
+        continue;
+      }
+      auto reason = vereda::analysis::witnessCandidate(**module, **copy, origin, candidates.list);
+      if (!reason.empty()) {
+        info() << "Dropped witness " << origin << ": " << reason << "\n";
+        continue;
+      }
+      marked.push_back(std::move(*copy));
+      info() << "Imported " << candidates.list.back().describe(candidateSlots) << "\n";
+    }
+    size_t count = candidates.list.size() - before;
+    info() << "Imported " << count << " witness candidate" << (count == 1 ? "" : "s") << "\n";
   }
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";

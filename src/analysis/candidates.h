@@ -33,6 +33,7 @@ inline uint64_t nextCandidateId() {
 // A pure integer expression in a separate module. Only the leaves refer
 // to the verified program. Evaluate the instructions in dependency order.
 struct WitnessExpression {
+  std::string origin;
   llvm::Value *result;
   std::vector<std::pair<llvm::Value *, const llvm::Value *>> inputs;
   std::vector<llvm::Instruction *> instructions;
@@ -91,7 +92,7 @@ struct Candidate {
     std::string out;
     llvm::raw_string_ostream os(out);
     if (witness) {
-      os << "witness " << id << " at ";
+      os << "witness " << witness->origin << " at ";
       header->printAsOperand(os, false, slots);
       return out;
     }
@@ -136,7 +137,9 @@ struct Candidate {
 };
 
 // The marked module must outlive the candidates.
-void witnessCandidates(llvm::Module &program, llvm::Module &marked, std::vector<Candidate> &out);
+// Return a diagnostic if the claim cannot be imported.
+std::string witnessCandidate(llvm::Module &program, llvm::Module &marked,
+                             llvm::StringRef origin, std::vector<Candidate> &out);
 
 // Exact values observed together at a reachable header visit.
 using CandidateValues = std::map<const llvm::Value *, llvm::APInt>;
