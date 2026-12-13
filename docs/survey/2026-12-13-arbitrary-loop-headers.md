@@ -26,11 +26,17 @@ object alive in a leak proof.
 Two general facts keep unrelated objects intact. A pointer carried
 through address calculations, joins and selects keeps its object if
 all paths start with the same bound value. Its offset remains arbitrary.
-A second origin defeats the restriction. For a constant printf format
-without positional arguments, the write set includes every pointer
-argument, errno and the objects reachable from external storage and
-the format. This covers count stores even if parsing changes. An
-unresolved closure or another opaque effect restores full replacement.
+A second origin defeats the restriction.
+
+For `printf`, one fixed parameter means the format, followed by any
+number of variadic arguments. For a constant, non-positional format
+the walker passes the fixed argument to the opaque call and handles
+count stores separately in `printed`. The step covers every pointer
+vararg as a potential destination. It also covers errno and storage
+reachable from the format, external globals and outside memory. Thus
+an unescaped local outside that set keeps its value. The two tests
+use two count stores separated by an integer conversion. If the
+format or the reachable set is unknown, the step widens the writes.
 
 For each allocation site a summary tag represents old generations.
 The step may use a fresh concrete allocation from the current iteration.
@@ -67,7 +73,9 @@ The old `auditHeap` shortcut is still useful for heaps with a single
 live generation per slot. Disabling it in isolation lost six proofs
 across 213 configurations. The field, non-prototype and push examples
 all needed an older allocation identity at both widths. The other
-207 verdicts held. A failed audit now falls back to the general step.
+207 verdicts held. A failed audit falls back to the general step.
+There is no refusal to report. Retiring this shortcut requires
+distinguishing older and newer allocations from one site.
 
 ## Tests
 
@@ -88,70 +96,51 @@ The revised list targets the new destination union, slot stability,
 initialization, history and leak reachability as well as the entry,
 candidate and solver obligations.
 
-Two costs came from trying the step on loops that the earlier code
-rejected. A refuted candidate in the base case interrupted ordinary
-constant folding. It still has a check, but only a possible program
-error needs to interrupt folding. For a loop called with different
-limits, the static maximum can be much larger than either input.
-A caller's known integer range can tighten the ceiling on a cut.
-Shared cuts retain the largest ceiling across callers. This is only
-information for the existing incremental driver. Every proof still
-requires the ordinary base or step checks.
-
-The revised tests detected 24 of the 65 mutations, including 21
+Before review the tests detected 24 of the 65 mutations, including 21
 that produced a false proof. For the other 41 mutations the tests
 did not change verdict. That is a coverage gap, not evidence that
 those guards can be removed.
 
-For a decoded integer address compared to a constant pointer, compare
-numeric addresses once and require matching object tags unless either
-pointer is outside. Matching tags imply matching bases. Both layout
-observations still run. Applying this identity to two symbolic pointers
-also preserved the formula, but the nonincremental return_address
-test timed out instead of finishing in about 21 s. Keeping that
-comparison in its old form restored the result. Equivalence tests
-cover both data models.
+## Scope after review
 
-A completed base case does not use a completed loop's candidate
-results. Only solve those obligations when the base case requests
-another bound. On bAnd2, bor2 and xor2 this saved 0.12-0.16 CPU
-seconds in paired trials. The earlier solves for unfinished programs
-still check candidate retirement, including the final exit visit.
-Suppressing only terminal solves also preserved both data models'
-counterexamples in the multiple-property witness test.
+The branch leaves the caller bound, decoded-address equality, the
+timing of candidate checks and the counting of open claims as on
+main. These changes can be evaluated independently of the memory
+model. The finite inner-loop change below still applies.
 
 ## Regression tests
 
-The Vereda suite passed 5,762 configurations with five skips. Of
-5,510 comparable configurations, 44 moved from unknown to proved.
-No answer was lost. Before the inner-loop update we repeated 227 flagged
-configurations in both orders. The pointwise square test still took
-about 4.5% longer
-on a further repeat (6.63 to 6.93 CPU seconds).
+After review, 5,754 Vereda tests passed and five skipped. Of 5,510
+configurations with results on both builds, 44 changed from UNKNOWN
+to SUCCESSFUL. All other verdicts agreed.
 
-Separately, eleven imported tests now prove their existing properties
-at bound one. Main had recorded UNKNOWN. All eleven negative variants
-failed as expected. Bounded native checks on both widths used ASan
-and UBSan, with finite inputs and concrete storage for the uninitialized
-tty pointer. That fixture checks assertion reachability only. The native
-run cannot establish pointer safety for the original program.
+Eleven imported tests prove their existing properties at bound one.
+Main recorded UNKNOWN. All eleven negative variants failed as expected.
+Bounded native checks on both widths used ASan and UBSan, finite inputs
+and concrete storage for the uninitialized tty pointer. That fixture
+checks assertion reachability only.
 
-Some shorter tests still cost more. The table averages two runs per
-version, including compilation in CPU time. Memory is the peak reported
-by the verifier, in MiB.
+The [benchmark job][bench] flagged seven imported pointer-write tests
+on `3212eb488`. They still cost more after review. Main often declined
+the step immediately. Now the solver tries to refute the step again
+at each depth. For example,
+on `pointer_write_loaded_pointer` the base solve took 0.007 seconds
+while a single inconclusive step took 21.8 seconds.
 
-| Test | CPU seconds, main to branch | MiB, main to branch |
+Local wall seconds with the original test flags and a 120-second limit.
+The two timeouts are unfinished runs. The other five verdicts agree.
+
+| Test (pointer_write prefix unless shown) | Main | Revised |
 | --- | ---: | ---: |
-| External links | 0.285 to 0.335 | 44 to 52 |
-| Private links | 0.26 to 0.28 | 39 to 44 |
-| Symbolic links | 0.34 to 0.45 | 45 to 49.5 |
-| Symbolic links, false, second configuration | 0.445 to 0.62 | 51 to 51 |
+| store_through_top | 90.10 | timeout |
+| loaded_pointer | 0.23 | timeout |
+| loaded_pointer_fail | 0.18 | 72.09 |
+| loaded_pointer_param | 1.38 | 83.22 |
+| kind_pointer_write_c_unchanged | 0.15 | 3.28 |
+| heap_root_stored_fail | 0.15 | 4.49 |
+| vector_member_fail | 0.14 | 3.42 |
 
-The old step refused external links. The new step tries to prove
-the claim at bounds one and two before the base case refutes it at
-three. For private links the step checks both stored pointer sets.
-Skipping an iteration based on cost could delay a proof or lose it.
-The link cases remain performance concerns.
+[bench]: https://github.com/mikhailramalho/vereda/actions/runs/49133227832
 
 ## Comparison with main
 
@@ -169,20 +158,21 @@ frontend. Only the frontend and tests changed between those revisions.
 The allocation-sensitive examples from #1797 gave the expected verdict
 on both builds, including the LDV and HACL examples.
 
-### Before the inner-loop update (interim results)
+### Before review
 
-Among the first 203 paired tasks, 87 had the same definite answer. The branch
-gained ten proofs and one correct counterexample. Two proofs timed out,
-uthash_SAX_test5-1 and uthash_FNV_test2-1. Neither build gave a wrong
-verdict. Step refusals fell from 80 to 31 tasks. The run prioritized
-previously changed cases, so these rates cannot be extrapolated.
-On the 87 common answers, CPU time rose from 254.75 to 274.88 seconds.
-The walk contributed 4.03 and 4.61 seconds respectively and solving
-204.62 and 224.15 seconds. These exclude unfinished runs.
+At `3212eb488`, alternating run order on the same core, main answered
+320 of 706 and the branch answered 331. The branch added ten proofs and
+one correct counterexample. There were no lost or wrong answers in this
+set. Main had 340 timeouts and 46 other unfinished runs. The branch had
+332 and 43 respectively. Step refusals fell from 93 to 33.
 
-Both lost answers finish on main by unwinding at bound 11 after the
-step refuses malloc. The branch instead tries to prove the outer step
-with arbitrary transitions for inner loops and reaches the time limit.
+On the 320 shared answers, elapsed time totaled 1,067.6 seconds on main
+and 1,067.5 on the branch. Walk time rose from 124.8 to 135.3 seconds.
+Reported solves went from 808.3 to 766.0 seconds. These measurements
+exclude unfinished runs. An earlier run under uneven load had twelve
+gains and three losses. Two of those losses timed out on both sides in
+the replay. The third finished on both. Treat near-limit changes with
+caution.
 
 ### Finishing a finite inner loop
 
@@ -195,27 +185,36 @@ same guard with no new open claims, using the base case's existing
 folding limits. The hypothesis depth and explicit bounds do not change.
 A bound never substitutes for the actual exit test.
 
-All three recovered TRUE at 11. SAX test5, SAX test4 and FNV test2 took
-0.82, 0.60 and 0.46 CPU seconds respectively, compared with 0.34, 0.34
-and 0.27 on main. The two SAX tests still use about 61 and 59 MiB,
-up from 50 MiB. The safe regression proves at one on both widths.
-The negative twin fails in the second outer iteration after four inner
-updates. Both twins also ran with ASan and UBSan on both widths.
+The safe regression proves at one on both widths. The negative twin
+fails in the second outer iteration after four inner updates. Both
+twins also ran with ASan and UBSan on both widths.
 
-### Repeated costs before the inner-loop update
+### After review
 
-These are independent repeats in both orders, two runs per build.
-The time column gives CPU seconds and the memory column gives peak
-resident MiB. All six tasks returned TRUE on every repeat.
+We repeated 30 pairs, including all 11 gains, the three earlier losses
+and cases with higher time or memory. The revised branch retained all
+ten new proofs and the new counterexample. Nine gains came from main
+timeouts and two from allocation failures in the verifier on main.
+Another 18 answers agreed. Both builds timed out on gcd_2+newton_2_3.
+Neither gave a wrong verdict. This selection targets changed cases.
+
+The table shows CPU seconds and peak resident MiB from one pair per
+task. All returned TRUE. The three recovered uthash tasks still finish
+at bound 11.
 
 | Task | Time, main to branch | Memory, main to branch |
 | --- | ---: | ---: |
-| AWS hash table cleanup | 2.29 to 16.29 | 91 to 284 |
-| AWS cursor left trim | 1.09 to 1.32 | 72 to 100 |
-| Floodmax 4, bounded 8 | 13.58 to 13.72 | 67 to 83 |
-| Problem18 label43 | 16.37 to 18.99 | 429 to 458 |
-| AWS sliced cursor lookup | 6.65 to 6.67 | 156 to 157 |
-| Email spec4 product28 | 0.45 to 0.49 | 52 to 52 |
+| AWS hash table cleanup | 2.83 to 18.70 | 91 to 284 |
+| AWS cursor left trim | 1.10 to 1.29 | 72 to 100 |
+| Floodmax 4, bounded 8 | 14.43 to 14.43 | 67 to 83 |
+| Problem18 label43 | 16.03 to 18.51 | 423 to 458 |
+| AWS sliced cursor lookup | 7.98 to 7.91 | 153 to 157 |
+| Email spec4 product28 | 0.43 to 0.51 | 52 to 52 |
+| uthash SAX test5-1 | 0.34 to 0.86 | 50 to 63 |
+| uthash SAX test4-1 | 0.32 to 0.66 | 50 to 60 |
+| uthash FNV test2-1 | 0.30 to 0.49 | 50 to 51 |
+| uthash JEN test5-2 | 0.41 to 0.74 | 51 to 63 |
+| square_7 | 103.14 to 118.71 | 90 to 90 |
 
 Main refuses the hash table step. The branch makes several expensive
 attempts before complete unwinding proves the property. An opaque
@@ -225,10 +224,7 @@ range cannot wrap. The cursor needs a relation between the stored
 pointer offset and remaining length. Neither loop has a proven small
 trip count. Skipping such loops would restore the old admission problem.
 
-The first three rows exceed a 10% memory allowance. The ECA increase
-is mostly in solving. Keeping one proven pointer origin recovered
-the sliced cursor cost. Accounting for printf destinations recovered
-most of the email cost. Neither change assumes an unknown store is
-harmless.
+The first three rows, both SAX tests and JEN exceed the 10% memory
+allowance. The cost of square_7 is close to the time limit.
 
 Follow-up issues: #1782, #1783, #1784.

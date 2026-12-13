@@ -1628,7 +1628,7 @@ private:
         if (!t.isFalse(reached)) {
           finished = false;
           unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
-          boundUnwinding(frame, fi, l, in->second);
+          boundUnwinding(fi, l);
         }
         frame.arrivals.erase(in);
       }
@@ -1862,59 +1862,13 @@ private:
     return be;
   }
 
-  // Refine a callee's static ceiling using the facts common to the paths
-  // that reach this cut. Never create a binding or consult an address or
-  // a recurrence while computing the bound.
-  unsigned callerBound(Frame &frame, FunctionInfo &fi, Loop *l, ArrayRef<Arrival> arrivals,
-                       ScalarEvolution &se, unsigned bound) {
-    if (opts.induction || !opts.candidates || callStack.empty() || arrivals.empty() ||
-        !inputs.empty())
-      return bound;
-    const SCEV *max = se.getSymbolicMaxBackedgeTakenCount(l);
-    if (isa<SCEVCouldNotCompute, SCEVConstant>(max) || !se.isLoopInvariant(max, l))
-      return bound;
-    SmallVector<const SCEV *, 8> work{max};
-    SmallPtrSet<const SCEV *, 8> seen;
-    while (!work.empty()) {
-      const SCEV *e = work.pop_back_val();
-      if (!seen.insert(e).second)
-        continue;
-      if (isa<SCEVCouldNotCompute, SCEVAddRecExpr, SCEVUDivExpr>(e) ||
-          !e->getType()->isIntegerTy() || e->getType()->isIntegerTy(1) ||
-          e->getType()->getIntegerBitWidth() > 64)
-        return bound;
-      if (auto *unknown = dyn_cast<SCEVUnknown>(e)) {
-        Value *v = unknown->getValue();
-        if (auto *i = dyn_cast<Instruction>(v)) {
-          if (!current(fi.li, i, l) || !fi.dt.dominates(i, l->getHeader()))
-            return bound;
-        } else if (!isa<Argument>(v))
-          return bound;
-        if (!enc.bound(v))
-          return bound;
-      }
-      append_range(work, e->operands());
-    }
-    Term count = evaluate(frame, fi, max, l, {});
-    if (!count)
-      return bound;
-    auto facts = common(arrivals);
-    auto range = t.range(count, [&](const Term &x) { return encode::Encoder::known(facts, x); });
-    return range && range->hi < bound ? unsigned(range->hi + 1) : bound;
-  }
-
-  // The same cut collects visits from different callers. Its ceiling must
-  // cover the largest bound across them, including any unrefined visit.
-  void boundUnwinding(Frame &frame, FunctionInfo &fi, Loop *l, ArrayRef<Arrival> arrivals) {
-    auto c = claims.find({l, nullptr});
-    if (c == claims.end())
-      return;
-    auto &se = loopsFor(fi, *l->getHeader()->getParent()).scev();
-    if (auto *n = dyn_cast<SCEVConstant>(se.getConstantMaxBackedgeTakenCount(l))) {
-      unsigned bound = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
-      auto &cut = checks[c->second];
-      cut.unwindsAt = std::max(cut.unwindsAt, callerBound(frame, fi, l, arrivals, se, bound));
-    }
+  // Keep the SCEV maximum on either form of the loop cut, so incremental
+  // scheduling can grow exponentially rather than trying every bound.
+  void boundUnwinding(FunctionInfo &fi, Loop *l) {
+    if (auto c = claims.find({l, nullptr}); c != claims.end())
+      if (auto *n = dyn_cast<SCEVConstant>(
+              loopsFor(fi, *l->getHeader()->getParent()).scev().getConstantMaxBackedgeTakenCount(l)))
+        checks[c->second].unwindsAt = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
   }
 
   // Extend an exiting header through a linear chain of further exiting
@@ -2274,29 +2228,20 @@ private:
     SmallVector<CallInst *, 2> entry;
     SmallSetVector<std::pair<const GlobalVariable *, uint64_t>, 4> slots;
     SmallSetVector<const Value *, 4> scalars;
-    StringRef refusal = "unsupported heap traffic or escaping allocation";
   } heap;
 
   Loop *auditHeap(Function &f) {
     if (opts.memoryLeakCheck || opts.uninitCheck ||
-        (opts.property != Property::UnreachCall && opts.property != Property::NoOverflow)) {
-      heap.refusal = "historical heap leak or memory checks";
+        (opts.property != Property::UnreachCall && opts.property != Property::NoOverflow))
       return nullptr;
-    }
-    if (f.getParent()->getModuleFlag("vereda.address-compares")) {
-      heap.refusal = "observable heap address reuse";
+    if (f.getParent()->getModuleFlag("vereda.address-compares"))
       return nullptr;
-    }
     auto &fi = info(f);
-    if (!llvm::hasSingleElement(fi.li)) {
-      heap.refusal = "heap audit needs one entry loop";
+    if (!llvm::hasSingleElement(fi.li))
       return nullptr;
-    }
     Loop *l = *fi.li.begin();
-    if (!l->getSubLoops().empty()) {
-      heap.refusal = "nested heap loops";
+    if (!l->getSubLoops().empty())
       return nullptr;
-    }
     const DataLayout &dl = f.getParent()->getDataLayout();
     unsigned bits = mem.pointerBits();
     auto allocation = [](const Value *v) -> const CallInst * {
@@ -2371,10 +2316,8 @@ private:
       if (!base(p))
         return false;
       if (!stored) {
-        if (pointer) {
-          heap.refusal = "loading a pointer through a historical heap link";
+        if (pointer)
           return false;
-        }
         reads.emplace_back(start, start + n);
         return true;
       }
@@ -2413,20 +2356,10 @@ private:
             !l->contains(marker))
           continue;
       }
-      // Set a useful first-failure category even for the conservative cases.
-      heap.refusal = "unsupported heap instruction";
-      if (isa<LoadInst>(i))
-        heap.refusal = "unsupported heap load";
-      else if (isa<StoreInst>(i))
-        heap.refusal = "unsupported heap store";
-      else if (isa<AllocaInst>(i))
-        heap.refusal = "non-static or pointer-bearing stack allocation";
       // Constant expressions can hide address observations as well.
       for (Value *op : i.operands())
-        if (isa<ConstantExpr>(op) && !isa<GEPOperator>(op)) {
-          heap.refusal = "constant address expression in a heap loop";
+        if (isa<ConstantExpr>(op) && !isa<GEPOperator>(op))
           return nullptr;
-        }
       if (auto *a = dyn_cast<AllocaInst>(&i)) {
         if (!a->isStaticAlloca() || containsPointer(a->getAllocatedType()))
           return nullptr;
@@ -2453,12 +2386,9 @@ private:
           return nullptr;
       } else if (auto *c = dyn_cast<CallInst>(&i)) {
         auto *fn = ir::calledFunction(*c);
-        heap.refusal = fn && !fn->isDeclaration() ? "call to a defined function" :
-                                                       "unsupported heap call";
         if (!fn || !fn->isDeclaration() || c->hasOperandBundles())
           return nullptr;
         StringRef n = fn->getName();
-        heap.refusal = n; // The module owns this name until the audit is done.
         // Clang can call an old-style declaration T (...) as T (). The
         // walker supplies a fresh integer by name for either call type.
         if (n.starts_with("__VERIFIER_nondet_") && n != "__VERIFIER_nondet_memory" &&
@@ -2467,12 +2397,9 @@ private:
           continue;
         if (!c->getCalledFunction())
           return nullptr;
-        if (n == "realloc") {
-          heap.refusal = "heap reallocation";
+        if (n == "realloc")
           return nullptr;
-        }
         if (allocation(c)) {
-          heap.refusal = "non-constant or unsupported allocation size";
           if (!base(c) || c->arg_size() != (n == "malloc" ? 1u : 2u) ||
               !llvm::all_of(c->args(), [bits](Value *v) {
                 return isa<ConstantInt>(v) && v->getType()->isIntegerTy(bits);
@@ -2506,7 +2433,6 @@ private:
             return nullptr;
         }
       } else if (isa<PtrToIntInst, IntToPtrInst>(i)) {
-        heap.refusal = "observable heap address conversion";
         return nullptr;
       } else if (i.mayReadOrWriteMemory() || isa<CallBase>(i) || containsPointer(i.getType()) ||
                  llvm::any_of(i.operands(), [](Value *v) { return containsPointer(v->getType()); }))
@@ -2514,10 +2440,8 @@ private:
     }
     // A type-punned global must not be both scalar bytes and a pointer slot.
     for (auto [global, offset] : heap.slots)
-      if (heap.scalars.contains(global)) {
-        heap.refusal = "overlapping scalar and pointer global storage";
+      if (heap.scalars.contains(global))
         return nullptr;
-      }
     for (auto [a, b] : reads)
       for (auto [x, y] : links)
         if (a < y && x < b)
@@ -3626,7 +3550,7 @@ private:
           // Even when the loop has symbolic early exits, a constant SCEV max
           // backedge-taken count bounds how far incremental BMC needs to grow
           // k, allowing exponential doubling instead of stepping linearly.
-          boundUnwinding(frame, fi, l, it->second);
+          boundUnwinding(fi, l);
           // Fast path: nothing after this prefix is reachable yet.
           if (immediateCheckpoint && checks.size() == beforeChecks + 1) {
             Stopped cp;
@@ -7653,10 +7577,8 @@ private:
 
   unsigned recordClaim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
                        std::string expr, unsigned index, Term violated, unsigned slot,
-                       bool inserted, bool internalCandidate = false) {
-    // A failed internal base candidate rules out a hypothesis. Keep its check,
-    // but let exact folding continue until a program or witness claim stays open.
-    if ((!internalCandidate || opts.induction) && !t.isFalse(violated))
+                       bool inserted) {
+    if (!t.isFalse(violated))
       ++openClaims;
     bool viaReachError = reachError || comment == "reach_error";
     trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
@@ -7692,7 +7614,7 @@ private:
                           const analysis::Candidate &c, const Loop *l) {
     auto [it, inserted] = candidateClaims.try_emplace({c.id, l}, checks.size());
     return recordClaim(checks::Property::Assertion, loc, std::move(comment), "", 0, violated,
-                       it->second, inserted, /*internalCandidate=*/!c.witness);
+                       it->second, inserted);
   }
 
   // The one value v takes where guard holds (0 if it holds nowhere), when

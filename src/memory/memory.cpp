@@ -502,16 +502,7 @@ Term Memory::equal(Term p, Term q) {
   Term outside = t.lor(out(p), out(q));
   if (t.isFalse(outside))
     return t.eq(p, q);
-  // Keep all existing layout publication effects.
-  Term a = address(p), b = address(q);
-  // When the decoder has the numeric address, use it directly.
-  // Equal tags imply equal bases, so equality of addresses also
-  // gives equality of offsets. Keep the outside-address exception.
-  // Keep symbolic/symbolic comparisons on the current pointer terms.
-  if ((t.constant(q) && decodedAddresses.count(p.id())) ||
-      (t.constant(p) && decodedAddresses.count(q.id())))
-    return t.land(t.eq(a, b), t.lor(outside, t.eq(object(p), object(q))));
-  return t.lor(t.land(outside, t.eq(a, b)),
+  return t.lor(t.land(outside, t.eq(address(p), address(q))),
                t.land(t.lnot(outside), t.eq(p, q)));
 }
 

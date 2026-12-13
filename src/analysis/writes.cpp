@@ -1178,14 +1178,16 @@ HeaderWrites headerWrites(const Loop &loop) {
         // Bodyless model effects, such as formatted conversion stores,
         // need not be covered by the generic readonly call handling.
         writes.external = true;
-        // Match the opaque call's fixed arguments. For printf the only
-        // other stores are conversion results. Cover every pointer
-        // operand so a change in argument consumption cannot hide %n.
         unsigned params = c->getFunctionType()->getNumParams(), end = c->arg_size();
         StringRef format;
         bool fixed = params && params <= end && c->getFunctionType()->isVarArg() &&
                      getConstantStringInfo(c->getArgOperand(params - 1), format) &&
                      !format.contains('$');
+        // printf has one fixed parameter (the format) and any number
+        // of variadic arguments. With a known sequential format the
+        // walker models %n stores separately from opaque call effects.
+        // Include every pointer vararg, even after a star or another
+        // conversion, without depending on the parser's argument index.
         if (fixed && n == "printf" && params == 1) {
           for (unsigned a = params; a < end; ++a)
             if (pointer(a))

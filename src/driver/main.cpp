@@ -1493,17 +1493,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         finishedLoops->push_back(header);
   }
 
-  bool bug = false;
-  for (size_t i = 0; i < checks.size(); ++i)
-    bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
-  bool retry = incrementalBMC && verdict.check && !bug;
-
-  // Only a base case returning BoundTooSmall can use these results.
   // Candidate failures are not program failures. Solve only the obligations
   // for completed loops, independently of the safety/unwinding verdict. Their
   // claims share the walk's checkpoint/rollback machinery, including all
   // header visits and the final exit visit. Absence supplies no evidence.
-  if (retry && baseHolds && !finishedLoops->empty()) {
+  if (baseHolds && !finishedLoops->empty()) {
     vereda::checks::Checks obligations;
     for (const auto &c : checks)
       if (c.baseCandidate != SIZE_MAX &&
@@ -1526,7 +1520,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
 
-  if (retry) {
+  bool bug = false;
+  for (size_t i = 0; i < checks.size(); ++i)
+    bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
+  if (incrementalBMC && verdict.check && !bug) {
     const auto &c = *verdict.check;
     info() << "Bound " << bound << " too small: " << c.comment
            << " function " << c.loc.function;

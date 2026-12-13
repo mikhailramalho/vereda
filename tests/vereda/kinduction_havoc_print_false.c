@@ -5,12 +5,12 @@
 #include <stdio.h>
 extern void __VERIFIER_assert(int);
 static volatile int untouched;
-static int count;
+static int first, count;
 
 int main(void) {
   untouched = 42;
   for (unsigned i = 0; i < 100; ++i) {
     __VERIFIER_assert(count == 0);
-    printf("i=%u%n", i, &count);
+    printf("%ni=%u%n", &first, i, &count);
   }
 }
