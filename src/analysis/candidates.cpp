@@ -802,6 +802,9 @@ static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
     return;
   Candidate c{header, {}, {}};
   c.prefixStore = store;
+  out.push_back(c);
+  c.id = nextCandidateId();
+  c.prefixFrame = true;
   out.push_back(std::move(c));
 }
 

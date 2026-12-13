@@ -2894,12 +2894,15 @@ private:
     if (!opts.induction || !opts.candidates || opts.uninitCheck)
       return {};
     auto &list = opts.candidates->list;
-    auto it = find_if(list, [&](const auto &c) {
-      return c.header == l->getHeader() && c.prefixStore;
-    });
-    if (it == list.end())
+    auto proposal = [&](bool frame) {
+      return find_if(list, [&](const auto &c) {
+        return c.header == l->getHeader() && c.prefixStore && c.prefixFrame == frame;
+      });
+    };
+    auto contents = proposal(false), frame = proposal(true);
+    if (contents == list.end() && frame == list.end())
       return {};
-    auto *store = cast<StoreInst>(it->prefixStore);
+    auto *store = cast<StoreInst>((contents != list.end() ? contents : frame)->prefixStore);
     auto *gep = cast<GetElementPtrInst>(store->getPointerOperand());
     auto *phi = &*l->getHeader()->phis().begin();
     Type *ty = store->getValueOperand()->getType();
@@ -2975,7 +2978,8 @@ private:
     Term limit, value;
     bool upper = false;
     if (auto *op = dyn_cast<BinaryOperator>(store->getValueOperand());
-        op && (op->getOpcode() == Instruction::And || op->getOpcode() == Instruction::Or))
+        contents != list.end() && op &&
+        (op->getOpcode() == Instruction::And || op->getOpcode() == Instruction::Or))
       if (auto *mask = dyn_cast<ConstantInt>(op->getOperand(1))) {
         upper = op->getOpcode() == Instruction::And;
         Term c = t.bv(mask->getValue());
@@ -2985,9 +2989,12 @@ private:
         else
           limit = c;
       }
-    if (!limit && !value)
+    if (contents != list.end() && !limit && !value)
       value = rhs(store->getValueOperand());
-    if (!limit && !value)
+    // Equality already includes the frame. If it is refuted, the rebuilt
+    // step can still prove the frame alone. Bounds and frame are independent.
+    bool preserve = !value && frame != list.end();
+    if (!limit && !value && !preserve)
       return {};
     auto allowed = [&t = t, upper, limit](Term x) {
       return upper ? t.ule(x, limit) : t.ule(limit, x);
@@ -3011,9 +3018,19 @@ private:
       });
       return state;
     };
-    size_t n = it - list.begin();
+    // Use the same predicate when checking an arbitrary byte and installing
+    // the hypothesis. Never truncate a wide counter or storage offset.
+    auto reached = [&t = t, lo, bits, width, bytes](Term cur) {
+      return [&t, lo, bits, width, bytes, cur](const Term &offset) {
+        Term index = t.lshr(offset, t.bv(Log2_32(bytes), bits));
+        unsigned w = std::max(bits, width);
+        auto widen = [&](Term x) { return x.width() < w ? t.zext(x, w - x.width()) : x; };
+        return t.land(t.ule(widen(lo), widen(index)), t.ult(widen(index), widen(cur)));
+      };
+    };
+    size_t contentIndex = contents - list.begin(), frameIndex = frame - list.begin();
     auto check = [=, this](SmallVectorImpl<Arrival> &arrivals) {
-      Term bad = t.boolean(false);
+      Term bad = t.boolean(false), changed = t.boolean(false);
       Term offset = enc.fresh(IntegerType::get(ty->getContext(), bits), "prefix.offset");
       for (Arrival &a : arrivals) {
         Term cur = a.phiValues.front();
@@ -3026,22 +3043,39 @@ private:
           Term x = mem.load(copy, mem.ptr(mem.object(base), off), ty);
           mem.setContext(context);
           holds = t.lor(t.lnot(in), allowed(x));
-        } else {
+        } else if (value) {
           auto state = expected(cur);
           holds = mem.prefixData(a.mem, state, base, offset);
         }
-        bad = t.lor(bad, t.land(a.guard, t.lnot(t.land(bounds(cur), holds))));
+        auto violation = [&](Term claim) {
+          return t.land(a.guard, t.lnot(t.land(bounds(cur), claim)));
+        };
+        if (holds)
+          bad = t.lor(bad, violation(holds));
+        if (preserve) {
+          auto state = snapshot;
+          Term same = mem.prefixData(a.mem, state, base, offset, reached(cur));
+          changed = t.lor(changed, violation(same));
+        }
       }
       auto &cs = *opts.candidates;
       cs.checks.resize(cs.list.size(), SIZE_MAX);
       bool was = std::exchange(assumingIteration, false);
-      cs.checks[n] = claimCandidate(loopLocation(l), "written prefix", bad, cs.list[n], l);
+      if (value || limit)
+        cs.checks[contentIndex] = claimCandidate(loopLocation(l), "written prefix", bad,
+                                                 cs.list[contentIndex], l);
+      if (preserve)
+        cs.checks[frameIndex] = claimCandidate(loopLocation(l), "unchanged outside prefix",
+                                               changed, cs.list[frameIndex], l);
       assumingIteration = was;
     };
     check(entry);
     Term cur = pre.phiValues.front();
-    auto state = limit ? pre.mem : expected(cur);
-    if (limit) {
+    if (value) {
+      auto state = expected(cur);
+      mem.prefixData(pre.mem, state, base);
+    } else if (limit) {
+      auto state = pre.mem;
       Term data = t.symbol("prefix.data#" + std::to_string(prefixCount++),
                            s.mkArraySort(s.mkBVSort(bits), s.mkBVSort(bytes * 8)));
       mem.summarise(state, base, bytes, ty, enc.resize(cur, bits, false),
@@ -3049,9 +3083,11 @@ private:
         Term x = t.select(data, n);
         return std::make_pair(t.ule(lower, n), t.ite(allowed(x), x, limit));
       });
+      mem.prefixData(pre.mem, state, base);
     }
+    if (preserve)
+      mem.prefixData(pre.mem, snapshot, base, {}, reached(cur));
     pre.guard = t.land(pre.guard, bounds(cur));
-    mem.prefixData(pre.mem, state, base);
     return check;
   }
 

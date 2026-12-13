@@ -60,8 +60,13 @@ struct Candidate {
   // checked locally by each step that uses this store.
   const llvm::Value *prefixStore = nullptr;
 
+  // Independently prove the frame even when the reached elements have
+  // no common value or a conditional write leaves holes.
+  bool prefixFrame = false;
+
   bool operator==(const Candidate &other) const {
-    return header == other.header && prefixStore == other.prefixStore && terms == other.terms &&
+    return header == other.header && prefixStore == other.prefixStore &&
+           prefixFrame == other.prefixFrame && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
            modulus == other.modulus && ifSignedLE == other.ifSignedLE;
   }
@@ -79,7 +84,7 @@ struct Candidate {
     std::string out;
     llvm::raw_string_ostream os(out);
     if (prefixStore) {
-      os << "written prefix at ";
+      os << (prefixFrame ? "unchanged outside prefix at " : "written prefix at ");
       header->printAsOperand(os, false, slots);
       return out;
     }

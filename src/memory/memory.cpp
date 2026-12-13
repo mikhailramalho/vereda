@@ -2238,7 +2238,8 @@ bool Memory::prefixObject(State &st, Term p, unsigned bytes) {
   return st.separate.find({k->first, 0});
 }
 
-Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset) {
+Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset,
+                        encode::Terms::Def keep) {
   uint64_t o = key(p)->first;
   flush(st, o);
   flush(expected, o);
@@ -2246,9 +2247,24 @@ Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset) {
   Term data = partition(expected, o).data;
   if (checkOffset) {
     Term i = index(o, ptr(object(p), checkOffset));
-    return t.eq(t.select(actual.data, i), t.select(data, i));
+    Term same = t.eq(t.select(actual.data, i), t.select(data, i));
+    return keep ? t.lor(keep(checkOffset), same) : same;
   }
   assert(st.separate.find({o, 0}));
+  if (keep) {
+    bool byOffset = owned.count(o);
+    unsigned shift = shifts.lookup(o);
+    auto sort = byOffset ? s.mkBVSort(ptrBits - shift) : pointerSort();
+    auto framed = [=, this](const Term &i) {
+      Term off = !byOffset ? offset(i) : shift ? t.concat(i, t.bv(0, shift)) : i;
+      Term retain = keep(off);
+      if (!byOffset)
+        retain = t.lor(retain, t.lnot(t.eq(object(i), object(p))));
+      return t.ite(retain, t.select(actual.data, i), t.select(data, i));
+    };
+    data = t.lambda(s.mkArraySort(sort, s.mkBVSort(8u << shift)),
+                    "prefix.frame#" + std::to_string(fresh++), framed);
+  }
   actual.data = data;
   updateArrays(st, o, actual);
   return {};
