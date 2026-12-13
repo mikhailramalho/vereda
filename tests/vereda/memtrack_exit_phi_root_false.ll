@@ -1,4 +1,4 @@
-; RUN: --property-file %S/properties/valid-memsafety.prp --force-malloc-success=false
+; RUN: --property-file %S/properties/valid-memsafety.prp
 ; EXPECT: ^FALSE_MEMTRACK$
 ; As memtrack_exit_phi_root.ll, but when the second allocation fails the
 ; phi keeps only the list before the node this iteration made, which is

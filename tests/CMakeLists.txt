@@ -413,8 +413,11 @@ foreach(suite IN LISTS suites)
                        --clang "${LLVM_TOOLS_BINARY_DIR}/clang" --timeout "${REGRESS_TIMEOUT}"
                        --memory-limit "${REGRESS_MEMORY_LIMIT}" --run-index "${run_index}"
                        "${test}")
-      set_tests_properties("${run_name}" PROPERTIES LABELS "${suite}" TIMEOUT "${backstop}"
-                           SKIP_RETURN_CODE 77)
+      set_tests_properties("${run_name}" PROPERTIES LABELS "${suite}" TIMEOUT "${backstop}")
+      # A blocked counterexample is the failure these regressions test.
+      if(NOT (suite STREQUAL "vereda" AND name MATCHES "^solver_(a1|a7b|big3|prime_branch)_false$"))
+        set_tests_properties("${run_name}" PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
     endforeach()
   endforeach()
 endforeach()
