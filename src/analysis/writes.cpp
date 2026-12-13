@@ -428,13 +428,26 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
     }
     if (auto *c = dyn_cast<CallBase>(v)) {
       const Function *f = ir::calledFunction(*c);
-      // The walker gives these builtins a fresh value of the call's type.
-      // Integer and floating results have no pointer provenance. Ordinary
-      // calls, defined functions and pointer-valued nondeterminism still
-      // require a separate proof.
-      if (!f || !f->isDeclaration() || !f->getName().starts_with("__VERIFIER_nondet_") ||
-          !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
+      if (!f || !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
         return true;
+      if (f->isDeclaration()) {
+        // These paths bind a fresh scalar, independently of the memory
+        // havoc. Other declarations may have special return models.
+        if (!f->getName().starts_with("__VERIFIER_nondet_") &&
+            !f->getName().starts_with("__vereda_unknown_target"))
+          return true;
+        continue;
+      }
+      // Follow every return just like an SSA merge. This exact site must
+      // belong to the scanned graph. A preheader call to the same helper
+      // could otherwise borrow the loop's proof for its arguments.
+      auto sites = callers.find(f);
+      if (sites == callers.end() || !is_contained(sites->second, c) ||
+          c->getType() != f->getReturnType())
+        return true;
+      for (const BasicBlock &bb : *f)
+        if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+          work.push_back(ret->getReturnValue());
       continue;
     }
     if (auto *i = dyn_cast<Instruction>(v)) {
