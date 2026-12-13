@@ -3517,7 +3517,8 @@ private:
         if (n->getAPInt().ule(SmallConstantLoop))
           knownBackedges = n->getAPInt().getZExtValue();
     uint64_t maxBackedges = 0;
-    if (opts.maxBoundedUnroll && !start) {
+    bool inner = opts.induction && inductionInnerLoops.contains(l);
+    if (opts.maxBoundedUnroll && !start && (!opts.induction || inner)) {
       uint64_t work = 0;
       maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
     }
@@ -3576,6 +3577,11 @@ private:
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
                       i < opts.maxBoundedUnroll && foldBudget && reached == entered &&
                       openClaims == claimsBefore;
+        // A folded inner visit keeps the exact entry state and all effects.
+        // Never extend the induction hypothesis or assume a loop finishes.
+        // Once a guard or claim changes, keep the ordinary cut and retry.
+        if (opts.induction)
+          folded &= inner && i <= maxBackedges;
         if (unwind && i >= unwind && folded)
           --foldBudget;
         if (unwind && i >= unwind && !folded) {

@@ -644,6 +644,15 @@ static bool hasSafetyStep() {
          property == Property::ValidMemSafety || property == Property::ValidMemCleanup;
 }
 
+static unsigned boundedUnrollLimit(unsigned bound) {
+  constexpr unsigned MaxBoundedUnroll = 1024;
+  if (!incrementalBMC)
+    return bound ? 0u : MaxBoundedUnroll;
+  if (unlimitedKSteps)
+    return MaxBoundedUnroll;
+  return maxKStep > 1 ? std::min(MaxBoundedUnroll, maxKStep.getValue() - 1) : 0u;
+}
+
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
@@ -726,6 +735,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         info() << "Resuming inductive step at bound " << k << "\n";
       vereda::walker::Options opts;
       opts.unwind = k;
+      if (!unwind && unwindSetName.empty())
+        opts.maxBoundedUnroll = boundedUnrollLimit(k);
       opts.property = property;
       opts.forceMallocSuccess = forceMallocSuccess;
       opts.showIterations = false;
@@ -1204,14 +1215,6 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
            << (checks.size() == 1 ? " check, " : " checks, ") << symbols
            << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
   };
-  constexpr unsigned MaxBoundedUnroll = 1024;
-  unsigned boundedLimit = !incrementalBMC
-                              ? (bound ? 0u : MaxBoundedUnroll)
-                              : (unlimitedKSteps ? MaxBoundedUnroll
-                                                 : (maxKStep > 1
-                                                        ? std::min(MaxBoundedUnroll,
-                                                                   maxKStep.getValue() - 1)
-                                                        : 0u));
   {
     auto &enc = *state->encoder;
     auto &memory = *state->memory;
@@ -1228,7 +1231,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      !noAssertions,
                                      multiProperty,
                                      checkUninit,
-                                     boundedLimit,
+                                     boundedUnrollLimit(bound),
                                      loopBounds};
     state->checkedLassoCandidates.clear();
     state->checkedLassoIncomplete = false;

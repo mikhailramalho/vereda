@@ -122,10 +122,11 @@ counterexamples in the multiple-property witness test.
 
 ## Regression tests
 
-The Vereda suite passed 5,758 configurations with five skips. Of
+The Vereda suite passed 5,762 configurations with five skips. Of
 5,510 comparable configurations, 44 moved from unknown to proved.
-No answer was lost. We repeated the 227 flagged configurations in
-both orders. The pointwise square test still took about 4.5% longer
+No answer was lost. Before the inner-loop update we repeated 227 flagged
+configurations in both orders. The pointwise square test still took
+about 4.5% longer
 on a further repeat (6.63 to 6.93 CPU seconds).
 
 Separately, eleven imported tests now prove their existing properties
@@ -168,9 +169,9 @@ frontend. Only the frontend and tests changed between those revisions.
 The allocation-sensitive examples from #1797 gave the expected verdict
 on both builds, including the LDV and HACL examples.
 
-### Interim results
+### Before the inner-loop update (interim results)
 
-Among 203 paired tasks, 87 had the same definite answer. The branch
+Among the first 203 paired tasks, 87 had the same definite answer. The branch
 gained ten proofs and one correct counterexample. Two proofs timed out,
 uthash_SAX_test5-1 and uthash_FNV_test2-1. Neither build gave a wrong
 verdict. Step refusals fell from 80 to 31 tasks. The run prioritized
@@ -183,7 +184,25 @@ Both lost answers finish on main by unwinding at bound 11 after the
 step refuses malloc. The branch instead tries to prove the outer step
 with arbitrary transitions for inner loops and reaches the time limit.
 
-### Repeated costs
+### Finishing a finite inner loop
+
+After merging the nested induction changes, three uthash tasks went
+from complete unwinding at bound 11 to a timeout in the step. The base
+case folded a five-iteration inner loop. The step instead cut it at one
+and retried with an arbitrary transition, making the outer query much
+harder. The step can now keep walking a finite inner loop under the
+same guard with no new open claims, using the base case's existing
+folding limits. The hypothesis depth and explicit bounds do not change.
+A bound never substitutes for the actual exit test.
+
+All three recovered TRUE at 11. SAX test5, SAX test4 and FNV test2 took
+0.82, 0.60 and 0.46 CPU seconds respectively, compared with 0.34, 0.34
+and 0.27 on main. The two SAX tests still use about 61 and 59 MiB,
+up from 50 MiB. The safe regression proves at one on both widths.
+The negative twin fails in the second outer iteration after four inner
+updates. Both twins also ran with ASan and UBSan on both widths.
+
+### Repeated costs before the inner-loop update
 
 These are independent repeats in both orders, two runs per build.
 The time column gives CPU seconds and the memory column gives peak
