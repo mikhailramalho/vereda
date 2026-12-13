@@ -1,4 +1,5 @@
 #include "analysis/writes.h"
+#include "analysis/andersen.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
@@ -566,6 +567,20 @@ struct Writes {
             result.pointerRoots.insert(o);
             continue;
           }
+          // Enumerate the source addresses, never assume the initial
+          // targets. The walker reads the slots from this frame and
+          // checks each of them against the complete havoc plan.
+          if (auto *load = dyn_cast<LoadInst>(o);
+              load && !inCallee && l.contains(load) &&
+              isa<Instruction>(load->getPointerOperand()) &&
+              l.contains(cast<Instruction>(load->getPointerOperand()))) {
+            auto slots = Andersen::globalSlots(*load);
+            if (!slots.empty()) {
+              for (auto [object, offset] : slots)
+                result.pointerSlots.push_back({object, offset, load});
+              continue;
+            }
+          }
           if (inCallee) {
             if (auto *arg = dyn_cast<Argument>(o)) {
               result.usesMappedRoots = true;
@@ -921,6 +936,16 @@ struct Writes {
         // earlier loads require their original binding, not another read.
         if (load->getFunction() == l.getHeader()->getParent() && !l.contains(load))
           refuse();
+        if (load->getFunction() != l.getHeader()->getParent()) {
+          auto fields = Andersen::globalSlots(*load, callSites);
+          if (!fields.empty()) {
+            for (auto [object, offset] : fields)
+              slots[load].push_back({object, offset, load});
+            out.push_back({load, 0, 0, 0});
+            memo.try_emplace(v, out);
+            return out;
+          }
+        }
         auto locations = resolve(load->getPointerOperand());
         SmallVector<LoopWrites::PointerSlot, 4> mapped;
         for (const Address &a : locations) {
@@ -1070,7 +1095,8 @@ LoopWrites scan(const Loop &l) {
     w.result.mayStoreProvenance |=
         storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
   if (w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
-      w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
+      w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty() ||
+      !w.result.pointerSlots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
     w.rejectRecursion();

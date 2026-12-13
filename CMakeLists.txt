@@ -38,6 +38,7 @@ add_library(libvereda STATIC
   src/analysis/differences.cpp
   src/analysis/explicit_state.cpp
   src/analysis/source_invariant.cpp
+  src/analysis/andersen.cpp
   src/analysis/candidates.cpp
   src/analysis/intervals.cpp
   src/analysis/loops.cpp
