@@ -28,4 +28,4 @@ The initial induction comparisons had a 30-second external limit. Main had 5 pro
 
 Restoring the default explicit search on the 12 sampled tasks in Problems 01–04 gave identical results with both binaries under a 20-second limit. All eight TRUE tasks were proved by exhaustion, with 29, 18, 31 and 169 states per problem respectively. Two FALSE tasks returned UNKNOWN at the shallow cap and two reached the external limit. No definite verdict was wrong or lost. Arithmetic updates in Problems 10–19 remain outside the constant-assignment experiment.
 
-Follow-up issues: measure induction and simple-path coverage on all constant-only ECA tasks on the benchmark box, and investigate relational invariants for arithmetic updates in Problems 10–19.
+Follow-up issues: #1787 (simple-path coverage on all constant-only ECA tasks, relational invariants for Problems 10–19).
