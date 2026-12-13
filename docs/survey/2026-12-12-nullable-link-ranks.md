@@ -66,4 +66,4 @@ address into a link must prevent the transition. Sanitized C executions
 agreed with the sample, using native 64-bit execution and 32-bit emulation
 because native 32-bit execution was blocked.
 
-Follow-up issues: Handle mutable links and later allocations through an inductive heap invariant, and prove progress for guarded updates beyond direct loads.
+Follow-up issues: #1778 (mutable links, later allocations and guarded updates).

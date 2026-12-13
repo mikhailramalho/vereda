@@ -4358,9 +4358,12 @@ private:
   // one iteration from a state that covers the start of every iteration
   // left (anyIteration) stands for them all, and the paths that leave l in
   // it go on after l. Its checks and the loops and calls in it are walked
-  // as in any iteration (#363). Do not use SCEV in a function with an
-  // llvm.assume, whose condition SCEV takes as known and the walker does
-  // not. Also avoid SCEV bounds that are constant: a deeper
+  // as in any iteration, so the bound decides only the loops neither SCEV
+  // nor a null-tested pointer walk can count (#363). False, with nothing
+  // walked, when l is not such a loop: it cannot be counted, it is in a
+  // function with an llvm.assume, whose condition SCEV takes as known and
+  // the walker does not, or its state cannot be covered so. Nor when SCEV
+  // bounds it by a constant: a deeper
   // bound unwinds it completely, with the exact values the havoc would
   // lose (a hash over a key's four bytes, after which every bucket became
   // possible, cost 62 uthash tasks their answer).
