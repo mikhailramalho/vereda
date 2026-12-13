@@ -446,6 +446,29 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
   return false;
 }
 
+// LLVM's bounded underlying-object lookup can stop partway through a
+// chain of GEPs. For whole-object writes the indices are immaterial.
+// Peel these and split selects explicitly, including shared subexpressions,
+// before asking LLVM about other roots. Keep the normal handling of phis.
+void destinationRoots(const Value *p, SmallVectorImpl<const Value *> &roots) {
+  SmallPtrSet<const Value *, 16> seen;
+  SmallVector<const Value *, 8> work{p};
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    if (auto *g = dyn_cast<GEPOperator>(v); g && g->getPointerOperandType()->isPointerTy())
+      work.push_back(g->getPointerOperand());
+    else if (auto *s = dyn_cast<SelectInst>(v)) {
+      work.push_back(s->getTrueValue());
+      work.push_back(s->getFalseValue());
+    } else
+      getUnderlyingObjects(v, roots);
+  }
+  if (roots.empty())
+    throw Unsupported("a loop transition mapping an unexplained pointer root");
+}
+
 struct Writes {
   const Loop &l;
   LoopWrites result;
@@ -453,7 +476,7 @@ struct Writes {
   SmallVector<const AllocaInst *, 4> calleeLocals;
   SmallVector<const Value *, 4> scanStrings;
   DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
-  SmallVector<const CallBase *, 8> callSites;
+  Callers callers;
   SmallSetVector<const Argument *, 4> formals;
   SmallSetVector<const Value *, 4> foreignRoots;
   SmallPtrSet<const Function *, 8> walked;
@@ -506,7 +529,10 @@ struct Writes {
       throw Unsupported("a loop transition over " + std::string(inst.getOpcodeName()));
     for (const Value *p : targets) {
       SmallVector<const Value *, 4> under;
-      getUnderlyingObjects(p, under);
+      if (inCallee)
+        destinationRoots(p, under);
+      else
+        getUnderlyingObjects(p, under);
       for (const Value *o : under) {
         auto *a = dyn_cast<AllocaInst>(o);
         // Unlike an arbitrary inttoptr, this address provably stays in the
@@ -530,15 +556,6 @@ struct Writes {
             if (auto *arg = dyn_cast<Argument>(o)) {
               result.usesMappedRoots = true;
               formals.insert(arg);
-              continue;
-            }
-            // A pointer loaded from a global slot names the same slot in
-            // every frame. The walker reads it at the loop's start and
-            // refuses unless the havoc plan leaves the slot unwritten, as for
-            // such a load in the loop's own body.
-            if (auto *load = dyn_cast<LoadInst>(o);
-                load && isa<GlobalVariable>(load->getPointerOperand())) {
-              result.pointerRoots.insert(o);
               continue;
             }
             result.usesMappedRoots = true;
@@ -618,7 +635,7 @@ struct Writes {
     if (!f->isDeclaration()) {
       result.directStoresOnly = false;
       calls[c.getFunction()].push_back(f);
-      callSites.push_back(&c);
+      callers[f].push_back(&c);
       if (walked.insert(f).second)
         pending.push_back(f);
       return;
@@ -681,9 +698,6 @@ struct Writes {
   // Only the loop's frame may supply SSA bindings to the walker. Acyclic
   // call graphs permit memoizing each formal without enumerating paths.
   void mapFormals() {
-    DenseMap<const Function *, SmallVector<const CallBase *, 4>> callers;
-    for (const CallBase *c : callSites)
-      callers[ir::calledFunction(*c)].push_back(c);
     const Function *owner = l.getHeader()->getParent();
     using Roots = SmallSetVector<const Value *, 4>;
     DenseMap<const Argument *, Roots> mapped;
@@ -741,9 +755,7 @@ struct Writes {
           continue;
         }
         SmallVector<const Value *, 4> roots;
-        getUnderlyingObjects(actual, roots);
-        if (roots.empty())
-          throw Unsupported("a loop transition mapping an unexplained pointer root");
+        destinationRoots(actual, roots);
         f.dependencies.append(roots);
       }
       return f;
@@ -850,13 +862,15 @@ struct Writes {
       } else if (auto *a = dyn_cast<Argument>(v)) {
         if (a->getParent() == l.getHeader()->getParent())
           refuse();
-        for (const CallBase *call : callSites)
-          if (ir::calledFunction(*call) == a->getParent()) {
-            const Value *actual = ir::calledArgument(*call, *a);
-            if (!actual)
-              refuse();
-            out.append(resolve(actual));
-          }
+        auto sites = callers.find(a->getParent());
+        if (sites == callers.end())
+          refuse();
+        for (const CallBase *call : sites->second) {
+          const Value *actual = ir::calledArgument(*call, *a);
+          if (!actual)
+            refuse();
+          out.append(resolve(actual));
+        }
         if (out.empty())
           refuse();
       } else if (auto *g = dyn_cast<GEPOperator>(v)) {
@@ -1023,12 +1037,9 @@ LoopWrites scan(const Loop &l) {
   }
   // Do this only after discovering all callees and call sites. In particular,
   // a scalar first actual cannot hide a pointer-derived second actual.
-  Callers callers;
-  for (const CallBase *c : w.callSites)
-    callers[ir::calledFunction(*c)].push_back(c);
   for (const StoreInst *s : w.result.stores)
     w.result.mayStoreProvenance |=
-        storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
+        storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), w.callers);
   if (w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
       w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())

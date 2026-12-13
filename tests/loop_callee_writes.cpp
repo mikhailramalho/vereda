@@ -68,6 +68,31 @@ define void @step(ptr captures(none) %p) {
 )";
 
 int main() {
+  // A long GEP chain must still expose both arms, even when the selected
+  // pointer crosses another call boundary before the store.
+  std::string deep = R"(define void @deep(ptr %p, ptr %q, i1 %c) {
+    %a0 = select i1 %c, ptr %p, ptr %q
+)";
+  for (unsigned i = 1; i <= 16; ++i)
+    deep += "  %a" + std::to_string(i) + " = getelementptr i8, ptr %a" +
+            std::to_string(i - 1) + ", i64 1\n";
+  auto both = [](auto &w, auto &f, auto &) {
+    assert(w.usesMappedRoots && w.objects.empty() && w.pointerRoots.size() == 2 &&
+           w.pointerRoots.contains(f.getArg(0)) && w.pointerRoots.contains(f.getArg(1)));
+  };
+  const char *call = "call void @deep(ptr %p, ptr %q, i1 true)";
+  inspect(Step + deep + "  call void @step(ptr %a16)\n  ret void\n}", call, both);
+  inspect(deep + "  store i32 1, ptr %a16\n  ret void\n}", call, both);
+  // A later call with an unsupported arm must invalidate the entire plan.
+  rejects(Step + deep + R"(  call void @step(ptr %a16)
+    ret void
+  }
+  define void @other(ptr %p, ptr %q) {
+    %frozen = freeze ptr %q
+    call void @deep(ptr %p, ptr %frozen, i1 false)
+    ret void
+  })", std::string(call) + "\ncall void @other(ptr %p, ptr %q)", "foreign instruction");
+
   inspect("declare i32 @external()", "%ignored = call i32 @external()",
           [](auto &w, auto &, auto &) {
     assert(w.externalEffects && !w.directStoresOnly && w.objects.empty());
