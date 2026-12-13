@@ -8,6 +8,7 @@
 #include <llvm/ADT/Hashing.h>
 #include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/StringRef.h>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +67,15 @@ struct ObjectName {
 struct SummaryTrace {
   size_t begin, end;
   encode::Term index, trips, guard;
+};
+
+// Only for a sole deterministic loop. The marker precedes the symbolic
+// iteration, whose end is exclusive. Never expand this as a nondet range.
+struct ScalarReplay {
+  size_t marker, end;
+  encode::Term index, trips, start, stride, count;
+  encode::Term accumulatorAtIndex, counterAtIndex;
+  bool inclusive;
 };
 
 class Trace {
@@ -136,9 +146,12 @@ public:
   size_t size() const { return steps.size(); }
   void truncate(size_t n) {
     steps.resize(n);
+    if (scalarReplay && scalarReplay->end > n)
+      scalarReplay.reset();
     while (!summaries.empty() && summaries.back().end > n)
       summaries.pop_back();
   }
+  std::optional<ScalarReplay> scalarReplay;
   void summarise(size_t begin, encode::Term index, encode::Term trips, encode::Term guard) {
     summaries.push_back({begin, size(), index, trips, guard});
   }

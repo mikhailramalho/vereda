@@ -1131,7 +1131,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
 
   // Witness replay substitutes concrete indices in summarised trace terms.
   // Their expression graphs must outlive the walk until replay finishes.
-  if (!state->resumable() && trace.summaryRanges().empty())
+  if (!state->resumable() && trace.summaryRanges().empty() && !trace.scalarReplay)
     terms.releaseWalkTables();
 
   auto isAssertion = [](const vereda::checks::Check &c) {

@@ -24,6 +24,14 @@
 
 namespace vereda::analysis {
 
+// A checked signed addition on every trip, with no other possible failure.
+struct ScalarAdd {
+  llvm::Value *start, *stride, *count;
+  unsigned counterIndex;
+  bool inclusive; // count >= 0 instead of count > 0
+};
+std::optional<ScalarAdd> scalarAdd(const llvm::Loop &loop, const llvm::LoopInfo &li);
+
 // Which ends of a path report a violation under the property checked; any
 // other end of a path in a loop body stops the loop early, which a summary
 // cannot express.

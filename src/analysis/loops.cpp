@@ -12,6 +12,101 @@ using namespace llvm;
 
 namespace vereda::analysis {
 
+// Certify the whole path to the backedge, independently of which checks
+// survived folding or which one the solver selected. In particular a second
+// checked operation *after* the add could fail in an earlier iteration.
+std::optional<ScalarAdd> scalarAdd(const Loop &loop, const LoopInfo &li) {
+  auto *header = loop.getHeader();
+  auto *entry = loop.getLoopPreheader();
+  auto *latch = loop.getLoopLatch();
+  if (!entry || !latch || entry != &header->getParent()->getEntryBlock() ||
+      !loop.isInnermost() || loop.getParentLoop() || !hasSingleElement(li) ||
+      !isa<UncondBrInst>(entry->getTerminator()))
+    return std::nullopt;
+
+  // Allow entry arguments, constants and masks (including github_5188).
+  // No calls, assumptions, poison inputs or unchecked prefix arithmetic.
+  auto input = [&](Value *v) {
+    auto *i = dyn_cast<Instruction>(v);
+    return isa<Argument, ConstantInt>(v) || (i && i->getParent() == entry);
+  };
+  for (Instruction &i : drop_end(*entry))
+    if (i.getOpcode() != Instruction::And || !i.getType()->isIntegerTy() ||
+        !input(i.getOperand(0)) || !input(i.getOperand(1)))
+      return std::nullopt;
+
+  auto *br = dyn_cast<CondBrInst>(header->getTerminator());
+  auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+  if (!cmp || cmp->hasSameSign() || cmp->getPredicate() != ICmpInst::ICMP_SGT ||
+      !loop.contains(br->getSuccessor(0)) || loop.contains(br->getSuccessor(1)))
+    return std::nullopt;
+  // The trap is a side exit, visited outside the symbolic body. Require
+  // the normal exit to return immediately so it cannot supply a different
+  // overflow claim, even if the add trap was folded away.
+  auto *exit = br->getSuccessor(1);
+  if (!isa<ReturnInst>(exit->getTerminator()) ||
+      !all_of(drop_end(*exit), [](Instruction &i) { return isa<PHINode>(i); }))
+    return std::nullopt;
+  auto *counter = dyn_cast<PHINode>(cmp->getOperand(0));
+  auto *limit = dyn_cast<ConstantInt>(cmp->getOperand(1));
+  if (!counter || counter->getParent() != header || !limit ||
+      !(limit->isMinusOne() || limit->isZero()) || counter->getType()->isIntegerTy(1))
+    return std::nullopt;
+  auto *dec = dyn_cast<BinaryOperator>(counter->getIncomingValueForBlock(latch));
+  auto *delta = dec ? dyn_cast<ConstantInt>(dec->getOperand(1)) : nullptr;
+  if (!delta || !delta->isMinusOne() || dec->getOpcode() != Instruction::Add ||
+      dec->getOperand(0) != counter || dec->hasNoUnsignedWrap())
+    return std::nullopt;
+
+  PHINode *acc = nullptr;
+  for (PHINode &phi : header->phis()) {
+    if (&phi == counter)
+      continue;
+    if (acc || !phi.getType()->isIntegerTy() || phi.getType()->isIntegerTy(1))
+      return std::nullopt;
+    acc = &phi;
+  }
+  if (!acc)
+    return std::nullopt;
+  auto *sum = dyn_cast<ExtractValueInst>(acc->getIncomingValueForBlock(latch));
+  auto *add = sum ? dyn_cast<IntrinsicInst>(sum->getAggregateOperand()) : nullptr;
+  if (!add || add->getIntrinsicID() != Intrinsic::sadd_with_overflow ||
+      sum->getIndices()[0] != 0 || !loop.contains(add) || add->getParent() == header)
+    return std::nullopt;
+  Value *stride = add->getArgOperand(0) == acc ? add->getArgOperand(1) : add->getArgOperand(0);
+  auto *start = acc->getIncomingValueForBlock(entry);
+  auto *count = counter->getIncomingValueForBlock(entry);
+  if ((add->getArgOperand(0) != acc && add->getArgOperand(1) != acc) ||
+      !input(stride) || !input(start) || !input(count))
+    return std::nullopt;
+
+  auto *test = dyn_cast<CondBrInst>(add->getParent()->getTerminator());
+  auto *overflow = test ? dyn_cast<ExtractValueInst>(test->getCondition()) : nullptr;
+  if (!overflow || overflow->getAggregateOperand() != add ||
+      overflow->getIndices()[0] != 1 || !loop.contains(test->getSuccessor(1)))
+    return std::nullopt;
+  auto *trap = test->getSuccessor(0);
+  auto *call = dyn_cast<IntrinsicInst>(&trap->front());
+  if (!call || call->getIntrinsicID() != Intrinsic::ubsantrap ||
+      !cast<ConstantInt>(call->getArgOperand(0))->isZero() || trap->size() != 2 ||
+      !isa<UnreachableInst>(trap->getTerminator()) || !trap->getSinglePredecessor())
+    return std::nullopt;
+
+  for (BasicBlock *bb : loop.blocks())
+    for (Instruction &i : *bb) {
+      if (&i == counter || &i == acc || &i == cmp || &i == br || &i == dec ||
+          &i == add || &i == sum || &i == overflow || &i == test || isa<UncondBrInst>(i))
+        continue;
+      // Clang's redundant decrement trap can leave a constant branch.
+      auto *branch = dyn_cast<CondBrInst>(&i);
+      auto *c = branch ? dyn_cast<ConstantInt>(branch->getCondition()) : nullptr;
+      if (!c || !loop.contains(branch->getSuccessor(c->isZero())))
+        return std::nullopt;
+    }
+  unsigned counterIndex = counter == &header->front() ? 0 : 1;
+  return ScalarAdd{start, stride, count, counterIndex, limit->isMinusOne()};
+}
+
 Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryInfoImpl &tlii,
              Counted counted, bool threads)
     : tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}

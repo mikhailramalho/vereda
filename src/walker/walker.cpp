@@ -3560,6 +3560,7 @@ private:
     }
     // Keep this separate from nondet ranges, whose witnesses can replay
     // each iteration. A scalar model state is not a concrete prefix replay.
+    size_t marker = trace.size();
     if (!sum.store && !sum.nondet) {
       Term entered = t.land(guard, t.ult(lower, trips));
       if (!t.isFalse(entered))
@@ -3576,6 +3577,16 @@ private:
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
+      if (traceBegin > marker && !begin && !summaryCount && callStack.empty() &&
+          !opts.induction && !threads)
+        if (auto shape = analysis::scalarAdd(*l, fi.li)) {
+          Term start = traceValue(shape->start), stride = traceValue(shape->stride);
+          Term count = traceValue(shape->count);
+          if (start && stride && count && first.size() == 2)
+            trace.scalarReplay = ScalarReplay{
+                marker, trace.size(), k, trips, start, stride, count,
+                first[1 - shape->counterIndex], first[shape->counterIndex], shape->inclusive};
+        }
       if (opts.witness && sum.nondet)
         trace.summarise(traceBegin, k, trips, guard);
       // Drop the back edge and the iteration's own exit.

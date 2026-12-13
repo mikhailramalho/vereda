@@ -130,6 +130,65 @@ size_t firstViolation(solver::Model &model, const walker::Trace &trace,
   return solved;
 }
 
+// The walker proved a straight-line entry and a single checked addition
+// on every backedge. Validate the finite domain and the actual failure in
+// this model before exposing any part of the symbolic iteration.
+static std::optional<APInt> firstOverflow(solver::Model &model, const walker::Trace &trace,
+                                          const checks::Check &claim, unsigned violated) {
+  using walker::Step;
+  if (!trace.scalarReplay || claim.property != checks::Property::ArithmeticOverflow ||
+      !trace.summaryRanges().empty())
+    return std::nullopt;
+  const auto &r = *trace.scalarReplay;
+  if (!model.reaches(trace[r.marker].guard))
+    return std::nullopt;
+  const APInt *start = model.value(r.start), *stride = model.value(r.stride);
+  const APInt *count = model.value(r.count), *trips = model.value(r.trips);
+  if (!start || !stride || stride->isZero() || !count || count->isNegative() || !trips)
+    return std::nullopt;
+
+  // count >= 0 includes the trip from zero to -1. Even INT_MAX + 1
+  // fits as an unsigned count. Compare before narrowing the index.
+  unsigned width = start->getBitWidth();
+  unsigned wide = std::max({width, count->getBitWidth(), trips->getBitWidth()}) + 1;
+  APInt domain = count->zext(wide) + unsigned(r.inclusive);
+  if (domain != trips->zext(wide))
+    return std::nullopt;
+
+  // The quotient counts successful additions. Both the full signed
+  // span and abs(INT_MIN) are representable after widening.
+  APInt distance = stride->isNegative()
+                       ? start->sext(wide) - APInt::getSignedMinValue(width).sext(wide)
+                       : APInt::getSignedMaxValue(width).sext(wide) - start->sext(wide);
+  APInt k = distance.udiv(stride->sext(wide).abs());
+  if (k.uge(domain))
+    return std::nullopt;
+  k = k.trunc(r.index.width());
+  auto at = [&](encode::Term term) { return model.atIteration(term, r.index, k); };
+  const APInt *acc = model.value(at(r.accumulatorAtIndex));
+  const APInt *counter = model.value(at(r.counterAtIndex));
+  if (!acc || *acc != *start + *stride * k.zextOrTrunc(width) ||
+      !counter || *counter != *count - k.zextOrTrunc(count->getBitWidth()))
+    return std::nullopt;
+  bool found = false;
+  // The trap block is outside LoopInfo's backedge region. Check the
+  // entire trace for its unique claim, but replay only body assignments.
+  for (size_t i = 0; i < trace.size(); ++i) {
+    const auto &step = trace[i];
+    if (i == r.marker)
+      continue;
+    if (step.kind == Step::Check) {
+      if (i < r.marker || found || step.check != violated ||
+          !model.reaches(at(step.guard)) || !model.reaches(at(claim.violated)))
+        return std::nullopt;
+      found = true;
+    } else if (step.kind != Step::Assignment && step.kind != Step::Branch) {
+      return std::nullopt;
+    }
+  }
+  return found ? std::optional<APInt>(k) : std::nullopt;
+}
+
 void printCounterexample(solver::Model &model, const walker::Trace &trace,
                          const checks::Checks &checks, unsigned violated, raw_ostream &os,
                          bool showLibraryStates) {
@@ -176,7 +235,26 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   SmallString<128> keyBuf;
   std::string textBuf;
   bool abstractSuffix = false;
-  for (const walker::Step &step : trace) {
+  auto iteration = firstOverflow(model, trace, checks[violated], violated);
+  for (size_t pos = 0; pos < trace.size(); ++pos) {
+    const auto &original = trace[pos];
+    walker::Step replay;
+    if (iteration && pos >= trace.scalarReplay->marker) {
+      const auto &r = *trace.scalarReplay;
+      if (pos == r.marker) {
+        os << "\n[SCALAR REPLAY] First overflow at iteration "
+           << toString(*iteration, 10, false) << " (zero-based)\n";
+        continue;
+      }
+      if (original.kind == walker::Step::Check || pos >= r.end)
+        break;
+      if (original.kind != walker::Step::Assignment)
+        continue;
+      replay = original;
+      replay.guard = model.atIteration(original.guard, r.index, *iteration);
+      replay.value = model.atIteration(original.value, r.index, *iteration);
+    }
+    const walker::Step &step = replay.guard ? replay : original;
     if (step.kind == walker::Step::ScalarSummary) {
       const APInt *entered = model.value(step.guard);
       if (!abstractSuffix && (!entered || !entered->isZero())) {

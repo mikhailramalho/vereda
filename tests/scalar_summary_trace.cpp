@@ -116,6 +116,47 @@ int main() {
   assert(text(resumed).find("x = 2;") != std::string::npos);
   witnessResult(resumed, true);
 
+  // The solver's index is 1. The first overflow of INT_MAX + k*INT_MIN
+  // is at k=1, and that of 0 + k is at INT_MAX. No prefix expansion.
+  auto certified = [&](int startValue, int strideValue, unsigned k) {
+    walker::Trace trace;
+    auto initial = t.bv(startValue, 32), stride = t.bv(strideValue, 32);
+    auto count = t.bv(INT32_MAX, 32);
+    auto acc = t.add(initial, t.mul(index, stride));
+    auto guard = t.eq(index, t.bv(k, 32));
+    trace.add(walker::Step::ScalarSummary, t.boolean(true), summary, "");
+    trace.add(walker::Step::Assignment, t.boolean(true), start, "prod", acc);
+    trace.scalarReplay = walker::ScalarReplay{0, trace.size(), index, t.bv(1LL << 31, 32),
+                                              initial, stride, count, acc, t.sub(count, index),
+                                              true};
+    trace.add(walker::Step::Check, guard, target, ""); // side exit
+    return trace;
+  };
+  auto saved = checks[0];
+  checks[0].property = checks::Property::ArithmeticOverflow;
+  auto large = certified(0, 1, INT32_MAX);
+  assert(text(large).find("prod = 2147483647;") != std::string::npos);
+  assert(large.summaryRanges().empty());
+  assert(text(certified(INT32_MAX, INT32_MIN, 1)).find("prod = -1;") != std::string::npos);
+  auto fallback = [&](const walker::Trace &trace) {
+    auto out = text(trace);
+    assert(out.find("ABSTRACT SUMMARY") != std::string::npos);
+    assert(out.find("prod =") == std::string::npos);
+  };
+  fallback(certified(0, 0, 1));
+  fallback(certified(INT32_MAX, 1, 1)); // step guard false at k=0
+  checks[0].violated = t.eq(index, t.bv(1, 32));
+  fallback(large); // claim false at the threshold
+  checks[0].violated = t.boolean(true);
+  large.scalarReplay->inclusive = false;
+  fallback(large); // inconsistent trip count
+  large.scalarReplay->trips = large.scalarReplay->count;
+  fallback(large); // threshold equals the exclusive bound
+  fallback(certified(INT32_MIN, 1, UINT32_MAX));
+  checks[0] = saved;
+  large.truncate(1);
+  assert(!large.scalarReplay);
+
   walker::Trace nondet;
   nondet.add(walker::Step::ScalarSummary, t.boolean(false), summary, "");
   size_t begin = nondet.size();
