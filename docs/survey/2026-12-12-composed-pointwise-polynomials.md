@@ -237,10 +237,10 @@ and return 0 for safe. Those native runs preceded the new 8 GiB policy.
 
 An initial attempt was interrupted by host memory pressure. Resumed builds use
 at most eight jobs, CTest at most six, and every verifier/task has an 8 GiB
-address-space cap on CPUs 20–29. Early SIGKILLs are repeated alone; ordinary
+address-space cap. Early SIGKILLs are repeated alone; ordinary
 60-second deadline kills remain timeouts. Benchmark and CTest phases are kept
 separate. The comparison main is d7e67cdc8, which already has #1675; the
-worktree base is 875bafb23 with main merged. Timings are guides on this shared
+change is based on 875bafb23 with main merged. Timings are guides on this shared
 machine and are not optimization criteria.
 
 The final build and all nine targeted unit/C regression runs pass. The
@@ -287,4 +287,4 @@ The historical uncapped measurements above and the interrupted pilot are not
 used as this comparison. The review report retains all 144 per-task verdicts,
 wall observations and peak resident memory for both binaries.
 
-Follow-up issues: #1684 (preceding-index recurrences, scalar accumulators, indp5, retained-state peak memory), #1363 (exact-product step scheduling), #1439 (remaining array recurrences).
+Follow-up issues: #1684 (preceding-index recurrences, scalar accumulators, indp5, retained-state peak memory), #1363 (exact-product step scheduling), #1439 (remaining array recurrences), #1768 (step hang on a cubic recurrence with array summaries off).
