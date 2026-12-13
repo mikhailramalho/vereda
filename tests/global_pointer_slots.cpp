@@ -171,9 +171,95 @@ static void check(unsigned bits) {
   assert(through("copied").empty());
 }
 
+static void checkPhis(unsigned bits) {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    @a = global [64 x ptr] zeroinitializer
+    @b = global [64 x ptr] zeroinitializer
+
+    define ptr @read(ptr %address) {
+      %value = load ptr, ptr %address
+      ret ptr %value
+    }
+    define void @loop(i1 %cond, ptr %unknown, i32 %index) {
+    entry:
+      br label %header
+    header:
+      %fixed = phi ptr [ @a, %entry ], [ @b, %join ]
+      %cycle = phi ptr [ @a, %entry ], [ %again, %join ]
+      %atHeader = load ptr, ptr %fixed
+      br i1 %cond, label %left, label %join
+    left:
+      br label %join
+    join:
+      %choice = phi ptr [ @a, %header ], [ @b, %left ]
+      %partial = phi ptr [ @a, %header ], [ %unknown, %left ]
+      %tainted = phi ptr [ @a, %header ], [ %fixed, %left ]
+      %again = phi ptr [ @b, %header ], [ %cycle, %left ]
+      %slot = getelementptr ptr, ptr %choice, i32 1
+      %merged = load ptr, ptr %slot
+      %good = call ptr @read(ptr %slot)
+      %bad = call ptr @read(ptr %tainted)
+      %missing = load ptr, ptr %partial
+      %dependent = load ptr, ptr %tainted
+      %recurrence = load ptr, ptr %again
+      %masked = and i32 %index, 63
+      %addr = getelementptr ptr, ptr %choice, i32 %masked
+      %many = load ptr, ptr %addr
+      br label %header
+    }
+    define ptr @irreducible(i1 %cond) {
+    entry:
+      br i1 %cond, label %first, label %second
+    first:
+      %address = phi ptr [ @a, %entry ], [ @b, %second ]
+      %value = load ptr, ptr %address
+      br i1 %cond, label %second, label %exit
+    second:
+      br label %first
+    exit:
+      ret ptr %value
+    }
+    define ptr @unreachablePred() {
+    entry:
+      br label %join
+    dead:
+      br label %join
+    join:
+      %address = phi ptr [ @a, %entry ], [ @b, %dead ]
+      %value = load ptr, ptr %address
+      ret ptr %value
+    }
+  )",
+                                    error, context);
+  assert(module);
+  module->setDataLayout(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  assert(!verifyModule(*module, &errs()));
+  auto *loop = module->getFunction("loop");
+  auto var = [&](StringRef name) { return loop->getValueSymbolTable()->lookup(name); };
+  auto load = [&](StringRef function) -> const LoadInst & {
+    return *cast<LoadInst>(module->getFunction(function)->getValueSymbolTable()->lookup("value"));
+  };
+  auto slots = globalPointerSlots(*cast<LoadInst>(var("merged")));
+  using T = std::pair<const Value *, uint64_t>;
+  assert(slots.size() == 2 && is_contained(slots, T(module->getNamedGlobal("a"), bits / 8)) &&
+         is_contained(slots, T(module->getNamedGlobal("b"), bits / 8)));
+  auto *good = cast<CallBase>(var("good"));
+  auto *bad = cast<CallBase>(var("bad"));
+  assert(globalPointerSlots(load("read"), {good}) == slots);
+  assert(globalPointerSlots(load("read"), {good, bad}).empty());
+  for (auto name : {"atHeader", "missing", "dependent", "recurrence", "many"})
+    assert(globalPointerSlots(*cast<LoadInst>(var(name))).empty());
+  for (auto name : {"irreducible", "unreachablePred"})
+    assert(globalPointerSlots(load(name)).empty());
+}
+
 int main() {
   checkIndices(32);
   checkIndices(64);
+  checkPhis(32);
+  checkPhis(64);
   check(32);
   check(64);
 }
