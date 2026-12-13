@@ -26,6 +26,7 @@
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/WithColor.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -2368,6 +2369,10 @@ static int run(int argc, char **argv) {
       if (witnessInfo && property == Property::UnreachCall && retained) {
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
+        std::unique_ptr<MemoryBuffer> declarations;
+        if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
+          if (auto buffer = MemoryBuffer::getFile(path))
+            declarations = std::move(*buffer);
         std::vector<const vereda::analysis::Candidate *> checked;
         auto reached = [&](const BasicBlock *header) {
           auto it = witnessReached.find(header);
@@ -2376,7 +2381,8 @@ static int run(int argc, char **argv) {
           return it->second;
         };
         auto emit = [&](const auto &candidate) {
-          if (auto source = vereda::analysis::sourceInvariant(candidate))
+          if (auto source = vereda::analysis::sourceInvariant(
+                  candidate, declarations ? declarations->getBuffer() : StringRef()))
             invariants.push_back({source->first, source->second});
         };
         // Retirement clears step evidence. The all-visits proof is indexed
