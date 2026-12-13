@@ -1,5 +1,5 @@
 #include "analysis/writes.h"
-#include "analysis/andersen.h"
+#include "analysis/global_pointer_slots.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
@@ -574,7 +574,7 @@ struct Writes {
               load && !inCallee && l.contains(load) &&
               isa<Instruction>(load->getPointerOperand()) &&
               l.contains(cast<Instruction>(load->getPointerOperand()))) {
-            auto slots = Andersen::globalSlots(*load);
+            auto slots = globalPointerSlots(*load);
             if (!slots.empty()) {
               for (auto [object, offset] : slots)
                 result.pointerSlots.push_back({object, offset, load});
@@ -937,7 +937,7 @@ struct Writes {
         if (load->getFunction() == l.getHeader()->getParent() && !l.contains(load))
           refuse();
         if (load->getFunction() != l.getHeader()->getParent()) {
-          auto fields = Andersen::globalSlots(*load, callSites);
+          auto fields = globalPointerSlots(*load, callSites);
           if (!fields.empty()) {
             for (auto [object, offset] : fields)
               slots[load].push_back({object, offset, load});
