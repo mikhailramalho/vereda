@@ -46,6 +46,49 @@ const SCEV *Loops::evolution(Value *v, const Loop *l) {
   return SCEVParameterRewriter::rewrite(e, se, cache.find(l)->second->recurrences);
 }
 
+namespace {
+// At scope exit SCEV expands C(count,2) into a division, obscuring the
+// polynomial in the enclosing index. Compose it first in the binomial basis.
+class InnerSum : public SCEVRewriteVisitor<InnerSum> {
+  const Loop *outer;
+
+public:
+  InnerSum(ScalarEvolution &se, const Loop *outer) : SCEVRewriteVisitor(se), outer(outer) {}
+
+  const SCEV *visitAddRecExpr(const SCEVAddRecExpr *ar) {
+    const Loop *inner = ar->getLoop();
+    Type *ty = ar->getType();
+    if (inner->getParentLoop() != outer || !ar->isQuadratic() || !ty->isIntegerTy())
+      return ar;
+    const SCEV *count = SE.getBackedgeTakenCount(inner);
+    if (isa<SCEVCouldNotCompute>(count) || SE.isLoopInvariant(count, outer))
+      return ar;
+
+    // A wrap in the count can change C(count,2) modulo 2^w. Require
+    // affinity AFTER unsigned conversion to w+1 bits. In particular a
+    // wrapping narrow counter cannot just be extended coefficient-wise.
+    auto *wide = IntegerType::get(ty->getContext(), ty->getIntegerBitWidth() + 1);
+    auto *n = dyn_cast<SCEVAddRecExpr>(SE.getTruncateOrZeroExtend(count, wide));
+    if (!n || n->getLoop() != outer || !n->isAffine())
+      return ar;
+    const SCEV *a = n->getStart(), *b = n->getOperand(1);
+    auto low = [&](const SCEV *x) { return SE.getTruncateExpr(x, ty); };
+    auto choose = [&](const SCEV *x) {
+      const SCEV *prev = SE.getMinusSCEV(x, SE.getOne(wide));
+      return low(SE.getUDivExpr(SE.getMulExpr(x, prev), SE.getConstant(wide, 2)));
+    };
+    // C(a+b*k,2) has first difference a*b+C(b,2) at zero
+    // and constant second difference b*b, including for negative b.
+    SmallVector<SCEVUse, 3> coeffs{
+        choose(a), SE.getAddExpr(low(SE.getMulExpr(a, b)), choose(b)),
+        low(SE.getMulExpr(b, b))};
+    const SCEV *pairs = SE.getAddRecExpr(coeffs, outer, SCEV::FlagAnyWrap);
+    return SE.getAddExpr(ar->getStart(), SE.getMulExpr(ar->getOperand(1), low(n)),
+                         SE.getMulExpr(ar->getOperand(2), pairs));
+  }
+};
+} // namespace
+
 // Fold completed inner loops, including recurrences recovered for their
 // accumulators, before deriving the enclosing loop's update.
 const SCEV *Loops::atScope(Value *v, const Loop *l) {
@@ -55,7 +98,7 @@ const SCEV *Loops::atScope(Value *v, const Loop *l) {
     if (it != cache.end() && it->second && !it->second->recurrences.empty())
       e = SCEVParameterRewriter::rewrite(e, se, it->second->recurrences);
   }
-  return se.getSCEVAtScope(e, l);
+  return se.getSCEVAtScope(InnerSum(se, l).visit(e), l);
 }
 
 // The walker encodes floats with the solver's own terms, which a summary
@@ -318,15 +361,16 @@ std::optional<Summary> Loops::match(const Loop *l) {
               se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())),
               step, l, SCEV::FlagAnyWrap);
         else if (auto *delta = dyn_cast<SCEVAddRecExpr>(step);
-                 delta && delta->getLoop() == l && delta->isAffine() &&
-                 se.isLoopInvariant(delta->getStart(), l) &&
-                 se.isLoopInvariant(delta->getStepRecurrence(se), l)) {
-          // Integrate a + b*k in the ring of bitvectors. All coefficients
-          // must be invariant once the recurrences proved for other header
-          // phis are substituted.
-          SmallVector<SCEVUse, 3> coefficients{
-              se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())),
-              delta->getStart(), delta->getStepRecurrence(se)};
+                 delta && delta->getLoop() == l && delta->getNumOperands() <= 3 &&
+                 all_of(delta->operands(), [&](const SCEV *op) {
+                   return se.isLoopInvariant(op, l);
+                 })) {
+          // Summing C(k,r) from k=0 to n-1 gives C(n,r+1).
+          // Prepend the initial value to integrate through degree two.
+          SmallVector<SCEVUse, 4> coefficients{
+              se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader()))};
+          for (const SCEV *op : delta->operands())
+            coefficients.push_back(op);
           sum.recurrences[&phi] =
               se.getAddRecExpr(coefficients, l, SCEV::FlagAnyWrap);
         }

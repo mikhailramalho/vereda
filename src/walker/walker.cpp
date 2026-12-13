@@ -4468,14 +4468,14 @@ private:
           auto it = frame.iteration.find(ar->getLoop());
           n = it == frame.iteration.end() ? Term() : t.bv(APInt(64, it->second));
         }
-        if (ar->getNumOperands() > 3 || !n || (pointer && !ar->isAffine()))
+        if (ar->getNumOperands() > 4 || !n || (pointer && !ar->isAffine()))
           return {};
         Term start = ops[0], step = ops[1];
         if (pointer)
           res = mem.advance(start, t.mul(enc.resize(step, ptrBits, true), enc.resize(n, ptrBits, false)));
         else {
           res = t.add(start, t.mul(step, enc.resize(n, w, false)));
-          if (ar->getNumOperands() == 3) {
+          if (ar->getNumOperands() >= 3) {
             // C(n,2) needs one more bit of n than its result: truncating n
             // to w bits first loses the high bit after division by two.
             // Divide the even factor before multiplying, so multiplication
@@ -4488,6 +4488,14 @@ private:
             Term b = t.ite(even, prev, t.udiv(prev, two));
             Term choose = enc.resize(t.mul(a, b), w, false);
             res = t.add(res, t.mul(ops[2], choose));
+            if (ar->getNumOperands() == 4) {
+              // 3*C(n,3) = C(n,2)*(n-2). Three is invertible modulo
+              // 2^w, so this division loses no bits even after wrap.
+              Term factor = enc.resize(t.sub(wide, two), w, false);
+              Term inverse = t.bv(APInt(w, 3).multiplicativeInverse());
+              Term cubic = t.mul(t.mul(choose, factor), inverse);
+              res = t.add(res, t.mul(ops[3], cubic));
+            }
           }
         }
         break;
