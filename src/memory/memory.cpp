@@ -2998,6 +2998,13 @@ Memory::TableBytes Memory::tableBytes(Term root) {
   return result;
 }
 
+bool Memory::stablePointerSource(const State &st, Term slot, Term value) {
+  // Integer bytes are decoded against the allocation table at load time.
+  // Zero remains null. Otherwise require stored pointer provenance matching
+  // the loaded object, which the closure has checked is a real object.
+  return t.isTrue(isNull(value)) || t.isTrue(t.eq(readByte(st, slot).prov, object(value)));
+}
+
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
   // Distribute only choices of slots in fixed objects. Other leaves can be

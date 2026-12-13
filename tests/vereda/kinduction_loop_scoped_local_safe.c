@@ -1,10 +1,9 @@
 // RUN: --property unreach-call -m32 --k-induction --max-k-step 8
 // RUN: --property unreach-call -m64 --k-induction --max-k-step 8
-// A local of the loop's body block is one object of main's frame whose life
-// starts and ends in every iteration; it belongs to the header state, and the
-// step still refuses it.
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT-NOT: Proved by k-induction
+// Each iteration resets the private buffer and changes only byte i.
+// Its neighbor stays 1, so the two bytes always sum to 3.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Proved by k-induction
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 unsigned char state = 3;
