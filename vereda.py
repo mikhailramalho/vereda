@@ -420,6 +420,12 @@ def main():
         # and a violation witness only for a call to reach_error.
         if "--witness" not in names:
             rest += ["--witness", "witness.yml"]
+        # SV-COMP assumes "that the functions malloc and alloca always return a
+        # valid pointer, i.e., the memory allocation never fails" (rules,
+        # Benchmark Verification Tasks), as ESBMC's SV-COMP runs do
+        # (esbmc-wrapper.py). A size that cannot fit still fails.
+        if "--force-malloc-success" not in names:
+            rest.append("--force-malloc-success")
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
         # Since clang 22, a trap's location is line 0 of an artificial
