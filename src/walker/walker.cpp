@@ -43,6 +43,38 @@ namespace vereda::walker {
 
 namespace {
 
+// Test an interval on each possible value of a merged cell. Literal
+// assignments in the interval then fold to true, leaving only the paths
+// carrying an unchecked value. Visit the choice DAG once, bottom up.
+Term candidateInRange(encode::Terms &t, Term value, const ConstantRange &range) {
+  if (range.isFullSet())
+    return t.boolean(true);
+  auto test = [&](Term x) {
+    return t.ult(t.sub(x, t.bv(range.getLower())),
+                 t.bv(range.getUpper() - range.getLower()));
+  };
+  Term guard, yes, no;
+  if (!t.choice(value, guard, yes, no))
+    return test(value);
+  DenseMap<const void *, Term> results;
+  SmallVector<Term, 16> work{value};
+  while (!work.empty()) {
+    Term x = work.back();
+    if (!t.choice(x, guard, yes, no))
+      results[x.id()] = test(x);
+    else if (!results.contains(yes.id())) {
+      work.push_back(yes);
+      continue;
+    } else if (!results.contains(no.id())) {
+      work.push_back(no);
+      continue;
+    } else
+      results[x.id()] = t.ite(guard, results.lookup(yes.id()), results.lookup(no.id()));
+    work.pop_back();
+  }
+  return results.lookup(value.id());
+}
+
 // Per-function CFG facts, computed once.
 struct FunctionInfo {
   explicit FunctionInfo(Function &f)
@@ -320,12 +352,12 @@ public:
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
-        // Loops of callees called from a loop body are unrolled inside it.
-        for (const Function *callee : done)
-          if (inductionContexts.contains({callee, 0}) &&
-              !info(*const_cast<Function *>(callee)).li.empty() &&
-              !enteredOnce(f, callee, done))
-            throw Unsupported("k-induction needs one unnested loop, entered once");
+        // A static loop cannot be both a sequential transition and an
+        // inner unrolling in the same walk.
+        for (Loop *inner : inductionInnerLoops)
+          if (!inner->getParentLoop() &&
+              inductionContexts.contains({inner->getHeader()->getParent(), 0}))
+            throw Unsupported("k-induction with both outer and inner calls to a loop");
         auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
         inductionLoop = info(selected).li.getLoopFor(opts.inductionHeader);
         if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
@@ -334,7 +366,8 @@ public:
         assumedViolations = t.boolean(false);
       }
       if (!inductionLoop || threads ||
-          !enteredOnce(f, inductionLoop->getHeader()->getParent(), done))
+          (opts.inductionPath.empty() &&
+           !enteredOnce(f, inductionLoop->getHeader()->getParent(), done)))
         throw Unsupported("k-induction needs one unnested loop, entered once");
     }
     for (Argument &arg : f.args())
@@ -827,7 +860,12 @@ private:
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
     struct Tracker : CaptureTracker {
+      bool local;
       bool exposed = false;
+      explicit Tracker(bool local) : local(local) {}
+      bool shouldExplore(const Use *u) override {
+        return !local || !analysis::volatileAddressUse(u);
+      }
       SmallVector<const Value *, 8> work;
       SmallPtrSet<const Value *, 16> seen;
       void tooManyUses() override { exposed = true; }
@@ -869,7 +907,7 @@ private:
     };
     auto [it, inserted] = exposes.try_emplace(v, true);
     if (inserted) {
-      Tracker tracker;
+      Tracker tracker(isa<AllocaInst>(v));
       tracker.work.push_back(v);
       while (!tracker.work.empty() && !tracker.exposed) {
         const Value *p = tracker.work.pop_back_val();
@@ -2480,8 +2518,8 @@ private:
   }
 
   // Admit one outer loop across the reachable functions, with checked inner
-  // unrolling at every depth, or several outer loops across functions entered
-  // once (inductionHeaders).
+  // unrolling at every depth, or sequential outer invocations selected by
+  // header and, for repeated calls, the full call path.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
@@ -2537,9 +2575,18 @@ private:
         throw Unsupported("k-induction with an indirect call");
       StringRef n = callee->getName();
       if (inside) {
-        // Its markers change the life of that private object only.
-        if (isa<LifetimeIntrinsic>(c) && privateLocal(c->getArgOperand(0)))
-          continue;
+        if (isa<LifetimeIntrinsic>(c)) {
+          const Value *v = c->getArgOperand(0);
+          if (privateLocal(v))
+            continue;
+          // In the loop's own frame the allocation survives the backedge.
+          // Admit only private storage whose markers leave both lifetime
+          // and leak state untouched. loopWrites still audits its bytes.
+          auto *a = dyn_cast<AllocaInst>(v);
+          if (!body && a && a->isStaticAlloca() && !trackExitRoots && !mortal(*a) &&
+              !analysis::localAddressCaptured(a))
+            continue;
+        }
         if (n.starts_with("llvm.lifetime") || n.starts_with("llvm.stacksave") ||
             n.starts_with("llvm.stackrestore"))
           throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
@@ -2801,9 +2848,7 @@ private:
       if (c.modulus)
         sum = t.urem(sum, t.bv(*c.modulus));
       for (const ConstantRange &r : c.allowed)
-        in = t.lor(in, r.isFullSet() ? t.boolean(true)
-                                     : t.ult(t.sub(sum, t.bv(r.getLower())),
-                                             t.bv(r.getUpper() - r.getLower())));
+        in = t.lor(in, candidateInRange(t, sum, r));
     }
     if (c.ifSignedLE)
       in = t.lor(t.lnot(t.sle(enc.value(c.ifSignedLE->first), enc.value(c.ifSignedLE->second))), in);
@@ -2821,16 +2866,20 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
-    if (!opts.induction && opts.candidates->observeBaseHeaders) {
-      auto &visits = opts.candidates->baseVisits[l->getHeader()];
-      visits.clear();
+    bool base = !opts.induction && opts.candidates->observeBaseHeaders;
+    auto *step = opts.candidateTransition;
+    if (base || (step && assume && opts.induction == 1)) {
+      auto &visits = base ? opts.candidates->baseVisits[l->getHeader()]
+                          : (check ? step->goals : step->hypotheses)[l->getHeader()];
+      if (base)
+        visits.clear();
       for (Arrival &a : arrivals) {
         auto previousContext = mem.getContext();
         mem.setContext(a.guard);
         llvm::scope_exit restoreContext([&] { mem.setContext(previousContext); });
         Candidates::BaseVisit visit{a.guard, {}};
         analysis::CandidateValues constants;
-        bool captureConstants = t.isTrue(a.guard) &&
+        bool captureConstants = base && t.isTrue(a.guard) &&
                                 !opts.candidates->entryValues.contains(l->getHeader());
         for (const auto &c : opts.candidates->list) {
           if (c.header != l->getHeader() || !evaluable(c, l, fi))
@@ -2861,7 +2910,8 @@ private:
           opts.candidates->entryValues.try_emplace(l->getHeader(), std::move(constants));
         visits.push_back(std::move(visit));
       }
-      opts.candidates->firstBaseVisits.try_emplace(l->getHeader(), visits);
+      if (base)
+        opts.candidates->firstBaseVisits.try_emplace(l->getHeader(), visits);
     }
     if (!is_contained(opts.candidates->headers, l->getHeader()))
       opts.candidates->headers.push_back(l->getHeader());
@@ -3251,7 +3301,12 @@ private:
       if (!inserted)
         it->second = t.lor(it->second, guard);
     }
-    if (opts.induction && l == inductionLoop) {
+    // Other invocations of the same IR loop are ordinary sequential loops.
+    // Their exits feed the selected call, or end the path after its step.
+    if (opts.induction && l == inductionLoop &&
+        (opts.inductionPath.empty() ||
+         llvm::equal(opts.inductionPath, map_range(reverse(callStack),
+             [](const Caller &caller) { return caller.state.call; })))) {
       if (stateless(l)) {
         if (frame.arrivals[header].empty())
           return;
@@ -3860,14 +3915,62 @@ private:
     transitions->push_back(std::move(tr));
   }
 
+  // A null header value must leave before any link load. In particular,
+  // a test after an unconditional load does not justify a terminal node.
+  static bool nullExits(Loop *l, PHINode &phi, ArrayRef<const LoadInst *> links) {
+    BasicBlock *header = l->getHeader();
+    auto *branch = dyn_cast<CondBrInst>(header->getTerminator());
+    auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+    if (!cmp || !cmp->isEquality() ||
+        !((cmp->getOperand(0) == &phi && isa<ConstantPointerNull>(cmp->getOperand(1))) ||
+          (cmp->getOperand(1) == &phi && isa<ConstantPointerNull>(cmp->getOperand(0)))))
+      return false;
+    return !l->contains(branch->getSuccessor(cmp->getPredicate() == ICmpInst::ICMP_NE)) &&
+           llvm::none_of(links, [&](const LoadInst *load) {
+             return load->getParent() == header || !l->contains(load);
+           });
+  }
+
+  // Include choice nodes as well as concrete pointers. Sharing a suffix
+  // is harmless, but an edge to an already visited node can close a cycle.
+  struct LinkGraph {
+    struct Node {
+      size_t incoming = 0;
+      SmallVector<const void *, 2> successors;
+    };
+    DenseMap<const void *, Node> nodes;
+
+    void edge(Term from, Term to) {
+      nodes[from.id()].successors.push_back(to.id());
+      ++nodes[to.id()].incoming;
+    }
+
+    bool acyclic() {
+      SmallVector<const void *, 16> ready;
+      for (auto &[id, node] : nodes)
+        if (!node.incoming)
+          ready.push_back(id);
+      size_t removed = 0;
+      while (!ready.empty()) {
+        ++removed;
+        for (const void *to : nodes.find(ready.pop_back_val())->second.successors)
+          if (!--nodes.find(to)->second.incoming)
+            ready.push_back(to);
+      }
+      return removed == nodes.size();
+    }
+  };
+
   // Cover every header state from iteration first onward. Written objects
   // and phis are fresh unless an affine recurrence proves a prefix containing
   // every earlier write. Bytes outside those prefixes keep their entry values.
   // Throws Unsupported when the existing whole-object policy cannot apply.
   SmallVector<Term, 2> anyIteration(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
                                   Term &guard, const encode::Encoder::Facts &facts,
-                                  unsigned first = 0) {
+                                  unsigned first = 0, bool requireLinkRank = false) {
     BasicBlock *header = l->getHeader();
+    if (requireLinkRank && l == heap.loop)
+      throw Unsupported("a heap summary without a link rank");
     if (l == heap.loop)
       return heapHeader(header, st);
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
@@ -3878,10 +3981,12 @@ private:
       Type *type;
     };
     SmallVector<LoadedSlot, 4> linkSlots;
+    bool ranked = false;
+    bool nullableLinks = false;
     SmallPtrSet<const Value *, 16> phiObjects;
     bool symbolicPointerObject = false;
     bool symbolicRootsAreArguments = true;
-    for (PHINode &phi : header->phis()) {
+    for (auto [index, phi] : llvm::enumerate(header->phis())) {
       if (!containsPointer(phi.getType()))
         continue;
       if (!phi.getType()->isPointerTy() || phi.getType()->getPointerAddressSpace())
@@ -3986,6 +4091,15 @@ private:
             throw Unsupported("a loop pointer recurrence with a varying link address");
           offsets.push_back(*offset);
         }
+        bool terminal = nullExits(l, phi, links);
+        // A finite domain alone gives no progress. Every back edge must
+        // take a link, with no stuttering, reset or alternative update.
+        bool rank = requireLinkRank && terminal;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i)
+          if (l->contains(phi.getIncomingBlock(i)) &&
+              !is_contained(links, dyn_cast<LoadInst>(phi.getIncomingValue(i))))
+            rank = false;
+        LinkGraph graph;
         auto &values = pointerValues[&phi];
         DenseSet<const void *> seenValues;
         auto include = [&](Term value, StringRef source) {
@@ -4005,6 +4119,10 @@ private:
               throw Unsupported("a loop pointer recurrence with an unknown object or offset: " +
                                 header->getParent()->getName().str() + ": " + phi.getName().str() +
                                 " (" + source.str() + ")");
+            if (rank) {
+              graph.edge(p, yes);
+              graph.edge(p, no);
+            }
             pending.push_back(yes);
             pending.push_back(no);
           }
@@ -4015,8 +4133,18 @@ private:
             throw Unsupported("a loop pointer recurrence with an unbound seed");
           include(p, "seed");
         }
+        // At an unwind cut the snapshot is already partway through the
+        // walk. Include the actual frontier as well as the fixed roots.
+        if (requireLinkRank)
+          for (const Arrival &a : frame.arrivals[header])
+            include(a.phiValues[index], "unwind cut");
         for (size_t next = 0; next < values.size(); ++next) {
           Term p = values[next];
+          if (terminal && p == mem.null()) {
+            // Keep null in the arbitrary header, including its exit edge.
+            nullableLinks = true;
+            continue;
+          }
           for (const APInt &delta : offsets) {
             const APInt *size = t.constant(mem.size(mem.object(p)));
             APInt start = t.constant(mem.offset(p))->zext(bits + 1) + delta.sext(bits + 1);
@@ -4028,9 +4156,12 @@ private:
             memory::State copy = st;
             Term value = mem.load(copy, slot, phi.getType());
             linkSlots.push_back({slot, value, phi.getType()});
+            if (rank)
+              graph.edge(p, value);
             include(value, "loaded link");
           }
         }
+        ranked |= rank && graph.acyclic();
         // Treat reached objects conservatively in the lifetime audit too.
         symbolicPointerObject = true;
         symbolicRootsAreArguments = false;
@@ -4055,6 +4186,8 @@ private:
         }
       }
     }
+    if (requireLinkRank && !ranked)
+      throw Unsupported("no acyclic link rank");
     if (!pointerObjects.empty()) {
       // Keep each root object alive throughout the loop. Refuse lifetime
       // changes, including those hidden in direct callees.
@@ -4088,9 +4221,7 @@ private:
                     // Other symbolic roots require the local to remain private.
                     auto *a = dyn_cast<AllocaInst>(o);
                     return !a || a->getFunction() != header->getParent() ||
-                           (!symbolicRootsAreArguments &&
-                            capturesAnything(PointerMayBeCaptured(
-                                a, CaptureComponents::All, capturesAnything).WithRet));
+                           (!symbolicRootsAreArguments && analysis::localAddressCaptured(a));
                   }))
                 throw Unsupported("a loop transition with a pointer phi and lifetime effects");
             }
@@ -4456,6 +4587,9 @@ private:
     // link pointer against the state after all those effects, too.
     for (const LoadedSlot &slot : linkSlots) {
       memory::State copy = after;
+      if ((nullableLinks || requireLinkRank) &&
+          !mem.stablePointerSource(copy, slot.pointer, slot.value))
+        throw Unsupported("a loop pointer recurrence with allocation-dependent provenance");
       Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
       if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
         throw Unsupported("a loop pointer recurrence writing its link object");
@@ -4464,19 +4598,22 @@ private:
     return pre;
   }
 
-  // Under termination, a loop SCEV bounds ends on every path from its entry
+  // Under termination, a loop bounded by SCEV ends on every path from its entry
   // (analysis/termination.h), so it needs no unwinding check: at the bound,
   // one iteration from a state that covers the start of every iteration
   // left (anyIteration) stands for them all, and the paths that leave l in
   // it go on after l. Its checks and the loops and calls in it are walked
-  // as in any iteration, so the bound decides only the loops SCEV cannot
-  // count (#363). False, with nothing walked, when l is not such a loop:
-  // SCEV cannot count it, it is in a function with an llvm.assume, whose
-  // condition SCEV takes as known and the walker does not, or its state
-  // cannot be covered so. Nor when SCEV bounds it by a constant: a deeper
+  // as in any iteration, so the bound decides only the loops neither SCEV
+  // nor a null-tested pointer walk can count (#363). False, with nothing
+  // walked, when l is not such a loop: it cannot be counted, it is in a
+  // function with an llvm.assume, whose condition SCEV takes as known and
+  // the walker does not, or its state cannot be covered so. Nor when SCEV
+  // bounds it by a constant: a deeper
   // bound unwinds it completely, with the exact values the havoc would
   // lose (a hash over a key's four bytes, after which every bucket became
   // possible, cost 62 uthash tasks their answer).
+  // For a null-tested pointer walk we can instead prove a finite bound
+  // from the current memory. Never cache that proof across loop entries.
   bool iterateRest(Frame &frame, FunctionInfo &fi, Loop *l, unsigned i) {
     if (opts.property != Property::Termination || summary || iterating)
       return false;
@@ -4496,7 +4633,11 @@ private:
                               [&](User *u) { return cast<Instruction>(u)->getFunction() == &f; })) &&
           !isa<SCEVCouldNotCompute>(max) && !isa<SCEVConstant>(max);
     }
-    if (!known->second)
+    bool requireLinkRank = !known->second;
+    if (requireLinkRank &&
+        (!l->getSubLoops().empty() || llvm::none_of(header->phis(), [&](PHINode &phi) {
+           return phi.getType()->isPointerTy() && nullExits(l, phi, {});
+         })))
       return false;
     SmallVector<Arrival, 2> &arrivals = frame.arrivals[header];
     Term guard = anyGuard(arrivals);
@@ -4504,7 +4645,7 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre;
     try {
-      pre = anyIteration(frame, fi, l, st, guard, common(arrivals), i);
+      pre = anyIteration(frame, fi, l, st, guard, common(arrivals), i, requireLinkRank);
     } catch (const Unsupported &) {
       known->second = false;
       return false;
@@ -6866,8 +7007,13 @@ private:
   void assertion(const Instruction &inst, Term violated, std::string comment,
                  std::string expr, const void *what = nullptr,
                  checks::Property kind = checks::Property::Assertion) {
-    claim(kind, ir::location(inst), std::move(comment), std::move(expr), 0, violated,
-          assertionKey(inst, what));
+    auto key = assertionKey(inst, what);
+    if (opts.candidates && opts.candidates->properties) {
+      auto &properties = *opts.candidates->properties;
+      if (properties.seen.insert(key).second)
+        properties.list.push_back({kind, ir::location(inst), comment, expr, 0, {}});
+    }
+    claim(kind, ir::location(inst), std::move(comment), std::move(expr), 0, violated, key);
   }
 
   // Whether the expired-local and bounds checks are made: gated as the
@@ -8448,9 +8594,7 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
   for (const auto &range : c.allowed) {
     if (range.getBitWidth() != width)
       return std::nullopt;
-    in = t.lor(in, range.isFullSet() ? t.boolean(true) :
-                      t.ult(t.sub(sum, t.bv(range.getLower())),
-                            t.bv(range.getUpper() - range.getLower())));
+    in = t.lor(in, candidateInRange(t, sum, range));
   }
   return t.land(visit.guard, t.lnot(in));
 }
@@ -8468,7 +8612,47 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
   return Error::success();
 }
 
-std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
+// The first incoming edge discovered for each function leads back along
+// the discovery tree. Even a recursive graph has a finite first path.
+// The walk rejects recursion before a step can hold.
+static void extendPath(const InductionCalls &calls, const Function *f,
+                       InductionCalls::Path &path) {
+  for (auto it = calls.incoming.find(f); it != calls.incoming.end(); it = calls.incoming.find(f)) {
+    path.push_back(it->second.front());
+    f = path.back()->getFunction();
+  }
+}
+
+bool InductionCalls::next(Path &path) const {
+  while (!path.empty()) {
+    const CallBase *site = path.back();
+    path.pop_back();
+    const auto &sites = incoming.at(ir::calledFunction(*site));
+    auto it = llvm::find(sites, site);
+    if (++it != sites.end()) {
+      path.push_back(*it);
+      extendPath(*this, (*it)->getFunction(), path);
+      return true;
+    }
+  }
+  return false;
+}
+
+InductionCalls::Path InductionCalls::firstRepeated(const BasicBlock &header) const {
+  Path path;
+  extendPath(*this, header.getParent(), path);
+  if (llvm::none_of(path, [&](const CallBase *c) {
+        return incoming.at(ir::calledFunction(*c)).size() > 1;
+      }))
+    path.clear();
+  return path;
+}
+
+std::vector<const BasicBlock *> inductionHeaders(Function &entry, InductionCalls *calls) {
+  InductionCalls local;
+  if (!calls)
+    calls = &local;
+  calls->incoming.clear();
   std::vector<const BasicBlock *> headers;
   DenseSet<const Function *> seen;
   SmallVector<Function *, 8> pending{&entry};
@@ -8487,14 +8671,19 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
       if (li.getLoopFor(i.getParent()))
         continue;
       if (auto *c = dyn_cast<CallBase>(&i))
-        if (Function *callee = ir::calledFunction(*c); callee && !callee->isDeclaration())
+        if (Function *callee = ir::calledFunction(*c); callee && !callee->isDeclaration()) {
+          if (callee != &entry)
+            calls->incoming[callee].push_back(c);
           callees.push_back(callee);
+        }
     }
     // The stack visits the callees in call order.
     for (Function *callee : reverse(callees))
       pending.push_back(callee);
   }
-  return headers.size() > 1 ? headers : std::vector<const BasicBlock *>{};
+  if (headers.size() == 1 && calls->firstRepeated(*headers.front()).empty())
+    headers.clear();
+  return headers;
 }
 
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
