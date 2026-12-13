@@ -399,8 +399,9 @@ public:
     Function &f = *const_cast<Function *>(header.getParent());
     FunctionInfo &fi = info(f);
     Loop *l = fi.li.getLoopFor(&header);
-    if (!l || l->getHeader() != &header || !l->getSubLoops().empty())
-      throw Unsupported("a scalar transition requires a loop without inner loops");
+    if (!l || l->getHeader() != &header)
+      throw Unsupported("a scalar transition requires a loop header");
+    scalarRanking = true;
     // No prefix is executed. Values that an outer iteration may change must
     // be arbitrary here, even when the first entry supplied a constant.
     encode::Encoder::OutsideInputs inputs(*l);
@@ -1891,7 +1892,7 @@ private:
   }
 
   // Audit the entire reachable prefix from the entry, including every caller.
-  // The candidate is one unnested loop in its function; visits and snapshots
+  // The candidate is the sole top-level loop in its function. Visits and snapshots
   // belong to one Frame, so distinct calls can never close a cycle together.
   bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
     if (summary || iterating || transitions || opts.induction || stack.empty() ||
@@ -1899,10 +1900,30 @@ private:
          !(opts.checkedLassoCandidates &&
            stack.front()->hasFnAttribute("vereda.recurrent.checked"))) ||
         !stack.front()->arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
-        l->getParentLoop() || !l->getSubLoops().empty()) {
+        l->getParentLoop()) {
       if (opts.checkedLassoIncomplete)
         *opts.checkedLassoIncomplete = true;
       return false;
+    }
+    if (!l->isInnermost()) {
+      // A concrete trip through a child also gives a header-to-header
+      // execution. Require a single entry frame, no calls with bodies,
+      // and no eligible child summaries. The register audit also disables
+      // iterateRest. A cut child path never reaches the outer backedge.
+      // Never compare inner headers across distinct outer iterations.
+      Function &f = *l->getHeader()->getParent();
+      if (stack.size() != 1 || !f.hasFnAttribute("vereda.recurrent.registers") ||
+          any_of(instructions(f), [](Instruction &i) {
+            auto *c = dyn_cast<CallBase>(&i);
+            return c && (!ir::calledFunction(*c) || !ir::calledFunction(*c)->isDeclaration());
+          }) ||
+          (opts.summarise && any_of(fi.li.getLoopsInPreorder(), [&](Loop *child) {
+            return child != l && loopsFor(fi, f).summary(child);
+          }))) {
+        if (opts.checkedLassoIncomplete)
+          *opts.checkedLassoIncomplete = true;
+        return false;
+      }
     }
     if (!recurrentAudit) {
       DenseMap<Function *, bool> audited;
@@ -3160,6 +3181,14 @@ private:
       auto [it, inserted] = opts.reachedHeaders->try_emplace(header, guard);
       if (!inserted)
         it->second = t.lor(it->second, guard);
+    }
+    // Every finite execution of a child leaves on an iteration starting
+    // at its header. Forget its carried state and follow all exits from
+    // that arbitrary iteration, recursively. The termination prover checks
+    // each child separately, including children with no reachable exit.
+    if (scalarRanking) {
+      innerTransition(frame, fi, l);
+      return;
     }
     if (opts.induction && l == inductionLoop) {
       if (opts.inductionHeader || !opts.abstractInner.empty())
@@ -8109,6 +8138,7 @@ private:
   const BasicBlock *iterated = nullptr;
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
+  bool scalarRanking = false;
   Loop *inductionLoop = nullptr;
   DenseSet<Loop *> inductionInnerLoops;
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;

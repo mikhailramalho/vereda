@@ -16,7 +16,7 @@ using namespace llvm;
 
 struct Shape {
   bool subtract = false, reverse = false, duplicate = false, signedGuard = false;
-  bool recognized = true, cycle = false;
+  bool explicitWeight = true, cycle = false;
   unsigned descent = 1;
 };
 
@@ -86,7 +86,7 @@ body:
   }
   if (shape.signedGuard)
     replace("icmp ugt", "icmp sgt");
-  if (!shape.recognized)
+  if (!shape.explicitWeight)
     replace("%scaled = mul", "%scaled = or");
   replace("WIDTH", std::to_string(width));
   replace("BOUND", std::to_string(width == 8 ? 60 : coefficient * 4 + 200));
@@ -114,9 +114,18 @@ body:
   assert(loops.getTopLevelLoops().size() == 1);
   walker::Options options;
   return walker::ranking(*loops.getTopLevelLoops().front(), options, encoder, memory,
-      [&](encode::Term query, llvm::ArrayRef<encode::Term>, std::vector<APInt> &) {
+      [&](encode::Term query, ArrayRef<encode::Term> watch, std::vector<APInt> &values) {
         if (queries) ++*queries;
-        return solver.checkSatAssuming({terms.solverTerm(query)}) == camada::CheckResult::UNSAT;
+        auto answer = solver.checkSatAssuming({terms.solverTerm(query)});
+        if (answer == camada::CheckResult::SAT) {
+          solver::Model model(solver, terms);
+          for (auto term : watch) {
+            auto *v = model.value(term);
+            assert(v);
+            values.push_back(*v);
+          }
+        }
+        return answer == camada::CheckResult::UNSAT;
       });
 }
 
@@ -135,7 +144,8 @@ int main() {
     cases.push_back({width, 3, false, true, true, {.subtract = true, .reverse = true}});
     cases.push_back({width, 3, false, true, false, {.cycle = true}});
     cases.push_back({width, 3, false, false, false, {.signedGuard = true}});
-    cases.push_back({width, 3, false, true, false, {.recognized = false}});
+    // Without an explicit weighted comparison, infer the ratio from models.
+    cases.push_back({width, 3, false, true, true, {.explicitWeight = false}});
   }
   // The exit multiplies the i8 header phi directly. With coefficient 17,
   // two extra bits cannot represent the reconstructed rank without wrapping.

@@ -1,7 +1,9 @@
 #include "walker/ranking.h"
 #include "ir/callee.h"
 #include "analysis/loops.h"
+#include "util/unsupported.h"
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -196,10 +198,6 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   for (const Argument &arg : entry.args())
     if (!arg.getType()->isIntegerTy())
       return false;
-  // The transition walker truncates an inner loop while recording an
-  // outer iteration. That is not its complete effect, so refuse outer ranks.
-  if (!target.getSubLoops().empty())
-    return false;
   Loop *loop = &target;
   // Total integer SSA with nondet/assume calls, reading nothing else.
   auto total = [](Instruction &inst) {
@@ -227,6 +225,10 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     // These instructions are total with poison flags stripped. In
     // particular, do not reason past a C/LLVM assumption with UB on failure.
     switch (inst.getOpcode()) {
+    case Instruction::Shl: {
+      auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
+      return amount && amount->getValue().ult(inst.getType()->getIntegerBitWidth());
+    }
     case Instruction::PHI: case Instruction::Add: case Instruction::Sub:
     case Instruction::Mul: case Instruction::And: case Instruction::Or:
     case Instruction::Xor: case Instruction::Select: case Instruction::Trunc:
@@ -239,7 +241,31 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     }
     return true;
   };
-  if (!all_of(loop->blocks(), [&](BasicBlock *b) { return all_of(*b, total); }))
+  // Every memory operation must name a complete, fixed integer cell.
+  // No aliasing pointers, volatile accesses or calls that could write it.
+  SmallSetVector<GlobalVariable *, 4> cells;
+  auto body = [&](Instruction &i) {
+    Value *pointer;
+    Type *type;
+    if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple()) {
+      pointer = load->getPointerOperand();
+      type = load->getType();
+    } else if (auto *store = dyn_cast<StoreInst>(&i); store && store->isSimple() &&
+               isa<Instruction, Argument, ConstantInt>(store->getValueOperand())) {
+      pointer = store->getPointerOperand();
+      type = store->getValueOperand()->getType();
+    } else {
+      return total(i);
+    }
+    auto *g = dyn_cast<GlobalVariable>(pointer);
+    if (!g || !g->hasInitializer() || g->isConstant() || g->getAddressSpace() ||
+        g->isThreadLocal() || g->getValueType() != type || !type->isIntegerTy() ||
+        type->getIntegerBitWidth() % 8)
+      return false;
+    cells.insert(g);
+    return true;
+  };
+  if (!all_of(loop->blocks(), [&](BasicBlock *b) { return all_of(*b, body); }))
     return false;
   // Standalone clients may omit a context. The termination prover supplies
   // its own analyses and retains the walk metadata across every loop.
@@ -275,6 +301,8 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     ++index;
   }
   candidates.insert(candidates.end(), otherPhis.begin(), otherPhis.end());
+  for (unsigned i = 0; i < cells.size(); ++i)
+    candidates.push_back(index++);
   if (candidates.empty())
     return false;
   struct Weighted {
@@ -339,18 +367,35 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (!analysis->totalFunction)
     analysis->totalFunction = all_of(instructions(entry), total);
   bool totalFunction = *analysis->totalFunction;
-  bool prefix = li.getTopLevelLoops().size() == 1 &&
+  bool prefix = loop->isInnermost() && li.getTopLevelLoops().size() == 1 &&
                 li.getTopLevelLoops().front()->getHeader() == loop->getHeader() && totalFunction;
   bool entryGuards = !loop->getParentLoop() && totalFunction;
-  if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace,
-                                    relations, analysis->transition.get())
-                       : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace,
-                                              relations, entryGuards, analysis->transition.get())) {
-    consumeError(std::move(e));
+  try {
+    // Use arbitrary bytes even for a global with a known initializer. A
+    // previous iteration or invocation may have changed it.
+    if (!cells.empty())
+      mem.allocateGlobals(*entry.getParent(), [](const GlobalValue *) { return true; });
+    if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace,
+                                      relations, analysis->transition.get())
+                         : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace,
+                                                relations, entryGuards, analysis->transition.get())) {
+      consumeError(std::move(e));
+      return false;
+    }
+    if (relations.size() != 1)
+      return false;
+    if (!cells.empty()) {
+      auto &tr = relations.front();
+      mem.setContext(enc.terms().boolean(true));
+      for (GlobalVariable *g : cells) {
+        auto p = mem.global(g);
+        tr.pre.push_back(mem.load(tr.preMem, p, g->getValueType()));
+        tr.post.push_back(mem.load(tr.postMem, p, g->getValueType()));
+      }
+    }
+  } catch (const Unsupported &) {
     return false;
   }
-  if (relations.size() != 1)
-    return false;
   auto &tr = relations.front();
   EntrySigns(analysis->dt, total).constrain(target, tr, enc, prefix);
   auto &t = enc.terms();
@@ -366,16 +411,19 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   // Extend BEFORE combining: the C updates retain their original modular
   // arithmetic, while the ranking expression itself must never wrap.
   auto proves = [&](unsigned a, std::optional<unsigned> b, bool signedValues,
-                    bool subtract, bool increasing, const APInt *coefficient = nullptr) {
+                    bool subtract, bool increasing, const APInt *coefficient = nullptr,
+                    const APInt *second = nullptr) {
     unsigned width = tr.pre[a].width();
     if (b)
       width = std::max(width, tr.pre[*b].width());
     unsigned extra = 2; // preserve the old sum/difference widths
     if (coefficient) {
       unsigned bits = coefficient->getActiveBits();
+      if (second)
+        bits = std::max(bits, second->getActiveBits());
       if (bits > std::numeric_limits<unsigned>::max() - 2)
         return false;
-      extra = bits + 2; // product, other phi, and signed headroom
+      extra = bits + 2; // two products and signed headroom
     }
     if (width > std::numeric_limits<unsigned>::max() - extra)
       return false;
@@ -387,7 +435,12 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
       APInt x = extend(a);
       if (coefficient)
         x *= coefficient->zextOrTrunc(width);
-      return !b ? x : subtract ? x - extend(*b) : x + extend(*b);
+      if (!b)
+        return x;
+      APInt y = extend(*b);
+      if (second)
+        y *= second->zextOrTrunc(width);
+      return subtract ? x - y : x + y;
     };
     for (const std::vector<APInt> &model : refuting) {
       APInt before = rank(model.data()), after = rank(model.data() + tr.pre.size());
@@ -405,6 +458,11 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     }
     if (b) {
       auto x = extend(tr.pre[*b]), y = extend(tr.post[*b]);
+      if (second) {
+        auto k = t.bv(second->zextOrTrunc(width));
+        x = t.mul(x, k);
+        y = t.mul(y, k);
+      }
       before = subtract ? t.sub(before, x) : t.add(before, x);
       after = subtract ? t.sub(after, y) : t.add(after, y);
     }
@@ -416,10 +474,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
       refuting.push_back(std::move(model));
     return false;
   };
-  // The finite candidate family is every signed/unsigned integer header
-  // phi (SCEV affine recurrences first), its negative, and every sum or
-  // difference of two phis.
-  // Candidate discovery is incomplete; acceptance is an exact BV query.
+  // Try unit weights and explicit exit coefficients first.
   for (bool signedValues : {true, false})
     for (bool increasing : {false, true})
       for (unsigned a : candidates) {
@@ -436,6 +491,77 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
       for (bool increasing : {false, true})
         if (proves(w.a, w.b, signedValues, w.subtract, increasing, &w.coefficient))
           return true;
+
+  // For each choice of signs seek p*x + q*y with p,q positive.
+  // Every witnessed transition requires r*dx + dy > 0 for r = p/q
+  // and oriented decreases dx,dy. Intersect these open half-lines
+  // exactly. The mediant lies strictly between the surviving bounds,
+  // including zero and infinity. A refutation cuts off that ratio, so
+  // one endpoint strictly improves among finitely many BV differences.
+  auto synthesize = [&](unsigned a, unsigned b, bool signedValues,
+                        bool subtract, bool increasing) {
+    unsigned bits = std::max(tr.pre[a].width(), tr.pre[b].width());
+    if (bits > std::numeric_limits<unsigned>::max() / 2 - 2)
+      return false;
+    unsigned width = bits + 2; // signed differences and sums of magnitudes
+    struct Ratio {
+      APInt p, q;
+      bool below(const Ratio &other) const {
+        unsigned w = 2 * p.getBitWidth();
+        return (p.zext(w) * other.q.zext(w)).ult(other.p.zext(w) * q.zext(w));
+      }
+    };
+    APInt zero(width, 0), one(width, 1);
+    Ratio lo{zero, one}, hi{one, zero};
+    size_t seen = 0;
+    std::optional<Ratio> previous;
+    while (true) {
+      for (; seen < refuting.size(); ++seen) {
+        const auto &model = refuting[seen];
+        auto decrease = [&](unsigned i) {
+          auto extend = [&](const APInt &v) {
+            return signedValues ? v.sext(width) : v.zext(width);
+          };
+          APInt d = extend(model[i]) - extend(model[i + tr.pre.size()]);
+          return increasing ? -d : d;
+        };
+        APInt dx = decrease(a), dy = decrease(b);
+        if (subtract)
+          dy = -dy;
+        if (!dx.isStrictlyPositive() && !dy.isStrictlyPositive())
+          return false;
+        if (dy.isNegative()) {
+          Ratio lower{-dy, dx};
+          if (lo.below(lower))
+            lo = lower;
+        }
+        if (dx.isNegative()) {
+          Ratio upper{dy, -dx};
+          if (upper.below(hi))
+            hi = upper;
+        }
+        if (!lo.below(hi))
+          return false;
+      }
+      // A missing or inconsistent model must never cause a retry.
+      if (previous && lo.below(*previous) && previous->below(hi))
+        return false;
+      APInt p = lo.p + hi.p, q = lo.q + hi.q;
+      previous = Ratio{p, q};
+      if (proves(a, b, signedValues, subtract, increasing, &p, &q))
+        return true;
+      if (seen == refuting.size()) // no model, including solver unknown
+        return false;
+    }
+  };
+  for (unsigned a : candidates)
+    for (unsigned b : candidates)
+      if (a < b)
+        for (bool signedValues : {true, false})
+          for (bool subtract : {false, true})
+            for (bool increasing : {false, true})
+              if (synthesize(a, b, signedValues, subtract, increasing))
+                return true;
   return false;
 }
 } // namespace vereda::walker

@@ -18,7 +18,7 @@ struct RankingAnalysis {
 };
 
 // Proves strict descent under facts valid on every visit to the loop header.
-// Refuses loops with inner loops and bodies outside the total integer instruction subset.
+// Inner exits are overapproximated. The caller must prove every inner loop too.
 // unsatisfiable answers one query; for a satisfiable one it fills values with
 // its model's value of each term of watch, or leaves it empty if one is unknown.
 bool ranking(llvm::Loop &loop, const Options &options, encode::Encoder &enc,

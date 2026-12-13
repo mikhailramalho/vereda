@@ -1,8 +1,8 @@
 // RUN: -m32 --property termination --max-k-step 2
 // RUN: -m64 --property termination --max-k-step 2
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT-NOT: VERIFICATION SUCCESSFUL
-// The outer transition cannot include the complete inner effect yet.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: A linear ranking bounds every continuing iteration
+// All child exits preserve x before the outer decrement.
 extern int __VERIFIER_nondet_int(void);
 int main(void) {
   unsigned long x = 10000;
