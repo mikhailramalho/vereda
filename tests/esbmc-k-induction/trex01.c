@@ -31,6 +31,4 @@ void main() {
 
 // Imported from ESBMC regression/k-induction/trex01
 // RUN: --k-induction
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN

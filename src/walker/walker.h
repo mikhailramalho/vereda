@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace llvm { class DominatorTree; class LoopInfo; }
+namespace llvm { class CallBase; class DominatorTree; class LoopInfo; }
 namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
@@ -38,6 +38,13 @@ enum class Property {
   // No failure: a path ends only by ending the run, and the unwinding and
   // recursion checks say whether the bound left some run unfinished.
   Termination,
+};
+
+// Source properties encountered across the base and step walks. Keep
+// their normal claim identities, without retaining solver terms.
+struct ProofProperties {
+  std::set<std::pair<const void *, const void *>> seen;
+  checks::Checks list;
 };
 
 // The base walk's or inductive step's loop-header candidates (analysis/candidates.h). The
@@ -76,6 +83,7 @@ struct Candidates {
   std::map<const llvm::BasicBlock *, std::vector<BaseVisit>> firstBaseVisits;
   // Disabled once the one-shot producer has consumed the observations.
   bool observeBaseHeaders = true;
+  ProofProperties *properties = nullptr;
 };
 
 // Guarded operands of a depth-one step. The arbitrary header and any
@@ -140,6 +148,8 @@ struct Options {
   unsigned induction = 0;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
+  // For a repeated header, select one invocation by its calls, innermost first.
+  std::vector<const llvm::CallBase *> inductionPath;
   // Inner loops whose reachable checked cut requested a transition instead.
   std::vector<const llvm::BasicBlock *> abstractInner;
   // Transitions whose inconclusive obligations requested checked hypotheses.
@@ -165,9 +175,20 @@ struct Options {
   std::string *incomplete = nullptr;
 };
 
+// Incoming calls outside loop bodies. Enumerate paths lazily so a chain of
+// wrappers with two calls each needs no expanded graph or solver per path.
+struct InductionCalls {
+  using Path = std::vector<const llvm::CallBase *>;
+  std::map<const llvm::Function *, Path> incoming;
+  // Empty for a unique invocation.
+  Path firstRepeated(const llvm::BasicBlock &header) const;
+  bool next(Path &path) const;
+};
+
 // Headers of reachable outer loops, in a stable order. The induction walk audits shape
 // and calls before using them. An empty list selects the existing single-loop mode.
-std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry);
+std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry,
+                                                       InductionCalls *calls = nullptr);
 
 // Walks entry and everything it calls, binding values in the encoder and
 // appending checks and trace steps. Returns an error for IR it cannot

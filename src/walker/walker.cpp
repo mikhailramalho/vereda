@@ -352,12 +352,12 @@ public:
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
-        // Loops of callees called from a loop body are unrolled inside it.
-        for (const Function *callee : done)
-          if (inductionContexts.contains({callee, 0}) &&
-              !info(*const_cast<Function *>(callee)).li.empty() &&
-              !enteredOnce(f, callee, done))
-            throw Unsupported("k-induction needs one unnested loop, entered once");
+        // A static loop cannot be both a sequential transition and an
+        // inner unrolling in the same walk.
+        for (Loop *inner : inductionInnerLoops)
+          if (!inner->getParentLoop() &&
+              inductionContexts.contains({inner->getHeader()->getParent(), 0}))
+            throw Unsupported("k-induction with both outer and inner calls to a loop");
         auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
         inductionLoop = info(selected).li.getLoopFor(opts.inductionHeader);
         if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
@@ -366,7 +366,8 @@ public:
         assumedViolations = t.boolean(false);
       }
       if (!inductionLoop || threads ||
-          !enteredOnce(f, inductionLoop->getHeader()->getParent(), done))
+          (opts.inductionPath.empty() &&
+           !enteredOnce(f, inductionLoop->getHeader()->getParent(), done)))
         throw Unsupported("k-induction needs one unnested loop, entered once");
     }
     for (Argument &arg : f.args())
@@ -2517,8 +2518,8 @@ private:
   }
 
   // Admit one outer loop across the reachable functions, with checked inner
-  // unrolling at every depth, or several outer loops across functions entered
-  // once (inductionHeaders).
+  // unrolling at every depth, or sequential outer invocations selected by
+  // header and, for repeated calls, the full call path.
   void inductionCalls(Function &f, DenseSet<const Function *> &active,
                       DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
@@ -3248,7 +3249,12 @@ private:
       if (!inserted)
         it->second = t.lor(it->second, guard);
     }
-    if (opts.induction && l == inductionLoop) {
+    // Other invocations of the same IR loop are ordinary sequential loops.
+    // Their exits feed the selected call, or end the path after its step.
+    if (opts.induction && l == inductionLoop &&
+        (opts.inductionPath.empty() ||
+         llvm::equal(opts.inductionPath, map_range(reverse(callStack),
+             [](const Caller &caller) { return caller.state.call; })))) {
       if (opts.inductionHeader || !opts.abstractInner.empty())
         sequentialInduct(frame, fi, l, start);
       else
@@ -6856,8 +6862,13 @@ private:
   void assertion(const Instruction &inst, Term violated, std::string comment,
                  std::string expr, const void *what = nullptr,
                  checks::Property kind = checks::Property::Assertion) {
-    claim(kind, ir::location(inst), std::move(comment), std::move(expr), 0, violated,
-          assertionKey(inst, what));
+    auto key = assertionKey(inst, what);
+    if (opts.candidates && opts.candidates->properties) {
+      auto &properties = *opts.candidates->properties;
+      if (properties.seen.insert(key).second)
+        properties.list.push_back({kind, ir::location(inst), comment, expr, 0, {}});
+    }
+    claim(kind, ir::location(inst), std::move(comment), std::move(expr), 0, violated, key);
   }
 
   // Whether the expired-local and bounds checks are made: gated as the
@@ -8456,7 +8467,47 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
   return Error::success();
 }
 
-std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
+// The first incoming edge discovered for each function leads back along
+// the discovery tree. Even a recursive graph has a finite first path.
+// The walk rejects recursion before a step can hold.
+static void extendPath(const InductionCalls &calls, const Function *f,
+                       InductionCalls::Path &path) {
+  for (auto it = calls.incoming.find(f); it != calls.incoming.end(); it = calls.incoming.find(f)) {
+    path.push_back(it->second.front());
+    f = path.back()->getFunction();
+  }
+}
+
+bool InductionCalls::next(Path &path) const {
+  while (!path.empty()) {
+    const CallBase *site = path.back();
+    path.pop_back();
+    const auto &sites = incoming.at(ir::calledFunction(*site));
+    auto it = llvm::find(sites, site);
+    if (++it != sites.end()) {
+      path.push_back(*it);
+      extendPath(*this, (*it)->getFunction(), path);
+      return true;
+    }
+  }
+  return false;
+}
+
+InductionCalls::Path InductionCalls::firstRepeated(const BasicBlock &header) const {
+  Path path;
+  extendPath(*this, header.getParent(), path);
+  if (llvm::none_of(path, [&](const CallBase *c) {
+        return incoming.at(ir::calledFunction(*c)).size() > 1;
+      }))
+    path.clear();
+  return path;
+}
+
+std::vector<const BasicBlock *> inductionHeaders(Function &entry, InductionCalls *calls) {
+  InductionCalls local;
+  if (!calls)
+    calls = &local;
+  calls->incoming.clear();
   std::vector<const BasicBlock *> headers;
   DenseSet<const Function *> seen;
   SmallVector<Function *, 8> pending{&entry};
@@ -8475,14 +8526,19 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry) {
       if (li.getLoopFor(i.getParent()))
         continue;
       if (auto *c = dyn_cast<CallBase>(&i))
-        if (Function *callee = ir::calledFunction(*c); callee && !callee->isDeclaration())
+        if (Function *callee = ir::calledFunction(*c); callee && !callee->isDeclaration()) {
+          if (callee != &entry)
+            calls->incoming[callee].push_back(c);
           callees.push_back(callee);
+        }
     }
     // The stack visits the callees in call order.
     for (Function *callee : reverse(callees))
       pending.push_back(callee);
   }
-  return headers.size() > 1 ? headers : std::vector<const BasicBlock *>{};
+  if (headers.size() == 1 && calls->firstRepeated(*headers.front()).empty())
+    headers.clear();
+  return headers;
 }
 
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
