@@ -3710,8 +3710,9 @@ private:
     struct LoadedSlot {
       Term pointer, value;
       Type *type;
+      Term resetObject{};
     };
-    SmallVector<LoadedSlot, 4> linkSlots;
+    SmallVector<LoadedSlot, 4> linkSlots, loadedSlots;
     SmallPtrSet<const Value *, 16> phiObjects;
     bool symbolicPointerObject = false;
     bool symbolicRootsAreArguments = true;
@@ -3773,7 +3774,42 @@ private:
                             header->getParent()->getName().str() + ": " + phi.getName().str() +
                             " through " + v->getName().str());
       }
-      if (objects.empty())
+      // A reset from a fixed slot can accompany an arbitrary GEP, e.g.
+      // p = at_end ? *slot : p + 1. Only the object must be invariant.
+      // Keep phi-relative loads on the complete-pointer closure below.
+      auto &pointers = pointerObjects[&phi];
+      for (const LoadInst *load : links) {
+        const Value *addr = load->getPointerOperand();
+        if (!l->contains(load) || load->getPointerAddressSpace() || !fixed(addr))
+          continue;
+        if (opts.uninitCheck)
+          throw Unsupported("a loop pointer recurrence reading uninitialised bytes");
+        Term slot = isa<Instruction, Argument>(addr) ? enc.bound(addr) : enc.value(addr);
+        const APInt *id = slot ? t.constant(mem.object(slot)) : nullptr;
+        const APInt *off = slot ? t.constant(mem.offset(slot)) : nullptr;
+        const APInt *size = id && !id->isZero() ? t.constant(mem.size(mem.object(slot))) : nullptr;
+        unsigned bytes = mem.pointerBits() / 8;
+        if (!size || !off || size->ult(bytes) || off->ugt(*size - bytes))
+          throw Unsupported("a loop pointer reset outside a known slot");
+        Term object = mem.storedPointerObject(st, slot);
+        if (!object)
+          throw Unsupported("a loop pointer reset without stored pointer provenance");
+        memory::State copy = st;
+        loadedSlots.push_back({slot, mem.load(copy, slot, phi.getType()), phi.getType(), object});
+        pointers.push_back(object);
+        // Both the slot and its target must survive the lifetime audit.
+        symbolicPointerObject = true;
+        symbolicRootsAreArguments = false;
+        SmallVector<const Value *, 4> underlying;
+        getUnderlyingObjects(addr, underlying, nullptr, 0);
+        phiObjects.insert(underlying.begin(), underlying.end());
+      }
+      if (!pointers.empty()) {
+        if (pointers.size() != links.size())
+          throw Unsupported("a loop pointer recurrence mixing fixed and varying slots");
+        links.clear();
+      }
+      if (objects.empty() && pointers.empty())
         throw Unsupported("a loop transition with an unrooted pointer phi");
       // A load recurrence is finite only when every pointer slot it can read
       // is invariant and has finitely many concrete targets. Follow constant
@@ -3869,7 +3905,6 @@ private:
         symbolicPointerObject = true;
         symbolicRootsAreArguments = false;
       }
-      auto &pointers = pointerObjects[&phi];
       for (const Value *o : objects) {
         Term p = isa<Instruction, Argument>(o) ? enc.bound(o) : enc.value(o);
         if (!p)
@@ -3989,7 +4024,6 @@ private:
       enc.facts = std::move(saved);
       return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
     };
-    SmallVector<LoadedSlot, 4> loadedSlots;
     // Validate every known object and snapshot init on a copy. An error in
     // a later root must not leave the earlier objects partially havocked.
     for (const Value *o : writes.objects) {
@@ -4283,6 +4317,13 @@ private:
       Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
       if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
         throw Unsupported("a loop transition changing a loaded pointer's slot");
+      // Equality of decoded pointers alone can hide a change to integer
+      // provenance. A later iteration could decode the same bytes differently.
+      if (slot.resetObject) {
+        Term now = mem.storedPointerObject(after, slot.pointer);
+        if (!now || (now != slot.resetObject && !t.entails(guard, t.eq(now, slot.resetObject))))
+          throw Unsupported("a loop transition changing a pointer reset's provenance");
+      }
     }
     // The closure was read before havoc. In addition to planned stores,
     // external/format calls and asm can change its links through outside

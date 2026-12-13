@@ -2998,6 +2998,17 @@ Memory::TableBytes Memory::tableBytes(Term root) {
   return result;
 }
 
+Term Memory::storedPointerObject(const State &st, Term slot) {
+  // As in finishLoad, the first byte supplies the provenance. Integer
+  // bytes can acquire a different object when a later allocation covers
+  // their address. Garbage bytes can also take the integer path.
+  Term prov = readByte(st, slot).prov;
+  if (!t.isFalse(t.eq(prov, t.bv(IntProvenance, ObjBits))) ||
+      !t.isFalse(t.eq(prov, t.bv(GarbageProvenance, ObjBits))))
+    return {};
+  return prov;
+}
+
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
   // Distribute only choices of slots in fixed objects. Other leaves can be

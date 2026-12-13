@@ -1054,6 +1054,19 @@ entry:
     }
 }
 
+void checkPointerPhiUnion(Run &r) {
+  assert(r.error.empty() && r.out.size() == 1);
+  Term pre = r.out[0].pre[r.phi("p")];
+  Term a = r.mem->object(r.mem->global(r.m->getNamedGlobal("a")));
+  Term b = r.mem->object(r.mem->global(r.m->getNamedGlobal("b")));
+  Term object = r.mem->object(pre);
+  assert(r.valid(r.t->lor(r.t->eq(object, a), r.t->eq(object, b))));
+  for (Term id : {a, b})
+    for (uint64_t off : {0ULL, 16ULL, 4096ULL, ~0ULL})
+      assert(r.sat(r.t->land(r.t->eq(object, id),
+                            r.t->eq(r.mem->offset(pre), r.t->bv(off, 64)))));
+}
+
 void pointerPhiUnion() {
   Run r(R"(
 @a = global [4 x i32] zeroinitializer
@@ -1078,16 +1091,48 @@ exit:
   ret i32 %address
 }
 )", "loop");
-  assert(r.error.empty() && r.out.size() == 1);
-  Term pre = r.out[0].pre[r.phi("p")];
-  Term a = r.mem->object(r.mem->global(r.m->getNamedGlobal("a")));
-  Term b = r.mem->object(r.mem->global(r.m->getNamedGlobal("b")));
-  Term object = r.mem->object(pre);
-  assert(r.valid(r.t->lor(r.t->eq(object, a), r.t->eq(object, b))));
-  for (Term id : {a, b})
-    for (uint64_t off : {0ULL, 16ULL, 4096ULL, ~0ULL})
-      assert(r.sat(r.t->land(r.t->eq(object, id),
-                            r.t->eq(r.mem->offset(pre), r.t->bv(off, 64)))));
+  checkPointerPhiUnion(r);
+}
+
+// The reset is loaded in the loop, and the other arm advances the phi.
+// A write to the slot must prevent reusing its entry value.
+void pointerPhiReset() {
+  const std::string head = R"(
+@a = global [4 x i32] zeroinitializer
+@b = global [4 x i32] zeroinitializer
+@slot = global ptr null
+define void @init() noinline {
+  store ptr @b, ptr @slot
+  ret void
+}
+define i32 @main() {
+entry:
+  call void @init()
+  br label %loop
+loop:
+  %p = phi ptr [@a, %entry], [%p1, %body]
+  %n = call i32 @__VERIFIER_nondet_int()
+  %c = icmp ne i32 %n, 0
+  br i1 %c, label %body, label %exit
+body:
+  %choose = icmp eq i32 %n, 1
+  %reset = load ptr, ptr @slot
+  %inc = getelementptr i32, ptr %p, i64 1
+  %p1 = select i1 %choose, ptr %inc, ptr %reset
+)";
+  const std::string tail = R"(
+  br label %loop
+exit:
+  %address = ptrtoint ptr %p to i32
+  ret i32 %address
+}
+)";
+  Run fixed(head + tail, "loop");
+  checkPointerPhiUnion(fixed);
+  Run changed(head + "  store ptr %p, ptr @slot\n" + tail, "loop");
+  assert(!changed.error.empty() && changed.out.empty());
+  Run uninit(head + tail, "loop", 0, true);
+  assert(!uninit.error.empty() && uninit.out.empty());
 }
 
 // Known-object havoc retains byte-initialisation flags. A new pointer
@@ -1316,6 +1361,7 @@ int main() {
   pointerPhiFixedArgument();
   pointerPhiSymbolicLifetime();
   pointerPhiUnion();
+  pointerPhiReset();
   loadedSlot();
   mappedConstantActuals();
   mappedCallees();

@@ -234,6 +234,9 @@ public:
   // Multi-way merge of pairwise mutually exclusive (guard, state) arms whose
   // disjunction holds; groups matching cell and array values with Terms::choose.
   State merge(llvm::ArrayRef<std::pair<encode::Term, const State *>> arms);
+  // For a constant in-bounds slot, the stored pointer's object term, or
+  // no term if loading it could require decoding an integer address.
+  encode::Term storedPointerObject(const State &st, encode::Term slot);
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);

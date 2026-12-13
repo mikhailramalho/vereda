@@ -2,7 +2,7 @@
 // RUN: -m64 --property termination --unwind 3
 // MODE: KNOWNBUG
 // EXPECT: ^TRUE$
-// A loaded successor remains unsupported: a cycle must not be proved terminating.
+// Closing the set of loaded pointers alone does not prove this list terminates.
 struct node { struct node *next; };
 int main(void) {
   struct node a[20] = {
