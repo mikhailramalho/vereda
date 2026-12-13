@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 2 --no-summarize-array-loops
-// RUN: -m64 --k-induction --max-k-step 2 --no-summarize-array-loops
+// RUN: -m32 --k-induction --max-k-step 2 --no-summarize-array-loops --explicit-state-search=false
+// RUN: -m64 --k-induction --max-k-step 2 --no-summarize-array-loops --explicit-state-search=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: Reachable inner cut; retrying with its transition

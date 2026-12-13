@@ -12,4 +12,6 @@ namespace vereda::analysis {
 // code provide neither result.
 std::optional<size_t> explicitStates(
     llvm::Function &entry, std::optional<unsigned> *failureBound = nullptr);
+// Only a back edge on the active DFS path in loader-audited IR proves a lasso.
+bool explicitCycle(llvm::Function &entry);
 } // namespace vereda::analysis

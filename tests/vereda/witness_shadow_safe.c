@@ -1,6 +1,6 @@
 // Ambiguous source names are omitted even though the IR proof succeeds.
-// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness -
-// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness -
+// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness - --explicit-state-search=false
+// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness - --explicit-state-search=false
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: no witness

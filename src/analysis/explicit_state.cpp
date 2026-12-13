@@ -11,6 +11,8 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <algorithm>
+#include <compare>
+#include <tuple>
 #include <limits>
 #include <map>
 #include <set>
@@ -21,7 +23,24 @@ namespace vereda::analysis {
 namespace {
 struct NotConcrete {};
 struct FailureBound { unsigned bound; };
-using Values = std::map<const Value *, ConstantInt *>;
+// Class representatives travel with their SSA values, including through
+// simultaneous phis and across later reads. A null value denotes an input class.
+struct Letter {
+  ConstantInt *value, *representative;
+  Letter(ConstantInt *v = nullptr, ConstantInt *rep = nullptr)
+      : value(v), representative(rep) {}
+  auto operator<=>(const Letter &) const = default;
+};
+using Values = std::map<const Value *, Letter>;
+struct Frame {
+  Instruction *pc;
+  Values registers;
+  Values initialArgs, initialGlobals;
+  const Frame *caller = nullptr;
+  auto operator<=>(const Frame &) const = default;
+};
+using Configuration = std::pair<Frame, Values>;
+struct Cycle {};
 using State = std::vector<ConstantInt *>;
 enum class End { Returned, Stopped, Header };
 struct Result {
@@ -29,10 +48,9 @@ struct Result {
   ConstantInt *value = nullptr;
 };
 
-// nullptr denotes an abstract input class, whose members agree on every
-// comparison with a literal in the module. Relational classes carry a separate
-// representative used only for those comparisons. Abstract values cannot be
-// stored, computed on or retained at the next loop header.
+// Members of an abstract class agree on every admitted comparison with a
+// literal. They may flow through registers but cannot be stored to memory,
+// used in arithmetic or included in a compact header snapshot.
 class Search {
   Function &entry;
   BasicBlock *header;
@@ -40,13 +58,36 @@ class Search {
   Values globals, prefix;
   std::vector<GlobalVariable *> objects;
   std::vector<PHINode *> phis;
-  struct Letter { ConstantInt *value, *representative; };
+  // With no distinguished header, explore continuations at block boundaries,
+  // calls and reads. Keep all registers (a superset of the live ones).
+  // Intern immutable caller chains. Equal caller pointers imply equal
+  // return positions, registers and ancestry, even across separate visits.
+  std::set<Frame> callers;
+  Frame frame{};
+  enum class Color { Pending, Active, Done };
+  std::map<Configuration, Color> discovered;
+  using Node = decltype(discovered)::iterator;
+  std::vector<std::pair<Node, bool>> pending;
+  bool termination = false;
+  std::map<Type *, std::vector<Letter>> classes;
+
+  // Completed successors are joins, not evidence of nontermination. A pending
+  // sibling still needs visiting here before its new parent finishes.
+  void schedule(Instruction *pc) {
+    frame.pc = pc;
+    auto node = discovered.try_emplace(Configuration{frame, globals},
+                                       Color::Pending).first;
+    if (termination && node->second == Color::Active)
+      throw Cycle{};
+    if (node->second == Color::Pending)
+      pending.emplace_back(node, false);
+  }
+
   std::vector<Letter> alphabet;
-  ConstantInt *representative = nullptr;
+  Letter choice;
   std::optional<bool> signedOrder;
   bool relational;
   std::set<Function *> active;
-  ConstantInt *choice = nullptr;
   unsigned reads = 0;
   bool started = false;
   bool failureSearch;
@@ -55,6 +96,36 @@ class Search {
   State next;
   std::set<ConstantInt *> arithmeticDomain;
   bool scalarArithmetic = false;
+
+  // Do not let a deterministic helper accumulate a global counter across
+  // inputs. Admit local counters reset to literals on each entry, with a
+  // constant step, and argument calculations for direct recursive calls.
+  std::map<BinaryOperator *, bool> counters;
+  bool counterStep(BinaryOperator &op) {
+    auto [it, fresh] = counters.try_emplace(&op, false);
+    if (!fresh)
+      return it->second;
+    auto *fn = op.getFunction();
+    DominatorTree dt(*fn);
+    LoopInfo info(dt);
+    auto *loop = info.getLoopFor(op.getParent());
+    if (!loop)
+      return it->second = any_of(op.users(), [fn](User *user) {
+        auto *call = dyn_cast<CallInst>(user);
+        return call && ir::calledFunction(*call) == fn;
+      });
+    auto *phi = dyn_cast<PHINode>(op.getOperand(0));
+    if (!phi || phi->getParent() != loop->getHeader() ||
+        !isa<ConstantInt>(op.getOperand(1)))
+      return false;
+    for (unsigned n = 0; n < phi->getNumIncomingValues(); ++n)
+      if (loop->contains(phi->getIncomingBlock(n)) ? phi->getIncomingValue(n) != &op
+                                                  : !isa<ConstantInt>(phi->getIncomingValue(n)))
+        return false;
+    return it->second = none_of(loop->blocks(), [](BasicBlock *block) {
+      return any_of(*block, [](Instruction &i) { return isa<CallBase>(i); });
+    });
+  }
 
   // Only a single literal-valued header phi may persist in this additional
   // arithmetic mode. Union every initial and next value, ignoring conditions:
@@ -120,7 +191,7 @@ class Search {
     return !arithmeticDomain.empty();
   }
 
-  ConstantInt *get(Value *v, const Values &values) {
+  Letter get(Value *v, const Values &values) {
     if (auto *c = dyn_cast<ConstantInt>(v))
       return c;
     // A value computed before the loop is read from the stem's frame, which
@@ -131,7 +202,7 @@ class Search {
     return it->second;
   }
   ConstantInt *concrete(Value *v, const Values &values) {
-    auto *c = get(v, values);
+    auto *c = get(v, values).value;
     if (!c)
       throw NotConcrete{};
     return c;
@@ -142,7 +213,7 @@ class Search {
   State snapshot(const Values &values) {
     State s;
     for (auto *g : objects)
-      s.push_back(globals.at(g));
+      s.push_back(globals.at(g).value);
     for (auto *p : phis)
       s.push_back(concrete(p, values));
     if (scalarArithmetic && (s.size() != 1 || !arithmeticDomain.contains(s.front())))
@@ -158,7 +229,7 @@ class Search {
       values[p] = v;
   }
   Result run(Function &fn, Values &values, BasicBlock *bb, BasicBlock *from,
-             bool atHeader = false) {
+             bool atHeader = false, Instruction *resume = nullptr) {
     if (!active.insert(&fn).second)
       throw NotConcrete{};
     struct Guard {
@@ -175,7 +246,7 @@ class Search {
           next = snapshot(values);
           return {End::Header};
         }
-        if (reads != 1 || !choice)
+        if (reads != 1 || !choice.value)
           throw NotConcrete{};
         next = snapshot(values);
         return {End::Header};
@@ -186,7 +257,7 @@ class Search {
         enter(bb, from, values);
       atHeader = false;
       BasicBlock *dest = nullptr;
-      for (auto &i : *bb) {
+      for (auto &i : make_range(resume ? resume->getIterator() : bb->begin(), bb->end())) {
         if (isa<PHINode>(i))
           continue;
         if (auto *b = dyn_cast<UncondBrInst>(&i)) {
@@ -198,17 +269,24 @@ class Search {
           break;
         }
         if (auto *s = dyn_cast<SwitchInst>(&i)) {
-          auto *v = get(s->getCondition(), values);
+          auto *v = get(s->getCondition(), values).value;
           dest = s->getDefaultDest();
           for (auto c : s->cases())
             if (v && c.getCaseValue() == v)
               dest = c.getCaseSuccessor();
           break;
         }
-        if (auto *r = dyn_cast<ReturnInst>(&i))
-          return {End::Returned, r->getReturnValue()
-                                     ? concrete(r->getReturnValue(), values)
-                                     : nullptr};
+        if (auto *r = dyn_cast<ReturnInst>(&i)) {
+          auto *result = r->getReturnValue() ? concrete(r->getReturnValue(), values) : nullptr;
+          if (!header && frame.caller) {
+            frame = *frame.caller;
+            auto *call = cast<CallInst>(frame.pc);
+            if (result)
+              frame.registers[call] = result;
+            schedule(call->getNextNode());
+          }
+          return {End::Returned, result};
+        }
         if (auto *l = dyn_cast<LoadInst>(&i)) {
           auto *g = dyn_cast<GlobalVariable>(l->getPointerOperand());
           if (!g || l->isVolatile() || l->isAtomic() ||
@@ -231,20 +309,21 @@ class Search {
             throw NotConcrete{};
           globals[g] = concrete(s->getValueOperand(), values);
         } else if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
-          if ((signedOrder || failureSearch) && cmp->hasPoisonGeneratingFlags())
+          if ((!header || signedOrder || failureSearch) && cmp->hasPoisonGeneratingFlags())
             throw NotConcrete{};
-          auto *a = get(cmp->getOperand(0), values);
-          auto *b = get(cmp->getOperand(1), values);
+          auto [a, left] = get(cmp->getOperand(0), values);
+          auto [b, right] = get(cmp->getOperand(1), values);
           bool answer;
           if (!a || !b) {
             // A computed concrete value need not be one of the literals
             // partitioning the input domain, so it cannot refine this class.
             Value *literal = cmp->getOperand(!a ? 1 : 0);
+            auto *representative = a ? right : left;
             if ((!a && !b) || !isa<ConstantInt>(literal) ||
-                (!signedOrder && cmp->getPredicate() != ICmpInst::ICMP_EQ &&
+                (!representative && cmp->getPredicate() != ICmpInst::ICMP_EQ &&
                  cmp->getPredicate() != ICmpInst::ICMP_NE))
               throw NotConcrete{};
-            if (signedOrder) {
+            if (representative) {
               if (literal->getType() != representative->getType())
                 throw NotConcrete{};
               answer = ICmpInst::compare((a ? a : representative)->getValue(),
@@ -262,14 +341,14 @@ class Search {
         } else if (auto *b = dyn_cast<BinaryOperator>(&i)) {
           auto a = concrete(b->getOperand(0), values)->getValue();
           auto c = concrete(b->getOperand(1), values)->getValue();
-          // A finite literal-state certificate admits only local concrete
-          // additions/subtractions. Other arithmetic stays with BMC.
+          // The compact search needs its literal-state certificate. Full
+          // configurations track even changing counters at their IR width.
           if (b->hasPoisonGeneratingFlags())
             throw NotConcrete{};
           switch (b->getOpcode()) {
           case Instruction::Add:
           case Instruction::Sub:
-            if (!scalarArithmetic)
+            if (!scalarArithmetic && (header || !counterStep(*b)))
               throw NotConcrete{};
             a = b->getOpcode() == Instruction::Add ? a + c : a - c;
             break;
@@ -315,7 +394,16 @@ class Search {
           if (!callee)
             throw NotConcrete{};
           auto name = callee->getName();
-          if (signedOrder || failureSearch) {
+          if (!header && name.starts_with("__VERIFIER_nondet_")) {
+            if (!provider(*call, *callee))
+              throw NotConcrete{};
+            for (auto letter : inputClasses(call->getType())) {
+              values[call] = letter;
+              schedule(call->getNextNode());
+            }
+            return {End::Stopped};
+          }
+          if ((!header && callee->isDeclaration()) || signedOrder || failureSearch) {
             bool nondet = call == input;
             bool unary = name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
                          name == "exit" || name == "_Exit";
@@ -349,11 +437,12 @@ class Search {
           } else if (name == "reach_error" || name == "__VERIFIER_error" ||
                      name == "__assert_fail" || name.starts_with("__ubsan_")) {
             if (failureSearch && name == "reach_error" &&
-                (!started || choice || otherNonempty) &&
+                (!started || choice.value || otherNonempty) &&
                 depth < std::numeric_limits<unsigned>::max())
               throw FailureBound{depth + 1};
             throw NotConcrete{};
-          } else if (name == "exit" || name == "_Exit" || name == "abort") {
+          } else if (callee->isDeclaration() &&
+                     (name == "exit" || name == "_Exit" || name == "abort")) {
             return {End::Stopped};
           } else {
             if (callee->isDeclaration() || callee->isVarArg() ||
@@ -366,6 +455,23 @@ class Search {
               if (!actual)
                 throw NotConcrete{};
               args[&arg] = get(actual, values);
+            }
+            if (!header) {
+              if (call->hasOperandBundles() || call->getCalledFunction() != callee ||
+                  call->getFunctionType() != callee->getFunctionType() ||
+                  call->getCallingConv() != callee->getCallingConv() || call->doesNotReturn())
+                throw NotConcrete{};
+              // The same invocation can repeat before returning. Its suffix
+              // can grow the stack indefinitely. Never merge those stacks.
+              for (const Frame *f = &frame; f; f = f->caller)
+                if (f->pc->getFunction() == callee && f->initialArgs == args &&
+                    f->initialGlobals == globals)
+                  throw NotConcrete{};
+              frame.pc = call;
+              auto *start = &callee->getEntryBlock().front();
+              frame = {start, args, args, globals, &*callers.insert(frame).first};
+              schedule(start);
+              return {End::Stopped};
             }
             auto r = run(*callee, args, &callee->getEntryBlock(), nullptr);
             if (r.end != End::Returned)
@@ -384,41 +490,27 @@ class Search {
       }
       if (!dest)
         throw NotConcrete{};
+      if (!header) {
+        enter(dest, bb, values);
+        schedule(&dest->front());
+        return {End::Stopped};
+      }
       from = bb;
       bb = dest;
     }
   }
 
-public:
-  Search(Function &fn, BasicBlock *h, bool relational, bool failureSearch = false)
-      : entry(fn), header(h), relational(relational), failureSearch(failureSearch) {}
-  std::optional<size_t> prove(Loop &loop) {
-    if (failureSearch) {
-      auto &m = *entry.getParent();
-      if (!m.getModuleInlineAsm().empty() ||
-          llvm::any_of(m.global_values(), ir::runsAtLoad))
-        return std::nullopt;
-    }
-    for (auto &bb : entry)
-      for (auto &i : bb)
-        if (auto *c = dyn_cast<CallInst>(&i))
-          if (auto *f = ir::calledFunction(*c);
-              f && f->getName().starts_with("__VERIFIER_nondet_")) {
-            // Replacing a call by an input choice must not skip program code.
-            if (input || !loop.contains(&bb) || !c->getType()->isIntegerTy() ||
-                c->arg_size() || !f->isDeclaration() ||
-                c->getCalledFunction() != f || !f->arg_empty() ||
-                c->getFunctionType() != f->getFunctionType() ||
-                c->getCallingConv() != CallingConv::C ||
-                f->getCallingConv() != CallingConv::C ||
-                c->doesNotReturn() || f->doesNotReturn() ||
-                c->hasOperandBundles() ||
-                f->getName().starts_with("__VERIFIER_nondet_uninitialised"))
-              return std::nullopt;
-            input = c;
-          }
-    if (!input)
-      return std::nullopt;
+  static bool provider(CallInst &c, Function &f) {
+    return c.getType()->isIntegerTy() && c.arg_empty() && f.isDeclaration() &&
+           c.getCalledFunction() == &f && f.arg_empty() &&
+           c.getFunctionType() == f.getFunctionType() &&
+           c.getCallingConv() == CallingConv::C && f.getCallingConv() == CallingConv::C &&
+           !c.doesNotReturn() && !f.doesNotReturn() && !c.hasOperandBundles() &&
+           f.getName() != "__VERIFIER_nondet_memory" &&
+           !f.getName().starts_with("__VERIFIER_nondet_uninitialised");
+  }
+
+  bool partition(Type *type) {
     std::set<ConstantInt *> literals;
     for (auto &fn : *entry.getParent())
       for (auto &bb : fn)
@@ -426,11 +518,11 @@ public:
           if (auto *cmp = dyn_cast<ICmpInst>(&i))
             for (auto &op : cmp->operands())
               if (auto *c = dyn_cast<ConstantInt>(op);
-                  c && c->getType() == input->getType())
+                  c && c->getType() == type)
                 literals.insert(c);
           if (auto *s = dyn_cast<SwitchInst>(&i))
             for (auto c : s->cases())
-              if (c.getCaseValue()->getType() == input->getType())
+              if (c.getCaseValue()->getType() == type)
                 literals.insert(c.getCaseValue());
         }
     if (relational)
@@ -438,35 +530,36 @@ public:
         for (auto &bb : fn)
           for (auto &i : bb)
             if (auto *cmp = dyn_cast<ICmpInst>(&i);
-                cmp && cmp->getOperand(0)->getType() == input->getType() &&
+                cmp && cmp->getOperand(0)->getType() == type &&
                 !cmp->isEquality()) {
               bool sign = cmp->isSigned();
               if (signedOrder && *signedOrder != sign)
-                return std::nullopt;
+                return false;
               signedOrder = sign;
             }
     if (relational && !signedOrder)
-      return std::nullopt;
+      return false;
     if (!signedOrder) {
-      unsigned width = input->getType()->getIntegerBitWidth();
+      unsigned width = type->getIntegerBitWidth();
       otherNonempty = width >= std::numeric_limits<size_t>::digits ||
                       literals.size() < (size_t(1) << width);
       for (auto *c : literals)
         alphabet.push_back({c, c});
       // The complement may be empty (e.g. a boolean input). Exploring it
       // anyway is conservative: inability to eliminate it only declines proof.
-      alphabet.push_back({nullptr, nullptr});
+      if (header || otherNonempty)
+        alphabet.push_back({nullptr, nullptr});
     } else {
       auto &m = *entry.getParent();
       if (!m.getModuleInlineAsm().empty() ||
           llvm::any_of(m.global_values(), ir::runsAtLoad))
-        return std::nullopt;
+        return false;
       std::vector<ConstantInt *> sorted(literals.begin(), literals.end());
       std::sort(sorted.begin(), sorted.end(), [&](ConstantInt *a, ConstantInt *b) {
         return *signedOrder ? a->getValue().slt(b->getValue())
                             : a->getValue().ult(b->getValue());
       });
-      unsigned width = input->getType()->getIntegerBitWidth();
+      unsigned width = type->getIntegerBitWidth();
       APInt low = *signedOrder ? APInt::getSignedMinValue(width) : APInt::getMinValue(width);
       APInt high = *signedOrder ? APInt::getSignedMaxValue(width) : APInt::getMaxValue(width);
       auto less = [&](const APInt &a, const APInt &b) {
@@ -484,17 +577,96 @@ public:
         low = c->getValue() + 1;
       }
       if (remaining)
-        alphabet.push_back({nullptr, ConstantInt::get(input->getContext(), low)});
+        alphabet.push_back({nullptr, ConstantInt::get(type->getContext(), low)});
     }
+    return true;
+  }
+
+  const std::vector<Letter> &inputClasses(Type *type) {
+    auto &letters = classes[type];
+    if (!letters.empty())
+      return letters;
+    if (type->isIntegerTy(1)) {
+      auto &ctx = type->getContext();
+      letters = {ConstantInt::getFalse(ctx), ConstantInt::getTrue(ctx)};
+      return letters;
+    }
+    // A mixed ordering still admits the equality partition. Any ordering
+    // comparison on its complement will decline at the point of use.
+    relational = true;
+    if (!partition(type)) {
+      signedOrder.reset();
+      relational = false;
+      if (!partition(type))
+        throw NotConcrete{};
+    }
+    signedOrder.reset();
+    letters.swap(alphabet);
+    return letters;
+  }
+
+  bool initializeGlobals() {
     for (auto &g : entry.getParent()->globals()) {
       if (auto *c = dyn_cast_or_null<ConstantInt>(
               g.hasInitializer() ? g.getInitializer() : nullptr)) {
         if (g.isThreadLocal() || g.isExternallyInitialized())
-          return std::nullopt;
+          return false;
         globals[&g] = c;
         objects.push_back(&g);
       }
     }
+    return true;
+  }
+
+public:
+  Search(Function &fn, BasicBlock *h, bool relational, bool failureSearch = false)
+      : entry(fn), header(h), relational(relational), failureSearch(failureSearch) {}
+  std::optional<size_t> explore(bool findCycle) {
+    termination = findCycle;
+    if (!initializeGlobals())
+      return std::nullopt;
+    auto *start = &entry.getEntryBlock().front();
+    frame = {start, {}, {}, globals};
+    schedule(start);
+    while (!pending.empty()) {
+      auto [node, leaving] = pending.back();
+      pending.pop_back();
+      if (leaving) {
+        node->second = Color::Done;
+        continue;
+      }
+      if (node->second != Color::Pending)
+        continue;
+      node->second = Color::Active;
+      pending.emplace_back(node, true);
+      std::tie(frame, globals) = node->first;
+      auto *pc = frame.pc;
+      run(*pc->getFunction(), frame.registers, pc->getParent(), nullptr, false, pc);
+    }
+    return discovered.size();
+  }
+
+  std::optional<size_t> prove(Loop &loop) {
+    if (failureSearch) {
+      auto &m = *entry.getParent();
+      if (!m.getModuleInlineAsm().empty() ||
+          llvm::any_of(m.global_values(), ir::runsAtLoad))
+        return std::nullopt;
+    }
+    for (auto &bb : entry)
+      for (auto &i : bb)
+        if (auto *c = dyn_cast<CallInst>(&i))
+          if (auto *f = ir::calledFunction(*c);
+              f && f->getName().starts_with("__VERIFIER_nondet_")) {
+            // Replacing a call by an input choice must not skip program code.
+            if (input || !loop.contains(&bb) || !provider(*c, *f))
+              return std::nullopt;
+            input = c;
+          }
+    if (!input)
+      return std::nullopt;
+    if (!partition(input->getType()) || !initializeGlobals())
+      return std::nullopt;
     for (auto &p : header->phis())
       phis.push_back(&p);
     scalarArithmetic = finiteArithmetic();
@@ -516,8 +688,7 @@ public:
       for (auto letter : alphabet) {
         if (failureSearch && !letter.value && !otherNonempty)
           continue;
-        choice = letter.value;
-        representative = letter.representative;
+        choice = letter;
         reads = 0;
         Values values;
         size_t k = 0;
@@ -539,6 +710,48 @@ public:
     return seen.size();
   }
 };
+
+// The header search retains its compact states and bound hints for one
+// reactive loop. Use continuations for multiple reads, callee loops and
+// recursion. Walk the direct call graph without host recursion.
+bool needsStack(Function &entry) {
+  unsigned reads = 0, loops = 0;
+  std::set<Function *> visiting, done;
+  std::vector<Function *> work{&entry};
+  bool recursive = false, inCallee = false;
+  while (!work.empty()) {
+    auto *fn = work.back();
+    if (done.contains(fn)) {
+      work.pop_back();
+      continue;
+    }
+    if (!visiting.insert(fn).second) {
+      visiting.erase(fn);
+      done.insert(fn);
+      work.pop_back();
+      continue;
+    }
+    DominatorTree dt(*fn);
+    LoopInfo info(dt);
+    loops += info.getLoopsInPreorder().size();
+    inCallee |= fn != &entry && !info.empty();
+    for (auto &bb : *fn)
+      for (auto &i : bb)
+        if (auto *call = dyn_cast<CallInst>(&i))
+          if (auto *f = ir::calledFunction(*call)) {
+            if (!f->isDeclaration()) {
+              if (visiting.contains(f))
+                recursive = true;
+              else
+                work.push_back(f);
+            } else if (f->getName().starts_with("__VERIFIER_nondet_")) {
+              ++reads;
+              inCallee |= fn != &entry;
+            }
+          }
+  }
+  return recursive || loops > 1 || (loops && (inCallee || reads > 1));
+}
 } // namespace
 
 std::optional<size_t> explicitStates(Function &entry,
@@ -551,10 +764,19 @@ std::optional<size_t> explicitStates(Function &entry,
   if (!module.getModuleInlineAsm().empty() ||
       any_of(module.global_values(), [](GlobalValue &g) { return ir::runsAtLoad(g); }))
     return std::nullopt;
+  if (!entry.arg_empty())
+    return std::nullopt;
+  if (needsStack(entry)) {
+    try {
+      return Search(entry, nullptr, false).explore(false);
+    } catch (const NotConcrete &) {
+      return std::nullopt;
+    }
+  }
   DominatorTree dt(entry);
   LoopInfo loops(dt);
   if (std::distance(loops.begin(), loops.end()) != 1 ||
-      !(*loops.begin())->getSubLoops().empty() || !entry.arg_empty())
+      !(*loops.begin())->getSubLoops().empty())
     return std::nullopt;
   auto *loop = *loops.begin();
   for (bool relational : {false, true}) {
@@ -573,5 +795,21 @@ std::optional<size_t> explicitStates(Function &entry,
     }
   }
   return std::nullopt;
+}
+
+bool explicitCycle(Function &entry) {
+  auto &m = *entry.getParent();
+  if (!entry.hasFnAttribute("vereda.recurrent.registers") ||
+      entry.hasFnAttribute("vereda.recurrent.no-cycle") || !entry.arg_empty() ||
+      !m.getModuleInlineAsm().empty() || any_of(m.global_values(), ir::runsAtLoad) ||
+      !needsStack(entry))
+    return false;
+  try {
+    Search(entry, nullptr, false).explore(true);
+  } catch (const Cycle &) {
+    return true;
+  } catch (const NotConcrete &) {
+  }
+  return false;
 }
 } // namespace vereda::analysis

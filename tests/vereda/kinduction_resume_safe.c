@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --k-step 2 --max-k-step 5
-// RUN: -m64 --k-induction --k-step 2 --max-k-step 5
+// RUN: -m32 --k-induction --k-step 2 --max-k-step 5 --explicit-state-search=false
+// RUN: -m64 --k-induction --k-step 2 --max-k-step 5 --explicit-state-search=false
 // EXPECT: Resuming inductive step at bound 3
 // EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: Inductive step k = 3 holds

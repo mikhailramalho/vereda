@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 4
-// RUN: -m64 --k-induction --max-k-step 4
+// RUN: -m32 --k-induction --max-k-step 4 --explicit-state-search=false
+// RUN: -m64 --k-induction --max-k-step 4 --explicit-state-search=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: Resuming inductive step at bound 2

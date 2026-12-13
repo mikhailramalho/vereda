@@ -1772,6 +1772,14 @@ static int run(int argc, char **argv) {
   if (memoryProof())
     return finish(0);
   unsigned initialBound = 1;
+  if (explicitStateSearch && property == Property::Termination && !dumpIRToo &&
+      !dumpSMTOnly && !dumpSMTToo && dumpDir.empty() &&
+      vereda::solver::available(solverKind) && vereda::analysis::explicitCycle(*fn)) {
+    results();
+    outs() << "\nExplicit-state search revisited an active state\n\nVERIFICATION FAILED\n";
+    svcomp("FALSE_TERMINATION");
+    return finish(1);
+  }
   if (explicitStateSearch && (property == Property::All || property == Property::UnreachCall) &&
       !dumpIRToo && !dumpSMTOnly && !dumpSMTToo && dumpDir.empty() &&
       vereda::solver::available(solverKind)) {

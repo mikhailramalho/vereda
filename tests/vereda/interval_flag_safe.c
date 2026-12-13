@@ -1,10 +1,10 @@
-// RUN: -m32 --k-induction --max-k-step 5
-// RUN: -m64 --k-induction --max-k-step 5
+// RUN: -m32 --k-induction --max-k-step 5 --explicit-state-search=false
+// RUN: -m64 --k-induction --max-k-step 5 --explicit-state-search=false
 // EXPECT: Loop invariant candidate %\S+ in \[0,1\)
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: Dropped
-// s stays 0, which no bound shows: only the interval [0,1) proves it.
+// s stays 0, which the interval [0,1) proves without unrolling.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
 int main(void) {
