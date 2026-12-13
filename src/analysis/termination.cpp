@@ -50,7 +50,7 @@ struct Prover {
   function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &, bool)> proveLoop = {};
 
   void visit(Function &entry);
-  static void boundInclusive(Loop &l, const DominatorTree &dt);
+  static void boundInclusive(Loop &l, const DominatorTree &dt, ScalarEvolution &se);
   void call(CallBase &c, SmallVectorImpl<Function *> &callees);
   static void note(std::string &why, const Twine &reason) {
     if (why.empty())
@@ -1053,7 +1053,7 @@ static bool walksObject(const Loop &l, ScalarEvolution &se, const DominatorTree 
 // into a block that dominates it, found by walking up the dominator tree
 // (#481): isImpliedByDomCondition looks only at a block's single
 // predecessor.
-void Prover::boundInclusive(Loop &l, const DominatorTree &dt) {
+void Prover::boundInclusive(Loop &l, const DominatorTree &dt, ScalarEvolution &se) {
   BasicBlock *pre = l.getLoopPreheader();
   if (!pre)
     return;
@@ -1064,10 +1064,9 @@ void Prover::boundInclusive(Loop &l, const DominatorTree &dt) {
     auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
     if (!cmp || !cmp->getOperand(0)->getType()->isIntegerTy())
       continue;
-    if (l.isLoopInvariant(cmp->getOperand(0)) && !l.isLoopInvariant(cmp->getOperand(1)))
-      cmp->swapOperands();
-    Value *n = cmp->getOperand(1);
-    ICmpInst::Predicate pred = cmp->getPredicate();
+    bool swap = l.isLoopInvariant(cmp->getOperand(0)) && !l.isLoopInvariant(cmp->getOperand(1));
+    Value *n = cmp->getOperand(swap ? 0 : 1);
+    ICmpInst::Predicate pred = swap ? cmp->getSwappedPredicate() : cmp->getPredicate();
     if (!l.isLoopInvariant(n) || !is_contained({ICmpInst::ICMP_SGT, ICmpInst::ICMP_SLE,
                                                 ICmpInst::ICMP_UGT, ICmpInst::ICMP_ULE},
                                                pred))
@@ -1081,6 +1080,14 @@ void Prover::boundInclusive(Loop &l, const DominatorTree &dt) {
       d = d->getIDom();
     if (!d)
       continue;
+    // Leave a countable comparison intact. Rewriting it may hide
+    // the relation between an enclosing guard and the inner exits.
+    if (!isa<SCEVCouldNotCompute>(se.getSymbolicMaxBackedgeTakenCount(&l)))
+      return;
+    se.forgetValue(cmp);
+    se.forgetTopmostLoop(&l);
+    if (swap)
+      cmp->swapOperands();
     cmp->setOperand(1, BinaryOperator::CreateAdd(n, ConstantInt::get(n->getType(), 1), "",
                                                  pre->getTerminator()->getIterator()));
     cmp->setPredicate(ICmpInst::getFlippedStrictnessPredicate(pred));
@@ -1117,7 +1124,7 @@ void Prover::visit(Function &entry) {
     if (countLoops) {
       Loops loops(*f, dt, li, tlii, {}, false);
       for (Loop *l : li.getLoopsInPreorder())
-        boundInclusive(*l, dt);
+        boundInclusive(*l, dt, loops.scev());
       bool freshProof = true;
       for (Loop *l : li.getLoopsInPreorder())
         if (!boundedAlone(*l, loops, dt) &&

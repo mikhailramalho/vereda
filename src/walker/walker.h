@@ -235,18 +235,21 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out,
                         TransitionAnalysis *analysis = nullptr);
 
-// A prefix-free transition for a scalar loop without inner loops. Integer
+// A prefix-free transition for the ranking prover. Integer
 // inputs defined outside it are fresh roots, including enclosing-loop phis;
 // total scalar SSA identities between those roots are retained. With
 // entryGuards, genuine dominating edges outside every loop also constrain
 // those same roots. The client must then audit the entire function as total
 // integer SSA and require a top-level loop. It must always audit the body as
-// total integer SSA with nondet/assume calls;
-// no prefix execution or effects of a truncated inner loop are used.
+// scalar code with fixed memory roots and acyclic helpers (ranking.cpp).
+// A byteBase must be invariant with unobservable identity, disjoint from
+// any other accessed object. Its contents and starting offset are arbitrary.
+// Append fixed integer reads to the pre/post vectors. Inner loops are
+// overapproximated by their arbitrary final iteration, never by truncation.
 llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
     Trace &trace, std::vector<Transition> &out, bool entryGuards = false,
-    TransitionAnalysis *analysis = nullptr);
+    TransitionAnalysis *analysis = nullptr, const llvm::Value *byteBase = nullptr);
 
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the
