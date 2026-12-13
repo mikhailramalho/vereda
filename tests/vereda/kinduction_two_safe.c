@@ -13,7 +13,7 @@ int main(void) {
   __VERIFIER_assume(x == 0);
   while (__VERIFIER_nondet_uint()) {
     __VERIFIER_assert(x != 3);
-    // 0 and 5 alternate; the interval over them still admits 2 and 3.
-    x = x == 0 ? 5 : x == 5 ? 0 : x == 2 ? 3 : 6;
+    // The 0, 5, 1 cycle has gcd one; the interval over them still admits 2 and 3.
+    x = x == 0 ? 5 : x == 5 ? 1 : x == 1 ? 0 : x == 2 ? 3 : 6;
   }
 }

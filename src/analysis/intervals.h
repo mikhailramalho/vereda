@@ -11,6 +11,10 @@
 
 namespace vereda::analysis {
 
+// Whole-cell constant vocabulary through selects and phis. Empty if a
+// value is unknown. The caller first checks for whole, unescaped accesses.
+llvm::SmallVector<llvm::ConstantRange, 1> literalDomain(const llvm::GlobalVariable &cell);
+
 // Candidates at reachable loop headers from shared function summaries. The
 // entry starts with global initializers; callees receive arguments and cells.
 // Function inputs join call sites and widen on growth. Recursive calls read

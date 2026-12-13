@@ -40,6 +40,7 @@ add_library(libvereda STATIC
   src/analysis/source_invariant.cpp
   src/analysis/candidates.cpp
   src/analysis/intervals.cpp
+  src/analysis/octagons.cpp
   src/analysis/loops.cpp
   src/analysis/path_equalities.cpp
   src/analysis/recurrences.cpp

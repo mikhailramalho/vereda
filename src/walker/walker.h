@@ -91,6 +91,9 @@ struct Candidates {
 struct CandidateTransition {
   using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
   Visits hypotheses, goals;
+  // While the one-shot producer is pending, also remember depth-one
+  // hypothesis operands with no existing claims, including inner headers.
+  std::optional<Visits> samples;
 };
 
 // Encode an extra candidate's violation on a recorded header visit.
