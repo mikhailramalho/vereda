@@ -43,6 +43,38 @@ namespace vereda::walker {
 
 namespace {
 
+// Test an interval on each possible value of a merged cell. Literal
+// assignments in the interval then fold to true, leaving only the paths
+// carrying an unchecked value. Visit the choice DAG once, bottom up.
+Term candidateInRange(encode::Terms &t, Term value, const ConstantRange &range) {
+  if (range.isFullSet())
+    return t.boolean(true);
+  auto test = [&](Term x) {
+    return t.ult(t.sub(x, t.bv(range.getLower())),
+                 t.bv(range.getUpper() - range.getLower()));
+  };
+  Term guard, yes, no;
+  if (!t.choice(value, guard, yes, no))
+    return test(value);
+  DenseMap<const void *, Term> results;
+  SmallVector<Term, 16> work{value};
+  while (!work.empty()) {
+    Term x = work.back();
+    if (!t.choice(x, guard, yes, no))
+      results[x.id()] = test(x);
+    else if (!results.contains(yes.id())) {
+      work.push_back(yes);
+      continue;
+    } else if (!results.contains(no.id())) {
+      work.push_back(no);
+      continue;
+    } else
+      results[x.id()] = t.ite(guard, results.lookup(yes.id()), results.lookup(no.id()));
+    work.pop_back();
+  }
+  return results.lookup(value.id());
+}
+
 // Per-function CFG facts, computed once.
 struct FunctionInfo {
   explicit FunctionInfo(Function &f)
@@ -2795,9 +2827,7 @@ private:
       if (c.modulus)
         sum = t.urem(sum, t.bv(*c.modulus));
       for (const ConstantRange &r : c.allowed)
-        in = t.lor(in, r.isFullSet() ? t.boolean(true)
-                                     : t.ult(t.sub(sum, t.bv(r.getLower())),
-                                             t.bv(r.getUpper() - r.getLower())));
+        in = t.lor(in, candidateInRange(t, sum, r));
     }
     if (c.ifSignedLE)
       in = t.lor(t.lnot(t.sle(enc.value(c.ifSignedLE->first), enc.value(c.ifSignedLE->second))), in);
@@ -2815,16 +2845,20 @@ private:
                   bool assume) {
     if (!opts.candidates)
       return;
-    if (!opts.induction && opts.candidates->observeBaseHeaders) {
-      auto &visits = opts.candidates->baseVisits[l->getHeader()];
-      visits.clear();
+    bool base = !opts.induction && opts.candidates->observeBaseHeaders;
+    auto *step = opts.candidateTransition;
+    if (base || (step && assume && opts.induction == 1)) {
+      auto &visits = base ? opts.candidates->baseVisits[l->getHeader()]
+                          : (check ? step->goals : step->hypotheses)[l->getHeader()];
+      if (base)
+        visits.clear();
       for (Arrival &a : arrivals) {
         auto previousContext = mem.getContext();
         mem.setContext(a.guard);
         llvm::scope_exit restoreContext([&] { mem.setContext(previousContext); });
         Candidates::BaseVisit visit{a.guard, {}};
         analysis::CandidateValues constants;
-        bool captureConstants = t.isTrue(a.guard) &&
+        bool captureConstants = base && t.isTrue(a.guard) &&
                                 !opts.candidates->entryValues.contains(l->getHeader());
         for (const auto &c : opts.candidates->list) {
           if (c.header != l->getHeader() || !evaluable(c, l, fi))
@@ -2855,7 +2889,8 @@ private:
           opts.candidates->entryValues.try_emplace(l->getHeader(), std::move(constants));
         visits.push_back(std::move(visit));
       }
-      opts.candidates->firstBaseVisits.try_emplace(l->getHeader(), visits);
+      if (base)
+        opts.candidates->firstBaseVisits.try_emplace(l->getHeader(), visits);
     }
     if (!is_contained(opts.candidates->headers, l->getHeader()))
       opts.candidates->headers.push_back(l->getHeader());
@@ -8303,9 +8338,7 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
   for (const auto &range : c.allowed) {
     if (range.getBitWidth() != width)
       return std::nullopt;
-    in = t.lor(in, range.isFullSet() ? t.boolean(true) :
-                      t.ult(t.sub(sum, t.bv(range.getLower())),
-                            t.bv(range.getUpper() - range.getLower())));
+    in = t.lor(in, candidateInRange(t, sum, range));
   }
   return t.land(visit.guard, t.lnot(in));
 }
