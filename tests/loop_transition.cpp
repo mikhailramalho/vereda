@@ -6,6 +6,7 @@
 #include "encode/encoder.h"
 #include "ir/load.h"
 #include "solver/solver.h"
+#include "solver/model.h"
 #include "walker/walker.h"
 #include "walker/ranking.h"
 #include <cassert>
@@ -1265,10 +1266,21 @@ done: ret void
     memory::Memory mem(t, m->getDataLayout());
     encode::Encoder enc(t, mem);
     walker::Options opts;
-    bool ranked = walker::ranking(*target, opts, enc, mem,
-                                  [&](Term bad, llvm::ArrayRef<Term>, std::vector<llvm::APInt> &) {
-      return s.checkSatAssuming({t.solverTerm(bad)}) == camada::CheckResult::UNSAT;
-    });
+    auto query = [&](encode::Terms &terms) {
+      return [&](Term bad, llvm::ArrayRef<Term> watch, std::vector<llvm::APInt> &values) {
+        auto answer = s.checkSatAssuming({terms.solverTerm(bad)});
+        if (answer == camada::CheckResult::SAT) {
+          solver::Model model(s, terms);
+          for (Term term : watch) {
+            const auto *value = model.value(term);
+            assert(value);
+            values.push_back(*value);
+          }
+        }
+        return answer == camada::CheckResult::UNSAT;
+      };
+    };
+    bool ranked = walker::ranking(*target, opts, enc, mem, query(t));
     assert(ranked == (llvm::StringRef(expression).starts_with("add")));
     llvm::TargetLibraryInfoImpl tli(m->getTargetTriple());
     analysis::Loops loops(f, dt, li, tli, {}, false);
@@ -1279,10 +1291,7 @@ done: ret void
         encode::Terms terms(s);
         memory::Memory memory(terms, m->getDataLayout());
         encode::Encoder encoder(terms, memory);
-        bool reused = walker::ranking(*target, opts, encoder, memory,
-            [&](Term bad, llvm::ArrayRef<Term>, std::vector<llvm::APInt> &) {
-              return s.checkSatAssuming({terms.solverTerm(bad)}) == camada::CheckResult::UNSAT;
-            }, &shared);
+        bool reused = walker::ranking(*target, opts, encoder, memory, query(terms), &shared);
         assert(reused == ranked);
         assert(!encoder.outsideInputs);
       }
