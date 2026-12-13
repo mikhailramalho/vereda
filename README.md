@@ -153,12 +153,13 @@ The main verifier flags:
 | `--no-unwinding-assertions` | Assume loops and recursion end within the bound instead of checking it (unsound: a violation past the bound is missed, so SUCCESSFUL no longer means the program is safe); incremental BMC still uses the unwinding assertions to pick the bound, as ESBMC does |
 | `--no-summarize-array-loops` | Unroll the counting loops that only write `a[i]`, check or count, which are otherwise replaced by their effect (ESBMC replaces those that only check or count only under `--summarize-array-loops`) |
 | `--incremental-bmc`, `--max-k-step N`, `--k-step N`, `--unlimited-k-steps` | Try bounds 1, 2, ... (by the step, up to 384 or N) until the verdict does not depend on the bound; the default without `--unwind` |
+| `--invariant-witness FILE` | With `--k-induction`, propose YAML `loop_invariant` claims in `c_expression` format for a single C input. Requires PyYAML. The base case and step check each imported predicate. |
 | `--k-induction` | After each base bound, try an inductive safety proof from arbitrary loop state; see the supported scope above |
 | `--simple-path` | With `--k-induction` for unreach-call, exclude repeated states in the step for audited single loops with integer registers and fixed global addresses. Other loops retain ordinary induction. Pairwise comparisons grow quadratically with the bound. |
 | `--no-incremental-bmc` | Check one bound: unroll until the next iteration is unreachable, or to `--unwind` |
 | `--show-library-states` | Show Rust standard-library states in counterexamples |
 | `--multi-property` | Check every property instead of stopping at the first violation |
-| `--witness FILE` | Write the first counterexample that reaches `reach_error` as an SV-COMP violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness without invariants; `-` is standard output |
+| `--witness FILE` | Write the first counterexample that reaches `reach_error` as an SV-COMP violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
 | `--property unreach-call\|no-overflow\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets unreach-call, no-overflow and termination |
 | `--force-malloc-success` | `malloc` never returns null |
