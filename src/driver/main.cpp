@@ -659,6 +659,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     *abstracted = false;
   if (unavailable)
     return false;
+  // The arbitrary header already needs an older allocation identity.
+  // More backedges cannot discharge that obligation. Keep checking the
+  // reachable base and retry the step if new hypotheses replace it.
+  if (retained && retained->transition.missingHistory && !dumpSMTOnly && !dumpSMTToo)
+    return false;
   if (!hasSafetyStep())
     return false;
   ModuleSlotTracker candidateSlots(fn.getParent(), false);
@@ -752,6 +757,10 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       info() << "Inductive step walk time: " << walkTime.elapsed() << " ("
              << state.checks.size() << " checks, " << state.encoder->symbolCount()
              << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+      if (state.transition.missingHistory && !dumpSMTOnly && !dumpSMTToo) {
+        info() << "Inductive step k = " << k << " inconclusive (historical allocation)\n";
+        return false;
+      }
       if (dumpSMTOnly || dumpSMTToo) {
         auto bad = state.terms.boolean(false);
         for (const auto &check : state.checks)
@@ -1448,11 +1457,17 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         finishedLoops->push_back(header);
   }
 
+  bool bug = false;
+  for (size_t i = 0; i < checks.size(); ++i)
+    bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
+  bool retry = incrementalBMC && verdict.check && !bug;
+
+  // Only a base case returning BoundTooSmall can use these results.
   // Candidate failures are not program failures. Solve only the obligations
   // for completed loops, independently of the safety/unwinding verdict. Their
   // claims share the walk's checkpoint/rollback machinery, including all
   // header visits and the final exit visit. Absence supplies no evidence.
-  if (baseHolds && !finishedLoops->empty()) {
+  if (retry && baseHolds && !finishedLoops->empty()) {
     vereda::checks::Checks obligations;
     for (const auto &c : checks)
       if (c.baseCandidate != SIZE_MAX &&
@@ -1475,10 +1490,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
 
-  bool bug = false;
-  for (size_t i = 0; i < checks.size(); ++i)
-    bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
-  if (incrementalBMC && verdict.check && !bug) {
+  if (retry) {
     const auto &c = *verdict.check;
     info() << "Bound " << bound << " too small: " << c.comment
            << " function " << c.loc.function;

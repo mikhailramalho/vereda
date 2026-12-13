@@ -1,6 +1,6 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 12 --force-malloc-success=false
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 12 --force-malloc-success=false
-// EXPECT: Inductive step unavailable: unsupported: k-induction with an external call in the loop: malloc
+// EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdlib.h>
 extern void reach_error(void);

@@ -1,9 +1,9 @@
 // RUN: --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 12
-// EXPECT: Inductive step unavailable: unsupported: k-induction with an external call in the loop: malloc
+// EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// The eighth successful callback violates safety. A refused inductive step
-// must leave the base case checking later dispatcher iterations (issue 1373).
+// The eighth successful callback violates safety. An inconclusive step
+// must leave the base case checking later dispatcher iterations (#1373).
 #include <stdlib.h>
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);

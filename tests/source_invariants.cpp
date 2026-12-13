@@ -18,9 +18,11 @@ static void checkCarried() {
   auto module = parseAssemblyString(R"(
 define void @f(i1 %more, i8 %n) {
 entry:
+  %slot = alloca i8
   br label %first
 first:
   %old = phi i8 [ %n, %entry ], [ %old, %first ]
+  %p = phi ptr [ %slot, %entry ], [ %p, %first ]
   br i1 %more, label %first, label %exit
 exit:
   %copy = phi i8 [ %old, %first ]
@@ -51,6 +53,16 @@ end:
   assert(c.terms.size() == 2 && c.terms[0].first == &second->front() &&
          c.terms[0].second * three == one &&
          cast<ConstantInt>(c.terms[1].first)->isOne() && c.terms[1].second * three == one);
+  // A pointer-set fact has no integer range. The later LCSSA equality
+  // must still recover the ordinary integer fact and nothing else.
+  const auto *slot = &f.getEntryBlock().front();
+  Candidate pointer{first, {}, {}};
+  pointer.pointer = first->front().getNextNode();
+  pointer.addresses =
+      std::make_shared<std::vector<const Value *>>(1, slot);
+  Candidate cell{first, {{&first->front(), one}, {slot, -one}}, {ConstantRange(one)}};
+  assert(!sourceInvariant(pointer) && !sourceInvariant(cell));
+  assert(carriedInvariants({&pointer, &cell, &fact, &link}) == carried);
   assert(carriedInvariants({&fact}).empty());
   assert(carriedInvariants({&link}).empty());
   auto reject = [&](Candidate invalid) {

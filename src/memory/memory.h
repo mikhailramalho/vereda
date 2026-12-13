@@ -345,6 +345,16 @@ public:
   llvm::SmallVector<encode::Term, 8> loopCallObjects(
       const State &st, llvm::ArrayRef<encode::Term> roots);
   void havocLoopCall(State &st, llvm::ArrayRef<encode::Term> objects);
+
+  // Safety induction. Every byte can independently retain an earlier tag
+  // or receive a pointer to any existing object (including private objects).
+  // One summary tag per allocation site represents all older generations.
+  void havocHeader(State &st, llvm::ArrayRef<encode::Term> roots, bool unknown,
+                   unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {});
+  encode::Term headerPointer();
+  bool hasHistory() const { return !history.empty(); }
+  encode::Term historical(encode::Term p);
+  encode::Term historicalLeak();
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is
@@ -528,7 +538,7 @@ private:
   // converted to a pointer, unless integers.
   encode::Term into(encode::Term obj, uint64_t o, bool integers = false,
                     const llvm::DenseMap<const void *, encode::Term> *heapSelectors = nullptr);
-  void havocObject(State &st, uint64_t o, encode::Term prov);
+  void havocObject(State &st, uint64_t o, encode::Term prov, bool header = false);
   // For each object of st that may hold a pointer, the objects other than
   // null it may point to, each with where it does: from its known bytes'
   // provenance and the stores in the arrays that hold its bytes. With
@@ -679,6 +689,7 @@ private:
     std::optional<uint64_t> fromObject;
     bool byOffset;
     std::optional<uint64_t> toObject = std::nullopt;
+    bool speculative = false; // may-edge only, never evidence of leak freedom
   };
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
@@ -722,6 +733,10 @@ private:
   // which load knows: comparing the object with the garbage id instead
   // makes the solver go through every provenance store before it.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> garbageOf;
+  // Summary rows have no layout requirements. A concrete instruction
+  // observing their identity requires a separate coverage obligation.
+  llvm::SmallVector<uint64_t, 2> history;
+  encode::Term headerTag(encode::Term choice);
   unsigned fresh = 0;
   unsigned nextBase = 1;
   bool trackInit = false;

@@ -12,6 +12,75 @@ using vereda::encode::Term;
 using vereda::encode::Terms;
 
 int main() {
+  // Compare against the unfactored pointer-equality expression. Check
+  // layout publication as well as equivalence of the solver results.
+  for (unsigned bits : {32u, 64u})
+    for (bool garbage : {false, true}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      t.delayLayout();
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      vereda::memory::Memory mem(t, dl);
+      mem.trackGarbage = garbage;
+      unsigned w = mem.object(mem.null()).width();
+      Term p = mem.allocate(t.bv(8, bits), 8, t.boolean(true), true);
+      Term q = mem.allocate(t.bv(8, bits), 8, t.boolean(true), false);
+      Term a = t.symbol("address", (*solver)->mkBVSort(bits));
+      Term b = t.symbol("offset", (*solver)->mkBVSort(bits));
+      Term decoded = mem.fromAddress(a);
+      Term other = mem.advance(q, b);
+      Term raw = mem.ptr(t.bv(0, w), b);
+      Term invalid = mem.ptr(t.bv(-2, w), b);
+      Term choose = t.symbol("choose", (*solver)->mkBoolSort());
+      Term mixed = t.ite(choose, raw, garbage ? invalid : p);
+      auto outside = [&](Term x) {
+        Term obj = mem.object(x);
+        Term r = t.land(t.eq(obj, t.bv(0, w)),
+                        t.lnot(t.eq(mem.offset(x), t.bv(0, bits))));
+        return garbage ? t.lor(r, t.eq(obj, t.bv(-2, w))) : r;
+      };
+      auto original = [&](Term x, Term y) {
+        if (x == mem.null() || y == mem.null())
+          return t.eq(x, y);
+        Term out = t.lor(outside(x), outside(y));
+        if (t.isFalse(out))
+          return t.eq(x, y);
+        return t.lor(t.land(out, t.eq(mem.address(x), mem.address(y))),
+                     t.land(t.lnot(out), t.eq(x, y)));
+      };
+      auto compare = [&](Term x, Term y) {
+        auto before = mem.markLayout();
+        Term now = mem.equal(x, y);
+        auto after = mem.markLayout();
+        mem.rollbackLayout(before);
+        Term old = original(x, y);
+        auto expected = mem.markLayout();
+        assert(after.baseRows == expected.baseRows && after.laidOut == expected.laidOut &&
+               after.allBaseRows == expected.allBaseRows && after.end == expected.end);
+        assert((*solver)->checkSatAssuming({t.queryTerm(t.lnot(t.eq(now, old)))}) ==
+               camada::CheckResult::UNSAT);
+      };
+      compare(decoded, mem.null());
+      compare(decoded, p);
+      compare(p, decoded);
+      compare(decoded, other);
+      compare(other, decoded);
+      compare(raw, other);
+      compare(other, raw);
+      compare(decoded, mixed);
+      compare(mixed, other);
+      if (garbage)
+        compare(invalid, other);
+      Term adjusted = mem.advance(q, t.bv(-16, bits));
+      compare(decoded, adjusted);
+      compare(adjusted, decoded);
+      Term atFirst = t.land(t.eq(a, mem.address(p)), t.eq(a, mem.address(adjusted)));
+      assert((*solver)->checkSatAssuming({t.queryTerm(atFirst),
+                  t.queryTerm(mem.equal(decoded, adjusted))}) == camada::CheckResult::UNSAT);
+      assert((*solver)->checkSatAssuming({t.queryTerm(atFirst)}) == camada::CheckResult::SAT);
+    }
+
   // A query independent of addresses can omit the whole bounded chain.
   // Reading its first base makes even the last guarded placement observable.
   for (unsigned bits : {32u, 64u}) {

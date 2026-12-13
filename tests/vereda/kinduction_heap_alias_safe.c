@@ -1,10 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 3
 // RUN: -m64 --k-induction --max-k-step 3
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT-NOT: VERIFICATION SUCCESSFUL
-// EXPECT-NOT: VERIFICATION FAILED
-// EXPECT: Inductive step unavailable: unsupported: k-induction with an external call in the loop: malloc
-// The default check set remains outside private heap induction (#1108, #1440).
+// EXPECT: Proved by k-induction
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // A pointer copied through heap storage retains its allocation identity.
 #include <stdlib.h>
 extern void __VERIFIER_assert(int);

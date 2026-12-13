@@ -45,7 +45,7 @@ struct WitnessExpression {
 // a range, a finite set, or one affine/remainder equality.
 struct Candidate {
   const llvm::BasicBlock *header;
-  // A value is a phi of header, an integer global (a scalar cell: what it
+  // A value is a phi of header, a scalar global or static alloca (what it
   // holds at the header), or an integer value the loop does not change: a
   // constant, an argument, or an instruction in a block that strictly
   // dominates header. The step ignores a candidate with any other value.
@@ -72,8 +72,14 @@ struct Candidate {
 
   std::shared_ptr<const WitnessExpression> witness = nullptr;
 
+  // A pointer phi or a pointer loaded from a fixed static slot belongs
+  // to this set of addresses. No membership is assumed without proof.
+  const llvm::Value *pointer = nullptr;
+  std::shared_ptr<const std::vector<const llvm::Value *>> addresses;
+
   bool operator==(const Candidate &other) const {
     return header == other.header && witness == other.witness &&
+           pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
            prefixStore == other.prefixStore && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
            modulus == other.modulus && ifSignedLE == other.ifSignedLE;
@@ -94,6 +100,15 @@ struct Candidate {
     if (witness) {
       os << "witness " << witness->origin << " at ";
       header->printAsOperand(os, false, slots);
+      return out;
+    }
+    if (pointer) {
+      pointer->printAsOperand(os, false, slots);
+      os << " in pointer set";
+      for (auto *v : *addresses) {
+        os << " ";
+        v->printAsOperand(os, false, slots);
+      }
       return out;
     }
     if (prefixStore) {
@@ -152,6 +167,9 @@ bool refutedByValues(const Candidate &candidate, const CandidateValues &values);
 struct CandidateCallOptions {
   bool unreachCall = false;
   bool multiProperty = false;
+  // Propose global ranges assuming opaque effects are irrelevant. Never
+  // used by the walker, which must validate each proposal after havoc.
+  bool proposePreserved = false;
 };
 
 // Propose candidates in the entry function and its reachable direct callees.

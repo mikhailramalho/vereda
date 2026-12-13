@@ -7,6 +7,7 @@
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 extern void __VERIFIER_assert(int);
+extern void reach_error(void);
 int values[8];
 int other[8];
 int *base = values;
@@ -20,6 +21,7 @@ int main(void) {
     // Moving the slot makes the later assertion fail without invalid access.
     base[index] = 1;
     if (iteration == 100) base = other;
+    if (base[index] != 1) reach_error();
     __VERIFIER_assert(base[index] == 1);
     ++iteration;
   }

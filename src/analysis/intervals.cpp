@@ -237,6 +237,7 @@ public:
 
   CandidateCallOptions calls;
   SmallPtrSet<const Function *, 16> active;
+  bool forgotGlobals = false;
   bool recursive = false;
   bool changed = false;
   SmallVector<const GlobalVariable *, 4> globals;
@@ -658,8 +659,12 @@ private:
                 (callee->getName().starts_with("__VERIFIER_nondet_") ||
                  callee->getName() == "__VERIFIER_assume" ||
                  callee->getName() == "__VERIFIER_assert");
-            if (!builtin && call->mayWriteToMemory() && !call->onlyAccessesArgMemory())
+            if (!builtin && !program.calls.proposePreserved &&
+                call->mayWriteToMemory() && !call->onlyAccessesArgMemory()) {
+              if (!program.forgotGlobals && !(e.globals == program.fullGlobals))
+                program.forgotGlobals = true;
               e.globals = program.fullGlobals;
+            }
           }
         }
         // A new load must not reuse a previous iteration's path constraint.
@@ -795,7 +800,10 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
 
 } // namespace
 
-std::vector<Candidate> intervalCandidates(const Function &f, CandidateCallOptions calls) {
+std::vector<Candidate> intervalCandidates(const Function &f, CandidateCallOptions calls,
+                                          bool *forgotGlobals) {
+  if (forgotGlobals)
+    *forgotGlobals = false;
   if (f.isDeclaration())
     return {};
   Program program(*f.getParent(), calls);
@@ -815,6 +823,8 @@ std::vector<Candidate> intervalCandidates(const Function &f, CandidateCallOption
     program.analyse(f, seed);
   }
   std::vector<Candidate> out;
+  if (forgotGlobals)
+    *forgotGlobals = program.forgotGlobals;
   // Module order, not the map's pointer order, keeps the output deterministic.
   for (const Function &g : *f.getParent())
     if (auto it = program.functions.find(&g); it != program.functions.end())

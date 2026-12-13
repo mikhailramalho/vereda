@@ -8,6 +8,33 @@
 
 namespace vereda::analysis {
 
+// Safety induction needs an upper bound, not the precise destinations used
+// for ranking. Roots refer only to values available in the header frame.
+// An unknown destination includes private addresses passed through callers.
+struct HeaderWrites {
+  llvm::SmallSetVector<const llvm::Value *, 4> roots;
+  llvm::SmallSetVector<const llvm::CallBase *, 2> sites;
+  // Speculative invariant pointer loads. All their sources must be
+  // disjoint from the final destination union, including their own targets.
+  struct Slot {
+    const llvm::Value *base;
+    uint64_t offset;
+    const llvm::LoadInst *load;
+  };
+  llvm::SmallVector<Slot, 4> slots;
+  bool unknown = false;
+  bool releases = false;
+  bool external = false;
+  // An unaccounted model effect can write outside the call closure.
+  bool implicitWrites = false;
+  // A closure can bound the alphabet of opaque-call *provenance* only
+  // when all other writes can remove edges but cannot introduce any.
+  llvm::SmallSetVector<const llvm::Value *, 4> arguments;
+  bool addsEdges = false;
+};
+
+HeaderWrites headerWrites(const llvm::Loop &loop);
+
 struct LoopWrites {
   // Globals and allocas of the loop's function made before the loop. Locals
   // made in the loop or in a callee do not belong to its pre-state.

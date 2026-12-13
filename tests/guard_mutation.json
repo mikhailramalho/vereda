@@ -1,5 +1,12 @@
 [
   {
+    "name": "single-phi-origin",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (root && v != root)",
+    "replacement": "if (false)",
+    "test": "tests/vereda/kinduction_phi_origin_false.c"
+  },
+  {
     "name": "call-refusal-03",
     "file": "src/walker/walker.cpp",
     "anchor": "      throw Unsupported(\"k-induction through recursion\");",
@@ -9,8 +16,8 @@
   {
     "name": "call-refusal-04",
     "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"k-induction needs one unnested loop, entered once\");",
-    "replacement": "          (void)0;",
+    "anchor": "throw Unsupported(\"k-induction needs one unnested loop, entered once\");",
+    "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_scalar_false.c"
   },
   {
@@ -51,268 +58,16 @@
   {
     "name": "call-refusal-11",
     "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"k-induction with a lifetime-changing intrinsic \" + n.str());\n        continue;",
-    "replacement": "          (void)0;\n        continue;",
+    "anchor": "throw Unsupported(\"k-induction with stateful intrinsic \" + n.str());",
+    "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_scalar_false.c"
   },
   {
-    "name": "call-refusal-12",
-    "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"k-induction with an external call in the loop: \" + n.str());",
-    "replacement": "          (void)0;",
+    "name": "unresolved-callee",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "throw Unsupported(\"an unresolved induction callee\");",
+    "replacement": "return;",
     "test": "tests/vereda/kinduction_scalar_false.c"
-  },
-  {
-    "name": "havoc-refusal-01",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition with an aggregate or address-space pointer phi\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
-  },
-  {
-    "name": "havoc-refusal-02",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())\n          throw Unsupported(\"a loop transition with an unexplained pointer phi: \" +\n                            header->getParent()->getName().str() + \": \" + phi.getName().str() +\n                            \" through \" + v->getName().str());",
-    "replacement": "        if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())\n          (void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
-  },
-  {
-    "name": "havoc-refusal-03",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        else\n          throw Unsupported(\"a loop transition with an unexplained pointer phi: \" +\n                            header->getParent()->getName().str() + \": \" + phi.getName().str() +\n                            \" through \" + v->getName().str());",
-    "replacement": "        else\n          (void)0;",
-    "test": "tests/vereda/kinduction_guard_phi_call_false.c"
-  },
-  {
-    "name": "havoc-refusal-04",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition with an unrooted pointer phi\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
-  },
-  {
-    "name": "havoc-refusal-05",
-    "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition with an unbound pointer phi object\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
-  },
-  {
-    "name": "havoc-refusal-06",
-    "file": "src/walker/walker.cpp",
-    "anchor": "              throw Unsupported(\"a loop transition with a pointer phi and an indirect call\");",
-    "replacement": "              (void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
-  },
-  {
-    "name": "havoc-refusal-07",
-    "file": "src/walker/walker.cpp",
-    "anchor": "            if (name == \"free\" || name == \"realloc\" || name.starts_with(\"llvm.stackrestore\"))\n              throw Unsupported(\"a loop transition with a pointer phi and lifetime effects\");",
-    "replacement": "            if (name == \"free\" || name == \"realloc\" || name.starts_with(\"llvm.stackrestore\"))\n              (void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
-  },
-  {
-    "name": "havoc-refusal-08",
-    "file": "src/walker/walker.cpp",
-    "anchor": "                throw Unsupported(\"a loop transition with a pointer phi and lifetime effects\");",
-    "replacement": "                (void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
-  },
-  {
-    "name": "havoc-refusal-09",
-    "file": "src/walker/walker.cpp",
-    "anchor": "      throw Unsupported(\"a loop transition with a pointer phi copying uninitialised bytes\");",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_guard_copy_init_false.c"
-  },
-  {
-    "name": "havoc-refusal-10",
-    "file": "src/walker/walker.cpp",
-    "anchor": "      throw Unsupported(\"a loop transition with \" + effect.str() + \" under --ub-uninit-check\");",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_printf_uninit_unknown.c"
-  },
-  {
-    "name": "havoc-refusal-11",
-    "file": "src/walker/walker.cpp",
-    "anchor": "      throw Unsupported(\"a loop transition copying or storing pointers through an unplaced root\");",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_scalar_false.c"
-  },
-  {
-    "name": "havoc-refusal-12",
-    "file": "src/walker/walker.cpp",
-    "anchor": "      throw Unsupported(\"a loop transition that may copy uninitialised bytes\");",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_guard_copied_init_false.c"
-  },
-  {
-    "name": "havoc-refusal-13",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition writing an alloca made in another loop\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_scalar_false.c"
-  },
-  {
-    "name": "havoc-refusal-14",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition writing an object that may hold pointers\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_scalar_false.c"
-  },
-  {
-    "name": "havoc-refusal-15",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition writing an unbound object\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_scalar_false.c"
-  },
-  {
-    "name": "havoc-refusal-16",
-    "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition over a large object under --ub-uninit-check\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_scalar_false.c"
-  },
-  {
-    "name": "havoc-refusal-17",
-    "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition loading a pointer from a varying slot\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_direct_slot_written_false.c"
-  },
-  {
-    "name": "havoc-refusal-18",
-    "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition loading a pointer from an unplaced slot\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_root_select_false.c"
-  },
-  {
-    "name": "havoc-refusal-19",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition with a varying or unbound pointer root\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_root_argument_false.c"
-  },
-  {
-    "name": "havoc-refusal-20",
-    "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition writing an object with garbage provenance\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_scalar_false.c"
-  },
-  {
-    "name": "havoc-refusal-21",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition writing a loaded pointer's slot\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_direct_slot_written_false.c"
-  },
-  {
-    "name": "havoc-refusal-22",
-    "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition changing a loaded pointer's slot\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_direct_slot_written_false.c"
-  },
-  {
-    "name": "writes-refusal-01",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      throw Unsupported(\"a loop transition over \" + std::string(inst.getOpcodeName()));",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-02",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      throw Unsupported(\"a loop transition over an indirect call\");",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-03",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      throw Unsupported(\"a loop transition over a call to \" + name.str());",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-04",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "        if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())\n          throw Unsupported(\"a loop transition mapping a non-default address space\");",
-    "replacement": "        if (auto *p = dyn_cast<PointerType>(v->getType()); p && p->getAddressSpace())\n          (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-05",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "            i && i->getFunction() != owner && isa<CallBase, FreezeInst>(i))\n          throw Unsupported(\"a loop transition mapping a foreign instruction root\");",
-    "replacement": "            i && i->getFunction() != owner && isa<CallBase, FreezeInst>(i))\n          (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-06",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      if (!type || type->getAddressSpace())\n        throw Unsupported(\"a loop transition mapping a non-default address space\");",
-    "replacement": "      if (!type || type->getAddressSpace())\n        (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-07",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition with an unmapped callee argument\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-08",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition with incompatible callee arguments\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-09",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition mapping an unexplained pointer root\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_root_argument_false.c"
-  },
-  {
-    "name": "writes-refusal-10",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "            throw Unsupported(\"a loop transition mapping a non-default address space\");",
-    "replacement": "            (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-11",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "              throw Unsupported(\"a loop transition mapping a foreign instruction root\");",
-    "replacement": "              (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-12",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition through recursive calls\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_callee_loop_false.c"
-  },
-  {
-    "name": "writes-refusal-13",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      throw Unsupported(w.extendedError);",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_callee_twice_false.c"
-  },
-  {
-    "name": "writes-refusal-14",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "        throw Unsupported(\"a loop transition with an allocation in its body\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_check_lifetime_false.c"
   },
   {
     "name": "candidate-entry",
@@ -366,155 +121,64 @@
   {
     "name": "store-destination",
     "file": "src/analysis/writes.cpp",
-    "anchor": "targets.push_back(s->getPointerOperand());",
+    "anchor": "roots.push_back(s->getPointerOperand());",
     "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_guard_store_false.c"
   },
   {
     "name": "atomic-rmw-destination",
     "file": "src/analysis/writes.cpp",
-    "anchor": "targets.push_back(a->getPointerOperand());",
+    "anchor": "roots.push_back(r->getPointerOperand());",
     "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_guard_atomic_rmw_false.c"
   },
   {
     "name": "cmpxchg-destination",
     "file": "src/analysis/writes.cpp",
-    "anchor": "targets.push_back(x->getPointerOperand());",
+    "anchor": "roots.push_back(x->getPointerOperand());",
     "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_guard_cmpxchg_false.c"
   },
   {
     "name": "memintrinsic-destination",
     "file": "src/analysis/writes.cpp",
-    "anchor": "targets.push_back(c.getArgOperand(0));",
+    "anchor": "roots.push_back(m->getRawDest());",
     "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_guard_memcpy_false.c"
   },
   {
     "name": "printf-n-destination",
     "file": "src/analysis/writes.cpp",
-    "anchor": "    if (format[i] == 'n' && a->getType()->isPointerTy())\n      targets.push_back(a);",
-    "replacement": "    if (format[i] == 'n' && a->getType()->isPointerTy())\n      (void)0;",
+    "anchor": "for (unsigned a = params; a < end; ++a)",
+    "replacement": "for (unsigned a = end; a < end; ++a)",
     "test": "tests/vereda/kinduction_guard_printf_n_false.c"
   },
   {
     "name": "callee-scan",
     "file": "src/analysis/writes.cpp",
-    "anchor": "w.instruction(inst, true);",
-    "replacement": "(void)0;",
+    "anchor": "for (const Instruction &i : instructions(pending.pop_back_val()))\n      scan(i);",
+    "replacement": "for (const Instruction &i : instructions(pending.pop_back_val()))\n      (void)i;",
     "test": "tests/vereda/kinduction_guard_callee_false.c"
   },
   {
     "name": "formal-mapping",
     "file": "src/analysis/writes.cpp",
-    "anchor": "w.mapFormals();",
-    "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
-  },
-  {
-    "name": "copied-init",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());",
-    "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_copied_init_false.c"
-  },
-  {
-    "name": "scalar-store",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||\n                           s->getValueOperand()->getType()->isFloatingPointTy();",
-    "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_phi_pointer_false.c"
-  },
-  {
-    "name": "extended-policy-02",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "        rejectExtended(\"a loop transition with an allocation in its body\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
-  },
-  {
-    "name": "extended-policy-04",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      rejectExtended(\"a loop transition over an indirect or exceptional call\");",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
-  },
-  {
-    "name": "extended-policy-05",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      rejectExtended(\"a loop transition with allocation or lifetime effects\");",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
-  },
-  {
-    "name": "extended-policy-06",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "        rejectExtended(\"a loop transition with an implicit argument allocation\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
-  },
-  {
-    "name": "extended-policy-07",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "        rejectExtended(\"a loop transition over a call to \" + name.str());",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
-  },
-  {
-    "name": "extended-policy-08",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      throw Unsupported(\"a loop transition over a call to \" + name.str());\n    rejectExtended(\"a loop transition over a call to \" + name.str());",
-    "replacement": "      throw Unsupported(\"a loop transition over a call to \" + name.str());\n    (void)0;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
-  },
-  {
-    "name": "printf-unknown-directive",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "if (!StringRef(\"diouxXfFeEgGaAcspnmCS\").contains(format[i]))",
-    "replacement": "if (false)",
-    "test": "tests/vereda/kinduction_printf_format_unknown.c"
-  },
-  {
-    "name": "printf-external-effect",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "result.printfEffects = true;",
-    "replacement": "result.printfEffects = false;",
-    "test": "tests/vereda/kinduction_printf_late_false.c"
-  },
-  {
-    "name": "memory-copy-scalarity",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "result.scalarOnly &= !copy;",
-    "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_memcpy_false.c"
-  },
-  {
-    "name": "memory-copy-init",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "result.mayCopyInitialisation |= copy;",
-    "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_copy_init_false.c"
-  },
-  {
-    "name": "mapped-root-policy",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "              result.usesMappedRoots = true;\n              formals.insert(arg);",
-    "replacement": "              (void)0;\n              formals.insert(arg);",
+    "anchor": "roots.push_back(actual);",
+    "replacement": "(void)actual;",
     "test": "tests/vereda/kinduction_guard_formal_false.c"
   },
   {
     "name": "formal-union",
     "file": "src/analysis/writes.cpp",
-    "anchor": "f.roots.insert(found->second.begin(), found->second.end());",
-    "replacement": "(void)0;",
+    "anchor": "sites.push_back(c);",
+    "replacement": "if (sites.empty()) sites.push_back(c);",
     "test": "tests/vereda/kinduction_guard_formal_union_false.c"
   },
   {
     "name": "global-root",
     "file": "src/analysis/writes.cpp",
-    "anchor": "result.objects.insert(o);",
-    "replacement": "(void)0;",
+    "anchor": "writes.roots.insert(v);",
+    "replacement": "if (!isa<GlobalVariable>(v)) writes.roots.insert(v);",
     "test": "tests/vereda/kinduction_guard_store_false.c"
   },
   {
@@ -525,53 +189,18 @@
     "test": "tests/vereda/kinduction_guard_entry_once_false.c"
   },
   {
-    "name": "prefix-no-assume",
-    "file": "src/walker/walker.cpp",
-    "anchor": "if (!extended && writes.directStoresOnly && !assumes) {",
-    "replacement": "if (!extended && writes.directStoresOnly) {",
-    "test": "tests/vereda/kinduction_rebuild_false.c"
-  },
-  {
-    "name": "prefix-first-iteration",
-    "file": "src/walker/walker.cpp",
-    "anchor": "t.ule(t.bv(first, 64), k)",
-    "replacement": "t.boolean(true)",
-    "test": "tests/vereda/kinduction_resume_false.c"
-  },
-  {
-    "name": "prefix-fit-fallback",
-    "file": "src/walker/walker.cpp",
-    "anchor": "after = mem.ite(fits, partial, whole);",
-    "replacement": "after = std::move(partial);",
-    "test": "tests/vereda/kinduction_check_index_false.c"
-  },
-  {
-    "name": "prefix-completeness",
-    "file": "src/walker/walker.cpp",
-    "anchor": "if (!complete)\n            prefixes[p].clear();",
-    "replacement": "if (false)\n            prefixes[p].clear();",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
     "name": "havoc-init-flags",
-    "file": "src/walker/walker.cpp",
-    "anchor": "b = t.lor(b, enc.fresh(flag, \"pre.init\"));",
-    "replacement": "b = t.boolean(true);",
+    "file": "src/memory/memory.cpp",
+    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
+    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
     "test": "tests/vereda/kinduction_guard_init_flags_false.c"
   },
   {
     "name": "nondet-memory-exclusion",
     "file": "src/analysis/writes.cpp",
-    "anchor": "(name.starts_with(\"__VERIFIER_nondet_\") && name != \"__VERIFIER_nondet_memory\")",
-    "replacement": "name.starts_with(\"__VERIFIER_nondet_\")",
+    "anchor": "roots.push_back(c->getArgOperand(0));",
+    "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_guard_nondet_memory_false.c"
-  },
-  {
-    "name": "foreign-root-closure",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "      w.mapForeignRoots();",
-    "replacement": "      (void)0;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
   },
   {
     "name": "candidate-header",
@@ -693,216 +322,6 @@
     "test": "tests/vereda/kinduction_sequential_drop_false.c"
   },
   {
-    "name": "closure-alternative",
-    "file": "src/memory/memory.cpp",
-    "anchor": "      work.push_back(y);\n      work.push_back(x);",
-    "replacement": "      work.push_back(y);\n      (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-binding",
-    "file": "src/memory/memory.cpp",
-    "anchor": "    if (!p || p.width() != ptrBits + ObjBits)",
-    "replacement": "    if (p.width() != ptrBits + ObjBits)",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-width",
-    "file": "src/memory/memory.cpp",
-    "anchor": "    if (!p || p.width() != ptrBits + ObjBits)",
-    "replacement": "    if (!p)",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-array",
-    "file": "src/memory/memory.cpp",
-    "anchor": "          throw Unsupported(\"a loop write through unexplained pointer provenance\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-integer-pointer",
-    "file": "src/memory/memory.cpp",
-    "anchor": "          throw Unsupported(\"a loop write through an integer-derived pointer\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-integer-object",
-    "file": "src/memory/memory.cpp",
-    "anchor": "      if (fromInteger.count(e.id()))\n        throw Unsupported(\"a loop write through an integer-derived pointer\");",
-    "replacement": "      if (fromInteger.count(e.id()))\n        (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-outside",
-    "file": "src/memory/memory.cpp",
-    "anchor": "            throw Unsupported(\"a loop write whose base may be null or outside the program\");",
-    "replacement": "            (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-constant",
-    "file": "src/memory/memory.cpp",
-    "anchor": "          throw Unsupported(\"a loop write into an unknown or constant object\");",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-unknown",
-    "file": "src/memory/memory.cpp",
-    "anchor": "      } else {\n        throw Unsupported(\"a loop write through unexplained pointer provenance\");",
-    "replacement": "      } else {\n        (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-scalar",
-    "file": "src/memory/memory.cpp",
-    "anchor": "        throw Unsupported(\"a loop write into an object with pointer provenance\");",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-storage",
-    "file": "src/memory/memory.cpp",
-    "anchor": "            throw Unsupported(\"a loop write into memory with unexplained provenance\");",
-    "replacement": "            (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-known",
-    "file": "src/memory/memory.cpp",
-    "anchor": "          hasGarbage |= scalar(c.prov);",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-field",
-    "file": "src/memory/memory.cpp",
-    "anchor": "          fields.push_back(field.object);",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-shift",
-    "file": "src/memory/memory.cpp",
-    "anchor": "        hasGarbage |= scalar(own->prov);",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-fill",
-    "file": "src/memory/memory.cpp",
-    "anchor": "          hasGarbage |= scalar(fill);",
-    "replacement": "          (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-stored",
-    "file": "src/memory/memory.cpp",
-    "anchor": "            hasGarbage |= scalar(value);",
-    "replacement": "            (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "closure-copy",
-    "file": "src/memory/memory.cpp",
-    "anchor": "              work.push_back({edge.array, edge.fromObject.value_or(a.source), edge.byOffset});",
-    "replacement": "              (void)0;",
-    "test": "tests/vereda/kinduction_guard_choice_false.c"
-  },
-  {
-    "name": "prefix-known",
-    "file": "src/walker/walker.cpp",
-    "anchor": "    if (!extended && writes.directStoresOnly && !assumes) {",
-    "replacement": "    if (writes.directStoresOnly && !assumes) {",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
-    "name": "prefix-direct",
-    "file": "src/walker/walker.cpp",
-    "anchor": "    if (!extended && writes.directStoresOnly && !assumes) {",
-    "replacement": "    if (!extended && !assumes) {",
-    "test": "tests/vereda/kinduction_guard_prefix_direct_false.c"
-  },
-  {
-    "name": "prefix-limit-width",
-    "file": "src/walker/walker.cpp",
-    "anchor": "      if (!isa<SCEVCouldNotCompute>(max) && se.getTypeSizeInBits(max->getType()) <= 64)",
-    "replacement": "      if (!isa<SCEVCouldNotCompute>(max))",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
-    "name": "prefix-root",
-    "file": "src/walker/walker.cpp",
-    "anchor": "            if (!isa<AllocaInst, GlobalVariable>(root)) {",
-    "replacement": "            if (false && !isa<AllocaInst, GlobalVariable>(root)) {",
-    "test": "tests/vereda/kinduction_guard_prefix_root_false.c"
-  },
-  {
-    "name": "prefix-simple",
-    "file": "src/walker/walker.cpp",
-    "anchor": "            if (!store->isSimple() || !ar || ar->getLoop() != l || !step ||",
-    "replacement": "            if (!ar || ar->getLoop() != l || !step ||",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
-    "name": "prefix-loop",
-    "file": "src/walker/walker.cpp",
-    "anchor": "            if (!store->isSimple() || !ar || ar->getLoop() != l || !step ||",
-    "replacement": "            if (!store->isSimple() || !ar || !step ||",
-    "test": "tests/vereda/kinduction_guard_prefix_loop_false.c"
-  },
-  {
-    "name": "prefix-affine",
-    "file": "src/walker/walker.cpp",
-    "anchor": "            auto *step = ar && ar->isAffine()",
-    "replacement": "            auto *step = ar",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
-    "name": "prefix-positive",
-    "file": "src/walker/walker.cpp",
-    "anchor": "                !step->getAPInt().isStrictlyPositive() || step->getAPInt().getActiveBits() > 32 ||",
-    "replacement": "                step->getAPInt().getActiveBits() > 32 ||",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
-    "name": "prefix-stride-width",
-    "file": "src/walker/walker.cpp",
-    "anchor": "                !step->getAPInt().isStrictlyPositive() || step->getAPInt().getActiveBits() > 32 ||",
-    "replacement": "                !step->getAPInt().isStrictlyPositive() ||",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
-    "name": "prefix-nonoverlap",
-    "file": "src/walker/walker.cpp",
-    "anchor": "                step->getAPInt().ult(bytes)) {",
-    "replacement": "                false) {",
-    "test": "tests/vereda/kinduction_guard_prefix_overlap_false.c"
-  },
-  {
-    "name": "prefix-object",
-    "file": "src/walker/walker.cpp",
-    "anchor": "            if (!start || mem.object(start) != mem.object(plans[p].pointer)) {",
-    "replacement": "            if (!start) {",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
-    "name": "prefix-wrap",
-    "file": "src/walker/walker.cpp",
-    "anchor": "            Term fits = t.ule(end, t.bv(APInt::getLowBitsSet(128, bits)));",
-    "replacement": "            Term fits = t.boolean(true);",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
-    "name": "prefix-size",
-    "file": "src/walker/walker.cpp",
-    "anchor": "              fits = t.land(fits, t.ule(prefix.length, t.bv(*bound, mem.pointerBits())));",
-    "replacement": "              (void)0;",
-    "test": "tests/vereda/kinduction_guard_prefix_false.c"
-  },
-  {
     "name": "driver-base",
     "file": "src/driver/main.cpp",
     "anchor": "                      kInduction ? &finiteBase : nullptr); r != BoundTooSmall)",
@@ -933,8 +352,106 @@
   {
     "name": "driver-retired-candidate",
     "file": "src/driver/main.cpp",
-    "anchor": "        stepHolds[j] = stepsHold = *holds && !assumedRetired;",
-    "replacement": "        stepHolds[j] = stepsHold = *holds;",
+    "anchor": "stepHolds[j] = stepsHold = holds && !restart;",
+    "replacement": "stepHolds[j] = stepsHold = holds;",
     "test": "tests/vereda/kinduction_sequential_drop_false.c"
+  },
+  {
+    "name": "named-transfer-destination",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "roots.push_back(c->getArgOperand(0));",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_memcpy_false.c"
+  },
+  {
+    "name": "havoc-copy-init",
+    "file": "src/memory/memory.cpp",
+    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
+    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
+    "test": "tests/vereda/kinduction_guard_copy_init_false.c"
+  },
+  {
+    "name": "havoc-copied-init",
+    "file": "src/memory/memory.cpp",
+    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
+    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
+    "test": "tests/vereda/kinduction_guard_copied_init_false.c"
+  },
+  {
+    "name": "arbitrary-edges-not-roots",
+    "file": "src/memory/memory.cpp",
+    "anchor": "if (exact && edge.speculative)",
+    "replacement": "if (false)",
+    "test": "tests/vereda/kinduction_memory_leak_false.c"
+  },
+  {
+    "name": "unknown-write-coverage",
+    "file": "src/memory/memory.cpp",
+    "anchor": "(!unknown && !targets.contains(id))",
+    "replacement": "(!targets.contains(id))",
+    "test": "tests/vereda/kinduction_havoc_integer_false.c"
+  },
+  {
+    "name": "slot-alias-coverage",
+    "file": "src/memory/memory.cpp",
+    "anchor": "if (!id || targets.contains(id->getZExtValue()))",
+    "replacement": "if (!id)",
+    "test": "tests/vereda/kinduction_direct_slot_written_false.c"
+  },
+  {
+    "name": "historical-leak",
+    "file": "src/walker/walker.cpp",
+    "anchor": "lost = t.lor(lost, mem.historicalLeak());",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_havoc_leak_false.c"
+  },
+  {
+    "name": "historical-site",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "writes.sites.insert(c);",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_havoc_leak_slot_false.c"
+  },
+  {
+    "name": "historical-use",
+    "file": "src/walker/walker.cpp",
+    "anchor": "opaque = t.lor(opaque, mem.historical(p));",
+    "replacement": "(void)p;",
+    "test": "tests/vereda/kinduction_havoc_stale_false.c"
+  },
+  {
+    "name": "pointer-set-preservation",
+    "file": "src/walker/walker.cpp",
+    "anchor": "Term in = holds(list[n], a);",
+    "replacement": "Term in = check && list[n].pointer ? t.boolean(true) : holds(list[n], a);",
+    "test": "tests/vereda/kinduction_havoc_checked_set_false.c"
+  },
+  {
+    "name": "pointer-set-initiation",
+    "file": "src/walker/walker.cpp",
+    "anchor": "Term in = holds(list[n], a);",
+    "replacement": "Term in = check && !assume && list[n].pointer ? t.boolean(true) : holds(list[n], a);",
+    "test": "tests/vereda/kinduction_havoc_checked_set_false.c"
+  },
+  {
+    "name": "header-release",
+    "file": "src/memory/memory.cpp",
+    "anchor": "if (releases || sites) {",
+    "replacement": "if (false) {",
+    "test": "tests/vereda/kinduction_memory_fixed_free_false.c"
+  },
+  {
+    "name": "header-opaque-closure",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (!closure.empty() && !opts.uninitCheck)",
+    "replacement": "if (false)",
+    "test": "tests/vereda/kinduction_external_forward_safe.c"
+  },
+  {
+    "name": "closure-edges-not-roots",
+    "file": "src/memory/memory.cpp",
+    "anchor": "owned.count(id) != 0, std::nullopt, true});",
+    "replacement": "owned.count(id) != 0, std::nullopt, false});",
+    "test": "tests/vereda/kinduction_havoc_leak_opaque_false.c"
   }
 ]

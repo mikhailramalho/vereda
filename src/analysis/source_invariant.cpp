@@ -243,7 +243,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
   std::vector<std::string> terms;
   std::optional<Variable> single;
   for (const auto &[v, coefficient] : c.terms) {
-    if (coefficient.getBitWidth() != width)
+    if (isa<AllocaInst>(v) || coefficient.getBitWidth() != width)
       return std::nullopt;
     std::string term;
     if (auto *constant = dyn_cast<ConstantInt>(v)) {
@@ -299,7 +299,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
       if (auto *constant = dyn_cast<ConstantInt>(v))
         return number(constant->getValue(), false);
       // Global cells are range operands, not loop-invariant guard values.
-      if (isa<GlobalVariable>(v))
+      if (isa<GlobalVariable, AllocaInst>(v))
         return std::nullopt;
       auto var = variable(v, c, point.get(), width, dt, declarations);
       if (!var)
@@ -336,7 +336,7 @@ std::optional<Sum> solveFor(const Candidate &eq, const Value *x) {
   APInt coefficient(rhs.getBitWidth(), 0);
   Sum result;
   for (const auto &[v, a] : eq.terms) {
-    if (isa<GlobalVariable>(v))
+    if (isa<GlobalVariable, AllocaInst>(v))
       return std::nullopt;
     if (v == x)
       coefficient += a;
@@ -402,8 +402,11 @@ std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
 
       for (const Candidate *fact : checked) {
         if (fact->header != old->getParent() || fact->positiveProduct || fact->prefixStore ||
+            fact->allowed.empty() ||
             fact->allowed.front().getBitWidth() != coefficient.getBitWidth() ||
-            llvm::any_of(fact->terms, [](const auto &t) { return isa<GlobalVariable>(t.first); }))
+            llvm::any_of(fact->terms, [](const auto &t) {
+              return isa<GlobalVariable, AllocaInst>(t.first);
+            }))
           continue;
         auto carry = [&](Sum terms) {
           if (!substitute(terms, old, *snapshot) || terms.empty())

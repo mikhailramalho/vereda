@@ -1628,7 +1628,7 @@ private:
         if (!t.isFalse(reached)) {
           finished = false;
           unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
-          boundUnwinding(fi, l);
+          boundUnwinding(frame, fi, l, in->second);
         }
         frame.arrivals.erase(in);
       }
@@ -1862,13 +1862,59 @@ private:
     return be;
   }
 
-  // Keep the SCEV maximum on either form of the loop cut, so incremental
-  // scheduling can grow exponentially rather than trying every bound.
-  void boundUnwinding(FunctionInfo &fi, Loop *l) {
-    if (auto c = claims.find({l, nullptr}); c != claims.end())
-      if (auto *n = dyn_cast<SCEVConstant>(
-              loopsFor(fi, *l->getHeader()->getParent()).scev().getConstantMaxBackedgeTakenCount(l)))
-        checks[c->second].unwindsAt = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
+  // Refine a callee's static ceiling using the facts common to the paths
+  // that reach this cut. Never create a binding or consult an address or
+  // a recurrence while computing the bound.
+  unsigned callerBound(Frame &frame, FunctionInfo &fi, Loop *l, ArrayRef<Arrival> arrivals,
+                       ScalarEvolution &se, unsigned bound) {
+    if (opts.induction || !opts.candidates || callStack.empty() || arrivals.empty() ||
+        !inputs.empty())
+      return bound;
+    const SCEV *max = se.getSymbolicMaxBackedgeTakenCount(l);
+    if (isa<SCEVCouldNotCompute, SCEVConstant>(max) || !se.isLoopInvariant(max, l))
+      return bound;
+    SmallVector<const SCEV *, 8> work{max};
+    SmallPtrSet<const SCEV *, 8> seen;
+    while (!work.empty()) {
+      const SCEV *e = work.pop_back_val();
+      if (!seen.insert(e).second)
+        continue;
+      if (isa<SCEVCouldNotCompute, SCEVAddRecExpr, SCEVUDivExpr>(e) ||
+          !e->getType()->isIntegerTy() || e->getType()->isIntegerTy(1) ||
+          e->getType()->getIntegerBitWidth() > 64)
+        return bound;
+      if (auto *unknown = dyn_cast<SCEVUnknown>(e)) {
+        Value *v = unknown->getValue();
+        if (auto *i = dyn_cast<Instruction>(v)) {
+          if (!current(fi.li, i, l) || !fi.dt.dominates(i, l->getHeader()))
+            return bound;
+        } else if (!isa<Argument>(v))
+          return bound;
+        if (!enc.bound(v))
+          return bound;
+      }
+      append_range(work, e->operands());
+    }
+    Term count = evaluate(frame, fi, max, l, {});
+    if (!count)
+      return bound;
+    auto facts = common(arrivals);
+    auto range = t.range(count, [&](const Term &x) { return encode::Encoder::known(facts, x); });
+    return range && range->hi < bound ? unsigned(range->hi + 1) : bound;
+  }
+
+  // The same cut collects visits from different callers. Its ceiling must
+  // cover the largest bound across them, including any unrefined visit.
+  void boundUnwinding(Frame &frame, FunctionInfo &fi, Loop *l, ArrayRef<Arrival> arrivals) {
+    auto c = claims.find({l, nullptr});
+    if (c == claims.end())
+      return;
+    auto &se = loopsFor(fi, *l->getHeader()->getParent()).scev();
+    if (auto *n = dyn_cast<SCEVConstant>(se.getConstantMaxBackedgeTakenCount(l))) {
+      unsigned bound = n->getAPInt().getLimitedValue(UINT_MAX - 1) + 1;
+      auto &cut = checks[c->second];
+      cut.unwindsAt = std::max(cut.unwindsAt, callerBound(frame, fi, l, arrivals, se, bound));
+    }
   }
 
   // Extend an exiting header through a linear chain of further exiting
@@ -2217,6 +2263,8 @@ private:
       inductionInner(inner);
   }
 
+  // Optional precision certificate, never an admission condition. On
+  // failure the general header uses site summaries and coverage checks.
   // Only header phis and fixed global slots can carry heap identities.
   // Audit the suffix too: a load through an old link there would invalidate
   // the bound just as it would in the loop.
@@ -2595,7 +2643,7 @@ private:
             continue;
           // In the loop's own frame the allocation survives the backedge.
           // Admit only private storage whose markers leave both lifetime
-          // and leak state untouched. loopWrites still audits its bytes.
+          // and leak state untouched. headerWrites still audits its bytes.
           auto *a = dyn_cast<AllocaInst>(v);
           if (!body && a && a->isStaticAlloca() && !trackExitRoots && !mortal(*a) &&
               !analysis::localAddressCaptured(a))
@@ -2610,56 +2658,17 @@ private:
               c->paramHasAttr(arg, Attribute::Preallocated))
             throw Unsupported("k-induction with an implicit argument allocation");
       }
-      // These helpers only check their arguments and the current memory state.
-      // The separate heap audit excludes these helpers. In the ordinary
-      // audit object sizes and liveness stay fixed across the pre-state,
-      // and anyIteration covers mutable bytes and pointer values.
-      // Keep this list explicit: a new helper needs its effects reviewed here.
-      if (callee->isDeclaration() &&
-          (n == "__vereda_check_deref" || n == "__vereda_check_nonnull" ||
-           n == "__ubsan_handle_nonnull_arg" ||
-           n == "__vereda_check_access" || n == "__vereda_check_alignment" ||
-           n == "__vereda_check_same_object" || n == "__vereda_check_call" ||
-           n == "__vereda_check_divisor" || n == "__vereda_check_count_zero" ||
-           n == "__vereda_check_memory_extent" || n == "__vereda_check_float_cast_overflow" ||
-           n == "__vereda_check_free"))
-        continue;
-      if (n == "__vereda_uninitialised") // a no-op to the walk
-        continue;
-      if ((n == "reach_error" && opts.property == Property::UnreachCall) ||
-          (callee->isDeclaration() &&
-           (n == "reach_error" || n == "__VERIFIER_assert" || n == "__VERIFIER_error" ||
-            n == "__VERIFIER_assume" || n.starts_with("__VERIFIER_nondet_") ||
-            n == "abort" || n == "exit" || n == "_Exit" || n == "__assert_fail" ||
-            (n == "assert" && c->arg_size() == 1))))
-        continue;
-      if (callee->isIntrinsic()) {
-        if (inside && !(c->doesNotAccessMemory() || isa<DbgInfoIntrinsic>(c) ||
-                        isa<MemIntrinsic>(c) || callee->getIntrinsicID() == Intrinsic::assume ||
-                        // The walk emits a check and ends the trap path; LLVM
-                        // models its runtime effect as an inaccessible write.
-                        callee->getIntrinsicID() == Intrinsic::ubsantrap))
-          throw Unsupported("k-induction with a lifetime-changing intrinsic " + n.str());
-        continue;
-      }
+      // Memory effects, including external calls and allocations, belong
+      // to headerWrites. This walk only bounds the call/loop structure and
+      // excludes stack generations and implicit state we cannot project.
       if (callee->isDeclaration()) {
-        SmallVector<const Value *, 2> targets;
-        SmallVector<const Value *, 2> strings;
-        if (analysis::printfWrites(*c, targets) || analysis::scanfWrites(*c, targets, strings))
-          continue;
-        if (inside && (n == "malloc" || n == "calloc" || n == "free" || n == "realloc")) {
-          if (heap.loop && local == heap.loop && n != "realloc")
-            continue;
-          StringRef why = n == "realloc" ? "heap reallocation" : heap.refusal;
-          throw Unsupported("k-induction with an external call in the loop: " + n.str() +
-                            " (" + why.str() + ")");
-        }
-        if (analysis::inductionExternal(*c))
-          continue;
-        if (inside)
-          throw Unsupported("k-induction with an external call in the loop: " + n.str());
+        if (inside && callee->isIntrinsic() &&
+            (n.starts_with("llvm.va_") || n.starts_with("llvm.coro.")))
+          throw Unsupported("k-induction with stateful intrinsic " + n.str());
         continue;
       }
+      if (n == "reach_error" && opts.property == Property::UnreachCall)
+        continue;
       inductionCalls(*callee, active, done, depth);
     }
     active.erase(&f);
@@ -2690,7 +2699,7 @@ private:
 
   // Whether the walk can evaluate c at l's header (analysis/candidates.h).
   static bool evaluable(const analysis::Candidate &c, Loop *l, FunctionInfo &fi) {
-    if (c.witness)
+    if (c.witness || c.pointer)
       return c.header == l->getHeader();
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;
@@ -2739,6 +2748,13 @@ private:
           return false;
         continue;
       }
+      if (auto *a = dyn_cast<AllocaInst>(v)) {
+        if (!a->isStaticAlloca() || !fits(a->getAllocatedType()) ||
+            a->getFunction() != c.header->getParent() || l->contains(a) ||
+            !fi.dt.dominates(a, c.header))
+          return false;
+        continue;
+      }
       if (!fits(v->getType()))
         return false;
       auto *i = dyn_cast<Instruction>(v);
@@ -2773,10 +2789,27 @@ private:
       } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
         memory::State st = a.mem;
         x = mem.load(st, mem.global(g), g->getValueType());
+      } else if (auto *slot = dyn_cast<AllocaInst>(v)) {
+        memory::State st = a.mem;
+        x = mem.load(st, enc.value(slot), slot->getAllocatedType());
       } else
         x = enc.value(v);
       return x;
     };
+    if (c.pointer) {
+      auto old = mem.getContext();
+      mem.setContext(a.guard);
+      llvm::scope_exit restoreContext([&] { mem.setContext(old); });
+      memory::State snapshot = a.mem;
+      Term value = isa<PHINode>(c.pointer)
+          ? input(c.pointer)
+          : mem.load(snapshot, enc.value(c.pointer),
+                     PointerType::getUnqual(c.header->getContext()));
+      Term member = t.boolean(false);
+      for (auto *address : *c.addresses)
+        member = t.lor(member, t.eq(value, enc.value(address)));
+      return member;
+    }
     if (c.witness) {
       // Read original operands before binding the private expression. Its
       // temporaries must never become independent scalar transition inputs.
@@ -2905,6 +2938,9 @@ private:
             } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
               memory::State st = a.mem;
               x = mem.load(st, mem.global(g), g->getValueType());
+            } else if (auto *slot = dyn_cast<AllocaInst>(value)) {
+              memory::State st = a.mem;
+              x = mem.load(st, enc.value(slot), slot->getAllocatedType());
             }
             if (x) {
               visit.values.try_emplace(value, x);
@@ -3172,6 +3208,30 @@ private:
       mem.setContext(guard);
       auto snapshot = st;
       auto pre = anyIteration(frame, fi, l, st, guard, common(arrivals));
+      // The arbitrary header assumes every active candidate below. For a
+      // pointer-set hypothesis, enumerate its values with fresh choices
+      // instead of selecting arbitrary bytes at a symbolic pointer and
+      // constraining the address afterwards. Entry and preservation still
+      // use the actual pointer. Rejecting a candidate rebuilds the step.
+      if (opts.candidates && l != heap.loop)
+        for (const auto &c : opts.candidates->list) {
+          if (!c.pointer || c.header != header || !isa<PHINode>(c.pointer))
+            continue;
+          auto *phi = cast<PHINode>(c.pointer);
+          if (phi->getParent() != header || !c.addresses || c.addresses->empty())
+            continue;
+          Term choice = enc.value(c.addresses->back());
+          for (auto *v : ArrayRef(*c.addresses).drop_back())
+            choice = t.ite(enc.fresh(Type::getInt1Ty(header->getContext()), "pre.member"),
+                           enc.value(v), choice);
+          unsigned index = 0;
+          for (auto &p : header->phis()) {
+            if (&p == phi)
+              break;
+            ++index;
+          }
+          pre[index] = choice;
+        }
       frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
     }
@@ -3478,7 +3538,7 @@ private:
           // Even when the loop has symbolic early exits, a constant SCEV max
           // backedge-taken count bounds how far incremental BMC needs to grow
           // k, allowing exponential doubling instead of stepping linearly.
-          boundUnwinding(fi, l);
+          boundUnwinding(frame, fi, l, it->second);
           // Fast path: nothing after this prefix is reachable yet.
           if (immediateCheckpoint && checks.size() == beforeChecks + 1) {
             Stopped cp;
@@ -3869,6 +3929,143 @@ private:
     }
   };
 
+  // GEP, PHI and select preserve the provenance of one of their inputs.
+  // Recover the object only when every possible source is the same
+  // already-bound value. The offset still spans the full pointer width.
+  Term inductionPointer(FunctionInfo &fi, Loop *l, PHINode &phi) {
+    SmallVector<const Value *, 8> work{&phi};
+    SmallPtrSet<const Value *, 16> seen;
+    const Value *root = nullptr;
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
+        return mem.headerPointer();
+      if (auto *i = dyn_cast<Instruction>(v); i && l->contains(i)) {
+        if (auto *p = dyn_cast<PHINode>(i))
+          for (auto &u : p->incoming_values())
+            work.push_back(u.get());
+        else if (auto *g = dyn_cast<GetElementPtrInst>(i))
+          work.push_back(g->getPointerOperand());
+        else if (auto *s = dyn_cast<SelectInst>(i)) {
+          work.push_back(s->getTrueValue());
+          work.push_back(s->getFalseValue());
+        } else
+          return mem.headerPointer();
+        continue;
+      }
+      if (auto *i = dyn_cast<Instruction>(v)) {
+        if (!current(fi.li, i, l) || !fi.dt.dominates(i, l->getHeader()))
+          return mem.headerPointer();
+      } else if (!isa<Argument>(v))
+        return mem.headerPointer();
+      if (root && v != root)
+        return mem.headerPointer();
+      root = v;
+    }
+    Term fixed = root ? std::as_const(enc).bound(root) : Term{};
+    if (!fixed)
+      return mem.headerPointer();
+    Term off = enc.fresh(IntegerType::get(phi.getContext(), mem.pointerBits()),
+                         "pre." + phi.getName().str() + ".offset");
+    return mem.ptr(mem.object(fixed), off);
+  }
+
+  // Preserve the prefix's SSA bindings and memory outside the complete
+  // may-write set. Speculate on fixed slots only if the memory stage
+  // validates disjointness from the complete union before any havoc.
+  SmallVector<Term, 2> inductionState(FunctionInfo &fi, Loop *l, memory::State &st) {
+    auto writes = analysis::headerWrites(*l);
+    SmallVector<Term, 8> roots;
+    for (const Value *root : writes.roots) {
+      if (auto *i = dyn_cast<Instruction>(root);
+          i && (!current(fi.li, i, l) || !fi.dt.dominates(i, l->getHeader()))) {
+        writes.unknown = true;
+        break;
+      }
+      Term p = isa<GlobalVariable>(root) ? enc.value(root) : enc.bound(root);
+      if (!p) {
+        writes.unknown = true;
+        break;
+      }
+      roots.push_back(p);
+    }
+    SmallVector<Term, 4> slots;
+    for (auto [base, offset, load] : writes.slots) {
+      if (auto *a = dyn_cast<AllocaInst>(base);
+          a && (a->getFunction() != l->getHeader()->getParent() || !current(fi.li, a, l) ||
+                !fi.dt.dominates(a, l->getHeader()))) {
+        writes.unknown = true;
+        break;
+      }
+      Term slot = mem.advance(enc.value(base), t.bv(offset, mem.pointerBits()));
+      auto snapshot = st;
+      Term value = mem.load(snapshot, slot, load->getType());
+      if (!mem.stablePointerSource(snapshot, slot, value)) {
+        writes.unknown = true;
+        break;
+      }
+      slots.push_back(slot);
+      roots.push_back(value);
+    }
+    // External effects can redistribute all the tags they can reach,
+    // including tags retained by an earlier call. Close the union of
+    // all fixed arguments, outside storage and external declarations
+    // transitively. If any pointer could be introduced by another
+    // source, fall back to every ID.
+    SmallVector<Term, 8> closure;
+    if (writes.external && !writes.unknown && !writes.addsEdges &&
+        writes.sites.empty() && !mem.hasHistory()) {
+      SmallVector<Term, 8> args{mem.outside()};
+      for (auto *g : externs)
+        args.push_back(mem.global(g));
+      for (auto *v : writes.arguments) {
+        if (isa<GlobalVariable, Function>(v))
+          args.push_back(enc.value(v));
+        else if (auto *a = dyn_cast<AllocaInst>(v);
+                 a && a->isStaticAlloca() && a->getFunction() == l->getHeader()->getParent() &&
+                 current(fi.li, a, l) && fi.dt.dominates(a, l->getHeader()))
+          args.push_back(enc.value(a));
+        else {
+          args.clear();
+          break;
+        }
+      }
+      if (!args.empty())
+        try {
+          closure = mem.loopCallObjects(st, args);
+        } catch (const Unsupported &) {
+          // No finite alphabet was certified.
+        }
+    }
+    // When the model accounts for its own writes, only ordinary
+    // call effects and errno remain. Otherwise the closure limits
+    // pointer provenance, but not which bytes may have changed.
+    bool opaque = writes.external && (writes.implicitWrites || closure.empty());
+    if (!closure.empty() && !opaque) {
+      roots.append(closure);
+      if (errnoObject)
+        roots.push_back(enc.value(errnoObject));
+    }
+    mem.havocHeader(st, roots, writes.unknown || opaque,
+                    writes.sites.size(), writes.releases, slots);
+    if (!closure.empty() && !opts.uninitCheck)
+      mem.havocLoopCall(st, closure);
+    localeUnknown |= writes.external;
+    SmallVector<Term, 2> pre;
+    for (PHINode &phi : l->getHeader()->phis()) {
+      Type *ty = phi.getType();
+      if (!containsPointer(ty))
+        pre.push_back(enc.fresh(ty, "pre." + phi.getName().str()));
+      else if (ty->isPointerTy() && !ty->getPointerAddressSpace())
+        pre.push_back(inductionPointer(fi, l, phi));
+      else
+        throw Unsupported("a header aggregate or address space without a provenance encoding");
+    }
+    return pre;
+  }
+
   // Cover every header state from iteration first onward. Written objects
   // and phis are fresh unless an affine recurrence proves a prefix containing
   // every earlier write. Bytes outside those prefixes keep their entry values.
@@ -3881,6 +4078,8 @@ private:
       throw Unsupported("a heap summary without a link rank");
     if (l == heap.loop)
       return heapHeader(header, st);
+    if (opts.induction)
+      return inductionState(fi, l, st);
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
     DenseSet<const void *> pointerReadObjects;
@@ -5116,6 +5315,40 @@ private:
       }
       if (isa<PHINode>(inst))
         continue;
+      if (opts.induction && mem.hasHistory()) {
+        // A site can have several live or dangling generations. Never use
+        // equality of summary tags as equality of concrete objects, or the
+        // bytes, size or dead bit of one generation as another's. Split
+        // before observing such a pointer. Like an inner cut, the missing
+        // arm must be proved unreachable even in hypothesis iterations.
+        Term opaque = t.boolean(false);
+        for (const Value *op : inst.operands()) {
+          if (!op->getType()->isPointerTy()) {
+            // An aggregate can carry several aliases. Until every field
+            // can be projected, do not equate two older generations.
+            if (containsPointer(op->getType()))
+              opaque = t.boolean(true);
+            continue;
+          }
+          if (!isa<Constant>(op) || isa<ConstantExpr>(op))
+            if (Term p = isa<ConstantExpr>(op) ? enc.value(op) : enc.bound(op))
+              opaque = t.lor(opaque, mem.historical(p));
+        }
+        Term missed = t.land(guard, opaque);
+        if (!t.isFalse(missed)) {
+          // Remember an uncovered first hypothesis separately. Its
+          // ordinary coverage claim remains mandatory at every depth.
+          if (auto *tr = opts.candidateTransition;
+              tr && opts.induction == 1 && assumingIteration && !tr->missingHistory && !unreachable(missed))
+            tr->missingHistory = true;
+          claim(checks::Property::Unwinding, ir::location(inst),
+                "historical allocation identity needed", "", 0, missed, {&inst, &heap});
+          guard = t.land(guard, t.lnot(opaque));
+          if (t.isFalse(guard))
+            break;
+          mem.setContext(guard);
+        }
+      }
       if (inst.isTerminator())
         terminator(frame, inst, guard, st);
       else if (auto *c = dyn_cast<CallBase>(&inst)) {
@@ -6076,6 +6309,19 @@ private:
         for (GlobalVariable *g : externs)
           written.push_back(enc.value(g));
         written.push_back(mem.outside());
+      }
+      if (other && opts.induction && mem.hasHistory()) {
+        // A bodyless call may follow links without an explicit LLVM
+        // load. The overapproximating graph includes every possible
+        // retained target, independent of the current arrival guard.
+        SmallVector<Term, 8> args(written.begin(), written.end());
+        args.append(read);
+        for (Term target : mem.loopCallObjects(st, args))
+          if (!t.isFalse(mem.historical(target))) {
+            claim(checks::Property::Unwinding, ir::location(c),
+                  "historical allocation reachable by opaque call", "", 0, guard, {&c, &heap});
+            return t.boolean(false);
+          }
       }
       mem.havocCall(st, written, read, other);
       if (errnoObject && isModSet(effects.getModRef(IRMemLocation::ErrnoMem)))
@@ -7059,6 +7305,8 @@ private:
         lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     } else
       return;
+    if (opts.induction)
+      lost = t.lor(lost, mem.historicalLeak());
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
       return;
@@ -7254,8 +7502,10 @@ private:
 
   unsigned recordClaim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
                        std::string expr, unsigned index, Term violated, unsigned slot,
-                       bool inserted) {
-    if (!t.isFalse(violated))
+                       bool inserted, bool internalCandidate = false) {
+    // A failed internal base candidate rules out a hypothesis. Keep its check,
+    // but let exact folding continue until a program or witness claim stays open.
+    if ((!internalCandidate || opts.induction) && !t.isFalse(violated))
       ++openClaims;
     bool viaReachError = reachError || comment == "reach_error";
     trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
@@ -7291,7 +7541,7 @@ private:
                           const analysis::Candidate &c, const Loop *l) {
     auto [it, inserted] = candidateClaims.try_emplace({c.id, l}, checks.size());
     return recordClaim(checks::Property::Assertion, loc, std::move(comment), "", 0, violated,
-                       it->second, inserted);
+                       it->second, inserted, /*internalCandidate=*/!c.witness);
   }
 
   // The one value v takes where guard holds (0 if it holds nowhere), when
