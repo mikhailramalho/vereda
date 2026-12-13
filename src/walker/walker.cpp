@@ -428,26 +428,98 @@ public:
     proofInfo = &fi;
   }
 
+  // Record a pure address DAG before walking the loop. A read's own
+  // guard can equate an external index to a changing phi. Even when the
+  // IR is invariant, its path-simplified term need not be repeatable.
+  void rankAddress(Loop &loop, LoadInst &load) {
+    Value *pointer = load.getPointerOperand();
+    SmallVector<std::pair<Value *, bool>, 8> work{{pointer, false}};
+    SmallPtrSet<Value *, 8> seen;
+    SmallVector<Instruction *, 8> order;
+    while (!work.empty()) {
+      auto [v, ready] = work.pop_back_val();
+      if (ready) {
+        order.push_back(cast<Instruction>(v));
+        continue;
+      }
+      if (!seen.insert(v).second)
+        continue;
+      auto *i = dyn_cast<Instruction>(v);
+      if (!i || !loop.contains(i)) {
+        enc.value(v); // Keep the same outside binding for the real walk.
+        continue;
+      }
+      if (!isa<GetElementPtrInst, SExtInst, ZExtInst, TruncInst, BinaryOperator>(i))
+        return;
+      work.emplace_back(i, true);
+      for (Value *operand : i->operands())
+        work.emplace_back(operand, false);
+    }
+    auto mark = enc.markBindings();
+    auto restore = scope_exit([&] { enc.restoreBindings(mark); });
+    for (Instruction *i : order)
+      enc.encode(*i);
+    Term p = enc.value(pointer);
+    if (t.constant(mem.object(p)) && !t.constant(mem.offset(p)) &&
+        !is_contained(rankReads, std::make_pair(p, load.getType())))
+      rankReads.emplace_back(p, load.getType());
+  }
+
   void scalarIteration(const BasicBlock &header, std::vector<Transition> &out,
-                       bool entryGuards) {
+                       bool entryGuards, const Value *byteBase) {
     Function &f = *const_cast<Function *>(header.getParent());
     FunctionInfo &fi = info(f);
     Loop *l = fi.li.getLoopFor(&header);
-    if (!l || l->getHeader() != &header || !l->getSubLoops().empty())
-      throw Unsupported("a scalar transition requires a loop without inner loops");
+    if (!l || l->getHeader() != &header)
+      throw Unsupported("a ranking transition requires a loop header");
+    rankingLoop = l;
+    if (byteBase) {
+      // The only observable relation is aliasing. Translate arbitrary
+      // bytes by the unknown initial offset so the root is at index zero.
+      // GEP and byte indices still wrap at full pointer width. The
+      // allocation is just a distinct ID: no check uses its extent.
+      if (!l->isLoopInvariant(byteBase) || enc.bound(byteBase))
+        throw Unsupported("ranking with a changing or already bound pointer root");
+      enc.bind(byteBase, mem.allocate(t.bv(0, mem.pointerBits()), 1, t.boolean(true), true));
+    }
     // No prefix is executed. Values that an outer iteration may change must
     // be arbitrary here, even when the first entry supplied a constant.
     encode::Encoder::OutsideInputs inputs(*l);
     auto *previousInputs = std::exchange(enc.outsideInputs, &inputs);
     auto restoreInputs = scope_exit([&] { enc.outsideInputs = previousInputs; });
+    // Use arbitrary bytes even for initialized globals: this need not be
+    // the first call of the function, or the first entry of an inner loop.
+    bool globals = false;
     // Preserve only total SSA identities outside the loop, never path facts.
     // Phis, loads and calls remain fresh roots; in particular an outer phi
     // is not replaced by its first incoming value on an inner-loop re-entry.
     DenseSet<const Value *> expanded;
     auto expand = [&](auto &&self, Value *v) -> void {
+      if (!globals && (isa<GlobalVariable, ConstantExpr>(v) ||
+                       (isa<Function>(v) && !cast<Function>(v)->isDeclaration()))) {
+        mem.allocateGlobals(*f.getParent(), [](const GlobalValue *) { return true; });
+        globals = true;
+      }
       auto *i = dyn_cast<Instruction>(v);
-      if (!i || l->contains(i) || !expanded.insert(i).second)
+      if (!i || i == byteBase || l->contains(i) || !expanded.insert(i).second)
         return;
+      if (auto *a = dyn_cast<AllocaInst>(i)) {
+        auto bytes = a->getAllocationSize(a->getDataLayout());
+        if (!bytes || bytes->isScalable() || !a->isStaticAlloca() ||
+            !isUIntN(mem.pointerBits() - 1, bytes->getFixedValue()))
+          throw Unsupported("ranking with a variable-size or non-entry allocation");
+        enc.bind(a, mem.allocate(t.bv(bytes->getFixedValue(), mem.pointerBits()),
+                                 a->getAlign().value(), t.boolean(true), true));
+        return;
+      }
+      if (i->getType()->isPointerTy()) {
+        if (!isa<GetElementPtrInst, SelectInst>(i) || i->getType()->getPointerAddressSpace())
+          throw Unsupported("ranking with an unknown outside pointer");
+        for (Value *operand : i->operands())
+          self(self, operand);
+        enc.encode(*i);
+        return;
+      }
       switch (i->getOpcode()) {
       case Instruction::Add: case Instruction::Sub: case Instruction::Mul:
       case Instruction::And: case Instruction::Or: case Instruction::Xor:
@@ -469,6 +541,14 @@ public:
       for (Instruction &i : *b)
         for (Value *operand : i.operands())
           expand(expand, operand);
+    if (byteBase) {
+      auto saved = std::exchange(enc.facts, encode::Encoder::Facts{});
+      auto restore = scope_exit([&] { enc.facts = saved; });
+      for (BasicBlock *b : l->blocks())
+        for (Instruction &i : *b)
+          if (auto *load = dyn_cast<LoadInst>(&i))
+            rankAddress(*l, *load);
+    }
     Term guard = t.boolean(true);
     if (entryGuards)
       for (BasicBlock *blockPtr : fi.entryBranches) {
@@ -494,6 +574,16 @@ public:
     stack.push_back(&f);
     transition(frame, fi, l);
     stack.pop_back();
+    if (!out.empty()) {
+      // Only fixed cells define a repeatable observation. In particular,
+      // do not evaluate a varying index at pre and reuse it at post.
+      auto &tr = out.back();
+      mem.setContext(t.boolean(true));
+      for (auto [p, ty] : rankReads) {
+        tr.pre.push_back(mem.load(tr.preMem, p, ty));
+        tr.post.push_back(mem.load(tr.postMem, p, ty));
+      }
+    }
   }
 
   void finalizeStopped() {
@@ -2839,7 +2929,36 @@ private:
       return;
     bool base = !opts.induction && opts.candidates->observeBaseHeaders;
     auto *step = opts.candidateTransition;
-    if (base || (step && assume && opts.induction == 1)) {
+    // Read only already bound terms. Re-encoding a value or loading a
+    // memory cell here could introduce new symbols into the step.
+    if (step && step->samples && opts.induction == 1 && assume && !check) {
+      for (Arrival &a : arrivals) {
+        CandidateTransition::Sample sample{{a.guard, {}}, a.mem.known};
+        unsigned n = 0;
+        for (const PHINode &p : l->getHeader()->phis()) {
+          auto term = a.phiValues[n++];
+          if (!p.getType()->isIntegerTy() || !term)
+            continue;
+          sample.values.try_emplace(&p, term);
+        }
+        // An enclosing induction variable can occur in a projected
+        // relation even when the inner body never reads it directly.
+        for (auto *outer = l->getParentLoop(); outer; outer = outer->getParentLoop())
+          for (const auto &phi : outer->getHeader()->phis())
+            if (phi.getType()->isIntegerTy())
+              if (auto x = std::as_const(enc).bound(&phi))
+                sample.values.try_emplace(&phi, x);
+        for (const auto *block : l->blocks())
+          for (const auto &inst : *block)
+            for (const auto &arg : inst.operands())
+              if (arg->getType()->isIntegerTy() && !isa<Constant>(arg) &&
+                  l->isLoopInvariant(arg) && !sample.values.count(arg))
+                if (auto x = std::as_const(enc).bound(arg))
+                  sample.values.try_emplace(arg, x);
+        (*step->samples)[l->getHeader()].push_back(std::move(sample));
+      }
+    }
+    if (base || (step && assume && opts.induction == 1 && opts.abstractInner.empty())) {
       auto &visits = base ? opts.candidates->baseVisits[l->getHeader()]
                           : (check ? step->goals : step->hypotheses)[l->getHeader()];
       if (base)
@@ -3354,6 +3473,13 @@ private:
         sequentialInduct(frame, fi, l, start);
       else
         induct(frame, fi, l, start);
+      return;
+    }
+    // Every child is itself a separate termination obligation. For its
+    // effect on this rank, cover every finite exit, including those after
+    // arbitrarily many iterations. Never take a truncated unrolling.
+    if (rankingLoop && rankingLoop->contains(l) && l != rankingLoop) {
+      innerTransition(frame, fi, l);
       return;
     }
     if (opts.induction && inductionInnerLoops.contains(l) &&
@@ -4423,7 +4549,8 @@ private:
     }
     bool extended = memoryStep || writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
                     writes.externalEffects ||
-                    writes.usesMappedRoots || !writes.pointerRoots.empty();
+                    writes.usesMappedRoots || !writes.pointerRoots.empty() ||
+                    !writes.pointerSlots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -7802,7 +7929,14 @@ private:
         checkInitRead(p, l->getPointerOperand(), l->getType());
       }
       // What the path's facts settle in the value read, as an icmp's.
-      enc.bind(l, enc.fromBits(enc.assuming(mem.load(st, p, l->getType())), l->getType()));
+      auto bits = mem.load(st, p, l->getType());
+      // A forwarded header phi already supplies this observation. Adding
+      // its spill would introduce an arbitrary, dead copy at entry.
+      if (rankingLoop && iterating && !is_contained(iterating->pre, bits) &&
+          t.constant(mem.object(p)) && t.constant(mem.offset(p)) &&
+          !is_contained(rankReads, std::make_pair(p, l->getType())))
+        rankReads.emplace_back(p, l->getType());
+      enc.bind(l, enc.fromBits(enc.assuming(bits), l->getType()));
       return true;
     }
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
@@ -8720,6 +8854,8 @@ private:
   const BasicBlock *iterated = nullptr;
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
+  Loop *rankingLoop = nullptr;
+  SmallVector<std::pair<Term, Type *>, 4> rankReads;
   Loop *inductionLoop = nullptr;
   DenseSet<Loop *> inductionInnerLoops;
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
@@ -8903,12 +9039,12 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry, InductionCalls
 Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
     Trace &trace, std::vector<Transition> &out, bool entryGuards,
-    TransitionAnalysis *analysis) {
+    TransitionAnalysis *analysis, const Value *byteBase) {
   try {
     Walk w(*header.getModule(), opts, enc, mem, checks, trace);
     if (analysis)
       w.useProofAnalysis(analysis->function, analysis->info);
-    w.scalarIteration(header, out, entryGuards);
+    w.scalarIteration(header, out, entryGuards, byteBase);
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }

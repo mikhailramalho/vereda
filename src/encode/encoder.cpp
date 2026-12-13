@@ -305,9 +305,16 @@ std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
 }
 
 bool Encoder::isOutsideInput(const Value *v) const {
-  return v->getType()->isIntegerTy() &&
-         (isa<Argument>(v) || (isa<Instruction>(v) &&
-          !outsideInputs->loop.contains(cast<Instruction>(v))));
+  // An enclosing value is stable across the selected iteration. Called
+  // functions have their own frame bindings, even on a repeated call.
+  if (!v->getType()->isIntegerTy())
+    return false;
+  auto &loop = outsideInputs->loop;
+  auto *f = loop.getHeader()->getParent();
+  if (auto *arg = dyn_cast<Argument>(v))
+    return arg->getParent() == f;
+  auto *i = dyn_cast<Instruction>(v);
+  return i && i->getFunction() == f && !loop.contains(i);
 }
 
 void Encoder::bindOutsideInput(const Value *v, const Term &term) {

@@ -17,8 +17,8 @@ int main(void) {
   while (__VERIFIER_nondet_uint()) {
     // This quotient can be reused when the checked iteration is replayed.
     __VERIFIER_assert(x / 3 <= x);
-    // 0 and 5 alternate; the interval over them still admits 2 to 4.
-    x = x == 0 ? 5 : x == 5 ? 0 : x == 2 ? 3 : x == 3 ? 4 : 6;
+    // The 0, 5, 1 cycle has gcd one; the interval over them still admits 2 to 4.
+    x = x == 0 ? 5 : x == 5 ? 1 : x == 1 ? 0 : x == 2 ? 3 : x == 3 ? 4 : 6;
   }
   // The suffix needs a new layout for each symbolic size and exit guard.
   unsigned *p = malloc(sizeof(*p) + (x & 7));

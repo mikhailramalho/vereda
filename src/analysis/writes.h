@@ -43,7 +43,7 @@ struct LoopWrites {
   // walker must prove they remain current and invariant and place every
   // possible destination before changing the pre-state.
   llvm::SmallSetVector<const llvm::Value *, 4> pointerRoots;
-  // Fixed header-frame slots supplying foreign pointer loads. Each slot is
+  // Fixed header-frame slots supplying pointer loads. Each slot is
   // read speculatively; all target alternatives and slot stability must be
   // validated before havoc, just as for loads directly from globals.
   struct PointerSlot {

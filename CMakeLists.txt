@@ -38,8 +38,10 @@ add_library(libvereda STATIC
   src/analysis/differences.cpp
   src/analysis/explicit_state.cpp
   src/analysis/source_invariant.cpp
+  src/analysis/global_pointer_slots.cpp
   src/analysis/candidates.cpp
   src/analysis/intervals.cpp
+  src/analysis/octagons.cpp
   src/analysis/loops.cpp
   src/analysis/path_equalities.cpp
   src/analysis/recurrences.cpp
@@ -52,6 +54,7 @@ add_library(libvereda STATIC
   src/memory/memory.cpp
   src/memory/table.cpp
   src/walker/ranking.cpp
+  src/walker/synthesis.cpp
   src/walker/walker.cpp
   src/solver/solver.cpp
   src/witness/counterexample.cpp

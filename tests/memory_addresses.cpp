@@ -4,14 +4,67 @@
 #include "memory/memory.h"
 #include "solver/solver.h"
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <cassert>
 
 using vereda::encode::Term;
 using vereda::encode::Terms;
 
+// Sampling a global never fills gaps from a backing array. It consults
+// the model only after finding a complete set of bytes at this visit.
+static void knownGlobal(unsigned bits) {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  llvm::LLVMContext ctx;
+  llvm::Module m("sample", ctx);
+  m.setDataLayout(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  vereda::memory::Memory mem(t, m.getDataLayout());
+  auto add = [&](unsigned w) {
+    auto *type = llvm::IntegerType::get(ctx, w);
+    return new llvm::GlobalVariable(m, type, false, llvm::GlobalValue::ExternalLinkage,
+                                    llvm::ConstantInt::get(type, 0));
+  };
+  auto *flag = add(1), *odd = add(13), *word = add(64), *wide = add(65);
+  mem.allocateGlobals(m, [](const auto *) { return false; });
+  auto *unbound = add(8);
+  vereda::memory::CellMap known;
+  unsigned calls = 0;
+  auto sample = [&](auto *g) {
+    return mem.knownGlobal(known, *g, [&](Term x) {
+      ++calls;
+      return t.constant(x);
+    });
+  };
+  auto byte = [&](auto *g, unsigned index, Term value) {
+    uint64_t id = t.constant(mem.object(mem.global(g)))->getZExtValue();
+    known.set({id, index}, {value, {}});
+  };
+  assert(!sample(unbound) && !sample(wide));
+  byte(odd, 0, t.bv(0x34, 8));
+  assert(!sample(odd));
+  byte(odd, 1, {});
+  assert(!sample(odd));
+  byte(odd, 1, t.bv(1, 1));
+  assert(!sample(odd) && calls == 0);
+  byte(odd, 1, t.symbol("absent", (*solver)->mkBVSort(8)));
+  assert(!sample(odd));
+  byte(odd, 1, t.bv(0xf2, 8));
+  assert(sample(odd) == llvm::APInt(13, 0x1234));
+  byte(flag, 0, t.bv(0xff, 8));
+  assert(sample(flag) == llvm::APInt(1, 1));
+  for (unsigned i = 0; i < 8; ++i)
+    byte(word, i, t.bv(0xf0 + i, 8));
+  assert(sample(word) == llvm::APInt(64, 0xf7f6f5f4f3f2f1f0ULL));
+}
+
 int main() {
+  knownGlobal(32);
+  knownGlobal(64);
+
   // A query independent of addresses can omit the whole bounded chain.
   // Reading its first base makes even the last guarded placement observable.
   for (unsigned bits : {32u, 64u}) {
