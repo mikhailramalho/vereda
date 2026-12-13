@@ -128,6 +128,13 @@ No answer was lost. We repeated the 227 flagged configurations in
 both orders. The pointwise square test still took about 4.5% longer
 on a further repeat (6.63 to 6.93 CPU seconds).
 
+Separately, eleven imported tests now prove their existing properties
+at bound one. Main had recorded UNKNOWN. All eleven negative variants
+failed as expected. Bounded native checks on both widths used ASan
+and UBSan, with finite inputs and concrete storage for the uninitialized
+tty pointer. That fixture checks assertion reachability only. The native
+run cannot establish pointer safety for the original program.
+
 Some shorter tests still cost more. The table averages two runs per
 version, including compilation in CPU time. Memory is the peak reported
 by the verifier, in MiB.
@@ -163,14 +170,18 @@ on both builds, including the LDV and HACL examples.
 
 ### Interim results
 
-Among the first 106 paired tasks, 36 had the same definite answer.
-The branch gained ten proofs and one correct counterexample. It lost
-no answers and gave no wrong verdicts. The number of tasks reporting
-an unavailable inductive step fell from 62 to 22. The run prioritized
+Among 203 paired tasks, 87 had the same definite answer. The branch
+gained ten proofs and one correct counterexample. Two proofs timed out,
+uthash_SAX_test5-1 and uthash_FNV_test2-1. Neither build gave a wrong
+verdict. Step refusals fell from 80 to 31 tasks. The run prioritized
 previously changed cases, so these rates cannot be extrapolated.
-On the 36 common answers, CPU time rose from 48.20 to 69.99 seconds.
-The walk contributed 1.46 and 1.92 seconds respectively and solving
-31.98 and 53.12 seconds. These exclude unfinished runs.
+On the 87 common answers, CPU time rose from 254.75 to 274.88 seconds.
+The walk contributed 4.03 and 4.61 seconds respectively and solving
+204.62 and 224.15 seconds. These exclude unfinished runs.
+
+Both lost answers finish on main by unwinding at bound 11 after the
+step refuses malloc. The branch instead tries to prove the outer step
+with arbitrary transitions for inner loops and reaches the time limit.
 
 ### Repeated costs
 
