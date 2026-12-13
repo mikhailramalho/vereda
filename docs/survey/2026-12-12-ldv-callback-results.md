@@ -91,7 +91,7 @@ helpers. These have dedicated semantics.
 Eleven drivers have in-loop malloc (eight via ldv_malloc, three via the
 library model allocation_fails), eight have free (kfree or allocation_fails).
 These counts overlap. Two have calloc reachable from main, both outside
-loops in initialization. The worktree's first step refusal names malloc
+loops in initialization. The change's first step refusal names malloc
 seven times and free once, all for observable heap address reuse. No
 fallback is refused just for being external. Other first refusals are
 foreign callee pointers (16), local allocations (14), integer-derived
@@ -103,10 +103,10 @@ pointers (5), unplaced roots (2), pointer-bearing storage (1) and recursion
 The comparison uses a 20-second process limit including compilation.
 One main compilation lost its temporary file and was repeated in an
 isolated directory with a 45-second limit. It still reached no verdict.
-The worktree runs also dumped the prepared IR. Only runs with both
+The runs with the change also dumped the prepared IR. Only runs with both
 library models present are counted.
 
-| Main | Worktree | Tasks |
+| Main | Change | Tasks |
 |---|---|---:|
 | SUCCESSFUL | SUCCESSFUL | 6 |
 | UNKNOWN | UNKNOWN | 20 |
@@ -118,10 +118,9 @@ Both UNKNOWN-to-deadline cases (hid-sunplus and hid-topseed) returned
 UNKNOWN on individual 45-second reruns. All six definitive answers agree
 with the property. There is no new driver
 proof in this sample. On the focused safe test, main refuses the store and
-returns UNKNOWN. The worktree proves it at bound one on both widths. The
+returns UNKNOWN. The change proves it at bound one on both widths. The
 twin observes the retained write two iterations after the callback. Both
 binaries return FAILED. Native Clang ASan and UBSan executions return 0
-and 1 respectively. The sandbox rejects the i386 syscall ABI, so the
-32-bit executables ran under qemu-i386.
+and 1 respectively.
 
-Follow-up issues: prove stable reachability for pointer-bearing callback arguments and loaded foreign roots, classify other modeled scalar returns, and represent persistent heap objects and observable address reuse across loop headers.
+Follow-up issues: #1753 (stable reachability for pointer-bearing callback arguments and loaded foreign roots), #1754 (other modeled scalar returns), #1108 and #1440 (persistent heap objects and observable address reuse across loop headers).
