@@ -56,4 +56,4 @@ of 51 existing termination tests and two XOR chains at depths four and
 eight with a positive-state guard agreed with main on all 53 verdicts
 (22 TRUE, 8 FALSE_TERMINATION, 23 UNKNOWN).
 
-Follow-up issues: Share expressions across control-flow joins, handle chains with exponentially many distinct arguments, and summarize calls in the walker when the proof does not settle termination.
+Follow-up issues: #1763 (sharing across control-flow joins, chains with exponentially many distinct arguments, and summarising calls in the walker).
