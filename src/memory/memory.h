@@ -185,6 +185,11 @@ public:
   encode::Term global(const llvm::GlobalValue *g) const;
   // g's object, or no term for a function whose address is not taken.
   encode::Term globalIfAny(const llvm::GlobalValue *g) const;
+  // Recover a scalar from an existing model without flushing memory or
+  // constructing a load. Each byte must already be present at the visit.
+  std::optional<llvm::APInt> knownGlobal(
+      const CellMap &known, const llvm::GlobalVariable &g,
+      llvm::function_ref<const llvm::APInt *(encode::Term)> value) const;
   // Writes every global's initialiser into st; valueOf encodes constants
   // that are pointers into other globals.
   void initialise(State &st, const llvm::Module &m,

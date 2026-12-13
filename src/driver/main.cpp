@@ -676,7 +676,11 @@ static bool strengthenStep(const StepInputs &inputs,
           return true;
     if (!excludes(c))
       continue;
-    if (!blocked)
+    // Preserve an independently checked residue directly implied by a
+    // queued equality. The equality itself may fail preservation.
+    if (!blocked || (c.modulus && llvm::any_of(queued, [&](const auto &prior) {
+          return !prior.modulus && vereda::analysis::coversOctagon(prior, c);
+        })))
       return true;
     if (c.terms.size() != 1)
       continue;
@@ -742,6 +746,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
   bool tryPartial = !header && !dumpSMTOnly && !dumpSMTToo &&
                     property == Property::UnreachCall && !multiProperty;
   bool initialQuery = true;
+  std::optional<SmallVector<const GlobalVariable *, 8>> sampleGlobals;
   // A candidate refuted while an inner loop is replaced by its transition
   // may fail only against that overapproximation. If the step still does
   // not hold, the next bound gets it back and checks it again, now with the
@@ -917,6 +922,16 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
               for (auto &[v, x] : visit.values)
                 if (auto *value = model.value(x))
                   values.try_emplace(v, *value);
+              if (!sampleGlobals) {
+                sampleGlobals.emplace();
+                for (auto &g : fn.getParent()->globals())
+                  if (vereda::analysis::octagonGlobal(g))
+                    sampleGlobals->push_back(&g);
+              }
+              for (auto *g : *sampleGlobals)
+                if (auto value = state.memory->knownGlobal(
+                        visit.known, *g, [&](auto x) { return model.value(x); }))
+                  values.try_emplace(g, *value);
             }
         };
         refuted.clear();

@@ -43,8 +43,9 @@ ranking logic changed.
   values. A refined query replaces an abstract sample. No new solver
   query is needed. Keep the group if a value is missing. Otherwise
   discard proposals already satisfied by the sample. If earlier lazy
-  claims already exclude it, require a missing unary range or residue
-  that also excludes it. Keep helpers together across headers.
+  claims already exclude it, require a missing unary dimension or a
+  residue implied by a queued equation that also excludes the point.
+  Keep helpers together across headers.
 * Rejecting every such group lost the high-bit proof and eight nested
   runs. Treating an offset by a fixed input as a separate coordinate
   raised nest-if3 from 1.31 to 2.05 CPU seconds. Recognizing the existing
@@ -80,15 +81,15 @@ endpoint memberships and representations across casts and arithmetic.
 
 ## Validation and corpus
 
-Timings and the full suite below compare 6d671130d with 54ced62c4.
+The initial timings and full suite compare 6d671130d with 54ced62c4.
 After merging 522ab395e, the induction, solver and invariant subset
 passed 1154 checks with two known skips. The original inner 0, 5
 cycle now proves at bound one by its checked remainder modulo five.
 A 0, 5, 1 cycle keeps the bound-three back-edge test from #1704.
 Both passed native Clang 21 address and undefined behavior checks
-on ILP32 and LP64. The integration run did not repeat timings.
+on ILP32 and LP64.
 
-The Vereda suite passed 5718 checks with six expected skips. Of 5494
+The initial suite passed 5718 checks with six expected skips. Of 5494
 comparisons, conditional_counter_highbit gained a proof on both ABIs.
 No answer was lost and no peak RSS increase exceeded 10%. Nine timing
 controls repeated in head, main, main, head order stayed within 1%.
@@ -121,15 +122,6 @@ descriptive. Seven timing controls including tasks 17, 87 and 91
 showed no material repeat regression. The domain ran on 104 tasks.
 The largest reported time was 138 ms on task 205.
 
-In repeated runs, the earlier joins raised CPU time on tasks
-209/211/213/215 from 0.60/0.92/0.58/1.33 to 0.84/1.21/0.76/1.68 s.
-After sparse projection, two head and two main runs on a fixed core
-gave 0.635/0.940/0.605/1.385 s on main and 0.700/1.030/0.630/1.410 s
-on head. Task 216 went from 1.935 to 1.980 s. On 209 the analysis
-itself took 19 ms. Seven proposed cell equalities trigger another
-inductive walk and solve. The original step model lacks bindings for
-the cells, so it cannot rule out a useful relation.
-
 On gj2007b (0.22 CPU s) the new m-x in [-2147483647,1) keeps the
 remembered earlier value below the next x. On functions_1-1 (0.19 s)
 the return summary of a non-inlined addition preserves parity. In
@@ -138,6 +130,65 @@ The new domain gives six separate ranges [0,20000002). The equation
 alone timed out. Adding every pair raised sumt4 from 40.49 to 58.04 CPU
 seconds. Keeping the independent bounds gave 38.85 s on sumt4 and 78.76 s
 on sumt6 in isolation.
+
+### Sampling after the merge
+
+A second 256-task comparison of 07fe22bcd with 522ab395e preserved
+all three gains with no losses. CPU time on common answers totaled
+592.92 vs 557.62 s. On tasks 209-211 the step sampled only SSA inputs.
+Missing cell values kept seven redundant proposals and triggered four
+extra step queries. Sampling the original model gave zero for both
+p_last_write and q_buf_0 at each active header.
+
+A separate trial retained the persistent byte map at depth one and
+read existing terms only for complete scalar globals in the domain.
+It kept any residue refuting the sample even when a queued equation
+also refuted it. Otherwise j == value could suppress parity before
+failing preservation and delay the bounded callee proof from k=1 to 3.
+In trial, merged, main, main, merged, trial order, mean CPU seconds
+for main / merged / trial were 0.680/0.775/0.700 on task 209,
+0.800/0.900/0.820 on 210 and 1.015/1.125/1.040 on 211. The final
+implementation also caches eligible globals per step invocation and
+validates every byte before consulting the model.
+
+With the inner back-edge checks from #1704, an inner projection can
+mention an enclosing phi that the inner body never reads. Missing j
+kept three redundant claims on callee_several_inner_false. Two runs
+rose from 2.51-2.52 CPU seconds and 59 MiB to 2.89 s and 79 MiB.
+Including already bound enclosing phis let the same model rule out
+the retry. An isolated run took 2.48/2.44 s and 59 MiB on ILP32/LP64,
+and all 503 focused checks passed.
+
+The broad residue rule raised vnew2 (184) from five base checks to
+twelve, 0.90 to 1.60 CPU seconds and 52.3 to 59.1 MiB. Pairwise sums
+modulo six excluded the step model. No single queued equation implied
+them. When earlier claims already block the model, the final rule keeps
+the exception only for a refuting residue directly implied by one queued
+equation, using the same coefficient and offset test as subsumption.
+A missing unary dimension still qualifies separately. This preserved
+the bounded callee parity proof and restored five checks, 0.90 CPU
+seconds and 52.4 MiB on vnew2 in isolation. All 503 focused checks
+passed and all three new benchmark proofs held.
+
+### Final comparison with 522ab395e
+
+The final build passed 5738 tests with six skips. Of 5512 comparisons,
+conditional_counter_highbit gained both proofs and none were lost.
+For ten suite controls on fixed cores, run in head, main, main, head
+order, mean CPU time differed by at most 1.7% and peak RSS by less
+than 2%. Both callee_several_inner_false configurations matched main's
+memory use (59 and 58 MiB). The largest increase was lib_getaddrinfo,
+191 to 194.5 MiB.
+
+On the same 256 tasks the final build repeated all three gains and
+lost no answers. True rose from 171 to 174, false stayed at 49 and
+timeouts at 26. Tasks 152, 160 and 161 again went from allocation
+failure to timeout. There were no wrong answers. On 220 common answers,
+no peak RSS increase exceeded 10%. Total seconds on the shared host
+were 592.92 vs 550.53 CPU, 597.71 vs 555.76 wall, 43.683 vs 44.365
+walking and 405.205 vs 359.908 solving. In the same fixed-core order
+vnew2 averaged 0.92 CPU seconds on both builds. ECA tasks 209, 210,
+211, 213, 215 and 216 still cost 0.015-0.030 extra CPU seconds each.
 
 ## Producer overlap
 

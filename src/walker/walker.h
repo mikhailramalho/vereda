@@ -93,7 +93,10 @@ struct CandidateTransition {
   Visits hypotheses, goals;
   // While the one-shot producer is pending, also remember depth-one
   // hypothesis operands with no existing claims, including inner headers.
-  std::optional<Visits> samples;
+  struct Sample : Candidates::BaseVisit {
+    memory::CellMap known;
+  };
+  std::optional<std::map<const llvm::BasicBlock *, std::vector<Sample>>> samples;
 };
 
 // Encode an extra candidate's violation on a recorded header visit.

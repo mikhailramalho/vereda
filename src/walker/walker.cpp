@@ -2896,7 +2896,7 @@ private:
     // memory cell here could introduce new symbols into the step.
     if (step && step->samples && opts.induction == 1 && assume && !check) {
       for (Arrival &a : arrivals) {
-        Candidates::BaseVisit sample{a.guard, {}};
+        CandidateTransition::Sample sample{{a.guard, {}}, a.mem.known};
         unsigned n = 0;
         for (const PHINode &p : l->getHeader()->phis()) {
           auto term = a.phiValues[n++];
@@ -2904,6 +2904,13 @@ private:
             continue;
           sample.values.try_emplace(&p, term);
         }
+        // An enclosing induction variable can occur in a projected
+        // relation even when the inner body never reads it directly.
+        for (auto *outer = l->getParentLoop(); outer; outer = outer->getParentLoop())
+          for (const auto &phi : outer->getHeader()->phis())
+            if (phi.getType()->isIntegerTy())
+              if (auto x = std::as_const(enc).bound(&phi))
+                sample.values.try_emplace(&phi, x);
         for (const auto *block : l->blocks())
           for (const auto &inst : *block)
             for (const auto &arg : inst.operands())

@@ -8,6 +8,10 @@ namespace vereda::analysis {
 std::vector<Candidate> octagonCandidates(const llvm::Function &entry,
                                          CandidateCallOptions calls = {});
 
+// The relational domain can only propose cells with direct scalar
+// accesses outside the existing finite literal domain.
+bool octagonGlobal(const llvm::GlobalVariable &g);
+
 // Filter projections implied by a claim already going through the checks.
 bool coversOctagon(const Candidate &prior, const Candidate &proposal);
 

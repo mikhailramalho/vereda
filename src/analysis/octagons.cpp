@@ -445,6 +445,7 @@ class Engine {
   DenseMap<V, std::unique_ptr<Argument>> snapshot;
   CandidateCallOptions calls;
 
+public:
   static bool cell(V v) {
     if (!supported(v))
       return false;
@@ -466,6 +467,7 @@ class Engine {
     return true;
   }
 
+private:
   bool endsPath(const CallBase &call) const {
     if (calls.unreachCall && isa<CallInst>(call))
       if (auto *f = ir::calledFunction(call))
@@ -1062,6 +1064,10 @@ std::vector<Candidate> octagonCandidates(const Function &entry,
                                          CandidateCallOptions calls) {
   return entry.isDeclaration() ? std::vector<Candidate>{}
                                : Engine(calls).analyse(entry);
+}
+
+bool octagonGlobal(const GlobalVariable &g) {
+  return !g.isConstant() && !g.use_empty() && Engine::cell(&g) && literalDomain(g).empty();
 }
 
 // Does a previously scheduled projection cover a proposal? Folding a
