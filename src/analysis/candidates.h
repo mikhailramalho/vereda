@@ -77,8 +77,13 @@ struct Candidate {
   const llvm::Value *pointer = nullptr;
   std::shared_ptr<const std::vector<const llvm::Value *>> addresses;
 
+  // For a fixed cell we can also propose only the object identity. Even
+  // if an alias changes the offset, the provenance may still be preserved.
+  bool objectsOnly = false;
+
   bool operator==(const Candidate &other) const {
     return header == other.header && witness == other.witness &&
+           objectsOnly == other.objectsOnly &&
            pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
            prefixStore == other.prefixStore && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
@@ -104,7 +109,7 @@ struct Candidate {
     }
     if (pointer) {
       pointer->printAsOperand(os, false, slots);
-      os << " in pointer set";
+      os << (objectsOnly ? " in pointer object set" : " in pointer set");
       for (auto *v : *addresses) {
         os << " ";
         v->printAsOperand(os, false, slots);

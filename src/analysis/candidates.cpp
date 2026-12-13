@@ -1,4 +1,5 @@
 #include "analysis/andersen.h"
+#include "analysis/global_pointer_slots.h"
 #include "analysis/candidates.h"
 #include "ir/callee.h"
 #include "analysis/differences.h"
@@ -964,6 +965,67 @@ static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
   out.push_back(std::move(c));
 }
 
+// A store through an opaque address can introduce an object missing
+// from the inclusion graph. Try its value together with the load hints.
+// A partial overwrite can change the offset, so propose only object IDs.
+// Entry and preservation still check the actual loaded pointer.
+static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
+                          ArrayRef<const StoreInst *> stores, std::vector<Candidate> &out) {
+  auto *header = loop.getHeader();
+  const auto &dl = header->getDataLayout();
+  SmallSetVector<const Value *, 8> targets, cells;
+  // Bound both the number of checks and the size of each disjunction.
+  constexpr unsigned limit = 16;
+  for (auto *s : stores)
+    if (dt.dominates(s, header)) {
+      targets.insert(s->getValueOperand());
+      if (targets.size() > limit)
+        return;
+    }
+  if (targets.empty())
+    return;
+  for (auto *bb : loop.blocks())
+    for (auto &i : *bb) {
+      auto *s = dyn_cast<StoreInst>(&i);
+      if (!s)
+        continue;
+      auto *load = dyn_cast<LoadInst>(getUnderlyingObject(s->getPointerOperand()));
+      if (!load)
+        continue;
+      auto slots = globalPointerSlots(*load);
+      if (slots.empty())
+        continue;
+      auto hints = graph.hints(load);
+      if (hints.empty())
+        continue;
+      for (auto [base, offset] : hints) {
+        if (!base)
+          targets.insert(ConstantPointerNull::get(cast<PointerType>(load->getType())));
+        else if (isa<GlobalVariable>(base) && base->getType() == load->getType())
+          targets.insert(base);
+        if (targets.size() > limit)
+          return;
+      }
+      for (auto [base, offset] : slots) {
+        auto *g = cast<GlobalVariable>(const_cast<Value *>(base));
+        auto *index = ConstantInt::get(dl.getIntPtrType(header->getContext()), offset);
+        cells.insert(ConstantExpr::getGetElementPtr(Type::getInt8Ty(header->getContext()), g, index));
+        if (cells.size() > limit)
+          return;
+      }
+    }
+  if (cells.empty())
+    return;
+  auto addresses = std::make_shared<std::vector<const Value *>>(targets.begin(), targets.end());
+  for (const auto *cell : cells) {
+    Candidate c{header, {}, {}};
+    c.pointer = cell;
+    c.objectsOnly = true;
+    c.addresses = addresses;
+    out.push_back(std::move(c));
+  }
+}
+
 // Try a common finite domain for pointer phis and pointer cells.
 // Constants used to initialise pointers are only hints: the ordinary
 // candidate checks must also cover every alias, call and subsequent store.
@@ -1122,13 +1184,25 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
     if (!additionalRecurrences) {
       // A checked finite pointer set can keep the first symbolic load
       // from expanding into a read at an arbitrary byte of every object.
-      if (any_of(instructions(*f), [](const Instruction &i) {
-            return isa<PHINode>(i) && i.getType()->isPointerTy();
-          })) {
+      SmallVector<const StoreInst *, 4> stores;
+      bool pointerPhi = false;
+      for (auto &i : instructions(*f)) {
+        pointerPhi |= isa<PHINode>(i) && i.getType()->isPointerTy();
+        if (auto *s = dyn_cast<StoreInst>(&i);
+            s && s->isSimple() && !s->getPointerAddressSpace() &&
+            !isa<Constant>(s->getPointerOperand()) && isa<GlobalVariable>(s->getValueOperand()) &&
+            !s->getValueOperand()->getType()->getPointerAddressSpace())
+          stores.push_back(s);
+      }
+      if (pointerPhi || !stores.empty()) {
         DominatorTree dt(*f);
         LoopInfo loops(dt);
-        for (Loop *loop : loops)
-          pointerSets(*loop, dt, graph, out);
+        for (Loop *loop : loops) {
+          if (pointerPhi)
+            pointerSets(*loop, dt, graph, out);
+          if (!stores.empty())
+            storedObjects(*loop, dt, graph, stores, out);
+        }
       }
       if (quotientProducts)
         quotientProductCandidates(*f, out);

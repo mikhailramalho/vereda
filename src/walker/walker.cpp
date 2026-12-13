@@ -2827,7 +2827,9 @@ private:
                      PointerType::getUnqual(c.header->getContext()));
       Term member = t.boolean(false);
       for (auto *address : *c.addresses)
-        member = t.lor(member, t.eq(value, enc.value(address)));
+        member = t.lor(member, c.objectsOnly
+                                   ? t.eq(mem.object(value), mem.object(enc.value(address)))
+                                   : t.eq(value, enc.value(address)));
       return member;
     }
     if (c.witness) {
@@ -3264,7 +3266,7 @@ private:
       // use the actual pointer. Rejecting a candidate rebuilds the step.
       if (opts.candidates && l != heap.loop)
         for (const auto &c : opts.candidates->list) {
-          if (!c.pointer || c.header != header || !isa<PHINode>(c.pointer))
+          if (!c.pointer || c.objectsOnly || c.header != header || !isa<PHINode>(c.pointer))
             continue;
           auto *phi = cast<PHINode>(c.pointer);
           if (phi->getParent() != header || !c.addresses || c.addresses->empty())
