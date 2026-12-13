@@ -1,4 +1,4 @@
-// RUN: --property-file %S/properties/valid-memsafety.prp --force-malloc-success=false
+// RUN: --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^FALSE_MEMTRACK$
 // As memtrack_exit_code_loop_failure.c, but the second iteration drops the
 // list before it, so a failure in the third exits with the first node lost.

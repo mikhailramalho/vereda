@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --force-malloc-success=false
-// RUN: -m64 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --force-malloc-success=false
+// RUN: -m32 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION UNKNOWN
 // EXPECT: Inductive step unavailable: unsupported: a loop write whose base may be null or outside the program
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
