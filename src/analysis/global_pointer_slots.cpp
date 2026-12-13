@@ -2,8 +2,10 @@
 #include "ir/callee.h"
 
 #include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/Support/MathExtras.h>
 
 using namespace llvm;
 
@@ -13,6 +15,91 @@ using Target = std::pair<const Value *, uint64_t>;
 // Never return a partial set when enumeration exceeds either limit.
 constexpr unsigned MaxTargets = 64;
 using Offsets = SmallVector<uint64_t, 4>;
+
+// Enumerate integer bit patterns without relying on control flow, nowrap
+// flags or poison. Spend a shared visit budget across both arms of selects
+// so a small DAG cannot turn into an exponential search.
+using Indices = SmallVector<APInt, 4>;
+Indices indices(const Value *v, const CallBase *site, unsigned &budget) {
+  if (!budget || !v->getType()->isIntegerTy())
+    return {};
+  --budget;
+  if (auto *arg = dyn_cast<Argument>(v);
+      site && arg && arg->getParent() == site->getCalledFunction()) {
+    v = ir::calledArgument(*site, *arg);
+    if (!v)
+      return {};
+    site = nullptr;
+  }
+
+  // Only the low 64 bits can reach a GEP. For wider inputs, compute
+  // bounds at the original width before projecting to those bits.
+  unsigned width = v->getType()->getIntegerBitWidth();
+  unsigned bits = std::min(width, 64u);
+  if (auto *c = dyn_cast<ConstantInt>(v))
+    return {c->getValue().zextOrTrunc(bits)};
+  if (isa<ZExtInst, SExtInst>(v)) {
+    auto values = indices(cast<CastInst>(v)->getOperand(0), site, budget);
+    for (auto &i : values)
+      i = isa<ZExtInst>(v) ? i.zextOrTrunc(bits) : i.sextOrTrunc(bits);
+    return values;
+  }
+
+  auto *op = dyn_cast<BinaryOperator>(v);
+  auto *rhs = op ? dyn_cast<ConstantInt>(op->getOperand(1)) : nullptr;
+  unsigned count = width <= Log2_32(MaxTargets) ? 1u << width : MaxTargets + 1;
+  if (rhs && op->getOpcode() == Instruction::And)
+    count = rhs->getValue().getLimitedValue(MaxTargets) + 1;
+  if (rhs && op->getOpcode() == Instruction::URem && !rhs->isZero())
+    count = rhs->getValue().getLimitedValue(MaxTargets + 1);
+  if (rhs && op->getOpcode() == Instruction::LShr && rhs->getValue().ult(width)) {
+    unsigned remaining = width - rhs->getZExtValue();
+    if (remaining <= Log2_32(MaxTargets))
+      count = 1u << remaining;
+  }
+  if (count <= MaxTargets) {
+    Indices values;
+    for (unsigned i = 0; i < count; ++i)
+      values.emplace_back(bits, i);
+    return values;
+  }
+
+  if (auto *s = dyn_cast<SelectInst>(v)) {
+    auto values = indices(s->getTrueValue(), site, budget);
+    if (values.empty())
+      return {};
+    auto other = indices(s->getFalseValue(), site, budget);
+    if (other.empty())
+      return {};
+    for (auto &i : other)
+      if (!is_contained(values, i)) {
+        if (values.size() == MaxTargets)
+          return {};
+        values.push_back(i);
+      }
+    return values;
+  }
+
+  // These operations commute with taking the low bits. Wrap at each
+  // instruction's own width before processing any outer extension.
+  if (!op || (op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub &&
+              op->getOpcode() != Instruction::Mul))
+    return {};
+  auto *c = rhs ? rhs : dyn_cast<ConstantInt>(op->getOperand(0));
+  if (!c)
+    return {};
+  auto values = indices(op->getOperand(rhs ? 0 : 1), site, budget);
+  APInt k = c->getValue().zextOrTrunc(bits);
+  for (auto &i : values) {
+    if (op->getOpcode() == Instruction::Add)
+      i += k;
+    else if (op->getOpcode() == Instruction::Sub)
+      i = rhs ? i - k : k - i;
+    else
+      i *= k;
+  }
+  return values;
+}
 
 } // namespace
 
@@ -27,34 +114,14 @@ Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, const CallB
     return {};
   Offsets result{start.getZExtValue()};
   for (auto &[index, scale] : vars) {
-    const Value *v = index;
-    if (!v->getType()->isIntegerTy())
-      return {};
-    if (auto *ext = dyn_cast<ZExtInst>(v))
-      v = ext->getOperand(0);
-    if (auto *arg = dyn_cast<Argument>(v);
-        site && arg && arg->getParent() == site->getCalledFunction()) {
-      v = ir::calledArgument(*site, *arg);
-      if (!v)
-        return {};
-    }
-    unsigned width = v->getType()->getIntegerBitWidth();
-    APInt high = APInt::getAllOnes(width);
-    if (auto *op = dyn_cast<BinaryOperator>(v)) {
-      auto *c = dyn_cast<ConstantInt>(op->getOperand(1));
-      if (c && op->getOpcode() == Instruction::And)
-        high = c->getValue();
-      if (c && op->getOpcode() == Instruction::URem && !c->isZero())
-        high = c->getValue() - 1;
-    }
-    if (high.uge(MaxTargets / result.size()))
+    unsigned budget = 64;
+    auto values = indices(index, site, budget);
+    if (values.empty() || values.size() > MaxTargets / result.size())
       return {};
     Offsets next;
     for (uint64_t off : result)
-      for (unsigned n = 0; n <= high.getZExtValue(); ++n) {
-        APInt i(index->getType()->getIntegerBitWidth(), n);
+      for (const APInt &i : values)
         next.push_back((APInt(bits, off) + i.sextOrTrunc(bits) * scale).getZExtValue());
-      }
     result = std::move(next);
   }
   return result;
