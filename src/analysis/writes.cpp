@@ -532,15 +532,6 @@ struct Writes {
               formals.insert(arg);
               continue;
             }
-            // A pointer loaded from a global slot names the same slot in
-            // every frame. The walker reads it at the loop's start and
-            // refuses unless the havoc plan leaves the slot unwritten, as for
-            // such a load in the loop's own body.
-            if (auto *load = dyn_cast<LoadInst>(o);
-                load && isa<GlobalVariable>(load->getPointerOperand())) {
-              result.pointerRoots.insert(o);
-              continue;
-            }
             result.usesMappedRoots = true;
             foreignRoots.insert(o);
             continue;
@@ -799,14 +790,36 @@ struct Writes {
     }
   }
 
-  // Resolve foreign addresses through every call site and every phi arm.
+  // Resolve slot addresses and foreign roots through all calls and phi arms.
   // Integer arithmetic requires fixed storage with every intermediate in
   // range (including one-past). Loads instead describe fixed source slots;
   // the walker proves their complete target set and stability.
-  void mapForeignRoots() {
+  void mapWriteRoots() {
+    // A formal can map to a load in the loop itself. Collect these only
+    // after mapping formals so both cases use the same slot proof.
+    SmallVector<const Value *, 4> mappedLoads;
+    for (const Value *v : result.pointerRoots) {
+      auto *load = dyn_cast<LoadInst>(v);
+      if (!load || !l.contains(load))
+        continue;
+      const Value *slot = load->getPointerOperand();
+      auto *i = dyn_cast<Instruction>(slot);
+      if ((i && l.contains(i)) || isa<ConstantExpr>(slot))
+        mappedLoads.push_back(v);
+    }
+    for (const Value *v : mappedLoads) {
+      result.pointerRoots.remove(v);
+      result.usesMappedRoots = true;
+      foreignRoots.insert(v);
+    }
+    if (foreignRoots.empty())
+      return;
     struct Address {
       const Value *object;
       uint64_t low, high, size;
+      // A runtime base is usable only as a slot address. The walker
+      // resolves its object choices before reading each link.
+      bool runtime = false;
     };
     using Addresses = SmallVector<Address, 4>;
     const DataLayout &dl = l.getHeader()->getModule()->getDataLayout();
@@ -822,6 +835,8 @@ struct Writes {
         out << " in " << i->getFunction()->getName() << ": " << *i;
       else if (unresolved)
         out << ": " << *unresolved;
+      if (auto *i = dyn_cast_or_null<Instruction>(unresolved); i && l.contains(i))
+        throw Unsupported("a loop transition with an unresolved pointer slot" + detail);
       throw Unsupported("a loop transition writing through a foreign callee pointer" + detail);
     };
     std::function<Addresses(const Value *)> resolve = [&](const Value *v) -> Addresses {
@@ -849,7 +864,7 @@ struct Writes {
         out.push_back({g, 0, 0, size.getFixedValue()});
       } else if (auto *a = dyn_cast<Argument>(v)) {
         if (a->getParent() == l.getHeader()->getParent())
-          refuse();
+          out.push_back({a, 0, 0, 0, true});
         for (const CallBase *call : callSites)
           if (ir::calledFunction(*call) == a->getParent()) {
             const Value *actual = ir::calledArgument(*call, *a);
@@ -859,6 +874,12 @@ struct Writes {
           }
         if (out.empty())
           refuse();
+      } else if (auto *i = dyn_cast<Instruction>(v);
+                 i && i->getFunction() == l.getHeader()->getParent() && !l.contains(i) &&
+                 i->getType()->isPointerTy() && isa<LoadInst, CallBase>(i)) {
+        // A saved load must use its original binding even if the slot
+        // has changed since. Never read a callee's SSA value in this frame.
+        out.push_back({i, 0, 0, 0, true});
       } else if (auto *g = dyn_cast<GEPOperator>(v)) {
         APInt offset(bits, 0);
         if (g->getPointerAddressSpace() || !g->accumulateConstantOffset(dl, offset) ||
@@ -867,7 +888,7 @@ struct Writes {
         out = resolve(g->getPointerOperand());
         uint64_t delta = offset.getZExtValue();
         for (Address &a : out) {
-          if (delta > a.size - a.high)
+          if (!a.runtime && delta > a.size - a.high)
             refuse();
           a.low += delta;
           a.high += delta;
@@ -876,27 +897,25 @@ struct Writes {
         if (!load->isSimple() || !load->getType()->isPointerTy() ||
             load->getPointerAddressSpace())
           refuse();
-        // A saved SSA load may predate a change to its source slot. Only
-        // loads executed by this iteration can use a header-slot snapshot;
-        // earlier loads require their original binding, not another read.
-        if (load->getFunction() == l.getHeader()->getParent() && !l.contains(load))
-          refuse();
         auto locations = resolve(load->getPointerOperand());
         SmallVector<LoopWrites::PointerSlot, 4> mapped;
         for (const Address &a : locations) {
-          // Only fixed storage exists in the header frame. A loaded slot
-          // address would need a separate transitive link-stability proof.
-          auto *local = dyn_cast<AllocaInst>(a.object);
-          if ((!isa<GlobalVariable>(a.object) &&
-               !(local && local->getFunction() == l.getHeader()->getParent())) ||
-              a.low != a.high || bits / 8 > a.size - a.high)
+          if (a.low != a.high || (!a.runtime && bits / 8 > a.size - a.high))
             refuse();
-          mapped.push_back({a.object, a.low, load});
+          if (auto *local = dyn_cast<AllocaInst>(a.object);
+              local && local->getFunction() != l.getHeader()->getParent())
+            refuse();
+          auto *link = dyn_cast<LoadInst>(a.object);
+          if (link && slots.contains(link)) {
+            for (auto slot : slots.find(link)->second) {
+              slot.path.push_back({a.low, load});
+              mapped.push_back(std::move(slot));
+            }
+          } else
+            mapped.push_back({a.object, {{a.low, load}}});
         }
         slots.try_emplace(load, std::move(mapped));
-        // Zero size is a marker for a runtime target, not a byte bound.
-        // Only its complete object closure is established by the walker.
-        out.push_back({load, 0, 0, 0});
+        out.push_back({load, 0, 0, 0, true});
       } else if (auto *phi = dyn_cast<PHINode>(v)) {
         for (const Value *incoming : phi->incoming_values())
           out.append(resolve(incoming));
@@ -916,11 +935,11 @@ struct Writes {
               pointer->getPointerAddressSpace())
             refuse();
           out = resolve(op->getOperand(0));
-          // A loaded pointer's object closure does not establish that its
+          // A runtime pointer's object closure does not establish that its
           // offset is in range. An integer conversion could reassign an
           // out-of-range numeric address to a different object, even at +0.
           if (code == Instruction::PtrToInt && llvm::any_of(out, [](const Address &a) {
-                return isa<LoadInst>(a.object);
+                return a.runtime;
               }))
             refuse();
         } else if (code == Instruction::Add || code == Instruction::Sub) {
@@ -972,10 +991,12 @@ struct Writes {
     for (const Value *v : foreignRoots) {
       unresolved = v;
       for (const Address &a : resolve(v)) {
-        if (auto *load = dyn_cast<LoadInst>(a.object)) {
+        if (auto *load = dyn_cast<LoadInst>(a.object); load && slots.contains(load)) {
           result.pointerSlots.append(slots.find(load)->second);
           continue;
         }
+        if (a.runtime)
+          refuse();
         auto *local = dyn_cast<AllocaInst>(a.object);
         if (!local || local->getFunction() == l.getHeader()->getParent())
           result.objects.insert(a.object);
@@ -1040,10 +1061,9 @@ LoopWrites scan(const Loop &l) {
     for (const AllocaInst *a : w.calleeLocals)
       if (!framePrivateLocal(a))
         throw Unsupported("a loop transition with an allocation in its body");
-    if (w.result.usesMappedRoots) {
+    if (w.result.usesMappedRoots)
       w.mapFormals();
-      w.mapForeignRoots();
-    }
+    w.mapWriteRoots();
   }
   // A string call does not add its own target to the write set. Require
   // every possible object to be covered by an independent loop write.

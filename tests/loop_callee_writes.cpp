@@ -269,11 +269,35 @@ int main() {
     call void @step(ptr %local)
     ret ptr %local
   })", "%ignored = call ptr @captured()", "allocation in its body");
-  rejects(Step + R"(define void @loaded(ptr %slot) {
+  inspect(Step + R"(define void @loaded(ptr %slot) {
     %v = load ptr, ptr %slot
     call void @step(ptr %v)
     ret void
-  })", "call void @loaded(ptr %p)", "foreign callee pointer");
+  })", "call void @loaded(ptr %p)", [](auto &w, auto &f, auto &) {
+    assert(w.pointerSlots.size() == 1 && w.pointerSlots[0].object == f.getArg(0));
+  });
+  // A saved slot address is an SSA binding. Replaying the first load
+  // after the store to @saved would send the write to a different box.
+  inspect(Step + "\n@saved = global ptr null\n", R"(
+    %field = getelementptr { i64, ptr }, ptr %box, i64 0, i32 1
+    %dst = load ptr, ptr %field
+    call void @step(ptr %dst)
+  )", [](auto &w, auto &f, auto &) {
+    assert(w.pointerSlots.size() == 1);
+    const auto &slot = w.pointerSlots.front();
+    assert(slot.object == &f.getEntryBlock().front());
+    assert(slot.path.size() == 1 && slot.path.front().offset == 8);
+  }, "ptr %p, ptr %q", "%box = load ptr, ptr @saved\nstore ptr %p, ptr @saved\n");
+  rejects(Step, R"(
+    %field = getelementptr ptr, ptr %p, i32 %i
+    %dst = load ptr, ptr %field
+    call void @step(ptr %dst)
+  )", "unresolved pointer slot");
+  rejects(Step, R"(
+    %box = load volatile ptr, ptr %p
+    %dst = load ptr, ptr %box
+    call void @step(ptr %dst)
+  )", "unresolved pointer slot");
   rejects(Step + R"(define void @frozen(ptr %slot) {
     %loaded = load ptr, ptr %slot
     %v = freeze ptr %loaded
@@ -334,16 +358,19 @@ int main() {
     assert(w.pointerSlots.size() == 2);
     assert(w.pointerSlots[0].object == m.getGlobalVariable("slot"));
     assert(w.pointerSlots[1].object == m.getGlobalVariable("other"));
-    assert(w.pointerSlots[0].offset == 8 && w.pointerSlots[1].offset == 8);
+    assert(w.pointerSlots[0].path[0].offset == 8 && w.pointerSlots[1].path[0].offset == 8);
   });
-  rejects(Step + R"(
+  inspect(Step + R"(
   @slot = global ptr null
   define void @nested() {
     %link = load ptr, ptr @slot
     %v = load ptr, ptr %link
     call void @step(ptr %v)
     ret void
-  })", "call void @nested()", "foreign callee pointer");
+  })", "call void @nested()", [](auto &w, auto &, auto &m) {
+    assert(w.pointerSlots.size() == 1 && w.pointerSlots[0].object == m.getGlobalVariable("slot"));
+    assert(w.pointerSlots[0].path.size() == 2);
+  });
   rejects(Step + R"(
   @slot = global ptr @g
   define void @volatile_load() {

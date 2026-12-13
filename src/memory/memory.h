@@ -312,6 +312,9 @@ public:
   // The same for the len bytes at p, len a pointer-width term, as set
   // writes them (#760).
   void havoc(State &st, encode::Term p, encode::Term len, std::optional<uint64_t> bound);
+  // Test before splitting a symbolic slot address. The individual arms
+  // of an integer address decoder can look like ordinary object pointers.
+  bool integerAddress(encode::Term p) { return fromInteger.count(object(p).id()); }
   struct LoopScalarObject {
     encode::Term pointer; // start of one complete possible destination
     bool garbage;        // some byte may retain GarbageProvenance

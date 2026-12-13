@@ -4015,20 +4015,53 @@ private:
       }
       add(p, std::move(init));
     }
+    // Split whole pointers before reading a link. Keeping an object and
+    // its offset together avoids manufacturing an address from two arms.
+    // Only facts common to the arrivals may discard an alternative.
+    auto readSlots = [&](Term base, ArrayRef<analysis::LoopWrites::SlotLoad> path) {
+      SmallVector<Term, 4> values{base};
+      for (const auto &link : path) {
+        SmallVector<Term, 4> next;
+        DenseSet<const void *> seen;
+        while (!values.empty()) {
+          Term p = values.pop_back_val();
+          if (!seen.insert(p.id()).second)
+            continue;
+          if (mem.integerAddress(p))
+            throw Unsupported("a loop transition loading through an integer-derived slot address");
+          Term c, yes, no;
+          if (!t.constant(mem.object(p)) && pointerChoice(p, c, yes, no)) {
+            int known = invariantCondition(c);
+            if (known != 0 && !t.entails(guard, t.lnot(c)))
+              values.push_back(yes);
+            if (known != 1 && !t.entails(guard, c))
+              values.push_back(no);
+            continue;
+          }
+          const APInt *id = t.constant(mem.object(p));
+          if (!id || id->isZero() || id->uge(mem.objectCount()))
+            throw Unsupported("a loop transition loading a pointer from an unplaced slot");
+          if (link.offset)
+            p = mem.advance(p, t.bv(link.offset, mem.pointerBits()));
+          memory::State copy = st;
+          Type *type = link.load->getType();
+          Term value = mem.load(copy, p, type);
+          loadedSlots.push_back({p, value, type});
+          next.push_back(value);
+        }
+        values = std::move(next);
+      }
+      roots.append(values);
+    };
     for (const auto &slot : writes.pointerSlots) {
-      if (slot.load->getFunction() == header->getParent() && !l->contains(slot.load))
-        throw Unsupported("a loop transition reloading a pointer saved before the loop");
-      auto *a = dyn_cast<AllocaInst>(slot.object);
-      if (a && !current(fi.li, a, l))
+      if (auto *i = dyn_cast<Instruction>(slot.object);
+          i && (i->getFunction() != header->getParent() || l->contains(i) ||
+                !fi.dt.dominates(i, header) || !current(fi.li, i, l)))
         throw Unsupported("a loop transition loading a slot made in another loop");
-      Term p = a ? enc.bound(a) : enc.value(slot.object);
+      Term p = isa<GlobalVariable>(slot.object) ? enc.value(slot.object) : enc.bound(slot.object);
       if (!p)
         throw Unsupported("a loop transition loading an unbound pointer slot");
-      p = mem.advance(p, t.bv(slot.offset, mem.pointerBits()));
-      memory::State copy = st;
-      Term value = mem.load(copy, p, slot.load->getType());
-      loadedSlots.push_back({p, value, slot.load->getType()});
-      roots.push_back(value);
+      readSlots(p, slot.path);
     }
     for (const Value *v : writes.pointerRoots) {
       bool invariant = false;
@@ -4053,14 +4086,7 @@ private:
           available = a->getParent() == header->getParent() && enc.bound(a);
         if (!available)
           throw Unsupported("a loop transition loading a pointer from a varying slot");
-        Term p = enc.value(slot);
-        const APInt *id = t.constant(mem.object(p));
-        if (!id || id->isZero())
-          throw Unsupported("a loop transition loading a pointer from an unplaced slot");
-        memory::State copy = st;
-        Term value = mem.load(copy, p, load->getType());
-        loadedSlots.push_back({p, value, load->getType()});
-        roots.push_back(value);
+        readSlots(enc.value(slot), {{0, load}});
         continue;
       }
       if (auto *a = dyn_cast<Argument>(v))
