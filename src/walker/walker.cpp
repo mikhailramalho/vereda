@@ -2829,6 +2829,13 @@ private:
           return false;
         continue;
       }
+      if (auto *a = dyn_cast<AllocaInst>(v)) {
+        if (!a->isStaticAlloca() || !fits(a->getAllocatedType()) ||
+            a->getFunction() != c.header->getParent() || l->contains(a) ||
+            !fi.dt.dominates(a, c.header))
+          return false;
+        continue;
+      }
       if (!fits(v->getType()))
         return false;
       auto *i = dyn_cast<Instruction>(v);
@@ -2869,6 +2876,9 @@ private:
       } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
         memory::State st = a.mem;
         x = mem.load(st, mem.global(g), g->getValueType());
+      } else if (auto *slot = dyn_cast<AllocaInst>(v)) {
+        memory::State st = a.mem;
+        x = mem.load(st, enc.value(slot), slot->getAllocatedType());
       } else
         x = enc.value(v);
       return x;
@@ -2972,7 +2982,36 @@ private:
       return;
     bool base = !opts.induction && opts.candidates->observeBaseHeaders;
     auto *step = opts.candidateTransition;
-    if (base || (step && assume && opts.induction == 1)) {
+    // Read only already bound terms. Re-encoding a value or loading a
+    // memory cell here could introduce new symbols into the step.
+    if (step && step->samples && opts.induction == 1 && assume && !check) {
+      for (Arrival &a : arrivals) {
+        CandidateTransition::Sample sample{{a.guard, {}}, a.mem.known};
+        unsigned n = 0;
+        for (const PHINode &p : l->getHeader()->phis()) {
+          auto term = a.phiValues[n++];
+          if (!p.getType()->isIntegerTy() || !term)
+            continue;
+          sample.values.try_emplace(&p, term);
+        }
+        // An enclosing induction variable can occur in a projected
+        // relation even when the inner body never reads it directly.
+        for (auto *outer = l->getParentLoop(); outer; outer = outer->getParentLoop())
+          for (const auto &phi : outer->getHeader()->phis())
+            if (phi.getType()->isIntegerTy())
+              if (auto x = std::as_const(enc).bound(&phi))
+                sample.values.try_emplace(&phi, x);
+        for (const auto *block : l->blocks())
+          for (const auto &inst : *block)
+            for (const auto &arg : inst.operands())
+              if (arg->getType()->isIntegerTy() && !isa<Constant>(arg) &&
+                  l->isLoopInvariant(arg) && !sample.values.count(arg))
+                if (auto x = std::as_const(enc).bound(arg))
+                  sample.values.try_emplace(arg, x);
+        (*step->samples)[l->getHeader()].push_back(std::move(sample));
+      }
+    }
+    if (base || (step && assume && opts.induction == 1 && opts.abstractInner.empty())) {
       auto &visits = base ? opts.candidates->baseVisits[l->getHeader()]
                           : (check ? step->goals : step->hypotheses)[l->getHeader()];
       if (base)
@@ -3001,6 +3040,9 @@ private:
             } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
               memory::State st = a.mem;
               x = mem.load(st, mem.global(g), g->getValueType());
+            } else if (auto *slot = dyn_cast<AllocaInst>(value)) {
+              memory::State st = a.mem;
+              x = mem.load(st, enc.value(slot), slot->getAllocatedType());
             }
             if (x) {
               visit.values.try_emplace(value, x);

@@ -4,6 +4,7 @@
 #include "driver/bounds.h"
 #include "driver/parallel.h"
 #include "analysis/candidates.h"
+#include "analysis/octagons.h"
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
 #include "analysis/memory_safety.h"
@@ -644,6 +645,73 @@ static bool hasSafetyStep() {
          property == Property::ValidMemSafety || property == Property::ValidMemCleanup;
 }
 
+// A model of the original step can guide proposal selection. Only concrete
+// integers survive this step, never references into a previous solver.
+using StepInputs = std::map<const BasicBlock *, std::vector<vereda::analysis::CandidateValues>>;
+
+// Test the whole new family together: a supporting bound may be needed
+// for another projection to be inductive, even across nested headers.
+// If the other lazy producers already cover the model, look for a new
+// unary dimension (range or congruence) excluding it. These are missing
+// hypotheses that can make a relational claim inductive. Never use the
+// sample as proof, nor allocate new solver terms to complete a sample.
+static bool strengthenStep(const StepInputs &inputs,
+                           ArrayRef<vereda::analysis::Candidate> original,
+                           ArrayRef<vereda::analysis::Candidate> queued,
+                           ArrayRef<vereda::analysis::Candidate> projections) {
+  auto excludes = [&](const auto &c) {
+    auto it = inputs.find(c.header);
+    return it != inputs.end() && llvm::any_of(it->second, [&](const auto &point) {
+      return vereda::analysis::refutedByValues(c, point);
+    });
+  };
+  bool blocked = llvm::any_of(queued, excludes);
+  for (const auto &c : projections) {
+    auto it = inputs.find(c.header);
+    if (it == inputs.end())
+      continue;
+    for (const auto &point : it->second)
+      for (const auto &[v, a] : c.terms)
+        if (!point.contains(v))
+          return true;
+    if (!excludes(c))
+      continue;
+    // Preserve an independently checked residue directly implied by a
+    // queued equality. The equality itself may fail preservation.
+    if (!blocked || (c.modulus && llvm::any_of(queued, [&](const auto &prior) {
+          return !prior.modulus && vereda::analysis::coversOctagon(prior, c);
+        })))
+      return true;
+    if (c.terms.size() != 1)
+      continue;
+    // Coordinates such as x - start describe just x when start is a
+    // fixed SSA input, even when the initial value is symbolic. Two
+    // changing cells or header phis are a distinct relational direction.
+    auto represented = [&](const auto &prior) {
+      if (prior.header != c.header || prior.ifSignedLE || prior.witness ||
+          prior.positiveProduct || prior.prefixStore || prior.allowed.empty() ||
+          bool(prior.modulus) != bool(c.modulus))
+        return false;
+      bool found = false;
+      for (const auto &[v, coefficient] : prior.terms) {
+        if (v == c.terms.front().first) {
+          if (found || (!coefficient.isOne() &&
+                        (c.modulus || !coefficient.isAllOnes())))
+            return false;
+          found = true;
+        } else if (isa<GlobalVariable, AllocaInst>(v) ||
+                   (isa<PHINode>(v) && cast<PHINode>(v)->getParent() == c.header)) {
+          return false;
+        }
+      }
+      return found;
+    };
+    if (llvm::none_of(original, represented) && llvm::none_of(queued, represented))
+      return true;
+  }
+  return false;
+}
+
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
@@ -655,7 +723,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                     const vereda::walker::InductionCalls::Path &path,
                                     const BasicBlock *header, size_t loop, size_t invocation,
                                     bool *abstracted = nullptr, bool linearOnly = false,
-                                    bool propertyFirst = false) {
+                                    bool propertyFirst = false,
+                                    std::optional<StepInputs> *sample = nullptr) {
   if (abstracted)
     *abstracted = false;
   if (unavailable)
@@ -677,6 +746,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
   bool tryPartial = !header && !dumpSMTOnly && !dumpSMTToo &&
                     property == Property::UnreachCall && !multiProperty;
   bool initialQuery = true;
+  std::optional<SmallVector<const GlobalVariable *, 8>> sampleGlobals;
   // A candidate refuted while an inner loop is replaced by its transition
   // may fail only against that overapproximation. If the step still does
   // not hold, the next bound gets it back and checks it again, now with the
@@ -737,7 +807,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.induction = k;
       opts.simplePath = simplePath;
       opts.candidates = &candidates;
-      if (k == 1 && abstractInner.empty())
+      if (sample) {
+        sample->reset();
+        state.transition.samples.emplace();
+      }
+      if (k == 1 && (abstractInner.empty() || sample))
         opts.candidateTransition = &state.transition;
       opts.inductionHeader = header;
       opts.inductionPath = path;
@@ -827,9 +901,42 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
       auto decideStep = [&](bool exact) {
-        auto ignore = [](const vereda::checks::Check &, vereda::solver::Model &) {};
+        if (sample)
+          sample->reset();
+        // If this is an abstract SAT result, the exact retry below
+        // discards this model before observing the refined query.
+        auto observe = [&](const vereda::checks::Check &check, vereda::solver::Model &model) {
+          if (!sample || check.isUnwinding() || state.transition.samples->empty())
+            return;
+          auto &inputs = sample->emplace();
+          for (auto &[h, visits] : *state.transition.samples)
+            for (auto &visit : visits) {
+              auto *guard = model.value(visit.guard);
+              if (!guard) {
+                sample->reset();
+                return;
+              }
+              if (guard->isZero())
+                continue;
+              auto &values = inputs[h].emplace_back();
+              for (auto &[v, x] : visit.values)
+                if (auto *value = model.value(x))
+                  values.try_emplace(v, *value);
+              if (!sampleGlobals) {
+                sampleGlobals.emplace();
+                for (auto &g : fn.getParent()->globals())
+                  if (vereda::analysis::octagonGlobal(g))
+                    sampleGlobals->push_back(&g);
+              }
+              for (auto *g : *sampleGlobals)
+                if (auto value = state.memory->knownGlobal(
+                        visit.known, *g, [&](auto x) { return model.value(x); }))
+                  values.try_emplace(g, *value);
+            }
+        };
         refuted.clear();
-        auto collect = [&](const vereda::checks::Check &, vereda::solver::Model &model) {
+        auto collect = [&](const vereda::checks::Check &claim, vereda::solver::Model &model) {
+          observe(claim, model);
           for (size_t n = 0; n < candidates.checks.size(); ++n)
             if (size_t i = candidates.checks[n]; i != SIZE_MAX)
               if (const APInt *v = model.value(state.checks[i].violated); v && v->isOne())
@@ -851,7 +958,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                 properties.push_back(state.checks[i]);
                 positions.push_back(i);
               }
-            auto property = vereda::solver::decide(state.terms, properties, false, false, ignore);
+            auto property = vereda::solver::decide(state.terms, properties, false, false, observe);
             if (property.kind != vereda::solver::Verdict::Safe) {
               if (property.check)
                 property.check = &state.checks[positions[property.check - properties.data()]];
@@ -878,7 +985,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           return result;
         }
         if (candidateInner.empty())
-          return vereda::solver::decide(state.terms, state.checks, false, false, ignore);
+          return vereda::solver::decide(state.terms, state.checks, false, false, observe);
         // A failing property already makes the abstract step inconclusive.
         // Avoid proving hypotheses it cannot use. A successful step still
         // discharges every candidate before accepting its unwinding cuts.
@@ -895,7 +1002,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
               indices.push_back(i);
             }
           }
-          result = vereda::solver::decide(state.terms, selected, false, false, ignore);
+          result = vereda::solver::decide(state.terms, selected, false, false, observe);
           if (result.kind != vereda::solver::Verdict::Safe) {
             if (result.check)
               result.check = &state.checks[indices[result.check - selected.data()]];
@@ -923,6 +1030,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
               : "Inductive step division abstraction UNSAT\n");
         }
       }
+      state.transition.samples.reset();
       info() << "Inductive step solving time: " << solveTime.elapsed()
              << " (peak memory " << vereda::util::peakMemory() << ")\n";
       if (state.partialInner) {
@@ -2006,6 +2114,7 @@ static int run(int argc, char **argv) {
   // hypotheses in steps whose safety goals already held.
   size_t firstStep = 0;
   size_t blockedStep = 0;
+  std::vector<std::optional<StepInputs>> samples(stepHeaders.size());
   bool additionalHypotheses = false;
   std::map<const BasicBlock *, bool> witnessReached;
   for (unsigned k = initialBound; unlimitedKSteps || k <= maxKStep; k += kStep) {
@@ -2192,7 +2301,8 @@ static int run(int argc, char **argv) {
           auto result = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
                                       stepCandidates[j], path, stepHeaders[j], j, ++invocation,
                                       &usedInner, linearOnly,
-                                      additionalHypotheses && stepHeaders.size() > 1);
+                                      additionalHypotheses && stepHeaders.size() > 1,
+                                      !additionalRecurrences && depth == 1 ? &samples[j] : nullptr);
           if (!result) {
             errs() << "vereda: " << toString(result.takeError()) << "\n";
             return finish(ErrorExit);
@@ -2308,6 +2418,50 @@ static int run(int argc, char **argv) {
           hasSafetyStep()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        // The reduced domain shares the ordinary prefix and transition
+        // screens. A range proposed here is never an induction assumption
+        // until its entry and preservation obligations have been added.
+        vereda::util::Stopwatch octagonTime;
+        auto projections = vereda::analysis::octagonCandidates(
+            *fn, {property == Property::UnreachCall, multiProperty});
+        size_t start = extra.size();
+        for (auto &c : projections) {
+          // No additional claim on a settled suffix can strengthen
+          // an earlier inconclusive step that never visits that header.
+          bool relevant = false;
+          for (size_t j = 0; j < stepHeaders.size(); ++j)
+            if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&
+                (!solvedDepth[j] || stepHeaders[j] == c.header ||
+                 llvm::is_contained(stepCandidates[j].headers, c.header)))
+              relevant = true;
+          if (!relevant)
+            continue;
+          auto covers = [&](const auto &known) {
+            // A newly queued equality can fail induction when its low bits
+            // are preserved. Retain the congruence as an independent
+            // obligation. Scaled low-bit equations are still duplicates.
+            if (c.modulus && !known.modulus &&
+                llvm::any_of(known.terms, [](const auto &term) { return term.second[0]; }))
+              return false;
+            return vereda::analysis::coversOctagon(known, c);
+          };
+          auto implies = [&](const auto &known) {
+            return vereda::analysis::coversOctagon(known, c);
+          };
+          if (!llvm::any_of(candidates.list, implies) && !llvm::any_of(extra, covers) &&
+              !vereda::analysis::preferExistingBasis(
+                  c, candidates.list, ArrayRef(extra).take_front(start)))
+            extra.push_back(std::move(c));
+        }
+        if (depth == 1 && samples[blockedStep] && extra.size() > start &&
+            !strengthenStep(*samples[blockedStep], candidates.list, ArrayRef(extra).take_front(start),
+                            ArrayRef(extra).drop_front(start))) {
+          info() << "Step model needs no additional projections (" << extra.size() - start
+                 << " skipped)\n";
+          extra.resize(start);
+        }
+        samples.clear();
+        info() << "Octagon analysis time: " << octagonTime.elapsed() << "\n";
         llvm::erase_if(extra, atRetired);
         // A proposal already false at a concrete base visit cannot be an
         // invariant. Retire it before adding any step hypotheses or checks.

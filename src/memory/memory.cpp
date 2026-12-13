@@ -379,6 +379,38 @@ void Memory::allocateGlobals(const Module &m,
     }
 }
 
+std::optional<APInt> Memory::knownGlobal(
+    const CellMap &known, const GlobalVariable &g,
+    function_ref<const APInt *(Term)> value) const {
+  auto *type = dyn_cast<IntegerType>(g.getValueType());
+  if (!type || type->getBitWidth() > 64 || g.isConstant())
+    return std::nullopt;
+  Term p = globalIfAny(&g);
+  if (!p)
+    return std::nullopt;
+  auto start = key(p);
+  if (!start)
+    return std::nullopt;
+  unsigned w = type->getBitWidth();
+  SmallVector<Term, 8> bytes;
+  for (unsigned i = 0; i < w; i += 8) {
+    const auto *cell = known.find({start->first, start->second + i / 8});
+    if (!cell || !cell->data || !cell->data.isBV() || cell->data.width() != 8)
+      return std::nullopt;
+    bytes.push_back(cell->data);
+  }
+  // Memory accepts little-endian targets only. Discard any high
+  // padding bits just as an integer load would.
+  uint64_t bits = 0;
+  for (unsigned i = 0; i < bytes.size(); ++i) {
+    const APInt *byte = value(bytes[i]);
+    if (!byte || byte->getBitWidth() != 8)
+      return std::nullopt;
+    bits |= byte->getZExtValue() << (8 * i);
+  }
+  return APInt(64, bits).zextOrTrunc(w);
+}
+
 Term Memory::global(const GlobalValue *g) const {
   auto it = globals.find(g);
   if (it == globals.end())

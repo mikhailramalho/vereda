@@ -45,7 +45,7 @@ struct WitnessExpression {
 // a range, a finite set, or one affine/remainder equality.
 struct Candidate {
   const llvm::BasicBlock *header;
-  // A value is a phi of header, an integer global (a scalar cell: what it
+  // A value is a phi of header, a scalar global or static alloca (what it
   // holds at the header), or an integer value the loop does not change: a
   // constant, an argument, or an instruction in a block that strictly
   // dominates header. The step ignores a candidate with any other value.

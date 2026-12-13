@@ -795,6 +795,10 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
 
 } // namespace
 
+SmallVector<ConstantRange, 1> literalDomain(const GlobalVariable &cell) {
+  return constantDomain(cell);
+}
+
 std::vector<Candidate> intervalCandidates(const Function &f, CandidateCallOptions calls) {
   if (f.isDeclaration())
     return {};
