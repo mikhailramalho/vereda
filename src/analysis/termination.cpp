@@ -1027,10 +1027,157 @@ void Prover::boundInclusive(Loop &l, const DominatorTree &dt) {
   }
 }
 
-// Whether l terminates without a ranking: SCEV counts it or it walks an object.
+// Does entering join from pred force an immediate exit? Clang merges
+// short-circuit conditions with a boolean phi, or tests the same comparison
+// again after merging the two arms of a diamond.
+static bool exitsOnEntry(const Loop &l, BasicBlock *join, BasicBlock *pred) {
+  auto *br = dyn_cast<CondBrInst>(join->getTerminator());
+  auto *sw = dyn_cast<SwitchInst>(join->getTerminator());
+  if (!br && !sw)
+    return false;
+  Value *condition = br ? br->getCondition() : sw->getCondition();
+  ConstantInt *known = nullptr;
+  if (auto *phi = dyn_cast<PHINode>(condition); phi && phi->getParent() == join) {
+    known = dyn_cast<ConstantInt>(phi->getIncomingValueForBlock(pred));
+  } else if (BasicBlock *fork = pred->getSinglePredecessor()) {
+    auto *split = dyn_cast<CondBrInst>(fork->getTerminator());
+    auto *cmp = dyn_cast<ICmpInst>(condition);
+    // No re-evaluation of the comparison between the two uses.
+    if (split && cmp && split->getCondition() == cmp && cmp->getParent() != join &&
+        cmp->getParent() != pred && split->getSuccessor(0) != split->getSuccessor(1))
+      known = ConstantInt::getBool(join->getContext(), split->getSuccessor(0) == pred);
+  }
+  if (!known)
+    return false;
+  BasicBlock *next = br ? br->getSuccessor(known->isZero())
+                        : sw->findCaseValue(known)->getCaseSuccessor();
+  return !l.contains(next);
+}
+
+// Follow the cursor backwards from every backedge. Each dynamic value
+// must originate at this iteration's header phi via copies and byte steps
+// in one direction. Every step must touch its source byte. This includes
+// inner scans of unknown length: an inner phi cycle just repeats these
+// obligations. A finite execution reaching a latch has a finite chain of
+// dynamic definitions, even if the static dependency graph is cyclic.
+static bool advancesCursor(const Loop &l, PHINode &cursor, const DominatorTree &dt) {
+  SmallVector<std::pair<Value *, bool>, 8> work;
+  for (unsigned i = 0; i < cursor.getNumIncomingValues(); ++i)
+    if (l.contains(cursor.getIncomingBlock(i)))
+      work.emplace_back(cursor.getIncomingValue(i), false);
+
+  SmallPtrSet<Value *, 8> seen[2];
+  int direction = 0;
+  bool reached = false;
+  while (!work.empty()) {
+    auto [v, advanced] = work.pop_back_val();
+    if (v == &cursor) {
+      if (!advanced)
+        return false;
+      reached = true;
+      continue;
+    }
+    if (!seen[advanced].insert(v).second)
+      continue;
+    auto *inst = dyn_cast<Instruction>(v);
+    if (!inst || !l.contains(inst))
+      return false;
+    if (auto *phi = dyn_cast<PHINode>(inst)) {
+      if (phi->getParent() == l.getHeader())
+        return false;
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+        if (!exitsOnEntry(l, phi->getParent(), phi->getIncomingBlock(i)))
+          work.emplace_back(phi->getIncomingValue(i), advanced);
+      continue;
+    }
+    auto *gep = dyn_cast<GetElementPtrInst>(inst);
+    if (!gep || !gep->getSourceElementType()->isIntegerTy(8) || gep->getNumIndices() != 1)
+      return false;
+    auto *step = dyn_cast<ConstantInt>(gep->getOperand(1));
+    if (!step || (!step->isOne() && !step->isMinusOne()))
+      return false;
+    int sign = step->isMinusOne() ? -1 : 1;
+    if (direction && direction != sign)
+      return false;
+    direction = sign;
+    Value *base = gep->getPointerOperand();
+    if (!isa<Instruction>(base))
+      return false;
+    // A post-increment can precede its load in the same block. Any
+    // execution carrying this value to a latch completes that block.
+    if (!any_of(base->users(), [&](User *u) {
+          auto *access = dyn_cast<Instruction>(u);
+          return access && getLoadStorePointerOperand(access) == base &&
+                 getLoadStoreType(access)->isIntegerTy(8) &&
+                 (access->getParent() == gep->getParent() || dt.dominates(access, gep));
+        }))
+      return false;
+    work.emplace_back(base, true);
+  }
+  return reached;
+}
+
+// A search can leave the index unchanged on a hit and set a flag instead.
+// A guard dominating the unique latch holds on every continuing iteration.
+static bool guardedSearch(const Loop &l, PHINode &index, const DominatorTree &dt) {
+  BasicBlock *latch = l.getLoopLatch();
+  if (!latch)
+    return false;
+  auto *update = dyn_cast<PHINode>(index.getIncomingValueForBlock(latch));
+  if (!update || update->getParent() != latch || latch == l.getHeader())
+    return false;
+  bool bounded = false;
+  SmallPtrSet<BasicBlock *, 4> stops;
+  for (BasicBlock *b : l.blocks()) {
+    auto *br = dyn_cast<CondBrInst>(b->getTerminator());
+    if (!br || !dt.dominates(b, latch))
+      continue;
+    bool positive = l.contains(br->getSuccessor(0));
+    if (positive == l.contains(br->getSuccessor(1)))
+      continue;
+    auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+    if (!cmp)
+      continue;
+    auto pred = positive ? cmp->getPredicate() : cmp->getInversePredicate();
+    // Even a varying upper bound excludes the maximum, preventing wrap.
+    if (cmp->getOperand(0) == &index &&
+        (pred == ICmpInst::ICMP_SLT || pred == ICmpInst::ICMP_ULT))
+      bounded = true;
+    auto *flag = dyn_cast<PHINode>(cmp->getOperand(0));
+    auto *required = dyn_cast<ConstantInt>(cmp->getOperand(1));
+    if (!flag || flag->getParent() != l.getHeader() || !required)
+      continue;
+    auto *next = dyn_cast<PHINode>(flag->getIncomingValueForBlock(latch));
+    if (!next || next->getParent() != latch)
+      continue;
+    for (unsigned i = 0; i < next->getNumIncomingValues(); ++i)
+      if (auto *c = dyn_cast<ConstantInt>(next->getIncomingValue(i));
+          c && !ICmpInst::compare(c->getValue(), required->getValue(), pred))
+        stops.insert(next->getIncomingBlock(i));
+  }
+  if (!bounded)
+    return false;
+  for (unsigned i = 0; i < update->getNumIncomingValues(); ++i) {
+    using namespace PatternMatch;
+    if (!stops.contains(update->getIncomingBlock(i)) &&
+        !match(update->getIncomingValue(i), m_c_Add(m_Specific(&index), m_One())))
+      return false;
+  }
+  return true;
+}
+
 static bool boundedAlone(Loop &l, Loops &loops, const DominatorTree &dt) {
-  return !isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(&l)) ||
-         walksObject(l, loops.scev(), dt);
+  if (!isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(&l)) ||
+      walksObject(l, loops.scev(), dt))
+    return true;
+  for (PHINode &phi : l.getHeader()->phis()) {
+    if (phi.getType()->isPointerTy() && !phi.getType()->getPointerAddressSpace() &&
+        advancesCursor(l, phi, dt))
+      return true;
+    if (phi.getType()->isIntegerTy() && guardedSearch(l, phi, dt))
+      return true;
+  }
+  return false;
 }
 
 void Prover::visit(Function &entry) {

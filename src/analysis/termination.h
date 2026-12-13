@@ -1,8 +1,8 @@
 // Stage analysis: proves that every run of the entry function ends, without
-// walking it (issue #38), when no function it reaches recurses and SCEV
-// bounds the iterations of every loop in each one, a client proves the loop,
-// or the loop walks an object with a fixed step, assuming no out-of-bounds
-// access. Pure recursion may instead descend in a guarded unsigned argument on
+// walking it (issue #38), when no reachable function recurses and each
+// loop has a bound from SCEV, a client proof, a guarded search index or
+// progress through a finite object (assuming no out-of-bounds access).
+// Pure recursion may instead descend in a guarded unsigned argument on
 // every call cycle. The IR comes from ir
 // with the poison flags, attributes and metadata stripped, so SCEV counts as
 // the walker computes, with wrap-around; docs/survey/2026-11-27-termination-scev.md
