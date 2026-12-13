@@ -1,0 +1,28 @@
+- entry_type: invariant_set
+  content:
+    - invariant:
+        type: loop_invariant
+        location: &loop {file_name: kind_witness_false.c, function: main, line: 11, column: 3}
+        format: c_expression
+        value: "((unsigned long)x & 7U) == 0 && i <= 100"
+    - invariant:
+        type: loop_invariant
+        location: *loop
+        format: c_expression
+        value: "x != 0"
+    - invariant:
+        type: location_invariant
+        location: *loop
+        format: c_expression
+        value: "invalid"
+    - invariant:
+        type: loop_invariant
+        location: *loop
+        format: ext_c_expression
+        value: "invalid"
+    # Executing this expression in the verified loop would hide the error.
+    - invariant:
+        type: loop_invariant
+        location: *loop
+        format: c_expression
+        value: "(x = 0, 1)"

@@ -2619,6 +2619,8 @@ private:
 
   // Whether the walk can evaluate c at l's header (analysis/candidates.h).
   static bool evaluable(const analysis::Candidate &c, Loop *l, FunctionInfo &fi) {
+    if (c.witness)
+      return c.header == l->getHeader();
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;
       if (c.header != l->getHeader() || left->getType() != right->getType() ||
@@ -2687,15 +2689,7 @@ private:
   Term holds(const analysis::Candidate &c, Arrival &a) {
     std::swap(enc.facts, a.facts);
     auto restore = make_scope_exit([&] { std::swap(enc.facts, a.facts); });
-    if (c.positiveProduct) {
-      auto [left, right] = *c.positiveProduct;
-      Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
-      return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
-    }
-    SmallVector<std::pair<Term, APInt>, 4> terms;
-    unsigned w = c.allowed[0].getBitWidth();
-    APInt constantSum(w, 0);
-    for (const auto &[v, coefficient] : c.terms) {
+    auto input = [&](const Value *v) {
       Term x;
       if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
         unsigned p = 0;
@@ -2710,6 +2704,36 @@ private:
         x = mem.load(st, mem.global(g), g->getValueType());
       } else
         x = enc.value(v);
+      return x;
+    };
+    if (c.witness) {
+      // Read original operands before binding the private expression. Its
+      // temporaries must never become independent scalar transition inputs.
+      SmallVector<Term, 4> values;
+      for (auto [copy, original] : c.witness->inputs)
+        values.push_back(input(original));
+      auto mark = enc.markBindings();
+      auto *outside = std::exchange(enc.outsideInputs, nullptr);
+      auto undo = make_scope_exit([&] {
+        enc.restoreBindings(mark);
+        enc.outsideInputs = outside;
+      });
+      for (auto [binding, value] : zip(c.witness->inputs, values))
+        enc.bind(binding.first, value);
+      for (Instruction *i : c.witness->instructions)
+        enc.encode(*i);
+      return enc.value(c.witness->result);
+    }
+    if (c.positiveProduct) {
+      auto [left, right] = *c.positiveProduct;
+      Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
+      return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
+    }
+    SmallVector<std::pair<Term, APInt>, 4> terms;
+    unsigned w = c.allowed[0].getBitWidth();
+    APInt constantSum(w, 0);
+    for (const auto &[v, coefficient] : c.terms) {
+      Term x = input(v);
       if (coefficient.getBitWidth() == 1) // a boolean term
         x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
       if (const APInt *k = t.constant(x)) {

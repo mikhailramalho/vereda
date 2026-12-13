@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -28,6 +29,15 @@ inline uint64_t nextCandidateId() {
   static std::atomic<uint64_t> next{1};
   return next.fetch_add(1, std::memory_order_relaxed);
 }
+
+// A pure integer expression in a separate module. Only the leaves refer
+// to the verified program. Evaluate the instructions in dependency order.
+struct WitnessExpression {
+  std::string origin;
+  llvm::Value *result;
+  std::vector<std::pair<llvm::Value *, const llvm::Value *>> inputs;
+  std::vector<llvm::Instruction *> instructions;
+};
 
 // At every visit of header, the sum of coefficient times value over terms,
 // wrapping at their one integer width, optionally reduced by an unsigned
@@ -60,8 +70,11 @@ struct Candidate {
   // checked locally by each step that uses this store.
   const llvm::Value *prefixStore = nullptr;
 
+  std::shared_ptr<const WitnessExpression> witness = nullptr;
+
   bool operator==(const Candidate &other) const {
-    return header == other.header && prefixStore == other.prefixStore && terms == other.terms &&
+    return header == other.header && witness == other.witness &&
+           prefixStore == other.prefixStore && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
            modulus == other.modulus && ifSignedLE == other.ifSignedLE;
   }
@@ -78,6 +91,11 @@ struct Candidate {
     slots.incorporateFunction(*header->getParent());
     std::string out;
     llvm::raw_string_ostream os(out);
+    if (witness) {
+      os << "witness " << witness->origin << " at ";
+      header->printAsOperand(os, false, slots);
+      return out;
+    }
     if (prefixStore) {
       os << "written prefix at ";
       header->printAsOperand(os, false, slots);
@@ -117,6 +135,11 @@ struct Candidate {
     return out;
   }
 };
+
+// The marked module must outlive the candidates.
+// Return a diagnostic if the claim cannot be imported.
+std::string witnessCandidate(llvm::Module &program, llvm::Module &marked,
+                             llvm::StringRef origin, std::vector<Candidate> &out);
 
 // Exact values observed together at a reachable header visit.
 using CandidateValues = std::map<const llvm::Value *, llvm::APInt>;
