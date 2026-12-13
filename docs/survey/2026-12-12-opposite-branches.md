@@ -87,4 +87,4 @@ induction. The four that need the joint search took 0.181–0.232
 seconds including compilation. All eight original square combinations
 reported the violation through `main2` at bound one.
 
-Follow-up issues: Measure the process and memory cost on the benchmark box and investigate blocked queries outside resumable Bitwuzla walks.
+Follow-up issues: #1794 (process and memory cost, blocked queries outside resumable Bitwuzla walks).
