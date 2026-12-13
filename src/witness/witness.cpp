@@ -433,7 +433,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     errs() << "vereda: omitting witness waypoint at " << loc.file << ":" << loc.line
            << ":" << loc.col << " (" << trace.text(step) << "): " << reason << "\n";
   };
-  auto visit = [&](const walker::Step &step) {
+  auto visit = [&](const walker::Step &step, bool replayed = false) {
     if (step.kind == walker::Step::ScalarSummary) {
       const APInt *entered = model.value(step.guard);
       if (!entered || !entered->isZero()) {
@@ -472,7 +472,9 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       if (fresh)
         it->second = keyword(source, stepLoc.line, stepLoc.col);
       if (it->second) {
-        lastBranching = content.size();
+        // A replayed loop exit is part of the iteration sequence, even
+        // when the target follows the loop directly.
+        lastBranching = replayed ? std::string::npos : content.size();
         waypoint(os, "branching", stepLoc.file, it->second->first, it->second->second,
                  stepLoc.function, trace.text(step));
       }
@@ -515,7 +517,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
           step.guard = model.atIteration(step.guard, summary.index, iteration);
           if (step.value)
             step.value = model.atIteration(step.value, summary.index, iteration);
-          if (visit(step))
+          if (visit(step, true))
             break;
         }
     } else if (!entered || !entered->isZero()) {

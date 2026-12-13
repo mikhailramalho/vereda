@@ -3409,6 +3409,125 @@ private:
     }
   }
 
+  // Finite expansion of "no earlier match" over the object, without a
+  // loop unwind or a quantified read through a lazy memory lambda.
+  bool summariseSearch(Frame &frame, Loop *l, const Arrival &entry) {
+    auto search = analysis::matchSearch(l);
+    if (!search)
+      return false;
+    auto [phi, preincrement, gep, load, target, exit] = *search;
+    auto saved = enc.facts;
+    auto context = mem.getContext();
+    llvm::scope_exit restore([&] {
+      enc.facts = std::move(saved);
+      mem.setContext(context);
+    });
+    enc.facts = entry.facts;
+    Term guard = entry.guard;
+    mem.setContext(guard);
+    Term start = enc.assuming(entry.phiValues.front());
+    if (preincrement)
+      start = t.add(start, t.bv(1, start.width()));
+    auto range = t.range(start, [&](const Term &x) { return enc.known(enc.facts, x); });
+    Term base = enc.value(gep->getPointerOperand());
+    const APInt *obj = t.constant(mem.object(base)), *off = t.constant(mem.offset(base));
+    if (!range || !obj || obj->isZero() || obj->uge(mem.objectCount()) || !off)
+      return false;
+    const APInt *size = t.constant(mem.size(mem.object(base)));
+    if (!size || off->ugt(*size))
+      return false;
+    unsigned bits = start.width(), ptr = mem.pointerBits(), bytes = target->getBitWidth() / 8;
+    // Nonnegative, representable in both the phi and the GEP index,
+    // including its scaled signed displacement. No signed increment wraps.
+    uint64_t end = std::min({(*size - *off).getZExtValue() / bytes,
+                             uint64_t(1) << (bits - 1),
+                             (APInt::getSignedMaxValue(ptr).getZExtValue() / bytes) + 1});
+    if (range->hi >= end)
+      return false;
+
+    memory::State st = entry.mem;
+    Term wanted = enc.value(target);
+    // Each subtree returns whether [lo,hi) contains a match at or after
+    // start, and if so its first such index. The left half takes priority
+    // even when both hits depend on symbolic array contents.
+    auto first = [&](auto &&self, uint64_t lo, uint64_t hi) -> std::pair<Term, Term> {
+      if (hi - lo == 1) {
+        Term j = t.bv(lo, bits);
+        Term p = mem.advance(base, t.bv(lo * bytes, ptr));
+        Term hit = t.eq(mem.load(st, p, load->getType()), wanted);
+        if (lo < range->hi)
+          hit = t.land(t.ule(start, j), hit);
+        return {hit, j};
+      }
+      uint64_t mid = lo + (hi - lo) / 2;
+      auto left = self(self, lo, mid);
+      if (t.isTrue(left.first))
+        return left;
+      auto right = self(self, mid, hi);
+      return {t.lor(left.first, right.first), t.ite(left.first, left.second, right.second)};
+    };
+    auto [found, result] = first(first, range->lo, end);
+    // A missing sentinel may run off the object. Leave that path, with
+    // all of its checks and unwinding obligations, to the ordinary walker.
+    if (!t.isTrue(found))
+      return false;
+
+    BasicBlock *header = l->getHeader();
+    frame.arrivals.erase(header);
+    // Replay the header's checks at every possible read, including the
+    // successful one. A violation chooses its own j in the closed interval.
+    // Then bind all header live-outs at the actual exit, including the load.
+    auto replay = [&](Term index, bool checking) {
+      Term at = checking ? t.land(guard, t.land(t.ule(start, index), t.ule(index, result))) : guard;
+      mem.setContext(at);
+      enc.bind(phi, preincrement ? t.sub(index, t.bv(1, bits)) : index);
+      for (Instruction &i : *header) {
+        if (&i == phi || i.isTerminator())
+          continue;
+        if (&i == load) {
+          if (checking) {
+            accessChecks(i, at, enc.value(gep), load->getType(), st);
+            break;
+          }
+          enc.bind(load, wanted);
+        } else if (auto *c = dyn_cast<CallInst>(&i)) {
+          if (checking)
+            call(frame, *c, at, st);
+        } else
+          enc.encode(i);
+      }
+    };
+    auto &br = cast<CondBrInst>(*header->getTerminator());
+    const auto *site = opts.witness ? cachedBranchSite(br) : nullptr;
+    bool replayable = site && site->takenTextId[0] && site->takenTextId[1];
+    if (accessChecked() || replayable) {
+      Term k = t.symbol("loop_index#" + std::to_string(summaryCount), s.mkBVSort(bits));
+      size_t traceBegin = trace.size();
+      // SummaryTrace substitutes zero-based iterations. Adding start is
+      // a bijection on bitvectors, so every checked index is still covered.
+      if (accessChecked())
+        replay(replayable ? t.add(start, k) : k, true);
+      if (replayable) {
+        // Include the matching read even for an immediate match. The
+        // signed index bound above leaves room for the inclusive count.
+        Term last = t.sub(result, start);
+        for (unsigned i = 0; i < 2; ++i) {
+          Term taken = br.getSuccessor(i) == exit ? t.eq(k, last) : t.ult(k, last);
+          trace.add(Step::Branch, t.land(guard, taken), site->locId, *site->takenTextId[i]);
+        }
+        trace.summarise(traceBegin, k, t.add(last, t.bv(1, bits)), guard);
+      }
+    }
+    replay(result, false);
+    if (!replayable)
+      trace.add(Step::ScalarSummary, t.land(guard, t.ult(start, result)),
+                ir::location(l->getStartLoc(), header->getParent()->getName()), "");
+    arrive(frame, header, exit, guard, st);
+    ++summaryCount;
+    summarised.insert(l);
+    return true;
+  }
+
   // Walks the suffix of loop l at one nondet absolute index begin <= k < trips.
   // Keeps the prefix state and every suffix check, then leaves the loop with
   // its header values at trips and its suffix elements written at once
@@ -3431,7 +3550,8 @@ private:
     analysis::Loops &loops = loopsFor(fi, *header->getParent());
     const analysis::Summary *found = loops.summary(l);
     if (!found)
-      return false;
+      return !threads && !begin && in->second.size() == 1 &&
+             summariseSearch(frame, l, in->second.front());
     const analysis::Summary &sum = *found;
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read

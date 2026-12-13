@@ -1,7 +1,8 @@
-// RUN: --k-induction --max-k-step 5
+// RUN: --k-induction --max-k-step 5 --no-summarize-array-loops
 // EXPECT: Loop invariant candidate %i[.0-9]* in \[0,64\)
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Disable summaries to exercise the inductive step even with a known sentinel.
 // A search for the zero that ends A (loop-acceleration/array_4): its exit
 // test says nothing about i, but A's size bounds it, and the bound is
 // inductive because the loop keeps A[63] == 0.

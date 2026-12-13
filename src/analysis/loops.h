@@ -34,6 +34,19 @@ struct Counted {
   bool preconditions; // integer divisors and undefined count-zero arguments
 };
 
+// A read-only unit-stride search. The walker must also establish that a
+// match exists before the index or the address can wrap.
+struct Search {
+  llvm::PHINode *index;
+  bool preincrement; // the GEP uses index + 1, also the next phi value
+  llvm::GetElementPtrInst *address;
+  llvm::LoadInst *load;
+  llvm::ConstantInt *target;
+  llvm::BasicBlock *exit;
+};
+
+std::optional<Search> matchSearch(const llvm::Loop *l);
+
 struct Summary {
   const llvm::SCEV *trips; // iterations of the body: the header's exit count
   llvm::BasicBlock *exit;  // where the header leaves the loop
