@@ -108,12 +108,43 @@ camada::SMTExprRef Terms::solverTerm(const Ref &e) {
   return c->term;
 }
 
+void Terms::addDefinition(Ref c) {
+  if (isTrue(c))
+    return;
+  observeLayout(c);
+  definitions.push_back(solverTerm(c));
+  s.addConstraint(definitions.back());
+  ++epoch;
+}
+
+Terms::ConstraintMark Terms::markConstraints() {
+  // Publish the prefix before pushing. No deferred placement can cross
+  // the scope boundary, even if the suffix first observes its address.
+  publishLayout();
+  s.push();
+  return {constraints.size(), definitions.size(), generation};
+}
+
+void Terms::rollbackConstraints(ConstraintMark mark) {
+  if (constraints.size() != mark.constraints)
+    ++epoch;
+  constraints.resize(mark.constraints);
+  if (generation == mark.generation) {
+    s.pop();
+    for (size_t i = mark.definitions; i < definitions.size(); ++i)
+      s.addConstraint(definitions[i]);
+  } else {
+    // Renewal has already dropped the scope and replayed its assertions.
+    renew();
+  }
+}
+
 void Terms::addLayout(Ref constraint) {
   if (!layoutDelayed)
     return addConstraint(constraint);
   if (!isTrue(constraint)) {
     pendingLayout.push_back(constraint);
-    // Checkpoints cannot roll back a placement or its effect on Memory::end.
+    // Ordinary BMC checkpoints cannot roll back pending placements.
     ++epoch;
   }
 }
@@ -537,10 +568,10 @@ camada::SMTExprRef Terms::floatingPoint(FPOp op,
     for (const auto &a : args)
       if (a->isFPSort()) {
         floatInput = true;
-        addConstraint(fromSolver(s.mkImplies(s.mkFPIsNaN(a), s.mkFPIsNaN(result))));
+        addDefinition(fromSolver(s.mkImplies(s.mkFPIsNaN(a), s.mkFPIsNaN(result))));
       }
     if (!floatInput)
-      addConstraint(fromSolver(s.mkNot(s.mkFPIsNaN(result))));
+      addDefinition(fromSolver(s.mkNot(s.mkFPIsNaN(result))));
   }
   return result;
 }
@@ -593,9 +624,9 @@ camada::SMTExprRef Terms::build(const Node &n) {
         auto product = s.mkBVMul(quotient, d);
         // Neither the product nor the subtraction can wrap under these
         // bounds. The residual is the unique remainder in [0, d).
-        addConstraint(fromSolver(s.mkBVUle(quotient, maximum)));
-        addConstraint(fromSolver(s.mkBVUle(product, dividend)));
-        addConstraint(fromSolver(s.mkBVUlt(s.mkBVSub(dividend, product), d)));
+        addDefinition(fromSolver(s.mkBVUle(quotient, maximum)));
+        addDefinition(fromSolver(s.mkBVUle(product, dividend)));
+        addDefinition(fromSolver(s.mkBVUlt(s.mkBVSub(dividend, product), d)));
       }
     return result;
   }
@@ -2469,7 +2500,7 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       if (lambdas.count(cur.id())) {
         // A havoc definition itself contains a select of cur. Its presence
         // does not mean the preservation equation has been asserted.
-        addConstraint(eq(make({Op::Select, cur, index}), reduce(cur, index)));
+        addDefinition(eq(make({Op::Select, cur, index}), reduce(cur, index)));
       } else if (auto u = under.find(cur.id()); u != under.end()) {
         llvm::SmallVector<Ref, 2> kids = u->second;
         for (const Ref &k : kids)

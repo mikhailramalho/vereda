@@ -186,6 +186,10 @@ if(TARGET libvereda)
     "${CMAKE_CURRENT_SOURCE_DIR}/source_invariants.py"
     $<TARGET_FILE:vereda-source-invariants> "${CMAKE_C_COMPILER}")
   set_tests_properties(vereda/source_invariants PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/guarded_witness COMMAND python3
+    "${CMAKE_CURRENT_SOURCE_DIR}/guarded_witness.py"
+    "${PROJECT_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${CMAKE_C_COMPILER}")
+  set_tests_properties(vereda/guarded_witness PROPERTIES LABELS vereda TIMEOUT 120)
   add_executable(vereda-invariant-candidates invariant_candidates.cpp)
   target_link_libraries(vereda-invariant-candidates PRIVATE libvereda)
   add_test(NAME vereda/invariant_candidates COMMAND vereda-invariant-candidates)

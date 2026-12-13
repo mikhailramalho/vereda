@@ -464,7 +464,8 @@ public:
   }
 
   void finalizeStopped() {
-    if (stopped && !stopped->immediate && t.constraintsEpoch() != stopped->epoch) {
+    if (stopped && !stopped->constraints && !stopped->immediate &&
+        t.constraintsEpoch() != stopped->epoch) {
       enc.discardCheckpoint();
       stopped.reset();
     }
@@ -488,9 +489,15 @@ public:
     for (size_t j = 0; j < saved.checks; ++j)
       checks[j].violated = saved.violated[j];
     trace.truncate(saved.trace);
-    if (!saved.immediate && mem.objectCount() > saved.memMark.objects) {
+    if (saved.constraints) {
+      t.rollbackConstraints(*saved.constraints);
+      unsatGuards.clear();
+    }
+    if (!saved.immediate && (saved.layout || mem.objectCount() > saved.memMark.objects)) {
       trace.truncateObjects(saved.memMark.objects, mem.objectCount());
       mem.rollbackObjects(saved.memMark);
+      if (saved.layout)
+        mem.rollbackLayout(std::move(*saved.layout));
     }
     if (saved.immediate) {
       claims.erase({saved.loop, nullptr});
@@ -570,6 +577,10 @@ private:
     cp.reachError = reachError;
     cp.site = site;
     cp.callers = callStack;
+    if (opts.induction && l == inductionLoop && l) {
+      cp.constraints = t.markConstraints();
+      cp.layout = mem.markLayout();
+    }
     cp.epoch = t.constraintsEpoch();
     cp.memMark = mem.markObjects();
     stopped = std::move(cp);
@@ -766,22 +777,26 @@ private:
     t.addConstraint(t.sle(t.bv(1, w), argc));
     if (f.getArg(1)->use_empty())
       return;
-    // argc + 1 entries, so that its bounds are checked, though only the
-    // first MaxArgs + 1 are modelled (#632). The count is capped where
-    // the object would no longer fit in a quarter of the address space (on
-    // 32-bit targets only), so as not to bound argc by the largest object.
-    uint64_t cap = (uint64_t(1) << (bits - 2)) / bytes - 1;
-    Term count = cap < (uint64_t(1) << (w - 1))
-                     ? t.ite(t.slt(argc, t.bv(cap, w)), enc.resize(argc, bits, false),
-                             t.bv(cap, bits))
-                     : enc.resize(argc, bits, false);
-    Term size = t.mul(t.add(count, t.bv(1, bits)), t.bv(bytes, bits));
+    // argv is an object of argc + 1 entries, so that its bounds are checked,
+    // though only the first MaxArgs + 1 are modelled (#632). Like any other
+    // object it holds at most PTRDIFF_MAX bytes and, as allocate places it,
+    // does not wrap the address space: argc is bounded so that the entries
+    // fit, which keeps argv + argc a valid address (#1689).
+    uint64_t limit = (uint64_t(-1) >> (65 - bits)) / bytes - 1;
+    if (w >= 64 || limit < uint64_t(1) << (w - 1))
+      t.addConstraint(t.sle(argc, t.bv(limit, w)));
+    Term offset = t.mul(enc.resize(argc, bits, false), t.bv(bytes, bits));
+    Term size = t.add(offset, t.bv(bytes, bits));
     // The runtime's storage, live for the whole program: static, so an entry
     // past the modelled ones is an unknown pointer, not bytes nothing wrote.
     Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)),
                              memory::Memory::Kind::Static);
     enc.bind(f.getArg(1), argv);
     Type *ptrTy = f.getArg(1)->getType();
+    // The null after the arguments, even past the modelled entries (#1689).
+    // Stored first, so that the entries stored below at known offsets hide
+    // it from reads at those offsets.
+    mem.store(st, mem.advance(argv, offset), mem.null(), ptrTy);
     // Each argument is a string of its own (C17 5.1.2.2.1p2): an object of
     // MaxArgBytes unknown bytes, the last 0, so that reads through it have
     // an object to be checked against. A fixed size lets a read at a known
@@ -2149,6 +2164,7 @@ private:
     SmallSetVector<uint64_t, 4> sizes;
     SmallVector<CallInst *, 2> entry;
     SmallSetVector<std::pair<const GlobalVariable *, uint64_t>, 4> slots;
+    SmallSetVector<const Value *, 4> scalars;
     StringRef refusal = "unsupported heap traffic or escaping allocation";
   } heap;
 
@@ -2163,11 +2179,15 @@ private:
       return nullptr;
     }
     auto &fi = info(f);
-    if (!llvm::hasSingleElement(fi.li))
+    if (!llvm::hasSingleElement(fi.li)) {
+      heap.refusal = "heap audit needs one entry loop";
       return nullptr;
+    }
     Loop *l = *fi.li.begin();
-    if (!l->getSubLoops().empty())
+    if (!l->getSubLoops().empty()) {
+      heap.refusal = "nested heap loops";
       return nullptr;
+    }
     const DataLayout &dl = f.getParent()->getDataLayout();
     unsigned bits = mem.pointerBits();
     auto allocation = [](const Value *v) -> const CallInst * {
@@ -2216,6 +2236,21 @@ private:
       uint64_t n = dl.getTypeStoreSize(ty), start = off.getZExtValue();
       if (off.isNegative() || n > APInt::getSignedMaxValue(bits).getZExtValue() - start)
         return false;
+      // Scalar storage has no pointer provenance to preserve. Its bytes may
+      // vary at the header, independently of the heap root choices.
+      if (!pointer && (isa<GlobalVariable>(p) || isa<AllocaInst>(p))) {
+        if (auto *global = dyn_cast<GlobalVariable>(p)) {
+          if (global->isConstant() || global->getAddressSpace() ||
+              containsPointer(global->getValueType()))
+            return false;
+        } else {
+          auto *a = cast<AllocaInst>(p);
+          if (!a->isStaticAlloca() || containsPointer(a->getAllocatedType()))
+            return false;
+        }
+        heap.scalars.insert(p);
+        return true;
+      }
       if (auto *global = dyn_cast<GlobalVariable>(p)) {
         if (!pointer || !global->hasInitializer() || !global->getInitializer()->isNullValue() ||
             global->isConstant() || global->getAddressSpace() || start % n ||
@@ -2248,13 +2283,45 @@ private:
       return true;
     };
     for (Instruction &i : instructions(f)) {
+      // These modeled calls never inspect pointer arguments or change memory.
+      // In particular __assert_fail's strings are diagnostic metadata only.
+      if (auto *c = dyn_cast<CallInst>(&i)) {
+        auto *fn = c->getCalledFunction();
+        if (fn && fn->isDeclaration() && !c->hasOperandBundles()) {
+          StringRef n = fn->getName();
+          bool condition = (n == "__VERIFIER_assume" || n == "__VERIFIER_assert" ||
+                            n == "assert") && c->arg_size() == 1 &&
+                           c->getArgOperand(0)->getType()->isIntegerTy();
+          bool end = isAssertFail(n, c->arg_size()) || n == "exit" || n == "_Exit" ||
+                     n == "abort" || n == "__VERIFIER_error";
+          if ((condition || end || n == "__vereda_uninitialised") && c->getType()->isVoidTy())
+            continue;
+        }
+      }
+      if (auto *marker = dyn_cast<LifetimeIntrinsic>(&i)) {
+        auto *a = dyn_cast<AllocaInst>(marker->getArgOperand(0));
+        if (a && a->isStaticAlloca() && !containsPointer(a->getAllocatedType()) &&
+            !l->contains(marker))
+          continue;
+      }
+      // Set a useful first-failure category even for the conservative cases.
+      heap.refusal = "unsupported heap instruction";
+      if (isa<LoadInst>(i))
+        heap.refusal = "unsupported heap load";
+      else if (isa<StoreInst>(i))
+        heap.refusal = "unsupported heap store";
+      else if (isa<AllocaInst>(i))
+        heap.refusal = "non-static or pointer-bearing stack allocation";
       // Constant expressions can hide address observations as well.
       for (Value *op : i.operands())
         if (isa<ConstantExpr>(op) && !isa<GEPOperator>(op)) {
           heap.refusal = "constant address expression in a heap loop";
           return nullptr;
         }
-      if (auto *load = dyn_cast<LoadInst>(&i)) {
+      if (auto *a = dyn_cast<AllocaInst>(&i)) {
+        if (!a->isStaticAlloca() || containsPointer(a->getAllocatedType()))
+          return nullptr;
+      } else if (auto *load = dyn_cast<LoadInst>(&i)) {
         if (!load->isSimple() || !access(i, load->getPointerOperand(), i.getType(), nullptr))
           return nullptr;
       } else if (auto *store = dyn_cast<StoreInst>(&i)) {
@@ -2276,15 +2343,27 @@ private:
             !isa<ConstantPointerNull>(cmp->getOperand(1)))
           return nullptr;
       } else if (auto *c = dyn_cast<CallInst>(&i)) {
-        auto *fn = c->getCalledFunction();
+        auto *fn = ir::calledFunction(*c);
+        heap.refusal = fn && !fn->isDeclaration() ? "call to a defined function" :
+                                                       "unsupported heap call";
         if (!fn || !fn->isDeclaration() || c->hasOperandBundles())
           return nullptr;
         StringRef n = fn->getName();
+        heap.refusal = n; // The module owns this name until the audit is done.
+        // Clang can call an old-style declaration T (...) as T (). The
+        // walker supplies a fresh integer by name for either call type.
+        if (n.starts_with("__VERIFIER_nondet_") && n != "__VERIFIER_nondet_memory" &&
+            c->arg_empty() && fn->arg_empty() && c->getType()->isIntegerTy() &&
+            c->getType() == fn->getReturnType())
+          continue;
+        if (!c->getCalledFunction())
+          return nullptr;
         if (n == "realloc") {
           heap.refusal = "heap reallocation";
           return nullptr;
         }
         if (allocation(c)) {
+          heap.refusal = "non-constant or unsupported allocation size";
           if (!base(c) || c->arg_size() != (n == "malloc" ? 1u : 2u) ||
               !llvm::all_of(c->args(), [bits](Value *v) {
                 return isa<ConstantInt>(v) && v->getType()->isIntegerTy(bits);
@@ -2309,11 +2388,9 @@ private:
           if (!c->getType()->isVoidTy() || c->arg_size() != 1 || !base(c->getArgOperand(0)))
             return nullptr;
         } else {
-          bool scalarInput = n.starts_with("__VERIFIER_nondet_") && c->arg_empty() &&
-                             c->getType()->isIntegerTy() && n != "__VERIFIER_nondet_memory";
           bool intrinsic = fn->isIntrinsic() && (c->doesNotAccessMemory() ||
                                                  fn->getIntrinsicID() == Intrinsic::ubsantrap);
-          if (!(n == "reach_error" || n == "abort" || scalarInput || intrinsic) ||
+          if (!(n == "reach_error" || n == "abort" || intrinsic) ||
               containsPointer(i.getType()) || llvm::any_of(c->args(), [](Value *v) {
                 return containsPointer(v->getType());
               }))
@@ -2326,6 +2403,12 @@ private:
                  llvm::any_of(i.operands(), [](Value *v) { return containsPointer(v->getType()); }))
         return nullptr;
     }
+    // A type-punned global must not be both scalar bytes and a pointer slot.
+    for (auto [global, offset] : heap.slots)
+      if (heap.scalars.contains(global)) {
+        heap.refusal = "overlapping scalar and pointer global storage";
+        return nullptr;
+      }
     for (auto [a, b] : reads)
       for (auto [x, y] : links)
         if (a < y && x < b)
@@ -2337,6 +2420,14 @@ private:
   // can be loaded, so R representatives per size cover all alias partitions
   // throughout the step, independently of the number of earlier iterations.
   SmallVector<Term, 2> heapHeader(BasicBlock *header, memory::State &st) {
+    // These objects exist before the header and cannot carry heap pointers.
+    // Havoc all their bytes, including values written in earlier iterations.
+    for (const Value *v : heap.scalars) {
+      Term p = isa<AllocaInst>(v) ? enc.bound(v) : enc.value(v);
+      if (!p)
+        throw Unsupported("an unavailable heap-loop scalar object");
+      mem.havoc(st, p);
+    }
     size_t roots = heap.slots.size();
     for (PHINode &phi : header->phis())
       roots += phi.getType()->isPointerTy();
@@ -3182,12 +3273,16 @@ private:
     bool recurrent = opts.property == Property::Termination && recurrentRegisters(fi, l);
     Term entryGuard = t.boolean(false);
     uint64_t nextQuery = 0;
+    // A path a cut stops inside the body (an inner loop's or a callee's)
+    // never takes the back edge either. A header no path reaches again then
+    // says nothing about the loop finishing (#1658).
+    uint64_t cutsAtEntry = pathCuts;
     for (unsigned i = start;; ++i) {
       auto it = frame.arrivals.find(header);
       if (it == frame.arrivals.end() || it->second.empty()) {
         // This iteration reached the cut after the last back edge vanished.
         // An unvisited loop (i == 0) supplies no completion evidence.
-        if (i > 0 && unwind && i >= unwind && opts.finishedLoops)
+        if (i > 0 && unwind && i >= unwind && pathCuts == cutsAtEntry && opts.finishedLoops)
           opts.finishedLoops->insert(header);
         return;
       }
@@ -3253,7 +3348,7 @@ private:
           } else if (!checkpointable && !stopped && !t.isFalse(reached)) {
             truncatedInner = true;
           }
-          if (t.isFalse(reached) && opts.finishedLoops)
+          if (t.isFalse(reached) && pathCuts == cutsAtEntry && opts.finishedLoops)
             opts.finishedLoops->insert(header);
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max
@@ -3844,6 +3939,15 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
+    // Integer havoc cannot reproduce a pointer copied through integer storage
+    // or an untouched byte with garbage provenance. For memory properties
+    // validate even direct destinations with the scalar-object audit below.
+    bool memoryStep = opts.induction && (opts.property == Property::ValidMemSafety ||
+                                         opts.property == Property::ValidMemCleanup ||
+                                         opts.property == Property::ValidFree ||
+                                         opts.memoryLeakCheck);
+    if (memoryStep && writes.mayStoreProvenance)
+      throw Unsupported("a memory induction step storing possible pointer provenance");
     if (writes.externalEffects && writes.mayStoreProvenance)
       throw Unsupported("a loop transition storing possible pointer provenance with an external call");
     // The known-object havoc retains initialised-byte flags. Do not admit
@@ -3860,7 +3964,7 @@ private:
                                                 : "an external call";
       throw Unsupported("a loop transition with " + effect.str() + " under --ub-uninit-check");
     }
-    bool extended = writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
+    bool extended = memoryStep || writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
                     writes.externalEffects ||
                     writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
@@ -4409,6 +4513,8 @@ private:
   // assumption that cuts the path. key is the loop or the recursive call.
   void unwound(Unwound kind, unsigned number, const ir::SourceLoc &loc, Term reached,
                const void *key) {
+    if (!t.isFalse(reached))
+      ++pathCuts;
     if (!opts.unwindingAssertions)
       return;
     bool isLoop = kind == Unwound::Loop;
@@ -4441,8 +4547,8 @@ private:
   // Whether no path satisfies guard. A constant needs no solver call; a
   // counting loop whose condition folds would otherwise ask one per
   // iteration. Answers are memoised by guard id: UNSAT stays valid as
-  // constraints are only added, while SAT is dropped whenever a new global
-  // constraint advances Terms::constraintsEpoch().
+  // constraints accumulate until a step rollback clears it. SAT is dropped
+  // whenever Terms::constraintsEpoch() advances.
   bool unreachable(Term guard) {
     if (t.isTrue(guard))
       return false;
@@ -6716,13 +6822,27 @@ private:
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
-    bool defer = !returning && !iterating && !summary;
+    // An assumed iteration needs no leak hypothesis. In particular the
+    // stronger check below must never constrain a back edge. A shared exit
+    // graph also requires disjoint guards, unlike separate induction goals.
+    if (opts.induction && assumingIteration)
+      return;
+    bool defer = !opts.induction && !returning && !iterating && !summary;
     Term lost;
     if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap())
-      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
-    else
+    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
+      if (opts.induction) {
+        // Debug variables and active register roots can depend on iterations
+        // before the arbitrary header. Prove reachability from persistent
+        // roots alone. Removing roots can only enlarge the set of leaks.
+        memory::Memory::LeakGraph graph;
+        if (!mem.trackLeaks(graph, guard, st, {}, {}))
+          throw Unsupported("unavailable induction leak graph");
+        lost = mem.untracked(graph);
+      } else
+        lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
+    } else
       return;
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
@@ -7985,6 +8105,8 @@ private:
     std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
+    std::optional<encode::Terms::ConstraintMark> constraints;
+    std::optional<memory::Memory::LayoutMark> layout;
     memory::Memory::ObjectMark memMark;
     bool immediate = false;
   };
@@ -7992,6 +8114,8 @@ private:
   SmallVector<Caller, 4> callStack;
   std::optional<PendingCall> pendingCall;
   bool truncatedInner = false;
+  // Cuts that stopped a reachable path, for the finished-loop evidence.
+  uint64_t pathCuts = 0;
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;

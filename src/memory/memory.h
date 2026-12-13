@@ -118,8 +118,16 @@ public:
   size_t objectCount() const { return objects.size(); }
   // Whether the walk has allocated a heap object on any path so far.
   bool anyHeap() const { return firstHeap < objects.size(); }
-  // Snapshot of the object table for rolling back suffix-only allocations in
-  // incremental BMC when no layout, bases, or sizes constraints were emitted.
+  // Induction can retract layout and table constraints, including rows
+  // for prefix objects whose addresses were first used in the suffix.
+  struct LayoutMark {
+    encode::Term end, bases, sizes;
+    llvm::DenseSet<uint64_t> baseRows;
+    bool allBaseRows;
+    std::vector<bool> laidOut;
+  };
+  LayoutMark markLayout() const;
+  void rollbackLayout(LayoutMark mark);
   struct ObjectMark {
     size_t objects = 0;
     uint64_t reserved = 1;
@@ -162,8 +170,9 @@ public:
   // Pointer slots of a returned value, including ABI-coerced aggregates.
   std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
                                      const llvm::DIType *debugType = nullptr);
-  // Set where the program compares pointers converted to integers, the
-  // only way it can see two objects share an address.
+  // Set where the program can see two objects share an address: it compares
+  // pointers converted to integers, or carries one beyond integer arithmetic
+  // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
   // Even with every conditional allocation present, the induction step
   // must fit in the reserved layout without reuse or fixed code addresses.

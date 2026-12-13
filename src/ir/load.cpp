@@ -13,6 +13,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/CycleAnalysis.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
 #include <llvm/Analysis/LazyValueInfo.h>
@@ -4631,14 +4632,36 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
   }
 }
 
+// A program sees that a heap block took a freed block's address (#753) only
+// through pointers converted to integers. The module flag
+// vereda.address-compares, which turns on Memory::reuseFreed, is set where
+// the value of a ptrtoint, through integer arithmetic, selects, phis, casts
+// other than inttoptr, freeze and the integer intrinsics InstCombine sees
+// through, either
+//   - leaves them for anything but a comparison, a branch or a check: a
+//     store, call, return, inttoptr or address computation. From there it
+//     may meet a later conversion, in another iteration or function (#1667);
+//   - or is compared (icmp, br, switch) with a value computed from another
+//     conversion, or from a phi, which may hold the same conversion's value
+//     from an earlier iteration.
+// A conversion compared only with constants, such as an alignment test,
+// cannot tell a reused address from a fresh one and leaves the flag off.
+//
 // InstCombine turns a comparison of two pointers converted to integers into
-// one of the pointers, through selects, phis and differences, which the
-// walker compares by object: two objects never share an address then, even
-// where one was freed and the other may take its place (#753). Until
-// InstCombine has run, each pointer converted to an integer that, with
-// another, reaches a comparison goes through __vereda_keep_address, which
-// keepAddressCompares(m, false) then removes. The module flag
-// vereda.address-compares tells the walker there is such a comparison.
+// one of the pointers, through selects, phis, differences and byte swaps,
+// which the walker compares by object: two objects never share an address
+// then. It also folds inttoptr(ptrtoint p) back to p, so a pointer rebuilt
+// from an address taken before a free and compared with another pointer
+// becomes p, compared by object too. Without a call between that may free
+// p's object, the fold is right and keeps p's provenance, which a lookup by
+// address loses for an address past the object's end: SROA's split of a
+// union holding arr + 100 (github_9937_nested.c) rebuilds the pointer so.
+// Until InstCombine has run, each conversion that reaches either kind of
+// comparison goes through __vereda_keep_address, which
+// keepAddressCompares(m, false) then removes. The other uses are left to
+// InstCombine, which cannot see through memory, calls or returns; keeping
+// every conversion made IR-built pointer tables
+// (mem_roundtrip_table_safe.c) look each address up.
 static void keepAddressCompares(Module &m, bool keep) {
   if (!keep) {
     for (Function &f : make_early_inc_range(m))
@@ -4652,47 +4675,118 @@ static void keepAddressCompares(Module &m, bool keep) {
       }
     return;
   }
-  SetVector<PtrToIntInst *> kept;
-  for (Function &f : m) {
-    // The values a converted pointer flows into. Only these can lead from a
-    // comparison back to one, so the walk below stays among them: without
-    // that, each comparison of a long integer computation walked all of it,
-    // which was quadratic in the size of a function with no conversion.
-    SmallPtrSet<Value *, 16> reached;
-    SmallVector<Value *, 8> work;
-    for (Instruction &i : instructions(f))
-      if (isa<PtrToIntInst>(i))
-        work.push_back(&i);
-    if (work.size() < 2)
-      continue;
+  // A check, or UBSan's report of one, reads the value only to decide or
+  // print the property; the program never sees what it read.
+  auto reportsOnly = [](User *u) {
+    auto *c = dyn_cast<CallBase>(u);
+    Function *callee = c ? calledFunction(*c) : nullptr;
+    return callee && (callee->getName().starts_with("__ubsan_handle_") ||
+                      callee->getName().starts_with("__vereda_check_"));
+  };
+  // Integer operations InstCombine can fold an address comparison through.
+  auto transparent = [](User *u) {
+    if (isa<BinaryOperator, PHINode, SelectInst, FreezeInst>(u) ||
+        (isa<CastInst>(u) && !isa<IntToPtrInst>(u)))
+      return true;
+    auto *ii = dyn_cast<IntrinsicInst>(u);
+    switch (ii ? ii->getIntrinsicID() : Intrinsic::not_intrinsic) {
+    case Intrinsic::bswap:
+    case Intrinsic::bitreverse:
+    case Intrinsic::fshl:
+    case Intrinsic::fshr:
+    case Intrinsic::abs:
+    case Intrinsic::smax:
+    case Intrinsic::smin:
+    case Intrinsic::umax:
+    case Intrinsic::umin:
+      return true;
+    default:
+      return false;
+    }
+  };
+  // Whether the pointer an inttoptr makes, through selects, phis and address
+  // computations, is compared with a non-constant pointer, or leaves the
+  // function, where it may be.
+  auto pointerCompared = [&](Instruction *i) {
+    SmallVector<Value *, 8> work{i};
+    SmallPtrSet<Value *, 8> seen;
     while (!work.empty()) {
       Value *v = work.pop_back_val();
-      if (reached.insert(v).second)
-        for (User *u : v->users())
-          if (isa<BinaryOperator, PHINode, CastInst, SelectInst, ICmpInst>(u))
-            work.push_back(u);
-    }
-    for (Instruction &i : instructions(f)) {
-      auto *cmp = dyn_cast<ICmpInst>(&i);
-      if (!cmp || !reached.contains(cmp))
+      if (!seen.insert(v).second)
         continue;
-      work.assign(cmp->op_begin(), cmp->op_end());
+      for (User *u : v->users())
+        if (auto *cmp = dyn_cast<ICmpInst>(u)) {
+          if (!isa<Constant>(cmp->getOperand(0)) && !isa<Constant>(cmp->getOperand(1)))
+            return true;
+        } else if (isa<SelectInst, PHINode, GetElementPtrInst, AddrSpaceCastInst>(u)) {
+          work.push_back(u);
+        } else if (isa<ReturnInst>(u) || (isa<CallBase>(u) && !reportsOnly(u)) ||
+                   (isa<StoreInst>(u) && cast<StoreInst>(u)->getValueOperand() == v)) {
+          return true;
+        }
+    }
+    return false;
+  };
+  // Whether a call that may free memory can run after from and before to.
+  auto mayFreeBetween = [&](Instruction *from, Instruction *to) {
+    for (Instruction &i : instructions(*to->getFunction())) {
+      auto *c = dyn_cast<CallBase>(&i);
+      if (c && !isa<IntrinsicInst>(c) && !reportsOnly(c) && !c->hasFnAttr(Attribute::NoFree) &&
+          isPotentiallyReachable(from, c) && isPotentiallyReachable(c, to))
+        return true;
+    }
+    return false;
+  };
+  SetVector<PtrToIntInst *> kept;
+  bool escapes = false;
+  for (Function &f : m) {
+    // The values a converted pointer flows into, and the comparisons they
+    // reach. The walk back from a comparison stays among these: without
+    // that, each comparison of a long integer computation walked all of it,
+    // which was quadratic in the size of a function.
+    SmallPtrSet<Value *, 16> reached;
+    SetVector<User *> compares, rebuilt;
+    SmallVector<Value *, 8> work;
+    for (Instruction &i : instructions(f))
+      if (auto *pi = dyn_cast<PtrToIntInst>(&i); pi && pi->getType()->isIntegerTy())
+        work.push_back(pi);
+    while (!work.empty()) {
+      Value *v = work.pop_back_val();
+      if (!reached.insert(v).second)
+        continue;
+      for (User *u : v->users())
+        if (transparent(u))
+          work.push_back(u);
+        else if (isa<ICmpInst, CondBrInst, SwitchInst>(u))
+          compares.insert(u);
+        else if (!reportsOnly(u)) {
+          escapes = true;
+          if (isa<IntToPtrInst>(u) && pointerCompared(cast<Instruction>(u))) {
+            compares.insert(u);
+            rebuilt.insert(u);
+          }
+        }
+    }
+    for (User *u : compares) {
+      work.assign(u->op_begin(), u->op_end());
       SmallPtrSet<Value *, 16> seen;
       SetVector<PtrToIntInst *> from;
+      bool phi = false;
       while (!work.empty()) {
         Value *v = work.pop_back_val();
         if (!reached.contains(v) || !seen.insert(v).second)
           continue;
         if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
-          if (pi->getType()->isIntegerTy())
-            from.insert(pi);
-        } else if (auto *sel = dyn_cast<SelectInst>(v)) {
-          work.append({sel->getTrueValue(), sel->getFalseValue()});
-        } else if (isa<BinaryOperator, PHINode, CastInst>(v)) {
+          from.insert(pi);
+        } else {
+          phi |= isa<PHINode>(v);
           append_range(work, cast<Instruction>(v)->operands());
         }
       }
-      if (from.size() > 1)
+      if (from.size() > 1 || phi ||
+          (rebuilt.contains(u) && any_of(from, [&](PtrToIntInst *pi) {
+             return mayFreeBetween(pi, cast<Instruction>(u));
+           })))
         kept.insert(from.begin(), from.end());
     }
   }
@@ -4703,7 +4797,7 @@ static void keepAddressCompares(Module &m, bool keep) {
     auto *c = CallInst::Create(k, {pi}, "", std::next(pi->getIterator()));
     pi->replaceUsesWithIf(c, [c](Use &u) { return u.getUser() != c; });
   }
-  if (!kept.empty())
+  if (escapes || !kept.empty())
     m.addModuleFlag(Module::Max, "vereda.address-compares", 1);
 }
 
