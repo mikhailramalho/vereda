@@ -45,4 +45,4 @@ possible. Comparing these bytes, their initialization when tracked,
 and the existing header registers therefore suffices to replay the
 segment between two reachable visits.
 
-Follow-up issues: Multiple independent allocations, richer pointer aliases and initialization by several partial writes remain outside this proof.
+Follow-up issues: #1766 (several independent allocations, richer pointer aliases and initialisation by several partial writes).
