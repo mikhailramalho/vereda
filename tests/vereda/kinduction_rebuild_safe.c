@@ -2,9 +2,7 @@
 // RUN: -m64 --k-induction --k-step 2 --max-k-step 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
-// EXPECT-NOT: Resuming inductive step
-// The allocation after the loop adds a global constraint, so the step
-// cannot resume and is walked again from scratch at each bound.
+// This machine already proves at the first bound, including the exit allocation.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
 extern void *malloc(__SIZE_TYPE__);

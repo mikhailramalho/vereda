@@ -62,6 +62,30 @@ int main() {
     assert(t.isTrue(t.eq(mem.load(st, untouched, byte), t.bv(42, 8))));
   }
 
+  // A conditional call may leave a stack slot untouched even when
+  // no object address is available for the call to store.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    mem.trackGarbage = true;
+    auto st = mem.initial();
+    auto *pointer = llvm::PointerType::get(ctx, 0);
+    Term slot = mem.allocate(t.bv(bits / 8, bits), 8, t.boolean(true), false);
+    for (bool assembly : {false, true}) {
+      auto header = st;
+      if (assembly)
+        mem.havocLoopCall(header, {slot});
+      else
+        mem.havocCall(header, {slot}, {}, true, true);
+      Term invalid = mem.garbage(mem.load(header, slot, pointer));
+      assert((*solver)->checkSatAssuming({t.solverTerm(invalid)}) == camada::CheckResult::SAT);
+    }
+  }
+
   for (unsigned bits : {32u, 64u})
     for (unsigned count : {0u, 1u, 2u, 3u, 7u, 8u, 17u}) {
       auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
