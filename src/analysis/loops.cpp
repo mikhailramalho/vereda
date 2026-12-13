@@ -203,6 +203,67 @@ bool Loops::countsOnly(const Loop *l) {
   });
 }
 
+std::optional<Search> matchSearch(const Loop *l) {
+  BasicBlock *header = l->getHeader(), *latch = l->getLoopLatch();
+  auto *br = dyn_cast<CondBrInst>(header->getTerminator());
+  if (!br || !latch || !l->getLoopPreheader() || !l->isInnermost())
+    return std::nullopt;
+  auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+  if (!cmp || !cmp->isEquality())
+    return std::nullopt;
+  unsigned exit = cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
+  if (l->contains(br->getSuccessor(exit)) || !l->contains(br->getSuccessor(1 - exit)))
+    return std::nullopt;
+
+  auto *load = dyn_cast<LoadInst>(cmp->getOperand(0));
+  auto *target = dyn_cast<ConstantInt>(cmp->getOperand(1));
+  if (!load || !load->isSimple() || !target || load->getParent() != header ||
+      target->getBitWidth() % 8)
+    return std::nullopt;
+  auto *gep = dyn_cast<GetElementPtrInst>(load->getPointerOperand());
+  if (!gep || gep->getParent() != header || gep->getNumIndices() != 1 ||
+      !l->isLoopInvariant(gep->getPointerOperand()) ||
+      isa<UndefValue>(gep->getPointerOperand()))
+    return std::nullopt;
+  const DataLayout &dl = header->getDataLayout();
+  if (dl.getTypeAllocSize(gep->getSourceElementType()) != target->getBitWidth() / 8)
+    return std::nullopt;
+  Value *idx = gep->getOperand(1);
+  if (isa<SExtInst, ZExtInst>(idx))
+    idx = cast<Instruction>(idx)->getOperand(0);
+  auto *add = dyn_cast<BinaryOperator>(idx);
+  auto *phi = dyn_cast<PHINode>(add ? add->getOperand(0) : idx);
+  if (!phi || phi->getParent() != header || !phi->getType()->isIntegerTy() ||
+      phi->getType()->getIntegerBitWidth() > 64 || phi->getType()->isIntegerTy(1))
+    return std::nullopt;
+  auto *inc = dyn_cast<BinaryOperator>(phi->getIncomingValueForBlock(latch));
+  if (!inc || (add && inc != add) || inc->getOpcode() != Instruction::Add ||
+      inc->getOperand(0) != phi || !isa<ConstantInt>(inc->getOperand(1)) ||
+      !cast<ConstantInt>(inc->getOperand(1))->isOne())
+    return std::nullopt;
+
+  // Only the index changes. Keep the header arithmetic that computes
+  // checkIndexWraps' extent check, which the walker replays at a free index.
+  for (BasicBlock *bb : l->blocks())
+    for (Instruction &i : *bb) {
+      if (&i == phi || &i == gep || &i == load || &i == inc || &i == br ||
+          isa<UncondBrInst>(i))
+        continue;
+      if (bb != header)
+        return std::nullopt;
+      if (auto *c = dyn_cast<CallInst>(&i)) {
+        Function *f = c->getCalledFunction();
+        if (f && f->isDeclaration() && f->getName() == "__vereda_check_memory_extent" &&
+            c->comesBefore(load))
+          continue;
+      }
+      if (!isa<ICmpInst, SExtInst, ZExtInst>(i) && i.getOpcode() != Instruction::Add &&
+          i.getOpcode() != Instruction::And)
+        return std::nullopt;
+    }
+  return Search{phi, add != nullptr, gep, load, target, br->getSuccessor(exit)};
+}
+
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
