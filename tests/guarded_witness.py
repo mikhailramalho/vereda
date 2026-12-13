@@ -32,6 +32,15 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
         expressions = [value for _, value in entries]
         guarded = [x for x in expressions if x.startswith("!(")]
         assert guarded, witness.read_text()
+        later = " && ".join(f"({value})" for line, value in entries
+                            if line == max(loc for loc, _ in entries))
+        # Havoc can leave j in range and k too small, or select the other
+        # modular solution of the doubled equality. Reject both states.
+        probe = """
+static int admitted(int n, int j, int k) {
+  return """ + later + """;
+}
+"""
         # The predicate is inserted before the condition, including the initial
         # zero-trip visit and the final visit after the last body execution.
         lines = fixture.read_text().splitlines()
@@ -42,11 +51,14 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
             lines[line - 1] = ("for (;;) {\n" + checks +
                                f"\nif (!({condition[1]})) break;")
         source = "\n".join(lines).replace("int main(void)", "int checked_main(void)")
-        source = "#include <assert.h>\n" + source + """
+        source = "#include <assert.h>\n" + source + probe + """
 static int input;
 int __VERIFIER_nondet_int(void) { return input; }
 void reach_error(void) { __builtin_trap(); }
 int main(void) {
+  assert(admitted(4, 1, 1));
+  assert(!admitted(4, 1, 0));
+  assert(!admitted(4, 1, -2147483647));
   int inputs[] = {-2147483647 - 1, -100, -2, -1, 0, 1, 2, 20, 99, 100, 101};
   for (unsigned k = 0; k < sizeof(inputs) / sizeof(inputs[0]); ++k) {
     input = inputs[k];

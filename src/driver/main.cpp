@@ -620,6 +620,13 @@ static void refuteOnTransition(BMCState &state, std::vector<vereda::analysis::Ca
   });
 }
 
+// Termination needs progress, not just preservation of safety checks.
+static bool hasSafetyStep() {
+  return property == Property::All || property == Property::UnreachCall ||
+         property == Property::NoOverflow || property == Property::ValidFree ||
+         property == Property::ValidMemSafety || property == Property::ValidMemCleanup;
+}
+
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
@@ -635,10 +642,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     *abstracted = false;
   if (unavailable)
     return false;
-  // Overflow checks are hypotheses in assumed iterations, just like assertions.
-  // The walker keeps unwinding and recursion obligations in every iteration.
-  if (property != Property::All && property != Property::UnreachCall &&
-      property != Property::NoOverflow)
+  if (!hasSafetyStep())
     return false;
   ModuleSlotTracker candidateSlots(fn.getParent(), false);
   std::vector<const BasicBlock *> abstractInner;
@@ -699,6 +703,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.showIterations = false;
       opts.summarise = false;
       opts.pointerCheck = ubPointerCheck;
+      opts.memoryLeakCheck = memoryLeakCheck;
+      opts.noReachableMemoryLeak = noReachableMemoryLeak;
       opts.vlaSizeCheck = vlaSizeCheck;
       opts.unlimitedScanfCheck = unlimitedScanfCheck;
       opts.assertions = !noAssertions;
@@ -1616,7 +1622,7 @@ static int run(int argc, char **argv) {
     return ErrorExit;
   }
   // Expansion removes frames. Leak roots and return checks depend on those
-  // frames, and only these safety properties have an inductive step at all.
+  // frames. Keep the original calls for the memory properties.
   if (kInduction && !memoryLeakCheck &&
       (property == Property::All || property == Property::UnreachCall ||
        (property == Property::NoOverflow && hasOverflowChecks(**module))))
@@ -1966,8 +1972,7 @@ static int run(int argc, char **argv) {
     }
     if (kInductionParallel && !workers.step() && !dumpSMTOnly && maxInductiveStep &&
         incomplete.empty() && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep) &&
-        (property == Property::All || property == Property::NoOverflow ||
-         property == Property::UnreachCall)) {
+        hasSafetyStep()) {
       outs().flush();
       errs().flush();
       std::fflush(nullptr);
@@ -2172,8 +2177,7 @@ static int run(int argc, char **argv) {
       }
       if (!stepsHold && kInduction && depth != 0 && !stepUnavailable && !additionalRecurrences &&
           llvm::any_of(retired, [](bool done) { return !done; }) &&
-          (property == Property::All || property == Property::UnreachCall ||
-           property == Property::NoOverflow)) {
+          hasSafetyStep()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
         llvm::erase_if(extra, atRetired);
@@ -2275,32 +2279,37 @@ static int run(int argc, char **argv) {
         // visit in the reachable base walk. Later sequential steps can reach
         // a header that the bounded base case has not yet reached.
         auto &state = *retained;
+        std::vector<const vereda::analysis::Candidate *> checked;
+        auto emit = [&](const auto &candidate) {
+          if (auto source = vereda::analysis::sourceInvariant(candidate))
+            invariants.push_back({source->first, source->second});
+        };
         for (auto &cs : stepCandidates) {
           for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n) {
             const auto &e = cs.evidence[n];
             if (!e.entryChecked || !e.stepChecked)
               continue;
-            auto source = vereda::analysis::sourceInvariant(cs.list[n]);
-            if (!source)
-              continue;
-            if (witnessReached.contains(cs.list[n].header)) {
-              if (witnessReached[cs.list[n].header])
-                invariants.push_back({source->first, source->second});
-              continue;
+            const auto &candidate = cs.list[n];
+            if (!witnessReached.contains(candidate.header)) {
+              auto arrival = state.reachedHeaders.find(candidate.header);
+              if (arrival == state.reachedHeaders.end())
+                continue;
+              auto guard = state.terms.solverTerm(arrival->second);
+              state.solver->push();
+              state.terms.constrainDivisions();
+              auto reached = vereda::encode::checked(*state.solver,
+                  state.solver->checkSatAssuming({guard}));
+              state.solver->pop();
+              witnessReached[candidate.header] = reached == camada::CheckResult::SAT;
             }
-            auto arrival = state.reachedHeaders.find(cs.list[n].header);
-            if (arrival == state.reachedHeaders.end())
-              continue;
-            auto guard = state.terms.solverTerm(arrival->second);
-            state.solver->push();
-            state.terms.constrainDivisions();
-            auto reached = vereda::encode::checked(*state.solver,
-                state.solver->checkSatAssuming({guard}));
-            state.solver->pop();
-            if (reached == camada::CheckResult::SAT)
-              invariants.push_back({source->first, source->second});
+            if (witnessReached[candidate.header]) {
+              checked.push_back(&candidate);
+              emit(candidate);
+            }
           }
         }
+        for (const auto &derived : vereda::analysis::carriedInvariants(checked))
+          emit(derived);
       }
       return finish(successful(invariants));
     }
