@@ -1,7 +1,7 @@
 # Back-edge hypotheses for nested loops (#1077)
 
 The original incremental step handled one loop in the entry function.
-This checkout already selects separate outer headers across functions and
+Main already selects separate outer headers across functions and
 checks the first visits after preceding loops. It also unrolls nested loops,
 including loops inside calls. A reachable inner cut triggers a transition
 from a havocked header, optionally strengthened with checked candidates.
@@ -48,9 +48,7 @@ Only a reachable base counterexample can give FAILED.
 The two new tests run at both widths. The safe machine proves at k = 3.
 Changing the successor of 5 from 0 to 2 makes the fifth inner visit fail
 on both binaries. A deterministic input tape also exercises these paths
-under Clang 21 ASan and UBSan. The 64-bit executables ran directly and
-the sandbox rejected direct i386 execution with SIGSYS. Both 32-bit
-executables gave the expected results under qemu-i386.
+under Clang ASan and UBSan at both widths.
 
 The existing inner transition precision test now proves at k = 1 on both
 widths. An immediate exit has j = n = 0. Otherwise the preceding visit
@@ -79,4 +77,4 @@ call graph, allocation and memory audits. A shared callee loop left
 intact at multiple outer call sites still needs separate activation
 contexts before this step can select it.
 
-Follow-up issues: distinguish repeated outer callee activations that survive call expansion and retain inner induction obligations across bound changes.
+Follow-up issues: #1789 (repeated outer callee activations, inner obligations across bound changes).
