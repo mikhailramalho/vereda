@@ -63,7 +63,6 @@ disjoint-index and imported array summary tests kept their verdicts.
 At both widths the new disjoint twins went from unwinding failures to
 SUCCESSFUL and a user assertion failure respectively. The overlap twins
 kept their correct verdicts. Clang ASan+UBSan agreed on all four tests
-at both widths, with the 32-bit binaries run under user-mode emulation
-because the sandbox rejected direct execution.
+at both widths.
 
-Follow-up issues: cubic accumulator recurrences remain separate (#1076).
+Follow-up issues: #1791; cubic accumulator recurrences remain separate (#1076).
