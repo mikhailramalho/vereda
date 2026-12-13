@@ -328,9 +328,9 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
              function_ref<bool(encode::Term, ArrayRef<encode::Term>, std::vector<APInt> &)>
                  unsatisfiable, RankingAnalysis *analysis) {
   Function &entry = *target.getHeader()->getParent();
-  // In particular, exclude main(argc, argv): the ordinary walker models
-  // argc >= 1, whereas C also permits argc == 0. This new proof must not
-  // turn that environment convention into a termination invariant.
+  // Reject pointer arguments to main. With argv the walker assumes
+  // argc >= 1, but C permits zero. An integer-only main, including
+  // main(int argc), gets arbitrary inputs without that assumption.
   Value *byteBase = nullptr;
   for (Argument &arg : entry.args()) {
     if (arg.getType()->isIntegerTy())

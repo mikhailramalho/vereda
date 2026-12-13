@@ -246,6 +246,105 @@ object walk, six private-cell promotions, eight loop-cell promotions,
 ranks. Raw synthesis recovered all these cases except the four object
 walks, two private cells and the recursion proofs.
 
+### Coverage by earlier proof route
+
+These lists identify every earlier proof involving the six helpers.
+A covered task has a raw synthesis proof of the entire program.
+Adding ordinary SCEV counts changes none of these classifications.
+A task can appear under multiple routes. To measure the effect of
+removing one route, we also ran the separate trials below.
+
+Corpus names omit the `termination-` directory prefix and `.yml` suffix.
+Local test names omit `termination_` and `.c`.
+
+#### `boundInclusive`
+
+Covered (13)
+
+- **crafted**  `Arrays01-EquivalentConstantIndices-1`,
+  `SyntaxSupportPointer01-1`, `SyntaxSupportPointer01-2`
+- **crafted-lit**  `AliasDarteFeautrierGonnord-SAS2010-speedpldi4`,
+  `AliasDarteFeautrierGonnord-SAS2010-while2`
+- **memory-alloca**  `array01-alloca-1`, `b.14-alloca`, `b.16-alloca`,
+  `b.18-alloca`, `count_down-alloca-2`
+- **restricted-15**  `PastaB16`, `b.09_assume`, `b.16`
+
+Uncovered (2)
+
+- **crafted-lit**  `BrockschmidtCookFuhs-CAV2013-Fig1`
+- **memory-alloca**  `BrockschmidtCookFuhs-2013CAV-Fig1-alloca-2`
+
+Raw synthesis also covers `guard_le_far_true`, `guard_le_true`,
+`guard_le_unsigned_true` and both runs of `loop_cell_array_safe`.
+
+#### `walksObject`
+
+Uncovered (27)
+
+- **crafted-lit**  `cstrcmp`, `cstrcspn`, `cstrlen`, `cstrpbrk`, `cstrspn`,
+  `strchr-2`
+- **memory-alloca**  `cstrcat-alloca-1`, `cstrchr-alloca-1`,
+  `cstrcmp-alloca-1`, `cstrcpy-alloca-2`, `cstrcspn-alloca-2`,
+  `cstrlen-alloca-1`, `cstrpbrk-alloca-1`, `cstrspn-alloca-2`,
+  `openbsd_cstpcpy-alloca-2`, `openbsd_cstrcat-alloca-1`,
+  `openbsd_cstrcmp-alloca-2`, `openbsd_cstrcpy-alloca-1`,
+  `openbsd_cstrcspn-alloca-1`, `openbsd_cstrlcpy-alloca-2`,
+  `openbsd_cstrlen-alloca-2`, `openbsd_cstrncat-alloca-1`,
+  `openbsd_cstrpbrk-alloca-1`, `openbsd_cstrspn-alloca-1`,
+  `rec_strlen-alloca-2`, `strreplace-alloca-1`, `subseq-alloca-1`
+
+Both runs of `object_walk` and the 32-bit run of `unsigned_object_safe`
+remain uncovered.
+
+#### `walksNarrowObject`
+
+No corpus proof used this route. The 64-bit run of `unsigned_object_safe`
+remains uncovered.
+
+#### `promoteProofCells`
+
+Covered (22)
+
+- **memory-alloca**  `Avery-2006FLOPS-Tabel1_true-alloca`,
+  `Urban-2013WST-Fig2-alloca-2`, `a.01-alloca`, `a.04-alloca`, `a.05-alloca`,
+  `a.06-alloca`, `a.07-alloca`, `a.08-alloca`, `b.01-alloca`, `b.05-alloca`,
+  `b.06-alloca`, `b.07-alloca`, `b.14-alloca`, `b.16-alloca`, `b.18-alloca`,
+  `c.02-alloca`, `c.07-alloca`, `easySum-alloca`, `java_Break-alloca`,
+  `java_Continue1-alloca`, `java_Nested-alloca`, `java_Sequence-alloca`
+
+Uncovered (4)
+
+- **memory-alloca**  `BrockschmidtCookFuhs-2013CAV-Fig1-alloca-2`,
+  `c.01-no-inv-alloca`, `c.08-alloca`, `genady-alloca`
+
+Raw synthesis covers `loop_cell_liveout_safe` and `private_cell_safe` on both
+data models. It misses `private_cell_assume_safe` on both.
+
+#### `promoteLoopCells`
+
+Covered (9)
+
+- **crafted**  `Arrays01-EquivalentConstantIndices-1`,
+  `SyntaxSupportPointer01-1`, `SyntaxSupportPointer01-2`
+- **memory-alloca**  `array01-alloca-1`, `count_down-alloca-2`
+- **memory-state**  `memory_harder_array_via_ptr`,
+  `memory_harder_global_struct`, `memory_harder_heap_int`,
+  `memory_harder_ptr_to_ptr`
+
+Raw synthesis covers `loop_cell_array_safe`, `loop_cell_liveout_safe`,
+`loop_cell_packed_safe` and `loop_cell_safe` on both data models.
+
+#### `removeDescendingRecursion`
+
+Uncovered (3)
+
+- **numeric**  `EvenOdd01-2`, `Fibonacci01-2`, `rec_counter1`
+
+All 27 local runs remain uncovered. These are `recursive_ascent_safe` (CASE 0
+through 4), `recursive_combined_safe` (FORM 0 through 4) and
+`recursive_descent_safe` (FORM 0 through 2) on both data models, plus
+`recursive_hidden_loop_safe`.
+
 ## Costs of retiring the rewrites
 
 The eight loop-cell controls are four pointer-argument programs on

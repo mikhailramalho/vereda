@@ -1080,8 +1080,9 @@ void Prover::boundInclusive(Loop &l, const DominatorTree &dt, ScalarEvolution &s
       d = d->getIDom();
     if (!d)
       continue;
-    // Leave a countable comparison intact. Rewriting it may hide
-    // the relation between an enclosing guard and the inner exits.
+    // This bound covers the whole loop, even if a different exit gave
+    // SCEV the bound. Stop rewriting all remaining exits once it exists.
+    // Changing them can hide their relation to an enclosing guard.
     if (!isa<SCEVCouldNotCompute>(se.getSymbolicMaxBackedgeTakenCount(&l)))
       return;
     se.forgetValue(cmp);
