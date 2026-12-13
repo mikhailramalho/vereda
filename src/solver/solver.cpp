@@ -219,6 +219,18 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       return false;
     };
 
+    // Keep the initial conjunctions of input literals in walk order. Their
+    // queries need no arithmetic circuits from the other branch. Only a
+    // solver proof under the current constraints can retire such a group.
+    if (!all && incrementalBMC && !unwinding && groups.size() > 1) {
+      auto end = llvm::find_if(groups, [&](const Group &g) {
+        return !t.inputCube(checks[g.indices.front()].violated);
+      });
+      if (checkIndividuallyPhase(ArrayRef<Group>(groups).take_front(end - groups.begin())))
+        return v;
+      groups.erase(groups.begin(), end);
+    }
+
     // If all open safety claims split across opposite branches, ask for
     // either branch's failure. Otherwise keep single-property walk order:
     // combining unrelated checks into one OR forces Bitwuzla to bit-blast

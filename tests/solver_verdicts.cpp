@@ -38,7 +38,10 @@ struct Counting : camada::BitwuzlaSolver {
   static inline unsigned calls = 0;
   unsigned renewals = 0;
   bool unknown = false;
+  camada::SMTExprRef firstAssumption;
   camada::CheckResult checkSatAssumingImpl(const std::vector<camada::SMTExprRef> &a) override {
+    if (!firstAssumption && a.size() == 1)
+      firstAssumption = a.front();
     ++calls;
     return unknown ? camada::CheckResult::UNKNOWN
                    : camada::BitwuzlaSolver::checkSatAssumingImpl(a);
@@ -130,6 +133,33 @@ int main() {
     Verdict v = decide(q, all);
     assert(v.kind == Verdict::Unknown);
     assert(v.status[0] == Status::NotChecked && v.status[1] == Status::NotChecked);
+  }
+
+  // Inspect the query itself so this regression is independent of how
+  // long the solver takes to bit-blast the other arm (#1415).
+  for (bool constrained : {false, true}) {
+    Counting s;
+    Counting::calls = 0;
+    encode::Terms t(s);
+    auto x = t.symbol("x", s.mkBVSort(32)), y = t.symbol("y", s.mkBVSort(32));
+    auto left = t.lnot(t.eq(x, t.bv(0, 32)));
+    auto five = t.eq(y, t.bv(5, 32));
+    auto first = t.land(left, five);
+    if (constrained)
+      t.addConstraint(t.lnot(five));
+    checks::Checks checks;
+    checks.push_back({checks::Property::Assertion, {}, "", "", 1, first});
+    checks.push_back({checks::Property::Assertion, {}, "", "", 2,
+                      t.land(left, t.eq(t.mul(y, y), t.bv(3, 32)))});
+    checks.push_back({checks::Property::Assertion, {}, "", "", 3,
+                      t.land(t.lnot(left), t.eq(y, t.bv(7, 32)))});
+    auto v = solver::decide(t, checks, false, true, [](const auto &, solver::Model &) {});
+    assert(s.firstAssumption && *s.firstAssumption == *t.solverTerm(first));
+    assert(v.kind == Verdict::Violated);
+    assert(v.check == &checks[constrained ? 2 : 0]);
+    assert(v.status[0] == (constrained ? Status::Holds : Status::Fails));
+    assert(v.status[1] == Status::NotChecked);
+    assert(Counting::calls == (constrained ? 2 : 1));
   }
 
   // Under --incremental-bmc, an unwinding check that folds to true fails

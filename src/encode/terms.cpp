@@ -278,6 +278,34 @@ bool Terms::alternatives(const Ref &cond, bool holds, Ref &a, Ref &b) {
   return true;
 }
 
+bool Terms::symbolEquality(const Node &n) const {
+  auto symbol = [](Ref v) {
+    return v && !v.entry() && v.isBV() && v.ref()->getKind() == camada::SMTExprKind::Symbol;
+  };
+  return n.op == Op::Eq && ((constant(n.a) && symbol(n.b)) || (constant(n.b) && symbol(n.a)));
+}
+
+bool Terms::inputCube(Ref e) const {
+  llvm::SmallVector<Ref, 16> work{e};
+  llvm::DenseSet<const void *> seen;
+  while (!work.empty()) {
+    Ref x = work.pop_back_val();
+    if (!seen.insert(x.id()).second)
+      continue;
+    const Node *n = node(x);
+    if (n && n->op == Op::And) {
+      work.push_back(n->a);
+      work.push_back(n->b);
+      continue;
+    }
+    if (n && n->op == Op::Not)
+      n = node(n->a);
+    if (!n || !symbolEquality(*n))
+      return false;
+  }
+  return true;
+}
+
 bool Terms::oppositeBranches(llvm::ArrayRef<Ref> guards) const {
   // Guards grow as land(parent, condition). A join retains a leading
   // literal only when both incoming guards imply it. Share the traversal
@@ -357,12 +385,7 @@ bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
     if (seen.size() > cap)
       return false;
     if (const Node *n = node(x)) {
-      auto symbol = [](const Ref &v) {
-        return v && !v.entry() && v.isBV() &&
-               v.ref()->getKind() == camada::SMTExprKind::Symbol;
-      };
-      if (budget == Budget::ComparisonLeaves && n->op == Op::Eq &&
-          ((constant(n->a) && symbol(n->b)) || (constant(n->b) && symbol(n->a))))
+      if (budget == Budget::ComparisonLeaves && symbolEquality(*n))
         continue;
       for (const Ref &op : {n->a, n->b, n->c})
         if (op)

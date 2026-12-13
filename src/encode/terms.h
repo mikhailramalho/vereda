@@ -394,6 +394,8 @@ public:
   // Two sufficient clauses whose disjunction is cond == holds. Only small
   // Boolean connectives are split; forced single-arm choices stay opaque.
   bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
+  // A conjunction of bit-vector symbols compared to constants by = or !=.
+  bool inputCube(Ref e) const;
   // Whether every guard starts with the same literal or its negation,
   // with both polarities present, including through path joins.
   bool oppositeBranches(llvm::ArrayRef<Ref> guards) const;
@@ -493,6 +495,7 @@ private:
   void memoInsert(uint32_t idx, uint32_t h);
 
   const Node *node(const Ref &e) const;
+  bool symbolEquality(const Node &n) const;
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
   // in the same order (extract's lift applies only to an ite with constant
