@@ -78,6 +78,7 @@ struct RecurrentAddress {
   // A constant access covers just its bytes. A variable access covers
   // the whole allocation, even if the inferred range is a singleton.
   uint64_t start, size;
+  bool variable;
 };
 
 // Each admitted pointer has a single root. Follow only GEPs all the way
@@ -133,7 +134,8 @@ recurrentGlobal(const llvm::Value *v, const llvm::DataLayout &dl,
   if (upper > size || bytes > size - upper ||
       g->getAlign().valueOrOne().value() < align || upper % align)
     return std::nullopt;
-  return variable ? RecurrentAddress{g, 0, size} : RecurrentAddress{g, upper, bytes};
+  return variable ? RecurrentAddress{g, 0, size, true}
+                  : RecurrentAddress{g, upper, bytes, false};
 }
 
 inline std::optional<RecurrentAddress>

@@ -127,6 +127,17 @@ struct Return {
   encode::Encoder::Facts facts;
 };
 
+struct RecurrentWrite {
+  Term guard, address;
+  uint64_t size;
+};
+
+struct RecurrentSnapshot {
+  memory::State state;
+  // Writes after the preceding visit and before this one.
+  SmallVector<RecurrentWrite, 2> writes;
+};
+
 // Persistent history makes checkpoint copies constant-size. Diagnostic
 // comparisons use the actual earlier expressions, so unequal affine offsets
 // fold away without introducing a symbolic choice of saved iteration.
@@ -135,6 +146,7 @@ struct RecurrentCandidate {
   SmallVector<Term, 2> phis;
   SmallVector<Term, 8> memory;
   std::shared_ptr<const RecurrentCandidate> previous;
+  std::unique_ptr<RecurrentSnapshot> snapshot;
 };
 
 struct RecurrentState {
@@ -143,7 +155,10 @@ struct RecurrentState {
   Term saved;
   SmallVector<Term, 2> phis;
   SmallVector<Term, 8> memory;
-  // The global bytes the loop stores to.
+  // Constant stores have a fixed footprint. For variable stores keep
+  // the symbolic destination of each executed store in this activation.
+  DenseMap<const StoreInst *, ir::RecurrentAddress> variable;
+  SmallVector<RecurrentWrite, 2> writes;
   SmallVector<Term, 8> addresses;
 };
 
@@ -2030,6 +2045,58 @@ private:
     return audited[&f] = true;
   }
 
+  void recurrentWrite(Frame &frame, const StoreInst &st, Term guard, Term pointer) {
+    auto record = [&](Frame &active) {
+      for (auto &[loop, state] : active.recurrent) {
+        auto found = state.variable.find(&st);
+        if (found == state.variable.end())
+          continue;
+        // A summarised callee's representative store stands for a range,
+        // so retain its whole audited root, never just the sampled index.
+        if (summary) {
+          const auto &access = found->second;
+          state.writes.push_back({t.boolean(true), mem.global(access.root), access.size});
+        } else {
+          const auto &dl = st.getModule()->getDataLayout();
+          uint64_t size = dl.getTypeStoreSize(st.getValueOperand()->getType());
+          state.writes.push_back({guard, pointer, size});
+        }
+      }
+    };
+    record(frame);
+    for (Caller &caller : callStack)
+      record(caller.frame);
+  }
+
+  // Extensional equality on the complete objects. On each path, a byte
+  // outside the intervening stores has the same value and initialisation
+  // by construction. Checking the two endpoints at every guarded symbolic
+  // store address therefore covers the entire allocation, including aliases
+  // and overwritten bytes, without enumerating untouched offsets.
+  Term recurrentEqual(Term match, const RecurrentSnapshot &current,
+                      const RecurrentCandidate &old,
+                      const RecurrentCandidate *previous, Type *byte) {
+    memory::State a = current.state, b = old.snapshot->state;
+    auto *interval = &current;
+    for (;;) {
+      for (const auto &write : interval->writes) {
+        for (uint64_t i = 0; i < write.size; ++i) {
+          Term p = i ? mem.advance(write.address, t.bv(i, mem.pointerBits())) : write.address;
+          Term same = t.eq(mem.load(a, p, byte), mem.load(b, p, byte));
+          if (opts.uninitCheck)
+            same = t.land(same, t.eq(mem.initBytes(a, p, 1)[0], mem.initBytes(b, p, 1)[0]));
+          match = t.land(match, t.lor(t.lnot(write.guard), same));
+          if (t.isFalse(match))
+            return match;
+        }
+      }
+      if (previous == &old)
+        return match;
+      interval = previous->snapshot.get();
+      previous = previous->previous.get();
+    }
+  }
+
   void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals) {
     Term reached = anyGuard(arrivals);
     RecurrentState &state = frame.recurrent[l];
@@ -2069,13 +2136,21 @@ private:
             continue;
           auto address = ir::recurrentStore(*st, dl);
           assert(address && "store must have passed the recurrent audit");
-          auto [root, start, size] = *address;
+          if (address->variable) {
+            state.variable.try_emplace(st, *address);
+            continue;
+          }
+          auto *root = address->root;
+          uint64_t start = address->start, size = address->size;
           Term pointer = mem.global(root);
           for (uint64_t i = start; i < start + size; ++i)
             if (seen.insert({root, i}).second)
               state.addresses.push_back(mem.advance(pointer, t.bv(i, mem.pointerBits())));
         }
     }
+    auto context = mem.getContext();
+    mem.setContext(reached);
+    llvm::scope_exit restoreContext([&] { mem.setContext(context); });
     memory::State snapshot = merged(arrivals, reached);
     SmallVector<Term, 8> bytes;
     Type *byte = Type::getInt8Ty(l->getHeader()->getContext());
@@ -2084,21 +2159,43 @@ private:
       if (opts.uninitCheck)
         bytes.push_back(mem.initBytes(snapshot, address, 1)[0]);
     }
-    if (!stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
-      for (auto old = state.candidates; old; old = old->previous) {
+    static const char recurrentClaim = 0;
+    bool checked = !stack.front()->hasFnAttribute("vereda.recurrent.registers");
+    if (checked || !state.variable.empty()) {
+      std::unique_ptr<RecurrentSnapshot> current;
+      if (!state.variable.empty()) {
+        current = std::make_unique<RecurrentSnapshot>();
+        current->state = std::move(snapshot);
+        current->writes.swap(state.writes);
+      }
+      Term cycle = t.boolean(false);
+      for (auto *old = state.candidates.get(); old; old = old->previous.get()) {
         Term repeats = t.boolean(true);
         for (unsigned i = 0; i < phis.size() && !t.isFalse(repeats); ++i)
           repeats = t.land(repeats, t.eq(phis[i], old->phis[i]));
         for (unsigned i = 0; i < bytes.size() && !t.isFalse(repeats); ++i)
           repeats = t.land(repeats, t.eq(bytes[i], old->memory[i]));
+        if (t.isFalse(repeats))
+          continue;
+        repeats = t.land(repeats, t.land(reached, old->reached));
+        if (current && !t.isFalse(repeats))
+          repeats = recurrentEqual(repeats, *current, *old, state.candidates.get(), byte);
         if (!t.isFalse(repeats)) {
-          repeats = t.land(repeats, t.land(reached, old->reached));
-          if (!t.isFalse(repeats))
+          if (checked)
             opts.checkedLassoCandidates->push_back(repeats);
+          else
+            cycle = t.lor(cycle, repeats);
+          // Both queries disjoin all earlier visits. A concrete match
+          // settles this visit, even when the checked walk folds ahead.
+          if (t.isTrue(repeats))
+            break;
         }
       }
+      if (!checked)
+        claim(checks::Property::NonTermination, loopLocation(l),
+              "repeated loop-header state", "", 0, cycle, {l, &recurrentClaim});
       state.candidates = std::make_shared<RecurrentCandidate>(
-          RecurrentCandidate{reached, phis, bytes, state.candidates});
+          RecurrentCandidate{reached, phis, bytes, state.candidates, std::move(current)});
       return;
     }
     if (state.memory.empty())
@@ -2112,7 +2209,6 @@ private:
     // The saved state belongs to a strictly earlier visit. Independent
     // nondet calls are existential choices: repeat the finite sequence of
     // choices on this cycle forever. No fairness restriction is assumed.
-    static const char recurrentClaim = 0;
     claim(checks::Property::NonTermination, loopLocation(l),
           "repeated loop-header state", "", 0, repeats, {l, &recurrentClaim});
     Term save = t.land(t.land(reached, t.lnot(state.saved)),
@@ -7152,6 +7248,8 @@ private:
       writes(*w, guard, p);
       accessChecks(inst, guard, p, v->getType(), st);
       Term bits = enc.toBits(enc.value(v), v->getType());
+      if (recurrentAudit.value_or(false))
+        recurrentWrite(frame, *w, guard, p);
       mem.store(st, p, bits, v->getType());
       if (auto it = shadows.find(v); it != shadows.end())
         mem.setInitBytes(st, p, it->second);
