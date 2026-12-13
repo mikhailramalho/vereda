@@ -43,7 +43,6 @@ class Search {
   struct Letter { ConstantInt *value, *representative; };
   std::vector<Letter> alphabet;
   ConstantInt *representative = nullptr;
-  std::optional<bool> signedOrder;
   bool relational;
   std::set<Function *> active;
   ConstantInt *choice = nullptr;
@@ -231,7 +230,7 @@ class Search {
             throw NotConcrete{};
           globals[g] = concrete(s->getValueOperand(), values);
         } else if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
-          if ((signedOrder || failureSearch) && cmp->hasPoisonGeneratingFlags())
+          if ((relational || failureSearch) && cmp->hasPoisonGeneratingFlags())
             throw NotConcrete{};
           auto *a = get(cmp->getOperand(0), values);
           auto *b = get(cmp->getOperand(1), values);
@@ -241,10 +240,10 @@ class Search {
             // partitioning the input domain, so it cannot refine this class.
             Value *literal = cmp->getOperand(!a ? 1 : 0);
             if ((!a && !b) || !isa<ConstantInt>(literal) ||
-                (!signedOrder && cmp->getPredicate() != ICmpInst::ICMP_EQ &&
+                (!relational && cmp->getPredicate() != ICmpInst::ICMP_EQ &&
                  cmp->getPredicate() != ICmpInst::ICMP_NE))
               throw NotConcrete{};
-            if (signedOrder) {
+            if (relational) {
               if (literal->getType() != representative->getType())
                 throw NotConcrete{};
               answer = ICmpInst::compare((a ? a : representative)->getValue(),
@@ -315,7 +314,7 @@ class Search {
           if (!callee)
             throw NotConcrete{};
           auto name = callee->getName();
-          if (signedOrder || failureSearch) {
+          if (relational || failureSearch) {
             bool nondet = call == input;
             bool unary = name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
                          name == "exit" || name == "_Exit";
@@ -393,7 +392,7 @@ public:
   Search(Function &fn, BasicBlock *h, bool relational, bool failureSearch = false)
       : entry(fn), header(h), relational(relational), failureSearch(failureSearch) {}
   std::optional<size_t> prove(Loop &loop) {
-    if (failureSearch) {
+    if (failureSearch || relational) {
       auto &m = *entry.getParent();
       if (!m.getModuleInlineAsm().empty() ||
           llvm::any_of(m.global_values(), ir::runsAtLoad))
@@ -420,71 +419,59 @@ public:
     if (!input)
       return std::nullopt;
     std::set<ConstantInt *> literals;
+    bool hasSigned = false, hasUnsigned = false;
     for (auto &fn : *entry.getParent())
       for (auto &bb : fn)
         for (auto &i : bb) {
-          if (auto *cmp = dyn_cast<ICmpInst>(&i))
+          if (auto *cmp = dyn_cast<ICmpInst>(&i);
+              cmp && cmp->getOperand(0)->getType() == input->getType()) {
+            hasSigned |= cmp->isSigned();
+            hasUnsigned |= cmp->isUnsigned();
             for (auto &op : cmp->operands())
-              if (auto *c = dyn_cast<ConstantInt>(op);
-                  c && c->getType() == input->getType())
+              if (auto *c = dyn_cast<ConstantInt>(op))
                 literals.insert(c);
+          }
           if (auto *s = dyn_cast<SwitchInst>(&i))
             for (auto c : s->cases())
               if (c.getCaseValue()->getType() == input->getType())
                 literals.insert(c.getCaseValue());
         }
-    if (relational)
-      for (auto &fn : *entry.getParent())
-        for (auto &bb : fn)
-          for (auto &i : bb)
-            if (auto *cmp = dyn_cast<ICmpInst>(&i);
-                cmp && cmp->getOperand(0)->getType() == input->getType() &&
-                !cmp->isEquality()) {
-              bool sign = cmp->isSigned();
-              if (signedOrder && *signedOrder != sign)
-                return std::nullopt;
-              signedOrder = sign;
-            }
-    if (relational && !signedOrder)
-      return std::nullopt;
-    if (!signedOrder) {
-      unsigned width = input->getType()->getIntegerBitWidth();
-      otherNonempty = width >= std::numeric_limits<size_t>::digits ||
-                      literals.size() < (size_t(1) << width);
+    unsigned width = input->getType()->getIntegerBitWidth();
+    otherNonempty = width >= std::numeric_limits<size_t>::digits ||
+                    literals.size() < (size_t(1) << width);
+    if (!relational) {
       for (auto *c : literals)
         alphabet.push_back({c, c});
       // The complement may be empty (e.g. a boolean input). Exploring it
       // anyway is conservative: inability to eliminate it only declines proof.
       alphabet.push_back({nullptr, nullptr});
     } else {
-      auto &m = *entry.getParent();
-      if (!m.getModuleInlineAsm().empty() ||
-          llvm::any_of(m.global_values(), ir::runsAtLoad))
+      if (!hasSigned && !hasUnsigned)
         return std::nullopt;
       std::vector<ConstantInt *> sorted(literals.begin(), literals.end());
-      std::sort(sorted.begin(), sorted.end(), [&](ConstantInt *a, ConstantInt *b) {
-        return *signedOrder ? a->getValue().slt(b->getValue())
-                            : a->getValue().ult(b->getValue());
+      std::sort(sorted.begin(), sorted.end(), [](ConstantInt *a, ConstantInt *b) {
+        return a->getValue().ult(b->getValue());
       });
-      unsigned width = input->getType()->getIntegerBitWidth();
-      APInt low = *signedOrder ? APInt::getSignedMinValue(width) : APInt::getMinValue(width);
-      APInt high = *signedOrder ? APInt::getSignedMaxValue(width) : APInt::getMaxValue(width);
-      auto less = [&](const APInt &a, const APInt &b) {
-        return *signedOrder ? a.slt(b) : a.ult(b);
+      // Signed order is unsigned order rotated at the sign bit. Split any
+      // gap crossing that boundary so both orders are monotone within it.
+      // The cut itself is not a literal and cannot authorize a backedge.
+      APInt signBit = APInt::getSignedMinValue(width);
+      auto gap = [&](const APInt &low, const APInt &high) {
+        alphabet.push_back({nullptr, ConstantInt::get(input->getContext(), low)});
+        if (hasSigned && low.ult(signBit) && signBit.ule(high))
+          alphabet.push_back({nullptr, ConstantInt::get(input->getContext(), signBit)});
       };
-      bool remaining = true;
+      APInt low = APInt::getMinValue(width);
       for (auto *c : sorted) {
-        if (less(low, c->getValue()))
-          alphabet.push_back({nullptr, ConstantInt::get(c->getContext(), low)});
+        if (low.ult(c->getValue()))
+          gap(low, c->getValue() - 1);
         alphabet.push_back({c, c});
-        if (c->getValue() == high) {
-          remaining = false;
+        if (c->isMinusOne())
           break;
-        }
         low = c->getValue() + 1;
       }
-      if (remaining)
-        alphabet.push_back({nullptr, ConstantInt::get(input->getContext(), low)});
+      if (sorted.empty() || !sorted.back()->isMinusOne())
+        gap(low, APInt::getMaxValue(width));
     }
     for (auto &g : entry.getParent()->globals()) {
       if (auto *c = dyn_cast_or_null<ConstantInt>(
@@ -565,11 +552,14 @@ std::optional<size_t> explicitStates(Function &entry,
     }
   }
   if (failureBound) {
-    try {
-      Search(entry, loop->getHeader(), false, true).prove(*loop);
-    } catch (const FailureBound &failure) {
-      *failureBound = failure.bound;
-    } catch (const NotConcrete &) {
+    for (bool relational : {false, true}) {
+      try {
+        Search(entry, loop->getHeader(), relational, true).prove(*loop);
+      } catch (const FailureBound &failure) {
+        *failureBound = failure.bound;
+        break;
+      } catch (const NotConcrete &) {
+      }
     }
   }
   return std::nullopt;

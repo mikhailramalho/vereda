@@ -67,7 +67,31 @@ int main() {
   // Computed comparison values cannot refine an abstract interval.
   require(!proves(" %state = xor i8 1, 2\n %cmp = icmp ult i8 %x, %state\n"
                   " br i1 %cmp, label %exit, label %loop", 8));
-  // Mixed order declines the new proof even when each comparison is safe.
+  // Check mixed predicates against enumeration, including a literal on the
+  // left. In unsigned order the signed test can change inside a literal gap.
+  for (unsigned width = 1; width <= 5; ++width) {
+    unsigned size = 1u << width;
+    std::string t = "i" + std::to_string(width);
+    for (unsigned a = 0; a < size; ++a)
+      for (unsigned b = 0; b < size; ++b) {
+        std::string body = " %lower = icmp ult " + t + " " + std::to_string(a) +
+            ", %x\n br i1 %lower, label %upper, label %exit\nupper:\n"
+            " %higher = icmp slt " + t + " %x, " + std::to_string(b) +
+            "\n br i1 %higher, label %bad, label %exit";
+        auto signedValue = [size](int x) {
+          return x < int(size / 2) ? x : x - int(size);
+        };
+        bool any = false;
+        for (unsigned x = 0; x < size; ++x)
+          any |= a < x && signedValue(x) < signedValue(b);
+        require(proves(body, width) == !any);
+        ++cases;
+      }
+  }
+  // Even a one-element gap or the sign boundary must not count as a literal
+  // when the path continues to the next header.
+  require(!proves(" %a = icmp sge i8 %x, -127\n %b = icmp ult i8 %x, 1\n"
+                  " br i1 %a, label %exit, label %loop", 8));
   require(!proves(" %a = icmp slt i8 %x, 1\n %b = icmp ult i8 %x, 1\n"
                   " br i1 %a, label %exit, label %next\nnext:\n"
                   " br i1 %b, label %exit, label %loop", 8));
