@@ -80,6 +80,14 @@ endpoint memberships and representations across casts and arithmetic.
 
 ## Validation and corpus
 
+Timings and the full suite below compare 6d671130d with 54ced62c4.
+After merging 522ab395e, the induction, solver and invariant subset
+passed 1154 checks with two known skips. The original inner 0, 5
+cycle now proves at bound one by its checked remainder modulo five.
+A 0, 5, 1 cycle keeps the bound-three back-edge test from #1704.
+Both passed native Clang 21 address and undefined behavior checks
+on ILP32 and LP64. The integration run did not repeat timings.
+
 The Vereda suite passed 5718 checks with six expected skips. Of 5494
 comparisons, conditional_counter_highbit gained a proof on both ABIs.
 No answer was lost and no peak RSS increase exceeded 10%. Nine timing
