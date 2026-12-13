@@ -1,7 +1,6 @@
 # Finite read-only search transitions (#1259)
 
-The checkout lacks the quantified prefix from #1140. Its implementation and
-survey survive on the local kind/1140 branch. This change uses a finite
+Main lacks the quantified prefix from #1140 (PR #1755 proposes one). This change uses a finite
 construction that works with the current term builder. It needs neither a
 quantifier nor a trip count from ScalarEvolution.
 
@@ -53,7 +52,6 @@ with identical failed property lines. Two termination runs stayed UNKNOWN.
 The CTest halves needed continuation batches. All 5,394 cases were covered,
 with eight marked skips and both native sanitizer harnesses passing on
 separate reruns. ASan and UBSan on the new tests agreed with both choices
-of source. The 64-bit binaries ran directly. The sandbox rejected the
-32-bit syscall ABI, so the 32-bit binaries ran under QEMU.
+of source.
 
-Follow-up issues: Support symbolic prefixes without materialised bytes and compound branches that reconverge inside the loop.
+Follow-up issues: #1761 (symbolic prefixes and reconverging branches), #1762 (formula size on long searches over large known arrays).
