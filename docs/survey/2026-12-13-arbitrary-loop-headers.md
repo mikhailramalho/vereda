@@ -122,10 +122,11 @@ counterexamples in the multiple-property witness test.
 
 ## Regression tests
 
-The Vereda suite passed 5,742 configurations with five skips. Of
-5,494 comparable configurations, 44 moved from unknown to proved.
-No answer was lost. Repeating the 30 flagged cases in both orders
-kept CPU increases below 1% for every test over two seconds.
+The Vereda suite passed 5,758 configurations with five skips. Of
+5,510 comparable configurations, 44 moved from unknown to proved.
+No answer was lost. We repeated the 227 flagged configurations in
+both orders. The pointwise square test still took about 4.5% longer
+on a further repeat (6.63 to 6.93 CPU seconds).
 
 Some shorter tests still cost more. The table averages two runs per
 version, including compilation in CPU time. Memory is the peak reported
@@ -133,10 +134,10 @@ by the verifier, in MiB.
 
 | Test | CPU seconds, main to branch | MiB, main to branch |
 | --- | ---: | ---: |
-| External links | 0.285 to 0.345 | 45 to 52.5 |
+| External links | 0.285 to 0.335 | 44 to 52 |
 | Private links | 0.26 to 0.28 | 39 to 44 |
-| Symbolic links | 0.345 to 0.45 | 45 to 49.5 |
-| Symbolic links, false, second configuration | 0.445 to 0.63 | 51 to 51 |
+| Symbolic links | 0.34 to 0.45 | 45 to 49.5 |
+| Symbolic links, false, second configuration | 0.445 to 0.62 | 51 to 51 |
 
 The old step refused external links. The new step tries to prove
 the claim at bounds one and two before the base case refutes it at
@@ -146,10 +147,58 @@ The link cases remain performance concerns.
 
 ## Comparison with main
 
-The comparison uses main at `54ced62c4` and sv-benchmarks at
+The comparison uses main at `d3dec7bc6` and sv-benchmarks at
 `eb5dbd4c2`. Each task uses its YAML data model, incremental BMC,
 k-induction and the unreach-call property, with 120 seconds and 8 GiB
 per run. The 100 driver cases use seed 1591 and the census reuses the
 120 named inputs from the earlier survey. The loop and array groups
 include every matching unreach-call task. There are 706 rows for 697
 distinct tasks.
+
+The branch includes #1797. Both sides allow allocations to fail.
+The benchmark baseline uses the 522ab395e verifier with the d3dec7bc6
+frontend. Only the frontend and tests changed between those revisions.
+The allocation-sensitive examples from #1797 gave the expected verdict
+on both builds, including the LDV and HACL examples.
+
+### Interim results
+
+Among the first 106 paired tasks, 36 had the same definite answer.
+The branch gained ten proofs and one correct counterexample. It lost
+no answers and gave no wrong verdicts. The number of tasks reporting
+an unavailable inductive step fell from 62 to 22. The run prioritized
+previously changed cases, so these rates cannot be extrapolated.
+On the 36 common answers, CPU time rose from 48.20 to 69.99 seconds.
+The walk contributed 1.46 and 1.92 seconds respectively and solving
+31.98 and 53.12 seconds. These exclude unfinished runs.
+
+### Repeated costs
+
+These are independent repeats in both orders, two runs per build.
+The time column gives CPU seconds and the memory column gives peak
+resident MiB. All six tasks returned TRUE on every repeat.
+
+| Task | Time, main to branch | Memory, main to branch |
+| --- | ---: | ---: |
+| AWS hash table cleanup | 2.29 to 16.29 | 91 to 284 |
+| AWS cursor left trim | 1.09 to 1.32 | 72 to 100 |
+| Floodmax 4, bounded 8 | 13.58 to 13.72 | 67 to 83 |
+| Problem18 label43 | 16.37 to 18.99 | 429 to 458 |
+| AWS sliced cursor lookup | 6.65 to 6.67 | 156 to 157 |
+| Email spec4 product28 | 0.45 to 0.49 | 52 to 52 |
+
+Main refuses the hash table step. The branch makes several expensive
+attempts before complete unwinding proves the property. An opaque
+callback can change the size and contents. Keeping the incoming prefix
+would require a proof that those writes cannot reach it and that the
+range cannot wrap. The cursor needs a relation between the stored
+pointer offset and remaining length. Neither loop has a proven small
+trip count. Skipping such loops would restore the old admission problem.
+
+The first three rows exceed a 10% memory allowance. The ECA increase
+is mostly in solving. Keeping one proven pointer origin recovered
+the sliced cursor cost. Accounting for printf destinations recovered
+most of the email cost. Neither change assumes an unknown store is
+harmless.
+
+Follow-up issues: #1782, #1783, #1784.
