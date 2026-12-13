@@ -58,4 +58,4 @@ Against main, 60 tasks gave 74 verdict pairs. Seven UNKNOWN results
 became FALSE_TERMINATION across the two new looping cases. All 67 other
 verdicts were unchanged.
 
-Follow-up issues: Prove initialisation across branch joins and support index bounds beyond constant masks.
+Follow-up issues: #1757 (initialisation across branch joins), #1758 (index bounds beyond constant masks, dropped masks and sext indices).
