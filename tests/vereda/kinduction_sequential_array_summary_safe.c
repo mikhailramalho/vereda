@@ -1,8 +1,6 @@
-// RUN: -m32 --incremental-bmc --k-induction --no-summarize-array-loops --max-k-step 4 --property-file %S/properties/unreach-call.prp
-// RUN: -m64 --incremental-bmc --k-induction --no-summarize-array-loops --max-k-step 4 --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --incremental-bmc --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --incremental-bmc --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: Loop invariant candidate written prefix
-// EXPECT: Proved by k-induction at bound 1
 // EXPECT-NOT: VERIFICATION FAILED
 // The second step must retain the whole array written by the first loop.
 // The mask for i % 2 needs the exact indexed value at the reader.

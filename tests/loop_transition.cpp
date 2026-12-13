@@ -1003,7 +1003,10 @@ entry:
 // Arguments cannot name a current-frame local, even if it escapes. Other
 // symbolic roots require a private local; a known global stays disjoint.
 void pointerPhiSymbolicLifetime() {
-  for (bool captured : {false, true})
+  // Volatile address operands stay private. A volatile store of the
+  // address as data must still block the non-argument symbolic roots.
+  for (const char *escape : {"", "  store ptr %tmp, ptr @seed\n",
+                             "  store volatile ptr %tmp, ptr @seed\n"})
     for (const char *root : {"%root", "@g", "%loaded", "%integer", "%selected"}) {
       Run r(std::string(R"(
 @g = global [4 x i8] zeroinitializer
@@ -1017,7 +1020,7 @@ define i32 @read(ptr captures(none) %p) memory(argmem: read) {
 define i64 @walk(ptr %root) noinline {
 entry:
   %tmp = alloca i32
-)") + (captured ? "  store ptr %tmp, ptr @seed\n" : "") + R"(
+)") + escape + R"(
   %loaded = load volatile ptr, ptr @seed
   %bits = call i32 @__VERIFIER_nondet_int()
   %wide = zext i32 %bits to i64
@@ -1032,6 +1035,7 @@ loop:
   br i1 %go, label %body, label %exit
 body:
   call void @llvm.lifetime.start.p0(ptr %tmp)
+  %observed = load volatile i32, ptr %tmp
   %v = call i32 @read(ptr %tmp)
   call void @llvm.lifetime.end.p0(ptr %tmp)
   %next = getelementptr i8, ptr %p, i64 1
@@ -1047,7 +1051,7 @@ entry:
   ret i32 %low
 }
 )", "loop", 0, false, "walk");
-      if (captured && llvm::StringRef(root) != "%root" && llvm::StringRef(root) != "@g")
+      if (*escape && llvm::StringRef(root) != "%root" && llvm::StringRef(root) != "@g")
         assert(r.error.find("lifetime effects") != std::string::npos && r.out.empty());
       else
         assert(r.error.empty() && r.out.size() == 1);

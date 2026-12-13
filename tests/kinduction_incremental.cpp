@@ -564,6 +564,28 @@ exit:
                               {llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 4))}};
     auto violated = walker::candidateViolationAt(probe, visits.front(), terms);
     assert(violated && *violated == visits.front().guard);
+    // A wrapping interval covers every literal on the shared choice DAG.
+    // An uncovered or symbolic arm must still have its precise guard.
+    auto merged = visits.front();
+    auto input = merged.values.at(y);
+    auto bit = [&](unsigned n) {
+      return terms.eq(terms.extract(input, n, n), terms.bv(1, 1));
+    };
+    auto shared = terms.ite(bit(0), terms.bv(-2, 32), terms.bv(0, 32));
+    auto left = terms.ite(bit(1), terms.bv(1, 32), shared);
+    probe.allowed = {llvm::ConstantRange(llvm::APInt(32, -2, true), llvm::APInt(32, 2))};
+    for (auto arm : {terms.bv(-1, 32), terms.bv(2, 32), input}) {
+      merged.values[g] = terms.ite(bit(2), left, terms.ite(bit(3), shared, arm));
+      auto bad = walker::candidateViolationAt(probe, merged, terms);
+      assert(bad);
+      if (arm == terms.bv(-1, 32))
+        assert(terms.isFalse(*bad));
+      auto path = terms.land(terms.lnot(bit(2)), terms.lnot(bit(3)));
+      auto outside = terms.uge(terms.add(arm, terms.bv(2, 32)), terms.bv(4, 32));
+      auto expected = terms.land(merged.guard, terms.land(path, outside));
+      assert(solver->checkSatAssuming({terms.solverTerm(terms.lnot(terms.eq(*bad, expected)))}) ==
+             camada::CheckResult::UNSAT);
+    }
     probe.modulus = llvm::APInt(32, 2);
     probe.allowed = {llvm::ConstantRange(llvm::APInt(32, 1))};
     violated = walker::candidateViolationAt(probe, visits.front(), terms);
