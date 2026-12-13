@@ -4433,7 +4433,8 @@ private:
     }
     bool extended = memoryStep || writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
                     writes.externalEffects ||
-                    writes.usesMappedRoots || !writes.pointerRoots.empty();
+                    writes.usesMappedRoots || !writes.pointerRoots.empty() ||
+                    !writes.pointerSlots.empty();
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)

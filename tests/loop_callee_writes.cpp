@@ -357,6 +357,31 @@ int main() {
   exit:
     ret void
   })", "call void @cycle(i1 false)", "foreign callee pointer");
+  // Both the table and the index can differ across calls. A partial
+  // answer for just the bounded call must never reach the walker.
+  const auto indexed = Step + R"(
+  @left = global [2 x ptr] zeroinitializer
+  @right = global [3 x ptr] zeroinitializer
+  define void @indexed(ptr %p, i32 %idx) {
+    %addr = getelementptr ptr, ptr %p, i32 %idx
+    %dest = load ptr, ptr %addr
+    call void @step(ptr %dest)
+    ret void
+  })";
+  std::string firstCall = "%a = and i32 %i, 1\ncall void @indexed(ptr @left, i32 %a)\n";
+  inspect(indexed, firstCall + "%b = urem i32 %i, 3\ncall void @indexed(ptr @right, i32 %b)",
+          [](auto &w, auto &, auto &m) {
+    assert(w.pointerSlots.size() == 5);
+    for (unsigned i = 0; i < 5; ++i) {
+      const auto &slot = w.pointerSlots[i];
+      assert(slot.object == m.getGlobalVariable(i < 2 ? "left" : "right"));
+      assert(slot.offset == (i < 2 ? i : i - 2) * 8);
+    }
+  });
+  rejects(indexed, firstCall + "call void @indexed(ptr @right, i32 %i)",
+          "foreign callee pointer");
+  rejects(indexed, firstCall + "call void @indexed(ptr null, i32 %a)",
+          "foreign callee pointer");
   inspect(Step + R"(
   @slot = global { i32, ptr } zeroinitializer
   @other = global { i32, ptr } zeroinitializer

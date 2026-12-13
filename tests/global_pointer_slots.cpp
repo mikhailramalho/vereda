@@ -1,0 +1,101 @@
+// Global slot offsets, caller storage and conservative fallbacks.
+#undef NDEBUG
+#include "analysis/global_pointer_slots.h"
+#include <cassert>
+#include <llvm/ADT/STLExtras.h>
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/ValueSymbolTable.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/SourceMgr.h>
+
+using namespace llvm;
+using vereda::analysis::globalPointerSlots;
+
+static void check(unsigned bits) {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    @large = global [128 x ptr] zeroinitializer
+    @table = global [2 x ptr] zeroinitializer
+    @packed = global <{i8, ptr}> zeroinitializer, align 1
+
+    define ptr @read(ptr %src) {
+      %value = load ptr, ptr %src
+      ret ptr %value
+    }
+    define ptr @copy(ptr byval([2 x ptr]) %src) {
+      %value = load ptr, ptr %src
+      ret ptr %value
+    }
+    define ptr @test(i32 %i, i1 %cond, ptr %unknown) {
+    entry:
+      %direct = call ptr @read(ptr @table)
+      %copied = call ptr @copy(ptr byval([2 x ptr]) @table)
+      %byte = getelementptr i8, ptr @packed, i32 1
+      %unaligned = load ptr, ptr %byte, align 1
+      %masked = and i32 %i, 1
+      %idx = zext i32 %masked to i64
+      %addr = getelementptr ptr, ptr @table, i64 %idx
+      %item = load ptr, ptr %addr
+      %pick = select i1 %cond, ptr %byte, ptr @table
+      %both = load ptr, ptr %pick, align 1
+      %mixed = select i1 %cond, ptr %addr, ptr %unknown
+      %maybe = load ptr, ptr %mixed
+      %unbounded = getelementptr inbounds ptr, ptr @table, i32 %i
+      %bad = load ptr, ptr %unbounded
+      %largeIndex = and i32 %i, 127
+      %big = getelementptr ptr, ptr @large, i32 %largeIndex
+      %many = load ptr, ptr %big
+      %wide = and i32 %i, 3
+      %outside = getelementptr ptr, ptr @table, i32 %wide
+      %past = load ptr, ptr %outside
+      %negative = getelementptr ptr, ptr @table, i1 %cond
+      %before = load ptr, ptr %negative
+      %nested = load ptr, ptr %item
+      br label %loop
+    loop:
+      %cycle = phi ptr [ @table, %entry ], [ %next, %loop ]
+      %next = select i1 %cond, ptr %cycle, ptr null
+      %dependent = load ptr, ptr %cycle
+      br i1 %cond, label %loop, label %end
+    end:
+      ret ptr %cycle
+    }
+  )",
+                                    error, context);
+  assert(module);
+  module->setDataLayout(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  assert(!verifyModule(*module, &errs()));
+  auto *test = module->getFunction("test");
+  auto var = [&](StringRef name) { return test->getValueSymbolTable()->lookup(name); };
+  auto slots = [&](StringRef name) { return globalPointerSlots(*cast<LoadInst>(var(name))); };
+  using T = std::pair<const Value *, uint64_t>;
+  auto *table = module->getNamedGlobal("table");
+  auto item = slots("item");
+  assert(item.size() == 2 && is_contained(item, T(table, 0)) &&
+         is_contained(item, T(table, bits / 8)));
+  T packed(module->getNamedGlobal("packed"), 1);
+  auto unaligned = slots("unaligned");
+  assert(unaligned.size() == 1 && unaligned.front() == packed);
+  auto both = slots("both");
+  assert(both.size() == 2 && is_contained(both, packed) && is_contained(both, T(table, 0)));
+  for (auto name : {"maybe", "bad", "many", "past", "before", "dependent", "nested"})
+    assert(slots(name).empty());
+
+  // Identical actual, but byval reads a private copy in the callee.
+  auto through = [&](StringRef name) {
+    const auto *call = cast<CallBase>(var(name));
+    auto &load = cast<LoadInst>(call->getCalledFunction()->getEntryBlock().front());
+    return globalPointerSlots(load, {call});
+  };
+  auto direct = through("direct");
+  assert(direct.size() == 1 && direct.front() == T(table, 0));
+  assert(through("copied").empty());
+}
+
+int main() {
+  check(32);
+  check(64);
+}
