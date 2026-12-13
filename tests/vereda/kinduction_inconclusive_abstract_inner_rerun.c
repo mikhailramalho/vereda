@@ -22,7 +22,9 @@ int main(void) {
       for (k = 0; k < n; ++k) {}
     } else {
       int y = 0;
-      for (int j = k; j < n; ++j)
+      // An arbitrary y = 1 can persist for any number of visits, so even
+      // inner back-edge hypotheses need the retry from the actual entry.
+      for (int j = k; j < n || (y && __VERIFIER_nondet_int()); j = n)
         y = 1;
       if (y != 0)
         reach_error();
