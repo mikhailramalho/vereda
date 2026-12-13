@@ -476,6 +476,7 @@ struct BMCState {
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
   std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
+  bool partialInner = false;
   std::vector<vereda::encode::Term> checkedLassoCandidates;
   bool checkedLassoIncomplete = false;
   bool checkedLassoRequested = false;
@@ -600,6 +601,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
   } recordAbstracted{abstracted, abstractInner};
   std::vector<const BasicBlock *> candidateInner;
   bool inductInner = false;
+  bool tryPartial = !header && !dumpSMTOnly && !dumpSMTToo &&
+                    property == Property::UnreachCall && !multiProperty;
+  bool initialQuery = true;
   // A candidate refuted while an inner loop is replaced by its transition
   // may fail only against that overapproximation. If the step still does
   // not hold, the next bound gets it back and checks it again, now with the
@@ -660,6 +664,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.abstractInner = abstractInner;
       opts.candidateInner = candidateInner;
       opts.inductInner = inductInner;
+      if (tryPartial && initialQuery)
+        opts.partialInner = &state.partialInner;
+      initialQuery = false;
       opts.innerCuts = &state.innerCuts;
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
@@ -826,6 +833,18 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       }
       info() << "Inductive step solving time: " << solveTime.elapsed()
              << " (peak memory " << vereda::util::peakMemory() << ")\n";
+      if (state.partialInner) {
+        // Only a violated property can end this round early. A safe
+        // fragment proves nothing about other visits, candidate checks
+        // or cuts. Rebuild the complete step for all those outcomes.
+        if (verdict.kind != vereda::solver::Verdict::Violated ||
+            verdict.check->isUnwinding() ||
+            is_contained(candidates.checks, size_t(verdict.check - state.checks.data())) ||
+            is_contained(candidates.innerChecks, size_t(verdict.check - state.checks.data()))) {
+          retained.reset();
+          continue;
+        }
+      }
       auto failed = verdict.kind == vereda::solver::Verdict::Violated
                         ? find(candidates.checks, size_t(verdict.check - state.checks.data()))
                         : candidates.checks.end();
@@ -954,6 +973,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (!abstractInner.empty() && !inductInner) {
           info() << "Retrying with inner back-edge hypotheses at bound " << k << "\n";
           inductInner = true;
+          initialQuery = true;
           retained.reset();
           continue;
         }

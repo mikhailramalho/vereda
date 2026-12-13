@@ -3044,7 +3044,7 @@ private:
     return check;
   }
 
-  void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start) {
+  void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start, bool firstOnly = false) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
     if (in == frame.arrivals.end() || in->second.empty())
@@ -3098,7 +3098,7 @@ private:
       }
       // No outer unwinding obligation: the final back edge ends the step.
       // Cuts in calls remain ordinary checks, even in assumed iterations.
-      if (i == opts.induction || back.empty())
+      if (firstOnly || i == opts.induction || back.empty())
         break;
       frame.arrivals[header] = std::move(back);
     }
@@ -3142,6 +3142,52 @@ private:
     induct(frame, fi, l, 0);
   }
 
+  // With no header phis or memory effects, every visit starts with the
+  // same state. Fresh inputs can reproduce any later visit on the first.
+  // Inspect defined callees too, including calls containing other loops.
+  bool registerNest(Loop *l) {
+    if (opts.property != Property::UnreachCall || threads || !opts.candidates)
+      return false;
+    SmallVector<BasicBlock *, 16> blocks(l->block_begin(), l->block_end());
+    SmallPtrSet<Function *, 8> seen;
+    bool nested = l->getParentLoop() || !l->getSubLoops().empty();
+    while (!blocks.empty())
+      for (Instruction &i : *blocks.pop_back_val()) {
+        auto *call = dyn_cast<CallInst>(&i);
+        if (!call) {
+          if (isa<AllocaInst, CallBase>(i) || i.mayReadOrWriteMemory())
+            return false;
+          continue;
+        }
+        Function *f = ir::calledFunction(*call);
+        if (!f || call->hasOperandBundles() || f->isVarArg())
+          return false;
+        if (f->getName() == "reach_error")
+          continue;
+        if (f->isDeclaration()) {
+          if (!f->getName().starts_with("__VERIFIER_nondet_") ||
+              !call->arg_empty() || !call->getType()->isIntegerTy())
+            return false;
+          continue;
+        }
+        if (call->getCalledFunction() != f || call->getFunctionType() != f->getFunctionType())
+          return false;
+        for (unsigned a = 0; a < call->arg_size(); ++a)
+          if (!call->getArgOperand(a)->getType()->isIntegerTy())
+            return false;
+        if (!seen.insert(f).second)
+          continue;
+        nested |= !info(*f).li.empty();
+        for (BasicBlock &bb : *f)
+          blocks.push_back(&bb);
+      }
+    return nested;
+  }
+
+  bool stateless(Loop *l) {
+    return l->getHeader()->phis().empty() && registerNest(l);
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (opts.reachedHeaders && !start && !summary && !iterating) {
@@ -3151,6 +3197,29 @@ private:
         it->second = t.lor(it->second, guard);
     }
     if (opts.induction && l == inductionLoop) {
+      if (stateless(l)) {
+        if (frame.arrivals[header].empty())
+          return;
+        checkingInduction = true;
+        assumingIteration = false;
+        candidates(l, fi, frame.arrivals[header], true, false);
+        Transition iteration;
+        iterating = &iteration;
+        size_t depth = callStack.size();
+        region(frame, fi, l);
+        drive(frame, l, depth);
+        frame.arrivals.erase(header);
+        iterating = nullptr;
+        return;
+      }
+      // Even an assumed outer visit checks the inner transition. Its first
+      // arbitrary visit is therefore a necessary part of the full retry.
+      if (opts.inductInner && opts.partialInner && registerNest(l)) {
+        *opts.partialInner = true;
+        checkingInduction = true;
+        induct(frame, fi, l, 0, /*firstOnly=*/true);
+        return;
+      }
       if (opts.inductionHeader || !opts.abstractInner.empty())
         sequentialInduct(frame, fi, l, start);
       else
@@ -3280,6 +3349,13 @@ private:
         frame.unrolled[l].first = entryGuard;
       if (i > 0) {
         Term reached = anyGuard(it->second);
+        if (i == 1 && stateless(l)) {
+          // Keep the reachable cut. This reduction cannot discharge an
+          // unwinding assertion or certify a finite trip count.
+          unwound(Unwound::Loop, number, loopLocation(l), reached, l);
+          it->second.clear();
+          return;
+        }
         // Under incremental BMC, an iteration reached on every path that
         // reached the loop, each exit test on the way having folded, does
         // not need a larger bound: unrolling on is exact. When the previous
@@ -3628,7 +3704,7 @@ private:
     // The enclosing step may start after an arbitrarily long prefix. Its
     // inner entries need their own base case, even in an assumed iteration.
     // Make the two sets of exits disjoint for the ordinary LCSSA/memory join.
-    unsigned k = opts.inductInner ? opts.induction : 0;
+    unsigned k = opts.inductInner && !stateless(l) ? opts.induction : 0;
     if (k) {
       Term prefix = enc.fresh(Type::getInt1Ty(header->getContext()), "inner.prefix");
       guard = t.land(guard, t.lnot(prefix));
@@ -4968,6 +5044,23 @@ private:
       }
       Term c = enc.value(br->getCondition());
       Term taken[2] = {t.land(guard, c), t.land(guard, t.lnot(c))};
+      // A direct nondeterministic exit supplies a real path through
+      // every assumed outer visit. A property failure on that subset
+      // refutes the ordinary step. Never use this walk to prove safety.
+      if (opts.partialInner && assumingIteration && opts.abstractInner.empty()) {
+        auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+        auto *call = cmp && cmp->isEquality() ? dyn_cast<CallInst>(cmp->getOperand(0)) : nullptr;
+        Function *f = call ? ir::calledFunction(*call) : nullptr;
+        if (f && f->isDeclaration() && f->getName().starts_with("__VERIFIER_nondet_") &&
+            call->getParent() == bb && isa<ConstantInt>(cmp->getOperand(1))) {
+          Loop *l = info(*bb->getParent()).li.getLoopFor(bb);
+          if (l && inductionInnerLoops.contains(l) && l->getHeader() == bb &&
+              l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1))) {
+            *opts.partialInner = true;
+            taken[l->contains(br->getSuccessor(0)) ? 0 : 1] = t.boolean(false);
+          }
+        }
+      }
       if (opts.witness && !t.constant(c))
         if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
