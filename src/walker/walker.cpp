@@ -307,6 +307,7 @@ public:
     threads = create && !create->use_empty();
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
+    preparePrefixPolynomials(m);
   }
 
   void entry(Function &f) {
@@ -2961,7 +2962,9 @@ private:
 
     // Evaluate the proposal once at a fresh index. Loads are from the
     // immutable snapshot, never the assumed lambda or a previous iteration.
-    Term j = enc.fresh(phi->getType(), "prefix.index");
+    unsigned indexWidth = std::min(width, bits - Log2_32(bytes));
+    Term indexSymbol = enc.fresh(IntegerType::get(ty->getContext(), indexWidth), "prefix.index");
+    Term j = enc.resize(indexSymbol, width, false);
     Term off = t.mul(enc.resize(j, bits, false), t.bv(bytes, bits));
     DenseMap<const Value *, Term> values;
     values[phi] = j;
@@ -3022,6 +3025,8 @@ private:
       value = rhs(store->getValueOperand());
     if (!limit && !value)
       return {};
+    if (value)
+      value = t.pointwisePolynomial(value);
     auto allowed = [&t = t, upper, limit](Term x) {
       return upper ? t.ule(x, limit) : t.ule(limit, x);
     };
@@ -3037,10 +3042,10 @@ private:
     auto expected = [=, this](Term cur) {
       memory::State state = snapshot;
       mem.summarise(state, base, bytes, ty, enc.resize(cur, bits, false),
-                    [&t = t, j, lo, value, bits, width](const Term &n) {
+                    [&t = t, indexSymbol, indexWidth, lo, value, bits, width](const Term &n) {
         Term index = width < bits ? t.extract(n, width - 1, 0)
                    : width > bits ? t.zext(n, width - bits) : n;
-        return std::make_pair(t.ule(lo, index), t.substitute(value, j, index));
+        return std::make_pair(t.ule(lo, index), t.substitute(value, indexSymbol, t.extract(index, indexWidth - 1, 0)));
       });
       return state;
     };
@@ -4845,12 +4850,76 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      // Normalize around this iteration's counter, even when its current
+      // value is the preceding counter plus one. Its square must remain
+      // the same monomial as a prefix instantiated at that counter.
+      if (phi.getType()->isIntegerTy())
+        t.polynomialVariable(r);
       // common() cannot transfer bounds between differently named values.
       learnPhiRange(arrivals, p, r);
       ++p;
     }
 
     walkInstructions(frame, bb.begin(), guard, st);
+  }
+
+  // Select the multiplication instructions feeding a prefix value or a
+  // comparison that reads its array. Stop at loads and phis: neither an
+  // address nor an unrelated scalar recurrence belongs to that expression.
+  void preparePrefixPolynomials(const Module &m) {
+    if (!opts.induction || !opts.candidates)
+      return;
+    SmallPtrSet<const Value *, 8> arrays;
+    auto operands = [](const Value *v, SmallVectorImpl<const Value *> &work) {
+      if (auto *i = dyn_cast<Instruction>(v)) {
+        if (auto *select = dyn_cast<SelectInst>(i)) {
+          work.push_back(select->getTrueValue());
+          work.push_back(select->getFalseValue());
+        } else if (isa<BinaryOperator, CastInst>(i))
+          for (const Value *operand : i->operands())
+            work.push_back(operand);
+      }
+    };
+    SmallPtrSet<const Value *, 32> marked;
+    auto mark = [&](const Value *value) {
+      SmallVector<const Value *, 16> work{value};
+      while (!work.empty()) {
+        const Value *v = work.pop_back_val();
+        if (!marked.insert(v).second)
+          continue;
+        if (auto *i = dyn_cast<BinaryOperator>(v); i && i->getOpcode() == Instruction::Mul)
+          prefixProducts.insert(i);
+        operands(v, work);
+      }
+    };
+    for (const auto &c : opts.candidates->list)
+      if (auto *store = dyn_cast_or_null<StoreInst>(c.prefixStore)) {
+        arrays.insert(getUnderlyingObject(store->getPointerOperand()));
+        mark(store->getValueOperand());
+      }
+    if (arrays.empty())
+      return;
+    for (const Function &f : m)
+      for (const Instruction &inst : instructions(f))
+        if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+            cmp && cmp->getOperand(0)->getType()->isIntegerTy()) {
+          SmallVector<const Value *, 16> work{cmp->getOperand(0), cmp->getOperand(1)};
+          SmallPtrSet<const Value *, 16> seen;
+          bool reader = false;
+          while (!work.empty() && !reader) {
+            const Value *v = work.pop_back_val();
+            if (!seen.insert(v).second)
+              continue;
+            if (auto *load = dyn_cast<LoadInst>(v))
+              reader = arrays.contains(getUnderlyingObject(load->getPointerOperand()));
+            else
+              operands(v, work);
+          }
+          if (reader) {
+            mark(cmp->getOperand(0));
+            mark(cmp->getOperand(1));
+          }
+        }
   }
 
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
@@ -4879,8 +4948,11 @@ private:
         mem.setContext(guard); // the callee's blocks set their own
       }
       else {
-        if (!memoryAccess(frame, inst, guard, st))
+        if (!memoryAccess(frame, inst, guard, st)) {
           enc.encode(inst);
+          if (prefixProducts.contains(&inst))
+            enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
+        }
         if (t.isFalse(guard))
           break;
       }
@@ -8135,6 +8207,7 @@ private:
   // The terms of the values the loop being summarised takes from outside
   // it, by their SCEVs.
   DenseMap<const SCEV *, Term> inputs;
+  SmallPtrSet<const Instruction *, 32> prefixProducts;
   unsigned prefixCount = 0;
   unsigned summaryCount = 0; // names each summary's fresh symbols
   SmallPtrSet<const Loop *, 8> summarised;
