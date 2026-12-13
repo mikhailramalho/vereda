@@ -113,17 +113,27 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 // Solve each incoming path with the same failed postcondition. A model of
 // any part violates the original claim; all parts must be UNSAT to prove it.
 static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &claim,
-                                       const camada::SMTExprRef &expr, bool split) {
+                                       const camada::SMTExprRef &expr, bool split,
+                                       JointQuery &joint, size_t &winner) {
   auto &s = t.solver();
+  auto ask = [&](const camada::SMTExprRef &assumption) {
+    auto r = s.checkSatAssuming({assumption});
+    // An offer interrupts this exact assumption, possibly just one path
+    // of a split claim. A child that dies before delivering its index
+    // leaves no answer. Resume sequential solving at the interrupted path.
+    if (r == camada::CheckResult::UNKNOWN && joint.interrupted() && !joint.accept(winner))
+      r = s.checkSatAssuming({assumption});
+    return encode::checked(s, r);
+  };
   SmallVector<encode::Term, 16> paths;
   if (split)
     if (encode::Term failed = t.joinedFailure(claim, paths)) {
       for (const auto &path : paths) {
-        auto r = encode::checked(s, s.checkSatAssuming({t.solverTerm(t.land(path, failed))}));
-        if (r == camada::CheckResult::SAT)
+        auto r = ask(t.solverTerm(t.land(path, failed)));
+        if (r == camada::CheckResult::SAT || winner != SIZE_MAX)
           return r;
         if (r == camada::CheckResult::UNKNOWN)
-          return encode::checked(s, s.checkSatAssuming({expr}));
+          return ask(expr);
       }
       // Each UNSAT answer discharges its assumption. The constraints in
       // this scope therefore entail !expr. Assert it at the same scope:
@@ -133,7 +143,7 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
       s.addConstraint(s.mkNot(expr));
       return camada::CheckResult::UNSAT;
     }
-  return encode::checked(s, s.checkSatAssuming({expr}));
+  return ask(expr);
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
@@ -206,7 +216,14 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
 
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
-        switch (checkJoined(t, checks[g.indices[0]].violated, g.expr, incrementalBMC && !unwinding)) {
+        size_t winner = SIZE_MAX;
+        auto result = checkJoined(t, checks[g.indices[0]].violated, g.expr,
+                                  incrementalBMC && !unwinding, joint, winner);
+        if (winner != SIZE_MAX) {
+          markFailure(winner);
+          return true;
+        }
+        switch (result) {
         case camada::CheckResult::SAT: {
           if (!all) {
             reportFirst(g.indices[0]);
@@ -269,14 +286,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
           std::_Exit(0);
         }
       }
-      if (checkIndividuallyPhase(groups)) {
-        size_t idx;
-        if (v.kind == Verdict::Unknown && joint.accept(idx)) {
-          v.detail.clear();
-          markFailure(idx);
-        }
+      if (checkIndividuallyPhase(groups))
         return v;
-      }
       continue;
     }
 

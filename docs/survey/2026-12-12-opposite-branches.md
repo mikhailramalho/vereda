@@ -55,11 +55,16 @@ a trace or writes a witness. The child uses its own model and the usual
 trace selection, then reports the selected check index. The parent
 keeps completed individual proofs and leaves unresolved groups
 unchecked. An unsuccessful auxiliary search never discharges a claim.
+If the child stops the parent but fails to deliver a check index,
+the parent disables the callback and retries the interrupted assumption,
+including the exact path when a claim was split.
 If the ordinary solver finishes first, the parent stops and reaps the
 child. Resource failure at startup leaves sequential solving in place.
 
 This preserves the primary query order but costs a process and
-copy-on-write memory. The two searches can compete for resources.
+copy-on-write memory. Under BenchExec, both processes share one cgroup
+memory limit. The child's private solver memory adds to the parent's
+usage and can exhaust that limit.
 A backend that never polls cannot be interrupted this way. Other
 backends, parallel induction and the separate non-incremental search
 retain individual or existing non-incremental behavior.

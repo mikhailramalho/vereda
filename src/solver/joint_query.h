@@ -1,5 +1,6 @@
 // Stage solver: an optional counterexample search beside an individual query.
 #pragma once
+#include <llvm/Support/raw_ostream.h>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -77,6 +78,8 @@ public:
     if (permission < 0 || result < 0)
       return false;
     pid_t parent = getpid();
+    llvm::outs().flush();
+    llvm::errs().flush();
     child = fork();
     if (child < 0)
       return false;
@@ -113,9 +116,14 @@ public:
     std::_Exit(send(result, idx + 1) ? 0 : 1);
   }
 
+  bool interrupted() const { return ready && active == this; }
+
   bool accept(size_t &idx) {
+    // Consume the offer even if the child fails. A retry and any later
+    // assumptions must run without this child's termination callback.
+    active = nullptr;
     eventfd_t value;
-    if (!ready || !send(permission) || !reap() || !receive(result, value))
+    if (!send(permission) || !reap() || !receive(result, value))
       return false;
     idx = value - 1;
     return true;
