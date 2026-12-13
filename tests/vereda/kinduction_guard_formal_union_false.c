@@ -1,4 +1,5 @@
-// RUN: --k-induction --max-k-step 8 --no-summarize-array-loops
+// RUN: -m32 --k-induction --max-k-step 6 --no-summarize-array-loops
+// RUN: -m64 --k-induction --max-k-step 6 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A destination must survive lifting through more than one callee formal.

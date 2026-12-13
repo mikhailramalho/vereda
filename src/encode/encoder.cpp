@@ -123,9 +123,9 @@ Term Encoder::fresh(Type *ty, const std::string &name) {
   // Inputs are numbered per name, and restoring a checkpoint rewinds the
   // numbers, so the walk after it, its replayed header included, gives
   // each input the name the abandoned walk gave the same one: the retained
-  // solver then reuses what it built for them (#969). A walk stays
-  // resumable only while its suffix asserts no global constraint
-  // (Walk::finalizeStopped), so the abandoned terms constrain no name.
+  // solver then reuses what it built for them (#969). An induction
+  // checkpoint retracts suffix constraints before reusing these inputs.
+  // Base walks discard the checkpoint if the suffix added constraints.
   unsigned n = freshNext[name]++;
   if (unsigned &made = freshMade[name]; n == made) {
     ++made;
