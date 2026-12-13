@@ -12,21 +12,29 @@ using namespace llvm;
 static void check(const std::string &decl, const std::string &call, bool proved) {
   LLVMContext ctx;
   SMDiagnostic error;
-  auto m = parseAssemblyString(decl + R"(
+  // Repeat with the provider as a dead prefix read. Ignoring its result
+  // requires exactly the same checks as replacing a loop input.
+  for (bool prefix : {false, true}) {
+    std::string stem = prefix ? "  %unused = " + call : "";
+    std::string input = prefix ? "call i32 @__VERIFIER_nondet_other()" : call;
+    auto m = parseAssemblyString(decl + R"(
+declare i32 @__VERIFIER_nondet_other()
 define i32 @main() {
 entry:
+)" + stem + R"(
   br label %loop
 loop:
-  %x = )" + call + R"(
+  %x = )" + input + R"(
   %stop = icmp ne i32 %x, 0
   br i1 %stop, label %exit, label %loop
 exit:
   ret i32 0
 }
 )", error, ctx);
-  if (!m) error.print("explicit_input_provider", errs());
-  assert(m && !verifyModule(*m));
-  assert(vereda::analysis::explicitStates(*m->getFunction("main")).has_value() == proved);
+    if (!m) error.print("explicit_input_provider", errs());
+    assert(m && !verifyModule(*m));
+    assert(vereda::analysis::explicitStates(*m->getFunction("main")).has_value() == proved);
+  }
 }
 int main() {
   check("declare i32 @__VERIFIER_nondet_int()", "call i32 @__VERIFIER_nondet_int()", true);

@@ -107,5 +107,50 @@ int main() {
                  " br i1 %p, label %exit, label %stop\nstop:\n"
                  " call void @_Exit(i32 0)\n br label %loop", 32,
                  "declare void @_Exit(i32)"));
+  // Different prefix lengths and widths, including a path bypassing the
+  // loop. Only the inner read's two equality classes reach the header.
+  auto prefix = [](StringRef bypass, StringRef after, bool expected) {
+    LLVMContext context;
+    SMDiagnostic error;
+    std::string text = R"(
+      declare i8 @__VERIFIER_nondet_uchar()
+      declare i32 @__VERIFIER_nondet_int()
+      declare void @reach_error()
+      define void @main() {
+      entry:
+        %x = call i8 @__VERIFIER_nondet_uchar()
+        %go = icmp eq i8 %x, 3
+        br i1 %go, label %start, label %skip
+      skip:
+        )" + bypass.str() + R"(
+        ret void
+      start:
+        %y = call i32 @__VERIFIER_nondet_int()
+        call void @react(i32 %y)
+        )" + after.str() + R"(
+        ret void
+      }
+      define void @react(i32 %y) {
+      entry: br label %loop
+      loop:
+        %i = call i8 @__VERIFIER_nondet_uchar()
+        %again = icmp eq i8 %i, 1
+        br i1 %again, label %loop, label %exit
+      exit:
+        %test = icmp eq i32 %y, 5
+        br i1 %test, label %done, label %other
+      other: br label %done
+      done: ret void
+      }
+    )";
+    auto module = parseAssemblyString(text, error, context);
+    if (!module) { error.print("prefix test", errs()); std::abort(); }
+    auto states = analysis::explicitStates(*module->getFunction("main"));
+    require(expected ? states == 2 : !states);
+  };
+  prefix("", "", true);
+  prefix("call void @reach_error()", "", false);
+  prefix("", "call void @reach_error()", false);
+  prefix("", "call void @react(i32 0)", false);
   std::cout << cases << " exhaustive interval cases passed\n";
 }
