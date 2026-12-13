@@ -1277,10 +1277,13 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   vereda::solver::Verdict verdict =
       useIncremental
           ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
-                                   selectViolation)
+                                   selectViolation, !kInductionParallel &&
+                                                        solverKind == camada::SolverKind::Bitwuzla)
           : vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
                                                  onViolated, solverUsed, selectViolation);
-  if (!traced)
+  // A forked counterexample prints its own solving time in onViolated.
+  if (!traced && !(verdict.kind == vereda::solver::Verdict::Violated &&
+                   !verdict.check->isUnwinding()))
     solvingTime();
 
   if (verdict.kind == vereda::solver::Verdict::Unknown) {

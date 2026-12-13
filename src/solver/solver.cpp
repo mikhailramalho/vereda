@@ -1,4 +1,7 @@
 #include "solver/solver.h"
+#include "solver/joint_query.h"
+#include <llvm/ADT/ScopeExit.h>
+#include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
 #include <camada/camadafeatures.h>
@@ -30,6 +33,19 @@ struct Bitwuzla : camada::BitwuzlaSolver {
       : incremental(incremental), inductionStep(inductionStep) {
     reset(); // configureOptions applies only from here on
     throwOnAbort();
+  }
+  camada::CheckResult checkSatAssumingImpl(
+      const std::vector<camada::SMTExprRef> &assumptions) override {
+    // Camada uses this hook for deadlines. Leave an armed deadline alone.
+    if (!JointQuery::active || TimeoutMs)
+      return BitwuzlaSolver::checkSatAssumingImpl(assumptions);
+    bitwuzla_set_termination_callback(context(), [](void *state) -> int32_t {
+      return static_cast<JointQuery *>(state)->poll();
+    }, JointQuery::active);
+    auto disconnect = scope_exit([&] {
+      bitwuzla_set_termination_callback(context(), nullptr, nullptr);
+    });
+    return BitwuzlaSolver::checkSatAssumingImpl(assumptions);
   }
   void configureOptions(BitwuzlaOptions *o) override {
     if (inductionStep)
@@ -122,7 +138,7 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                function_ref<void(const checks::Check &, Model &)> violated,
-               function_ref<size_t(size_t, Model &)> selectViolation) {
+               function_ref<size_t(size_t, Model &)> selectViolation, bool parallelWitness) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
   // a bug within the bound is reported even where a loop is not unwound.
@@ -135,11 +151,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
   };
 
   for (bool unwinding : {false, true}) {
-    auto reportFirst = [&](size_t idx) {
-      Model model(s, t);
-      model.assumeTrue(checks[idx].violated);
-      if (selectViolation && !unwinding)
-        idx = selectViolation(idx, model);
+    JointQuery joint;
+    auto markFailure = [&](size_t idx) {
       v.status[idx] = Status::Fails;
       v.kind = Verdict::Violated;
       v.check = &checks[idx];
@@ -148,6 +161,13 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       for (size_t j = idx + 1; j < checks.size(); ++j)
         if (checks[j].isUnwinding() == unwinding)
           v.status[j] = Status::NotChecked;
+    };
+    auto reportFirst = [&](size_t idx) {
+      Model model(s, t);
+      model.assumeTrue(checks[idx].violated);
+      if (selectViolation && !unwinding)
+        idx = selectViolation(idx, model);
+      markFailure(idx);
       violated(checks[idx], model);
     };
 
@@ -219,36 +239,44 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       return false;
     };
 
-    // Keep the initial conjunctions of input literals in walk order. Their
-    // queries need no arithmetic circuits from the other branch. Only a
-    // solver proof under the current constraints can retire such a group.
-    if (!all && incrementalBMC && !unwinding && groups.size() > 1) {
-      auto end = llvm::find_if(groups, [&](const Group &g) {
-        return !t.inputCube(checks[g.indices.front()].violated);
-      });
-      if (checkIndividuallyPhase(ArrayRef<Group>(groups).take_front(end - groups.begin())))
+    // Always keep the same individual assumptions and order as sequential
+    // BMC. A joint OR alone can block even the first counterexample by
+    // bit-blasting unrelated cones (#1415). Search it in a snapshot only
+    // for opposite branches, and only while the primary solve is pending.
+    if (!all) {
+      if (parallelWitness && incrementalBMC && !unwinding && groups.size() > 1) {
+        SmallVector<encode::Term, 16> guards;
+        for (const Group &g : groups)
+          guards.push_back(checks[g.indices.front()].violated);
+        if (t.oppositeBranches(guards) && joint.start()) {
+          try {
+            SmallVector<camada::SMTExprRef, 16> exprs;
+            for (const Group &g : groups)
+              exprs.push_back(g.expr);
+            if (s.checkSatAssuming({disjunction(s, exprs)}) == camada::CheckResult::SAT) {
+              for (const Group &g : groups) {
+                if (auto value = s.getBool(g.expr); value && value.value()) {
+                  joint.offer();
+                  reportFirst(g.indices.front());
+                  outs().flush();
+                  joint.finish(v.check - checks.data());
+                }
+              }
+            }
+          } catch (...) {
+            // No result from the optional search is a proof.
+          }
+          std::_Exit(0);
+        }
+      }
+      if (checkIndividuallyPhase(groups)) {
+        size_t idx;
+        if (v.kind == Verdict::Unknown && joint.accept(idx)) {
+          v.detail.clear();
+          markFailure(idx);
+        }
         return v;
-      groups.erase(groups.begin(), end);
-    }
-
-    // If all open safety claims split across opposite branches, ask for
-    // either branch's failure. Otherwise keep single-property walk order:
-    // combining unrelated checks into one OR forces Bitwuzla to bit-blast
-    // every check's cone of influence at once, which hurts both early failures
-    // (e.g. 23_picosat-846_01: 2.5x slower, 1.9x memory) and multi-check UNSAT
-    // proofs (e.g. lib_strtok) where bv-cnf-scope=permanent already shares
-    // common clauses across sequential queries.
-    auto oppositeBranches = [&] {
-      if (!incrementalBMC || unwinding || groups.size() < 2)
-        return false;
-      SmallVector<encode::Term, 16> guards;
-      for (const Group &g : groups)
-        guards.push_back(checks[g.indices.front()].violated);
-      return t.oppositeBranches(guards);
-    };
-    if (!all && !oppositeBranches()) {
-      if (checkIndividuallyPhase(groups))
-        return v;
+      }
       continue;
     }
 
@@ -275,11 +303,6 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
         std::vector<Group> next;
         for (Group &g : groups) {
           if (auto b = s.getBool(g.expr); b && b.value()) {
-            if (!all) {
-              // Earlier groups false in this model remain unchecked.
-              reportFirst(g.indices.front());
-              return v;
-            }
             failed.insert(failed.end(), g.indices.begin(), g.indices.end());
           } else {
             next.push_back(std::move(g));

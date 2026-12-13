@@ -1,6 +1,6 @@
 // RUN: -m32 --no-summarize-array-loops --incremental-bmc --k-induction --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --no-summarize-array-loops --incremental-bmc --k-induction --property-file %S/properties/unreach-call.prp
-// EXPECT: ^Properties: 1 checked, 0 passed, 1 failed, 2 not checked$
+// EXPECT: ^Properties: (1 checked, 0 passed, 1 failed, 2 not checked|2 checked, 1 passed, 1 failed, 1 not checked)$
 // EXPECT: FAILED +\[main\.assertion\.2\]
 // EXPECT: ^VERIFICATION FAILED$
 // Squares modulo eight are 0, 1 or 4. Only the twin with 9 can fail.

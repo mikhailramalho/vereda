@@ -143,10 +143,10 @@ int main() {
     encode::Terms t(s);
     auto x = t.symbol("x", s.mkBVSort(32)), y = t.symbol("y", s.mkBVSort(32));
     auto left = t.lnot(t.eq(x, t.bv(0, 32)));
-    auto five = t.eq(y, t.bv(5, 32));
-    auto first = t.land(left, five);
+    auto range = t.land(t.ugt(y, t.bv(4, 32)), t.ult(y, t.bv(7, 32)));
+    auto first = t.land(left, range);
     if (constrained)
-      t.addConstraint(t.lnot(five));
+      t.addConstraint(t.lnot(range));
     checks::Checks checks;
     checks.push_back({checks::Property::Assertion, {}, "", "", 1, first});
     checks.push_back({checks::Property::Assertion, {}, "", "", 2,
@@ -158,8 +158,8 @@ int main() {
     assert(v.kind == Verdict::Violated);
     assert(v.check == &checks[constrained ? 2 : 0]);
     assert(v.status[0] == (constrained ? Status::Holds : Status::Fails));
-    assert(v.status[1] == Status::NotChecked);
-    assert(Counting::calls == (constrained ? 2 : 1));
+    assert(v.status[1] == (constrained ? Status::Holds : Status::NotChecked));
+    assert(Counting::calls == (constrained ? 3 : 1));
   }
 
   // Under --incremental-bmc, an unwinding check that folds to true fails
