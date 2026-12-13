@@ -190,6 +190,11 @@ if(TARGET libvereda)
     "${CMAKE_CURRENT_SOURCE_DIR}/guarded_witness.py"
     "${PROJECT_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${CMAKE_C_COMPILER}")
   set_tests_properties(vereda/guarded_witness PROPERTIES LABELS vereda TIMEOUT 120)
+  add_executable(vereda-andersen andersen.cpp)
+  target_link_libraries(vereda-andersen PRIVATE libvereda)
+  add_test(NAME vereda/andersen COMMAND vereda-andersen)
+  set_tests_properties(vereda/andersen PROPERTIES LABELS vereda TIMEOUT 60)
+
   add_executable(vereda-global-pointer-slots global_pointer_slots.cpp)
   target_link_libraries(vereda-global-pointer-slots PRIVATE libvereda)
   add_test(NAME vereda/global_pointer_slots COMMAND vereda-global-pointer-slots)

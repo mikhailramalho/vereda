@@ -1236,10 +1236,20 @@ HeaderWrites headerWrites(const Loop &loop) {
     for (const Instruction &i : instructions(pending.pop_back_val()))
       scan(i);
 
-  // Follow fixed slot addresses through all actuals. A second offset
+  // Try finite global slots first. For other fixed addresses, a second offset
   // for the same formal (including a recursive shift) loses precision,
   // so cover all objects instead of picking a single frame or address.
   auto slots = [&](const LoadInst *load) {
+    SmallVector<std::pair<const Value *, uint64_t>, 4> fields;
+    if (load->getFunction() == owner)
+      fields = globalPointerSlots(*load);
+    else if (auto it = callers.find(load->getFunction()); it != callers.end())
+      fields = globalPointerSlots(*load, it->second);
+    if (!fields.empty()) {
+      for (auto [object, offset] : fields)
+        writes.slots.push_back({object, offset, load});
+      return true;
+    }
     const auto &dl = load->getDataLayout();
     SmallVector<std::pair<const Value *, uint64_t>, 4> work{{load->getPointerOperand(), 0}};
     DenseMap<const Argument *, uint64_t> offsets;
@@ -1255,15 +1265,18 @@ HeaderWrites headerWrites(const Loop &loop) {
       delta += off;
       if (auto *arg = dyn_cast<Argument>(base)) {
         auto [it, first] = offsets.try_emplace(arg, delta);
-        if (it->second != delta || arg->getParent() == owner)
+        if (it->second != delta || arg->getParent() == owner || arg->hasByValAttr())
           return false;
         if (!first)
           continue;
         auto sites = callers.find(arg->getParent());
         if (sites == callers.end())
           return false;
-        for (const auto *site : sites->second)
+        for (const auto *site : sites->second) {
+          if (site->paramHasAttr(arg->getArgNo(), Attribute::ByVal))
+            return false;
           work.push_back({ir::calledArgument(*site, *arg), delta});
+        }
         continue;
       }
       std::optional<TypeSize> size;

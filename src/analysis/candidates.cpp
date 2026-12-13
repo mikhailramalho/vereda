@@ -1,3 +1,4 @@
+#include "analysis/andersen.h"
 #include "analysis/candidates.h"
 #include "ir/callee.h"
 #include "analysis/differences.h"
@@ -966,7 +967,8 @@ static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
 // Try a common finite domain for pointer phis and pointer cells.
 // Constants used to initialise pointers are only hints: the ordinary
 // candidate checks must also cover every alias, call and subsequent store.
-static void pointerSets(Loop &loop, DominatorTree &dt, std::vector<Candidate> &out) {
+static void pointerSets(Loop &loop, DominatorTree &dt, Andersen &graph,
+                        std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
   SmallSetVector<const Value *, 4> values, cells;
   // A dominating store may select among several addresses. Include
@@ -1005,6 +1007,13 @@ static void pointerSets(Loop &loop, DominatorTree &dt, std::vector<Candidate> &o
   for (const PHINode &phi : header->phis())
     if (phi.getType()->isPointerTy() && !phi.getType()->getPointerAddressSpace()) {
       cells.insert(&phi);
+      for (auto [base, off] : graph.hints(&phi)) {
+        if (!base)
+          values.insert(ConstantPointerNull::get(cast<PointerType>(phi.getType())));
+        else if (auto *g = dyn_cast<GlobalVariable>(base); g && !off &&
+                 g->getType() == phi.getType())
+          values.insert(g);
+      }
       for (const Value *v : phi.incoming_values())
         addressesOf(v);
     }
@@ -1103,6 +1112,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
   for (const Candidate &c : out)
     if (c.terms.size() == 1)
       bounded.insert(c.terms.front().first);
+  Andersen graph(entry);
   SmallPtrSet<Function *, 16> seen;
   SmallVector<Function *, 16> work{&entry};
   while (!work.empty()) {
@@ -1118,7 +1128,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
         DominatorTree dt(*f);
         LoopInfo loops(dt);
         for (Loop *loop : loops)
-          pointerSets(*loop, dt, out);
+          pointerSets(*loop, dt, graph, out);
       }
       if (quotientProducts)
         quotientProductCandidates(*f, out);

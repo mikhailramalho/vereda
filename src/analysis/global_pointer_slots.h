@@ -7,11 +7,19 @@
 
 namespace llvm {
 class CallBase;
+class GEPOperator;
+class DataLayout;
 class LoadInst;
 class Value;
 } // namespace llvm
 
 namespace vereda::analysis {
+
+// Enumerate possible GEP byte offsets in pointer-width arithmetic.
+// An empty result means the range could not be enumerated.
+llvm::SmallVector<uint64_t, 4> pointerOffsets(const llvm::GEPOperator &gep,
+                                              const llvm::DataLayout &dl,
+                                              const llvm::CallBase *site = nullptr);
 
 // Each pair names a global and a byte offset. An empty result means
 // coverage is unknown. The caller must still prove the contents stable.

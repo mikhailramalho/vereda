@@ -14,9 +14,11 @@ using Target = std::pair<const Value *, uint64_t>;
 constexpr unsigned MaxTargets = 64;
 using Offsets = SmallVector<uint64_t, 4>;
 
+} // namespace
+
 // Mirror Encoder::gep, including sign extension of narrow indices. No
 // inbounds flag, dereferenceability attribute or branch fact is assumed.
-Offsets offsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *site) {
+Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *site) {
   unsigned bits = dl.getPointerSizeInBits();
   APInt start(bits, 0);
   SmallMapVector<Value *, APInt, 4> vars;
@@ -58,6 +60,7 @@ Offsets offsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *si
   return result;
 }
 
+namespace {
 SmallVector<Target, 4> slotsAt(const LoadInst &load, const CallBase *site) {
   if (!load.isSimple() || !load.getType()->isPointerTy() ||
       load.getType()->getPointerAddressSpace() || load.getPointerAddressSpace())
@@ -88,7 +91,7 @@ SmallVector<Target, 4> slotsAt(const LoadInst &load, const CallBase *site) {
         return {};
       slots.emplace_back(g, off);
     } else if (auto *gep = dyn_cast<GEPOperator>(v)) {
-      auto deltas = offsets(*gep, dl, site);
+      auto deltas = pointerOffsets(*gep, dl, site);
       if (deltas.empty())
         return {};
       for (uint64_t delta : deltas)
