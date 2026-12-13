@@ -30,19 +30,26 @@ still govern the prefix.
 
 ## State equality
 
-The global address check supplies the same checked constant index and
-stride arithmetic for heap addresses. Every intermediate offset must
-fit, and a simple whole-byte integer access must also fit in full and
-respect the allocator's alignment. A malloc load needs a dominating
-store covering its entire range. A calloc starts with zero bytes.
-This excludes a cycle justified by a choice of uninitialized data.
+The same address audit checks globals, entry arrays and heap objects.
+It bounds each scaled index and the full width of the final access,
+including alignment. Heap and global offsets must be constant. Stack
+arrays can also use the bounded masks admitted by #1751. Each malloc
+load needs dominating stores covering all its bytes. A calloc starts
+with zero bytes. This excludes a cycle justified by a choice of
+uninitialized data.
 
-For each store in the loop and reachable callee blocks, collect each
-distinct pair of base and byte offset once. Resolve a heap base through
-the allocation's SSA binding. All other bytes retain their values and
-initialization because the object stays alive and no other writes are
-possible. Comparing these bytes, their initialization when tracked,
-and the existing header registers therefore suffices to replay the
-segment between two reachable visits.
+At the header, take the union of the byte ranges that loads in the
+loop and reachable callees can observe. Each pair of base and offset
+appears once. Resolve the base through the encoder in the current
+activation. Private arrays belonging to a called function are created
+and initialized afresh, so only its global reads contribute. The
+permitted memcpy sources are immutable global initializers.
 
-Follow-up issues: #1766 (several independent allocations, richer pointer aliases and initialisation by several partial writes).
+With equal header registers and equal observable bytes, replaying the
+same choices gives the same addresses, loads, branches and stores.
+Writes to unread bytes cannot affect the replay. The mixed-storage
+twins implement a three-bit counter with one bit in each storage
+kind. The safe twin exits at seven. The other repeats after eight
+steps. Dropping any bit would admit a false repetition before seven.
+
+Follow-up issues: #1766 (several independent allocations and richer pointer aliases).

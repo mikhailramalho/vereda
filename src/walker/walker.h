@@ -78,7 +78,14 @@ struct Candidates {
   bool observeBaseHeaders = true;
 };
 
-// Encode an extra candidate's violation on a recorded reachable base visit.
+// Guarded operands of a depth-one step. The arbitrary header and any
+// preceding loops supply hypotheses. The back edge supplies the goals.
+struct CandidateTransition {
+  using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
+  Visits hypotheses, goals;
+};
+
+// Encode an extra candidate's violation on a recorded header visit.
 // Missing operands or unsupported guards leave it for the ordinary step.
 std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &candidate,
                                                const Candidates::BaseVisit &visit,
@@ -142,6 +149,7 @@ struct Options {
   // Header candidates: checked without assumptions at every base visit,
   // or checked/assumed by the inductive step. None outside k-induction.
   Candidates *candidates = nullptr;
+  CandidateTransition *candidateTransition = nullptr;
   // Repeated states in an arithmetic-ineligible original graph are only
   // requests for a checked proof, never NonTermination claims.
   std::vector<encode::Term> *checkedLassoCandidates = nullptr;

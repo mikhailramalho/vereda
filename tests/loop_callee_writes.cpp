@@ -123,6 +123,43 @@ int main() {
     call void @external())", [](auto &w, auto &, auto &) {
     assert(w.externalEffects && w.mayStoreProvenance);
   }, "i32 %value");
+  const std::string identity = R"(
+    define i32 @identity(i32 %x) {
+      ret i32 %x
+    })";
+  inspect(identity + R"(
+    declare i32 @__vereda_unknown_target.1(ptr)
+  )", R"(
+    %fresh = call i32 @__vereda_unknown_target.1(ptr %p)
+    %value = call i32 @identity(i32 %fresh)
+    store i32 %value, ptr @g)", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && !w.pointerRoots.empty() && !w.mayStoreProvenance);
+  });
+  // One pointer-derived return is enough, even after a constant return.
+  inspect(R"(
+    declare void @external()
+    define i32 @choose(i1 %cond, ptr %p) {
+      br i1 %cond, label %plain, label %address
+    plain:
+      ret i32 1
+    address:
+      %bits = ptrtoint ptr %p to i32
+      ret i32 %bits
+    })", R"(
+    %value = call i32 @choose(i1 %cond, ptr %p)
+    store i32 %value, ptr @g
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  }, "i1 %cond, ptr %p");
+  // The entry call is outside the set of scanned actuals.
+  inspect(identity + "\ndeclare void @external()", R"(
+    %unused = call i32 @identity(i32 0)
+    store i32 %value, ptr @g
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  }, "ptr %p", R"(
+    %bits = ptrtoint ptr %p to i32
+    %value = call i32 @identity(i32 %bits))");
   // A scalar result from an ordinary call has not been proved provenance-free.
   inspect(scalarForwarding + "\ndeclare i32 @ordinary()", R"(
     %value = call i32 @ordinary()
