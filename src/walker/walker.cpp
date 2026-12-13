@@ -463,7 +463,8 @@ public:
   }
 
   void finalizeStopped() {
-    if (stopped && !stopped->immediate && t.constraintsEpoch() != stopped->epoch) {
+    if (stopped && !stopped->constraints && !stopped->immediate &&
+        t.constraintsEpoch() != stopped->epoch) {
       enc.discardCheckpoint();
       stopped.reset();
     }
@@ -487,9 +488,15 @@ public:
     for (size_t j = 0; j < saved.checks; ++j)
       checks[j].violated = saved.violated[j];
     trace.truncate(saved.trace);
-    if (!saved.immediate && mem.objectCount() > saved.memMark.objects) {
+    if (saved.constraints) {
+      t.rollbackConstraints(*saved.constraints);
+      unsatGuards.clear();
+    }
+    if (!saved.immediate && (saved.layout || mem.objectCount() > saved.memMark.objects)) {
       trace.truncateObjects(saved.memMark.objects, mem.objectCount());
       mem.rollbackObjects(saved.memMark);
+      if (saved.layout)
+        mem.rollbackLayout(std::move(*saved.layout));
     }
     if (saved.immediate) {
       claims.erase({saved.loop, nullptr});
@@ -569,6 +576,10 @@ private:
     cp.reachError = reachError;
     cp.site = site;
     cp.callers = callStack;
+    if (opts.induction && l == inductionLoop && l) {
+      cp.constraints = t.markConstraints();
+      cp.layout = mem.markLayout();
+    }
     cp.epoch = t.constraintsEpoch();
     cp.memMark = mem.markObjects();
     stopped = std::move(cp);
@@ -2336,13 +2347,21 @@ private:
             !isa<ConstantPointerNull>(cmp->getOperand(1)))
           return nullptr;
       } else if (auto *c = dyn_cast<CallInst>(&i)) {
-        auto *fn = c->getCalledFunction();
+        auto *fn = ir::calledFunction(*c);
         heap.refusal = fn && !fn->isDeclaration() ? "call to a defined function" :
                                                        "unsupported heap call";
         if (!fn || !fn->isDeclaration() || c->hasOperandBundles())
           return nullptr;
         StringRef n = fn->getName();
         heap.refusal = n; // The module owns this name until the audit is done.
+        // Clang can call an old-style declaration T (...) as T (). The
+        // walker supplies a fresh integer by name for either call type.
+        if (n.starts_with("__VERIFIER_nondet_") && n != "__VERIFIER_nondet_memory" &&
+            c->arg_empty() && fn->arg_empty() && c->getType()->isIntegerTy() &&
+            c->getType() == fn->getReturnType())
+          continue;
+        if (!c->getCalledFunction())
+          return nullptr;
         if (n == "realloc") {
           heap.refusal = "heap reallocation";
           return nullptr;
@@ -2373,11 +2392,9 @@ private:
           if (!c->getType()->isVoidTy() || c->arg_size() != 1 || !base(c->getArgOperand(0)))
             return nullptr;
         } else {
-          bool scalarInput = n.starts_with("__VERIFIER_nondet_") && c->arg_empty() &&
-                             c->getType()->isIntegerTy() && n != "__VERIFIER_nondet_memory";
           bool intrinsic = fn->isIntrinsic() && (c->doesNotAccessMemory() ||
                                                  fn->getIntrinsicID() == Intrinsic::ubsantrap);
-          if (!(n == "reach_error" || n == "abort" || scalarInput || intrinsic) ||
+          if (!(n == "reach_error" || n == "abort" || intrinsic) ||
               containsPointer(i.getType()) || llvm::any_of(c->args(), [](Value *v) {
                 return containsPointer(v->getType());
               }))
@@ -3929,6 +3946,15 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
+    // Integer havoc cannot reproduce a pointer copied through integer storage
+    // or an untouched byte with garbage provenance. For memory properties
+    // validate even direct destinations with the scalar-object audit below.
+    bool memoryStep = opts.induction && (opts.property == Property::ValidMemSafety ||
+                                         opts.property == Property::ValidMemCleanup ||
+                                         opts.property == Property::ValidFree ||
+                                         opts.memoryLeakCheck);
+    if (memoryStep && writes.mayStoreProvenance)
+      throw Unsupported("a memory induction step storing possible pointer provenance");
     if (writes.externalEffects && writes.mayStoreProvenance)
       throw Unsupported("a loop transition storing possible pointer provenance with an external call");
     // The known-object havoc retains initialised-byte flags. Do not admit
@@ -3945,7 +3971,7 @@ private:
                                                 : "an external call";
       throw Unsupported("a loop transition with " + effect.str() + " under --ub-uninit-check");
     }
-    bool extended = writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
+    bool extended = memoryStep || writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
                     writes.externalEffects ||
                     writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
@@ -4528,8 +4554,8 @@ private:
   // Whether no path satisfies guard. A constant needs no solver call; a
   // counting loop whose condition folds would otherwise ask one per
   // iteration. Answers are memoised by guard id: UNSAT stays valid as
-  // constraints are only added, while SAT is dropped whenever a new global
-  // constraint advances Terms::constraintsEpoch().
+  // constraints accumulate until a step rollback clears it. SAT is dropped
+  // whenever Terms::constraintsEpoch() advances.
   bool unreachable(Term guard) {
     if (t.isTrue(guard))
       return false;
@@ -6736,13 +6762,27 @@ private:
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
-    bool defer = !returning && !iterating && !summary;
+    // An assumed iteration needs no leak hypothesis. In particular the
+    // stronger check below must never constrain a back edge. A shared exit
+    // graph also requires disjoint guards, unlike separate induction goals.
+    if (opts.induction && assumingIteration)
+      return;
+    bool defer = !opts.induction && !returning && !iterating && !summary;
     Term lost;
     if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap())
-      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
-    else
+    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
+      if (opts.induction) {
+        // Debug variables and active register roots can depend on iterations
+        // before the arbitrary header. Prove reachability from persistent
+        // roots alone. Removing roots can only enlarge the set of leaks.
+        memory::Memory::LeakGraph graph;
+        if (!mem.trackLeaks(graph, guard, st, {}, {}))
+          throw Unsupported("unavailable induction leak graph");
+        lost = mem.untracked(graph);
+      } else
+        lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
+    } else
       return;
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
@@ -8005,6 +8045,8 @@ private:
     std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
+    std::optional<encode::Terms::ConstraintMark> constraints;
+    std::optional<memory::Memory::LayoutMark> layout;
     memory::Memory::ObjectMark memMark;
     bool immediate = false;
   };

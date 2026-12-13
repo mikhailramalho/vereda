@@ -95,6 +95,13 @@ public:
     s.addConstraint(constraints.back());
     ++epoch;
   }
+  // One solver scope around the replayable suffix of an induction walk.
+  struct ConstraintMark {
+    size_t constraints, definitions;
+    uint64_t generation;
+  };
+  ConstraintMark markConstraints();
+  void rollbackConstraints(ConstraintMark mark);
   // A bounded chain of placements has a model independent of every root
   // that does not read a base. Retain its original order for publication.
   void delayLayout() { layoutDelayed = true; }
@@ -138,6 +145,9 @@ public:
     if (!force && keepQueries)
       return;
     s.renew();
+    ++generation;
+    for (const auto &d : definitions)
+      s.addConstraint(d);
     for (const camada::SMTExprRef &c : constraints)
       s.addConstraint(c);
     keepQueries = false;
@@ -718,6 +728,11 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // set stable across recursive substitute calls).
   llvm::DenseMap<const void *, std::unique_ptr<llvm::DenseSet<const void *>>> freeOf;
   std::vector<camada::SMTExprRef> constraints; // what addConstraint asserted
+  // Definitions belong to hash-consed terms. A cache hit after rollback
+  // can reuse the term without visiting its builder again.
+  void addDefinition(Ref c);
+  std::vector<camada::SMTExprRef> definitions;
+  uint64_t generation = 0;
   uint64_t boundsVersion = 0;
   uint64_t epoch = 0;
   bool layoutDelayed = false;
