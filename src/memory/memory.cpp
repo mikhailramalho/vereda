@@ -304,6 +304,26 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   return ptr(obj, t.bv(0, ptrBits));
 }
 
+Memory::LayoutMark Memory::markLayout() const {
+  LayoutMark mark{end, bases, sizes, baseRows, allBaseRows, {}};
+  for (const Object &o : objects)
+    mark.laidOut.push_back(o.laidOut);
+  return mark;
+}
+
+void Memory::rollbackLayout(LayoutMark mark) {
+  assert(objects.size() == mark.laidOut.size());
+  end = mark.end;
+  bases = mark.bases;
+  sizes = mark.sizes;
+  baseRows = std::move(mark.baseRows);
+  allBaseRows = mark.allBaseRows;
+  for (size_t i = 0; i < objects.size(); ++i)
+    objects[i].laidOut = mark.laidOut[i];
+  nullEq.clear();
+  garbageOf.clear();
+}
+
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
   decodedAddresses.clear();
@@ -2978,6 +2998,13 @@ Memory::TableBytes Memory::tableBytes(Term root) {
   return result;
 }
 
+bool Memory::stablePointerSource(const State &st, Term slot, Term value) {
+  // Integer bytes are decoded against the allocation table at load time.
+  // Zero remains null. Otherwise require stored pointer provenance matching
+  // the loaded object, which the closure has checked is a real object.
+  return t.isTrue(isNull(value)) || t.isTrue(t.eq(readByte(st, slot).prov, object(value)));
+}
+
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
   // Distribute only choices of slots in fixed objects. Other leaves can be
@@ -3847,7 +3874,9 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
 void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
   if (ps.empty())
     return;
-  unsigned width = std::max(1u, llvm::Log2_64_Ceil(ps.size() + 1));
+  // A previous iteration may have skipped the asm, leaving some bytes
+  // unwritten. Integer provenance alone would lose invalid-pointer checks.
+  unsigned width = std::max(1u, llvm::Log2_64_Ceil(ps.size() + 1 + trackGarbage));
   SmallVector<uint64_t, 8> pending;
   for (Term p : ps) {
     uint64_t id = t.constant(object(p))->getZExtValue();
@@ -3878,6 +3907,9 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
                            Term pick = t.select(selectors, j);
                            Term value = t.bv(IntProvenance, ObjBits);
                            unsigned tag = 0;
+                           if (trackGarbage)
+                             value = t.ite(t.eq(pick, t.bv(++tag, width)),
+                                           t.bv(GarbageProvenance, ObjBits), value);
                            for (Term p : targets)
                              value = t.ite(t.eq(pick, t.bv(++tag, width)), object(p), value);
                            return value;
@@ -3952,12 +3984,17 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   // call holds one, so that a later call reaches them again.
   auto provenance = [&] {
     Term prov = t.bv(IntProvenance, ObjBits);
-    if (held.empty())
+    // Only the arbitrary header must also cover bytes no call has
+    // written yet. Keep ordinary body-call effects unchanged.
+    bool unwritten = independentProvenance && trackGarbage;
+    if (held.empty() && !unwritten)
       return prov;
     std::string id = std::to_string(fresh++);
-    unsigned width = std::max(1u, llvm::Log2_64_Ceil(held.size() + 1));
+    unsigned width = std::max(1u, llvm::Log2_64_Ceil(held.size() + 1 + unwritten));
     Term pick = t.symbol("havoc_provenance#" + id, s.mkBVSort(width));
     uint64_t tag = 0;
+    if (unwritten)
+      prov = t.ite(t.eq(pick, t.bv(++tag, width)), t.bv(GarbageProvenance, ObjBits), prov);
     for (const auto &[x, where] : held)
       prov = t.ite(t.land(where, t.eq(pick, t.bv(++tag, width))),
                    t.bv(x, ObjBits), prov);

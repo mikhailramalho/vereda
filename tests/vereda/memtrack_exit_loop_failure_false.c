@@ -1,4 +1,4 @@
-// RUN: --property-file %S/properties/valid-memsafety.prp
+// RUN: --property-file %S/properties/valid-memsafety.prp --force-malloc-success=false
 // EXPECT: ^FALSE_MEMTRACK$
 // As memtrack_exit_loop_failure.c, but the second iteration drops the list
 // before it, so an allocation failing in the third exits with the first

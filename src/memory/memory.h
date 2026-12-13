@@ -118,8 +118,16 @@ public:
   size_t objectCount() const { return objects.size(); }
   // Whether the walk has allocated a heap object on any path so far.
   bool anyHeap() const { return firstHeap < objects.size(); }
-  // Snapshot of the object table for rolling back suffix-only allocations in
-  // incremental BMC when no layout, bases, or sizes constraints were emitted.
+  // Induction can retract layout and table constraints, including rows
+  // for prefix objects whose addresses were first used in the suffix.
+  struct LayoutMark {
+    encode::Term end, bases, sizes;
+    llvm::DenseSet<uint64_t> baseRows;
+    bool allBaseRows;
+    std::vector<bool> laidOut;
+  };
+  LayoutMark markLayout() const;
+  void rollbackLayout(LayoutMark mark);
   struct ObjectMark {
     size_t objects = 0;
     uint64_t reserved = 1;
@@ -228,6 +236,9 @@ public:
   State merge(llvm::ArrayRef<std::pair<encode::Term, const State *>> arms);
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
+  // Whether later allocations leave this pointer load unchanged when
+  // the slot itself is invariant.
+  bool stablePointerSource(const State &st, encode::Term slot, encode::Term value);
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.

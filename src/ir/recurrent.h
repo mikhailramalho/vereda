@@ -10,6 +10,8 @@
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/IntrinsicInst.h>
 
+namespace llvm { class DominatorTree; }
+
 namespace vereda::ir {
 inline bool recurrentIntegerObject(llvm::Type *ty) {
   if (ty->isIntegerTy())
@@ -70,44 +72,14 @@ inline bool recurrentOverflowField(const llvm::Instruction &i) {
   return e && e->getNumIndices() == 1 && *e->idx_begin() < 2 &&
          recurrentOverflow(e->getAggregateOperand());
 }
-// Every intermediate address stays within the same statically sized object.
-// Thus an inbounds promise on these constant GEPs cannot introduce poison.
-inline const llvm::GlobalVariable *recurrentGlobal(const llvm::Value *v,
-                                                   const llvm::DataLayout &dl,
-                                                   uint64_t bytes = 0,
-                                                   uint64_t align = 1) {
-  uint64_t offset = 0;
-  while (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
-    unsigned bits = dl.getIndexTypeSizeInBits(gep->getType());
-    if (!bits || bits > 64 || gep->getInRange() ||
-        !recurrentIntegerObject(gep->getSourceElementType()))
-      return nullptr;
-    uint64_t max = (uint64_t(1) << (bits - 1)) - 1;
-    for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep);
-         it != end; ++it) {
-      auto *index = llvm::dyn_cast<llvm::ConstantInt>(it.getOperand());
-      if (!index || index->isNegative() ||
-          index->getValue().getActiveBits() >= bits)
-        return nullptr;
-      uint64_t stride = dl.getTypeAllocSize(it.getIndexedType());
-      uint64_t n = index->getZExtValue();
-      if (offset > max || (stride && n > (max - offset) / stride))
-        return nullptr;
-      offset += n * stride;
-    }
-    v = gep->getPointerOperand();
-  }
-  auto *g = llvm::dyn_cast<llvm::GlobalVariable>(v);
-  if (!g || !g->hasInitializer() || g->isThreadLocal() ||
-      g->isExternallyInitialized() ||
-      !recurrentIntegerObject(g->getValueType()) ||
-      !recurrentInitialiser(g->getInitializer()))
-    return nullptr;
-  uint64_t size = dl.getTypeAllocSize(g->getValueType());
-  return offset <= size && bytes <= size - offset &&
-                 g->getAlign().valueOrOne().value() >= align &&
-                 offset % align == 0
-             ? g
-             : nullptr;
-}
+// Inclusive bounds on the starting offset of an access. Globals still
+// require a single constant address.
+struct RecurrentRange {
+  uint64_t first = 0, last = 0;
+};
+const llvm::Value *recurrentAddress(const llvm::Value *v, const llvm::DataLayout &dl,
+                                    uint64_t bytes = 0, uint64_t align = 1,
+                                    RecurrentRange *range = nullptr);
+bool recurrentArray(llvm::AllocaInst &a, const llvm::DominatorTree &dt, bool prepared);
+bool recurrentArrayCall(llvm::CallInst &c, bool prepared);
 } // namespace vereda::ir

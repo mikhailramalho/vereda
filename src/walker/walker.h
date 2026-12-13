@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace llvm { class DominatorTree; class LoopInfo; }
+namespace llvm { class CallBase; class DominatorTree; class LoopInfo; }
 namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
@@ -38,6 +38,13 @@ enum class Property {
   // No failure: a path ends only by ending the run, and the unwinding and
   // recursion checks say whether the bound left some run unfinished.
   Termination,
+};
+
+// Source properties encountered across the base and step walks. Keep
+// their normal claim identities, without retaining solver terms.
+struct ProofProperties {
+  std::set<std::pair<const void *, const void *>> seen;
+  checks::Checks list;
 };
 
 // The base walk's or inductive step's loop-header candidates (analysis/candidates.h). The
@@ -76,9 +83,17 @@ struct Candidates {
   std::map<const llvm::BasicBlock *, std::vector<BaseVisit>> firstBaseVisits;
   // Disabled once the one-shot producer has consumed the observations.
   bool observeBaseHeaders = true;
+  ProofProperties *properties = nullptr;
 };
 
-// Encode an extra candidate's violation on a recorded reachable base visit.
+// Guarded operands of a depth-one step. The arbitrary header and any
+// preceding loops supply hypotheses. The back edge supplies the goals.
+struct CandidateTransition {
+  using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
+  Visits hypotheses, goals;
+};
+
+// Encode an extra candidate's violation on a recorded header visit.
 // Missing operands or unsupported guards leave it for the ordinary step.
 std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &candidate,
                                                const Candidates::BaseVisit &visit,
@@ -133,6 +148,8 @@ struct Options {
   unsigned induction = 0;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
+  // For a repeated header, select one invocation by its calls, innermost first.
+  std::vector<const llvm::CallBase *> inductionPath;
   // Inner loops whose reachable checked cut requested a transition instead.
   std::vector<const llvm::BasicBlock *> abstractInner;
   // Transitions whose inconclusive obligations requested checked hypotheses.
@@ -142,6 +159,7 @@ struct Options {
   // Header candidates: checked without assumptions at every base visit,
   // or checked/assumed by the inductive step. None outside k-induction.
   Candidates *candidates = nullptr;
+  CandidateTransition *candidateTransition = nullptr;
   // Repeated states in an arithmetic-ineligible original graph are only
   // requests for a checked proof, never NonTermination claims.
   std::vector<encode::Term> *checkedLassoCandidates = nullptr;
@@ -157,9 +175,20 @@ struct Options {
   std::string *incomplete = nullptr;
 };
 
+// Incoming calls outside loop bodies. Enumerate paths lazily so a chain of
+// wrappers with two calls each needs no expanded graph or solver per path.
+struct InductionCalls {
+  using Path = std::vector<const llvm::CallBase *>;
+  std::map<const llvm::Function *, Path> incoming;
+  // Empty for a unique invocation.
+  Path firstRepeated(const llvm::BasicBlock &header) const;
+  bool next(Path &path) const;
+};
+
 // Headers of reachable outer loops, in a stable order. The induction walk audits shape
 // and calls before using them. An empty list selects the existing single-loop mode.
-std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry);
+std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry,
+                                                       InductionCalls *calls = nullptr);
 
 // Walks entry and everything it calls, binding values in the encoder and
 // appending checks and trace steps. Returns an error for IR it cannot
@@ -218,10 +247,10 @@ llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &
 
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the
-// suffix walked after it between bounds. A walk starts afresh at the next bound
+// suffix walked after it between bounds. A base walk starts afresh
 // when that suffix adds global solver constraints, or when the first cut could
 // not be saved (inside an array loop summary, say).
-// In induction mode the checkpoint precedes the checked iteration, so the
+// In induction mode the checkpoint scopes the checked iteration's constraints. The
 // next bound replays it as a hypothesis and retains the arbitrary-state prefix.
 class Incremental {
 public:

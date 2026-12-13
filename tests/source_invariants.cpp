@@ -186,6 +186,22 @@ exit:
         missing.ifSignedLE = std::pair{zero, unavailableModule->getFunction("f")->getArg(1)};
         assert(!sourceInvariant(missing));
       }
+      // A snapshot may be read as the cell only if every path to the
+      // header preserves it, including the first entry and the backedge.
+      for (unsigned write : {0u, 1u, 2u}) {
+        auto ir = text;
+        std::string ty = "i" + std::to_string(width);
+        std::string store = "  store " + ty + " 1, ptr @i\n";
+        ir.insert(ir.find("  br label %head"), "  %snapshot = load " + ty +
+                  ", ptr @i\n" + (write == 1 ? store : ""));
+        if (write == 2)
+          ir.insert(ir.rfind("  br label %head"), store);
+        auto loaded = parseAssemblyString(ir, diagnostic, context);
+        assert(loaded);
+        auto &entry = loaded->getFunction("f")->getEntryBlock();
+        Candidate snapshot{entry.getNextNode(), {{&entry.front(), APInt(width, 1)}}, c.allowed};
+        assert(sourceInvariant(snapshot).has_value() == (write == 0));
+      }
       for (unsigned guard : {0u, 1u, 2u}) {
         // Keep the sanitizer pass from instrumenting thousands of locals
         // in one stack frame. Each group has independent test inputs.
