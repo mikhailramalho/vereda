@@ -54,6 +54,13 @@ struct LoopWrites {
 // This proves its destination, not that the address stays private.
 const llvm::AllocaInst *frameLocalAddress(const llvm::Value *v);
 
+// Recognize the address operand of a non-atomic volatile load or store.
+bool volatileAddressUse(const llvm::Use *u);
+
+// Test all capture components, including returns, under the walker's
+// semantics for volatile stack accesses.
+bool localAddressCaptured(const llvm::AllocaInst *a);
+
 // Capture proof allowing bounded integer round trips and stores into frame
 // locals whose bytes and addresses cannot be observed.
 bool framePrivateLocal(const llvm::AllocaInst *a);

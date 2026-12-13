@@ -129,6 +129,18 @@ public:
     productAbstraction = true;
     preserveProductWidth = preserveWidth;
   }
+  // Keep the claim and its reader's products at the same original width.
+  // This does not enable expansion in the ordinary arithmetic builders.
+  void preserveProductWidths() { preserveProductWidth = true; }
+  void polynomialVariable(Ref value) {
+    if (preserveProductWidth && value.isBV())
+      polynomialVariables.insert(value.id());
+  }
+  // Explicitly collect a pointwise value under its frame choices, modulo
+  // 2^w, with at most 64 coefficients and degree 64. Unsupported or larger
+  // expressions retain their exact unexpanded operations. Current counters
+  // stay atomic even when their values name the preceding iteration plus one.
+  Ref pointwisePolynomial(Ref value);
   // Enable only on the inductive step. Each function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -630,6 +642,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   std::vector<Division> divisions;
   bool productAbstraction = false;
   bool preserveProductWidth = false;
+  llvm::DenseSet<const void *> polynomialVariables;
+  Ref polynomialBinary(Ref a, Ref b, Op op);
   llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat

@@ -167,18 +167,46 @@ static bool unreadLocal(const Value *slot, const Function *owner) {
   return true;
 }
 
+// LLVM allows a volatile access to expose its address to the environment.
+// The walker models these stack accesses as ordinary memory operations.
+// Only the address operand stays private. Even in a self-store, the value
+// operand must still be visited independently.
+bool volatileAddressUse(const Use *u) {
+  if (auto *load = dyn_cast<LoadInst>(u->getUser()))
+    return load->isVolatile() && !load->isAtomic();
+  if (auto *store = dyn_cast<StoreInst>(u->getUser()))
+    return store->isVolatile() && !store->isAtomic() &&
+           u == &store->getOperandUse(StoreInst::getPointerOperandIndex());
+  return false;
+}
+
+namespace {
+struct LocalCaptureTracker : CaptureTracker {
+  bool escaped = false;
+  void tooManyUses() override { escaped = true; }
+  bool shouldExplore(const Use *u) override { return !volatileAddressUse(u); }
+  Action captured(const Use *, UseCaptureInfo ci) override {
+    escaped |= capturesAnything(ci.UseCC);
+    return escaped ? Stop : Continue;
+  }
+};
+} // namespace
+
+bool localAddressCaptured(const AllocaInst *a) {
+  LocalCaptureTracker tracker;
+  PointerMayBeCaptured(a, &tracker);
+  return tracker.escaped;
+}
+
 bool framePrivateLocal(const AllocaInst *a) {
   if (!a->isStaticAlloca())
     return false;
-  if (!capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
-                                           capturesAnything).WithRet))
+  if (!localAddressCaptured(a))
     return true;
-  struct Tracker : CaptureTracker {
+  struct Tracker : LocalCaptureTracker {
     const AllocaInst *a;
     SmallPtrSet<const Value *, 32> seen;
-    bool escaped = false;
     explicit Tracker(const AllocaInst *a) : a(a) {}
-    void tooManyUses() override { escaped = true; }
     bool addresses(const Value *root) {
       SmallVector<const Value *, 8> work{root};
       SmallPtrSet<const Value *, 16> pointers;
@@ -241,8 +269,7 @@ bool framePrivateLocal(const AllocaInst *a) {
           store && u == &store->getOperandUse(0) &&
           unreadLocal(store->getPointerOperand(), a->getFunction()))
         return ContinueIgnoringReturn;
-      escaped |= capturesAnything(ci.UseCC);
-      return escaped ? Stop : Continue;
+      return LocalCaptureTracker::captured(u, ci);
     }
   } tracker(a);
   PointerMayBeCaptured(a, &tracker);
@@ -428,13 +455,26 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
     }
     if (auto *c = dyn_cast<CallBase>(v)) {
       const Function *f = ir::calledFunction(*c);
-      // The walker gives these builtins a fresh value of the call's type.
-      // Integer and floating results have no pointer provenance. Ordinary
-      // calls, defined functions and pointer-valued nondeterminism still
-      // require a separate proof.
-      if (!f || !f->isDeclaration() || !f->getName().starts_with("__VERIFIER_nondet_") ||
-          !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
+      if (!f || !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
         return true;
+      if (f->isDeclaration()) {
+        // These paths bind a fresh scalar, independently of the memory
+        // havoc. Other declarations may have special return models.
+        if (!f->getName().starts_with("__VERIFIER_nondet_") &&
+            !f->getName().starts_with("__vereda_unknown_target"))
+          return true;
+        continue;
+      }
+      // Follow every return just like an SSA merge. This exact site must
+      // belong to the scanned graph. A preheader call to the same helper
+      // could otherwise borrow the loop's proof for its arguments.
+      auto sites = callers.find(f);
+      if (sites == callers.end() || !is_contained(sites->second, c) ||
+          c->getType() != f->getReturnType())
+        return true;
+      for (const BasicBlock &bb : *f)
+        if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+          work.push_back(ret->getReturnValue());
       continue;
     }
     if (auto *i = dyn_cast<Instruction>(v)) {

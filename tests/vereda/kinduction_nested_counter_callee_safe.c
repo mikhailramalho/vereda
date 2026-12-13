@@ -7,7 +7,7 @@ extern unsigned __VERIFIER_nondet_uint(void);
 unsigned value;
 static void inner(unsigned n) {
   for (unsigned j = 0; j < n; j += __VERIFIER_nondet_uint() ? 1 : 2) {
-    value += 2;
+    value += __VERIFIER_nondet_uint() ? 2 : 4; // not a constant step, so no parity candidate
   }
 }
 int main(void) {

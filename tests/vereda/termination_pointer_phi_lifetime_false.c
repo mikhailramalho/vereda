@@ -1,6 +1,6 @@
 // RUN: -m32 --property termination --unwind 3
 // RUN: -m64 --property termination --unwind 3
-// The lifetime refusal must not turn into TRUE.
+// Admitting tmp must not hide the infinite loop at offset 17.
 // EXPECT: ^UNKNOWN$
 // EXPECT-NOT: ^TRUE$
 extern unsigned __VERIFIER_nondet_uint(void);
