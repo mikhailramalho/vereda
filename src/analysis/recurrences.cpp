@@ -411,7 +411,7 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop,
       out.push_back({loop.getHeader(), {{counter->phi, one}, {&phi, -one}, {start, one}},
                      {nonnegative.add(counter->start)}});
     }
-    if (hasModulus)
+    if (hasModulus && llvm::any_of(deltas, [](const APInt &d) { return d.isZero(); }))
       conditionalBounds(out, loop, counter, &phi, initial, deltas);
   }
 }
@@ -525,8 +525,12 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
         }
         Value *entry = isa<SCEVConstant>(start) ? cast<SCEVConstant>(start)->getValue()
                                                 : cast<SCEVUnknown>(start)->getValue();
+        size_t firstClaim = out.size();
         if (proposeRemainders(out, *l, effect.global, entry, deltas))
           conditionalBounds(out, *l, counter, effect.global, dyn_cast<ConstantInt>(entry), deltas);
+        if (deltas.size() > 1)
+          for (size_t n = firstClaim; n < out.size(); ++n)
+            out[n].conditionalGlobal = true;
       }
     }
   }

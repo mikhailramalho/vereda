@@ -60,6 +60,10 @@ struct Candidate {
   // checked locally by each step that uses this store.
   const llvm::Value *prefixStore = nullptr;
 
+  // Producer metadata, independent of the claim's identity. A conditional
+  // global counter gets a proof attempt with its residue and supporting bounds.
+  bool conditionalGlobal = false;
+
   bool operator==(const Candidate &other) const {
     return header == other.header && prefixStore == other.prefixStore && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&

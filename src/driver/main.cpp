@@ -2032,7 +2032,22 @@ static int run(int argc, char **argv) {
         size_t proposed = stepCandidates[j].list.size();
         llvm::erase_if(stepCandidates[j].list, atRetired);
         bool assumedRetired = stepCandidates[j].list.size() != proposed;
-        if (assumedRetired) {
+        // A settled inconclusive step has already tried the conditional
+        // global claims. Retire them together at this header before extending
+        // the walk. A fresh walk cannot inherit their assumptions. The list
+        // change below also invalidates every other step that read them.
+        if (!*holds && !abstracted && !assumedRetired && !linearOnly)
+          llvm::erase_if(stepCandidates[j].list, [&](const auto &c) {
+            // A single-loop step uses a null selector.
+            if (!c.conditionalGlobal || (stepHeaders[j] && c.header != stepHeaders[j]) ||
+                !is_contained(stepCandidates[j].headers, c.header))
+              return false;
+            info() << "Retiring inconclusive loop invariant candidate "
+                   << c.describe(candidateSlots) << "\n";
+            return true;
+          });
+        if (stepCandidates[j].list.size() != proposed) {
+          stepCandidates[j].evidence.clear();
           stepCandidates[j].checks.clear();
           retainedSteps[j].reset();
         }

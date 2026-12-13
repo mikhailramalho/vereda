@@ -46,6 +46,34 @@ all three iterations produces 4,294,967,292, then UINT_MAX, then 2.
 The initial residue holds, but preservation fails and the exit check
 has a reachable violation.
 
+## When the residue leaves the step inconclusive
+
+The review of #1747 found a lost answer when the error was reachable
+after 400 iterations. The residue and both bounds were inductive, but
+the error tested equality with 2397, itself a multiple of three. Resuming
+the strengthened step carried the extra obligations into every extension.
+The solver could spend the entire run there before the base reached the
+error.
+
+Only the new conditional global proposals carry a marker. If their own
+header's step settles inconclusively after trying them, the driver removes
+the surviving group and discards the retained walk and solver. The usual
+candidate-list synchronization invalidates other steps that read the
+changed header. The inconclusive result cannot establish safety. A later
+proof needs the checks for the remaining claims and the property without
+any of the retired assumptions. The concrete base is unchanged.
+
+A step with an abstract inner loop can still refine. A restricted linear
+query can still get its full query. Neither retires the group. A successful
+step keeps its claims for use by other loops and for the witness. Fixed
+global strides retain their existing treatment, and local phis again
+require a zero alternative for these bounds.
+
+The deep regression checks equality with 297. No iteration can add more
+than six, and 49 additions of six followed by three reach the target in
+50 iterations. The test checks retirement and a real FAILED verdict at
+both widths without encoding a timing threshold.
+
 ## Results
 
 With the same front end, ILP32 data model, unreach-call property,
@@ -60,5 +88,11 @@ With both nondeterministic calls returning one, Clang ASan and UBSan
 give exit zero and the deliberate error trap respectively. The sandbox
 blocked native i386 execution with SIGSYS, so the 32-bit binaries ran
 under qemu-i386. The 64-bit runs were native.
+
+After the review fix, c13_false, c16_false, c17_false, c19_false and
+c20_false all return FAILED at both widths within twice the corresponding
+merge-base time. The c19_false step at depth 255 has five checks and
+the base reaches the violation at bound 511. Both c01_safe and c03_safe
+still prove at bound one. All 48 focused CTest entries passed.
 
 Follow-up issues: Global updates through multiple stores and repeated mixed strides still need a representation of combined effects.
