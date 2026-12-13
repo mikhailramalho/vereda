@@ -55,13 +55,12 @@ global by two. Both widths move from a k = 5 proof on main to a k = 1
 proof, so the regression now requires the earlier proof.
 
 Using LLVM 23, the YAML data models, unreach-call and k-induction through
-k = 4, main at d7e67cdc8 and the worktree gave identical results on all 45
+k = 4, main at d7e67cdc8 and the change gave identical results on all 45
 inputs. There were 26 SUCCESSFUL, 13 UNKNOWN and six timeouts (sumt4 through
 sumt9). All 26 answers match the YAML. Three expected-false inputs remained
 UNKNOWN. The screen covered 25 loops-crafted-1, 11 loop-invgen, six loop-lit
 and three loop-new inputs. The wall limit was 12 seconds with 30-second
-retries. I discarded runs with missing temporary bitcode and used separate
-scratch directories for the retries. The remaining difference on the Apache
+retries. The remaining difference on the Apache
 sep reducer disappeared with an isolated 120-second limit on both binaries.
 Both proved it at k = 2. These limits apply only to the test harness.
 
@@ -69,9 +68,8 @@ Both widths prove the pointer, caller and byte-slice reductions at k = 1
 and the variable-trip case at k = 2. The pointer proof drops a separate
 remainder-by-three proposal, which unsigned wrap can violate. Both zero-start
 relations in the caller example are dropped. The four twins remain FAILED
-on both binaries. The 30 focused CTest runs passed. With Clang 21 ASan and
+on both binaries. The 30 focused CTest runs passed. kinduction_nested_counter_callee_safe now adds 2 or 4 in its inner loop, so the new parity candidate does not apply and the test keeps its #1157 proof at bound 5. With Clang ASan and
 UBSan, deterministic inputs gave exit zero on safe cases and the reach_error
-stub's 77 on the twins. LP64 ran directly. The sandbox rejects i386 execution
-with SIGSYS, so qemu-i386 ran the instrumented ILP32 programs.
+stub's 77 on the twins.
 
-Follow-up issues: dynamic alias targets, symbolic trip counts correlated with a caller counter, and caller-specific starts without a saved value.
+Follow-up issues: #1756 (dynamic alias targets, symbolic trip counts correlated with a caller counter, and caller-specific starts without a saved value).
