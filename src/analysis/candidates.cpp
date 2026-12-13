@@ -514,7 +514,7 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         !c.modulus && !c.ifSignedLE && !c.allowed.empty() &&
         !c.allowed.front().isFullSet()) {
       bounded.insert(c.terms.front().first);
-      if (!c.allowed.front().isSingleElement())
+      if (c.allowed.size() > 1 || !c.allowed.front().isSingleElement())
         varyingAtHeader.emplace(c.header, c.terms.front().first);
     }
   SmallPtrSet<Function *, 16> reachable;

@@ -161,6 +161,8 @@ static cl::opt<bool> explicitStateSearch("explicit-state-search",
 static vereda::driver::Parallel workers;
 static cl::opt<bool> kInductionParallel("k-induction-parallel",
     cl::desc("Run k-induction with concurrent base and inductive steps"));
+static cl::opt<bool> simplePath("simple-path",
+    cl::desc("Restrict unreach-call k-induction to distinct audited loop states"));
 static cl::list<std::string> invariantMarkers("invariant-markers", cl::Hidden);
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
 static cl::opt<bool> incrementalBMC(
@@ -728,6 +730,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.uninitCheck = ubUninitCheck && property == Property::All;
       opts.pragmaBounds = false;
       opts.induction = k;
+      opts.simplePath = simplePath;
       opts.candidates = &candidates;
       if (k == 1 && abstractInner.empty())
         opts.candidateTransition = &state.transition;
