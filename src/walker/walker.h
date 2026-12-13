@@ -222,10 +222,10 @@ llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &
 
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the
-// suffix walked after it between bounds. A walk starts afresh at the next bound
+// suffix walked after it between bounds. A base walk starts afresh
 // when that suffix adds global solver constraints, or when the first cut could
 // not be saved (inside an array loop summary, say).
-// In induction mode the checkpoint precedes the checked iteration, so the
+// In induction mode the checkpoint scopes the checked iteration's constraints. The
 // next bound replays it as a hypothesis and retains the arbitrary-state prefix.
 class Incremental {
 public:

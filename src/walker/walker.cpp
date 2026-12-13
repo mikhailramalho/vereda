@@ -143,7 +143,7 @@ struct RecurrentState {
   Term saved;
   SmallVector<Term, 2> phis;
   SmallVector<Term, 8> memory;
-  // The global bytes the loop stores to.
+  // The persistent bytes the loop and its callees can store to.
   SmallVector<Term, 8> addresses;
 };
 
@@ -307,6 +307,7 @@ public:
     threads = create && !create->use_empty();
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
+    preparePrefixPolynomials(m);
   }
 
   void entry(Function &f) {
@@ -463,7 +464,8 @@ public:
   }
 
   void finalizeStopped() {
-    if (stopped && !stopped->immediate && t.constraintsEpoch() != stopped->epoch) {
+    if (stopped && !stopped->constraints && !stopped->immediate &&
+        t.constraintsEpoch() != stopped->epoch) {
       enc.discardCheckpoint();
       stopped.reset();
     }
@@ -487,9 +489,15 @@ public:
     for (size_t j = 0; j < saved.checks; ++j)
       checks[j].violated = saved.violated[j];
     trace.truncate(saved.trace);
-    if (!saved.immediate && mem.objectCount() > saved.memMark.objects) {
+    if (saved.constraints) {
+      t.rollbackConstraints(*saved.constraints);
+      unsatGuards.clear();
+    }
+    if (!saved.immediate && (saved.layout || mem.objectCount() > saved.memMark.objects)) {
       trace.truncateObjects(saved.memMark.objects, mem.objectCount());
       mem.rollbackObjects(saved.memMark);
+      if (saved.layout)
+        mem.rollbackLayout(std::move(*saved.layout));
     }
     if (saved.immediate) {
       claims.erase({saved.loop, nullptr});
@@ -569,6 +577,10 @@ private:
     cp.reachError = reachError;
     cp.site = site;
     cp.callers = callStack;
+    if (opts.induction && l == inductionLoop && l) {
+      cp.constraints = t.markConstraints();
+      cp.layout = mem.markLayout();
+    }
     cp.epoch = t.constraintsEpoch();
     cp.memMark = mem.markObjects();
     stopped = std::move(cp);
@@ -1936,16 +1948,20 @@ private:
       for (Value *v : inst.operands())
         if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
-             !ir::recurrentGlobal(v, dl)))
+             !ir::recurrentAddress(v, dl)))
           return false;
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-          !isa<GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
+          !isa<AllocaInst, GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
         return false;
       switch (inst.getOpcode()) {
+      case Instruction::Alloca:
+        if (!ir::recurrentArray(cast<AllocaInst>(inst), info(f).dt, true))
+          return false;
+        break;
       case Instruction::Load: {
         auto &ld = cast<LoadInst>(inst);
         if (!ld.isSimple() ||
-            !ir::recurrentGlobal(ld.getPointerOperand(), dl,
+            !ir::recurrentAddress(ld.getPointerOperand(), dl,
                                  dl.getTypeStoreSize(ld.getType()),
                                  ld.getAlign().value()))
           return false;
@@ -1954,7 +1970,7 @@ private:
       case Instruction::Store: {
         auto &st = cast<StoreInst>(inst);
         if (!st.isSimple() || !st.getValueOperand()->getType()->isIntegerTy() ||
-            !ir::recurrentGlobal(
+            !ir::recurrentAddress(
                 st.getPointerOperand(), dl,
                 dl.getTypeStoreSize(st.getValueOperand()->getType()),
                 st.getAlign().value()))
@@ -1962,7 +1978,7 @@ private:
         break;
       }
       case Instruction::GetElementPtr:
-        if (!ir::recurrentGlobal(&inst, dl))
+        if (!ir::recurrentAddress(&inst, dl))
           return false;
         break;
       case Instruction::ICmp:
@@ -2000,7 +2016,7 @@ private:
         break;
       case Instruction::Call: {
         auto &c = cast<CallInst>(inst);
-        if (ir::recurrentOverflow(&c))
+        if (ir::recurrentOverflow(&c) || ir::recurrentArrayCall(c, true))
           break;
         Function *callee = ir::calledFunction(c);
         if (!callee || c.hasOperandBundles())
@@ -2053,16 +2069,15 @@ private:
       phis.push_back(balancedPhi(arrivals, reached, p++));
     if (state.phis.empty())
       state.phis = phis;
-    // Between two header visits only the loop body and the audited functions
-    // it calls run, storing only to constant global addresses, so a byte none
-    // of their stores writes keeps its value and initialisation at both
-    // visits, and no admitted operation ends a global's lifetime. Compare only
-    // the stored bytes, collected once per loop.
+    // Only globals and this activation's private arrays persist across
+    // visits. Callee arrays cannot escape and every read is initialised
+    // afresh. Include all possible destinations of a masked store, even
+    // ones it does not select on the first traversal.
     if (!state.saved) {
       state.saved = t.boolean(false);
       Function &f = *l->getHeader()->getParent();
       const DataLayout &dl = f.getParent()->getDataLayout();
-      DenseSet<std::pair<const GlobalVariable *, uint64_t>> seen;
+      DenseSet<std::pair<const Value *, uint64_t>> seen;
       SmallVector<BasicBlock *, 32> blocks(l->blocks());
       SmallPtrSet<Function *, 8> callees;
       for (size_t b = 0; b < blocks.size(); ++b)
@@ -2070,18 +2085,24 @@ private:
           if (auto *c = dyn_cast<CallInst>(&inst))
             if (Function *callee = ir::calledFunction(*c);
                 callee && !callee->isDeclaration() && callees.insert(callee).second)
-              for (BasicBlock &block : *callee)
-                blocks.push_back(&block);
+              for (BasicBlock *block : ReversePostOrderTraversal<Function *>(callee))
+                blocks.push_back(block);
           auto *st = dyn_cast<StoreInst>(&inst);
           if (!st)
             continue;
-          APInt offset(dl.getIndexTypeSizeInBits(st->getPointerOperandType()), 0);
-          auto *g = cast<GlobalVariable>(
-              st->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, offset, true));
-          Term pointer = mem.global(g);
+          ir::RecurrentRange range;
           uint64_t size = dl.getTypeStoreSize(st->getValueOperand()->getType());
-          for (uint64_t i = offset.getZExtValue(); i < offset.getZExtValue() + size; ++i)
-            if (seen.insert({g, i}).second)
+          const Value *base = ir::recurrentAddress(st->getPointerOperand(), dl, size,
+                                                   st->getAlign().value(), &range);
+          Term pointer;
+          if (auto *a = dyn_cast<AllocaInst>(base)) {
+            if (a->getFunction() != &f)
+              continue;
+            pointer = enc.bound(a);
+          } else
+            pointer = mem.global(cast<GlobalVariable>(base));
+          for (uint64_t i = range.first; i < range.last + size; ++i)
+            if (seen.insert({base, i}).second)
               state.addresses.push_back(mem.advance(pointer, t.bv(i, mem.pointerBits())));
         }
     }
@@ -2331,13 +2352,21 @@ private:
             !isa<ConstantPointerNull>(cmp->getOperand(1)))
           return nullptr;
       } else if (auto *c = dyn_cast<CallInst>(&i)) {
-        auto *fn = c->getCalledFunction();
+        auto *fn = ir::calledFunction(*c);
         heap.refusal = fn && !fn->isDeclaration() ? "call to a defined function" :
                                                        "unsupported heap call";
         if (!fn || !fn->isDeclaration() || c->hasOperandBundles())
           return nullptr;
         StringRef n = fn->getName();
         heap.refusal = n; // The module owns this name until the audit is done.
+        // Clang can call an old-style declaration T (...) as T (). The
+        // walker supplies a fresh integer by name for either call type.
+        if (n.starts_with("__VERIFIER_nondet_") && n != "__VERIFIER_nondet_memory" &&
+            c->arg_empty() && fn->arg_empty() && c->getType()->isIntegerTy() &&
+            c->getType() == fn->getReturnType())
+          continue;
+        if (!c->getCalledFunction())
+          return nullptr;
         if (n == "realloc") {
           heap.refusal = "heap reallocation";
           return nullptr;
@@ -2368,11 +2397,9 @@ private:
           if (!c->getType()->isVoidTy() || c->arg_size() != 1 || !base(c->getArgOperand(0)))
             return nullptr;
         } else {
-          bool scalarInput = n.starts_with("__VERIFIER_nondet_") && c->arg_empty() &&
-                             c->getType()->isIntegerTy() && n != "__VERIFIER_nondet_memory";
           bool intrinsic = fn->isIntrinsic() && (c->doesNotAccessMemory() ||
                                                  fn->getIntrinsicID() == Intrinsic::ubsantrap);
-          if (!(n == "reach_error" || n == "abort" || scalarInput || intrinsic) ||
+          if (!(n == "reach_error" || n == "abort" || intrinsic) ||
               containsPointer(i.getType()) || llvm::any_of(c->args(), [](Value *v) {
                 return containsPointer(v->getType());
               }))
@@ -2602,6 +2629,8 @@ private:
 
   // Whether the walk can evaluate c at l's header (analysis/candidates.h).
   static bool evaluable(const analysis::Candidate &c, Loop *l, FunctionInfo &fi) {
+    if (c.witness)
+      return c.header == l->getHeader();
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;
       if (c.header != l->getHeader() || left->getType() != right->getType() ||
@@ -2676,15 +2705,7 @@ private:
       mem.setContext(context);
       std::swap(enc.facts, a.facts);
     });
-    if (c.positiveProduct) {
-      auto [left, right] = *c.positiveProduct;
-      Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
-      return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
-    }
-    SmallVector<std::pair<Term, APInt>, 4> terms;
-    unsigned w = c.allowed[0].getBitWidth();
-    APInt constantSum(w, 0);
-    for (const auto &[v, coefficient] : c.terms) {
+    auto input = [&](const Value *v) {
       Term x;
       if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
         unsigned p = 0;
@@ -2699,6 +2720,36 @@ private:
         x = mem.load(st, mem.global(g), g->getValueType());
       } else
         x = enc.value(v);
+      return x;
+    };
+    if (c.witness) {
+      // Read original operands before binding the private expression. Its
+      // temporaries must never become independent scalar transition inputs.
+      SmallVector<Term, 4> values;
+      for (auto [copy, original] : c.witness->inputs)
+        values.push_back(input(original));
+      auto mark = enc.markBindings();
+      auto *outside = std::exchange(enc.outsideInputs, nullptr);
+      auto undo = make_scope_exit([&] {
+        enc.restoreBindings(mark);
+        enc.outsideInputs = outside;
+      });
+      for (auto [binding, value] : zip(c.witness->inputs, values))
+        enc.bind(binding.first, value);
+      for (Instruction *i : c.witness->instructions)
+        enc.encode(*i);
+      return enc.value(c.witness->result);
+    }
+    if (c.positiveProduct) {
+      auto [left, right] = *c.positiveProduct;
+      Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
+      return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
+    }
+    SmallVector<std::pair<Term, APInt>, 4> terms;
+    unsigned w = c.allowed[0].getBitWidth();
+    APInt constantSum(w, 0);
+    for (const auto &[v, coefficient] : c.terms) {
+      Term x = input(v);
       if (coefficient.getBitWidth() == 1) // a boolean term
         x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
       if (const APInt *k = t.constant(x)) {
@@ -2917,7 +2968,9 @@ private:
 
     // Evaluate the proposal once at a fresh index. Loads are from the
     // immutable snapshot, never the assumed lambda or a previous iteration.
-    Term j = enc.fresh(phi->getType(), "prefix.index");
+    unsigned indexWidth = std::min(width, bits - Log2_32(bytes));
+    Term indexSymbol = enc.fresh(IntegerType::get(ty->getContext(), indexWidth), "prefix.index");
+    Term j = enc.resize(indexSymbol, width, false);
     Term off = t.mul(enc.resize(j, bits, false), t.bv(bytes, bits));
     DenseMap<const Value *, Term> values;
     values[phi] = j;
@@ -2978,6 +3031,8 @@ private:
       value = rhs(store->getValueOperand());
     if (!limit && !value)
       return {};
+    if (value)
+      value = t.pointwisePolynomial(value);
     auto allowed = [&t = t, upper, limit](Term x) {
       return upper ? t.ule(x, limit) : t.ule(limit, x);
     };
@@ -2993,10 +3048,10 @@ private:
     auto expected = [=, this](Term cur) {
       memory::State state = snapshot;
       mem.summarise(state, base, bytes, ty, enc.resize(cur, bits, false),
-                    [&t = t, j, lo, value, bits, width](const Term &n) {
+                    [&t = t, indexSymbol, indexWidth, lo, value, bits, width](const Term &n) {
         Term index = width < bits ? t.extract(n, width - 1, 0)
                    : width > bits ? t.zext(n, width - bits) : n;
-        return std::make_pair(t.ule(lo, index), t.substitute(value, j, index));
+        return std::make_pair(t.ule(lo, index), t.substitute(value, indexSymbol, t.extract(index, indexWidth - 1, 0)));
       });
       return state;
     };
@@ -4045,6 +4100,15 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
+    // Integer havoc cannot reproduce a pointer copied through integer storage
+    // or an untouched byte with garbage provenance. For memory properties
+    // validate even direct destinations with the scalar-object audit below.
+    bool memoryStep = opts.induction && (opts.property == Property::ValidMemSafety ||
+                                         opts.property == Property::ValidMemCleanup ||
+                                         opts.property == Property::ValidFree ||
+                                         opts.memoryLeakCheck);
+    if (memoryStep && writes.mayStoreProvenance)
+      throw Unsupported("a memory induction step storing possible pointer provenance");
     if (writes.externalEffects && writes.mayStoreProvenance)
       throw Unsupported("a loop transition storing possible pointer provenance with an external call");
     // The known-object havoc retains initialised-byte flags. Do not admit
@@ -4061,7 +4125,7 @@ private:
                                                 : "an external call";
       throw Unsupported("a loop transition with " + effect.str() + " under --ub-uninit-check");
     }
-    bool extended = writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
+    bool extended = memoryStep || writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
                     writes.externalEffects ||
                     writes.usesMappedRoots || !writes.pointerRoots.empty();
     if (extended && !writes.scalarOnly)
@@ -4644,8 +4708,8 @@ private:
   // Whether no path satisfies guard. A constant needs no solver call; a
   // counting loop whose condition folds would otherwise ask one per
   // iteration. Answers are memoised by guard id: UNSAT stays valid as
-  // constraints are only added, while SAT is dropped whenever a new global
-  // constraint advances Terms::constraintsEpoch().
+  // constraints accumulate until a step rollback clears it. SAT is dropped
+  // whenever Terms::constraintsEpoch() advances.
   bool unreachable(Term guard) {
     if (t.isTrue(guard))
       return false;
@@ -4914,12 +4978,76 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      // Normalize around this iteration's counter, even when its current
+      // value is the preceding counter plus one. Its square must remain
+      // the same monomial as a prefix instantiated at that counter.
+      if (phi.getType()->isIntegerTy())
+        t.polynomialVariable(r);
       // common() cannot transfer bounds between differently named values.
       learnPhiRange(arrivals, p, r);
       ++p;
     }
 
     walkInstructions(frame, bb.begin(), guard, st);
+  }
+
+  // Select the multiplication instructions feeding a prefix value or a
+  // comparison that reads its array. Stop at loads and phis: neither an
+  // address nor an unrelated scalar recurrence belongs to that expression.
+  void preparePrefixPolynomials(const Module &m) {
+    if (!opts.induction || !opts.candidates)
+      return;
+    SmallPtrSet<const Value *, 8> arrays;
+    auto operands = [](const Value *v, SmallVectorImpl<const Value *> &work) {
+      if (auto *i = dyn_cast<Instruction>(v)) {
+        if (auto *select = dyn_cast<SelectInst>(i)) {
+          work.push_back(select->getTrueValue());
+          work.push_back(select->getFalseValue());
+        } else if (isa<BinaryOperator, CastInst>(i))
+          for (const Value *operand : i->operands())
+            work.push_back(operand);
+      }
+    };
+    SmallPtrSet<const Value *, 32> marked;
+    auto mark = [&](const Value *value) {
+      SmallVector<const Value *, 16> work{value};
+      while (!work.empty()) {
+        const Value *v = work.pop_back_val();
+        if (!marked.insert(v).second)
+          continue;
+        if (auto *i = dyn_cast<BinaryOperator>(v); i && i->getOpcode() == Instruction::Mul)
+          prefixProducts.insert(i);
+        operands(v, work);
+      }
+    };
+    for (const auto &c : opts.candidates->list)
+      if (auto *store = dyn_cast_or_null<StoreInst>(c.prefixStore)) {
+        arrays.insert(getUnderlyingObject(store->getPointerOperand()));
+        mark(store->getValueOperand());
+      }
+    if (arrays.empty())
+      return;
+    for (const Function &f : m)
+      for (const Instruction &inst : instructions(f))
+        if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+            cmp && cmp->getOperand(0)->getType()->isIntegerTy()) {
+          SmallVector<const Value *, 16> work{cmp->getOperand(0), cmp->getOperand(1)};
+          SmallPtrSet<const Value *, 16> seen;
+          bool reader = false;
+          while (!work.empty() && !reader) {
+            const Value *v = work.pop_back_val();
+            if (!seen.insert(v).second)
+              continue;
+            if (auto *load = dyn_cast<LoadInst>(v))
+              reader = arrays.contains(getUnderlyingObject(load->getPointerOperand()));
+            else
+              operands(v, work);
+          }
+          if (reader) {
+            mark(cmp->getOperand(0));
+            mark(cmp->getOperand(1));
+          }
+        }
   }
 
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
@@ -4948,8 +5076,11 @@ private:
         mem.setContext(guard); // the callee's blocks set their own
       }
       else {
-        if (!memoryAccess(frame, inst, guard, st))
+        if (!memoryAccess(frame, inst, guard, st)) {
           enc.encode(inst);
+          if (prefixProducts.contains(&inst))
+            enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
+        }
         if (t.isFalse(guard))
           break;
       }
@@ -6869,13 +7000,27 @@ private:
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
-    bool defer = !returning && !iterating && !summary;
+    // An assumed iteration needs no leak hypothesis. In particular the
+    // stronger check below must never constrain a back edge. A shared exit
+    // graph also requires disjoint guards, unlike separate induction goals.
+    if (opts.induction && assumingIteration)
+      return;
+    bool defer = !opts.induction && !returning && !iterating && !summary;
     Term lost;
     if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap())
-      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
-    else
+    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
+      if (opts.induction) {
+        // Debug variables and active register roots can depend on iterations
+        // before the arbitrary header. Prove reachability from persistent
+        // roots alone. Removing roots can only enlarge the set of leaks.
+        memory::Memory::LeakGraph graph;
+        if (!mem.trackLeaks(graph, guard, st, {}, {}))
+          throw Unsupported("unavailable induction leak graph");
+        lost = mem.untracked(graph);
+      } else
+        lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
+    } else
       return;
     Term violated = t.land(guard, lost);
     if (t.isFalse(violated))
@@ -8138,6 +8283,8 @@ private:
     std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
+    std::optional<encode::Terms::ConstraintMark> constraints;
+    std::optional<memory::Memory::LayoutMark> layout;
     memory::Memory::ObjectMark memMark;
     bool immediate = false;
   };
@@ -8205,6 +8352,7 @@ private:
   // The terms of the values the loop being summarised takes from outside
   // it, by their SCEVs.
   DenseMap<const SCEV *, Term> inputs;
+  SmallPtrSet<const Instruction *, 32> prefixProducts;
   unsigned prefixCount = 0;
   unsigned summaryCount = 0; // names each summary's fresh symbols
   SmallPtrSet<const Loop *, 8> summarised;
