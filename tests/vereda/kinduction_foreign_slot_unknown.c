@@ -1,7 +1,7 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 8
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 8
 // EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: Inductive step unavailable: unsupported: .*object with pointer provenance
+// EXPECT: Inductive step unavailable: unsupported: .*writing a loaded pointer's slot
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);

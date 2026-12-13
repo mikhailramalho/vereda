@@ -3,8 +3,8 @@
 // RUN: --property-file %S/properties/termination.prp --unwind 3 -DWRITE_CONSTANT
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^TRUE$
-// A constant GEP used to read a[3] does not capture a. The bounded loop
-// writes a, so covering its remaining iterations needs this distinction.
+// A constant GEP used to read a[3] does not capture a. Both constant
+// and varying indices write scalar values to the same resolved array.
 extern unsigned __VERIFIER_nondet_uint(void);
 unsigned a[4];
 

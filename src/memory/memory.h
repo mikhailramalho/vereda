@@ -312,8 +312,14 @@ public:
   // The same for the len bytes at p, len a pointer-width term, as set
   // writes them (#760).
   void havoc(State &st, encode::Term p, encode::Term len, std::optional<uint64_t> bound);
+  // Fresh data for a complete resolved object, retaining every byte's
+  // provenance. For a history of scalar stores, each byte independently
+  // may instead have been overwritten with integer provenance.
+  enum class Provenance { Keep, KeepOrInteger };
+  void havocData(State &st, encode::Term p, Provenance mode = Provenance::Keep);
   struct LoopScalarObject {
     encode::Term pointer; // start of one complete possible destination
+    bool pointers;       // some byte may retain a pointer ID
     bool garbage;        // some byte may retain GarbageProvenance
     std::vector<encode::Term> initialised; // old bits, when tracking init
   };
@@ -322,13 +328,13 @@ public:
   // base: varying GEP offsets could write addresses in the outside memory.
   // invariantCondition returns 1/0 for proved true/false, -1 if undecided;
   // its proofs must hold at every header covered by the arbitrary pre-state.
-  // Reject unexplained/integer-derived targets, constants, and provenance
-  // other than integers or garbage. Traversals have no destination budget.
+  // Reject unexplained/integer-derived targets, constants, and unexplained
+  // provenance. Traversals have no destination budget.
   // With init tracking, snapshot every byte before any havoc; unknown sizes
   // or sizes above MaxBytes retain the existing unsupported fallback.
   // The caller must prove root invariance and scalar-only writes, excluding
   // lifetime/allocation effects and initialisation-copy resets. Plain havoc
-  // may use an integer-only plan; garbage must be preserved or rejected.
+  // may use an integer-only plan; other tags require KeepOrInteger.
   // Restore old-or-fresh init bits after havoc, which otherwise marks every
   // byte initialised, including bytes no iteration need have written.
   // This changes no contents, provenance, initialisation, size or liveness.

@@ -86,6 +86,7 @@ bool inductionExternal(const llvm::CallBase &c);
 // just like direct known-object writes.
 // Unknown writes always reject. Copies are not scalar-only and may reset
 // initialization, as can copied load/argument results.
-LoopWrites loopWrites(const llvm::Loop &l);
+// requireExtended applies the same effect audit to direct mixed storage.
+LoopWrites loopWrites(const llvm::Loop &l, bool requireExtended = false);
 
 } // namespace vereda::analysis

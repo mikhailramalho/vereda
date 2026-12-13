@@ -2,10 +2,10 @@
 // RUN: --property-file %S/properties/termination.prp --unwind 3 -DESCAPE=1
 // RUN: --property-file %S/properties/termination.prp --unwind 3 -DESCAPE=2
 // RUN: --property-file %S/properties/termination.prp --unwind 3 -DESCAPE=3
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
-// Storing the constant GEP as a pointer does capture a. The loop must
-// retain its unwinding check when its written object can escape.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^TRUE$
+// The constant GEP escapes after the counted loop. Its scalar stores
+// have a resolved destination even when the address is captured.
 extern unsigned __VERIFIER_nondet_uint(void);
 unsigned a[4];
 unsigned *volatile saved;

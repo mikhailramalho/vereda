@@ -3962,6 +3962,14 @@ private:
     bool extended = memoryStep || writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
                     writes.externalEffects ||
                     writes.usesMappedRoots || !writes.pointerRoots.empty();
+    // A direct object can contain pointer fields even when every loop
+    // store is scalar. Apply the same lifetime/capture audit as for an
+    // indirect destination before admitting such a transition.
+    if (!extended && writes.scalarOnly &&
+        llvm::any_of(writes.objects, [&](const Value *o) { return !holdsNoPointers(o); })) {
+      writes = analysis::loopWrites(*l, true);
+      extended = true;
+    }
     if (extended && !writes.scalarOnly)
       throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
     if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
@@ -3970,12 +3978,13 @@ private:
     struct Plan {
       Term pointer;
       std::vector<Term> init;
+      bool preserve;
     };
     SmallVector<Plan, 8> plans;
     DenseSet<const void *> planned;
-    auto add = [&](Term p, std::vector<Term> init) {
+    auto add = [&](Term p, std::vector<Term> init, bool preserve = false) {
       if (planned.insert(mem.object(p).id()).second)
-        plans.push_back({p, std::move(init)});
+        plans.push_back({p, std::move(init), preserve});
     };
     SmallVector<Term, 8> roots;
     // The arrivals' common facts settle allocation choices, including those
@@ -4089,9 +4098,11 @@ private:
     if (!roots.empty() && !writes.asmEffects) {
       auto objects = mem.loopScalarObjects(st, roots, guard, invariantCondition);
       for (auto &object : objects) {
-        if (object.garbage)
-          throw Unsupported("a loop transition writing an object with garbage provenance");
-        add(object.pointer, std::move(object.initialised));
+        // The lambda's may-edges suffice for aliasing, but cannot prove
+        // that a live allocation remains reachable after scalar overwrites.
+        if (object.pointers && tracksLeaks() && mem.anyHeap())
+          throw Unsupported("a loop transition with mutable pointer edges under leak tracking");
+        add(object.pointer, std::move(object.initialised), object.pointers || object.garbage);
       }
     }
     for (const LoadedSlot &slot : loadedSlots)
@@ -4218,10 +4229,13 @@ private:
     memory::State after = st;
     unsigned index = 0;
     for (Plan &plan : plans) {
-      // Scalar stores cannot add pointer IDs. The new roots were proved
-      // integer-only, while known roots retain the existing static proof.
       memory::State whole = after;
-      mem.havoc(whole, plan.pointer);
+      if (plan.preserve) {
+        assert(prefixes[index].empty());
+        mem.havocData(whole, plan.pointer, memory::Memory::Provenance::KeepOrInteger);
+      } else {
+        mem.havoc(whole, plan.pointer);
+      }
       if (prefixes[index].empty()) {
         after = std::move(whole);
       } else {

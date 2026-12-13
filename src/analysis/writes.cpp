@@ -1011,7 +1011,7 @@ struct Writes {
   }
 };
 
-LoopWrites scan(const Loop &l) {
+LoopWrites scan(const Loop &l, bool requireExtended) {
   Writes w(l);
   for (const BasicBlock *bb : l.blocks())
     for (const Instruction &inst : *bb)
@@ -1029,7 +1029,7 @@ LoopWrites scan(const Loop &l) {
   for (const StoreInst *s : w.result.stores)
     w.result.mayStoreProvenance |=
         storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
-  if (w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
+  if (requireExtended || w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
       w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
@@ -1060,8 +1060,8 @@ LoopWrites scan(const Loop &l) {
 
 } // namespace
 
-LoopWrites loopWrites(const Loop &l) {
-  return scan(l);
+LoopWrites loopWrites(const Loop &l, bool requireExtended) {
+  return scan(l, requireExtended);
 }
 
 } // namespace vereda::analysis

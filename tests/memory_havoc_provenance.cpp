@@ -75,6 +75,11 @@ int main() {
     auto st = mem.initial();
     auto *pointer = llvm::PointerType::get(ctx, 0);
     Term slot = mem.allocate(t.bv(bits / 8, bits), 8, t.boolean(true), false);
+    mem.markGarbage(st, slot);
+    auto scalar = st;
+    mem.havocData(scalar, slot, Memory::Provenance::KeepOrInteger);
+    Term wild = mem.garbage(mem.load(scalar, slot, pointer));
+    assert((*solver)->checkSatAssuming({t.solverTerm(wild)}) == camada::CheckResult::SAT);
     for (bool assembly : {false, true}) {
       auto header = st;
       if (assembly)
@@ -84,6 +89,14 @@ int main() {
       Term invalid = mem.garbage(mem.load(header, slot, pointer));
       assert((*solver)->checkSatAssuming({t.solverTerm(invalid)}) == camada::CheckResult::SAT);
     }
+    // Null's ID is absent from the call graph but can survive a skipped
+    // call, including when another byte has since changed.
+    mem.store(st, slot, mem.null(), pointer);
+    mem.havocCall(st, {slot}, {}, true, true);
+    uint64_t id = t.constant(mem.object(slot))->getZExtValue();
+    Term tag = t.select(st.separate.find({id, 0})->prov, slot);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(tag, mem.object(mem.null())))})
+           == camada::CheckResult::SAT);
   }
 
   for (unsigned bits : {32u, 64u})

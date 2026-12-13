@@ -304,8 +304,23 @@ exit:
   };
   const char *globals = "@pp = global ptr null\n@x = global i32 0\n@ps = global [4 x ptr] "
                         "zeroinitializer\ndeclare void @unknown(i64)\n";
-  // A pointer stored would come back from the havocked pre-state pointing
-  // only to exposed objects.
+  // At an arbitrary header a scalar store may have touched the first
+  // byte of a pointer or left it alone. With zero address bits, the old
+  // object ID still distinguishes a wild offset from converted null.
+  Run mixed(loop("@x = internal global i32 0\n@pp = global ptr @x\n",
+                 "  store volatile i8 0, ptr @pp"), "loop");
+  assert(mixed.error.empty() && mixed.out.size() == 1);
+  auto &header = mixed.out[0].preMem;
+  Term slot = mixed.mem->global(mixed.m->getNamedGlobal("pp"));
+  Term x = mixed.mem->global(mixed.m->getNamedGlobal("x"));
+  Term bits = mixed.mem->load(header, slot, llvm::Type::getInt64Ty(mixed.ctx));
+  Term p = mixed.mem->load(header, slot, llvm::PointerType::get(mixed.ctx, 0));
+  Term zero = mixed.t->eq(bits, mixed.t->bv(0, 64));
+  assert(mixed.sat(mixed.t->land(zero, mixed.t->eq(p, mixed.mem->null()))));
+  assert(mixed.sat(mixed.t->land(zero, mixed.t->eq(mixed.mem->object(p),
+                                                   mixed.mem->object(x)))));
+
+  // A pointer store can introduce an ID absent on entry.
   Run stored(loop(globals, "  %p = getelementptr inbounds [4 x ptr], ptr @ps, i64 0, i64 %i\n"
                            "  store ptr @x, ptr %p"),
              "loop");

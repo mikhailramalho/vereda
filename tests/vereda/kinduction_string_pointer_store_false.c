@@ -1,10 +1,10 @@
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction --max-k-step 7 --no-summarize-array-loops
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction --max-k-step 7 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: a loop transition writing an object that may hold pointers
+// EXPECT-NOT: Inductive step unavailable
 // EXPECT-NOT: Proved by k-induction
 // A later callee writes pointer provenance into the same storage. The
-// induction policy must reject the object even though the loop writes bytes.
+// scalar loop write can be summarized, but the fifth increment overflows.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assume(int);
 #ifdef NATIVE_TEST

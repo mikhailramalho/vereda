@@ -64,7 +64,9 @@ int main() {
   mem.markUninitialised(st, p);
   mem.store(st, q, p, llvm::PointerType::get(ctx, 0));
   auto snapshot = st;
-  assert(rejects({p, q}));
+  assert(rejects({p, q, mem.outside()}));
+  auto mixed = plan({p, q});
+  assert(mixed.size() == 2 && !mixed[0].pointers && mixed[1].pointers);
   assert(st.data == snapshot.data && st.prov == snapshot.prov && st.dead == snapshot.dead &&
          st.init == snapshot.init);
   auto afterRejected = st;
@@ -98,7 +100,11 @@ int main() {
   mem.store(st, source, target, llvm::PointerType::get(ctx, 0));
   mem.copy(st, dest, source, 2048);
   mem.fill(st, source, t.bv(0, 8));
-  assert(rejects({dest}));
+  assert(plan({dest})[0].pointers);
+  mem.havocData(st, dest);
+  Term copied = mem.load(st, dest, llvm::PointerType::get(ctx, 0));
+  assert(s.checkSatAssuming({t.solverTerm(t.lnot(t.eq(mem.object(copied), mem.object(target))))})
+         == camada::CheckResult::UNSAT);
 
   // No destination-count or array-DAG budget: more than 256 choices remain
   // complete. These objects use integer provenance and no init snapshots.
@@ -117,10 +123,7 @@ int main() {
   for (unsigned i = 0; i < 300; ++i)
     ms.prov = t.ite(t.symbol("array_choice" + std::to_string(i), s.mkBoolSort()),
                      ms.prov, integers);
-  bool hiddenPointer = false;
-  try { (void)many.loopScalarObjects(ms, {anchor}, t.boolean(true)); }
-  catch (const Unsupported &) { hiddenPointer = true; }
-  assert(hiddenPointer); // a deep private target must not disappear at a budget
+  assert(many.loopScalarObjects(ms, {anchor}, t.boolean(true))[0].pointers);
 
   Term unknownSize = t.symbol("size", s.mkBVSort(64));
   Term big = mem.allocate(unknownSize, 8, t.boolean(true), false);
@@ -139,10 +142,49 @@ int main() {
   for (Term bit : plans32[0].initialised) assert(t.isFalse(bit));
   Term other32 = m32.allocate(t.bv(4, 32), 4, t.boolean(true), false);
   m32.store(state32, p32, other32, llvm::PointerType::get(ctx, 0));
-  bool pointer32 = false;
-  try { (void)m32.loopScalarObjects(state32, {p32}, t.boolean(true)); }
-  catch (const Unsupported &) { pointer32 = true; }
-  assert(pointer32);
+  assert(m32.loopScalarObjects(state32, {p32}, t.boolean(true))[0].pointers);
+
+  // A cached pointer and its neighbour retain distinct tags, including
+  // inside a pointer. Fresh data cannot constrain the old address.
+  auto *ptr = llvm::PointerType::get(ctx, 0);
+  auto *i32 = llvm::Type::getInt32Ty(ctx);
+  Term second = m32.advance(p32, t.bv(4, 32));
+  m32.store(state32, second, p32, ptr);
+  auto exact = state32;
+  m32.havocData(exact, p32);
+  assert(t.isTrue(t.eq(m32.object(m32.load(exact, p32, ptr)), m32.object(other32))));
+  assert(t.isTrue(t.eq(m32.object(m32.load(exact, second, ptr)), m32.object(p32))));
+  assert(s.checkSatAssuming({t.solverTerm(t.eq(m32.load(exact, p32, i32), t.bv(0, 32))),
+                             t.solverTerm(t.eq(m32.load(exact, second, i32), t.bv(42, 32)))})
+         == camada::CheckResult::SAT);
+
+  m32.havocData(state32, p32, memory::Memory::Provenance::KeepOrInteger);
+  uint64_t id = t.constant(m32.object(p32))->getZExtValue();
+  Term tags = state32.separate.find({id, 0})->prov;
+  Term integer = t.select(m32.initial().prov, p32);
+  Term retain = t.eq(t.select(tags, p32), m32.object(other32));
+  Term overwrite = t.eq(t.select(tags, m32.advance(p32, t.bv(1, 32))), integer);
+  Term neighbour = t.eq(t.select(tags, second), m32.object(p32));
+  assert(s.checkSatAssuming({t.solverTerm(retain), t.solverTerm(overwrite),
+                             t.solverTerm(neighbour)}) == camada::CheckResult::SAT);
+  assert(s.checkSatAssuming({t.solverTerm(t.eq(t.select(tags, p32), m32.object(p32)))})
+         == camada::CheckResult::UNSAT);
+
+  // The field projection has its own byte-indexed pointer partition
+  // and a separate array of integer elements.
+  Term records = heap(32);
+  mem.ownFields(st, records, 16, {{0, 8, true}, {8, 4, false}});
+  Term count = mem.advance(records, t.bv(8, 64));
+  mem.store(st, records, target, ptr);
+  mem.store(st, count, t.bv(7, 32), i32);
+  assert(plan({records})[0].pointers);
+  mem.havocData(st, records, memory::Memory::Provenance::KeepOrInteger);
+  assert(s.checkSatAssuming({t.solverTerm(t.eq(mem.load(st, records, ptr), target)),
+                             t.solverTerm(t.eq(mem.load(st, count, i32), t.bv(31, 32)))})
+         == camada::CheckResult::SAT);
+  // The closure for a subsequent call still includes the private target.
+  auto closure = mem.loopCallObjects(st, {records});
+  assert(llvm::is_contained(closure, target));
 
   llvm::Module module("constant", ctx);
   auto *constant = new llvm::GlobalVariable(module, llvm::Type::getInt32Ty(ctx), true,

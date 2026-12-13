@@ -198,7 +198,7 @@
   {
     "name": "havoc-refusal-20",
     "file": "src/walker/walker.cpp",
-    "anchor": "          throw Unsupported(\"a loop transition writing an object with garbage provenance\");",
+    "anchor": "          throw Unsupported(\"a loop transition with mutable pointer edges under leak tracking\");",
     "replacement": "          (void)0;",
     "test": "tests/vereda/kinduction_scalar_false.c"
   },
@@ -758,7 +758,7 @@
   {
     "name": "closure-scalar",
     "file": "src/memory/memory.cpp",
-    "anchor": "        throw Unsupported(\"a loop write into an object with pointer provenance\");",
+    "anchor": "        throw Unsupported(\"a loop write into an object with unexplained provenance\");",
     "replacement": "        (void)0;",
     "test": "tests/vereda/kinduction_guard_choice_false.c"
   },

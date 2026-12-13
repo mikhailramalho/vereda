@@ -3629,6 +3629,41 @@ void Memory::havoc(State &st, Term p, std::optional<uint64_t> n) {
   havocWith(st, p, n, t.bv(IntProvenance, ObjBits), true);
 }
 
+void Memory::havocData(State &st, Term p, Provenance mode) {
+  const APInt *id = t.constant(object(p));
+  if (!id || id->isZero() || id->uge(objects.size()))
+    throw Unsupported("data havoc without a resolved object");
+  uint64_t o = id->getZExtValue();
+  if (auto it = fieldStorage.find(o); it != fieldStorage.end())
+    for (const FieldStorage &field : it->second.fields)
+      havocData(st, ptr({field.object, 0}), mode);
+
+  // Cached bytes are newer than either backing array. Flush them before
+  // detaching this object, including when symbolic stores kept it shared.
+  flush(st, o);
+  Term prov = partition(st, o).prov;
+  unsigned shift = shifts.lookup(o);
+  bool byOffset = owned.count(o);
+  SMTSortRef index = byOffset ? s.mkBVSort(ptrBits - shift) : pointerSort();
+  std::string name = "havoc_data#" + std::to_string(fresh++);
+  Term data = t.symbol(name, s.mkArraySort(index, s.mkBVSort(8u << shift)));
+  // Element storage has a single integer tag. Byte storage can contain
+  // mixed tags even within one pointer after partial stores.
+  if (!shift && mode == Provenance::KeepOrInteger) {
+    Term old = prov, integer = t.bv(IntProvenance, ObjBits);
+    Term written = t.symbol(name + ".written", s.mkArraySort(index, s.mkBVSort(1)));
+    prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)), name + ".ids",
+                    [this, old, written, integer](Term j) {
+                      return t.ite(t.eq(t.select(written, j), t.bv(1, 1)), integer,
+                                   t.select(old, j));
+                    });
+    // A later indirect access or opaque call can still reach private
+    // objects through any of the original edges.
+    provenanceEdges(prov) = {prov, {{old, std::nullopt, byOffset}}};
+  }
+  st.separate.set({o, 0}, {data, prov});
+}
+
 std::vector<Memory::LoopScalarObject>
 Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard,
                           const std::function<int(const Term &)> &invariantCondition) {
@@ -3716,6 +3751,7 @@ Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard,
   // approximation. Unknown arrays fail rather than falling back to exposed
   // objects; shared choices and copied provenance are walked as DAGs.
   Term integer = t.bv(IntProvenance, ObjBits), garbage = t.bv(GarbageProvenance, ObjBits);
+  bool hasPointers = false;
   auto scalar = [&](Term root) {
     bool hasGarbage = false;
     SmallVector<Term, 8> work{root};
@@ -3726,13 +3762,16 @@ Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard,
         continue;
       if (e == garbage)
         hasGarbage = true;
+      else if (const APInt *id = t.constant(e); id && id->ult(objects.size()))
+        hasPointers = true;
       else if (!alternatives(e, work))
-        throw Unsupported("a loop write into an object with pointer provenance");
+        throw Unsupported("a loop write into an object with unexplained provenance");
     }
     return hasGarbage;
   };
   std::vector<LoopScalarObject> result;
   for (uint64_t id : ids) {
+    hasPointers = false;
     bool hasGarbage = false;
     SmallVector<uint64_t, 8> fields{id};
     DenseSet<uint64_t> seenFields;
@@ -3786,7 +3825,7 @@ Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard,
         }
       }
     }
-    LoopScalarObject plan{ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)), hasGarbage, {}};
+    LoopScalarObject plan{ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)), hasPointers, hasGarbage, {}};
     if (trackInit) {
       const APInt *size = t.constant(objects[id].size);
       if (!size || size->ugt(MaxBytes))
@@ -3973,6 +4012,11 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
       hold(x, in);
     }
   }
+  // A skipped call can leave a stored null's tag even if a partial
+  // scalar write changed the address bits. The reachability graph omits
+  // object zero, which is distinct from integer provenance on reload.
+  if (independentProvenance)
+    hold(0, t.boolean(true));
   // Every object written may then hold a pointer to any of them, where the
   // call holds one, so that a later call reaches them again.
   auto provenance = [&] {
