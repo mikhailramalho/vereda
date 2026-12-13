@@ -203,7 +203,7 @@ bool Loops::countsOnly(const Loop *l) {
   });
 }
 
-std::optional<Search> matchSearch(const Loop *l) {
+std::optional<FirstMatch> firstMatch(const Loop *l) {
   BasicBlock *header = l->getHeader(), *latch = l->getLoopLatch();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
   if (!br || !latch || !l->getLoopPreheader() || !l->isInnermost())
@@ -261,7 +261,7 @@ std::optional<Search> matchSearch(const Loop *l) {
           i.getOpcode() != Instruction::And)
         return std::nullopt;
     }
-  return Search{phi, add != nullptr, gep, load, target, br->getSuccessor(exit)};
+  return FirstMatch{phi, add != nullptr, gep, load, target, br->getSuccessor(exit)};
 }
 
 std::optional<Summary> Loops::match(const Loop *l) {

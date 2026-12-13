@@ -36,7 +36,7 @@ struct Counted {
 
 // A read-only unit-stride search. The walker must also establish that a
 // match exists before the index or the address can wrap.
-struct Search {
+struct FirstMatch {
   llvm::PHINode *index;
   bool preincrement; // the GEP uses index + 1, also the next phi value
   llvm::GetElementPtrInst *address;
@@ -45,7 +45,7 @@ struct Search {
   llvm::BasicBlock *exit;
 };
 
-std::optional<Search> matchSearch(const llvm::Loop *l);
+std::optional<FirstMatch> firstMatch(const llvm::Loop *l);
 
 struct Summary {
   const llvm::SCEV *trips; // iterations of the body: the header's exit count

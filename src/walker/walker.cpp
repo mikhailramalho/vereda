@@ -3409,10 +3409,52 @@ private:
     }
   }
 
-  // Finite expansion of "no earlier match" over the object, without a
-  // loop unwind or a quantified read through a lazy memory lambda.
-  bool summariseSearch(Frame &frame, Loop *l, const Arrival &entry) {
-    auto search = analysis::matchSearch(l);
+  // A contiguous fill immediately preceding a search. The backing array
+  // identifies this particular version of the object, before any subsequent
+  // constant-address stores in State::known.
+  struct SearchFill {
+    Term data, base, guard, value, firstZero;
+    uint64_t count;
+  };
+  std::optional<SearchFill> searchFill;
+
+  // Try the fill up to the first overwritten element. The ordinary load at
+  // that position must establish a sentinel. A symbolic write, flush, or
+  // join that changes the backing invalidates the certificate.
+  Term filledMatch(memory::State &st, Term guard, Term base, Term start, uint64_t lastStart,
+                   uint64_t end, LoadInst *load, Term wanted) {
+    if (!searchFill)
+      return {};
+    auto &[data, first, path, value, zero, count] = *searchFill;
+    if (first != base || path != guard || value.width() != wanted.width())
+      return {};
+    uint64_t id = t.constant(mem.object(base))->getZExtValue();
+    auto *cell = st.separate.find({id, 0});
+    if (!cell || cell->data != data)
+      return {};
+    unsigned bytes = wanted.width() / 8;
+    uint64_t stop = std::min(count, end);
+    st.known.forObject(id, [&](auto key, const auto &) {
+      stop = std::min(stop, key.second / bytes);
+    });
+    if (stop >= end || lastStart > stop)
+      return {};
+    Term at = mem.advance(base, t.bv(stop * bytes, mem.pointerBits()));
+    if (!t.isTrue(t.eq(mem.load(st, at, load->getType()), wanted)))
+      return {};
+    Term sentinel = t.bv(stop, start.width());
+    if (!zero)
+      return t.ite(t.eq(value, wanted), start, sentinel);
+    if (!t.isTrue(t.eq(start, t.bv(0, start.width()))) ||
+        !t.isTrue(t.eq(wanted, t.bv(0, wanted.width()))))
+      return {};
+    // Compare before narrowing. count fits the fill's iteration width.
+    return t.ite(t.ult(zero, t.bv(stop, zero.width())),
+                 enc.resize(zero, start.width(), false), sentinel);
+  }
+
+  bool firstMatchSearch(Frame &frame, Loop *l, const Arrival &entry) {
+    auto search = analysis::firstMatch(l);
     if (!search)
       return false;
     auto [phi, preincrement, gep, load, target, exit] = *search;
@@ -3447,30 +3489,45 @@ private:
 
     memory::State st = entry.mem;
     Term wanted = enc.value(target);
-    // Each subtree returns whether [lo,hi) contains a match at or after
-    // start, and if so its first such index. The left half takes priority
-    // even when both hits depend on symbolic array contents.
-    auto first = [&](auto &&self, uint64_t lo, uint64_t hi) -> std::pair<Term, Term> {
-      if (hi - lo == 1) {
-        Term j = t.bv(lo, bits);
-        Term p = mem.advance(base, t.bv(lo * bytes, ptr));
-        Term hit = t.eq(mem.load(st, p, load->getType()), wanted);
-        if (lo < range->hi)
-          hit = t.land(t.ule(start, j), hit);
-        return {hit, j};
-      }
-      uint64_t mid = lo + (hi - lo) / 2;
-      auto left = self(self, lo, mid);
-      if (t.isTrue(left.first))
-        return left;
-      auto right = self(self, mid, hi);
-      return {t.lor(left.first, right.first), t.ite(left.first, left.second, right.second)};
-    };
-    auto [found, result] = first(first, range->lo, end);
-    // A missing sentinel may run off the object. Leave that path, with
-    // all of its checks and unwinding obligations, to the ordinary walker.
-    if (!t.isTrue(found))
-      return false;
+    Term result = filledMatch(st, guard, base, start, range->hi, end, load, wanted);
+    if (!result) {
+      // Expand only the contiguous explicit bytes in the incoming state.
+      // Never enumerate an implicit array, even to look for a sentinel.
+      uint64_t offset = off->getZExtValue(), id = obj->getZExtValue();
+      uint64_t next = offset + range->lo * bytes;
+      st.known.forObject(id, [&](auto key, const auto &) {
+        if (key.second == next)
+          ++next;
+      });
+      end = std::min(end, (next - offset) / bytes);
+      if (range->hi >= end)
+        return false;
+      // Each subtree returns whether [lo,hi) contains a match at or after
+      // start, and if so its first such index. The left half takes priority
+      // even when both hits depend on symbolic array contents.
+      auto first = [&](auto &&self, uint64_t lo, uint64_t hi) -> std::pair<Term, Term> {
+        if (hi - lo == 1) {
+          Term j = t.bv(lo, bits);
+          Term p = mem.advance(base, t.bv(lo * bytes, ptr));
+          Term hit = t.eq(mem.load(st, p, load->getType()), wanted);
+          if (lo < range->hi)
+            hit = t.land(t.ule(start, j), hit);
+          return {hit, j};
+        }
+        uint64_t mid = lo + (hi - lo) / 2;
+        auto left = self(self, lo, mid);
+        if (t.isTrue(left.first))
+          return left;
+        auto right = self(self, mid, hi);
+        return {t.lor(left.first, right.first), t.ite(left.first, left.second, right.second)};
+      };
+      auto [found, index] = first(first, range->lo, end);
+      // A missing sentinel may run off the object. Leave that path, with
+      // all of its checks and unwinding obligations, to the ordinary walker.
+      if (!t.isTrue(found))
+        return false;
+      result = index;
+    }
 
     BasicBlock *header = l->getHeader();
     frame.arrivals.erase(header);
@@ -3531,7 +3588,7 @@ private:
     const analysis::Summary *found = loops.summary(l);
     if (!found)
       return !threads && !begin && in->second.size() == 1 &&
-             summariseSearch(frame, l, in->second.front());
+             firstMatchSearch(frame, l, in->second.front());
     const analysis::Summary &sum = *found;
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
@@ -3672,7 +3729,23 @@ private:
       frame.arrivals.erase(sum.exit);
       frame.arrivals[header].push_back({body, first, st, inside});
       size_t traceBegin = trace.size();
-      summary = Summarising{l, k, sum.store, {}, 0};
+      summary = Summarising{l, k, sum.store, {}, 0, {}, {}};
+      // Follow straight-line cleanup blocks to the next loop, stopping
+      // at any other join. Only parameterise fills feeding a search.
+      bool fill = false;
+      if (!begin && sum.store &&
+          sum.stride * 8 == sum.store->getValueOperand()->getType()->getIntegerBitWidth()) {
+        BasicBlock *next = sum.exit->getSingleSuccessor();
+        while (next && next->getSinglePredecessor())
+          next = next->getSingleSuccessor();
+        Loop *scan = next ? fi.li.getLoopFor(next) : nullptr;
+        if (scan && scan->getHeader() == next && analysis::firstMatch(scan)) {
+          fill = true;
+          if (sum.nondet)
+            summary->firstZero = t.symbol("first_zero#" + std::to_string(summaryCount),
+                                          s.mkBVSort(k.width()));
+        }
+      }
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
@@ -3682,6 +3755,7 @@ private:
       frame.arrivals.erase(header);
       frame.arrivals[sum.exit] = std::move(prefixExits);
       auto [stored, bits] = summary->stored;
+      Term zero = summary->input && summary->input == bits ? summary->firstZero : Term();
       summary.reset();
       if (stored) {
         unsigned width = k.width(), ptrBits = mem.pointerBits();
@@ -3695,6 +3769,14 @@ private:
                         i = t.add(i, lower);
                         return std::make_pair(t.substitute(stored, k, i), t.substitute(bits, k, i));
                       });
+        if (fill && stored == body && (zero || t.constant(bits))) {
+          const APInt *n = t.constant(trips);
+          if (n && n->getActiveBits() <= 64 && mem.prefixObject(st, start, sum.stride)) {
+            uint64_t id = t.constant(mem.object(start))->getZExtValue();
+            searchFill = SearchFill{st.separate.find({id, 0})->data, start, guard, bits, zero,
+                                    n->getZExtValue()};
+          }
+        }
       }
     }
     for (auto &[v, term] : last)
@@ -5531,6 +5613,18 @@ private:
                                                 enc.sort(c.getType()))),
                          summary->index)
               : enc.fresh(c.getType(), nondet.tag);
+      if (summary && summary->firstZero && summary->store->getParent() == c.getParent() &&
+          summary->store->getValueOperand() == &c) {
+        // Surjective encoding of the sequence of fresh inputs. Choose z
+        // at the first zero (or beyond the fill if none). Earlier zeros
+        // in the raw array become one. Every concrete input sequence is
+        // reproduced by taking itself as the raw array and that z. Bind
+        // the transformed input here so checks and witnesses agree too.
+        Term i = summary->index, z = summary->firstZero, nil = t.bv(0, v.width());
+        Term earlierZero = t.land(t.ult(i, z), t.eq(v, nil));
+        v = t.ite(t.eq(i, z), nil, t.ite(earlierZero, t.bv(1, v.width()), v));
+        summary->input = v;
+      }
       enc.bind(&c, v);
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without
@@ -8197,6 +8291,7 @@ private:
     const StoreInst *store;
     std::pair<Term, Term> stored;
     unsigned nondets = 0; // nondet calls walked, which names their arrays
+    Term firstZero, input;
   };
   std::optional<Summarising> summary;
   // The terms of the values the loop being summarised takes from outside
