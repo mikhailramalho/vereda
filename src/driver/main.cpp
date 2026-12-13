@@ -467,6 +467,7 @@ static std::string checkFamilies(const Module &m) {
 struct BMCState {
   vereda::walker::Candidates baseCandidates;
   std::set<const BasicBlock *> finishedLoops;
+  vereda::analysis::WitnessRanges witnessRanges;
   std::map<const BasicBlock *, vereda::encode::Term> reachedHeaders;
   camada::SMTSolverRef solver;
   vereda::encode::Terms terms;
@@ -1072,6 +1073,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (kInduction && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
+    if (retained && walkOpts.reachedHeaders && candidates && candidates->list.empty())
+      walkOpts.witnessRanges = &state->witnessRanges;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
@@ -2222,6 +2225,34 @@ static int run(int argc, char **argv) {
         // visit in the reachable base walk. Later sequential steps can reach
         // a header that the bounded base case has not yet reached.
         auto &state = *retained;
+        // With no original proposals, check the observed ranges and source
+        // predicates in a fresh step. Supply only this header's hypotheses:
+        // no replay can rely on an unchecked claim at a preceding loop.
+        if (candidates.list.empty()) {
+          for (size_t j = 0; j < stepHeaders.size(); ++j) {
+            if (retired[j] || !stepCandidates[j].list.empty())
+              continue;
+            vereda::walker::Candidates replay;
+            for (const auto &[header, ranges] : state.witnessRanges) {
+              if (stepHeaders[j] && header != stepHeaders[j])
+                continue;
+              auto proposals = vereda::analysis::witnessCandidates(*header, ranges);
+              for (auto &c : proposals) {
+                info() << "Witness candidate " << c.describe(candidateSlots) << "\n";
+                replay.list.push_back(std::move(c));
+              }
+            }
+            if (replay.list.empty())
+              continue;
+            std::unique_ptr<BMCState> fresh;
+            bool unavailable = false;
+            auto holds = inductiveStep(*fn, depth, fresh, unavailable, replay, stepHeaders[j], j);
+            if (!holds)
+              consumeError(holds.takeError());
+            else if (*holds)
+              stepCandidates[j] = std::move(replay);
+          }
+        }
         std::vector<const vereda::analysis::Candidate *> checked;
         auto emit = [&](const auto &candidate) {
           if (auto source = vereda::analysis::sourceInvariant(candidate))
