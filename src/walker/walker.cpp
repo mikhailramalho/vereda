@@ -1939,7 +1939,10 @@ private:
       auto ends = [&](Instruction *i) {
         auto *c = dyn_cast_or_null<CallInst>(i);
         Function *callee = c ? ir::calledFunction(*c) : nullptr;
-        return callee && !c->hasOperandBundles() && ir::recurrentEnd(*callee, c->arg_size()) &&
+        return callee && !c->hasOperandBundles() &&
+               (ir::recurrentEnd(*callee, c->arg_size()) ||
+                (opts.property == Property::UnreachCall && callee->isDeclaration() &&
+                 callee->getName() == "reach_error")) &&
                !(opts.multiProperty && isAssertFail(callee->getName(), c->arg_size()));
       };
       if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
@@ -2047,7 +2050,8 @@ private:
     return audited[&f] = true;
   }
 
-  void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals) {
+  void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals,
+                      std::vector<Term> *equalities = nullptr) {
     Term reached = anyGuard(arrivals);
     RecurrentState &state = frame.recurrent[l];
     // A resumed bound replays its cut header. That is the same visit,
@@ -2055,6 +2059,15 @@ private:
     if (state.lastVisit == iteration)
       return;
     state.lastVisit = iteration;
+    // The last block walked can be an exit or just one incoming edge.
+    // Snapshot loads may use only facts common to all header arrivals.
+    auto context = mem.getContext();
+    auto facts = std::exchange(enc.facts, common(arrivals));
+    mem.setContext(reached);
+    auto restore = make_scope_exit([&] {
+      mem.setContext(context);
+      enc.facts = std::move(facts);
+    });
     SmallVector<Term, 2> phis;
     // Only header phis can change among this activation's register live-ins.
     // Arguments, other SSA live-ins and the suspended continuation are fixed;
@@ -2081,8 +2094,9 @@ private:
           if (auto *c = dyn_cast<CallInst>(&inst))
             if (Function *callee = ir::calledFunction(*c);
                 callee && !callee->isDeclaration() && callees.insert(callee).second)
-              for (BasicBlock &block : *callee)
-                blocks.push_back(&block);
+              // Only entry-reachable blocks passed recurrentFunction's audit.
+              for (BasicBlock *block : ReversePostOrderTraversal<Function *>(callee))
+                blocks.push_back(block);
           auto *st = dyn_cast<StoreInst>(&inst);
           if (!st)
             continue;
@@ -2104,7 +2118,7 @@ private:
       if (opts.uninitCheck)
         bytes.push_back(mem.initBytes(snapshot, address, 1)[0]);
     }
-    if (!stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
+    if (equalities || !stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
       for (auto old = state.candidates; old; old = old->previous) {
         Term repeats = t.boolean(true);
         for (unsigned i = 0; i < phis.size() && !t.isFalse(repeats); ++i)
@@ -2114,7 +2128,7 @@ private:
         if (!t.isFalse(repeats)) {
           repeats = t.land(repeats, t.land(reached, old->reached));
           if (!t.isFalse(repeats))
-            opts.checkedLassoCandidates->push_back(repeats);
+            (equalities ? equalities : opts.checkedLassoCandidates)->push_back(repeats);
         }
       }
       state.candidates = std::make_shared<RecurrentCandidate>(
@@ -3074,6 +3088,13 @@ private:
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
     }
     Transition iteration;
+    bool simple = opts.simplePath && opts.property == Property::UnreachCall &&
+                  !opts.inductionHeader && inductionInnerLoops.empty() &&
+                  stack.size() == 1 && !opts.multiProperty;
+    if (simple && !recurrentAudit) {
+      DenseMap<Function *, bool> audited;
+      recurrentAudit = recurrentFunction(*stack.front(), audited);
+    }
     // Also disables optimisations that assume an iteration starts at entry.
     iterating = &iteration;
     for (unsigned i = start; i <= opts.induction; ++i) {
@@ -3084,6 +3105,21 @@ private:
           canCheckpoint(anyGuard(frame.arrivals[header])))
         checkpoint(frame, l, i);
       candidates(l, fi, frame.arrivals[header], i == 1, true);
+      // A shortest path to an error cannot repeat a header state. Splice
+      // out the cycle and choose the same remaining nondeterministic inputs.
+      // Keep candidate preservation above unconditional on distinctness.
+      // The checkpoint precedes this visit, so replay compares against
+      // exactly the earlier snapshots, never against itself.
+      if (simple && *recurrentAudit) {
+        auto &arrivals = frame.arrivals[header];
+        std::vector<Term> equalities;
+        recurrentVisit(frame, l, i, arrivals, &equalities);
+        Term distinct = t.boolean(true);
+        for (Term repeats : equalities)
+          distinct = t.land(distinct, t.lnot(repeats));
+        for (Arrival &a : arrivals)
+          a.guard = t.land(a.guard, distinct);
+      }
       assumingIteration = i < opts.induction;
       assumedViolations = t.boolean(false);
       size_t depth = callStack.size();

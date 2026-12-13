@@ -2,7 +2,8 @@
 // interpretation from the program entry over wrapped intervals (llvm::ConstantRange),
 // with widening and narrowing at loop headers. Arithmetic wraps as the
 // walker's does; nothing assumes the absence of overflow. The intervals are
-// only candidates (candidates.h).
+// only candidates (candidates.h). A separate scan of constant assignments
+// proposes unions of ranges to retain holes lost at interval joins.
 #pragma once
 #include "analysis/candidates.h"
 #include <llvm/IR/Function.h>

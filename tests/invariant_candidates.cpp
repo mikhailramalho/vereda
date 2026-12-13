@@ -495,7 +495,26 @@ exit:
 latch:
 )");
   assert(described(intervalCandidates(*overwritten->getFunction("main"))) ==
-         Strings{"@cell in [0,101)"});
+         (Strings{"@cell in [0,101)", "@cell in [0,1) or [100,101)"}));
+
+  // A promoted cell can retain itself or choose adjacent and disjoint
+  // constants. Preserve the hole even across the signed boundary at zero.
+  auto promoted = parse(R"(
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %s = phi i32 [ -1, %entry ], [ %next, %head ]
+  %input = call i32 @__VERIFIER_nondet_uint()
+  %a = icmp eq i32 %input, 1
+  %b = icmp eq i32 %input, 2
+  %keep = select i1 %a, i32 0, i32 %s
+  %next = select i1 %b, i32 7, i32 %keep
+  br label %head
+}
+)");
+  auto domains = described(intervalCandidates(*promoted->getFunction("main")));
+  assert(is_contained(domains, "%s in [-1,1) or [7,8)"));
   auto initialized = cell("", "");
   assert(described(intervalCandidates(*initialized->getFunction("main"))) ==
          Strings{"@cell in [0,1)"});

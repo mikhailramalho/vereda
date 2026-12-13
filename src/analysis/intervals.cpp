@@ -97,6 +97,60 @@ void sortUnique(std::vector<APInt> &ts) {
   ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
 }
 
+// Follow value alternatives through SSA merges, including cycles that
+// retain the old state. A global has already passed the whole-cell audit
+// below. Inspect stores across the module, including transition helpers.
+// This is only a proposal. Entry and preservation still have to hold even
+// if, for example, an external call can change the cell.
+using Domain = SmallVector<ConstantRange, 1>;
+
+Domain constantDomain(const Value &cell) {
+  SmallVector<const Value *> work;
+  auto *global = dyn_cast<GlobalVariable>(&cell);
+  if (global) {
+    if (!global->hasInitializer())
+      return {};
+    for (const User *u : global->users())
+      if (auto *store = dyn_cast<StoreInst>(u))
+        work.push_back(store->getValueOperand());
+    if (work.empty())
+      return {};
+    work.push_back(global->getInitializer());
+  } else {
+    work.push_back(&cell);
+  }
+
+  SmallPtrSet<const Value *, 16> seen;
+  std::vector<APInt> constants;
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      constants.push_back(c->getValue());
+    else if (auto *phi = dyn_cast<PHINode>(v)) {
+      for (const Value *incoming : phi->incoming_values())
+        work.push_back(incoming);
+    } else if (auto *select = dyn_cast<SelectInst>(v)) {
+      work.push_back(select->getTrueValue());
+      work.push_back(select->getFalseValue());
+    } else if (auto *load = dyn_cast<LoadInst>(v);
+               !global || !load || load->getPointerOperand() != global)
+      return {};
+  }
+
+  // Coalesce adjacent literals without filling holes between them.
+  sortUnique(constants);
+  Domain domain;
+  for (const APInt &c : constants) {
+    if (!domain.empty() && domain.back().getUpper() == c)
+      domain.back() = ConstantRange::getNonEmpty(domain.back().getLower(), c + 1);
+    else
+      domain.emplace_back(c);
+  }
+  return domain;
+}
+
 // One input and one last result per function. Growing inputs are joined,
 // then widened; summaries cover every call site that has reached the function.
 struct FunctionState {
@@ -133,6 +187,7 @@ public:
         continue;
       globalIndex[&g] = globals.size();
       globals.push_back(&g);
+      domains.push_back(constantDomain(g));
       // The constants the program compares the cell with, and their
       // neighbours: the function that loops over a cell, or passes it on,
       // need not be the one that tests it.
@@ -185,6 +240,7 @@ public:
   bool recursive = false;
   bool changed = false;
   SmallVector<const GlobalVariable *, 4> globals;
+  std::vector<Domain> domains;
   DenseMap<const GlobalVariable *, uint32_t> globalIndex;
   GlobalMap fullGlobals;
   DenseMap<const Value *, std::vector<APInt>> cells;
@@ -238,15 +294,24 @@ public:
     for (const BasicBlock *b : order) {
       if (!headers.contains(b))
         continue;
+      auto propose = [&](const Value *v, const ConstantRange &r, const Domain &domain) {
+        if (r.isEmptySet())
+          return;
+        APInt one(r.getBitWidth(), 1);
+        if (!r.isFullSet())
+          out.push_back({b, {{v, one}}, {r}});
+        if (!domain.empty() && !any_of(domain, [&](const ConstantRange &part) {
+              return part.contains(r);
+            }))
+          out.push_back({b, {{v, one}}, domain});
+      };
       if (auto state = in.find(b); state != in.end())
         state->second.globals.forEach([&](uint32_t i, const ConstantRange &r) {
-          if (!r.isFullSet() && !r.isEmptySet())
-            out.push_back({b, {{globals[i], APInt(r.getBitWidth(), 1)}}, {r}});
+          propose(globals[i], r, program.domains[i]);
         });
       for (const PHINode &phi : b->phis())
-        if (auto it = values.find(&phi); it != values.end() && !it->second.isFullSet() &&
-                                         !it->second.isEmptySet())
-          out.push_back({b, {{&phi, APInt(it->second.getBitWidth(), 1)}}, {it->second}});
+        if (auto it = values.find(&phi); it != values.end())
+          propose(&phi, it->second, constantDomain(phi));
     }
     return out;
   }

@@ -131,6 +131,9 @@ struct Options {
   bool unlimitedScanfCheck = true;
   // Prove the step from an arbitrary header: assume k iterations, check one.
   unsigned induction = 0;
+  // Remove repeated states from the arbitrary-header step when the
+  // recurrent-state audit can account for every mutable live-in.
+  bool simplePath = false;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
   // Inner loops whose reachable checked cut requested a transition instead.

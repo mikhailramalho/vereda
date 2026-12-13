@@ -154,6 +154,7 @@ The main verifier flags:
 | `--no-summarize-array-loops` | Unroll the counting loops that only write `a[i]`, check or count, which are otherwise replaced by their effect (ESBMC replaces those that only check or count only under `--summarize-array-loops`) |
 | `--incremental-bmc`, `--max-k-step N`, `--k-step N`, `--unlimited-k-steps` | Try bounds 1, 2, ... (by the step, up to 384 or N) until the verdict does not depend on the bound; the default without `--unwind` |
 | `--k-induction` | After each base bound, try an inductive safety proof from arbitrary loop state; see the supported scope above |
+| `--simple-path` | With `--k-induction` for unreach-call, exclude repeated states in the step for audited single loops with integer registers and fixed global addresses. Other loops retain ordinary induction. Pairwise comparisons grow quadratically with the bound. |
 | `--no-incremental-bmc` | Check one bound: unroll until the next iteration is unreachable, or to `--unwind` |
 | `--show-library-states` | Show Rust standard-library states in counterexamples |
 | `--multi-property` | Check every property instead of stopping at the first violation |
