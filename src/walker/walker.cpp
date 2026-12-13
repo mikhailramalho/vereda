@@ -3781,14 +3781,62 @@ private:
     transitions->push_back(std::move(tr));
   }
 
+  // A null header value must leave before any link load. In particular,
+  // a test after an unconditional load does not justify a terminal node.
+  static bool nullExits(Loop *l, PHINode &phi, ArrayRef<const LoadInst *> links) {
+    BasicBlock *header = l->getHeader();
+    auto *branch = dyn_cast<CondBrInst>(header->getTerminator());
+    auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+    if (!cmp || !cmp->isEquality() ||
+        !((cmp->getOperand(0) == &phi && isa<ConstantPointerNull>(cmp->getOperand(1))) ||
+          (cmp->getOperand(1) == &phi && isa<ConstantPointerNull>(cmp->getOperand(0)))))
+      return false;
+    return !l->contains(branch->getSuccessor(cmp->getPredicate() == ICmpInst::ICMP_NE)) &&
+           llvm::none_of(links, [&](const LoadInst *load) {
+             return load->getParent() == header || !l->contains(load);
+           });
+  }
+
+  // Include choice nodes as well as concrete pointers. Sharing a suffix
+  // is harmless, but an edge to an already visited node can close a cycle.
+  struct LinkGraph {
+    struct Node {
+      size_t incoming = 0;
+      SmallVector<const void *, 2> successors;
+    };
+    DenseMap<const void *, Node> nodes;
+
+    void edge(Term from, Term to) {
+      nodes[from.id()].successors.push_back(to.id());
+      ++nodes[to.id()].incoming;
+    }
+
+    bool acyclic() {
+      SmallVector<const void *, 16> ready;
+      for (auto &[id, node] : nodes)
+        if (!node.incoming)
+          ready.push_back(id);
+      size_t removed = 0;
+      while (!ready.empty()) {
+        ++removed;
+        for (const void *to : nodes.find(ready.pop_back_val())->second.successors)
+          if (!--nodes.find(to)->second.incoming)
+            ready.push_back(to);
+      }
+      return removed == nodes.size();
+    }
+  };
+
   // Cover every header state from iteration first onward. Written objects
   // and phis are fresh unless an affine recurrence proves a prefix containing
   // every earlier write. Bytes outside those prefixes keep their entry values.
   // Throws Unsupported when the existing whole-object policy cannot apply.
   SmallVector<Term, 2> anyIteration(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
                                   Term &guard, const encode::Encoder::Facts &facts,
-                                  unsigned first = 0) {
+                                  unsigned first = 0, bool requireLinkRank = false) {
     BasicBlock *header = l->getHeader();
+    if (requireLinkRank && l == heap.loop)
+      throw Unsupported("a heap summary without a link rank");
     if (l == heap.loop)
       return heapHeader(header, st);
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
@@ -3799,10 +3847,12 @@ private:
       Type *type;
     };
     SmallVector<LoadedSlot, 4> linkSlots;
+    bool ranked = false;
+    bool nullableLinks = false;
     SmallPtrSet<const Value *, 16> phiObjects;
     bool symbolicPointerObject = false;
     bool symbolicRootsAreArguments = true;
-    for (PHINode &phi : header->phis()) {
+    for (auto [index, phi] : llvm::enumerate(header->phis())) {
       if (!containsPointer(phi.getType()))
         continue;
       if (!phi.getType()->isPointerTy() || phi.getType()->getPointerAddressSpace())
@@ -3907,6 +3957,15 @@ private:
             throw Unsupported("a loop pointer recurrence with a varying link address");
           offsets.push_back(*offset);
         }
+        bool terminal = nullExits(l, phi, links);
+        // A finite domain alone gives no progress. Every back edge must
+        // take a link, with no stuttering, reset or alternative update.
+        bool rank = requireLinkRank && terminal;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i)
+          if (l->contains(phi.getIncomingBlock(i)) &&
+              !is_contained(links, dyn_cast<LoadInst>(phi.getIncomingValue(i))))
+            rank = false;
+        LinkGraph graph;
         auto &values = pointerValues[&phi];
         DenseSet<const void *> seenValues;
         auto include = [&](Term value, StringRef source) {
@@ -3926,6 +3985,10 @@ private:
               throw Unsupported("a loop pointer recurrence with an unknown object or offset: " +
                                 header->getParent()->getName().str() + ": " + phi.getName().str() +
                                 " (" + source.str() + ")");
+            if (rank) {
+              graph.edge(p, yes);
+              graph.edge(p, no);
+            }
             pending.push_back(yes);
             pending.push_back(no);
           }
@@ -3936,8 +3999,18 @@ private:
             throw Unsupported("a loop pointer recurrence with an unbound seed");
           include(p, "seed");
         }
+        // At an unwind cut the snapshot is already partway through the
+        // walk. Include the actual frontier as well as the fixed roots.
+        if (requireLinkRank)
+          for (const Arrival &a : frame.arrivals[header])
+            include(a.phiValues[index], "unwind cut");
         for (size_t next = 0; next < values.size(); ++next) {
           Term p = values[next];
+          if (terminal && p == mem.null()) {
+            // Keep null in the arbitrary header, including its exit edge.
+            nullableLinks = true;
+            continue;
+          }
           for (const APInt &delta : offsets) {
             const APInt *size = t.constant(mem.size(mem.object(p)));
             APInt start = t.constant(mem.offset(p))->zext(bits + 1) + delta.sext(bits + 1);
@@ -3949,9 +4022,12 @@ private:
             memory::State copy = st;
             Term value = mem.load(copy, slot, phi.getType());
             linkSlots.push_back({slot, value, phi.getType()});
+            if (rank)
+              graph.edge(p, value);
             include(value, "loaded link");
           }
         }
+        ranked |= rank && graph.acyclic();
         // Treat reached objects conservatively in the lifetime audit too.
         symbolicPointerObject = true;
         symbolicRootsAreArguments = false;
@@ -3976,6 +4052,8 @@ private:
         }
       }
     }
+    if (requireLinkRank && !ranked)
+      throw Unsupported("no acyclic link rank");
     if (!pointerObjects.empty()) {
       // Keep each root object alive throughout the loop. Refuse lifetime
       // changes, including those hidden in direct callees.
@@ -4375,6 +4453,9 @@ private:
     // link pointer against the state after all those effects, too.
     for (const LoadedSlot &slot : linkSlots) {
       memory::State copy = after;
+      if ((nullableLinks || requireLinkRank) &&
+          !mem.stablePointerSource(copy, slot.pointer, slot.value))
+        throw Unsupported("a loop pointer recurrence with allocation-dependent provenance");
       Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
       if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
         throw Unsupported("a loop pointer recurrence writing its link object");
@@ -4383,19 +4464,22 @@ private:
     return pre;
   }
 
-  // Under termination, a loop SCEV bounds ends on every path from its entry
+  // Under termination, a loop bounded by SCEV ends on every path from its entry
   // (analysis/termination.h), so it needs no unwinding check: at the bound,
   // one iteration from a state that covers the start of every iteration
   // left (anyIteration) stands for them all, and the paths that leave l in
   // it go on after l. Its checks and the loops and calls in it are walked
-  // as in any iteration, so the bound decides only the loops SCEV cannot
-  // count (#363). False, with nothing walked, when l is not such a loop:
-  // SCEV cannot count it, it is in a function with an llvm.assume, whose
-  // condition SCEV takes as known and the walker does not, or its state
-  // cannot be covered so. Nor when SCEV bounds it by a constant: a deeper
+  // as in any iteration, so the bound decides only the loops neither SCEV
+  // nor a null-tested pointer walk can count (#363). False, with nothing
+  // walked, when l is not such a loop: it cannot be counted, it is in a
+  // function with an llvm.assume, whose condition SCEV takes as known and
+  // the walker does not, or its state cannot be covered so. Nor when SCEV
+  // bounds it by a constant: a deeper
   // bound unwinds it completely, with the exact values the havoc would
   // lose (a hash over a key's four bytes, after which every bucket became
   // possible, cost 62 uthash tasks their answer).
+  // For a null-tested pointer walk we can instead prove a finite bound
+  // from the current memory. Never cache that proof across loop entries.
   bool iterateRest(Frame &frame, FunctionInfo &fi, Loop *l, unsigned i) {
     if (opts.property != Property::Termination || summary || iterating)
       return false;
@@ -4415,7 +4499,11 @@ private:
                               [&](User *u) { return cast<Instruction>(u)->getFunction() == &f; })) &&
           !isa<SCEVCouldNotCompute>(max) && !isa<SCEVConstant>(max);
     }
-    if (!known->second)
+    bool requireLinkRank = !known->second;
+    if (requireLinkRank &&
+        (!l->getSubLoops().empty() || llvm::none_of(header->phis(), [&](PHINode &phi) {
+           return phi.getType()->isPointerTy() && nullExits(l, phi, {});
+         })))
       return false;
     SmallVector<Arrival, 2> &arrivals = frame.arrivals[header];
     Term guard = anyGuard(arrivals);
@@ -4423,7 +4511,7 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre;
     try {
-      pre = anyIteration(frame, fi, l, st, guard, common(arrivals), i);
+      pre = anyIteration(frame, fi, l, st, guard, common(arrivals), i, requireLinkRank);
     } catch (const Unsupported &) {
       known->second = false;
       return false;

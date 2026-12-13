@@ -1058,6 +1058,45 @@ entry:
     }
 }
 
+void nullableLinks() {
+  const std::string head = R"(
+@a = global ptr @b
+@b = global ptr null
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %p = phi ptr [@a, %entry], [%next, %body]
+  %done = icmp eq ptr %p, null
+  br i1 %done, label %exit, label %body
+body:
+  %next = load ptr, ptr %p
+)";
+  const std::string tail = R"(
+  br label %loop
+exit:
+  ret i32 0
+}
+)";
+  Run r(head + tail, "loop");
+  assert(r.error.empty() && r.out.size() == 1);
+  auto &tr = r.out.front();
+  Term pre = tr.pre[r.phi("p")], post = tr.post[r.phi("p")];
+  Term a = r.mem->global(r.m->getNamedGlobal("a"));
+  Term b = r.mem->global(r.m->getNamedGlobal("b"));
+  Term done = r.t->eq(pre, r.mem->null());
+  assert(r.sat(done) && r.valid(r.t->eq(tr.next, r.t->lnot(done))));
+  Term first = r.t->land(r.t->eq(pre, a), r.t->eq(post, b));
+  Term last = r.t->land(r.t->eq(pre, b), r.t->eq(post, r.mem->null()));
+  assert(r.sat(first) && r.sat(last));
+  assert(r.valid(r.t->lor(done, r.t->lor(first, last))));
+
+  // A later iteration could read a pointer to an allocation absent at entry.
+  Run mutated(head + "  %fresh = alloca ptr\n"
+                     "  store ptr %fresh, ptr @b\n" + tail, "loop");
+  assert(!mutated.error.empty() && mutated.out.empty());
+}
+
 void pointerPhiUnion() {
   Run r(R"(
 @a = global [4 x i32] zeroinitializer
@@ -1319,6 +1358,7 @@ int main() {
   pointerPhiRefusals();
   pointerPhiFixedArgument();
   pointerPhiSymbolicLifetime();
+  nullableLinks();
   pointerPhiUnion();
   loadedSlot();
   mappedConstantActuals();
