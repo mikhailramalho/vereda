@@ -160,6 +160,7 @@ static cl::opt<bool> explicitStateSearch("explicit-state-search",
 static vereda::driver::Parallel workers;
 static cl::opt<bool> kInductionParallel("k-induction-parallel",
     cl::desc("Run k-induction with concurrent base and inductive steps"));
+static cl::list<std::string> invariantMarkers("invariant-markers", cl::Hidden);
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
 static cl::opt<bool> incrementalBMC(
     "incremental-bmc",
@@ -506,6 +507,18 @@ struct BMCState {
       terms.observeLayout(term);
   }
 
+  bool reachedHeader(const BasicBlock *header) {
+    auto arrival = reachedHeaders.find(header);
+    if (arrival == reachedHeaders.end())
+      return false;
+    auto guard = terms.solverTerm(arrival->second);
+    solver->push();
+    terms.constrainDivisions();
+    auto reached = vereda::encode::checked(*solver, solver->checkSatAssuming({guard}));
+    solver->pop();
+    return reached == camada::CheckResult::SAT;
+  }
+
   bool resumable() const { return walk && walk->resumable(); }
 };
 
@@ -837,7 +850,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (size_t n = failed - candidates.checks.begin(); !is_contained(refuted, n))
           refuted = {n};
         for (size_t n : reverse(refuted)) {
-          info() << "Dropped loop invariant candidate " << candidates.list[n].describe(candidateSlots) << "\n";
+          info() << "Dropped loop invariant candidate " << candidates.list[n].describe(candidateSlots)
+                 << (candidates.list[n].witness ? ": refuted by induction check" : "") << "\n";
           if (!abstractInner.empty())
             suspended.push_back({n, candidates.list[n]});
           candidates.list.erase(candidates.list.begin() + n);
@@ -1835,11 +1849,32 @@ static int run(int argc, char **argv) {
   bool stepUnavailable = false;
   bool additionalRecurrences = false;
   ModuleSlotTracker candidateSlots(fn->getParent(), false);
+  std::vector<std::unique_ptr<Module>> marked;
   vereda::walker::Candidates candidates;
   if (kInduction)
     candidates.list = vereda::analysis::reachableCandidates(
         *fn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
+  if (kInduction && !invariantMarkers.empty()) {
+    size_t before = candidates.list.size();
+    for (const auto &spec : invariantMarkers) {
+      auto [origin, path] = StringRef(spec).split(':');
+      auto copy = vereda::ir::loadMarkers(path, ctx);
+      if (!copy) {
+        info() << "Dropped witness " << origin << ": " << toString(copy.takeError()) << "\n";
+        continue;
+      }
+      auto reason = vereda::analysis::witnessCandidate(**module, **copy, origin, candidates.list);
+      if (!reason.empty()) {
+        info() << "Dropped witness " << origin << ": " << reason << "\n";
+        continue;
+      }
+      marked.push_back(std::move(*copy));
+      info() << "Imported " << candidates.list.back().describe(candidateSlots) << "\n";
+    }
+    size_t count = candidates.list.size() - before;
+    info() << "Imported " << count << " witness candidate" << (count == 1 ? "" : "s") << "\n";
+  }
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);
@@ -1897,19 +1932,8 @@ static int run(int argc, char **argv) {
       data[sizeof(k)] = finiteBase;
       data[sizeof(k) + 1] = !incomplete.empty();
       if (witnessInfo && property == Property::UnreachCall && retained)
-        for (size_t j = 0; j < stepHeaders.size(); ++j) {
-          auto &state = *retained;
-          auto arrival = state.reachedHeaders.find(stepHeaders[j]);
-          if (arrival == state.reachedHeaders.end())
-            continue;
-          auto guard = state.terms.solverTerm(arrival->second);
-          state.solver->push();
-          state.terms.constrainDivisions();
-          auto reached = vereda::encode::checked(*state.solver,
-              state.solver->checkSatAssuming({guard}));
-          state.solver->pop();
-          data[flags + stepHeaders.size() + j] = reached == camada::CheckResult::SAT;
-        }
+        for (size_t j = 0; j < stepHeaders.size(); ++j)
+          data[flags + stepHeaders.size() + j] = retained->reachedHeader(stepHeaders[j]);
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         data[flags + j] = llvm::is_contained(finishedLoops, stepHeaders[j]);
       std::copy(baseHolds.begin(), baseHolds.end(), data.begin() + flags + 2 * stepHeaders.size());
@@ -2218,39 +2242,34 @@ static int run(int argc, char **argv) {
       // Without a retained base walk (as with --k-step above 1) there is no
       // reachability evidence, and the witness stays empty.
       if (witnessInfo && property == Property::UnreachCall && retained) {
-        // Each candidate needs both discharged step obligations and a feasible
-        // visit in the reachable base walk. Later sequential steps can reach
-        // a header that the bounded base case has not yet reached.
-        auto &state = *retained;
+        // Either proof still needs a feasible base visit. A sequential
+        // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
+        auto reached = [&](const BasicBlock *header) {
+          auto it = witnessReached.find(header);
+          if (it == witnessReached.end())
+            it = witnessReached.emplace(header, retained->reachedHeader(header)).first;
+          return it->second;
+        };
         auto emit = [&](const auto &candidate) {
           if (auto source = vereda::analysis::sourceInvariant(candidate))
             invariants.push_back({source->first, source->second});
         };
-        for (auto &cs : stepCandidates) {
-          for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n) {
-            const auto &e = cs.evidence[n];
-            if (!e.entryChecked || !e.stepChecked)
-              continue;
-            const auto &candidate = cs.list[n];
-            if (!witnessReached.contains(candidate.header)) {
-              auto arrival = state.reachedHeaders.find(candidate.header);
-              if (arrival == state.reachedHeaders.end())
-                continue;
-              auto guard = state.terms.solverTerm(arrival->second);
-              state.solver->push();
-              state.terms.constrainDivisions();
-              auto reached = vereda::encode::checked(*state.solver,
-                  state.solver->checkSatAssuming({guard}));
-              state.solver->pop();
-              witnessReached[candidate.header] = reached == camada::CheckResult::SAT;
+        // Retirement clears step evidence. The all-visits proof is indexed
+        // by the original base list, while the surviving list is shared by
+        // all steps and may have lost or reordered candidates.
+        for (size_t n = 0; n < candidates.list.size(); ++n)
+          if (retiredBaseHolds[n] && is_contained(stepCandidates.front().list, candidates.list[n]) &&
+              reached(candidates.list[n].header))
+            emit(candidates.list[n]);
+        // Each step-proved candidate needs both discharged step obligations.
+        for (const auto &cs : stepCandidates)
+          for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n)
+            if (cs.evidence[n].entryChecked && cs.evidence[n].stepChecked &&
+                reached(cs.list[n].header)) {
+              checked.push_back(&cs.list[n]);
+              emit(cs.list[n]);
             }
-            if (witnessReached[candidate.header]) {
-              checked.push_back(&candidate);
-              emit(candidate);
-            }
-          }
-        }
         for (const auto &derived : vereda::analysis::carriedInvariants(checked))
           emit(derived);
       }

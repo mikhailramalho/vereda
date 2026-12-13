@@ -143,7 +143,7 @@ struct RecurrentState {
   Term saved;
   SmallVector<Term, 2> phis;
   SmallVector<Term, 8> memory;
-  // The global bytes the loop stores to.
+  // The persistent bytes the loop and its callees can store to.
   SmallVector<Term, 8> addresses;
 };
 
@@ -1947,16 +1947,20 @@ private:
       for (Value *v : inst.operands())
         if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
-             !ir::recurrentGlobal(v, dl)))
+             !ir::recurrentAddress(v, dl)))
           return false;
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-          !isa<GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
+          !isa<AllocaInst, GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
         return false;
       switch (inst.getOpcode()) {
+      case Instruction::Alloca:
+        if (!ir::recurrentArray(cast<AllocaInst>(inst), info(f).dt, true))
+          return false;
+        break;
       case Instruction::Load: {
         auto &ld = cast<LoadInst>(inst);
         if (!ld.isSimple() ||
-            !ir::recurrentGlobal(ld.getPointerOperand(), dl,
+            !ir::recurrentAddress(ld.getPointerOperand(), dl,
                                  dl.getTypeStoreSize(ld.getType()),
                                  ld.getAlign().value()))
           return false;
@@ -1965,7 +1969,7 @@ private:
       case Instruction::Store: {
         auto &st = cast<StoreInst>(inst);
         if (!st.isSimple() || !st.getValueOperand()->getType()->isIntegerTy() ||
-            !ir::recurrentGlobal(
+            !ir::recurrentAddress(
                 st.getPointerOperand(), dl,
                 dl.getTypeStoreSize(st.getValueOperand()->getType()),
                 st.getAlign().value()))
@@ -1973,7 +1977,7 @@ private:
         break;
       }
       case Instruction::GetElementPtr:
-        if (!ir::recurrentGlobal(&inst, dl))
+        if (!ir::recurrentAddress(&inst, dl))
           return false;
         break;
       case Instruction::ICmp:
@@ -2011,7 +2015,7 @@ private:
         break;
       case Instruction::Call: {
         auto &c = cast<CallInst>(inst);
-        if (ir::recurrentOverflow(&c))
+        if (ir::recurrentOverflow(&c) || ir::recurrentArrayCall(c, true))
           break;
         Function *callee = ir::calledFunction(c);
         if (!callee || c.hasOperandBundles())
@@ -2064,16 +2068,15 @@ private:
       phis.push_back(balancedPhi(arrivals, reached, p++));
     if (state.phis.empty())
       state.phis = phis;
-    // Between two header visits only the loop body and the audited functions
-    // it calls run, storing only to constant global addresses, so a byte none
-    // of their stores writes keeps its value and initialisation at both
-    // visits, and no admitted operation ends a global's lifetime. Compare only
-    // the stored bytes, collected once per loop.
+    // Only globals and this activation's private arrays persist across
+    // visits. Callee arrays cannot escape and every read is initialised
+    // afresh. Include all possible destinations of a masked store, even
+    // ones it does not select on the first traversal.
     if (!state.saved) {
       state.saved = t.boolean(false);
       Function &f = *l->getHeader()->getParent();
       const DataLayout &dl = f.getParent()->getDataLayout();
-      DenseSet<std::pair<const GlobalVariable *, uint64_t>> seen;
+      DenseSet<std::pair<const Value *, uint64_t>> seen;
       SmallVector<BasicBlock *, 32> blocks(l->blocks());
       SmallPtrSet<Function *, 8> callees;
       for (size_t b = 0; b < blocks.size(); ++b)
@@ -2081,18 +2084,24 @@ private:
           if (auto *c = dyn_cast<CallInst>(&inst))
             if (Function *callee = ir::calledFunction(*c);
                 callee && !callee->isDeclaration() && callees.insert(callee).second)
-              for (BasicBlock &block : *callee)
-                blocks.push_back(&block);
+              for (BasicBlock *block : ReversePostOrderTraversal<Function *>(callee))
+                blocks.push_back(block);
           auto *st = dyn_cast<StoreInst>(&inst);
           if (!st)
             continue;
-          APInt offset(dl.getIndexTypeSizeInBits(st->getPointerOperandType()), 0);
-          auto *g = cast<GlobalVariable>(
-              st->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, offset, true));
-          Term pointer = mem.global(g);
+          ir::RecurrentRange range;
           uint64_t size = dl.getTypeStoreSize(st->getValueOperand()->getType());
-          for (uint64_t i = offset.getZExtValue(); i < offset.getZExtValue() + size; ++i)
-            if (seen.insert({g, i}).second)
+          const Value *base = ir::recurrentAddress(st->getPointerOperand(), dl, size,
+                                                   st->getAlign().value(), &range);
+          Term pointer;
+          if (auto *a = dyn_cast<AllocaInst>(base)) {
+            if (a->getFunction() != &f)
+              continue;
+            pointer = enc.bound(a);
+          } else
+            pointer = mem.global(cast<GlobalVariable>(base));
+          for (uint64_t i = range.first; i < range.last + size; ++i)
+            if (seen.insert({base, i}).second)
               state.addresses.push_back(mem.advance(pointer, t.bv(i, mem.pointerBits())));
         }
     }
@@ -2619,6 +2628,8 @@ private:
 
   // Whether the walk can evaluate c at l's header (analysis/candidates.h).
   static bool evaluable(const analysis::Candidate &c, Loop *l, FunctionInfo &fi) {
+    if (c.witness)
+      return c.header == l->getHeader();
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;
       if (c.header != l->getHeader() || left->getType() != right->getType() ||
@@ -2687,15 +2698,7 @@ private:
   Term holds(const analysis::Candidate &c, Arrival &a) {
     std::swap(enc.facts, a.facts);
     auto restore = make_scope_exit([&] { std::swap(enc.facts, a.facts); });
-    if (c.positiveProduct) {
-      auto [left, right] = *c.positiveProduct;
-      Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
-      return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
-    }
-    SmallVector<std::pair<Term, APInt>, 4> terms;
-    unsigned w = c.allowed[0].getBitWidth();
-    APInt constantSum(w, 0);
-    for (const auto &[v, coefficient] : c.terms) {
+    auto input = [&](const Value *v) {
       Term x;
       if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
         unsigned p = 0;
@@ -2710,6 +2713,36 @@ private:
         x = mem.load(st, mem.global(g), g->getValueType());
       } else
         x = enc.value(v);
+      return x;
+    };
+    if (c.witness) {
+      // Read original operands before binding the private expression. Its
+      // temporaries must never become independent scalar transition inputs.
+      SmallVector<Term, 4> values;
+      for (auto [copy, original] : c.witness->inputs)
+        values.push_back(input(original));
+      auto mark = enc.markBindings();
+      auto *outside = std::exchange(enc.outsideInputs, nullptr);
+      auto undo = make_scope_exit([&] {
+        enc.restoreBindings(mark);
+        enc.outsideInputs = outside;
+      });
+      for (auto [binding, value] : zip(c.witness->inputs, values))
+        enc.bind(binding.first, value);
+      for (Instruction *i : c.witness->instructions)
+        enc.encode(*i);
+      return enc.value(c.witness->result);
+    }
+    if (c.positiveProduct) {
+      auto [left, right] = *c.positiveProduct;
+      Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
+      return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
+    }
+    SmallVector<std::pair<Term, APInt>, 4> terms;
+    unsigned w = c.allowed[0].getBitWidth();
+    APInt constantSum(w, 0);
+    for (const auto &[v, coefficient] : c.terms) {
+      Term x = input(v);
       if (coefficient.getBitWidth() == 1) // a boolean term
         x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
       if (const APInt *k = t.constant(x)) {

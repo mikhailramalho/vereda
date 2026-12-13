@@ -7,6 +7,7 @@
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
@@ -55,12 +56,36 @@ struct GlobalStep {
   GlobalVariable *global;
   APInt step;
   bool valid = true;
+  unsigned discard = 0; // High bits above the updated slice.
+  bool variable = false;
+
+  void repeat(std::optional<APInt> count) {
+    if (count)
+      step *= *count;
+    else
+      variable = true;
+  }
 };
+
+// Bind pointer formals at each call site, including forwarded arguments.
+using Address = std::pair<GlobalVariable *, uint64_t>;
+using Bindings = DenseMap<Argument *, Address>;
+
+static Address address(Value *p, const DataLayout &dl, const Bindings &bindings) {
+  int64_t offset;
+  Value *base = GetPointerBaseWithConstantOffset(p, offset, dl)->stripPointerCastsAndAliases();
+  if (auto *arg = dyn_cast<Argument>(base)) {
+    auto [global, start] = bindings.lookup(arg);
+    return {global, start + uint64_t(offset)};
+  }
+  return {dyn_cast<GlobalVariable>(base), uint64_t(offset)};
+}
 
 // Follow direct calls, rejecting recursion and multiple stores to a cell.
 // These are proposals only; the step checks their actual memory effects.
 static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
-                                           SmallPtrSetImpl<Function *> &active) {
+                                           SmallPtrSetImpl<Function *> &active,
+                                           const Bindings &bindings = Bindings{}) {
   if (!active.insert(&f).second) {
     std::vector<GlobalStep> invalid;
     for (GlobalVariable &g : f.getParent()->globals())
@@ -76,17 +101,18 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
   ScalarEvolution se(f, tli, ac, dt, li);
   // The caller's Loop belongs to another LoopInfo. Match it by its header.
   Loop *scope = outer ? li.getLoopFor(outer->getHeader()) : nullptr;
+  const DataLayout &dl = f.getDataLayout();
   DenseMap<GlobalVariable *, unsigned> stores;
   std::vector<GlobalStep> out;
   for (Instruction &i : instructions(f)) {
     if (scope && !scope->contains(&i))
       continue;
     if (auto *store = dyn_cast<StoreInst>(&i)) {
-      auto *g = dyn_cast<GlobalVariable>(store->getPointerOperand()->stripPointerCasts());
+      auto [g, offset] = address(store->getPointerOperand(), dl, bindings);
       if (!g || !g->getValueType()->isIntegerTy())
         continue;
       ++stores[g];
-      if (store->getValueOperand()->getType() != g->getValueType())
+      if (!store->getValueOperand()->getType()->isIntegerTy())
         continue;
       auto *add = dyn_cast<BinaryOperator>(store->getValueOperand());
       if (!add || add->getOpcode() != Instruction::Add || store->isVolatile() || store->isAtomic())
@@ -98,22 +124,36 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
         constant = dyn_cast<ConstantInt>(add->getOperand(0));
       }
       if (!load || !constant || load->isVolatile() || load->isAtomic() ||
-          load->getPointerOperand()->stripPointerCasts() != g)
+          address(load->getPointerOperand(), dl, bindings) != Address(g, offset))
         continue;
-      auto count = executions(i, scope, li, dt, se, constant->getBitWidth());
-      if (count)
-        out.push_back({g, constant->getValue() * *count});
+      unsigned w = g->getValueType()->getIntegerBitWidth();
+      unsigned bits = constant->getBitWidth();
+      if (bits > w || offset > (w - bits) / 8 ||
+          (bits != w && (bits % 8 || w % 8)))
+        continue;
+      // Adding d to bits [lo, lo+bits) adds d*2^lo to the cell modulo
+      // 2^(lo+bits). A carry out of the slice never reaches higher bytes.
+      unsigned lo = dl.isLittleEndian() ? offset * 8 : w - bits - offset * 8;
+      GlobalStep effect{g, constant->getValue().zextOrTrunc(w) << lo};
+      effect.discard = w - bits - lo;
+      effect.repeat(executions(i, scope, li, dt, se, w));
+      out.push_back(std::move(effect));
     } else if (auto *call = dyn_cast<CallBase>(&i)) {
       Function *callee = ir::calledFunction(*call);
       if (!callee || callee->isDeclaration())
         continue;
-      for (auto effect : globalSteps(*callee, nullptr, active)) {
+      Bindings actuals;
+      for (Argument &arg : callee->args()) {
+        if (!arg.getType()->isPointerTy() || arg.getArgNo() >= call->arg_size())
+          continue;
+        Value *actual = call->getArgOperand(arg.getArgNo());
+        if (actual->getType()->isPointerTy())
+          actuals[&arg] = address(actual, dl, bindings);
+      }
+      for (auto effect : globalSteps(*callee, nullptr, active, actuals)) {
         stores[effect.global] += effect.valid ? 1 : 2;
-        auto count = executions(i, scope, li, dt, se, effect.step.getBitWidth());
-        if (count) {
-          effect.step *= *count;
-          out.push_back(std::move(effect));
-        }
+        effect.repeat(executions(i, scope, li, dt, se, effect.step.getBitWidth()));
+        out.push_back(std::move(effect));
       }
     }
   }
@@ -404,11 +444,21 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
       Value *value;
       const SCEV *start;
       APInt step;
+      unsigned discard;
     };
     DenseMap<unsigned, Recurrence> first; // by width
     std::vector<Candidate> distances;
-    auto propose = [&](Value *value, const SCEV *start, const APInt &stride) {
+    auto propose = [&](Value *value, const SCEV *start, const APInt &stride,
+                       unsigned discard = 0, bool variable = false) {
       unsigned w = stride.getBitWidth();
+      // An unknown number of updates still preserves divisibility by
+      // gcd(stride, 2^w). It does not give a fixed slope against the phi.
+      if (variable) {
+        if (!stride.isZero())
+          congruence(out, l->getHeader(), value, start,
+                     APInt::getOneBitSet(w, stride.countr_zero()));
+        return;
+      }
       if (additional)
         congruence(out, l->getHeader(), value, start, stride);
       if (additional && stride.isNegative() && !isa<GlobalVariable>(value)) {
@@ -421,8 +471,8 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
         distances.push_back({l->getHeader(), {{initial, one}, {value, -one}},
                               {ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w))}});
       }
-      auto [base, fresh] = first.try_emplace(w, Recurrence{value, start, stride});
-      if (fresh || (additional && !isa<GlobalVariable>(value)))
+      auto [base, fresh] = first.try_emplace(w, Recurrence{value, start, stride, discard});
+      if (fresh || base->second.value == value || (additional && !isa<GlobalVariable>(value)))
         return;
       Candidate c{l->getHeader(), {}, {}};
       APInt right = APInt::getZero(w);
@@ -433,8 +483,11 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
         else
           c.terms.push_back({cast<SCEVUnknown>(startOf)->getValue(), -k});
       };
-      add(base->second.value, base->second.start, stride);
-      add(value, start, -base->second.step);
+      // Project the equality to the low w-discard bits by scaling both
+      // sides. Either recurrence can be the first one of this width.
+      unsigned shift = std::max(discard, base->second.discard);
+      add(base->second.value, base->second.start, stride << shift);
+      add(value, start, (-base->second.step) << shift);
       c.allowed.push_back(ConstantRange(right));
       out.push_back(std::move(c));
     };
@@ -471,7 +524,14 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
                           : nullptr;
       const SCEV *start = initial ? se.getSCEV(initial) : nullptr;
       StoreInst *latest = nullptr;
+      LoadInst *snapshot = nullptr;
       for (Instruction &i : instructions(f)) {
+        if (auto *load = dyn_cast<LoadInst>(&i);
+            load && load->getPointerOperand()->stripPointerCasts() == effect.global &&
+            load->getType() == effect.global->getValueType() &&
+            dt.dominates(load, &l->getHeader()->front()) &&
+            (!snapshot || dt.dominates(snapshot, load)))
+          snapshot = load;
         auto *store = dyn_cast<StoreInst>(&i);
         if (!store || store->getPointerOperand()->stripPointerCasts() != effect.global ||
             !dt.dominates(store, &l->getHeader()->front()))
@@ -483,13 +543,23 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
         start = latest->getValueOperand()->getType() == effect.global->getValueType()
                     ? se.getSCEV(latest->getValueOperand())
                     : nullptr;
-      if (start && isa<SCEVConstant, SCEVUnknown>(start)) {
-        propose(effect.global, start, effect.step);
+      // A dominating load names the entry value even when different
+      // callers initialize the cell differently. Intervening writes can
+      // refute this proposal, so keep the original start as well.
+      auto proposeStart = [&](const SCEV *start) {
+        if (!start || !isa<SCEVConstant, SCEVUnknown>(start))
+          return;
+        propose(effect.global, start, effect.step, effect.discard, effect.variable);
+        if (effect.discard || effect.variable)
+          return;
         Value *entry = isa<SCEVConstant>(start) ? cast<SCEVConstant>(start)->getValue()
                                                 : cast<SCEVUnknown>(start)->getValue();
         if (!effect.step.isZero() && !effect.step.abs().isPowerOf2())
           proposeRemainders(out, *l, effect.global, entry, {effect.step});
-      }
+      };
+      proposeStart(start);
+      if (snapshot)
+        proposeStart(se.getSCEV(snapshot));
     }
   }
   return out;
