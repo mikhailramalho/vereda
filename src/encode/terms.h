@@ -341,12 +341,12 @@ public:
       clearScratch();
     return rangeOf(e, known);
   }
-  // Whether cmp, an =, <, <= (unsigned or signed), an overflow test or the
-  // negation of one, holds for every value the ranges of its sides take
-  // under known (1), for none (0), or neither (-1). An overflow test is
-  // settled only when it cannot hold. Not, and, or and Boolean ites are
-  // settled through their operands, where truth, the path's Boolean facts,
-  // also settles a condition it knows.
+  // Whether a comparison or overflow test holds on the path (1), fails
+  // throughout (0), or remains undecided (-1). Combine ranges from known
+  // with Boolean facts from truth, including orders of the same two
+  // bitvector leaves. Unsigned borrow is a strict order test. Other
+  // overflow checks can be ruled out by ranges or relative signs.
+  // Decide not, and, or and Boolean ites through their operands.
   int decide(const Ref &cmp, Known known, KnownBool truth = {});
   // Calls set(x, b) for each term x that cond being true, or false when
   // !holds, bounds tighter than its range under known: x on one side of a

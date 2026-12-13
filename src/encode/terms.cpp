@@ -3063,6 +3063,48 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   const Node *n = node(cmp);
   if (!n)
     return -1;
+  // Signed and unsigned order agree within either sign half and reverse
+  // across halves. These five cases partition every pair of bit patterns.
+  enum : unsigned {
+    Equal = 1, SameLess = 2, SameGreater = 4, NegativeFirst = 8, NegativeSecond = 16,
+    SameSign = Equal | SameLess | SameGreater,
+    Opposite = NegativeFirst | NegativeSecond,
+    All = SameSign | Opposite,
+    ULess = SameLess | NegativeSecond, UGreater = SameGreater | NegativeFirst,
+    SLess = SameLess | NegativeFirst, SGreater = SameGreater | NegativeSecond
+  };
+  auto possibleOrders = [&]() -> unsigned {
+    const Ref &a = n->a, &b = n->b;
+    if (!truth || !leaf(a) || !leaf(b) || !a.isBV() || !b.isBV())
+      return All;
+    unsigned possible = All;
+    auto restrict = [&](const Ref &condition, unsigned mask) {
+      if (!decisionBudget)
+        return;
+      --decisionBudget;
+      int d = isTrue(condition) ? 1 : isFalse(condition) ? 0 : truth(condition);
+      if (d >= 0)
+        possible &= d ? mask : (All ^ mask);
+    };
+    restrict(eq(a, b), Equal);
+    restrict(ult(a, b), ULess);
+    restrict(ule(a, b), ULess | Equal);
+    restrict(ult(b, a), UGreater);
+    restrict(ule(b, a), UGreater | Equal);
+    restrict(slt(a, b), SLess);
+    restrict(sle(a, b), SLess | Equal);
+    restrict(slt(b, a), SGreater);
+    restrict(sle(b, a), SGreater | Equal);
+    restrict(usubo(a, b), ULess);
+    restrict(usubo(b, a), UGreater);
+    return possible ? possible : All;
+  };
+  auto relation = [&](unsigned accepts) {
+    unsigned possible = possibleOrders();
+    if (!(possible & ~accepts))
+      return 1;
+    return (possible & accepts) ? -1 : 0;
+  };
   switch (n->op) {
   case Op::Not: {
     int d = decided(n->a, known, truth, depth + 1);
@@ -3098,33 +3140,16 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   case Op::Sle: {
     bool sign = n->op == Op::Slt || n->op == Op::Sle;
     bool inclusive = n->op == Op::Ule || n->op == Op::Sle;
-    // Three possible orders of two leaves: less, equal, greater. Intersect
-    // only facts about this pair, with no search through other leaves. The
-    // callback belongs to the current path; never retain its answers here.
-    if (truth && leaf(n->a) && leaf(n->b)) {
-      unsigned possible = 7;
-      auto restrict = [&](const Ref &condition, unsigned mask) {
-        if (!decisionBudget)
-          return;
-        --decisionBudget;
-        int d = isTrue(condition) ? 1 : isFalse(condition) ? 0 : truth(condition);
-        if (d >= 0)
-          possible &= d ? mask : (7 ^ mask);
-      };
-      restrict(eq(n->a, n->b), 2);
-      restrict(sign ? slt(n->a, n->b) : ult(n->a, n->b), 1);
-      restrict(sign ? sle(n->a, n->b) : ule(n->a, n->b), 3);
-      restrict(sign ? slt(n->b, n->a) : ult(n->b, n->a), 4);
-      restrict(sign ? sle(n->b, n->a) : ule(n->b, n->a), 6);
-      unsigned accepts = inclusive ? 3 : 1;
-      if (possible && !(possible & ~accepts))
-        return 1;
-      if (possible && !(possible & accepts))
-        return 0;
-    }
+    unsigned accepts = sign ? SLess : ULess;
+    if (inclusive)
+      accepts |= Equal;
+    if (int d = relation(accepts); d >= 0)
+      return d;
     return order(n->a, n->b, inclusive, sign, known);
   }
   case Op::Eq: { // unequal when the ranges, or the signed ones, are apart
+    if (int d = relation(Equal); d >= 0)
+      return d;
     // A constant the path excludes from the other side.
     for (auto [x, c] : {std::pair(n->a, n->b), std::pair(n->b, n->a)})
       if (const APInt *v = constant(c); v && v->getBitWidth() <= 64 && known)
@@ -3183,6 +3208,12 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   case Op::SAddO:
   case Op::SSubO:
   case Op::SMulO: {
+    // Subtracting within a sign half or adding across halves always
+    // fits. The converse need not hold, so keep the range fallback.
+    if (n->op == Op::SSubO && !(possibleOrders() & Opposite))
+      return 0;
+    if (n->op == Op::SAddO && !(possibleOrders() & SameSign))
+      return 0;
     auto x = srange(n->a, known), y = x ? srange(n->b, known) : std::nullopt;
     char op = n->op == Op::SAddO ? '+' : n->op == Op::SSubO ? '-' : '*';
     return x && y && signedOp(op, *x, *y, n->a.width()) ? 0 : -1;
