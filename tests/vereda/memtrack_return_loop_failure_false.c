@@ -1,4 +1,4 @@
-// RUN: --property-file %S/properties/valid-memsafety.prp --force-malloc-success=false
+// RUN: --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^FALSE_MEMTRACK$
 // As memtrack_return_loop_failure.c, but a failure returns without putting
 // the list in the global: once main returns, nothing points to it.

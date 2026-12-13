@@ -1,5 +1,5 @@
-// RUN: --property-file %S/properties/valid-memsafety.prp --force-malloc-success=false
-// RUN: -m32 --property-file %S/properties/valid-memsafety.prp --force-malloc-success=false
+// RUN: --property-file %S/properties/valid-memsafety.prp
+// RUN: -m32 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^FALSE_DEREF$
 // valid-memsafety: memcpy into a pointer that may be null answers FALSE_DEREF.
 #include <stdlib.h>

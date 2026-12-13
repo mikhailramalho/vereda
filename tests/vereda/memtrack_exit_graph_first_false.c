@@ -1,5 +1,5 @@
-// RUN: -m32 --property-file %S/properties/valid-memsafety.prp --incremental-bmc --k-step 1 --max-k-step 4 --force-malloc-success=false
-// RUN: -m64 --property-file %S/properties/valid-memsafety.prp --incremental-bmc --k-step 1 --max-k-step 4 --force-malloc-success=false
+// RUN: -m32 --property-file %S/properties/valid-memsafety.prp --incremental-bmc --k-step 1 --max-k-step 4
+// RUN: -m64 --property-file %S/properties/valid-memsafety.prp --incremental-bmc --k-step 1 --max-k-step 4
 // EXPECT: ^FALSE_MEMTRACK$
 // Only the first loop failure exit drops the list; other exits retain it.
 #define LOSE_ROOT
