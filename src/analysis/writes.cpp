@@ -1130,6 +1130,40 @@ LoopWrites loopWrites(const Loop &l) {
   return scan(l);
 }
 
+// Keep the closure of a step identical for havoc and exact snapshots.
+// Collect every call site even when a function body was already visited.
+template <class Visit>
+static void scanHeader(const Loop &loop, Callers &callers, Visit visit) {
+  SmallVector<const Function *, 8> pending;
+  auto scan = [&](const Instruction &i) {
+    if (auto *c = dyn_cast<CallBase>(&i))
+      if (auto *f = ir::calledFunction(*c); f && !f->isDeclaration()) {
+        auto &sites = callers[f];
+        if (sites.empty())
+          pending.push_back(f);
+        sites.push_back(c);
+        return;
+      }
+    visit(i);
+  };
+  for (const BasicBlock *block : loop.blocks())
+    for (const Instruction &i : *block)
+      scan(i);
+  while (!pending.empty())
+    for (const Instruction &i : instructions(pending.pop_back_val()))
+      scan(i);
+}
+
+SmallVector<const Instruction *, 8> headerAccesses(const Loop &loop) {
+  SmallVector<const Instruction *, 8> accesses;
+  Callers callers;
+  scanHeader(loop, callers, [&](const Instruction &i) {
+    if (isa<LoadInst, StoreInst>(i))
+      accesses.push_back(&i);
+  });
+  return accesses;
+}
+
 // Follow the call graph once. Resolve destinations only after the scan:
 // a formal may have further actuals at a later call site. Losing a base
 // (an integer round trip, loaded pointer, opaque call, ...) widens to all
@@ -1138,7 +1172,6 @@ HeaderWrites headerWrites(const Loop &loop) {
   HeaderWrites writes;
   const Function *owner = loop.getHeader()->getParent();
   SmallVector<const Value *, 8> roots;
-  SmallVector<const Function *, 8> pending;
   Callers callers;
   SmallVector<const StoreInst *, 8> stores;
   auto scan = [&](const Instruction &i) {
@@ -1163,13 +1196,6 @@ HeaderWrites headerWrites(const Loop &loop) {
       const Function *f = ir::calledFunction(*c);
       if (!f)
         throw Unsupported("an unresolved induction callee");
-      if (!f->isDeclaration()) {
-        auto &sites = callers[f];
-        if (sites.empty())
-          pending.push_back(f);
-        sites.push_back(c);
-        return;
-      }
       StringRef n = f->getName();
       auto pointer = [&](unsigned a) {
         return a < c->arg_size() && c->getArgOperand(a)->getType()->isPointerTy();
@@ -1230,12 +1256,7 @@ HeaderWrites headerWrites(const Loop &loop) {
     } else if (!isa<LoadInst>(i) && i.mayWriteToMemory())
       writes.unknown = true;
   };
-  for (const BasicBlock *block : loop.blocks())
-    for (const Instruction &i : *block)
-      scan(i);
-  while (!pending.empty())
-    for (const Instruction &i : instructions(pending.pop_back_val()))
-      scan(i);
+  scanHeader(loop, callers, scan);
 
   // Resolve both reads and writes through every call site. A second
   // offset for the same formal may be a recursive shift. In that case
