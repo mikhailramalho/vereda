@@ -645,6 +645,15 @@ static bool hasSafetyStep() {
          property == Property::ValidMemSafety || property == Property::ValidMemCleanup;
 }
 
+static unsigned boundedUnrollLimit(unsigned bound) {
+  constexpr unsigned MaxBoundedUnroll = 1024;
+  if (!incrementalBMC)
+    return bound ? 0u : MaxBoundedUnroll;
+  if (unlimitedKSteps)
+    return MaxBoundedUnroll;
+  return maxKStep > 1 ? std::min(MaxBoundedUnroll, maxKStep.getValue() - 1) : 0u;
+}
+
 // A model of the original step can guide proposal selection. Only concrete
 // integers survive this step, never references into a previous solver.
 using StepInputs = std::map<const BasicBlock *, std::vector<vereda::analysis::CandidateValues>>;
@@ -729,6 +738,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     *abstracted = false;
   if (unavailable)
     return false;
+  // The arbitrary header already needs an older allocation identity.
+  // More backedges cannot discharge that obligation. Keep checking the
+  // reachable base and retry the step if new hypotheses replace it.
+  if (retained && retained->transition.missingHistory && !dumpSMTOnly && !dumpSMTToo)
+    return false;
   if (!hasSafetyStep())
     return false;
   ModuleSlotTracker candidateSlots(fn.getParent(), false);
@@ -791,6 +805,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         info() << "Resuming inductive step at bound " << k << "\n";
       vereda::walker::Options opts;
       opts.unwind = k;
+      if (!unwind && unwindSetName.empty())
+        opts.maxBoundedUnroll = boundedUnrollLimit(k);
       opts.property = property;
       opts.forceMallocSuccess = forceMallocSuccess;
       opts.showIterations = false;
@@ -835,6 +851,10 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       info() << "Inductive step walk time: " << walkTime.elapsed() << " ("
              << state.checks.size() << " checks, " << state.encoder->symbolCount()
              << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+      if (state.transition.missingHistory && !dumpSMTOnly && !dumpSMTToo) {
+        info() << "Inductive step k = " << k << " inconclusive (historical allocation)\n";
+        return false;
+      }
       if (dumpSMTOnly || dumpSMTToo) {
         auto bad = state.terms.boolean(false);
         for (const auto &check : state.checks)
@@ -1303,14 +1323,6 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
            << (checks.size() == 1 ? " check, " : " checks, ") << symbols
            << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
   };
-  constexpr unsigned MaxBoundedUnroll = 1024;
-  unsigned boundedLimit = !incrementalBMC
-                              ? (bound ? 0u : MaxBoundedUnroll)
-                              : (unlimitedKSteps ? MaxBoundedUnroll
-                                                 : (maxKStep > 1
-                                                        ? std::min(MaxBoundedUnroll,
-                                                                   maxKStep.getValue() - 1)
-                                                        : 0u));
   {
     auto &enc = *state->encoder;
     auto &memory = *state->memory;
@@ -1327,7 +1339,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      !noAssertions,
                                      multiProperty,
                                      checkUninit,
-                                     boundedLimit,
+                                     boundedUnrollLimit(bound),
                                      loopBounds};
     state->checkedLassoCandidates.clear();
     state->checkedLassoIncomplete = false;

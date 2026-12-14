@@ -72,8 +72,19 @@ struct Candidate {
 
   std::shared_ptr<const WitnessExpression> witness = nullptr;
 
+  // A pointer phi or a pointer loaded from a fixed static slot belongs
+  // to this set of addresses. No membership is assumed without proof.
+  const llvm::Value *pointer = nullptr;
+  std::shared_ptr<const std::vector<const llvm::Value *>> addresses;
+
+  // For a fixed cell we can also propose only the object identity. Even
+  // if an alias changes the offset, the provenance may still be preserved.
+  bool objectsOnly = false;
+
   bool operator==(const Candidate &other) const {
     return header == other.header && witness == other.witness &&
+           objectsOnly == other.objectsOnly &&
+           pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
            prefixStore == other.prefixStore && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
            modulus == other.modulus && ifSignedLE == other.ifSignedLE;
@@ -94,6 +105,15 @@ struct Candidate {
     if (witness) {
       os << "witness " << witness->origin << " at ";
       header->printAsOperand(os, false, slots);
+      return out;
+    }
+    if (pointer) {
+      pointer->printAsOperand(os, false, slots);
+      os << (objectsOnly ? " in pointer object set" : " in pointer set");
+      for (auto *v : *addresses) {
+        os << " ";
+        v->printAsOperand(os, false, slots);
+      }
       return out;
     }
     if (prefixStore) {
@@ -152,6 +172,9 @@ bool refutedByValues(const Candidate &candidate, const CandidateValues &values);
 struct CandidateCallOptions {
   bool unreachCall = false;
   bool multiProperty = false;
+  // Propose global ranges assuming opaque effects are irrelevant. Never
+  // used by the walker, which must validate each proposal after havoc.
+  bool proposePreserved = false;
 };
 
 // Propose candidates in the entry function and its reachable direct callees.

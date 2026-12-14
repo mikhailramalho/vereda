@@ -6,12 +6,88 @@
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/ValueSymbolTable.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/SourceMgr.h>
 
 using namespace llvm;
 using vereda::analysis::globalPointerSlots;
+
+static void checkIndices(unsigned bits) {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    define ptr @offset(ptr %p, i32 %i) {
+      %idx = sub i32 8, %i
+      %addr = getelementptr i8, ptr %p, i32 %idx
+      ret ptr %addr
+    }
+    define void @test(ptr %p, i32 %x, i1 %cond, i6 %n, i128 %wide) {
+      %call = call ptr @offset(ptr %p, i32 3)
+      %pick = select i1 %cond, i8 127, i8 2
+      %inc = add i8 %pick, 1
+      %signed = sext i8 %inc to i32
+      %negative = getelementptr i8, ptr %p, i32 %signed
+      %positive = zext i32 %signed to i64
+      %zero = getelementptr i8, ptr %p, i64 %positive
+      %top = lshr i32 %x, 30
+      %stride = mul i32 %top, 3
+      %scaled = getelementptr i16, ptr %p, i32 %stride
+      %unknown = select i1 %cond, i32 2, i32 %x
+      %partial = getelementptr inbounds i8, ptr %p, i32 %unknown
+      %poisonous = select i1 %cond, i32 poison, i32 2
+      %bad = getelementptr i8, ptr %p, i32 %poisonous
+      %limited = zext i6 %n to i32
+      %exact = getelementptr i8, ptr %p, i32 %limited
+      %more = select i1 %cond, i32 %limited, i32 64
+      %tooMany = getelementptr i8, ptr %p, i32 %more
+      %high = lshr i128 %wide, 127
+      %bit = getelementptr i8, ptr %p, i128 %high
+      %rem = urem i128 %wide, 18446744073709551618
+      %huge = getelementptr i8, ptr %p, i128 %rem
+      %s1 = select i1 %cond, i32 %top, i32 %top
+      %s2 = select i1 %cond, i32 %s1, i32 %s1
+      %s3 = select i1 %cond, i32 %s2, i32 %s2
+      %s4 = select i1 %cond, i32 %s3, i32 %s3
+      %s5 = select i1 %cond, i32 %s4, i32 %s4
+      %s6 = select i1 %cond, i32 %s5, i32 %s5
+      %budget = getelementptr i8, ptr %p, i32 %s6
+      %product = getelementptr [4 x i8], ptr %p, i32 %limited, i32 %top
+      ret void
+    }
+  )",
+                                    error, context);
+  assert(module);
+  module->setDataLayout(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  assert(!verifyModule(*module, &errs()));
+  auto *vars = module->getFunction("test")->getValueSymbolTable();
+  auto offsets = [&](StringRef name) {
+    return vereda::analysis::pointerOffsets(*cast<GEPOperator>(vars->lookup(name)),
+                                            module->getDataLayout());
+  };
+  auto negative = offsets("negative");
+  assert(negative.size() == 2 && is_contained(negative, APInt(bits, -128, true).getZExtValue()) &&
+         is_contained(negative, 3));
+  auto zero = offsets("zero");
+  assert(zero.size() == 2 && is_contained(zero, 0xffffff80U) && is_contained(zero, 3));
+  auto scaled = offsets("scaled");
+  assert(scaled.size() == 4);
+  for (unsigned i : {0, 6, 12, 18})
+    assert(is_contained(scaled, i));
+  assert(offsets("exact").size() == 64);
+  auto bit = offsets("bit");
+  assert(bit.size() == 2 && is_contained(bit, 0) && is_contained(bit, 1));
+  for (auto name : {"partial", "bad", "tooMany", "huge", "budget", "product"})
+    assert(offsets(name).empty());
+
+  auto *call = cast<CallBase>(vars->lookup("call"));
+  auto *addr = call->getCalledFunction()->getValueSymbolTable()->lookup("addr");
+  auto &gep = *cast<GEPOperator>(addr);
+  assert(vereda::analysis::pointerOffsets(gep, module->getDataLayout()).empty());
+  auto actual = vereda::analysis::pointerOffsets(gep, module->getDataLayout(), call);
+  assert(actual.size() == 1 && actual.front() == 5);
+}
 
 static void check(unsigned bits) {
   LLVMContext context;
@@ -33,6 +109,9 @@ static void check(unsigned bits) {
     entry:
       %direct = call ptr @read(ptr @table)
       %copied = call ptr @copy(ptr byval([2 x ptr]) @table)
+      %beforeTable = getelementptr i8, ptr @table, i32 -1
+      %first = getelementptr i8, ptr %beforeTable, i32 1
+      %wrapped = load ptr, ptr %first
       %byte = getelementptr i8, ptr @packed, i32 1
       %unaligned = load ptr, ptr %byte, align 1
       %masked = and i32 %i, 1
@@ -73,6 +152,8 @@ static void check(unsigned bits) {
   auto slots = [&](StringRef name) { return globalPointerSlots(*cast<LoadInst>(var(name))); };
   using T = std::pair<const Value *, uint64_t>;
   auto *table = module->getNamedGlobal("table");
+  auto wrapped = slots("wrapped");
+  assert(wrapped.size() == 1 && wrapped.front() == T(table, 0));
   auto item = slots("item");
   assert(item.size() == 2 && is_contained(item, T(table, 0)) &&
          is_contained(item, T(table, bits / 8)));
@@ -95,7 +176,95 @@ static void check(unsigned bits) {
   assert(through("copied").empty());
 }
 
+static void checkPhis(unsigned bits) {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    @a = global [64 x ptr] zeroinitializer
+    @b = global [64 x ptr] zeroinitializer
+
+    define ptr @read(ptr %address) {
+      %value = load ptr, ptr %address
+      ret ptr %value
+    }
+    define void @loop(i1 %cond, ptr %unknown, i32 %index) {
+    entry:
+      br label %header
+    header:
+      %fixed = phi ptr [ @a, %entry ], [ @b, %join ]
+      %cycle = phi ptr [ @a, %entry ], [ %again, %join ]
+      %atHeader = load ptr, ptr %fixed
+      br i1 %cond, label %left, label %join
+    left:
+      br label %join
+    join:
+      %choice = phi ptr [ @a, %header ], [ @b, %left ]
+      %partial = phi ptr [ @a, %header ], [ %unknown, %left ]
+      %tainted = phi ptr [ @a, %header ], [ %fixed, %left ]
+      %again = phi ptr [ @b, %header ], [ %cycle, %left ]
+      %slot = getelementptr ptr, ptr %choice, i32 1
+      %merged = load ptr, ptr %slot
+      %good = call ptr @read(ptr %slot)
+      %bad = call ptr @read(ptr %tainted)
+      %missing = load ptr, ptr %partial
+      %dependent = load ptr, ptr %tainted
+      %recurrence = load ptr, ptr %again
+      %masked = and i32 %index, 63
+      %addr = getelementptr ptr, ptr %choice, i32 %masked
+      %many = load ptr, ptr %addr
+      br label %header
+    }
+    define ptr @irreducible(i1 %cond) {
+    entry:
+      br i1 %cond, label %first, label %second
+    first:
+      %address = phi ptr [ @a, %entry ], [ @b, %second ]
+      %value = load ptr, ptr %address
+      br i1 %cond, label %second, label %exit
+    second:
+      br label %first
+    exit:
+      ret ptr %value
+    }
+    define ptr @unreachablePred() {
+    entry:
+      br label %join
+    dead:
+      br label %join
+    join:
+      %address = phi ptr [ @a, %entry ], [ @b, %dead ]
+      %value = load ptr, ptr %address
+      ret ptr %value
+    }
+  )",
+                                    error, context);
+  assert(module);
+  module->setDataLayout(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  assert(!verifyModule(*module, &errs()));
+  auto *loop = module->getFunction("loop");
+  auto var = [&](StringRef name) { return loop->getValueSymbolTable()->lookup(name); };
+  auto load = [&](StringRef function) -> const LoadInst & {
+    return *cast<LoadInst>(module->getFunction(function)->getValueSymbolTable()->lookup("value"));
+  };
+  auto slots = globalPointerSlots(*cast<LoadInst>(var("merged")));
+  using T = std::pair<const Value *, uint64_t>;
+  assert(slots.size() == 2 && is_contained(slots, T(module->getNamedGlobal("a"), bits / 8)) &&
+         is_contained(slots, T(module->getNamedGlobal("b"), bits / 8)));
+  auto *good = cast<CallBase>(var("good"));
+  auto *bad = cast<CallBase>(var("bad"));
+  assert(globalPointerSlots(load("read"), {good}) == slots);
+  assert(globalPointerSlots(load("read"), {good, bad}).empty());
+  for (auto name : {"atHeader", "missing", "dependent", "recurrence", "many"})
+    assert(globalPointerSlots(*cast<LoadInst>(var(name))).empty());
+  for (auto name : {"irreducible", "unreachablePred"})
+    assert(globalPointerSlots(load(name)).empty());
+}
+
 int main() {
+  checkIndices(32);
+  checkIndices(64);
+  checkPhis(32);
+  checkPhis(64);
   check(32);
   check(64);
 }

@@ -91,6 +91,9 @@ struct Candidates {
 struct CandidateTransition {
   using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
   Visits hypotheses, goals;
+  // Extending a step cannot recover a missing transition in its first
+  // hypothesis. A new candidate list invalidates this record with the step.
+  bool missingHistory = false;
   // While the one-shot producer is pending, also remember depth-one
   // hypothesis operands with no existing claims, including inner headers.
   struct Sample : Candidates::BaseVisit {
