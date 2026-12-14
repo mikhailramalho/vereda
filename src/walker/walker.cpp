@@ -196,7 +196,12 @@ struct Frame {
   // Of each loop being unrolled, the guard on which it was entered and the
   // open claims before its latest iteration; loop() starts again at each
   // iteration whose body suspends for a call.
-  DenseMap<const Loop *, std::pair<Term, size_t>> unrolled;
+  struct Unrolling {
+    Term entered;
+    size_t claimsBefore;
+    uint64_t cutsAtEntry;
+  };
+  DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
   DenseMap<const Loop *, std::pair<BasicBlock *, bool>> cutAfterTests;
 };
@@ -607,6 +612,7 @@ public:
       return;
     }
     Stopped saved = std::move(*stopped);
+    pathCuts = saved.pathCuts;
     stopped.reset();
     exitGraph = std::move(saved.exitGraph);
     leakGuards = std::move(saved.leakGuards);
@@ -681,6 +687,7 @@ private:
     cp.frame = frame;
     cp.loop = l;
     cp.iteration = iteration;
+    cp.pathCuts = pathCuts;
     cp.call = call;
     cp.guard = guard;
     cp.mem = st;
@@ -1724,7 +1731,7 @@ private:
         }
         frame.arrivals.erase(in);
       }
-      if (finished && opts.finishedLoops)
+      if (finished && opts.finishedLoops && pathCuts == frame.unrolled.lookup(l).cutsAtEntry)
         opts.finishedLoops->insert(l->getHeader());
       // A header that exits leaves no truncated prefix to resume. Keep
       // its live effects, but let later loops save their own checkpoint.
@@ -3587,7 +3594,9 @@ private:
     // A path a cut stops inside the body (an inner loop's or a callee's)
     // never takes the back edge either. A header no path reaches again then
     // says nothing about the loop finishing (#1658).
-    uint64_t cutsAtEntry = pathCuts;
+    // A call suspends loop() and resumes it at the next iteration. A cut
+    // in the callee still belongs to this invocation of the enclosing loop.
+    uint64_t cutsAtEntry = start ? frame.unrolled.lookup(l).cutsAtEntry : pathCuts;
     for (unsigned i = start;; ++i) {
       auto it = frame.arrivals.find(header);
       if (it == frame.arrivals.end() || it->second.empty()) {
@@ -3604,7 +3613,7 @@ private:
       if (i == start)
         entryGuard = anyGuard(it->second);
       if (i == 0)
-        frame.unrolled[l].first = entryGuard;
+        frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry};
       if (i > 0) {
         Term reached = anyGuard(it->second);
         if (i == 1 && stateless(l)) {
@@ -3624,10 +3633,10 @@ private:
         // loops of the walk also share one budget of that many iterations past
         // the bound, as nested folded loops would multiply theirs. A bound
         // --unwindset gives the loop stays a hard cap.
-        auto [entered, claimsBefore] = frame.unrolled.lookup(l);
+        const auto &progress = frame.unrolled.find(l)->second;
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
-                      i < opts.maxBoundedUnroll && foldBudget && reached == entered &&
-                      openClaims == claimsBefore;
+                      i < opts.maxBoundedUnroll && foldBudget && reached == progress.entered &&
+                      openClaims == progress.claimsBefore;
         // A folded inner visit keeps the exact entry state and all effects.
         // Never extend the induction hypothesis or assume a loop finishes.
         // Once a guard or claim changes, keep the ordinary cut and retry.
@@ -3673,6 +3682,7 @@ private:
           }
           if (t.isFalse(reached) && pathCuts == cutsAtEntry && opts.finishedLoops)
             opts.finishedLoops->insert(header);
+          uint64_t cutsBefore = pathCuts;
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max
           // backedge-taken count bounds how far incremental BMC needs to grow
@@ -3684,6 +3694,7 @@ private:
             cp.frame = std::move(frame);
             cp.loop = l;
             cp.iteration = i;
+            cp.pathCuts = cutsBefore;
             cp.checks = beforeChecks;
             cp.trace = beforeTrace;
             cp.violated.reserve(beforeChecks);
@@ -3729,7 +3740,7 @@ private:
         }
       }
       frame.iteration[l] = i;
-      frame.unrolled[l].second = openClaims;
+      frame.unrolled[l].claimsBefore = openClaims;
       region(frame, fi, l);
       if (pendingCall || (stopped && stopped->immediate))
         return;
@@ -8805,6 +8816,7 @@ private:
     memory::Memory::LeakGraph exitGraph;
     DenseMap<unsigned, Term> leakGuards;
     Frame frame;
+    uint64_t pathCuts = 0;
     Loop *loop = nullptr;
     unsigned iteration = 0;
     CallBase *call = nullptr;
