@@ -171,6 +171,23 @@ exit:
       auto guarded = c;
       guarded.ifSignedLE = std::pair{zero, n};
       assert(sourceInvariant(guarded));
+      // The same local needs all its bits in a signed guard, but a
+      // checked low-bit congruence can survive a partial observation.
+      vereda::ir::WitnessBits bits;
+      auto records = module->getFunction("f")->getEntryBlock().front().getDbgRecordRange();
+      auto *local = cast<DbgVariableRecord>(*records.begin()).getVariable();
+      bits.low[local] = 1;
+      assert(!sourceInvariant(guarded, {}, &bits));
+      auto projected = ordinary;
+      projected.terms.front().first = n;
+      assert(!sourceInvariant(projected, {}, &bits));
+      projected.modulus = APInt(width, 3);
+      assert(!sourceInvariant(projected, {}, &bits));
+      projected.modulus = APInt(width, 4);
+      auto parity = sourceInvariant(projected, {}, &bits);
+      assert(parity && parity->second.find("% 2ULL") != std::string::npos);
+      bits.low[local] = 0;
+      assert(!sourceInvariant(projected, {}, &bits));
       auto unavailable = guarded;
       unavailable.ifSignedLE->second = module->getFunction("f")->getArg(0);
       assert(!sourceInvariant(unavailable));

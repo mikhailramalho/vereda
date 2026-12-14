@@ -13,6 +13,7 @@ namespace {
 struct Variable {
   std::string name;
   bool isUnsigned;
+  const DIVariable *declaration;
 };
 
 bool identifier(StringRef name) {
@@ -119,7 +120,7 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
   bool uns = encoding == dwarf::DW_ATE_unsigned || encoding == dwarf::DW_ATE_unsigned_char;
   if (!uns && encoding != dwarf::DW_ATE_signed && encoding != dwarf::DW_ATE_signed_char)
     return std::nullopt;
-  return Variable{var->getName().str(), uns};
+  return Variable{var->getName().str(), uns, var};
 }
 
 std::optional<Variable> variable(const Value *value, const Candidate &c,
@@ -221,8 +222,8 @@ std::string number(const APInt &x, bool uns) {
 }
 }
 
-std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candidate &c,
-                                                                       StringRef declarations) {
+std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
+    const Candidate &c, StringRef declarations, const ir::WitnessBits *bits) {
   if (!c.header || c.allowed.empty() || c.terms.empty() ||
       c.positiveProduct || c.prefixStore)
     return std::nullopt;
@@ -240,6 +241,13 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
   DebugLoc point = loop->getStartLoc();
   if (!point || point.getInlinedAt())
     return std::nullopt;
+  auto retained = [&](const Variable &v) {
+    if (bits)
+      if (auto it = bits->low.find(v.declaration); it != bits->low.end())
+        return std::min(width, it->second);
+    return width;
+  };
+  unsigned low = width;
   std::vector<std::string> terms;
   std::optional<Variable> single;
   for (const auto &[v, coefficient] : c.terms) {
@@ -254,6 +262,9 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
       auto var = variable(v, c, point.get(), width, dt, declarations);
       if (!var)
         return std::nullopt;
+      // A factor of 2^n shifts out the top n bits of this operand.
+      // For example, 2*i - j needs only the low 31 bits of a 32-bit i.
+      low = std::min(low, retained(*var) + coefficient.countr_zero());
       term = "((unsigned long long)" + var->name + ")";
       if (!c.modulus && c.terms.size() == 1 && coefficient.isOne())
         single = var;
@@ -270,6 +281,21 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
   const char *cast = width == 8 ? "unsigned char" : width == 16 ? "unsigned short" :
                      width == 32 ? "unsigned int" : "unsigned long long";
   sum = "((" + std::string(cast) + ")(" + sum + "))";
+  // A bound on a projected IR value need not hold for the source value.
+  // A congruence modulo a power of two survives on the shared low bits.
+  if (low < width) {
+    if (!low || !c.modulus || !c.modulus->isPowerOf2())
+      return std::nullopt;
+    if (c.modulus->logBase2() > low) {
+      if (c.allowed.size() != 1 || !c.allowed.front().isSingleElement() ||
+          c.allowed.front().getBitWidth() != width)
+        return std::nullopt;
+      Candidate weaker = c;
+      weaker.modulus = APInt::getOneBitSet(width, low);
+      weaker.allowed = {ConstantRange(c.allowed.front().getLower().urem(*weaker.modulus))};
+      return sourceInvariant(weaker, declarations, bits);
+    }
+  }
   if (c.modulus)
     sum = "(" + sum + " % " + number(*c.modulus, true) + ")";
   std::string expression;
@@ -302,7 +328,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(const Candi
       if (isa<GlobalVariable, AllocaInst>(v))
         return std::nullopt;
       auto var = variable(v, c, point.get(), width, dt, declarations);
-      if (!var)
+      if (!var || retained(*var) != width)
         return std::nullopt;
       if (!var->isUnsigned)
         return "((long long)" + var->name + ")";
