@@ -186,6 +186,8 @@ Term Encoder::assuming(Term e) {
   Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, nullptr, keep)
                       : t.assuming(e, bounds, 256, {}, &assumedNodes, keep);
   assumedClears = t.scratchClears;
+  if (r != e)
+    mem.rewritten(e, r);
   assumedCache[e.id()] = r;
   return r;
 }

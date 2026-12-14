@@ -1120,6 +1120,20 @@ Term Memory::firstPage(Term root, bool constantOnly) {
   return memo.lookup(root.id());
 }
 
+void Memory::rewritten(Term from, Term to) {
+  for (bool constantOnly : {false, true}) {
+    auto &loaded = constantOnly ? constantOf : firstPageOf;
+    auto it = loaded.find(from.id());
+    if (it == loaded.end() || t.isFalse(it->second.second) || loaded.count(to.id()))
+      continue;
+    // What from's entry says holds of to where the two are equal, which is
+    // where the facts that rewrote one into the other hold.
+    Term known = t.land(it->second.second, t.eq(from, to));
+    Term own = firstPage(to, constantOnly);
+    loaded.try_emplace(to.id(), to, t.lor(own, known));
+  }
+}
+
 bool Memory::mayBe(Term root, int64_t v) {
   if (v == NoObjectProvenance && !noObjectStored)
     return false; // only a store writes it
@@ -3142,13 +3156,14 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
     // ite(ok, p, null).
     Term obj = object(v);
     Term made = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(t.eq(offset(v), t.bv(0, ptrBits))));
-    // One that is surely a constant address keeps that it names no object.
-    // Where it is one on some paths only (a pointer that may be null, moved
-    // by a constant), a choice of provenances would keep copies and fills
-    // from seeing integer-only arrays, so it is stored as an integer.
-    bool constant = t.isTrue(firstPage(v, true));
-    Term madeProv = t.bv(constant ? NoObjectProvenance : IntProvenance, ObjBits);
-    noObjectStored |= constant && !t.isFalse(made);
+    // A constant address that names no object keeps that mark, on the
+    // paths where it is one: where an object may lie at that address, the
+    // mark is the condition that none does. One in the first page needs no
+    // mark, as a load finds it invalid from its bits, so a pointer that may
+    // be null, moved by a constant, is stored as an integer.
+    Term none = t.land(firstPage(v, true), t.uge(address(v), t.bv(FirstPage, ptrBits)));
+    Term madeProv = t.ite(none, t.bv(NoObjectProvenance, ObjBits), t.bv(IntProvenance, ObjBits));
+    noObjectStored |= !t.isFalse(t.land(made, none));
     storeBytes(st, p, address(v), t.ite(made, madeProv, obj));
     return;
   }

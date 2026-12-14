@@ -229,6 +229,9 @@ public:
   // fromAddress of a fresh address from the environment, constrained to be
   // null or past the first page.
   encode::Term outsideAddress(encode::Term a);
+  // to is from rewritten under the path's facts (Encoder::assuming): what
+  // the first page's maps know of from holds of to where the two are equal.
+  void rewritten(encode::Term from, encode::Term to);
   // A return address may be null or code, but cannot name a data byte.
   encode::Term fromCodeAddress(encode::Term a);
   // Bounds of the current path, supplied by the encoder. Saved address reads
