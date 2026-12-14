@@ -2070,7 +2070,5 @@ int main (int argc,char *argv[]){
 // Imported from ESBMC regression/esbmc-unix2/24_pids_01
 // RUN: --max-k-step 128
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict UNKNOWN
-// MODE: KNOWNBUG
 // Runs out of memory (4 GB) under incremental BMC once ESBMC's bound is gone.
 // Capped at bound 128 so it does not spend the test timeout climbing incremental BMC's bounds.

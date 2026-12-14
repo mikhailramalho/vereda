@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
-"""Check isolated guard mutations. Logs and the disposable copy live in scratch/.
+"""Check isolated guard mutations. Logs and the disposable copy live under the build directory.
 
-Positional names select a subset.
+Positional names select a subset. --ci requires a false proof on every RUN
+of each negative test with a pinned baseline. Other rows are research gaps.
 The default run exits nonzero for surviving mutations and invalid experiments.
 """
 import argparse
-import json
 import fcntl
-import runpy
+import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
-import time
 import tempfile
+import time
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("names", nargs="*", help="manifest names; default: all")
+    parser.add_argument("--ci", action="store_true")
+    parser.add_argument("--work", type=Path, default=Path("build/scratch/guard-mutation"))
+    parser.add_argument("--mimalloc")
+    parser.add_argument("--camada")
     parser.add_argument("--clang", default="clang", help="clang 23")
     parser.add_argument("--cxx", help="C++ compiler; default: clang++ beside clang")
     parser.add_argument("--llvm-dir", help="LLVM 23's CMake directory; default: CMake's search")
@@ -32,8 +37,33 @@ def main():
     names = {entry["name"] for entry in entries}
     if set(args.names) - names:
         parser.error("unknown names: " + ", ".join(sorted(set(args.names) - names)))
-    entries = [e for e in entries if not args.names or e["name"] in args.names]
-    work = root / "scratch/guard-mutation"
+    if len(names) != len(entries):
+        parser.error("duplicate mutation names")
+    by_name = {e["name"]: e for e in entries}
+    for e in entries:
+        if "control" in e:
+            control = by_name.get(e["control"])
+            if not control or control["file"] != e["file"] or "control" in control:
+                parser.error("invalid control mutation: " + e["name"])
+        if "baseline" in e and e["baseline"] not in ("FAILED", "UNKNOWN"):
+            parser.error("expected a negative test baseline: " + e["name"])
+        if not (root / e["file"]).resolve().is_relative_to(root / "src"):
+            parser.error("mutation outside src: " + e["name"])
+        source = (root / e["file"]).read_text()
+        if source.count(e["anchor"]) != 1 or e["anchor"] == e["replacement"]:
+            parser.error("missing, ambiguous or ineffective anchor: " + e["name"])
+        if not (root / e["test"]).is_file():
+            parser.error("missing test: " + e["test"])
+    if args.ci:
+        if args.names:
+            parser.error("--ci takes no subset")
+        entries = [e for e in entries if "baseline" in e]
+        if not entries:
+            parser.error("no CI mutations")
+        print(f"{len(names) - len(entries)} exploratory rows outside the false-proof gate")
+    else:
+        entries = [e for e in entries if not args.names or e["name"] in args.names]
+    work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     lock = (work / "run.lock").open("w")
     try:
@@ -41,11 +71,14 @@ def main():
     except BlockingIOError:
         parser.error("a mutation controller is already running in this worktree")
     parse = runpy.run_path(str(root / "tests/run.py"))["parse"]
-    tree = work / "tree"
-    if tree.exists():
-        shutil.rmtree(tree)
-    shutil.copytree(root, tree, ignore=shutil.ignore_patterns(
-        ".git", "scratch", "build", "__pycache__", ".cache"))
+    # Never remove a pre-existing directory supplied via --work.
+    copy = tempfile.TemporaryDirectory(dir=work, prefix="tree-")
+    tree = Path(copy.name)
+    for directory in ("src", "models", "cmake", "tests"):
+        shutil.copytree(root / directory, tree / directory,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    for file in ("CMakeLists.txt", "vereda.py"):
+        shutil.copy2(root / file, tree)
     build = tree / "build"
     temporary = work / "tmp"
     temporary.mkdir(exist_ok=True)
@@ -59,24 +92,24 @@ def main():
             return subprocess.run(command, cwd=tree, stdout=output,
                                   stderr=subprocess.STDOUT, timeout=timeout, check=False).returncode
 
-    def test(entry, binary, log):
+    def test(entry, phase):
+        path = tree / entry["test"]
         outputs, codes = [], []
-        for index in range(1, len(parse(str(tree / entry["test"]))["RUN"]) + 1):
-            # uutils timeout ignores -s KILL; GNU's is gnutimeout where both exist.
-            command = [shutil.which("gnutimeout") or "timeout", "-s", "KILL", str(args.timeout + 10),
-                       sys.executable, str(tree / "tests/run.py"),
-                       "--vereda", str(tree / "vereda.py"), "--bin", str(binary),
+        for index, _ in enumerate(parse(path)["RUN"], 1):
+            command = [sys.executable, str(tree / "tests/run.py"), "--strict-verdict",
+                       "--vereda", str(tree / "vereda.py"), "--bin", str(build / "vereda"),
                        "--clang", args.clang, "--timeout", str(args.timeout),
-                       "--run-index", str(index), str(tree / entry["test"])]
-            part = log.removesuffix(".log") + f"-run{index}.log"
-            codes.append(run(command, part))
-            outputs.append((work / part).read_text())
-        output = "\n".join(outputs)
-        (work / log).write_text(output)
-        verdicts = [line for line in output.splitlines() if line.startswith("verdict: ")]
-        code = next((c for c in codes if c not in (0, 1, 4)),
-                    next((c for c in codes if c), 0))
-        return code, verdicts
+                       "--run-index", str(index), str(path)]
+            part = f"{entry['name']}-{phase}-run{index}.log"
+            code = run(command, part, args.timeout + 10)
+            output = (work / part).read_text()
+            verdict = [line.removeprefix("verdict: ") for line in output.splitlines()
+                       if line.startswith("verdict: ")]
+            if code not in (0, 1) or len(verdict) != 1:
+                raise RuntimeError(f"invalid experiment: {part}\n{output[-2000:]}")
+            codes.append(code)
+            outputs.extend(verdict)
+        return codes, outputs
 
     configure = ["cmake", "-S", str(tree), "-B", str(build), "-G", "Ninja",
                  "-DDOWNLOAD_DEPENDENCIES=ON",
@@ -85,6 +118,12 @@ def main():
                  "-DRUSTC_EXECUTABLE=" + args.rustc,
                  "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O0 -g0 -DNDEBUG",
                  "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"]
+    compile_tree = ["cmake", "--build", str(build), "--target", "vereda", "models",
+                    "--parallel", os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "4")]
+    if args.mimalloc is not None:
+        configure.append("-DMIMALLOC_SOURCE_DIR=" + args.mimalloc)
+    if args.camada:
+        configure.append("-Dcamada_DIR=" + args.camada)
     if args.llvm_dir:
         configure.append("-DLLVM_DIR=" + args.llvm_dir)
     if shutil.which("ccache"):
@@ -94,15 +133,15 @@ def main():
     try:
         if run(configure, "configure.log"):
             raise RuntimeError("mutation copy configuration failed")
-        if run(["cmake", "--build", str(build), "--target", "vereda", "-j20"], "baseline-build.log"):
+        if run(compile_tree, "baseline-build.log"):
             raise RuntimeError("mutation baseline build failed")
         baseline = {}
         for entry in entries:
             if entry["test"] not in baseline:
-                baseline[entry["test"]] = test(entry, build / "vereda",
-                                                   entry["name"] + "-baseline.log")
-            if baseline[entry["test"]][0] != 0:
-                raise RuntimeError("baseline failed: " + entry["test"])
+                baseline[entry["test"]] = test(entry, "baseline")
+            codes, before = baseline[entry["test"]]
+            if any(codes) or ("baseline" in entry and before != [entry["baseline"]] * len(codes)):
+                raise RuntimeError(f"baseline failed: {entry['test']} {before}")
         for entry in entries:
             begin = time.monotonic()
             path = tree / entry["file"]
@@ -110,20 +149,32 @@ def main():
             status = "error"
             code, verdicts = None, []
             try:
-                if original.count(entry["anchor"]) != 1:
+                # Some obligations are masked by a preceding refusal. Check
+                # that removing only that refusal still gives the baseline.
+                source = original
+                if "control" in entry:
+                    control = by_name[entry["control"]]
+                    source = source.replace(control["anchor"], control["replacement"], 1)
+                    path.write_text(source)
+                    if run(compile_tree, entry["name"] + "-control-build.log"):
+                        raise RuntimeError("control build failed: " + entry["name"])
+                    if test(entry, "control") != baseline[entry["test"]]:
+                        raise RuntimeError("control changed baseline: " + entry["name"])
+                if source.count(entry["anchor"]) != 1:
                     raise RuntimeError("anchor missing or not unique: " + entry["name"])
-                path.write_text(original.replace(entry["anchor"], entry["replacement"], 1))
-                if run(["cmake", "--build", str(build), "--target", "vereda", "-j20"], entry["name"] + "-build.log"):
+                path.write_text(source.replace(entry["anchor"], entry["replacement"], 1))
+                if run(compile_tree, entry["name"] + "-build.log"):
                     status = "build-error"
                 else:
-                    code, verdicts = test(entry, build / "vereda", entry["name"] + "-test.log")
-                    # Expectation-only changes, skips, crashes and timeouts are not kills.
+                    code, verdicts = test(entry, "test")
                     before = baseline[entry["test"]][1]
-                    if (code in (1, 4) and verdicts and "verdict: none" not in verdicts
-                            and len(verdicts) == len(before) and verdicts != before):
-                        status = "caught"
+                    if "baseline" in entry:
+                        caught = all(c == 1 and v == "SUCCESSFUL"
+                                     for c, v in zip(code, verdicts))
                     else:
-                        status = "unnoticed"
+                        caught = any(c == 1 and a != b
+                                     for c, a, b in zip(code, before, verdicts))
+                    status = "caught" if caught else "unnoticed"
             finally:
                 path.write_text(original)
             result = dict(name=entry["name"], status=status,
@@ -131,13 +182,13 @@ def main():
                           baseline=baseline[entry["test"]][1], mutant=verdicts,
                           test_exit=code,
                           false_proof=(Path(entry["test"]).stem.endswith("_false")
-                                       and "verdict: SUCCESSFUL" in verdicts))
+                                       and "SUCCESSFUL" in verdicts))
             results.append(result)
             print(json.dumps(result), flush=True)
             (work / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     finally:
         # Never leave an altered source tree, including on interruption.
-        shutil.rmtree(tree)
+        copy.cleanup()
         elapsed = time.monotonic() - started
         (work / "elapsed.json").write_text(json.dumps({"seconds": elapsed}) + "\n")
     missed = [r["name"] for r in results if r["status"] != "caught"]

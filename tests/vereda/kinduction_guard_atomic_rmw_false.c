@@ -1,5 +1,8 @@
 // RUN: -m32 --k-induction --max-k-step 6 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 6 --no-summarize-array-loops
+// Keep the bound at the first error. A larger folding budget lets the
+// base walk find it before the inductive step exercises this guard.
+// EXPECT: Inductive step
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // The arbitrary iteration must forget the global value written by the body.

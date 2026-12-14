@@ -95,42 +95,49 @@
     "file": "src/walker/walker.cpp",
     "anchor": "      frame.arrivals.erase(in);\n      candidates(l, fi, arrivals, true, false);",
     "replacement": "      frame.arrivals.erase(in);\n      candidates(l, fi, arrivals, false, false);",
-    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+    "test": "tests/vereda/kinduction_inner_comparison_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "candidate-after-havoc",
     "file": "src/walker/walker.cpp",
     "anchor": "candidates(l, fi, frame.arrivals[header], i == 1, true);",
     "replacement": "candidates(l, fi, frame.arrivals[header], false, true);",
-    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+    "test": "tests/vereda/kinduction_sequential_drop_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "candidate-ordinary-obligation",
     "file": "src/walker/walker.cpp",
     "anchor": "        bool assuming = std::exchange(assumingIteration, false);\n        indices[n] = claimCandidate(loopLocation(l), \"loop invariant candidate\", violated,",
     "replacement": "        bool assuming = assumingIteration;\n        indices[n] = claimCandidate(loopLocation(l), \"loop invariant candidate\", violated,",
-    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+    "test": "tests/vereda/kinduction_sequential_drop_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "claim-unwinding",
     "file": "src/walker/walker.cpp",
     "anchor": "if (assumingIteration && property != checks::Property::Unwinding &&\n        property != checks::Property::Recursion) {",
     "replacement": "if (assumingIteration && property != checks::Property::Recursion) {",
-    "test": "tests/vereda/kinduction_guard_unwinding_false.c"
+    "test": "tests/vereda/kinduction_guard_unwinding_false.c",
+    "baseline": "UNKNOWN"
   },
   {
     "name": "claim-recursion",
     "file": "src/walker/walker.cpp",
     "anchor": "if (assumingIteration && property != checks::Property::Unwinding &&\n        property != checks::Property::Recursion) {",
     "replacement": "if (assumingIteration && property != checks::Property::Unwinding) {",
-    "test": "tests/vereda/kinduction_callee_loop_false.c"
+    "test": "tests/vereda/kinduction_guard_recursion_false.c",
+    "control": "call-refusal-03",
+    "baseline": "UNKNOWN"
   },
   {
     "name": "cross-step-drop",
     "file": "src/driver/main.cpp",
     "anchor": "        if (!std::equal(before.begin(), before.end(), after.begin(), after.end(), sameCandidate)) {",
     "replacement": "        if (false) {",
-    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+    "test": "tests/vereda/kinduction_sequential_drop_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "division-sat-refinement",
@@ -142,30 +149,34 @@
   {
     "name": "store-destination",
     "file": "src/analysis/writes.cpp",
-    "anchor": "roots.push_back(s->getPointerOperand());",
+    "anchor": "roots.push_back(dest);",
     "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_store_false.c"
+    "test": "tests/vereda/kinduction_guard_store_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "atomic-rmw-destination",
     "file": "src/analysis/writes.cpp",
     "anchor": "roots.push_back(r->getPointerOperand());",
     "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_atomic_rmw_false.c"
+    "test": "tests/vereda/kinduction_guard_atomic_rmw_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "cmpxchg-destination",
     "file": "src/analysis/writes.cpp",
     "anchor": "roots.push_back(x->getPointerOperand());",
     "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_cmpxchg_false.c"
+    "test": "tests/vereda/kinduction_guard_cmpxchg_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "memintrinsic-destination",
     "file": "src/analysis/writes.cpp",
     "anchor": "roots.push_back(m->getRawDest());",
     "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_memcpy_false.c"
+    "test": "tests/vereda/kinduction_guard_memcpy_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "printf-n-destination",
@@ -179,28 +190,32 @@
     "file": "src/analysis/writes.cpp",
     "anchor": "for (const Instruction &i : instructions(pending.pop_back_val()))\n      scan(i);",
     "replacement": "for (const Instruction &i : instructions(pending.pop_back_val()))\n      (void)i;",
-    "test": "tests/vereda/kinduction_guard_callee_false.c"
+    "test": "tests/vereda/kinduction_guard_callee_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "formal-mapping",
     "file": "src/analysis/writes.cpp",
     "anchor": "roots.push_back(actual);",
     "replacement": "(void)actual;",
-    "test": "tests/vereda/kinduction_guard_formal_false.c"
+    "test": "tests/vereda/kinduction_guard_formal_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "formal-union",
     "file": "src/analysis/writes.cpp",
     "anchor": "sites.push_back(c);",
     "replacement": "if (sites.empty()) sites.push_back(c);",
-    "test": "tests/vereda/kinduction_guard_formal_union_false.c"
+    "test": "tests/vereda/kinduction_guard_formal_union_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "global-root",
     "file": "src/analysis/writes.cpp",
     "anchor": "writes.roots.insert(v);",
-    "replacement": "if (!isa<GlobalVariable>(v)) writes.roots.insert(v);",
-    "test": "tests/vereda/kinduction_guard_store_false.c"
+    "replacement": "{ if (!isa<GlobalVariable>(v)) writes.roots.insert(v); }",
+    "test": "tests/vereda/kinduction_guard_store_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "entry-once",
@@ -221,7 +236,8 @@
     "file": "src/analysis/writes.cpp",
     "anchor": "roots.push_back(c->getArgOperand(0));",
     "replacement": "(void)0;",
-    "test": "tests/vereda/kinduction_guard_nondet_memory_false.c"
+    "test": "tests/vereda/kinduction_guard_progress_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "candidate-header",
@@ -474,5 +490,143 @@
     "anchor": "owned.count(id) != 0, std::nullopt, true});",
     "replacement": "owned.count(id) != 0, std::nullopt, false});",
     "test": "tests/vereda/kinduction_havoc_leak_opaque_false.c"
+  },
+  {
+    "name": "callee-capture",
+    "file": "src/walker/walker.cpp",
+    "anchor": "return a && body && a->isStaticAlloca() &&\n               analysis::framePrivateLocal(a);",
+    "replacement": "return a && body && a->isStaticAlloca();",
+    "test": "tests/vereda/kinduction_callee_local_address_false.c",
+    "baseline": "UNKNOWN"
+  },
+  {
+    "name": "candidate-inner-entry",
+    "file": "src/walker/walker.cpp",
+    "anchor": "    if (refine)\n      candidates(l, fi, arrivals, true, false);",
+    "replacement": "    if (refine)\n      candidates(l, fi, arrivals, false, false);",
+    "test": "tests/vereda/kinduction_inner_comparison_false.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "candidate-base",
+    "file": "src/walker/walker.cpp",
+    "anchor": "      if (baseCandidates)\n        candidates(l, fi, it->second, true, false);",
+    "replacement": "      if (baseCandidates)\n        candidates(l, fi, it->second, false, false);",
+    "test": "tests/vereda/kinduction_sequential_drop_false.c"
+  },
+  {
+    "name": "shifted-incoming",
+    "file": "src/walker/walker.cpp",
+    "anchor": "throw Unsupported(\"a loop pointer recurrence with a shifted incoming value\");",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_shift_false.c"
+  },
+  {
+    "name": "integer-range",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "writes.ranges.push_back({base, delta, dl.getTypeStoreSize(ty).getFixedValue()});",
+    "replacement": "(void)delta;",
+    "test": "tests/vereda/kinduction_guard_range_false.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "range-invariant",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "if (!invariant(base))",
+    "replacement": "if (false)",
+    "test": "tests/vereda/kinduction_guard_formal_union_safe.c"
+  },
+  {
+    "name": "slot-assignment",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "writes.assignments.push_back({g, uint64_t(off), store->getValueOperand()});",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_header_slot_target_false.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "slot-size",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "dl.getPointerSize() <= size.getFixedValue() - off",
+    "replacement": "true",
+    "test": "tests/vereda/kinduction_header_slot_target_false.c"
+  },
+  {
+    "name": "asm-external",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "writes.external = writes.unknown = true;",
+    "replacement": "writes.unknown = true;",
+    "test": "tests/vereda/kinduction_asm_memory_unknown.c"
+  },
+  {
+    "name": "asm-unknown",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "writes.external = writes.unknown = true;",
+    "replacement": "writes.external = true;",
+    "test": "tests/vereda/kinduction_asm_memory_unknown.c"
+  },
+  {
+    "name": "malformed-allocation",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "throw Unsupported(\"malformed allocation call in induction\");",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_malloc_unknown.ll"
+  },
+  {
+    "name": "malformed-free",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "throw Unsupported(\"malformed free call in induction\");",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/kinduction_guard_free_unknown.ll"
+  },
+  {
+    "name": "free-release",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "        writes.releases = true;",
+    "replacement": "        (void)0;",
+    "test": "tests/vereda/kinduction_heap_release_false.c"
+  },
+  {
+    "name": "recurrent-pointer",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (opts.induction && inst.getType()->isPointerTy() &&",
+    "replacement": "if (false && inst.getType()->isPointerTy() &&",
+    "test": "tests/vereda/kinduction_guard_simple_pointer_false.c"
+  },
+  {
+    "name": "recurrent-missing-plan",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (it == recurrentPlan.end()) {\n          state.incomplete = true;\n          break;\n        }",
+    "replacement": "if (it == recurrentPlan.end()) continue;",
+    "test": "tests/vereda/kinduction_simple_path_hidden_static_false.c"
+  },
+  {
+    "name": "recurrent-range-limit",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (!p || end - begin > maxBytes) {",
+    "replacement": "if (end - begin > maxBytes) continue; if (!p) {",
+    "test": "tests/vereda/kinduction_simple_path_oversized_false.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "recurrent-union-limit",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (seen.size() > maxBytes) {\n            state.incomplete = true;",
+    "replacement": "if (seen.size() > maxBytes) {",
+    "test": "tests/vereda/kinduction_guard_union_limit_false.c"
+  },
+  {
+    "name": "recurrent-local",
+    "file": "src/walker/walker.cpp",
+    "anchor": "if (local && !is_contained(stack, local->getFunction()))",
+    "replacement": "if (local)",
+    "test": "tests/vereda/termination_lasso_mixed_storage_safe.c"
+  },
+  {
+    "name": "recurrent-slot",
+    "file": "src/walker/walker.cpp",
+    "anchor": "state.slots.push_back(p);",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/termination_lasso_slot_call_safe.c"
   }
 ]

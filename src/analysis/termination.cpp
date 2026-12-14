@@ -453,6 +453,109 @@ static bool promoteProofCells(Function &f) {
   return true;
 }
 
+// A private array can hold both the counter and its limit. Partition its
+// accesses by byte offset only when every use is accounted for. Equal-width
+// whole integers on a common grid are either identical cells or disjoint.
+// This needs neither LLVM alias assumptions nor UB-based dead code removal.
+static bool promoteFixedCells(Function &f) {
+  const DataLayout &dl = f.getDataLayout();
+  DominatorTree dt(f);
+  SmallVector<AllocaInst *, 8> slots;
+  SmallVector<AllocaInst *, 8> objects;
+  for (Instruction &inst : f.getEntryBlock())
+    if (auto *a = dyn_cast<AllocaInst>(&inst); a && a->isStaticAlloca() && !a->getAddressSpace())
+      objects.push_back(a);
+
+  for (AllocaInst *a : objects) {
+    auto size = a->getAllocationSize(dl);
+    if (!size || size->isScalable())
+      continue;
+    struct Cell {
+      SmallVector<LoadInst *, 4> loads;
+      SmallVector<StoreInst *, 4> stores;
+    };
+    SmallDenseMap<uint64_t, Cell, 4> cells;
+    SmallVector<Instruction *, 2> starts, ends;
+    Type *type = nullptr;
+    SmallVector<std::pair<Value *, uint64_t>, 8> addresses{{a, 0}};
+    auto collect = [&](Value *ptr, uint64_t offset) {
+      for (User *user : ptr->users()) {
+        if (auto *gep = dyn_cast<GetElementPtrInst>(user)) {
+          APInt delta(dl.getIndexSizeInBits(0), 0);
+          if (gep->getPointerOperand() != ptr || !gep->hasAllConstantIndices() ||
+              !gep->accumulateConstantOffset(dl, delta) || delta.isNegative() ||
+              delta.getLimitedValue() > size->getFixedValue() - offset)
+            return false;
+          addresses.emplace_back(gep, offset + delta.getZExtValue());
+          continue;
+        }
+        if (auto *call = dyn_cast<CallInst>(user); call && ptr == a &&
+            call->arg_size() == 1 && call->getArgOperand(0) == a &&
+            call->getType()->isVoidTy() && !call->hasOperandBundles()) {
+          if (call->getIntrinsicID() == Intrinsic::lifetime_start)
+            starts.push_back(call);
+          else if (call->getIntrinsicID() == Intrinsic::lifetime_end)
+            ends.push_back(call);
+          else if (!call->getCalledFunction() || !call->getCalledFunction()->isDeclaration() ||
+                   call->getCalledFunction()->getName() != "__vereda_uninitialised")
+            return false;
+          continue;
+        }
+        Type *access;
+        if (auto *load = dyn_cast<LoadInst>(user); load && load->isSimple()) {
+          access = load->getType();
+          cells[offset].loads.push_back(load);
+        } else if (auto *store = dyn_cast<StoreInst>(user);
+                   store && store->getPointerOperand() == ptr && store->isSimple()) {
+          access = store->getValueOperand()->getType();
+          cells[offset].stores.push_back(store);
+        } else {
+          return false;
+        }
+        if ((type && type != access) || !access->isIntegerTy() ||
+            access->getIntegerBitWidth() % 8)
+          return false;
+        type = access;
+        uint64_t bytes = type->getIntegerBitWidth() / 8;
+        if (offset % bytes || bytes > size->getFixedValue() - offset)
+          return false;
+      }
+      return true;
+    };
+    bool valid = true;
+    while (valid && !addresses.empty()) {
+      auto [ptr, offset] = addresses.pop_back_val();
+      valid = collect(ptr, offset);
+    }
+    if (!valid)
+      continue;
+    for (auto &[offset, cell] : cells) {
+      // Every read must follow a write in the same lifetime. Reject a
+      // possible path from an end to a read, even across a loop backedge.
+      if (cell.loads.empty() || !any_of(cell.stores, [&](StoreInst *store) {
+            return all_of(starts, [&](Instruction *s) { return dt.dominates(s, store); }) &&
+                   all_of(cell.loads, [&](LoadInst *load) { return dt.dominates(store, load); });
+          }) || any_of(ends, [&](Instruction *end) {
+            return any_of(cell.loads, [&](LoadInst *load) {
+              return isPotentiallyReachable(end, load);
+            });
+          }))
+        continue;
+      IRBuilder<> builder(&*f.getEntryBlock().getFirstInsertionPt());
+      auto *slot = builder.CreateAlloca(type, nullptr, "termination.cell");
+      slots.push_back(slot);
+      for (LoadInst *load : cell.loads)
+        load->setOperand(LoadInst::getPointerOperandIndex(), slot);
+      for (StoreInst *store : cell.stores)
+        store->setOperand(StoreInst::getPointerOperandIndex(), slot);
+    }
+  }
+  if (slots.empty())
+    return false;
+  PromoteMemToReg(slots, dt);
+  return true;
+}
+
 // Clang repeats index extensions in separate blocks. Compare only address
 // formation and total integer casts, ending at identical SSA values. Loads,
 // calls and distinct phis are deliberately opaque.
@@ -1360,13 +1463,14 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
   // must not unlock a count using such a constant in another function. Check
   // the entire reached copy before changing any cell; retain the old routes
   // when this additional proof is unavailable.
-  bool safeToPromote = all_of(reached, [](Function *f) {
+  auto definedOperands = [](Function *f) {
     return all_of(instructions(*f), [](const Instruction &inst) {
       return all_of(inst.operands(), [](const Value *operand) {
         return !isa<Constant>(operand) || isGuaranteedNotToBeUndefOrPoison(operand);
       });
     });
-  });
+  };
+  bool safeToPromote = all_of(reached, definedOperands);
   bool promoted = false;
   if (safeToPromote)
     for (Function *f : reached)
@@ -1480,32 +1584,42 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
     }
   }
   if (safeToPromote) {
-    // Leave every existing proof route available if peeling or promotion
-    // cannot establish another proof. Only this additional copy changes.
-    ValueToValueMapTy map;
-    auto loopCopy = CloneModule(*copy, map);
-    MDNode *loopOrigin = MDNode::getDistinct(copy->getContext(), {});
-    bool loopPromoted = false, copyValid = true;
-    for (Function *f : reached) {
-      Function *g = cast<Function>(map.lookup(f));
-      for (Instruction &inst : instructions(*f))
-        if (inst.getMetadata("vereda.verifier.assume") == origin)
-          cast<Instruction>(map.lookup(&inst))->setMetadata("vereda.verifier.assume", loopOrigin);
-      loopPromoted |= promoteLoopCells(*g, copyValid);
-      if (!copyValid)
-        break;
-      weakenCopy(*g, loopOrigin);
-    }
-    if (loopPromoted && copyValid && all_of(reached, [&](Function *f) {
-          return !verifyFunction(*cast<Function>(map.lookup(f)));
-        })) {
-      Prover raw{TargetLibraryInfoImpl(loopCopy->getTargetTriple()), p.callbacks};
-      raw.result = p.result;
-      raw.verifierOrigin = loopOrigin;
-      raw.visit(*cast<Function>(map.lookup(main)));
-      Prover::note(raw.result.unbounded, raw.result.unseen);
-      if (raw.result.unbounded.empty())
-        return raw.result;
+    // Try peeling and fixed-cell promotion on independent copies. Neither
+    // transformation should hide a proof available to the other.
+    for (bool fixed : {false, true}) {
+      ValueToValueMapTy map;
+      auto loopCopy = CloneModule(*copy, map);
+      MDNode *loopOrigin = MDNode::getDistinct(copy->getContext(), {});
+      bool loopPromoted = false, copyValid = true;
+      for (Function *f : reached) {
+        Function *g = cast<Function>(map.lookup(f));
+        for (Instruction &inst : instructions(*f))
+          if (inst.getMetadata("vereda.verifier.assume") == origin)
+            cast<Instruction>(map.lookup(&inst))->setMetadata("vereda.verifier.assume", loopOrigin);
+        if (fixed) {
+          copyValid = definedOperands(g);
+          if (copyValid) {
+            loopPromoted |= promoteFixedCells(*g);
+            copyValid = definedOperands(g);
+          }
+        } else {
+          loopPromoted |= promoteLoopCells(*g, copyValid);
+        }
+        if (!copyValid)
+          break;
+        weakenCopy(*g, loopOrigin);
+      }
+      if (loopPromoted && copyValid && all_of(reached, [&](Function *f) {
+            return !verifyFunction(*cast<Function>(map.lookup(f)));
+          })) {
+        Prover raw{TargetLibraryInfoImpl(loopCopy->getTargetTriple()), p.callbacks};
+        raw.result = p.result;
+        raw.verifierOrigin = loopOrigin;
+        raw.visit(*cast<Function>(map.lookup(main)));
+        Prover::note(raw.result.unbounded, raw.result.unseen);
+        if (raw.result.unbounded.empty())
+          return raw.result;
+      }
     }
   }
   // Even without assumptions the copy now exposes the chain's recurrence

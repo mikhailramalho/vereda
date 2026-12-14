@@ -7,6 +7,7 @@
 // producer that is imprecise or wrong costs precision or time, never a wrong
 // verdict (docs/survey/2026-12-07-interval-candidates.md).
 #pragma once
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/BasicBlock.h>
@@ -155,6 +156,11 @@ struct Candidate {
     return out;
   }
 };
+
+// Unsigned hulls of the base walk's header observations, in visit order.
+// These supply proposals only. Even a singleton needs both step obligations.
+using HeaderRanges = llvm::MapVector<const llvm::Value *, llvm::ConstantRange>;
+using WitnessRanges = llvm::MapVector<const llvm::BasicBlock *, HeaderRanges>;
 
 // The marked module must outlive the candidates.
 // Return a diagnostic if the claim cannot be imported.

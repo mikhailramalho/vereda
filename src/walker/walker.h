@@ -180,7 +180,8 @@ struct Options {
   // requests for a checked proof, never NonTermination claims.
   std::vector<encode::Term> *checkedLassoCandidates = nullptr;
   bool *checkedLassoIncomplete = nullptr;
-  // Header entry guards from the reachable base walk, for witness provenance.
+  // Range observations for witness proposals and entry guards for provenance.
+  analysis::WitnessRanges *witnessRanges = nullptr;
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;
   // Reached loop cuts with no remaining body arrival. Retained with the base prefix.
   std::set<const llvm::BasicBlock *> *finishedLoops = nullptr;

@@ -1,4 +1,4 @@
-// Unsigned borrow consumes scoped comparison facts without global caching.
+// Scoped pair facts for comparisons and overflow checks.
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
@@ -49,36 +49,46 @@ int main() {
     assert(enc.assuming(borrow) == borrow);
     assert(t.decide(borrow, {}) == -1);
   }
-  // Exhaust every value of two three-bit leaves for each single signed or
-  // unsigned order fact, both polarities. Every answer must follow from it.
+  // Exhaust every pair of order facts, including repetitions (a single
+  // fact), in both polarities. Use concrete arithmetic as the oracle.
   auto small = (*solver)->mkBVSort(3);
   Term a = t.symbol("relation_a", small), b = t.symbol("relation_b", small);
   std::vector<Term> orders{t.ult(a, b), t.ule(a, b), t.ult(b, a), t.ule(b, a),
-                           t.slt(a, b), t.sle(a, b), t.slt(b, a), t.sle(b, a), t.eq(a, b)};
-  auto evaluate = [](unsigned which, int x, int y) {
-    if (which >= 4 && which < 8) {
-      if (x >= 4) x -= 8;
-      if (y >= 4) y -= 8;
+                           t.slt(a, b), t.sle(a, b), t.slt(b, a), t.sle(b, a),
+                           t.eq(a, b), t.usubo(a, b), t.usubo(b, a)};
+  auto queries = orders;
+  queries.insert(queries.end(), {t.ssubo(a, b), t.ssubo(b, a), t.saddo(a, b)});
+  std::vector<uint64_t> models(queries.size());
+  for (int x = 0; x < 8; ++x)
+    for (int y = 0; y < 8; ++y) {
+      int sx = x < 4 ? x : x - 8, sy = y < 4 ? y : y - 8;
+      auto overflow = [](int z) { return z < -4 || z > 3; };
+      bool values[] = {x < y, x <= y, y < x, y <= x,
+                       sx < sy, sx <= sy, sy < sx, sy <= sx,
+                       x == y, x < y, y < x,
+                       overflow(sx - sy), overflow(sy - sx), overflow(sx + sy)};
+      assert(std::size(values) == queries.size());
+      for (unsigned q = 0; q < queries.size(); ++q)
+        if (values[q])
+          models[q] |= uint64_t{1} << (8 * x + y);
     }
-    switch (which) {
-    case 0: case 4: return x < y;
-    case 1: case 5: return x <= y;
-    case 2: case 6: return y < x;
-    case 3: case 7: return y <= x;
-    default: return x == y;
-    }
-  };
   for (unsigned f = 0; f < orders.size(); ++f)
-    for (bool holds : {false, true}) {
-      auto truth = [&](const Term &x) { return x == orders[f] ? int(holds) : -1; };
-      for (unsigned q = 0; q < 8; ++q) {
-        int answer = t.decide(orders[q], {}, truth);
-        for (int x = 0; x < 8; ++x)
-          for (int y = 0; y < 8; ++y)
-            if (answer >= 0 && evaluate(f, x, y) == holds)
-              assert(evaluate(q, x, y) == bool(answer));
-      }
-    }
+    for (unsigned g = f; g < orders.size(); ++g)
+      for (bool first : {false, true})
+        for (bool second : {false, true}) {
+          uint64_t path = (first ? models[f] : ~models[f]) &
+                          (second ? models[g] : ~models[g]);
+          if (!path)
+            continue;
+          auto truth = [&](const Term &x) {
+            return x == orders[f] ? int(first) : x == orders[g] ? int(second) : -1;
+          };
+          for (unsigned q = 0; q < queries.size(); ++q) {
+            uint64_t yes = path & models[q];
+            int expected = !yes ? 0 : yes == path ? 1 : -1;
+            assert(t.decide(queries[q], {}, truth) == expected);
+          }
+        }
   enc.facts = {};
   enc.learn(t.ult(a, b), enc.facts);
   assert(t.isTrue(enc.assuming(t.ule(a, b))));

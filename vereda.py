@@ -20,6 +20,8 @@ SOURCE_EXTS = (".c", ".i", ".rs")
 # A linemarker, '# 12 "foo.c" 1' or '#line 12 "foo.c"', as gcc -E and clang -E
 # write them.
 LINEMARKER = re.compile(rb"^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+\b.*$", re.MULTILINE)
+PREPROCESSED_C = re.compile(rb'^[ \t]*#[ \t]*[0-9]+[ \t]+"<(?:built-in|command-line)>"',
+                            re.MULTILINE)
 IR_EXTS = (".ll", ".bc")
 # Sysroot crates whose bodies are not linked into a Rust program. std's pull
 # in the whole runtime through lang_start_internal, which main does not run,
@@ -214,16 +216,15 @@ def check_clang(clang, banner):
 
 
 def physical_lines(source, tmp):
-    """The file to compile for a .i source, and the clang flags it needs.
+    """The file to compile for a C input, and the clang flags it needs.
     clang takes a linemarker's file and line as the location of what follows,
-    but a witness must name the input's own lines, so a .i that holds
-    linemarkers is compiled from a copy in tmp with each one blanked (the
-    other lines keep their numbers); the prefix map then names the source in
-    the debug info, exactly as given."""
-    if not source.endswith(".i"):
-        return source, []
+    but traces and witnesses for preprocessed inputs use their physical lines.
+    Blank the markers in a temporary copy, and map its debug path to the
+    original input. Some preprocessed regression inputs have a .c suffix."""
     with open(source, "rb") as f:
         text = f.read()
+    if not source.endswith(".i") and not PREPROCESSED_C.search(text):
+        return source, []
     stripped, count = LINEMARKER.subn(b"", text)
     if not count:
         return source, []

@@ -3,6 +3,7 @@
 #include "util/assert.h"
 
 #include "analysis/loops.h"
+#include "analysis/source_invariant.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -196,7 +197,12 @@ struct Frame {
   // Of each loop being unrolled, the guard on which it was entered and the
   // open claims before its latest iteration; loop() starts again at each
   // iteration whose body suspends for a call.
-  DenseMap<const Loop *, std::pair<Term, size_t>> unrolled;
+  struct Unrolling {
+    Term entered;
+    size_t claimsBefore;
+    uint64_t cutsAtEntry;
+  };
+  DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
   DenseMap<const Loop *, std::pair<BasicBlock *, bool>> cutAfterTests;
 };
@@ -607,6 +613,7 @@ public:
       return;
     }
     Stopped saved = std::move(*stopped);
+    pathCuts = saved.pathCuts;
     stopped.reset();
     exitGraph = std::move(saved.exitGraph);
     leakGuards = std::move(saved.leakGuards);
@@ -681,6 +688,7 @@ private:
     cp.frame = frame;
     cp.loop = l;
     cp.iteration = iteration;
+    cp.pathCuts = pathCuts;
     cp.call = call;
     cp.guard = guard;
     cp.mem = st;
@@ -1737,7 +1745,7 @@ private:
         }
         frame.arrivals.erase(in);
       }
-      if (finished && opts.finishedLoops)
+      if (finished && opts.finishedLoops && pathCuts == frame.unrolled.lookup(l).cutsAtEntry)
         opts.finishedLoops->insert(l->getHeader());
       // A header that exits leaves no truncated prefix to resume. Keep
       // its live effects, but let later loops save their own checkpoint.
@@ -3400,6 +3408,42 @@ private:
     induct(frame, fi, l, 0);
   }
 
+  // Include the cut itself. At bound one the backedge is often the only
+  // observation different from the initializer. Never learn these hulls as
+  // facts, since a later iteration may leave them.
+  void observeRanges(Loop &loop, FunctionInfo &fi, MutableArrayRef<Arrival> arrivals) {
+    auto *header = loop.getHeader();
+    auto [it, inserted] = opts.witnessRanges->try_emplace(header);
+    auto &ranges = it->second;
+    if (inserted)
+      ranges = analysis::witnessInputs(loop, fi.dt);
+    for (Arrival &a : arrivals) {
+      std::swap(enc.facts, a.facts);
+      llvm::scope_exit restoreFacts([&] { std::swap(enc.facts, a.facts); });
+      auto previous = mem.getContext();
+      mem.setContext(a.guard);
+      llvm::scope_exit restore([&] { mem.setContext(previous); });
+      for (auto &[v, hull] : ranges) {
+        Term x;
+        if (auto *g = dyn_cast<GlobalVariable>(v)) {
+          memory::State st = a.mem;
+          x = mem.load(st, mem.global(g), g->getValueType());
+        } else if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == header) {
+          x = a.phiValues[std::distance(std::as_const(*header).begin(), phi->getIterator())];
+        } else {
+          x = std::as_const(enc).bound(v);
+        }
+        if (!x || !x.isBV() || x.width() != hull.getBitWidth())
+          continue;
+        auto r = t.range(x, [&](const Term &term) { return encode::Encoder::known(enc.facts, term); });
+        unsigned w = x.width();
+        auto range = r ? ConstantRange::getNonEmpty(APInt(w, r->lo), APInt(w, r->hi) + 1)
+                       : ConstantRange::getFull(w);
+        hull = hull.unionWith(range, ConstantRange::Unsigned);
+      }
+    }
+  }
+
   // With no header phis or memory effects, every visit starts with the
   // same state. Fresh inputs can reproduce any later visit on the first.
   // Inspect defined callees too, including calls containing other loops.
@@ -3600,7 +3644,9 @@ private:
     // A path a cut stops inside the body (an inner loop's or a callee's)
     // never takes the back edge either. A header no path reaches again then
     // says nothing about the loop finishing (#1658).
-    uint64_t cutsAtEntry = pathCuts;
+    // A call suspends loop() and resumes it at the next iteration. A cut
+    // in the callee still belongs to this invocation of the enclosing loop.
+    uint64_t cutsAtEntry = start ? frame.unrolled.lookup(l).cutsAtEntry : pathCuts;
     for (unsigned i = start;; ++i) {
       auto it = frame.arrivals.find(header);
       if (it == frame.arrivals.end() || it->second.empty()) {
@@ -3610,6 +3656,8 @@ private:
           opts.finishedLoops->insert(header);
         return;
       }
+      if (opts.witnessRanges && !l->getParentLoop() && !summary && !iterating)
+        observeRanges(*l, fi, it->second);
       if (baseCandidates)
         candidates(l, fi, it->second, true, false);
       if (recurrent)
@@ -3617,7 +3665,7 @@ private:
       if (i == start)
         entryGuard = anyGuard(it->second);
       if (i == 0)
-        frame.unrolled[l].first = entryGuard;
+        frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry};
       if (i > 0) {
         Term reached = anyGuard(it->second);
         if (i == 1 && stateless(l)) {
@@ -3637,10 +3685,10 @@ private:
         // loops of the walk also share one budget of that many iterations past
         // the bound, as nested folded loops would multiply theirs. A bound
         // --unwindset gives the loop stays a hard cap.
-        auto [entered, claimsBefore] = frame.unrolled.lookup(l);
+        const auto &progress = frame.unrolled.find(l)->second;
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
-                      i < opts.maxBoundedUnroll && foldBudget && reached == entered &&
-                      openClaims == claimsBefore;
+                      i < opts.maxBoundedUnroll && foldBudget && reached == progress.entered &&
+                      openClaims == progress.claimsBefore;
         // A folded inner visit keeps the exact entry state and all effects.
         // Never extend the induction hypothesis or assume a loop finishes.
         // Once a guard or claim changes, keep the ordinary cut and retry.
@@ -3686,6 +3734,7 @@ private:
           }
           if (t.isFalse(reached) && pathCuts == cutsAtEntry && opts.finishedLoops)
             opts.finishedLoops->insert(header);
+          uint64_t cutsBefore = pathCuts;
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max
           // backedge-taken count bounds how far incremental BMC needs to grow
@@ -3697,6 +3746,7 @@ private:
             cp.frame = std::move(frame);
             cp.loop = l;
             cp.iteration = i;
+            cp.pathCuts = cutsBefore;
             cp.checks = beforeChecks;
             cp.trace = beforeTrace;
             cp.violated.reserve(beforeChecks);
@@ -3742,12 +3792,131 @@ private:
         }
       }
       frame.iteration[l] = i;
-      frame.unrolled[l].second = openClaims;
+      frame.unrolled[l].claimsBefore = openClaims;
       region(frame, fi, l);
       if (pendingCall || (stopped && stopped->immediate))
         return;
       frame.iteration.erase(l);
     }
+  }
+
+  struct Access {
+    Term guard, address;
+    uint64_t bytes;
+    bool store;
+  };
+  SmallVector<Access, 8> *accesses = nullptr;
+
+  // A first interfering operation would see exactly the entry-state
+  // iteration up to that operation. Check its address under the guard
+  // BEFORE it reads or writes, including reads driving branches and
+  // assertions. Comparing final values would miss unchanged writes.
+  bool provesFrame(FunctionInfo &fi, Loop *l, const analysis::Summary &sum,
+                   const Arrival &entry, Term k, Term lower, Term trips, Term &start) {
+    if (iterating || opts.induction || opts.property == Property::Termination)
+      return false;
+    SmallVector<Access, 8> effects;
+    {
+      // Probe with private arrivals, trace, claims and candidate state.
+      // The effect audit prohibits allocations, lifetime changes, opaque
+      // calls and assumptions. Reuse the header terms but undo SSA binds.
+      auto mark = enc.markBindings();
+      auto facts = enc.facts;
+      Term context = mem.getContext();
+      auto restore = scope_exit([&] {
+        enc.restoreBindings(mark);
+        enc.facts = facts;
+        mem.setContext(context);
+      });
+      checks::Checks scratch;
+      Trace ignored;
+      Function *f = l->getHeader()->getParent();
+      Walk trial(*f->getParent(), opts, enc, mem, scratch, ignored, incremental);
+      trial.opts.showIterations = false;
+      trial.opts.candidates = nullptr;
+      trial.opts.candidateTransition = nullptr;
+      trial.opts.reachedHeaders = nullptr;
+      trial.opts.finishedLoops = nullptr;
+      trial.opts.incomplete = nullptr;
+      trial.proofFunction = f;
+      trial.proofInfo = &fi;
+      trial.stack.push_back(f);
+      trial.summaryCount = summaryCount;
+      trial.summary = Summarising{k};
+      trial.accesses = &effects;
+      Frame frame;
+      frame.arrivals[l->getHeader()].push_back(entry);
+      trial.region(frame, fi, l);
+      trial.drive(frame, l, 0);
+      if (trial.pathCuts || trial.truncatedInner)
+        return false;
+      // The non-header exits lead to failure blocks that the probe has
+      // not walked yet. A check there can stay symbolic at a free index
+      // even when every concrete load folds (overflow_12_adpcm). Prefer
+      // unrolling within the existing work budget, preserving summaries
+      // when the user has imposed an explicit bound.
+      if (opts.maxBoundedUnroll && opts.loopBounds.empty() && !sum.nondet &&
+          any_of(frame.arrivals, [&](const auto &edge) {
+            return edge.first != sum.exit && !l->contains(edge.first) && !edge.second.empty();
+          })) {
+        uint64_t work = 0;
+        if (boundedBackedges(fi, l, opts.maxBoundedUnroll, work))
+          return false;
+      }
+    }
+
+    // A callee's element address need not have a recurrence in the
+    // caller. Substitute the first index for a concrete proposal only.
+    // Every reachable write, including that first one, must agree.
+    if (!start || !t.constant(mem.object(start))) {
+      auto first = find_if(effects, [](const Access &a) { return a.store; });
+      if (first == effects.end())
+        return false;
+      start = t.substitute(first->address, k, lower);
+      // A successful allocation can still carry its null alternative.
+      // Select an object only if the entry guard settles that choice.
+      Term obj = mem.object(start), c, x, y;
+      if (t.projectedChoice(obj, c, x, y)) {
+        if (unreachable(t.land(entry.guard, t.lnot(c))))
+          obj = x;
+        else if (unreachable(t.land(entry.guard, c)))
+          obj = y;
+        start = mem.ptr(obj, mem.offset(start));
+      }
+      if (!t.constant(obj) || !t.constant(mem.offset(start)))
+        return false;
+    }
+    unsigned bits = mem.pointerBits();
+    auto cell = [&](Term i) {
+      Term n = enc.resize(t.sub(i, lower), bits, false);
+      return mem.advance(start, t.mul(n, t.bv(sum.stride, bits)));
+    };
+    Term here = cell(k);
+    Term j = t.symbol("frame_index#" + std::to_string(summaryCount), s.mkBVSort(k.width()));
+    Term other = cell(j);
+    Term elsewhere = t.land(t.land(t.lnot(t.ult(j, lower)), t.ult(j, trips)),
+                            t.lnot(t.eq(j, k)));
+    uint64_t size = mem.layout().getTypeStoreSize(sum.element);
+    Term violation = t.boolean(false);
+    for (auto &[guard, p, bytes, store] : effects) {
+      if (bytes <= size && t.isTrue(t.eq(p, here)))
+        continue;
+      Term bad;
+      if (store) {
+        bad = t.lnot(t.eq(p, here));
+      } else {
+        // Modular byte distances cover partial overlap and offset wrap.
+        Term same = t.eq(mem.object(p), mem.object(other));
+        if (t.isFalse(same))
+          continue;
+        Term a = mem.offset(p), b = mem.offset(other);
+        Term overlap = t.lor(t.ult(t.sub(a, b), t.bv(size, bits)),
+                              t.ult(t.sub(b, a), t.bv(bytes, bits)));
+        bad = t.land(elsewhere, t.land(same, overlap));
+      }
+      violation = t.lor(violation, t.land(guard, bad));
+    }
+    return unreachable(violation);
   }
 
   // Walks the suffix of loop l at one nondet absolute index begin <= k < trips.
@@ -3774,17 +3943,26 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    // A call resumes loop() at every back edge. Try the dynamic frame
+    // and span proof once at entry, not on every suffix of a refused loop.
+    if (begin && (sum.proveFrame || sum.checkSpan))
+      return false;
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (!sum.store)
+    if (!sum.element)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
-    if (sum.boundedInner) {
+    if (sum.boundedInner || !sum.nestedCallees.empty()) {
       SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
+      for (Function *f : sum.nestedCallees)
+        for (Loop *inner : info(*f).li)
+          nested.push_back(inner);
       while (!nested.empty()) {
         Loop *sub = nested.pop_back_val();
-        uint64_t work = 0, be = boundedBackedges(fi, sub, UnrolledChecks, work);
+        auto *owner = sub->getHeader()->getParent();
+        auto &nestedInfo = info(*owner);
+        uint64_t work = 0, be = boundedBackedges(nestedInfo, sub, UnrolledChecks, work);
         if (!be)
           return false;
         // The iteration we summarise must reach its store: a cut inner loop
@@ -3796,8 +3974,8 @@ private:
             pragma = 0;
         }
         auto set = opts.loopBounds.find(
-            {ir::functionAt(sub->getStartLoc(), header->getParent()->getName()).str(),
-             fi.loopNumber.lookup(sub)});
+            {ir::functionAt(sub->getStartLoc(), owner->getName()).str(),
+             nestedInfo.loopNumber.lookup(sub)});
         unsigned limit = pragma                         ? *pragma
                          : set != opts.loopBounds.end() ? set->second
                                                         : opts.unwind;
@@ -3826,17 +4004,19 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (const APInt *n = t.constant(trips); !sum.store && n && n->ule(UnrolledChecks))
+    if (const APInt *n = t.constant(trips); !sum.element && n && n->ule(UnrolledChecks))
       return false;
     // With no store, no call (every check is one) and no exit but the
     // header's, an iteration has nothing to walk: the loop is only its
     // header's values after the last one.
-    bool walk = sum.store || l->getExitingBlock() != header ||
+    bool walk = sum.element || l->getExitingBlock() != header ||
                 any_of(l->blocks(), [](BasicBlock *bb) {
                   return any_of(*bb, [](Instruction &i) {
                     return isa<CallBase>(i) && !isa<IntrinsicInst>(i);
                   });
                 });
+    // A declined proof can still leave bounds on its index in Terms.
+    ++summaryCount;
     Term k = walk ? t.symbol("loop_index#" + std::to_string(summaryCount),
                              s.mkBVSort(trips.width()))
                   : Term();
@@ -3863,25 +4043,16 @@ private:
     Term lower = t.bv(begin, trips.width());
     Term remaining = t.ite(t.ult(lower, trips), t.sub(trips, lower), t.bv(0, trips.width()));
     Term start;
-    if (sum.store) {
+    if (sum.address) {
       start = evaluate(frame, fi, sum.address->getStart(), l, {});
       if (start)
         start = mem.advance(start, t.bv(uint64_t(begin) * sum.stride, mem.pointerBits()));
-      const APInt *object = start ? t.constant(mem.object(start)) : nullptr;
-      if (!object || object->isZero())
-        return false;
     }
-    if (sum.store &&
-        !mem.canSummariseFields(start, sum.stride, enc.resize(trips, mem.pointerBits(), false),
-                               sum.store->getModule()->getDataLayout().getTypeStoreSize(
-                                   sum.store->getValueOperand()->getType())))
-      return false;
     if (llvm::any_of(first, [](const Term &v) { return !v; }) ||
         llvm::any_of(last, [](const auto &v) { return !v.second; }))
       return false;
 
-    SmallVector<Arrival, 2> arrivals = std::move(in->second);
-    frame.arrivals.erase(header);
+    auto &arrivals = in->second;
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
     // The iteration's facts hold only in it, and the loop may not run.
@@ -3899,9 +4070,27 @@ private:
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
     }
+    if (sum.element && !t.isFalse(body)) {
+      if (sum.checkSpan) {
+        unsigned bits = mem.pointerBits();
+        APInt max = APInt::getMaxValue(bits).udiv(APInt(bits, sum.stride));
+        if (max.getActiveBits() < trips.width() &&
+            !unreachable(t.land(guard, t.ugt(trips, t.bv(max.zextOrTrunc(trips.width()))))))
+          return false;
+      }
+      if (sum.proveFrame &&
+          !provesFrame(fi, l, sum, {body, first, st, inside}, k, lower, trips, start))
+        return false;
+      const APInt *object = start ? t.constant(mem.object(start)) : nullptr;
+      if (!object || object->isZero() ||
+          !mem.canSummariseFields(start, sum.stride, enc.resize(trips, mem.pointerBits(), false),
+                                 mem.layout().getTypeStoreSize(sum.element)))
+        return false;
+    }
+    frame.arrivals.erase(header);
     // Keep this separate from nondet ranges, whose witnesses can replay
     // each iteration. A scalar model state is not a concrete prefix replay.
-    if (!sum.store && !sum.nondet) {
+    if (!sum.element && !sum.nondet) {
       Term entered = t.land(guard, t.ult(lower, trips));
       if (!t.isFalse(entered))
         trace.add(Step::ScalarSummary, entered,
@@ -3913,7 +4102,7 @@ private:
       frame.arrivals.erase(sum.exit);
       frame.arrivals[header].push_back({body, first, st, inside});
       size_t traceBegin = trace.size();
-      summary = Summarising{l, k, sum.store, {}, 0};
+      summary = Summarising{k};
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
@@ -3926,7 +4115,7 @@ private:
       summary.reset();
       if (stored) {
         unsigned width = k.width(), ptrBits = mem.pointerBits();
-        mem.summarise(st, start, sum.stride, sum.store->getValueOperand()->getType(),
+        mem.summarise(st, start, sum.stride, sum.element,
                       enc.resize(remaining, ptrBits, false),
                       [&t = t, k, lower, width, ptrBits, stored, bits](const Term &n) {
                         Term i = width < ptrBits   ? t.extract(n, width - 1, 0)
@@ -3942,7 +4131,6 @@ private:
       enc.bind(v, term);
     enc.facts = facts;
     arrive(frame, header, sum.exit, guard, st);
-    ++summaryCount;
     summarised.insert(l);
     return true;
   }
@@ -6203,8 +6391,7 @@ private:
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v =
-          summary && summary->loop->contains(&c)
-              ? t.select(t.symbol(nondet.tag + "#" + std::to_string(summaryCount) + "." +
+          summary ? t.select(t.symbol(nondet.tag + "#" + std::to_string(summaryCount) + "." +
                                       std::to_string(summary->nondets++),
                                   s.mkArraySort(s.mkBVSort(summary->index.width()),
                                                 enc.sort(c.getType()))),
@@ -7767,8 +7954,6 @@ private:
   unsigned recordClaim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
                        std::string expr, unsigned index, Term violated, unsigned slot,
                        bool inserted) {
-    if (!t.isFalse(violated))
-      ++openClaims;
     bool viaReachError = reachError || comment == "reach_error";
     trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
               viaReachError ? "reach_error" : "", {}, false, slot);
@@ -7792,6 +7977,11 @@ private:
   // context, ORs into the check.
   void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
              std::string expr, unsigned index, Term violated, ClaimKey key) {
+    // Only program checks and cuts stop folded base unrolling. A failed
+    // candidate (e.g. i < n on the exit visit at i == n) only refutes
+    // that hypothesis. Keep recording it in claimCandidate.
+    if (!t.isFalse(violated))
+      ++openClaims;
     auto [it, inserted] = claims.try_emplace(key, checks.size());
     recordClaim(property, loc, std::move(comment), std::move(expr), index, violated, it->second,
                 inserted);
@@ -7981,6 +8171,8 @@ private:
     // orders nothing.
     if (auto *l = dyn_cast<LoadInst>(&inst)) {
       Term p = enc.value(l->getPointerOperand());
+      if (accesses)
+        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(l->getType()), false});
       accessChecks(inst, guard, p, l->getType(), st);
       if (opts.uninitCheck && copyOnly(l)) {
         uint64_t bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
@@ -8004,14 +8196,22 @@ private:
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Value *v = w->getValueOperand();
       Term p = enc.value(w->getPointerOperand());
-      writes(*w, guard, p);
+      if (accesses)
+        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(v->getType()), true});
+      else
+        writes(*w, guard, p);
       accessChecks(inst, guard, p, v->getType(), st);
       Term bits = enc.toBits(enc.value(v), v->getType());
       mem.store(st, p, bits, v->getType());
       if (auto it = shadows.find(v); it != shadows.end())
         mem.setInitBytes(st, p, it->second);
-      if (summary && w == summary->store)
-        summary->stored = {guard, bits};
+      if (summary && !accesses) {
+        // All stores target the same cell. On each path the last store
+        // wins. If none ran, the lambda keeps the original element.
+        auto &[written, value] = summary->stored;
+        value = written ? t.ite(guard, bits, value) : bits;
+        written = written ? t.lor(written, guard) : guard;
+      }
       // A source store into a named variable kept in memory (a global, an
       // array, a local whose address is taken) is an assignment to show.
       Type *ty = v->getType();
@@ -8818,6 +9018,7 @@ private:
     memory::Memory::LeakGraph exitGraph;
     DenseMap<unsigned, Term> leakGuards;
     Frame frame;
+    uint64_t pathCuts = 0;
     Loop *loop = nullptr;
     unsigned iteration = 0;
     CallBase *call = nullptr;
@@ -8895,13 +9096,10 @@ private:
   DenseSet<const void *> unsatGuards;
   DenseSet<const void *> satGuards;
   uint64_t satEpoch = 0;
-  // The iteration of a summarised loop being walked: its index, its store,
-  // and once walked, the store's guard and bits.
+  // The symbolic iteration and its guarded final value.
   struct Summarising {
-    const Loop *loop;
     Term index;
-    const StoreInst *store;
-    std::pair<Term, Term> stored;
+    std::pair<Term, Term> stored{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
   };
   std::optional<Summarising> summary;
