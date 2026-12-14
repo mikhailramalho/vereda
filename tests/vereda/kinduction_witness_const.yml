@@ -1,0 +1,20 @@
+- entry_type: invariant_set
+  metadata:
+    format_version: "2.0"
+  content:
+    - invariant:
+        type: loop_invariant
+        location:
+          file_name: kinduction_witness_const.c
+          line: 12
+          column: 3
+        value: 's == 0'
+        format: c_expression
+    - invariant:
+        type: loop_invariant
+        location:
+          file_name: kinduction_witness_const.c
+          line: 12
+          column: 3
+        value: 'no_such_variable == 0'
+        format: c_expression
