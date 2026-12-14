@@ -15,3 +15,7 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_10905_fail
 // EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// Vereda: needs buf at address 8 to 16; no object lies in the first page, as with ESBMC's --reserve-first-page
+// MODE: FUTURE
+// Vereda: verdict SUCCESSFUL

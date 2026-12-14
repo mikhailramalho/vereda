@@ -1,10 +1,12 @@
 ; EXPECT: ^VERIFICATION FAILED$
 ; The two valid stores straddle the pointer-width boundary and reach different columns.
 ; The almost-address-space-sized source is a sparse SMT array, not host storage.
+; It ends 4108 bytes short of the address space, as no object lies in the first
+; page: the last element and the one 344 past it, which wraps to offset 8.
 target datalayout = "e-p:32:32-i64:64-n8:16:32:64-S128"
 target triple = "i386-unknown-linux-gnu"
 %entry = type { i32, i32, i32 }
-@a = global [357913938 x %entry] zeroinitializer
+@a = global [357913599 x %entry] zeroinitializer
 declare void @__VERIFIER_assert(i1)
 declare i32 @__VERIFIER_nondet_uint()
 declare void @__VERIFIER_assume(i1)
@@ -12,19 +14,19 @@ define i32 @main() {
 entry:
   br label %loop
 loop:
-  %i = phi i32 [357913937, %entry], [%inc, %body]
-  %more = icmp ult i32 %i, 357913947
+  %i = phi i32 [357913598, %entry], [%inc, %body]
+  %more = icmp ult i32 %i, 357913943
   br i1 %more, label %body, label %exit
 body:
-  %p = getelementptr [357913938 x %entry], ptr @a, i32 0, i32 %i, i32 0
+  %p = getelementptr [357913599 x %entry], ptr @a, i32 0, i32 %i, i32 0
   store i32 42, ptr %p
-  %inc = add i32 %i, 5
+  %inc = add i32 %i, 344
   br label %loop
 exit:
   %r = call i32 @__VERIFIER_nondet_uint()
   %zero = icmp eq i32 %r, 0
   call void @__VERIFIER_assume(i1 %zero)
-  %q = getelementptr [357913938 x %entry], ptr @a, i32 0, i32 %r, i32 2
+  %q = getelementptr [357913599 x %entry], ptr @a, i32 0, i32 %r, i32 2
   %v = load i32, ptr %q
   %ok = icmp ne i32 %v, 42
   call void @__VERIFIER_assert(i1 %ok)
@@ -36,7 +38,7 @@ step_loop:
   %jmore = icmp ult i32 %j, 715827884
   br i1 %jmore, label %step_body, label %finish
 step_body:
-  %jp = getelementptr [357913938 x %entry], ptr @a, i32 0, i32 %j, i32 0
+  %jp = getelementptr [357913599 x %entry], ptr @a, i32 0, i32 %j, i32 0
   store i32 42, ptr %jp
   %jnext = add i32 %j, 357913942
   br label %step_loop

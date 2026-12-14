@@ -17,6 +17,7 @@ int main() { return detach(var_group1) != 0; }
 // Imported from ESBMC regression/esbmc/null_offset_int_read_fail
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: NULL pointer$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// Vereda: unmet EXPECT: ^  dereference failure: NULL pointer$
+// Vereda: address 432 is in the first page, an invalid pointer; ESBMC tracks that it came from null
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED

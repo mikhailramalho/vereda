@@ -8,6 +8,3 @@ int main()
 // Imported from ESBMC regression/esbmc/deref_constant_int_address
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^  dereference failure: invalid pointer$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

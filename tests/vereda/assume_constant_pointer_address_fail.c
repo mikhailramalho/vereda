@@ -9,8 +9,8 @@ extern void __VERIFIER_assert(int);
 int a[1], b[1];
 int main(void) {
   int *p = __VERIFIER_nondet_int() ? &a[0] : &b[0];
-  __VERIFIER_assume((unsigned long)p == 0x1000);
-  __VERIFIER_assert((unsigned long)p + 4 == 0x1004);
+  __VERIFIER_assume((unsigned long)p == 0x2000);
+  __VERIFIER_assert((unsigned long)p + 4 == 0x2004);
   *p = 1;
   __VERIFIER_assert(a[0] == 1);
   return 0;

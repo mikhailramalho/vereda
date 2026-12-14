@@ -12,5 +12,6 @@ int main(void)
 // EXPECT: ^  dereference failure: NULL pointer$
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^  dereference failure: NULL pointer$
+// Vereda: null + 16 is in the first page, an invalid pointer; ESBMC tracks that it came from null
 // MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// Vereda: verdict FAILED
