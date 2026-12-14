@@ -7941,8 +7941,6 @@ private:
   unsigned recordClaim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
                        std::string expr, unsigned index, Term violated, unsigned slot,
                        bool inserted) {
-    if (!t.isFalse(violated))
-      ++openClaims;
     bool viaReachError = reachError || comment == "reach_error";
     trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
               viaReachError ? "reach_error" : "", {}, false, slot);
@@ -7966,6 +7964,11 @@ private:
   // context, ORs into the check.
   void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
              std::string expr, unsigned index, Term violated, ClaimKey key) {
+    // Only program checks and cuts stop folded base unrolling. A failed
+    // candidate (e.g. i < n on the exit visit at i == n) only refutes
+    // that hypothesis. Keep recording it in claimCandidate.
+    if (!t.isFalse(violated))
+      ++openClaims;
     auto [it, inserted] = claims.try_emplace(key, checks.size());
     recordClaim(property, loc, std::move(comment), std::move(expr), index, violated, it->second,
                 inserted);
