@@ -1,8 +1,10 @@
 // A store executed repeatedly by the inner loop needs last-write composition.
 // It must not be captured as one store guarded only by the last iteration.
-// RUN: --unwind 4
-// EXPECT: unwinding assertion loop
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: -m32 --unwind 4
+// RUN: -m64 --unwind 4
+// EXPECT: Summarised 1 array loop
+// EXPECT-NOT: unwinding assertion loop
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stddef.h>
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
