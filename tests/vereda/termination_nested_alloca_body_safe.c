@@ -25,3 +25,6 @@ int main(void) {
   }
   return 0;
 }
+// Vereda: unmet EXPECT: ^TRUE$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

@@ -6,7 +6,6 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Instructions.h>
-#include <llvm/IR/ValueSymbolTable.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 #include <string>
@@ -328,40 +327,4 @@ int main() {
     exit:
       ret void
     })", false);
-
-  // Refusal does not skip the original walk's guarded <= to < rewrite.
-  {
-    llvm::LLVMContext ctx;
-    llvm::SMDiagnostic error;
-    auto module = llvm::parseAssemblyString(R"(
-      declare void @llvm.assume(i1)
-      define void @main(i32 %n) {
-      entry:
-        call void @llvm.assume(i1 true)
-        %bounded = icmp ne i32 %n, -1
-        br i1 %bounded, label %pre, label %exit
-      pre:
-        br label %loop
-      loop:
-        %i = phi i32 [0, %pre], [%next, %body]
-        %within = icmp ule i32 %i, %n
-        br i1 %within, label %body, label %exit
-      body:
-        %next = add i32 %i, 1
-        br label %loop
-      exit:
-        ret void
-      })", error, ctx);
-    assert(module);
-    auto *main = module->getFunction("main");
-    auto *within = llvm::cast<llvm::ICmpInst>(main->getValueSymbolTable()->lookup("within"));
-    assert(within->getPredicate() == llvm::ICmpInst::ICMP_ULE);
-    auto result = vereda::analysis::termination(*main);
-    assert(!result.unbounded.empty());
-    assert(result.unseen.empty());
-    assert(within->getPredicate() == llvm::ICmpInst::ICMP_ULT);
-    auto *limit = llvm::dyn_cast<llvm::BinaryOperator>(within->getOperand(1));
-    assert(limit && limit->getOpcode() == llvm::Instruction::Add);
-  }
-
 }

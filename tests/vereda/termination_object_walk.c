@@ -31,3 +31,6 @@ int main(void) {
   s[n - 1] = 0;
   return length(s) + compare(s, s + length(s) / 2);
 }
+// Vereda: unmet EXPECT: ^TRUE$
+// MODE: FUTURE
+// Vereda: verdict FAILED

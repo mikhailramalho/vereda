@@ -1895,7 +1895,7 @@ static int run(int argc, char **argv) {
       ranked |= proven;
       return proven;
     };
-    auto [unbounded, unseen, recursiveDescent] =
+    auto [unbounded, unseen] =
         vereda::analysis::termination(*fn, proveLoop);
     if (!unseen.empty())
       return finish(unknown(unseen));
@@ -1903,8 +1903,6 @@ static int run(int argc, char **argv) {
       results();
       if (ranked)
         outs() << "\nA linear ranking bounds every continuing iteration of each remaining loop\n\n";
-      else if (recursiveDescent)
-        outs() << "\nArgument descent bounds recursion and every remaining loop is finite\n\n";
       else
         outs() << "\nSCEV bounds every loop and no function recurses\n\n";
       successful();
