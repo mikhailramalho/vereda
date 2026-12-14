@@ -39,7 +39,12 @@ def main():
         parser.error("unknown names: " + ", ".join(sorted(set(args.names) - names)))
     if len(names) != len(entries):
         parser.error("duplicate mutation names")
+    by_name = {e["name"]: e for e in entries}
     for e in entries:
+        if "control" in e:
+            control = by_name.get(e["control"])
+            if not control or control["file"] != e["file"] or "control" in control:
+                parser.error("invalid control mutation: " + e["name"])
         if "baseline" in e and e["baseline"] not in ("FAILED", "UNKNOWN"):
             parser.error("expected a negative test baseline: " + e["name"])
         if not (root / e["file"]).resolve().is_relative_to(root / "src"):
@@ -144,9 +149,20 @@ def main():
             status = "error"
             code, verdicts = None, []
             try:
-                if original.count(entry["anchor"]) != 1:
+                # Some obligations are masked by a preceding refusal. Check
+                # that removing only that refusal still gives the baseline.
+                source = original
+                if "control" in entry:
+                    control = by_name[entry["control"]]
+                    source = source.replace(control["anchor"], control["replacement"], 1)
+                    path.write_text(source)
+                    if run(compile_tree, entry["name"] + "-control-build.log"):
+                        raise RuntimeError("control build failed: " + entry["name"])
+                    if test(entry, "control") != baseline[entry["test"]]:
+                        raise RuntimeError("control changed baseline: " + entry["name"])
+                if source.count(entry["anchor"]) != 1:
                     raise RuntimeError("anchor missing or not unique: " + entry["name"])
-                path.write_text(original.replace(entry["anchor"], entry["replacement"], 1))
+                path.write_text(source.replace(entry["anchor"], entry["replacement"], 1))
                 if run(compile_tree, entry["name"] + "-build.log"):
                     status = "build-error"
                 else:

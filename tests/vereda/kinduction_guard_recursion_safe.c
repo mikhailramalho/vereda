@@ -1,7 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 3 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 3 --no-summarize-array-loops
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: k-induction through recursion
+// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 3$
+// EXPECT: Inductive step unavailable: unsupported: k-induction through recursion
 // EXPECT-NOT: VERIFICATION FAILED
 // The twin of kinduction_guard_recursion_false: depth never reaches 170.
 // The step refuses recursion, so no bound covers the loop.

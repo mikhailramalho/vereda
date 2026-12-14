@@ -1,0 +1,19 @@
+// RUN: -m32 --k-induction --max-k-step 7 --no-summarize-array-loops --memory-leak-check --no-reachable-memory-leak
+// RUN: -m64 --k-induction --max-k-step 7 --no-summarize-array-loops --memory-leak-check --no-reachable-memory-leak
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: Inductive step unavailable
+// The global still holds the allocation when main returns.
+#include <stdlib.h>
+unsigned *root;
+
+int main(void) {
+  unsigned *p = malloc(sizeof *p);
+  if (!p) return 0;
+  root = p;
+  unsigned i = 0;
+  do {
+    *p = i;
+    ++i;
+  } while (i * i != 16);
+  return 0;
+}

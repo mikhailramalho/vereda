@@ -14,6 +14,18 @@
 
 namespace vereda::ir {
 
+// Without source debug information the walker may answer these calls
+// directly. Analyses relying on the callee body must allow for that.
+enum class StringOperation { None, Compare, Find, Length };
+
+inline StringOperation stringOperation(llvm::StringRef name) {
+  return llvm::StringSwitch<StringOperation>(name)
+      .Cases({"memcmp", "bcmp"}, StringOperation::Compare)
+      .Case("memchr", StringOperation::Find)
+      .Case("strlen", StringOperation::Length)
+      .Default(StringOperation::None);
+}
+
 // Old-style declarations and calls across modules can disagree on their
 // function types. Resolving their target does not validate their signature.
 inline llvm::Function *calledFunction(const llvm::CallBase &call) {

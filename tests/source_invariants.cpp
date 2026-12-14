@@ -10,8 +10,82 @@
 using namespace llvm;
 using namespace vereda::analysis;
 
+// Check modular elimination independently of which proposals the walker
+// generates. An odd pivot has an inverse, even when it isn't +/-1.
+static void checkCarried() {
+  LLVMContext context;
+  SMDiagnostic diagnostic;
+  auto module = parseAssemblyString(R"(
+define void @f(i1 %more, i8 %n) {
+entry:
+  %slot = alloca i8
+  br label %first
+first:
+  %old = phi i8 [ %n, %entry ], [ %old, %first ]
+  %p = phi ptr [ %slot, %entry ], [ %p, %first ]
+  br i1 %more, label %first, label %exit
+exit:
+  %copy = phi i8 [ %old, %first ]
+  br label %second
+second:
+  %now = phi i8 [ %copy, %exit ], [ %now, %second ]
+  br i1 %more, label %second, label %end
+end:
+  ret void
+}
+)", diagnostic, context);
+  assert(module);
+  auto &f = *module->getFunction("f");
+  auto *first = f.getEntryBlock().getSingleSuccessor();
+  auto *exit = first->getTerminator()->getSuccessor(1);
+  auto *second = exit->getSingleSuccessor();
+  auto *n = f.getArg(1);
+  APInt one(8, 1), three(8, 3);
+  Candidate fact{first, {{&first->front(), one}}, {ConstantRange(one)}, three};
+  fact.ifSignedLE = std::pair{ConstantInt::get(context, one), n};
+  Candidate link{second, {{&exit->front(), three}, {&second->front(), -one}},
+                 {ConstantRange(one)}};
+  auto carried = carriedInvariants({&fact, &link});
+  assert(carried.size() == 1);
+  const auto &c = carried.front();
+  assert(c.header == second && c.allowed == fact.allowed &&
+         c.modulus == three && c.ifSignedLE == fact.ifSignedLE);
+  assert(c.terms.size() == 2 && c.terms[0].first == &second->front() &&
+         c.terms[0].second * three == one &&
+         cast<ConstantInt>(c.terms[1].first)->isOne() && c.terms[1].second * three == one);
+  // A pointer-set fact has no integer range. The later LCSSA equality
+  // must still recover the ordinary integer fact and nothing else.
+  const auto *slot = &f.getEntryBlock().front();
+  Candidate pointer{first, {}, {}};
+  pointer.pointer = first->front().getNextNode();
+  pointer.addresses =
+      std::make_shared<std::vector<const Value *>>(1, slot);
+  Candidate cell{first, {{&first->front(), one}, {slot, -one}}, {ConstantRange(one)}};
+  assert(!sourceInvariant(pointer) && !sourceInvariant(cell));
+  assert(carriedInvariants({&pointer, &cell, &fact, &link}) == carried);
+  assert(carriedInvariants({&fact}).empty());
+  assert(carriedInvariants({&link}).empty());
+  auto reject = [&](Candidate invalid) {
+    assert(carriedInvariants({&fact, &invalid}).empty());
+  };
+  auto invalid = link;
+  invalid.terms[0].second = APInt(8, 2);
+  reject(invalid);
+  invalid = link;
+  invalid.modulus = three;
+  reject(invalid);
+  invalid = link;
+  invalid.ifSignedLE = fact.ifSignedLE;
+  reject(invalid);
+  invalid = link;
+  invalid.allowed = {ConstantRange(one, three)};
+  reject(invalid);
+}
+
 int main() {
-  std::cout << "#include <assert.h>\nint main(void) {\n";
+  checkCarried();
+  std::cout << "#include <assert.h>\n";
+  std::string calls;
   for (unsigned width : {8u, 16u, 32u, 64u}) {
     for (bool uns : {false, true}) {
       LLVMContext context;
@@ -97,6 +171,23 @@ exit:
       auto guarded = c;
       guarded.ifSignedLE = std::pair{zero, n};
       assert(sourceInvariant(guarded));
+      // The same local needs all its bits in a signed guard, but a
+      // checked low-bit congruence can survive a partial observation.
+      vereda::ir::WitnessBits bits;
+      auto records = module->getFunction("f")->getEntryBlock().front().getDbgRecordRange();
+      auto *local = cast<DbgVariableRecord>(*records.begin()).getVariable();
+      bits.low[local] = 1;
+      assert(!sourceInvariant(guarded, {}, &bits));
+      auto projected = ordinary;
+      projected.terms.front().first = n;
+      assert(!sourceInvariant(projected, {}, &bits));
+      projected.modulus = APInt(width, 3);
+      assert(!sourceInvariant(projected, {}, &bits));
+      projected.modulus = APInt(width, 4);
+      auto parity = sourceInvariant(projected, {}, &bits);
+      assert(parity && parity->second.find("% 2ULL") != std::string::npos);
+      bits.low[local] = 0;
+      assert(!sourceInvariant(projected, {}, &bits));
       auto unavailable = guarded;
       unavailable.ifSignedLE->second = module->getFunction("f")->getArg(0);
       assert(!sourceInvariant(unavailable));
@@ -124,7 +215,29 @@ exit:
         missing.ifSignedLE = std::pair{zero, unavailableModule->getFunction("f")->getArg(1)};
         assert(!sourceInvariant(missing));
       }
+      // A snapshot may be read as the cell only if every path to the
+      // header preserves it, including the first entry and the backedge.
+      for (unsigned write : {0u, 1u, 2u}) {
+        auto ir = text;
+        std::string ty = "i" + std::to_string(width);
+        std::string store = "  store " + ty + " 1, ptr @i\n";
+        ir.insert(ir.find("  br label %head"), "  %snapshot = load " + ty +
+                  ", ptr @i\n" + (write == 1 ? store : ""));
+        if (write == 2)
+          ir.insert(ir.rfind("  br label %head"), store);
+        auto loaded = parseAssemblyString(ir, diagnostic, context);
+        assert(loaded);
+        auto &entry = loaded->getFunction("f")->getEntryBlock();
+        Candidate snapshot{entry.getNextNode(), {{&entry.front(), APInt(width, 1)}}, c.allowed};
+        assert(sourceInvariant(snapshot).has_value() == (write == 0));
+      }
       for (unsigned guard : {0u, 1u, 2u}) {
+        // Keep the sanitizer pass from instrumenting thousands of locals
+        // in one stack frame. Each group has independent test inputs.
+        auto group = std::string(uns ? "u" : "s") + std::to_string(width) +
+                     "_guard" + std::to_string(guard);
+        std::cout << "static void " << group << "(void) {\n";
+        calls += group + "();\n";
         c.ifSignedLE = guard ? guarded.ifSignedLE : std::nullopt;
         if (guard == 2)
           c.ifSignedLE = std::pair{n, module->getFunction("f")->getArg(2)};
@@ -167,8 +280,9 @@ exit:
             }
           }
         }
+        std::cout << "}\n";
       }
     }
   }
-  std::cout << "return 0; }\n";
+  std::cout << "int main(void) {\n" << calls << "return 0; }\n";
 }

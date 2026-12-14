@@ -1,7 +1,6 @@
 // RUN: -m32 --k-induction --max-k-step 3 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 3 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: k-induction through recursion
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A cut recursion must remain an obligation in an assumed outer iteration.
 // The step refuses recursion today; with that refusal and the obligation

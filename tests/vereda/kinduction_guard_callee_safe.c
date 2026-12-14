@@ -2,8 +2,7 @@
 // RUN: -m64 --k-induction --max-k-step 6 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // The twin of kinduction_guard_callee_false: value never passes 100, which
-// the step proves from value == i + 1. A volatile value, as in the twin,
-// would make the step refuse the object as one that may hold pointers.
+// the step proves from value == i + 1.
 extern void __VERIFIER_error(void);
 static unsigned value;
 static void advance(void) { ++value; }

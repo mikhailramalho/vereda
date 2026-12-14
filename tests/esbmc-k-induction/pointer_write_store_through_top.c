@@ -28,6 +28,4 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/pointer_write_store_through_top
 // RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --property unreach-call
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN

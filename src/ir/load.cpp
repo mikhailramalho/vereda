@@ -15,6 +15,7 @@
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/CycleAnalysis.h>
+#include <llvm/Analysis/DemandedBits.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/Loads.h>
@@ -1979,6 +1980,74 @@ static void stripConstantUBAssumptions(Module &m) {
     }
 }
 
+// Prove divisibility by 2^bits through coupled header phis. For example,
+// q starts even and each inner iteration adds two, but neither loop's
+// header alone shows that q stays even. Each obligation follows from all
+// its operands on earlier dynamic instructions (the taken edge for a phi).
+// Thus cycles are inductive, provided we check every entry and update.
+static bool lowBitsZero(Value *v, unsigned bits) {
+  SmallVector<std::pair<Value *, unsigned>, 8> work{{v, bits}};
+  DenseMap<Value *, unsigned> checked;
+  while (!work.empty()) {
+    auto [x, n] = work.pop_back_val();
+    if (checked.lookup(x) >= n)
+      continue;
+    checked[x] = n;
+    if (auto *c = dyn_cast<ConstantInt>(x)) {
+      if (c->getValue().countr_zero() < n)
+        return false;
+      continue;
+    }
+    auto *i = dyn_cast<Instruction>(x);
+    if (!i)
+      return false;
+    switch (i->getOpcode()) {
+    case Instruction::PHI:
+    case Instruction::Add:
+    case Instruction::Sub:
+    case Instruction::Or:
+    case Instruction::Xor:
+      for (Value *op : i->operands())
+        work.emplace_back(op, n);
+      break;
+    case Instruction::Shl: {
+      auto *shift = dyn_cast<ConstantInt>(i->getOperand(1));
+      if (!shift || shift->getValue().uge(i->getType()->getIntegerBitWidth()))
+        return false;
+      if (shift->getValue().ult(n))
+        work.emplace_back(i->getOperand(0), n - shift->getZExtValue());
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
+// SCEV already reads constant left shifts as products and disjoint ORs
+// as sums. Supply the missing proof for low fields in accumulator deltas
+// after the last combining pass, without changing the walker's bitwise IR.
+static void markDisjointOrs(Module &m) {
+  for (Function &f : m)
+    for (Instruction &i : instructions(f)) {
+      auto *op = dyn_cast<PossiblyDisjointInst>(&i);
+      if (!op || op->isDisjoint() || !i.getType()->isIntegerTy())
+        continue;
+      for (unsigned side : {0u, 1u}) {
+        Value *low = i.getOperand(side);
+        if (auto *mask = dyn_cast<BinaryOperator>(low);
+            mask && mask->getOpcode() == Instruction::And)
+          low = isa<ConstantInt>(mask->getOperand(0)) ? mask->getOperand(0) : mask->getOperand(1);
+        if (auto *c = dyn_cast<ConstantInt>(low);
+            c && lowBitsZero(i.getOperand(1 - side), c->getValue().getActiveBits())) {
+          op->setIsDisjoint(true);
+          break;
+        }
+      }
+    }
+}
+
 // Poison-generating flags, attributes and metadata let LLVM assume no
 // undefined behaviour; the walker must not. Strip them before and between
 // combining passes (which would fold checks with them), and after passes
@@ -1988,7 +2057,7 @@ static void stripConstantUBAssumptions(Module &m) {
 // so their disjoint flags may depend on those assumptions. In the program,
 // later InstCombine runs on stripped IR and proves the operands share no
 // one bit; keep those flags so SCEV can read the or as an add again. The
-// encoder ignores disjoint, and no later pass folds a check with it.
+// encoder requires its own known-bits proof before encoding an add.
 static void stripUBAssumptions(Module &m, bool input = false) {
   stripConstantUBAssumptions(m);
   AttributeMask ubAttrs;
@@ -3854,6 +3923,55 @@ static bool checkedCycleCandidate(Module &m) {
   return false;
 }
 
+// Only whole-array initialisers in the entry block. The alloca audit
+// checks their position relative to lifetime.start and the loads.
+bool recurrentArrayCall(CallInst &c, bool prepared) {
+  if (!c.arg_size() || c.hasOperandBundles())
+    return false;
+  auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
+  if (!a || !a->getAllocatedType()->isArrayTy())
+    return false;
+  if (c.isLifetimeStartOrEnd())
+    return true;
+  if (c.getParent() != &a->getFunction()->getEntryBlock())
+    return false;
+  if (prepared && c.getCalledFunction() &&
+      c.getCalledFunction()->getName() == "__vereda_uninitialised")
+    return c.arg_size() == 1 && c.getType()->isVoidTy();
+  auto *m = dyn_cast<MemIntrinsic>(&c);
+  if (!m || m->isVolatile() || m->getDestAlign().valueOrOne() > a->getAlign())
+    return false;
+  // Clang attaches alignment promises to the pointer operands. Discharge
+  // exactly those promises against the objects, keeping all other poison
+  // annotations out of the input proof.
+  if (!prepared) {
+    if (c.hasPoisonGeneratingFlags() || c.hasPoisonGeneratingMetadata() ||
+        c.doesNotReturn() || c.getCalledFunction()->doesNotReturn() ||
+        c.getAttributes().getRetAttrs().hasAttributes())
+      return false;
+    for (unsigned i = 0; i < c.arg_size(); ++i) {
+      AttributeMask allowed;
+      if (c.getArgOperand(i)->getType()->isPointerTy())
+        allowed.addAttribute(Attribute::Alignment);
+      if (c.getAttributes().getParamAttrs(i).removeAttributes(c.getContext(), allowed)
+              .hasAttributes() ||
+          c.getCalledFunction()->getAttributes().getParamAlignment(i))
+        return false;
+    }
+  }
+  auto *len = dyn_cast<ConstantInt>(m->getLength());
+  if (!len || !len->equalsInt(a->getDataLayout().getTypeAllocSize(a->getAllocatedType())))
+    return false;
+  if (isa<MemSetInst>(m))
+    return true;
+  auto *copy = dyn_cast<MemCpyInst>(m);
+  auto *g = copy ? dyn_cast<GlobalVariable>(copy->getRawSource()) : nullptr;
+  return g && g->isConstant() && g->getValueType() == a->getAllocatedType() &&
+         g->getAlign().valueOrOne() >= copy->getSourceAlign().valueOrOne() &&
+         !g->isThreadLocal() && !g->isExternallyInitialized() && g->hasInitializer() &&
+         recurrentIntegerObject(g->getValueType()) && recurrentInitialiser(g->getInitializer());
+}
+
 // A SAT cycle needs concrete reachability, unlike the overapproximation
 // sufficient for safety. Audit before any operation or promise can be
 // weakened or erased. Only initialized, private integer slots may disappear
@@ -3884,17 +4002,17 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       f.getAttributes().getRetAttrs().removeAttributes(f.getContext(), plain).hasAttributes())
     return false;
   for (Argument &a : f.args())
-    if (!a.getType()->isIntegerTy() ||
+    if ((!a.getType()->isIntegerTy() && !a.getType()->isPointerTy()) ||
         f.getAttributes()
             .getParamAttrs(a.getArgNo())
             .removeAttributes(f.getContext(), plain)
             .hasAttributes())
       return false;
   DominatorTree dt(f);
-  const DataLayout &dl = f.getParent()->getDataLayout();
   for (Instruction &inst : instructions(f)) {
     if (inst.hasPoisonGeneratingAnnotations() &&
-        !(isa<GetElementPtrInst>(inst) && ir::recurrentGlobal(&inst, dl)) &&
+        !(isa<GetElementPtrInst>(inst) && !inst.hasPoisonGeneratingMetadata()) &&
+        !(isa<MemIntrinsic>(inst) && recurrentArrayCall(cast<CallInst>(inst), false)) &&
         !(checkedArithmetic && canCheckOverflow(inst)))
       return false;
     auto ends = [](Instruction *i) {
@@ -3907,17 +4025,19 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       continue;
     for (Value *v : inst.operands())
       if (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
-          !ir::recurrentGlobal(v, dl))
+          !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v))
         return false;
     if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-        !isa<AllocaInst, GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
+        !inst.getType()->isPointerTy() && !ir::recurrentOverflow(&inst))
       return false;
     switch (inst.getOpcode()) {
     case Instruction::Alloca: {
       auto &a = cast<AllocaInst>(inst);
+      if (a.getAllocatedType()->isArrayTy())
+        break;
       auto *count = dyn_cast<ConstantInt>(a.getArraySize());
       if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
-          !a.getAllocatedType()->isIntegerTy())
+          (!a.getAllocatedType()->isIntegerTy() && !a.getAllocatedType()->isPointerTy()))
         return false;
       bool marked = false, whole = true;
       for (User *u : a.users()) {
@@ -3944,31 +4064,10 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       break;
     }
     case Instruction::Load:
-      if (!cast<LoadInst>(inst).isSimple() ||
-          (!isa<AllocaInst>(cast<LoadInst>(inst).getPointerOperand()) &&
-           !ir::recurrentGlobal(cast<LoadInst>(inst).getPointerOperand(), dl,
-                                dl.getTypeStoreSize(inst.getType()),
-                                cast<LoadInst>(inst).getAlign().value())))
-        return false;
-      break;
     case Instruction::Store:
-      if (!cast<StoreInst>(inst).isSimple() ||
-          (!isa<AllocaInst>(cast<StoreInst>(inst).getPointerOperand()) &&
-           !ir::recurrentGlobal(
-               cast<StoreInst>(inst).getPointerOperand(), dl,
-               dl.getTypeStoreSize(
-                   cast<StoreInst>(inst).getValueOperand()->getType()),
-               cast<StoreInst>(inst).getAlign().value())))
-        return false;
-      break;
     case Instruction::GetElementPtr:
-      if (!ir::recurrentGlobal(&inst, dl))
-        return false;
-      break;
     case Instruction::ICmp:
-      if (!inst.getOperand(0)->getType()->isIntegerTy())
-        return false;
-      break;
+      break; // Checked together by recurrentMemory.
     case Instruction::Shl:
     case Instruction::LShr:
     case Instruction::AShr: {
@@ -4001,7 +4100,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       break;
     case Instruction::Call: {
       auto &c = cast<CallInst>(inst);
-      if (ir::recurrentOverflow(&c))
+      if (ir::recurrentOverflow(&c) || ir::recurrentAllocation(c) ||
+          recurrentArrayCall(c, false))
         break;
       Function *callee = calledFunction(c);
       if (!callee || c.hasOperandBundles())
@@ -5794,13 +5894,7 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
   return !promoted.empty();
 }
 
-Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
-                                       StringRef entry, bool divByZeroCheck, bool countZeroCheck,
-                                       bool floatCastOverflowCheck, bool alignmentCheck,
-                                       bool uninitCheck, bool derefCheck, StringRef errorLabel,
-                                       const std::set<std::string> &uncheckedSanitizers,
-                                       bool memtrack, bool pointerRelationCheck,
-                                       bool multiProperty, bool recurrentStates, bool endOverflows) {
+static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext &ctx) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
   if (!module) {
@@ -5809,6 +5903,60 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     diag.print(nullptr, os, /*ShowColors=*/false);
     return createStringError(inconvertibleErrorCode(), StringRef(msg).rtrim());
   }
+  return module;
+}
+
+Expected<std::unique_ptr<Module>> loadMarkers(StringRef path, LLVMContext &ctx) {
+  auto module = readModule(path, ctx);
+  if (!module)
+    return module.takeError();
+  if (Error e = runPipeline(**module, "function(mem2reg,simplifycfg)"))
+    return std::move(e);
+  return module;
+}
+
+// BDCE can replace an operand by zero when none of its bits reach
+// an observable use. Debug uses do not count. Before that rewrite,
+// record how much of each local is safe to name in a C predicate.
+static void witnessBits(Module &m, WitnessBits &bits) {
+  for (Function &f : m) {
+    if (f.isDeclaration() || !f.getSubprogram())
+      continue;
+    DominatorTree dt(f);
+    AssumptionCache ac(f);
+    DemandedBits demand(f, ac, dt);
+    for (Instruction &i : instructions(f))
+      for (DbgRecord &rec : i.getDbgRecordRange()) {
+        auto *d = dyn_cast<DbgVariableRecord>(&rec);
+        if (!d || !d->isDbgValue() || d->hasArgList() ||
+            d->getNumVariableLocationOps() != 1 || d->getExpression()->getNumElements())
+          continue;
+        auto *v = dyn_cast_or_null<Instruction>(d->getVariableLocationOp(0));
+        if (!v || !v->getType()->isIntegerTy() || v->getFunction() != &f)
+          continue;
+        APInt used = demand.getDemandedBits(v);
+        if (used.isAllOnes())
+          continue;
+        unsigned n = used.countr_one();
+        auto [it, inserted] = bits.low.try_emplace(d->getVariable(), n);
+        if (!inserted)
+          it->second = std::min(it->second, n);
+      }
+  }
+}
+
+Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
+                                       StringRef entry, bool divByZeroCheck, bool countZeroCheck,
+                                       bool floatCastOverflowCheck, bool alignmentCheck,
+                                       bool uninitCheck, bool derefCheck, StringRef errorLabel,
+                                       const std::set<std::string> &uncheckedSanitizers,
+                                       bool memtrack, bool pointerRelationCheck,
+                                       bool multiProperty, bool recurrentStates, bool endOverflows,
+                                       WitnessBits *bits) {
+  auto parsed = readModule(path, ctx);
+  if (!parsed)
+    return parsed.takeError();
+  auto module = std::move(*parsed);
   for (Function &f : *module)
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
@@ -5834,13 +5982,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (recurrentStates)
     if (Function *f = module->getFunction(entry)) {
       DenseMap<Function *, bool> audited;
-      if (recurrentRegisterInput(*f, audited))
+      RecurrentMemory plan;
+      if (recurrentRegisterInput(*f, audited) && recurrentMemory(*f, audited, false, plan))
         for (auto [function, admitted] : audited)
           if (admitted)
             function->addFnAttr("vereda.recurrent.registers");
       if (!endOverflows && !f->hasFnAttribute("vereda.recurrent.registers")) {
         audited.clear();
-        if (recurrentRegisterInput(*f, audited, true))
+        if (recurrentRegisterInput(*f, audited, true) && recurrentMemory(*f, audited, false, plan))
           f->addFnAttr("vereda.recurrent.checked");
       }
     }
@@ -5916,6 +6065,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // Each combining pass can infer poison-generating flags again. Do not let
   // the next pass use them to discard behaviour the walker must check.
   stripUBAssumptions(*module);
+  if (bits)
+    witnessBits(*module, *bits);
   if (Error e = runPipeline(*module, "function(bdce)"))
     return std::move(e);
   stripUBAssumptions(*module);
@@ -6082,6 +6233,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           i.eraseFromParent();
   }
   dropUnusedNondetLocals(nondetValues);
+  markDisjointOrs(*module);
   if (endOverflows)
     if (Function *f = module->getFunction(entry);
         f && f->hasFnAttribute("vereda.recurrent.registers") && !checkedCycleCandidate(*module))

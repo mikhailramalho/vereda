@@ -1,0 +1,12 @@
+- entry_type: invariant_set
+  metadata:
+    format_version: "2.1"
+  content:
+    - invariant:
+        type: loop_invariant
+        location:
+          file_name: kinduction_witness_nonlinear_false.c
+          line: 7
+          column: 3
+        value: 'x == (w & 1U)'
+        format: c_expression

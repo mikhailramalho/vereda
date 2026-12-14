@@ -2,7 +2,7 @@
 // RUN: -m64 --property termination --unwind 3
 // EXPECT: ^UNKNOWN$
 // EXPECT-NOT: ^TRUE$
-// A loaded successor remains unsupported: a cycle must not be proved terminating.
+// The reachable cycle prevents a strict link rank.
 struct node { struct node *next; };
 int main(void) {
   struct node a[20] = {
