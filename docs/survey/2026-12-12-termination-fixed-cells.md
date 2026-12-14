@@ -42,10 +42,10 @@ A byte store resetting the counter keeps the local version UNKNOWN
 (failed unwinding assertion). A static-array control gives a concrete
 FALSE_TERMINATION on both binaries. With n = 100 the sanitizer builds
 exit normally for the finite test and keep running until stopped for
-the resets. The sandbox rejected native i386 execution with SIGSYS,
-so the i386 binaries ran under qemu-i386. LP64 ran natively.
+the resets. Native i386 execution failed with SIGSYS,
+so the i386 binaries ran under an emulator. LP64 ran natively.
 
-The historical 118-task selection has no manifest in this checkout.
+The historical 118-task selection has no manifest in the repository.
 For a reproducible comparison with d7e67cdc8, take the lexicographically
 first YAML files specifying termination in each directory below, using
 their declared data models, --property termination and --unwind 1.
@@ -64,4 +64,4 @@ and 31 UNKNOWN. All 16 expected false remain UNKNOWN. This sample shows
 no corpus gain or loss. The new proof covers private fixed cells. It
 cannot establish disjointness for arbitrary indices or escaped pointers.
 
-Follow-up issues: prove disjointness for variable indices and escaped heap cells.
+Follow-up issues: #1831.
