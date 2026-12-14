@@ -1236,17 +1236,7 @@ HeaderWrites headerWrites(const Loop &loop) {
         bool fixed = params && params <= end && c->getFunctionType()->isVarArg() &&
                      getConstantStringInfo(c->getArgOperand(params - 1), format) &&
                      !format.contains('$');
-        // printf has one fixed parameter (the format) and any number
-        // of variadic arguments. With a known sequential format the
-        // walker models %n stores separately from opaque call effects.
-        // Include every pointer vararg, even after a star or another
-        // conversion, without depending on the parser's argument index.
-        if (fixed && n == "printf" && params == 1) {
-          for (unsigned a = params; a < end; ++a)
-            if (pointer(a))
-              roots.push_back(c->getArgOperand(a));
-        } else
-          writes.implicitWrites = true;
+        writes.implicitWrites = true;
         if (fixed && (n.ends_with("scanf") || ir::printsFormat(n)))
           end = params;
         for (unsigned a = 0; a < end; ++a)
