@@ -2158,7 +2158,7 @@ private:
           if (c.getFunctionType() != callee->getFunctionType() ||
               name.starts_with("_R") || name.starts_with("_ZN") || name.starts_with("__vereda_") ||
               name.starts_with("__ubsan_") ||
-              is_contained({"memcmp", "bcmp", "memchr", "strlen"}, name) ||
+              ir::stringOperation(name) != ir::StringOperation::None ||
               !recurrentFunction(*callee, audited))
             return false;
           break;
@@ -6056,9 +6056,11 @@ private:
         return t.boolean(false);
       }
     }
+    using ir::StringOperation;
+    auto operation = callee->getSubprogram() ? StringOperation::None : ir::stringOperation(name);
     // memcmp reads all n bytes of both objects (C17 7.24.4.1), whether the
     // walker reads them whole below or the model's loop does.
-    if ((name == "memcmp" || name == "bcmp") && !callee->getSubprogram() && c.arg_size() == 3 &&
+    if (operation == StringOperation::Compare && c.arg_size() == 3 &&
         c.getArgOperand(0)->getType()->isPointerTy() &&
         c.getArgOperand(1)->getType()->isPointerTy() &&
         c.getArgOperand(2)->getType()->isIntegerTy())
@@ -6070,10 +6072,10 @@ private:
     // bodyless: the walker reads the range whole, which costs no unwinding
     // (#67), and the model's loop runs only when it cannot. A program's own
     // memcmp, with debug info, is walked as written.
-    if ((name == "memcmp" || name == "bcmp" || name == "memchr") && !callee->getSubprogram() &&
-        stringFunction(c, name == "memchr", guard, st))
+    if ((operation == StringOperation::Compare || operation == StringOperation::Find) &&
+        stringFunction(c, operation == StringOperation::Find, guard, st))
       return guard;
-    if (name == "strlen" && !callee->getSubprogram() && strlenFunction(c, guard, st))
+    if (operation == StringOperation::Length && strlenFunction(c, guard, st))
       return guard;
     // The strings a library call reads where nothing the walker enters reads
     // them: the models of puts, fputs and perror read only the first byte, to

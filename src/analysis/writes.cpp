@@ -1286,8 +1286,7 @@ HeaderWrites headerWrites(const Loop &loop) {
   auto returns = [](const CallBase &call, SmallVectorImpl<const Value *> &out) {
     auto *f = call.getCalledFunction();
     if (!f || f->isDeclaration() || call.hasOperandBundles() ||
-        (!f->getSubprogram() &&
-         is_contained<StringRef>({"memcmp", "bcmp", "memchr", "strlen"}, f->getName())))
+        (!f->getSubprogram() && ir::stringOperation(f->getName()) != ir::StringOperation::None))
       return false;
     size_t before = out.size();
     for (const auto &bb : *f)
