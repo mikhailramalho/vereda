@@ -52,14 +52,14 @@ Run the remaining 101 with their first RUN, then request unreach-call
 witnesses for the induction proofs. The SV sample takes the first 20
 induction proofs in stored order from the original vereda-kind-sample
 results, with the YAML data models and maximum bound three. Use the same
-Clang 23 frontend and supplied main binary `d7e67cdc8` for comparison.
+Clang 23 frontend and main binary `d7e67cdc8` for comparison.
 
 ESBMC 8.8.0 checks each nonempty witness in its data model with
 `--validate-correctness-witness`, k-induction through bound ten,
 `--no-standard-checks`, `--enable-unreachability-intrinsic` and
 `--multi-property`. Count only overall SUCCESSFUL with every property
 passed. The regression inputs keep their original checks, which can
-differ from the unreach-call property requested for witness production.
+differ from the unreach-call property used for witness production.
 
 | Sample | Induction TRUE | No initial proposals | Nonempty before → after | Annotations before → after | ESBMC confirmed before → after |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -69,7 +69,7 @@ differ from the unreach-call property requested for witness production.
 Both builds give identical results on the 101 first runs, with 36 induction
 proofs, two other TRUE, 31 FALSE, 31 UNKNOWN and one dump-only completion.
 All 36 witness attempts and all 20 SV tasks remain induction TRUE.
-The supplied main is newer than the naming study, which reported 21
+Main is newer than the naming study, which reported 21
 regression proofs without proposals and 12 nonempty witnesses. All
 previously nonempty annotations are unchanged in the paired runs.
 The later #1173 study's saved 43 regression proof list also gives
@@ -110,10 +110,10 @@ SUCCESSFUL with empty witnesses on main and checked annotations after
 the change. Both twins stay FAILED. ESBMC confirms all four positive
 witnesses with 4/4 checks each. Clang ASan and UBSan executions return
 normally on the safe examples and reach the error stub on both twins
-at both widths. ILP32 binaries ran under qemu-i386.
+at both widths. ILP32 binaries ran under an i386 emulator.
 
 Both CTest halves together cover 5,461 tests. After resuming incomplete
 batches and rerunning the two sanitizer tests and the configuration
 harness, 5,453 passed, eight skipped and none failed.
 
-Follow-up issues: Preserve source state across eliminated recurrences and sunk stores, express pointer and body-reset predicates, and strengthen the bounded callee witness.
+Follow-up issues: #1828, #1829, #1830.
