@@ -1,4 +1,7 @@
 #include "solver/solver.h"
+#include "solver/joint_query.h"
+#include <llvm/ADT/ScopeExit.h>
+#include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
 #include <camada/camadafeatures.h>
@@ -30,6 +33,19 @@ struct Bitwuzla : camada::BitwuzlaSolver {
       : incremental(incremental), inductionStep(inductionStep) {
     reset(); // configureOptions applies only from here on
     throwOnAbort();
+  }
+  camada::CheckResult checkSatAssumingImpl(
+      const std::vector<camada::SMTExprRef> &assumptions) override {
+    // Camada uses this hook for deadlines. Leave an armed deadline alone.
+    if (!JointQuery::active || TimeoutMs)
+      return BitwuzlaSolver::checkSatAssumingImpl(assumptions);
+    bitwuzla_set_termination_callback(context(), [](void *state) -> int32_t {
+      return static_cast<JointQuery *>(state)->poll();
+    }, JointQuery::active);
+    auto disconnect = scope_exit([&] {
+      bitwuzla_set_termination_callback(context(), nullptr, nullptr);
+    });
+    return BitwuzlaSolver::checkSatAssumingImpl(assumptions);
   }
   void configureOptions(BitwuzlaOptions *o) override {
     if (inductionStep)
@@ -97,17 +113,27 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 // Solve each incoming path with the same failed postcondition. A model of
 // any part violates the original claim; all parts must be UNSAT to prove it.
 static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &claim,
-                                       const camada::SMTExprRef &expr, bool split) {
+                                       const camada::SMTExprRef &expr, bool split,
+                                       JointQuery &joint, size_t &winner) {
   auto &s = t.solver();
+  auto ask = [&](const camada::SMTExprRef &assumption) {
+    auto r = s.checkSatAssuming({assumption});
+    // An offer interrupts this exact assumption, possibly just one path
+    // of a split claim. A child that dies before delivering its index
+    // leaves no answer. Resume sequential solving at the interrupted path.
+    if (r == camada::CheckResult::UNKNOWN && joint.interrupted() && !joint.accept(winner))
+      r = s.checkSatAssuming({assumption});
+    return encode::checked(s, r);
+  };
   SmallVector<encode::Term, 16> paths;
   if (split)
     if (encode::Term failed = t.joinedFailure(claim, paths)) {
       for (const auto &path : paths) {
-        auto r = encode::checked(s, s.checkSatAssuming({t.solverTerm(t.land(path, failed))}));
-        if (r == camada::CheckResult::SAT)
+        auto r = ask(t.solverTerm(t.land(path, failed)));
+        if (r == camada::CheckResult::SAT || winner != SIZE_MAX)
           return r;
         if (r == camada::CheckResult::UNKNOWN)
-          return encode::checked(s, s.checkSatAssuming({expr}));
+          return ask(expr);
       }
       // Each UNSAT answer discharges its assumption. The constraints in
       // this scope therefore entail !expr. Assert it at the same scope:
@@ -117,12 +143,12 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
       s.addConstraint(s.mkNot(expr));
       return camada::CheckResult::UNSAT;
     }
-  return encode::checked(s, s.checkSatAssuming({expr}));
+  return ask(expr);
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                function_ref<void(const checks::Check &, Model &)> violated,
-               function_ref<size_t(size_t, Model &)> selectViolation) {
+               function_ref<size_t(size_t, Model &)> selectViolation, bool parallelWitness) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
   // a bug within the bound is reported even where a loop is not unwound.
@@ -135,19 +161,23 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
   };
 
   for (bool unwinding : {false, true}) {
+    JointQuery joint;
+    auto markFailure = [&](size_t idx) {
+      v.status[idx] = Status::Fails;
+      v.kind = Verdict::Violated;
+      v.check = &checks[idx];
+      // As in sequential solving, omit constant-false checks after idx
+      // in this phase. Earlier unchecked groups retain their status.
+      for (size_t j = idx + 1; j < checks.size(); ++j)
+        if (checks[j].isUnwinding() == unwinding)
+          v.status[j] = Status::NotChecked;
+    };
     auto reportFirst = [&](size_t idx) {
       Model model(s, t);
       model.assumeTrue(checks[idx].violated);
       if (selectViolation && !unwinding)
         idx = selectViolation(idx, model);
-      v.status[idx] = Status::Fails;
-      v.kind = Verdict::Violated;
-      v.check = &checks[idx];
-      // Clear any constant-false checks after idx in this phase so !all
-      // reports the exact same checked prefix as sequential solving.
-      for (size_t j = idx + 1; j < checks.size(); ++j)
-        if (checks[j].isUnwinding() == unwinding)
-          v.status[j] = Status::NotChecked;
+      markFailure(idx);
       violated(checks[idx], model);
     };
 
@@ -186,7 +216,14 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
 
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
-        switch (checkJoined(t, checks[g.indices[0]].violated, g.expr, incrementalBMC && !unwinding)) {
+        size_t winner = SIZE_MAX;
+        auto result = checkJoined(t, checks[g.indices[0]].violated, g.expr,
+                                  incrementalBMC && !unwinding, joint, winner);
+        if (winner != SIZE_MAX) {
+          markFailure(winner);
+          return true;
+        }
+        switch (result) {
         case camada::CheckResult::SAT: {
           if (!all) {
             reportFirst(g.indices[0]);
@@ -219,13 +256,36 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       return false;
     };
 
-    // In single-property mode (!all), solve deduplicated groups in order:
-    // combining unrelated checks into one OR forces Bitwuzla to bit-blast
-    // every check's cone of influence at once, which hurts both early failures
-    // (e.g. 23_picosat-846_01: 2.5x slower, 1.9x memory) and multi-check UNSAT
-    // proofs (e.g. lib_strtok) where bv-cnf-scope=permanent already shares
-    // common clauses across sequential queries.
+    // Always keep the same individual assumptions and order as sequential
+    // BMC. A joint OR alone can block even the first counterexample by
+    // bit-blasting unrelated cones (#1415). Search it in a snapshot only
+    // for opposite branches, and only while the primary solve is pending.
     if (!all) {
+      if (parallelWitness && incrementalBMC && !unwinding && groups.size() > 1) {
+        SmallVector<encode::Term, 16> guards;
+        for (const Group &g : groups)
+          guards.push_back(checks[g.indices.front()].violated);
+        if (t.oppositeBranches(guards) && joint.start()) {
+          try {
+            SmallVector<camada::SMTExprRef, 16> exprs;
+            for (const Group &g : groups)
+              exprs.push_back(g.expr);
+            if (s.checkSatAssuming({disjunction(s, exprs)}) == camada::CheckResult::SAT) {
+              for (const Group &g : groups) {
+                if (auto value = s.getBool(g.expr); value && value.value()) {
+                  joint.offer();
+                  reportFirst(g.indices.front());
+                  outs().flush();
+                  joint.finish(v.check - checks.data());
+                }
+              }
+            }
+          } catch (...) {
+            // No result from the optional search is a proof.
+          }
+          std::_Exit(0);
+        }
+      }
       if (checkIndividuallyPhase(groups))
         return v;
       continue;
@@ -452,7 +512,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
           const Group *first = firstViolated(phase);
           if (first == phase.end())
             return unknown(pending[0], "the solver's model violates no check");
-          // Report the lowest failing check, as decide() does. Groups are
+          // Search for the lowest failing check. Groups are
           // in index order, so binary search over [lo, hi) for an earlier
           // failing group: each slice's disjunction implies the one asserted,
           // and popping after each step keeps the solver at push depth 1.

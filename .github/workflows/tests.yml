@@ -33,6 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       code: ${{ steps.files.outputs.code }}
+      guards: ${{ steps.files.outputs.guards }}
     steps:
       - id: files
         env:
@@ -46,6 +47,7 @@ jobs:
         # regression runs and this job still passes.
         run: |
           code=true
+          guards=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
                       --jq '.[].filename') || files=
@@ -53,6 +55,10 @@ jobs:
             if [ -n "$files" ] && [ "$(wc -l <<< "$files")" -lt 3000 ] &&
                ! grep -qvE '^docs/|\.md$' <<< "$files"; then
               code=false
+            fi
+            if [ -n "$files" ] && [ "$(wc -l <<< "$files")" -lt 3000 ] &&
+               ! grep -qE '^(src/(walker|analysis|driver)/|tests/(vereda/kinduction_|guard_mutation|check_guard_mutation|run.py|CMakeLists.txt)|[.]github/workflows/tests.yml)' <<< "$files"; then
+              guards=false
             fi
           fi
           # A push after a passing run tests nothing new when everything since
@@ -78,6 +84,7 @@ jobs:
             fi
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "guards=$guards" >> "$GITHUB_OUTPUT"
 
   regression:
     needs: changes
@@ -99,13 +106,25 @@ jobs:
           # nothing here comes from it.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y ninja-build zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib clang-23 lld-23 llvm-23-dev libpolly-23-dev
+          sudo apt-get install -y ninja-build python3-yaml zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib clang-23 lld-23 llvm-23-dev libpolly-23-dev
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
 
       - name: Build
         run: ninja -C build
+
+      - name: Check k-induction guard mutations
+        if: needs.changes.outputs.guards != 'false'
+        run: cmake --build build --target check-guard-mutation
+
+      - uses: actions/upload-artifact@v4
+        if: failure() && needs.changes.outputs.guards != 'false'
+        with:
+          name: guard-mutation
+          path: |
+            build/scratch/guard-mutation/*.log
+            build/scratch/guard-mutation/results.json
 
       # The binary and the models it finds next to it, so that bench builds
       # neither head (this run's, on a pull request) nor base (the run of the
@@ -217,7 +236,7 @@ jobs:
           # nothing here comes from it.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-23 llvm-23 gcc-multilib
+          sudo apt-get install -y --no-install-recommends clang-23 python3-yaml llvm-23 gcc-multilib
 
       - uses: actions/download-artifact@v4
         with:

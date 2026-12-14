@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 9
-// RUN: -m64 --k-induction --max-k-step 9
+// RUN: -m32 --k-induction --no-summarize-array-loops --max-k-step 9
+// RUN: -m64 --k-induction --no-summarize-array-loops --max-k-step 9
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // The step havocs an aligned prefix and preserves the last element.

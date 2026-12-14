@@ -1,0 +1,34 @@
+// Stage analysis: enumerate the global pointer slots a load may read.
+#pragma once
+#include <cstdint>
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SmallVector.h>
+#include <utility>
+
+namespace llvm {
+class CallBase;
+class GEPOperator;
+class DataLayout;
+class LoadInst;
+class Value;
+} // namespace llvm
+
+namespace vereda::analysis {
+
+// Enumerate possible GEP byte offsets in pointer-width arithmetic.
+// An empty result means the range could not be enumerated.
+llvm::SmallVector<uint64_t, 4> pointerOffsets(const llvm::GEPOperator &gep,
+                                              const llvm::DataLayout &dl,
+                                              const llvm::CallBase *site = nullptr);
+
+// Each pair names a global and a byte offset. An empty result means
+// coverage is unknown. The caller must still prove the contents stable.
+// Allow 64 offsets per GEP, 64 slots across calls and 256 distinct
+// (value, byte offset) pairs per traversal. Exceeding a limit returns
+// an empty result, never a partial set.
+// For a callee, pass every direct call in the transition after excluding
+// recursion. An unplaceable actual cancels the whole set.
+llvm::SmallVector<std::pair<const llvm::Value *, uint64_t>, 4>
+globalPointerSlots(const llvm::LoadInst &load, llvm::ArrayRef<const llvm::CallBase *> calls = {});
+
+} // namespace vereda::analysis

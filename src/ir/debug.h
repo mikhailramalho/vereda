@@ -18,6 +18,12 @@
 
 namespace vereda::ir {
 
+// Number of low bits retained for each partially observed source local.
+// Key by declaration so replacing the SSA definition cannot lose the limit.
+struct WitnessBits {
+  llvm::DenseMap<const llvm::DIVariable *, unsigned> low;
+};
+
 // A source location in ESBMC's spelling: "file F line L column C function Fn".
 struct SourceLoc {
   std::string file;

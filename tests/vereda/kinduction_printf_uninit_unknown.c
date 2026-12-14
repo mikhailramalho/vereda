@@ -1,10 +1,10 @@
 // RUN: -m32 --k-induction --max-k-step 3 --ub-uninit-check
 // RUN: -m64 --k-induction --max-k-step 3 --ub-uninit-check
+// EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: a loop transition with printf under --ub-uninit-check
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// The printf external havoc does not preserve initialization flags.
-// The loop in a callee exercises the bodyless printf summary.
+// Arbitrary initialization flags at the header prevent a proof of
+// the callee loop with uninitialized reads checked.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
 #include <stdio.h>

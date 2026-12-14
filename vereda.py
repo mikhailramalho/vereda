@@ -6,6 +6,7 @@ place. Inputs are recognised by extension (.c .i .rs .ll .bc)."""
 import argparse
 import glob
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -233,6 +234,148 @@ def physical_lines(source, tmp):
     return copy, ["-fdebug-prefix-map=" + copy + "=" + source]
 
 
+def dropped(origin, reason):
+    print(f"vereda.py: Dropped witness {origin}: {reason}", file=sys.stderr)
+
+
+def loop_invariants(path, source):
+    """Yield the C loop claims for one translation unit, with one-based YAML indices."""
+    try:
+        import yaml
+    except ImportError:
+        fail("vereda.py: --invariant-witness requires PyYAML")
+    try:
+        with open(path, "rb") as stream:
+            entries = yaml.safe_load(stream)
+    except yaml.YAMLError as error:
+        fail(f"vereda.py: invalid YAML in {path}: {error}")
+    if not isinstance(entries, list):
+        fail(f"vereda.py: expected a YAML witness sequence in {path}")
+    for n, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict) or entry.get("entry_type") != "invariant_set":
+            continue
+        if not isinstance(entry.get("content"), list):
+            dropped(f"entry {n}", "expected a content sequence")
+            continue
+        for j, item in enumerate(entry["content"], 1):
+            origin = f"entry {n} claim {j}"
+            inv = item.get("invariant") if isinstance(item, dict) else None
+            if not isinstance(inv, dict) or inv.get("type") != "loop_invariant":
+                dropped(origin, "not a loop invariant")
+                continue
+            if inv.get("format") != "c_expression":
+                dropped(origin, "unsupported invariant format")
+                continue
+            loc, value = inv.get("location"), inv.get("value")
+            if not isinstance(loc, dict) or not isinstance(value, str):
+                dropped(origin, "invalid location or expression")
+                continue
+            name = loc.get("file_name")
+            if not isinstance(name, str) or os.path.basename(name) != os.path.basename(source):
+                dropped(origin, "file does not match input")
+                continue
+            yield origin, loc, value
+
+
+def splice_loop_marker(text, tree, loc, value):
+    """Insert at clang's condition start. The comma needs no closing
+    delimiter, so the condition can end anywhere, including in a macro."""
+    lines = [0] + [m.end() for m in re.finditer(b"\n", text)]
+    line, col = loc.get("line"), loc.get("column")
+    if type(line) is not int or type(col) is not int or not 1 <= line <= len(lines):
+        raise ValueError("invalid line or column")
+    offset = lines[line - 1] + col - 1
+    if col <= 0 or offset >= (lines[line] if line < len(lines) else len(text)):
+        raise ValueError("invalid column")
+
+    pending = [(tree, None)]
+    while pending:
+        node, function = pending.pop()
+        kind, children = node.get("kind"), node.get("inner", [])
+        if kind == "FunctionDecl":
+            function = node.get("name")
+        pending.extend((child, function) for child in children)
+        index = {"WhileStmt": 0, "ForStmt": 2}.get(kind)
+        if index is None or index >= len(children) or loc.get("function", function) != function:
+            continue
+        begin = node["range"]["begin"]
+        first = children[index].get("range", {}).get("begin", {})
+        first = first.get("expansionLoc", first)
+        if any("offset" not in p or "includedFrom" in p for p in (begin, first)):
+            continue
+        start = first["offset"]
+        if offset in (begin["offset"], start):
+            return text[:start] + f"__vereda_marker(({value})), ".encode() + text[start:]
+    raise ValueError("location is not a supported loop or condition")
+
+
+def clang_command(args, flags, mapping):
+    return ([args.clang] + CLANG_FLAGS + flags + mapping + ["-I" + d for d in args.I]
+            + ["-D" + d for d in args.D])
+
+
+def clang_tree(cmd, source):
+    syntax = [arg for arg in cmd if arg not in ("-c", "-emit-llvm")]
+    ast = subprocess.run(syntax + ["-fsyntax-only", "-Xclang", "-ast-dump=json", source],
+                         stdout=subprocess.PIPE, check=False)
+    if ast.returncode:
+        raise ValueError("clang rejected the source")
+    return json.loads(ast.stdout)
+
+
+def check_marker(tree):
+    # Reject these before promotion or folding can erase the offending operation.
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        children = node.get("inner", [])
+        pending.extend(children)
+        if node.get("kind") != "CallExpr" or len(children) != 2:
+            continue
+        callee = children[0]
+        while callee.get("kind") == "ImplicitCastExpr":
+            callee = callee["inner"][0]
+        if callee.get("referencedDecl", {}).get("name") != "__vereda_marker":
+            continue
+        args = [children[1]]
+        while args:
+            arg = args.pop()
+            if arg.get("kind") in ("CallExpr", "CompoundAssignOperator", "StmtExpr") or \
+                    arg.get("opcode") in ("=", "++", "--"):
+                raise ValueError("side effect or call in expression")
+            if arg.get("opcode") == "/":
+                raise ValueError("potentially undefined division")
+            args.extend(arg.get("inner", []))
+        return
+    raise ValueError("missing marker call")
+
+
+def compile_markers(args, flags, source, tmp, run):
+    # Compile independently so a malformed or target-specific claim cannot
+    # suppress its siblings. Only the unmodified module is ever verified.
+    compiled, mapping = physical_lines(source, tmp)
+    cmd = clang_command(args, flags, mapping)
+    with open(compiled, "rb") as f:
+        text = f.read()
+    tree = clang_tree(cmd, compiled)
+    cmd += ["-iquote", os.path.dirname(os.path.abspath(source))]
+    copy = os.path.join(tmp, "marked" + os.path.splitext(source)[1])
+    # Restore the original line numbers and filename for debug matching.
+    prefix = f'extern void __vereda_marker(_Bool);\n# 1 {json.dumps(source)}\n'.encode()
+    for i, (origin, loc, value) in enumerate(loop_invariants(args.invariant_witness, source)):
+        try:
+            marked = splice_loop_marker(text, tree, loc, value)
+            with open(copy, "wb") as f:
+                f.write(prefix + marked)
+            check_marker(clang_tree(cmd, copy))
+            ir = os.path.join(tmp, f"marker-{i}.bc")
+            if run(cmd + [copy, "-o", ir]):
+                raise ValueError("clang rejected the expression")
+            yield f"--invariant-markers={origin}:{ir}"
+        except ValueError as error:
+            dropped(origin, error)
+
+
 def mentions(path, word):
     """Whether the text of the file at path holds word. Its bytes are searched:
     decoding a large input first took longer than reading it."""
@@ -294,6 +437,99 @@ def rust_std_bitcode(args, run):
     return cache
 
 
+def ast_declarations(stream):
+    """Decode one member of Clang's translation-unit inner array at a time."""
+    # Clang 23 prints each top-level member on its own indented lines.
+    # Decode complete JSON objects, including nested scopes, and fail closed
+    # on unexpected framing. A name filter would lose declaration order.
+    for line in stream:
+        if line == b'  "inner": [\n':
+            break
+    else:
+        raise ValueError("missing translation unit")
+    member = bytearray()
+    for line in stream:
+        if line == b"    },\n" or line == b"    }\n":
+            member.extend(b"}")
+            yield json.loads(member)
+            member.clear()
+            if line == b"    }\n":
+                if stream.read().strip() != b"]\n}":
+                    raise ValueError("unexpected translation unit trailer")
+                return
+        else:
+            member.extend(line)
+    raise ValueError("incomplete translation unit")
+
+
+def witness_declarations(cmd, path):
+    """Release all AST storage before launching the verifier."""
+    try:
+        pid = os.fork()
+    except OSError:
+        return None
+    if pid == 0:
+        status = 1
+        try:
+            if write_witness_declarations(cmd, path):
+                status = 0
+        finally:
+            os._exit(status)
+    return path if os.waitpid(pid, 0)[1] == 0 else None
+
+
+def write_witness_declarations(cmd, path):
+    """File-scope objects declared before each function definition.
+
+    Use the same Clang arguments, including the target, macros and includes.
+    Only a single C translation unit has an unambiguous mapping by name.
+    Omit potential local conflicts even when optimization erased their IR.
+    """
+    try:
+        # A declaration alone cannot make an object-like macro safe to
+        # spell. Clang's -dD emits definitions even when later undefined.
+        macros = set()
+        if cmd[-1].endswith(".c"):
+            preprocessed = subprocess.run(cmd + ["-E", "-dD"], capture_output=True, check=False)
+            if preprocessed.returncode:
+                return
+            macros = set(re.findall(rb"^#define ([a-zA-Z_][a-zA-Z_0-9]*)",
+                                    preprocessed.stdout, re.MULTILINE))
+        objects = set()
+        dump = cmd + ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
+        with open(path, "w", encoding="ascii") as output, subprocess.Popen(
+                dump, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as clang:
+            output.write("\n")
+            for node in ast_declarations(clang.stdout):
+                name = node.get("name", "")
+                if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
+                    continue
+                if node.get("mangledName") != name:
+                    continue
+                if node["kind"] == "VarDecl" and name.encode() not in macros:
+                    objects.add(name)
+                elif node["kind"] == "FunctionDecl":
+                    pending = list(node.get("inner", []))
+                    if not any(n["kind"] == "CompoundStmt" for n in pending):
+                        continue
+                    has_loop = False
+                    hidden = set()
+                    while pending:
+                        child = pending.pop()
+                        if child.get("kind") in ("WhileStmt", "DoStmt", "ForStmt"):
+                            has_loop = True
+                        if child.get("kind", "").endswith("Decl"):
+                            hidden.add(child.get("name"))
+                        pending.extend(child.get("inner", []))
+                    if not has_loop:
+                        continue
+                    for obj in sorted(objects - hidden):
+                        output.write(f"{name} {obj}\n")
+        return clang.returncode == 0
+    except (OSError, ValueError, KeyError, RecursionError, MemoryError):
+        return False
+
+
 def compile_and_link(args, flags, inputs, tmp, run):
     """Compiles C with clang and Rust with rustc, and links several modules with
     llvm-link. Returns the IR file to verify, or None on failure."""
@@ -323,10 +559,11 @@ def compile_and_link(args, flags, inputs, tmp, run):
             cmd = rustc + ["--emit=" + ("llvm-ir" if args.keep_ir else "llvm-bc"), "-o", ir]
         else:
             compiled, mapping = physical_lines(source, tmp)
-            cmd = ([args.clang] + CLANG_FLAGS + flags + mapping + ["-I" + d for d in args.I]
-                   + ["-D" + d for d in args.D] + textual + [compiled, "-o", ir])
+            cmd = clang_command(args, flags, mapping) + textual + [compiled, "-o", ir]
         if run(cmd) != 0:
             return None
+        if args.witness_names and len(inputs) == 1 and source.endswith((".c", ".i")):
+            args.declarations = witness_declarations(cmd[:-2], ir + ".decls")
         irs.append(ir)
     if len(irs) == 1:
         return irs[0]
@@ -342,6 +579,8 @@ def main():
     parser = argparse.ArgumentParser(add_help=False, description=__doc__, allow_abbrev=False)
     parser.add_argument("-h", "--help", action="store_true")
     parser.add_argument("--bin", help="verifier binary (default: next to this script or build/)")
+    parser.add_argument("--invariant-witness", metavar="FILE",
+                        help="propose YAML loop invariants to k-induction (one C input, PyYAML)")
     parser.add_argument("--clang", default=os.environ.get("CLANG"),
                         help="clang matching the binary's LLVM (default: $CLANG, CMake's compiler, or clang)")
     parser.add_argument("--rustc", default=os.environ.get("RUSTC"),
@@ -420,7 +659,12 @@ def main():
         # witness for every property, empty but for unreach-call's invariants,
         # and a violation witness only for a call to reach_error.
         if "--witness" not in names:
-            rest += ["--witness", "witness.yml"]
+            if (args.invariant_witness and os.path.exists("witness.yml") and
+                    os.path.samefile(args.invariant_witness, "witness.yml")):
+                print("vereda.py: skipping default witness output to preserve the input",
+                      file=sys.stderr)
+            else:
+                rest += ["--witness", "witness.yml"]
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
         # Since clang 22, a trap's location is line 0 of an artificial
@@ -530,10 +774,18 @@ def main():
         # not turn the nonnull contract into an assumption.
         flags += ["-fsanitize=nonnull-attribute", "-fsanitize-recover=nonnull-attribute"]
 
+    os.environ.pop("VEREDA_WITNESS_DECLS", None)
+    args.declarations = None
+    names = {a.partition("=")[0] for a in forwarded}
+    args.witness_names = (selected.property == "unreach-call" and "--witness" in names
+                          and bool({"--k-induction", "--k-induction-parallel"} & names))
+
     def run(cmd):
         if args.verbose:
             print("+", " ".join(cmd), file=sys.stderr)
         sys.stdout.flush()
+        if args.declarations:
+            return subprocess.call(cmd, env=dict(os.environ, VEREDA_WITNESS_DECLS=args.declarations))
         return subprocess.call(cmd)
 
     version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=False)
@@ -558,6 +810,21 @@ def main():
         ir = compile_and_link(args, flags, inputs, tmp, run)
         if ir is None:
             return ERROR_EXIT
+        if args.invariant_witness:
+            if len(inputs) != 1 or not inputs[0].endswith((".c", ".i")):
+                fail("vereda.py: --invariant-witness requires one C input")
+            if not any(boolean(flag) for flag in forwarded if flag.partition("=")[0] in
+                       ("--k-induction", "--k-induction-parallel")):
+                print("vereda.py: warning: --invariant-witness ignored without --k-induction",
+                      file=sys.stderr)
+            else:
+                try:
+                    markers = list(compile_markers(args, flags, inputs[0], tmp, run))
+                except ValueError as error:
+                    fail(f"vereda.py: cannot read loop locations: {error}")
+                if not markers:
+                    print("vereda.py: no witness markers compiled", file=sys.stderr)
+                forwarded.extend(markers)
         if args.keep_ir:
             shutil.copy(ir, inputs[0] + ".ll")
         return run([binary, "--no-banner"] + forwarded + [ir])

@@ -1,6 +1,7 @@
 // RUN: -m32 --property termination --unwind 1
 // RUN: -m64 --property termination --unwind 1
-// EXPECT: ^UNKNOWN$
+// EXPECT: repeated loop-header state
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: ^TRUE$
 void drain(unsigned *p, unsigned *q) {
   while (*p > 0) {

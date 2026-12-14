@@ -6,6 +6,7 @@
 #include "encode/encoder.h"
 #include "ir/load.h"
 #include "solver/solver.h"
+#include "solver/model.h"
 #include "walker/walker.h"
 #include "walker/ranking.h"
 #include <cassert>
@@ -1003,7 +1004,10 @@ entry:
 // Arguments cannot name a current-frame local, even if it escapes. Other
 // symbolic roots require a private local; a known global stays disjoint.
 void pointerPhiSymbolicLifetime() {
-  for (bool captured : {false, true})
+  // Volatile address operands stay private. A volatile store of the
+  // address as data must still block the non-argument symbolic roots.
+  for (const char *escape : {"", "  store ptr %tmp, ptr @seed\n",
+                             "  store volatile ptr %tmp, ptr @seed\n"})
     for (const char *root : {"%root", "@g", "%loaded", "%integer", "%selected"}) {
       Run r(std::string(R"(
 @g = global [4 x i8] zeroinitializer
@@ -1017,7 +1021,7 @@ define i32 @read(ptr captures(none) %p) memory(argmem: read) {
 define i64 @walk(ptr %root) noinline {
 entry:
   %tmp = alloca i32
-)") + (captured ? "  store ptr %tmp, ptr @seed\n" : "") + R"(
+)") + escape + R"(
   %loaded = load volatile ptr, ptr @seed
   %bits = call i32 @__VERIFIER_nondet_int()
   %wide = zext i32 %bits to i64
@@ -1032,6 +1036,7 @@ loop:
   br i1 %go, label %body, label %exit
 body:
   call void @llvm.lifetime.start.p0(ptr %tmp)
+  %observed = load volatile i32, ptr %tmp
   %v = call i32 @read(ptr %tmp)
   call void @llvm.lifetime.end.p0(ptr %tmp)
   %next = getelementptr i8, ptr %p, i64 1
@@ -1047,11 +1052,50 @@ entry:
   ret i32 %low
 }
 )", "loop", 0, false, "walk");
-      if (captured && llvm::StringRef(root) != "%root" && llvm::StringRef(root) != "@g")
+      if (*escape && llvm::StringRef(root) != "%root" && llvm::StringRef(root) != "@g")
         assert(r.error.find("lifetime effects") != std::string::npos && r.out.empty());
       else
         assert(r.error.empty() && r.out.size() == 1);
     }
+}
+
+void nullableLinks() {
+  const std::string head = R"(
+@a = global ptr @b
+@b = global ptr null
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %p = phi ptr [@a, %entry], [%next, %body]
+  %done = icmp eq ptr %p, null
+  br i1 %done, label %exit, label %body
+body:
+  %next = load ptr, ptr %p
+)";
+  const std::string tail = R"(
+  br label %loop
+exit:
+  ret i32 0
+}
+)";
+  Run r(head + tail, "loop");
+  assert(r.error.empty() && r.out.size() == 1);
+  auto &tr = r.out.front();
+  Term pre = tr.pre[r.phi("p")], post = tr.post[r.phi("p")];
+  Term a = r.mem->global(r.m->getNamedGlobal("a"));
+  Term b = r.mem->global(r.m->getNamedGlobal("b"));
+  Term done = r.t->eq(pre, r.mem->null());
+  assert(r.sat(done) && r.valid(r.t->eq(tr.next, r.t->lnot(done))));
+  Term first = r.t->land(r.t->eq(pre, a), r.t->eq(post, b));
+  Term last = r.t->land(r.t->eq(pre, b), r.t->eq(post, r.mem->null()));
+  assert(r.sat(first) && r.sat(last));
+  assert(r.valid(r.t->lor(done, r.t->lor(first, last))));
+
+  // A later iteration could read a pointer to an allocation absent at entry.
+  Run mutated(head + "  %fresh = alloca ptr\n"
+                     "  store ptr %fresh, ptr @b\n" + tail, "loop");
+  assert(!mutated.error.empty() && mutated.out.empty());
 }
 
 void pointerPhiUnion() {
@@ -1222,10 +1266,21 @@ done: ret void
     memory::Memory mem(t, m->getDataLayout());
     encode::Encoder enc(t, mem);
     walker::Options opts;
-    bool ranked = walker::ranking(*target, opts, enc, mem,
-                                  [&](Term bad, llvm::ArrayRef<Term>, std::vector<llvm::APInt> &) {
-      return s.checkSatAssuming({t.solverTerm(bad)}) == camada::CheckResult::UNSAT;
-    });
+    auto query = [&](encode::Terms &terms) {
+      return [&](Term bad, llvm::ArrayRef<Term> watch, std::vector<llvm::APInt> &values) {
+        auto answer = s.checkSatAssuming({terms.solverTerm(bad)});
+        if (answer == camada::CheckResult::SAT) {
+          solver::Model model(s, terms);
+          for (Term term : watch) {
+            const auto *value = model.value(term);
+            assert(value);
+            values.push_back(*value);
+          }
+        }
+        return answer == camada::CheckResult::UNSAT;
+      };
+    };
+    bool ranked = walker::ranking(*target, opts, enc, mem, query(t));
     assert(ranked == (llvm::StringRef(expression).starts_with("add")));
     llvm::TargetLibraryInfoImpl tli(m->getTargetTriple());
     analysis::Loops loops(f, dt, li, tli, {}, false);
@@ -1236,10 +1291,7 @@ done: ret void
         encode::Terms terms(s);
         memory::Memory memory(terms, m->getDataLayout());
         encode::Encoder encoder(terms, memory);
-        bool reused = walker::ranking(*target, opts, encoder, memory,
-            [&](Term bad, llvm::ArrayRef<Term>, std::vector<llvm::APInt> &) {
-              return s.checkSatAssuming({terms.solverTerm(bad)}) == camada::CheckResult::UNSAT;
-            }, &shared);
+        bool reused = walker::ranking(*target, opts, encoder, memory, query(terms), &shared);
         assert(reused == ranked);
         assert(!encoder.outsideInputs);
       }
@@ -1315,6 +1367,7 @@ int main() {
   pointerPhiRefusals();
   pointerPhiFixedArgument();
   pointerPhiSymbolicLifetime();
+  nullableLinks();
   pointerPhiUnion();
   loadedSlot();
   mappedConstantActuals();

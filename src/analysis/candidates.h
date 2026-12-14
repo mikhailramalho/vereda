@@ -7,6 +7,7 @@
 // producer that is imprecise or wrong costs precision or time, never a wrong
 // verdict (docs/survey/2026-12-07-interval-candidates.md).
 #pragma once
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/BasicBlock.h>
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -29,13 +31,22 @@ inline uint64_t nextCandidateId() {
   return next.fetch_add(1, std::memory_order_relaxed);
 }
 
+// A pure integer expression in a separate module. Only the leaves refer
+// to the verified program. Evaluate the instructions in dependency order.
+struct WitnessExpression {
+  std::string origin;
+  llvm::Value *result;
+  std::vector<std::pair<llvm::Value *, const llvm::Value *>> inputs;
+  std::vector<llvm::Instruction *> instructions;
+};
+
 // At every visit of header, the sum of coefficient times value over terms,
 // wrapping at their one integer width, optionally reduced by an unsigned
 // remainder, lies in one of allowed when the optional comparison holds:
 // a range, a finite set, or one affine/remainder equality.
 struct Candidate {
   const llvm::BasicBlock *header;
-  // A value is a phi of header, an integer global (a scalar cell: what it
+  // A value is a phi of header, a scalar global or static alloca (what it
   // holds at the header), or an integer value the loop does not change: a
   // constant, an argument, or an instruction in a block that strictly
   // dominates header. The step ignores a candidate with any other value.
@@ -60,8 +71,22 @@ struct Candidate {
   // checked locally by each step that uses this store.
   const llvm::Value *prefixStore = nullptr;
 
+  std::shared_ptr<const WitnessExpression> witness = nullptr;
+
+  // A pointer phi or a pointer loaded from a fixed static slot belongs
+  // to this set of addresses. No membership is assumed without proof.
+  const llvm::Value *pointer = nullptr;
+  std::shared_ptr<const std::vector<const llvm::Value *>> addresses;
+
+  // For a fixed cell we can also propose only the object identity. Even
+  // if an alias changes the offset, the provenance may still be preserved.
+  bool objectsOnly = false;
+
   bool operator==(const Candidate &other) const {
-    return header == other.header && prefixStore == other.prefixStore && terms == other.terms &&
+    return header == other.header && witness == other.witness &&
+           objectsOnly == other.objectsOnly &&
+           pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
+           prefixStore == other.prefixStore && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
            modulus == other.modulus && ifSignedLE == other.ifSignedLE;
   }
@@ -78,6 +103,20 @@ struct Candidate {
     slots.incorporateFunction(*header->getParent());
     std::string out;
     llvm::raw_string_ostream os(out);
+    if (witness) {
+      os << "witness " << witness->origin << " at ";
+      header->printAsOperand(os, false, slots);
+      return out;
+    }
+    if (pointer) {
+      pointer->printAsOperand(os, false, slots);
+      os << (objectsOnly ? " in pointer object set" : " in pointer set");
+      for (auto *v : *addresses) {
+        os << " ";
+        v->printAsOperand(os, false, slots);
+      }
+      return out;
+    }
     if (prefixStore) {
       os << "written prefix at ";
       header->printAsOperand(os, false, slots);
@@ -118,6 +157,16 @@ struct Candidate {
   }
 };
 
+// Unsigned hulls of the base walk's header observations, in visit order.
+// These supply proposals only. Even a singleton needs both step obligations.
+using HeaderRanges = llvm::MapVector<const llvm::Value *, llvm::ConstantRange>;
+using WitnessRanges = llvm::MapVector<const llvm::BasicBlock *, HeaderRanges>;
+
+// The marked module must outlive the candidates.
+// Return a diagnostic if the claim cannot be imported.
+std::string witnessCandidate(llvm::Module &program, llvm::Module &marked,
+                             llvm::StringRef origin, std::vector<Candidate> &out);
+
 // Exact values observed together at a reachable header visit.
 using CandidateValues = std::map<const llvm::Value *, llvm::APInt>;
 // A concrete counterexample to a candidate, not an invariant assumption.
@@ -129,6 +178,9 @@ bool refutedByValues(const Candidate &candidate, const CandidateValues &values);
 struct CandidateCallOptions {
   bool unreachCall = false;
   bool multiProperty = false;
+  // Propose global ranges assuming opaque effects are irrelevant. Never
+  // used by the walker, which must validate each proposal after havoc.
+  bool proposePreserved = false;
 };
 
 // Propose candidates in the entry function and its reachable direct callees.

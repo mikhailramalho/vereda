@@ -8,6 +8,50 @@
 
 namespace vereda::analysis {
 
+// Safety induction needs an upper bound, not the precise destinations used
+// for ranking. Roots refer only to values available in the header frame.
+// An unknown destination includes private addresses passed through callers.
+struct HeaderWrites {
+  llvm::SmallSetVector<const llvm::Value *, 4> roots;
+  llvm::SmallSetVector<const llvm::CallBase *, 2> sites;
+  // Speculative invariant pointer loads. All their sources must be
+  // disjoint from the final destination union, including their own targets.
+  struct Slot {
+    const llvm::Value *base;
+    uint64_t offset;
+    const llvm::LoadInst *load;
+  };
+  llvm::SmallVector<Slot, 4> slots;
+  // Whole-slot stores of a global address, null or a fresh allocation.
+  // Their sources bound the targets of later indirect writes.
+  struct Assignment {
+    const llvm::GlobalVariable *base;
+    uint64_t offset;
+    const llvm::Value *value;
+  };
+  llvm::SmallVector<Assignment, 4> assignments;
+  struct Range {
+    const llvm::Value *base;
+    uint64_t offset, bytes;
+  };
+  llvm::SmallVector<Range, 4> ranges;
+  bool unknown = false;
+  bool releases = false;
+  bool external = false;
+  // An unaccounted model effect can write outside the call closure.
+  bool implicitWrites = false;
+  // A closure can bound the alphabet of opaque-call *provenance* only
+  // when all other writes can remove edges but cannot introduce any.
+  llvm::SmallSetVector<const llvm::Value *, 4> arguments;
+  bool addsEdges = false;
+};
+
+HeaderWrites headerWrites(const llvm::Loop &loop);
+
+// Explicit accesses of the step, including those in direct callees. For
+// an exact replay the caller first excludes implicit and unknown effects.
+llvm::SmallVector<const llvm::Instruction *, 8> headerAccesses(const llvm::Loop &loop);
+
 struct LoopWrites {
   // Globals and allocas of the loop's function made before the loop. Locals
   // made in the loop or in a callee do not belong to its pre-state.
@@ -16,7 +60,7 @@ struct LoopWrites {
   // walker must prove they remain current and invariant and place every
   // possible destination before changing the pre-state.
   llvm::SmallSetVector<const llvm::Value *, 4> pointerRoots;
-  // Fixed header-frame slots supplying foreign pointer loads. Each slot is
+  // Fixed header-frame slots supplying pointer loads. Each slot is
   // read speculatively; all target alternatives and slot stability must be
   // validated before havoc, just as for loads directly from globals.
   struct PointerSlot {
@@ -53,6 +97,13 @@ struct LoopWrites {
 // Recognize a full-width integer round trip bounded within one static local.
 // This proves its destination, not that the address stays private.
 const llvm::AllocaInst *frameLocalAddress(const llvm::Value *v);
+
+// Recognize the address operand of a non-atomic volatile load or store.
+bool volatileAddressUse(const llvm::Use *u);
+
+// Test all capture components, including returns, under the walker's
+// semantics for volatile stack accesses.
+bool localAddressCaptured(const llvm::AllocaInst *a);
 
 // Capture proof allowing bounded integer round trips and stores into frame
 // locals whose bytes and addresses cannot be observed.

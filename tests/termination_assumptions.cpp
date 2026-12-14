@@ -31,6 +31,41 @@ static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
 }
 
 int main() {
+  // No assume is needed to use a helper result. Two uses of the same
+  // choice cancel, but two calls can differ by one and cancel the descent.
+  // Neither proof attempt may change the module the walker sees.
+  for (bool same : {true, false}) {
+    std::string ir = R"(
+      declare i32 @__VERIFIER_nondet_uint()
+      define i32 @dec(i32 %a) {
+        %b = sub i32 %a, 1
+        ret i32 %b
+      }
+      define i32 @step(i32 %a) {
+        %b = call i32 @dec(i32 %a)
+        %x = call i32 @__VERIFIER_nondet_uint()
+        %y = call i32 @__VERIFIER_nondet_uint()
+        %delta = xor i32 %x, )";
+    ir += same ? "%x" : "%y";
+    ir += R"(
+        %c = add i32 %b, %delta
+        ret i32 %c
+      }
+      define void @main(i32 %n) {
+      entry:
+        br label %loop
+      loop:
+        %s = phi i32 [%n, %entry], [%next, %body]
+        %more = icmp ugt i32 %s, 0
+        br i1 %more, label %body, label %exit
+      body:
+        %next = call i32 @step(i32 %s)
+        br label %loop
+      exit:
+        ret void
+      })";
+    check(ir, same);
+  }
   // There is no argument rank to try: in particular the direction/index
   // iteration must not evaluate an argument-index remainder with divisor 0.
   check(R"(
@@ -92,6 +127,48 @@ int main() {
       call void @arbitrary()
       ret void
     })", false);
+  // Distinct GEPs naming the counter must share a register. An extra
+  // write can reset it, even via a different or partially overlapping
+  // address. The original module must survive both outcomes unchanged.
+  auto fixedCells = [](const std::string &extra, bool proven) {
+    check(R"(
+      target datalayout = "e-p:64:64"
+      define void @main(i1 %choose) {
+      entry:
+        %a = alloca [2 x i32]
+        %counter = getelementptr [2 x i32], ptr %a, i64 0, i64 1
+        store i32 100, ptr %a
+        store i32 0, ptr %counter
+        br label %loop
+      loop:
+        %n = load i32, ptr %a
+        %i = load i32, ptr %counter
+        %more = icmp ne i32 %i, %n
+        br i1 %more, label %body, label %exit
+      body:
+        %next = add i32 %i, 2
+        %out = getelementptr i8, ptr %a, i64 4
+        store i32 %next, ptr %out
+    )" + extra + R"(
+        br label %loop
+      exit:
+        ret void
+      })", proven);
+  };
+  fixedCells("", true);
+  fixedCells(R"(
+    %index = select i1 %choose, i64 0, i64 1
+    %alias = getelementptr i32, ptr %a, i64 %index
+    store i32 0, ptr %alias
+  )", false);
+  fixedCells(R"(
+    %partial = getelementptr i8, ptr %a, i64 3
+    store i32 0, ptr %partial, align 1
+  )", false);
+  fixedCells(R"(
+    %again = getelementptr i32, ptr %a, i64 1
+    store i32 0, ptr %again
+  )", false);
   // The raw memory route consumes only this exact one-bit Boolean algebra,
   // including commuted operands, without optimizing the function body.
   for (bool commuteAnd : {false, true})

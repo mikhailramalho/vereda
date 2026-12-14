@@ -2,6 +2,7 @@
 // allow pump == 1, water == 0: a spurious state can wait arbitrarily long
 // before methane becomes critical. Affine header candidates close the proof (#1580).
 // RUN: --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 7
+// EXPECT: Dropped loop invariant candidate .*water.*[+] 2[*].*pump.* on the original transition
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION FAILED
 extern int __VERIFIER_nondet_int(void);

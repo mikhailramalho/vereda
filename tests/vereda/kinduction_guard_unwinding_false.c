@@ -1,4 +1,5 @@
-// RUN: --k-induction --max-k-step 3 --no-summarize-array-loops
+// RUN: -m32 --k-induction --max-k-step 3 --no-summarize-array-loops
+// RUN: -m64 --k-induction --max-k-step 3 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION UNKNOWN
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A cut inner loop must remain an obligation in an assumed outer iteration.

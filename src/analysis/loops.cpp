@@ -1,5 +1,6 @@
 #include "analysis/loops.h"
 #include "ir/callee.h"
+#include "ir/sanitizer.h"
 #include "util/assert.h"
 
 #include <llvm/Analysis/CFG.h>
@@ -80,14 +81,23 @@ static bool isErrorCall(const Instruction *inst) {
          (call && isAssertFail(name, call->arg_size()));
 }
 
-// Whether a call in a loop body is a check, a nondet value (depth 0, the
-// body itself), or a call to a function that is itself free of effects:
-// reads says whether it may read memory.
-bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
-  const Function *f = callee(&c);
-  if (!f)
+// Inspect each callee once for effects that cannot be replayed by the
+// lambda. The frame proof itself observes every dynamic invocation.
+struct Loops::Body {
+  SmallVector<LoadInst *, 4> reads;
+  SmallVector<StoreInst *, 4> writes;
+  DenseMap<const Function *, bool> callees;
+  SmallVector<Function *, 2> nested;
+  bool nondet = false;
+};
+
+bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
+  Function *f = ir::calledFunction(c);
+  if (!f || !isa<CallInst>(c) || c.hasOperandBundles())
     return false;
   StringRef name = f->getName();
+  if (!f->isDeclaration() && (name.starts_with("__vereda_") || name.starts_with("__ubsan_")))
+    return false;
   if (name == "__vereda_check_divisor" || name == "__vereda_check_count_zero" ||
       name == "__vereda_check_float_cast_overflow" || name == "__vereda_check_memory_extent") {
     auto *ok = dyn_cast<ConstantInt>(c.getArgOperand(0));
@@ -99,7 +109,8 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
       name == "__vereda_check_same_object")
     return counted.preconditions;
   if (name == "__ubsan_handle_divrem_overflow_abort")
-    return counted.preconditions && counted.traps;
+    return counted.preconditions && counted.traps &&
+           ir::divremOperandBits(c) <= c.getModule()->getDataLayout().getPointerSizeInBits();
   if (name == "__ubsan_handle_invalid_builtin_abort") {
     auto *data = dyn_cast<GlobalVariable>(c.getArgOperand(0)->stripPointerCasts());
     auto *init = data && data->hasInitializer() ? dyn_cast<ConstantStruct>(data->getInitializer())
@@ -113,35 +124,39 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
     return name.starts_with("llvm.ubsantrap")
                ? counted.traps
                : f->getIntrinsicID() == Intrinsic::prefetch ||
-                     f->getIntrinsicID() == Intrinsic::lifetime_start ||
-                     f->getIntrinsicID() == Intrinsic::lifetime_end || f->doesNotAccessMemory();
+                     (f->doesNotAccessMemory() && !c.doesNotReturn() &&
+                      f->getIntrinsicID() != Intrinsic::returnaddress);
   if ((name == "reach_error" || name == "__vereda_error_label") && counted.reachError)
     return true;
-  // A loop in the callee may not end, which would stop the loop being
-  // summarised part way.
+  // Reject recursion. The walker must fully expand any callee loops.
   if (!f->isDeclaration()) {
-    if (depth >= 4 || f->isVarArg())
+    if (depth >= 4 || f->isVarArg() || c.getFunctionType() != f->getFunctionType() ||
+        (!f->getSubprogram() && (name == "strlen" || name == "memcmp" ||
+                                 name == "memchr" || name == "bcmp" ||
+                                 !ir::stringOperands(c).empty() ||
+                                 !ir::stringArrayOperands(c).empty())))
       return false;
     for (unsigned i = 0; i < c.arg_size(); ++i)
       if (c.isByValArgument(i) ||
           (i < f->arg_size() && f->hasParamAttribute(i, Attribute::ByVal)))
         return false;
-    llvm::PointerIntPair<const Function *, 1, bool> key(f, reads);
-    auto [it, inserted] = calleeOk.try_emplace(key, false);
+    auto [it, inserted] = body.callees.try_emplace(f, false);
     if (!inserted)
       return it->second;
     SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 1> backEdges;
     FindFunctionBackedges(*f, backEdges);
     if (!backEdges.empty())
-      return false;
-    for (const Instruction &inst : instructions(*f))
-      if (!sideEffectFree(inst, depth + 1, reads))
+      body.nested.push_back(f);
+    for (Instruction &inst : instructions(*f))
+      if (!collect(inst, depth + 1, body))
         return false;
-    calleeOk[key] = true;
+    body.callees[f] = true;
     return true;
   }
-  if (name.starts_with("__VERIFIER_nondet_"))
-    return depth == 0 && c.getType()->isIntegerTy();
+  if (name.starts_with("__VERIFIER_nondet_")) {
+    body.nondet = true;
+    return c.arg_empty() && c.getType()->isIntegerTy();
+  }
   if (name == "__VERIFIER_assert" || (name == "assert" && c.arg_size() == 1) || isErrorCall(&c))
     return counted.assertions;
   // The abort after a violation, which already ended the path.
@@ -156,14 +171,21 @@ bool Loops::callOk(const CallBase &c, unsigned depth, bool reads) {
   return false;
 }
 
-bool Loops::sideEffectFree(const Instruction &inst, unsigned depth, bool reads) {
+bool Loops::collect(Instruction &inst, unsigned depth, Body &body) {
   // Undef is a fresh value per use, which one iteration would fix for all.
   if (floating(inst) || any_of(inst.operands(), [](const Use &u) { return isa<UndefValue>(u); }))
     return false;
   if (auto *c = dyn_cast<CallBase>(&inst))
-    return callOk(*c, depth, reads);
-  if (auto *l = dyn_cast<LoadInst>(&inst))
-    return reads && l->isSimple();
+    return callOk(*c, depth, body);
+  if (auto *l = dyn_cast<LoadInst>(&inst)) {
+    body.reads.push_back(l);
+    return l->isSimple() && !l->getPointerAddressSpace() && !l->getType()->isScalableTy();
+  }
+  if (auto *s = dyn_cast<StoreInst>(&inst)) {
+    body.writes.push_back(s);
+    return s->isSimple() && !s->getPointerAddressSpace() &&
+           s->getValueOperand()->getType()->isIntegerTy();
+  }
   if (isa<UnreachableInst>(inst)) { // as the walker reads it
     auto *prev = dyn_cast_or_null<CallBase>(inst.getPrevNode());
     return counted.assertions || (prev && prev->doesNotReturn());
@@ -212,72 +234,77 @@ std::optional<Summary> Loops::match(const Loop *l) {
   Summary sum;
   sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
   sum.trips = se.getExitCount(l, header);
-  if (isa<SCEVCouldNotCompute>(sum.trips))
+  if (isa<SCEVCouldNotCompute>(sum.trips) || se.getTypeSizeInBits(sum.trips->getType()) > 128)
     return std::nullopt;
 
-  // The header runs once more than the body, at the exit: no effect there.
-  if (any_of(*header, [](Instruction &inst) { return isa<StoreInst>(inst) || isa<CallBase>(inst); }))
+  // The header runs once more than the body. The symbolic iteration
+  // excludes that final visit, so even a load could lose an access check.
+  if (any_of(*header, [](Instruction &i) { return i.mayReadOrWriteMemory() || isa<CallBase>(i); }))
     return std::nullopt;
   const DataLayout &dl = header->getDataLayout();
+  Body body;
   for (BasicBlock *bb : l->blocks())
     for (Instruction &inst : *bb)
-      if (auto *st = dyn_cast<StoreInst>(&inst)) {
-        if (sum.store)
-          return std::nullopt;
-        sum.store = st;
-      }
+      if (!collect(inst, 0, body))
+        return std::nullopt;
+  sum.nondet = body.nondet;
+  sum.nestedCallees = std::move(body.nested);
   if (!l->isInnermost() && !countsOnly(l)) {
-    // Capture one dynamic store, not repeated writes inside an inner loop.
-    if (!sum.store || any_of(l->getSubLoops(), [&](const Loop *sub) {
-          return sub->contains(sum.store->getParent());
-        }))
+    if (body.writes.empty())
       return std::nullopt;
     sum.boundedInner = true;
   }
-  const Value *object = nullptr;
-  uint64_t size = 0;
-  if (sum.store) {
-    Type *ty = sum.store->getValueOperand()->getType();
-    sum.address = dyn_cast<SCEVAddRecExpr>(se.getSCEV(sum.store->getPointerOperand()));
-    if (!sum.store->isSimple() || !ty->isIntegerTy() ||
-        isa<UndefValue>(sum.store->getValueOperand()) || !sum.address ||
-        sum.address->getLoop() != l || !sum.address->isAffine())
-      return std::nullopt;
-    auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));
-    size = dl.getTypeStoreSize(ty);
-    if (!step || !step->getAPInt().isStrictlyPositive() || step->getAPInt().getActiveBits() > 32 ||
-        step->getAPInt().ult(size))
-      return std::nullopt;
-    sum.stride = step->getAPInt().getZExtValue();
-    // Element n is at first + n * stride, with no two elements overlapping
-    // even as offsets wrap.
-    bool overflow;
-    APInt bytes = se.getUnsignedRangeMax(sum.trips).zext(128).umul_ov(APInt(128, sum.stride), overflow);
-    object = base(sum.store->getPointerOperand(), l);
-    if (overflow || bytes.getActiveBits() > dl.getPointerSizeInBits() || !object)
-      return std::nullopt;
-  }
-
-  // Each iteration reads memory as it was before the loop, but for its own
-  // element: no access reads what another iteration writes.
-  for (BasicBlock *bb : l->blocks())
-    for (Instruction &inst : *bb) {
-      if (&inst == sum.store)
-        continue;
-      auto *ld = dyn_cast<LoadInst>(&inst);
-      if (!ld || !object) {
-        if (!sideEffectFree(inst, 0, !object))
-          return std::nullopt;
-        const Function *f = callee(&inst);
-        sum.nondet |= f && f->isDeclaration() && f->getName().starts_with("__VERIFIER_nondet_");
-        continue;
-      }
-      const Value *from = base(ld->getPointerOperand(), l);
-      if (floating(inst) || !ld->isSimple() || !from ||
-          (from == object && (se.getSCEV(ld->getPointerOperand()) != sum.address ||
-                              dl.getTypeStoreSize(ld->getType()) > size)))
+  if (!body.writes.empty()) {
+    sum.element = body.writes.front()->getValueOperand()->getType();
+    uint64_t size = dl.getTypeStoreSize(sum.element);
+    for (auto *st : body.writes) {
+      if (st->getValueOperand()->getType() != sum.element)
         return std::nullopt;
+      if (!sum.address && st->getFunction() == header->getParent()) {
+        auto *ar = dyn_cast<SCEVAddRecExpr>(
+            se.getSCEV(st->getPointerOperand()));
+        if (ar && ar->getLoop() == l && ar->isAffine())
+          sum.address = ar;
+      }
     }
+    sum.stride = size;
+    if (sum.address) {
+      auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));
+      if (!step || !step->getAPInt().isStrictlyPositive() ||
+          step->getAPInt().getActiveBits() > 32 || step->getAPInt().ult(size))
+        return std::nullopt;
+      sum.stride = step->getAPInt().getZExtValue();
+    }
+    // Increasing addresses occupy disjoint byte ranges even modulo the
+    // pointer width, provided the entire span fits.
+    bool overflow;
+    APInt count = se.getUnsignedRangeMax(sum.trips).zextOrTrunc(128);
+    APInt bytes = count.umul_ov(APInt(128, sum.stride), overflow);
+    sum.checkSpan = overflow || bytes.getActiveBits() > dl.getPointerSizeInBits();
+
+    // A single affine write and reads at the same address or in separate
+    // static objects discharge the frame directly. Otherwise check the
+    // actual accesses under the iteration guard in the walker.
+    sum.proveFrame = !sum.address || body.writes.size() != 1;
+    if (!sum.proveFrame) {
+      const Value *object = base(body.writes.front()->getPointerOperand(), l);
+      sum.proveFrame = !object;
+      for (auto *ld : body.reads) {
+        if (ld->getFunction() != header->getParent()) {
+          sum.proveFrame = true;
+          break;
+        }
+        auto *p = ld->getPointerOperand();
+        if (se.getSCEV(p) == sum.address && dl.getTypeStoreSize(ld->getType()) <= size)
+          continue;
+        auto *from = base(p, l);
+        if (!object || !from || from == object) {
+          sum.proveFrame = true;
+          break;
+        }
+      }
+    }
+  }
 
   // Any other way out reports a violation and ends the path there.
   SmallVector<BasicBlock *, 4> exits;
@@ -287,9 +314,13 @@ std::optional<Summary> Loops::match(const Loop *l) {
       continue;
     if (!isa<UnreachableInst>(bb->getTerminator()))
       return std::nullopt;
+    Body failure;
     for (Instruction &inst : *bb)
-      if (!sideEffectFree(inst, 0, !object))
+      if (!collect(inst, 0, failure))
         return std::nullopt;
+    if (!failure.writes.empty() || !failure.nested.empty() ||
+        (sum.element && !failure.reads.empty()))
+      return std::nullopt;
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
     return std::nullopt;

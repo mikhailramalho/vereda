@@ -1,5 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 8
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: Proved by k-induction
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 struct node { unsigned value; struct node *next; };
