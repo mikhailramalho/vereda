@@ -3788,6 +3788,19 @@ private:
       trial.drive(frame, l, 0);
       if (trial.pathCuts || trial.truncatedInner)
         return false;
+      // The non-header exits lead to failure blocks that the probe has
+      // not walked yet. A check there can stay symbolic at a free index
+      // even when every concrete load folds (overflow_12_adpcm). Prefer
+      // unrolling within the existing work budget, preserving summaries
+      // when the user has imposed an explicit bound.
+      if (opts.maxBoundedUnroll && opts.loopBounds.empty() && !sum.nondet &&
+          any_of(frame.arrivals, [&](const auto &edge) {
+            return edge.first != sum.exit && !l->contains(edge.first) && !edge.second.empty();
+          })) {
+        uint64_t work = 0;
+        if (boundedBackedges(fi, l, opts.maxBoundedUnroll, work))
+          return false;
+      }
     }
 
     // A callee's element address need not have a recurrence in the
