@@ -480,7 +480,7 @@ HeaderRanges witnessInputs(Loop &loop, const DominatorTree &dt) {
     if (w != 8 && w != 16 && w != 32 && w != 64)
       return;
     Candidate c{header, {{v, APInt(w, 1)}}, {}};
-    if (variable(v, c, point.get(), w, dt))
+    if (variable(v, c, point.get(), w, dt, {}))
       ranges.try_emplace(v, ConstantRange::getEmpty(w));
   };
   for (PHINode &phi : header->phis())
