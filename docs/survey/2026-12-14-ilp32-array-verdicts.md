@@ -1,7 +1,7 @@
 # ILP32 array sizes and valid-deref
 
 Runs 49194987517 and 49194990460 reported TRUE on four loops tasks labelled
-false(valid-deref). I replayed them at c3e223da with LLVM 23.1.6 and the
+false(valid-deref). I replayed them at c3e223da with LLVM 23.1.6 and
 sv-benchmarks at eb5dbd4c217. The inputs are insertion_sort-{1,2}.c,
 sum_array-1.c and sum_array-2.i. With -m32, valid-memsafety.prp,
 --incremental-bmc and --k-induction all four prove at k = 1. Without
