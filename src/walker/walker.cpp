@@ -3882,7 +3882,7 @@ private:
     SmallVector<Term, 2> first;
     SmallVector<std::pair<Value *, Term>, 4> last;
     auto at = [&](Value *v, const Term &n) {
-      return se.isSCEVable(v->getType()) ? evaluate(frame, fi, loops.evolution(v, l), l, n)
+      return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n)
                                       : Term();
     };
     for (PHINode &phi : header->phis()) {

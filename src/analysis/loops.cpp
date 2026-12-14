@@ -19,8 +19,8 @@ Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryIn
 const Summary *Loops::summary(const Loop *l) {
   if (auto it = cache.find(l); it != cache.end())
     return it->second ? &*it->second : nullptr;
-  // Populate inner loops first in post-order so match(), countsOnly() and
-  // atScope() read cached subloop summaries instead of recursing.
+  // Populate inner loops first in post-order so match() reads cached
+  // subloop summaries instead of recursing.
   SmallVector<std::pair<const Loop *, bool>, 8> work{{l, false}};
   while (!work.empty()) {
     auto [cur, ready] = work.pop_back_val();
@@ -37,25 +37,6 @@ const Summary *Loops::summary(const Loop *l) {
   }
   auto it = cache.find(l);
   return it->second ? &*it->second : nullptr;
-}
-
-const SCEV *Loops::evolution(Value *v, const Loop *l) {
-  const SCEV *e = se.getSCEV(v);
-  if (!summary(l) || cache.find(l)->second->recurrences.empty())
-    return e;
-  return SCEVParameterRewriter::rewrite(e, se, cache.find(l)->second->recurrences);
-}
-
-// Fold completed inner loops, including recurrences recovered for their
-// accumulators, before deriving the enclosing loop's update.
-const SCEV *Loops::atScope(Value *v, const Loop *l) {
-  const SCEV *e = se.getSCEV(v);
-  for (const Loop *sub : l->getSubLoops()) {
-    auto it = cache.find(sub);
-    if (it != cache.end() && it->second && !it->second->recurrences.empty())
-      e = SCEVParameterRewriter::rewrite(e, se, it->second->recurrences);
-  }
-  return se.getSCEVAtScope(e, l);
 }
 
 // The walker encodes floats with the solver's own terms, which a summary
@@ -183,26 +164,6 @@ const Value *Loops::base(const Value *p, const Loop *l) {
   return a && !l->contains(a) ? a : nullptr;
 }
 
-// Whether l, which has loops inside, has nothing to walk: no store, no
-// load (whose checks a summary would drop, and which may set an inner
-// loop's count), no call but intrinsics and no exit but its header's, and
-// each loop inside has a summary, so a count (its other exits end a path,
-// so they would leave l too). The walker then summarises l without
-// walking the loops inside, with the values SCEV gives its header after
-// them (#504).
-bool Loops::countsOnly(const Loop *l) {
-  if (l->getExitingBlock() != l->getHeader())
-    return false;
-  for (BasicBlock *bb : l->blocks())
-    for (Instruction &inst : *bb)
-      if (isa<StoreInst, LoadInst>(inst) || (isa<CallBase>(inst) && !isa<IntrinsicInst>(inst)))
-        return false;
-  return all_of(l->getSubLoops(), [&](const Loop *sub) {
-    auto it = cache.find(sub);
-    return it != cache.end() && it->second.has_value();
-  });
-}
-
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
@@ -226,7 +187,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
           return std::nullopt;
         sum.store = st;
       }
-  if (!l->isInnermost() && !countsOnly(l)) {
+  if (!l->isInnermost()) {
     // Capture one dynamic store, not repeated writes inside an inner loop.
     if (!sum.store || any_of(l->getSubLoops(), [&](const Loop *sub) {
           return sub->contains(sum.store->getParent());
@@ -293,47 +254,6 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
     return std::nullopt;
-  if (!l->isInnermost()) {
-    // Resolve triangular dependencies in topological order. Only proven
-    // recurrences enter the substitution map; cycles remain unresolved.
-    bool progress;
-    do {
-      progress = false;
-      for (PHINode &phi : header->phis()) {
-        if (sum.recurrences.contains(&phi))
-          continue;
-        if (!phi.getType()->isIntegerTy())
-          continue;
-        auto *unknown = dyn_cast<SCEVUnknown>(se.getSCEV(&phi));
-        if (!unknown || unknown->getValue() != &phi)
-          continue;
-        const SCEV *next =
-            atScope(phi.getIncomingValueForBlock(l->getLoopLatch()), l);
-        const SCEV *step = SCEVParameterRewriter::rewrite(
-            se.getMinusSCEV(next, unknown), se, sum.recurrences);
-        // Cancellation must remove every dependency on this iteration's state.
-        // The recurrence is bitvector addition, without a no-wrap assumption.
-        if (se.isLoopInvariant(step, l))
-          sum.recurrences[&phi] = se.getAddRecExpr(
-              se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())),
-              step, l, SCEV::FlagAnyWrap);
-        else if (auto *delta = dyn_cast<SCEVAddRecExpr>(step);
-                 delta && delta->getLoop() == l && delta->isAffine() &&
-                 se.isLoopInvariant(delta->getStart(), l) &&
-                 se.isLoopInvariant(delta->getStepRecurrence(se), l)) {
-          // Integrate a + b*k in the ring of bitvectors. All coefficients
-          // must be invariant once the recurrences proved for other header
-          // phis are substituted.
-          SmallVector<SCEVUse, 3> coefficients{
-              se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader())),
-              delta->getStart(), delta->getStepRecurrence(se)};
-          sum.recurrences[&phi] =
-              se.getAddRecExpr(coefficients, l, SCEV::FlagAnyWrap);
-        }
-        progress |= sum.recurrences.contains(&phi);
-      }
-    } while (progress);
-  }
   return sum;
 }
 

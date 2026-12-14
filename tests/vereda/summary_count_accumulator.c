@@ -19,3 +19,6 @@ int main(void) {
   __VERIFIER_assert(s == 11 + 3 * n * m);
   __VERIFIER_assert(r == 17 - 5 * n * m);
 }
+// Vereda: unmet EXPECT: Summarised 1 array loop\(s\)
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

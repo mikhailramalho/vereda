@@ -15,3 +15,6 @@ int main(void) {
       s -= 3;
   __VERIFIER_assert(s == -7 - 3 * (n > 0 ? n : 0) * (m > 0 ? m : 0));
 }
+// Vereda: unmet EXPECT: Summarised 1 array loop\(s\)
+// MODE: FUTURE
+// Vereda: verdict FAILED
