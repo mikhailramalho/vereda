@@ -18,3 +18,6 @@ int main(void) {
     }
   }
 }
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

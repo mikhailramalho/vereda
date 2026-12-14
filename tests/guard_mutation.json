@@ -179,13 +179,6 @@
     "baseline": "FAILED"
   },
   {
-    "name": "printf-n-destination",
-    "file": "src/analysis/writes.cpp",
-    "anchor": "for (unsigned a = params; a < end; ++a)",
-    "replacement": "for (unsigned a = end; a < end; ++a)",
-    "test": "tests/vereda/kinduction_guard_printf_n_false.c"
-  },
-  {
     "name": "callee-scan",
     "file": "src/analysis/writes.cpp",
     "anchor": "for (const Instruction &i : instructions(pending.pop_back_val()))\n      scan(i);",

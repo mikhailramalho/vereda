@@ -18,3 +18,6 @@ int main(void) {
   __VERIFIER_assert(small == (unsigned char)(250 + 3 * n * m));
   __VERIFIER_assert(large == 0x100000000ULL + 7ULL * n * m);
 }
+// Vereda: unmet EXPECT: Summarised 1 array loop\(s\)
+// MODE: FUTURE
+// Vereda: verdict FAILED

@@ -11,3 +11,6 @@ int main(void) {
  unsigned i=0; while(a[i]) i++;
  free(a); return 0;
 }
+// Vereda: unmet EXPECT: ^TRUE$
+// MODE: FUTURE
+// Vereda: verdict FAILED

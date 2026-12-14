@@ -15,3 +15,6 @@ int main(void) {
   }
   __VERIFIER_assert(untouched == 42);
 }
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

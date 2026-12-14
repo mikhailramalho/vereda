@@ -1,13 +1,10 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
-#include "analysis/explicit_state.h"
-#include "driver/bounds.h"
 #include "driver/parallel.h"
 #include "analysis/candidates.h"
 #include "analysis/octagons.h"
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
-#include "analysis/memory_safety.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -155,9 +152,6 @@ static cl::opt<bool> vlaSizeCheck(
 static cl::opt<bool> unlimitedScanfCheck(
     "unlimited-scanf-check",
     cl::desc("Check that a scanf string of no width fits its object (default on; =false disables)"),
-    cl::init(true));
-static cl::opt<bool> explicitStateSearch("explicit-state-search",
-    cl::desc("Prove concrete finite-input reactive loops by exhaustive state search"),
     cl::init(true));
 static vereda::driver::Parallel workers;
 static cl::opt<bool> kInductionParallel("k-induction-parallel",
@@ -1901,7 +1895,7 @@ static int run(int argc, char **argv) {
       ranked |= proven;
       return proven;
     };
-    auto [unbounded, unseen, recursiveDescent] =
+    auto [unbounded, unseen] =
         vereda::analysis::termination(*fn, proveLoop);
     if (!unseen.empty())
       return finish(unknown(unseen));
@@ -1909,8 +1903,6 @@ static int run(int argc, char **argv) {
       results();
       if (ranked)
         outs() << "\nA linear ranking bounds every continuing iteration of each remaining loop\n\n";
-      else if (recursiveDescent)
-        outs() << "\nArgument descent bounds recursion and every remaining loop is finite\n\n";
       else
         outs() << "\nSCEV bounds every loop and no function recurses\n\n";
       successful();
@@ -1979,20 +1971,6 @@ static int run(int argc, char **argv) {
   // Explicit global or per-loop bounds select plain BMC by default.
   if (!incrementalBMC.getNumOccurrences())
     incrementalBMC = !noIncrementalBMC && !unwind.getNumOccurrences() && loopBounds.empty();
-  // Diagnostic dumps use the walk's existing output path. A TRUE result
-  // writes no violation witness, so requesting one does not disable proof.
-  // Validate bound options before invoking this property-specific shortcut.
-  auto memoryProof = [&] {
-    if ((property != Property::ValidMemSafety && property != Property::ValidMemCleanup) ||
-        dumpIRToo || dumpSMTOnly || dumpSMTToo || !dumpDir.empty() ||
-        ubUninitCheck || !vereda::solver::available(solverKind) ||
-        !vereda::analysis::provesMemorySafety(*fn))
-      return false;
-    results();
-    outs() << "\nMemory safety follows from fixed stack or local global objects\n\n";
-    successful();
-    return true;
-  };
   // A violation witness comes only from the base case, whose model is a real
   // path from entry; the inductive step starts from a havocked state and
   // never answers FALSE, so its model is never written as a witness.
@@ -2008,8 +1986,6 @@ static int run(int argc, char **argv) {
                << " needs incremental BMC, which --no-incremental-bmc and --unwind turn off\n";
         return ErrorExit;
       }
-    if (memoryProof())
-      return finish(0);
     return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);
   }
   if (!kStep) {
@@ -2019,25 +1995,6 @@ static int run(int argc, char **argv) {
   if (unwind || !loopBounds.empty()) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
-  }
-  if (memoryProof())
-    return finish(0);
-  unsigned initialBound = 1;
-  if (explicitStateSearch && (property == Property::All || property == Property::UnreachCall) &&
-      !dumpIRToo && !dumpSMTOnly && !dumpSMTToo && dumpDir.empty() &&
-      vereda::solver::available(solverKind)) {
-    std::optional<unsigned> failureBound;
-    if (auto states = vereda::analysis::explicitStates(
-            *fn, property == Property::UnreachCall ? &failureBound : nullptr)) {
-      results();
-      outs() << "\nExplicit-state search exhausted " << *states << " reachable states\n\n";
-      successful();
-      return finish(0);
-    }
-    if (failureBound)
-      if (auto bound = vereda::driver::failureStartBound(*failureBound, kStep, maxKStep,
-                                                        unlimitedKSteps))
-        initialBound = *bound;
   }
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
@@ -2135,7 +2092,7 @@ static int run(int argc, char **argv) {
   std::vector<std::optional<StepInputs>> samples(stepHeaders.size());
   bool additionalHypotheses = false;
   std::map<const BasicBlock *, bool> witnessReached;
-  for (unsigned k = initialBound; unlimitedKSteps || k <= maxKStep; k += kStep) {
+  for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if (!workers.step() && (unlimitedKSteps || k + kStep <= maxKStep) &&
         k < std::min(unwindsAt, 2 * walked))
       continue;

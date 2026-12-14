@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --simple-path --explicit-state-search=false --max-k-step 5
-// RUN: -m64 --k-induction --simple-path --explicit-state-search=false --max-k-step 5
+// RUN: -m32 --k-induction --simple-path --max-k-step 5
+// RUN: -m64 --k-induction --simple-path --max-k-step 5
 // EXPECT: ^VERIFICATION FAILED$
 // A pointer load in the induction step cannot rely on the points-to set
 // of the concrete prefix alone.

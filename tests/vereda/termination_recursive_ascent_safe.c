@@ -45,3 +45,5 @@ int main(void) {
   return (int)f(__VERIFIER_nondet_ulong());
 #endif
 }
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE

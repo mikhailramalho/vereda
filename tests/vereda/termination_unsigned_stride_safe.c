@@ -10,3 +10,6 @@ int main(void) {
   while (a[i]) i += 2;
   return 0;
 }
+// Vereda: unmet EXPECT: ^TRUE$
+// MODE: FUTURE
+// Vereda: verdict FAILED

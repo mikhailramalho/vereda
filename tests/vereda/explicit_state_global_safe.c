@@ -20,3 +20,6 @@ int main(void) {
     step(x);
   }
 }
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL\b
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

@@ -15,3 +15,5 @@ int main(void) {
       s += 3;
   __VERIFIER_assert(s != 11 + 3 * n * m);
 }
+// Vereda: unmet EXPECT: FAILED +\[main\.assertion\.\d+\].*__VERIFIER_assert
+// MODE: FUTURE

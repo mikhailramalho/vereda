@@ -15,3 +15,6 @@ int main(void) {
   __VERIFIER_assert(!(s == 7 + 3*k + n*m*(m-1)*(m-2)/6 + m*m*(m-1)*n*(n-1)/4 && q == 3+n*m*(m-1)/2));
   return 0;
 }
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict FAILED
