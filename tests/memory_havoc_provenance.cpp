@@ -11,6 +11,244 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Equal offsets in two objects are independent even if header havoc
+  // shares an array. Check both full-pointer and projected partitions.
+  for (unsigned bits : {32u, 64u})
+    for (unsigned width : {0u, 8u, 32u}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::LLVMContext ctx;
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl, true);
+      auto st = mem.initial();
+      auto *word = llvm::Type::getInt32Ty(ctx);
+      Term a = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true);
+      Term b = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true);
+      if (width) {
+        mem.own(st, a, width);
+        mem.own(st, b, width);
+      }
+      mem.store(st, a, t.bv(99, 32), word);
+      mem.store(st, b, t.bv(99, 32), word);
+      mem.havocHeader(st, {a, b}, false, 0, false);
+      Term x = mem.load(st, a, word), y = mem.load(st, b, word);
+      Term choose = t.symbol("choose.object", (*solver)->mkBoolSort());
+      auto check = [&](Term condition, camada::CheckResult result) {
+        assert((*solver)->checkSatAssuming({t.solverTerm(condition)}) == result);
+      };
+      check(t.land(t.eq(x, t.bv(11, 32)), t.eq(y, t.bv(22, 32))), camada::CheckResult::SAT);
+      Term value = t.bv(33, 32);
+      mem.store(st, t.ite(choose, a, b), value, word);
+      check(t.lnot(t.eq(mem.load(st, a, word), t.ite(choose, value, x))),
+            camada::CheckResult::UNSAT);
+      check(t.lnot(t.eq(mem.load(st, b, word), t.ite(choose, y, value))),
+            camada::CheckResult::UNSAT);
+      mem.havocHeader(st, {a, b}, false, 0, false);
+      check(t.land(t.eq(mem.load(st, a, word), t.bv(44, 32)),
+                   t.eq(mem.load(st, b, word), t.bv(55, 32))), camada::CheckResult::SAT);
+    }
+
+  // Whole-slot stores choose independently. Every target of a later
+  // indirect store can change, including an address absent at entry.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *word = llvm::Type::getInt32Ty(ctx);
+    auto block = [&] {
+      return mem.allocate(t.bv(32, bits), 8, t.boolean(true), true, Memory::Kind::Static);
+    };
+    auto possible = [&](Term condition) {
+      return (*solver)->checkSatAssuming({t.solverTerm(condition)});
+    };
+    Term p = block(), q = mem.advance(p, t.bv(bits / 8, bits));
+    Term a = block(), b = block(), other = block();
+    mem.store(st, p, a, ptr);
+    mem.store(st, q, a, ptr);
+    mem.store(st, a, t.bv(0, 32), word);
+    mem.store(st, b, t.bv(0, 32), word);
+    mem.store(st, other, t.bv(0, 32), word);
+    auto entry = st;
+    mem.havocHeader(st, {a}, false, 0, false, {p}, {}, {{p, b}, {q, b}});
+    Term x = mem.load(st, p, ptr), y = mem.load(st, q, ptr);
+    for (Term u : {a, b})
+      for (Term v : {a, b})
+        assert(possible(t.land(t.eq(x, u), t.eq(y, v))) == camada::CheckResult::SAT);
+    auto changes = [&](auto &state, Term object) {
+      return possible(t.eq(mem.load(state, object, word), t.bv(9, 32)));
+    };
+    assert(changes(st, a) == camada::CheckResult::SAT);
+    assert(changes(st, b) == camada::CheckResult::SAT);
+    assert(changes(st, other) == camada::CheckResult::UNSAT);
+    // A one-byte overlap, an indirect write to a slot or a new target
+    // aliasing a slot must all invalidate the precise union.
+    auto fallback = [&](Term root, Term slot, Term value) {
+      auto state = entry;
+      mem.havocHeader(state, {root}, false, 0, false, {p}, {}, {{slot, value}});
+      assert(changes(state, other) == camada::CheckResult::SAT);
+    };
+    fallback(a, mem.advance(p, t.bv(bits / 8 - 1, bits)), b);
+    fallback(p, p, b);
+    fallback(a, p, p);
+    // Integer bytes that happen to decode to a today cannot certify
+    // that the indirect target stays put after later allocations.
+    auto mark = mem.markObjects();
+    auto raw = entry;
+    mem.store(raw, p, mem.address(a), llvm::Type::getIntNTy(ctx, bits));
+    assert(!mem.stablePointerSource(raw, p, mem.load(raw, p, ptr)));
+    mem.havocHeader(raw, {}, true, 1, true, {p}, {}, {{p, b}});
+    assert(changes(raw, other) == camada::CheckResult::SAT);
+    mem.rollbackObjects(mark);
+    // A fresh allocation source can still name either old generation,
+    // the original target, or null. Neither tag identifies one instance.
+    auto allocated = entry;
+    mem.havocHeader(allocated, {a}, false, 2, false, {p}, {}, {{p, {}}, {q, {}}});
+    Term left = mem.load(allocated, p, ptr), right = mem.load(allocated, q, ptr);
+    assert(possible(t.land(t.eq(left, a), t.eq(right, mem.null()))) == camada::CheckResult::SAT);
+    assert(possible(t.land(mem.historical(left), t.land(mem.historical(right),
+                    t.lnot(t.eq(mem.object(left), mem.object(right)))))) == camada::CheckResult::SAT);
+  }
+
+  // The counter can change independently of the adjacent pointer. A
+  // partially overlapping write must instead widen the destination set.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *word = llvm::Type::getInt32Ty(ctx);
+    auto heap = [&] {
+      return mem.allocate(t.bv(24, bits), 8, t.boolean(true), true, Memory::Kind::Heap, &st);
+    };
+    Term root = heap(), a = heap(), b = heap();
+    Term c = t.symbol("nonnull", (*solver)->mkBoolSort());
+    Term nullable = t.ite(c, root, mem.null());
+    assert(!mem.heapRange(nullable, 4, 4));
+    mem.setContext(c);
+    Term field = mem.heapRange(nullable, 4, 4);
+    assert(field && !mem.heapRange(root, 21, 4));
+    Term slot = mem.heapRange(root, 8, bits / 8);
+    mem.store(st, slot, a, ptr);
+    mem.store(st, field, t.bv(0, 32), word);
+    mem.store(st, b, t.bv(42, 32), word);
+    auto overlap = st;
+    auto possible = [&](Term condition) {
+      return (*solver)->checkSatAssuming({t.solverTerm(condition)});
+    };
+    mem.havocHeader(st, {a}, false, 0, false, {slot}, {{field, 4}});
+    assert(possible(t.eq(mem.load(st, field, word), t.bv(7, 32))) == camada::CheckResult::SAT);
+    assert(possible(t.lnot(mem.equal(mem.load(st, slot, ptr), a))) == camada::CheckResult::UNSAT);
+    Term cross = mem.heapRange(root, 7, 2);
+    mem.havocHeader(overlap, {a}, false, 0, false, {slot}, {{cross, 2}});
+    assert(possible(t.eq(mem.load(overlap, b, word), t.bv(7, 32))) == camada::CheckResult::SAT);
+  }
+
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl, true);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *word = llvm::Type::getInt32Ty(ctx);
+    auto alloc = [&] {
+      return mem.allocate(t.bv(32, bits), 8, t.boolean(true), false);
+    };
+    Term root = alloc(), a = alloc(), b = alloc();
+    Term second = mem.advance(root, t.bv(16, bits));
+    Term scalar = mem.advance(root, t.bv(8, bits));
+    mem.ownFields(st, root, 16, {{0, bits / 8, true}, {8, 4, false}});
+    mem.store(st, scalar, t.bv(0, 32), word);
+    mem.store(st, root, a, ptr);
+    mem.store(st, second, a, ptr);
+    mem.store(st, a, t.bv(42, 32), word);
+    mem.markInitialised(st, root);
+    auto mark = mem.markObjects();
+    auto before = st;
+    mem.havocHeader(st, {root}, false, 0, false);
+    auto possible = [&](Term condition) {
+      assert((*solver)->checkSatAssuming({t.solverTerm(condition)}) == camada::CheckResult::SAT);
+    };
+    assert(t.isTrue(t.eq(mem.load(st, a, word), t.bv(42, 32))));
+    // The owner controls all field partitions. Two slots may contain
+    // different private IDs and an initially defined byte can be reset.
+    Term x = mem.load(st, root, ptr), y = mem.load(st, second, ptr);
+    possible(t.land(t.eq(x, a), t.eq(y, b)));
+    possible(t.land(t.eq(x, b), t.eq(y, mem.null())));
+    possible(t.eq(mem.load(st, scalar, word), t.bv(99, 32)));
+    possible(t.lnot(mem.isInitialised(st, root, 1)));
+    possible(mem.isInitialised(st, root, 1));
+    // Initialization uses original object offsets even when data goes
+    // through a width-specific field partition. A copy can reset it.
+    possible(t.land(mem.isInitialised(st, root, 1),
+                    t.lnot(mem.isInitialised(st, scalar, 4))));
+    mem.markUninitialised(st, b);
+    mem.copy(st, scalar, b, 4);
+    assert(t.isFalse(mem.isInitialised(st, scalar, 4)));
+    mem.havocHeader(st, {root}, false, 0, false);
+    possible(t.lnot(mem.isInitialised(st, scalar, 4)));
+    // A store to its own source slot invalidates the complete speculative
+    // union. Even unexposed bytes outside the observed target can change.
+    st = before;
+    mem.havocHeader(st, {root}, false, 0, false, {root});
+    possible(t.eq(mem.load(st, a, word), t.bv(43, 32)));
+    // Keep every historical site, including a lost allocation independent
+    // of any observed release. Earlier integer bits may also name a site.
+    mem.havocHeader(st, {}, false, 2, true);
+    Term p = mem.headerPointer(), q = mem.headerPointer();
+    possible(t.land(mem.historical(p), t.land(mem.historical(q),
+                    t.lnot(t.eq(mem.object(p), mem.object(q))))));
+    possible(mem.historical(mem.fromAddress(t.bv(16, bits))));
+    possible(t.land(mem.historicalLeak(), t.lnot(mem.historical(p))));
+    mem.rollbackObjects(mark);
+    assert(!mem.hasHistory() && t.isFalse(mem.historicalLeak()));
+
+    // A conditional call may never have retained its argument. Neither
+    // alphabet can turn a possible leak into a definite incoming edge,
+    // including through a copy or a conditional slot alias.
+    auto heap = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true, Memory::Kind::Heap);
+    auto arg = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true, Memory::Kind::Static);
+    Term alias = t.symbol("choose.slot", (*solver)->mkBoolSort());
+    auto entry = mem.initial();
+    // Even a known pointer store cannot preserve initialized bytes when
+    // a copy can also reset them. Require the conservative fallback.
+    auto tracked = entry;
+    mem.store(tracked, a, t.bv(42, 32), word);
+    mem.havocHeader(tracked, {}, false, 0, false, {}, {}, {{arg, heap}});
+    possible(t.lnot(mem.isInitialised(tracked, a, 4)));
+    mem.store(entry, arg, t.ite(alias, heap, mem.null()), ptr);
+    auto closure = mem.loopCallObjects(entry, {arg, mem.outside()});
+    for (unsigned mode : {0u, 1u, 2u}) {
+      auto header = entry;
+      // The independent external-call representation is used directly
+      // by ranking and refuses anonymous, possibly split destinations.
+      if (mode != 2)
+        mem.havocHeader(header, {}, true, 0, false);
+      if (mode == 1)
+        mem.havocLoopCall(header, closure);
+      if (mode == 2)
+        mem.havocCall(header, {arg, mem.outside()}, {}, true, true);
+      auto targets = mem.loopCallObjects(header, {arg});
+      assert(llvm::is_contained(targets, heap));
+      possible(mem.untracked(header, {}, {}));
+      auto copied = header;
+      mem.copy(copied, arg, mem.outside(), bits / 8);
+      possible(mem.untracked(mem.ite(alias, copied, header), {}, {}));
+    }
+  }
+
   // Header havoc must forget the arrival guard on an edge and retain all
   // target IDs for subsequent body calls, without reaching unrelated memory.
   {

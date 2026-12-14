@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace llvm { class DominatorTree; class LoopInfo; }
+namespace llvm { class CallBase; class DominatorTree; class LoopInfo; }
 namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
@@ -38,6 +38,13 @@ enum class Property {
   // No failure: a path ends only by ending the run, and the unwinding and
   // recursion checks say whether the bound left some run unfinished.
   Termination,
+};
+
+// Source properties encountered across the base and step walks. Keep
+// their normal claim identities, without retaining solver terms.
+struct ProofProperties {
+  std::set<std::pair<const void *, const void *>> seen;
+  checks::Checks list;
 };
 
 // The base walk's or inductive step's loop-header candidates (analysis/candidates.h). The
@@ -76,9 +83,26 @@ struct Candidates {
   std::map<const llvm::BasicBlock *, std::vector<BaseVisit>> firstBaseVisits;
   // Disabled once the one-shot producer has consumed the observations.
   bool observeBaseHeaders = true;
+  ProofProperties *properties = nullptr;
 };
 
-// Encode an extra candidate's violation on a recorded reachable base visit.
+// Guarded operands of a depth-one step. The arbitrary header and any
+// preceding loops supply hypotheses. The back edge supplies the goals.
+struct CandidateTransition {
+  using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
+  Visits hypotheses, goals;
+  // Extending a step cannot recover a missing transition in its first
+  // hypothesis. A new candidate list invalidates this record with the step.
+  bool missingHistory = false;
+  // While the one-shot producer is pending, also remember depth-one
+  // hypothesis operands with no existing claims, including inner headers.
+  struct Sample : Candidates::BaseVisit {
+    memory::CellMap known;
+  };
+  std::optional<std::map<const llvm::BasicBlock *, std::vector<Sample>>> samples;
+};
+
+// Encode an extra candidate's violation on a recorded header visit.
 // Missing operands or unsupported guards leave it for the ordinary step.
 std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &candidate,
                                                const Candidates::BaseVisit &visit,
@@ -131,17 +155,27 @@ struct Options {
   bool unlimitedScanfCheck = true;
   // Prove the step from an arbitrary header: assume k iterations, check one.
   unsigned induction = 0;
+  // Remove repeated states from the arbitrary-header step when the
+  // recurrent-state audit can account for every mutable live-in.
+  bool simplePath = false;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
+  // For a repeated header, select one invocation by its calls, innermost first.
+  std::vector<const llvm::CallBase *> inductionPath;
   // Inner loops whose reachable checked cut requested a transition instead.
   std::vector<const llvm::BasicBlock *> abstractInner;
   // Transitions whose inconclusive obligations requested checked hypotheses.
   std::vector<const llvm::BasicBlock *> candidateInner;
+  // Use a checked prefix and k back-edge hypotheses at abstract inner headers.
+  bool inductInner = false;
+  // Set when a refutation-only walk omitted any induction obligations.
+  bool *partialInner = nullptr;
   // Check indices and headers of inner unwinding obligations in this walk.
   std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
   // Header candidates: checked without assumptions at every base visit,
   // or checked/assumed by the inductive step. None outside k-induction.
   Candidates *candidates = nullptr;
+  CandidateTransition *candidateTransition = nullptr;
   // Repeated states in an arithmetic-ineligible original graph are only
   // requests for a checked proof, never NonTermination claims.
   std::vector<encode::Term> *checkedLassoCandidates = nullptr;
@@ -158,9 +192,20 @@ struct Options {
   std::string *incomplete = nullptr;
 };
 
+// Incoming calls outside loop bodies. Enumerate paths lazily so a chain of
+// wrappers with two calls each needs no expanded graph or solver per path.
+struct InductionCalls {
+  using Path = std::vector<const llvm::CallBase *>;
+  std::map<const llvm::Function *, Path> incoming;
+  // Empty for a unique invocation.
+  Path firstRepeated(const llvm::BasicBlock &header) const;
+  bool next(Path &path) const;
+};
+
 // Headers of reachable outer loops, in a stable order. The induction walk audits shape
 // and calls before using them. An empty list selects the existing single-loop mode.
-std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry);
+std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry,
+                                                       InductionCalls *calls = nullptr);
 
 // Walks entry and everything it calls, binding values in the encoder and
 // appending checks and trace steps. Returns an error for IR it cannot
@@ -204,18 +249,21 @@ llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out,
                         TransitionAnalysis *analysis = nullptr);
 
-// A prefix-free transition for a scalar loop without inner loops. Integer
+// A prefix-free transition for the ranking prover. Integer
 // inputs defined outside it are fresh roots, including enclosing-loop phis;
 // total scalar SSA identities between those roots are retained. With
 // entryGuards, genuine dominating edges outside every loop also constrain
 // those same roots. The client must then audit the entire function as total
 // integer SSA and require a top-level loop. It must always audit the body as
-// total integer SSA with nondet/assume calls;
-// no prefix execution or effects of a truncated inner loop are used.
+// scalar code with fixed memory roots and acyclic helpers (ranking.cpp).
+// A byteBase must be invariant with unobservable identity, disjoint from
+// any other accessed object. Its contents and starting offset are arbitrary.
+// Append fixed integer reads to the pre/post vectors. Inner loops are
+// overapproximated by their arbitrary final iteration, never by truncation.
 llvm::Error scalarLoopTransition(const llvm::BasicBlock &header, const Options &opts,
     encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks,
     Trace &trace, std::vector<Transition> &out, bool entryGuards = false,
-    TransitionAnalysis *analysis = nullptr);
+    TransitionAnalysis *analysis = nullptr, const llvm::Value *byteBase = nullptr);
 
 // Keeps a prefix stopped at the first loop or recursive call the bound cuts,
 // in the entry function or a callee, at any nesting depth, and rolls back the

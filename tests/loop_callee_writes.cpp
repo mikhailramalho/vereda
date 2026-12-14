@@ -123,6 +123,43 @@ int main() {
     call void @external())", [](auto &w, auto &, auto &) {
     assert(w.externalEffects && w.mayStoreProvenance);
   }, "i32 %value");
+  const std::string identity = R"(
+    define i32 @identity(i32 %x) {
+      ret i32 %x
+    })";
+  inspect(identity + R"(
+    declare i32 @__vereda_unknown_target.1(ptr)
+  )", R"(
+    %fresh = call i32 @__vereda_unknown_target.1(ptr %p)
+    %value = call i32 @identity(i32 %fresh)
+    store i32 %value, ptr @g)", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && !w.pointerRoots.empty() && !w.mayStoreProvenance);
+  });
+  // One pointer-derived return is enough, even after a constant return.
+  inspect(R"(
+    declare void @external()
+    define i32 @choose(i1 %cond, ptr %p) {
+      br i1 %cond, label %plain, label %address
+    plain:
+      ret i32 1
+    address:
+      %bits = ptrtoint ptr %p to i32
+      ret i32 %bits
+    })", R"(
+    %value = call i32 @choose(i1 %cond, ptr %p)
+    store i32 %value, ptr @g
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  }, "i1 %cond, ptr %p");
+  // The entry call is outside the set of scanned actuals.
+  inspect(identity + "\ndeclare void @external()", R"(
+    %unused = call i32 @identity(i32 0)
+    store i32 %value, ptr @g
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance);
+  }, "ptr %p", R"(
+    %bits = ptrtoint ptr %p to i32
+    %value = call i32 @identity(i32 %bits))");
   // A scalar result from an ordinary call has not been proved provenance-free.
   inspect(scalarForwarding + "\ndeclare i32 @ordinary()", R"(
     %value = call i32 @ordinary()
@@ -320,6 +357,31 @@ int main() {
   exit:
     ret void
   })", "call void @cycle(i1 false)", "foreign callee pointer");
+  // Both the table and the index can differ across calls. A partial
+  // answer for just the bounded call must never reach the walker.
+  const auto indexed = Step + R"(
+  @left = global [2 x ptr] zeroinitializer
+  @right = global [3 x ptr] zeroinitializer
+  define void @indexed(ptr %p, i32 %idx) {
+    %addr = getelementptr ptr, ptr %p, i32 %idx
+    %dest = load ptr, ptr %addr
+    call void @step(ptr %dest)
+    ret void
+  })";
+  std::string firstCall = "%a = and i32 %i, 1\ncall void @indexed(ptr @left, i32 %a)\n";
+  inspect(indexed, firstCall + "%b = urem i32 %i, 3\ncall void @indexed(ptr @right, i32 %b)",
+          [](auto &w, auto &, auto &m) {
+    assert(w.pointerSlots.size() == 5);
+    for (unsigned i = 0; i < 5; ++i) {
+      const auto &slot = w.pointerSlots[i];
+      assert(slot.object == m.getGlobalVariable(i < 2 ? "left" : "right"));
+      assert(slot.offset == (i < 2 ? i : i - 2) * 8);
+    }
+  });
+  rejects(indexed, firstCall + "call void @indexed(ptr @right, i32 %i)",
+          "foreign callee pointer");
+  rejects(indexed, firstCall + "call void @indexed(ptr null, i32 %a)",
+          "foreign callee pointer");
   inspect(Step + R"(
   @slot = global { i32, ptr } zeroinitializer
   @other = global { i32, ptr } zeroinitializer

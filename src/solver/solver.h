@@ -35,15 +35,19 @@ struct Verdict {
   std::vector<Status> status;           // per check, by index
 };
 
-// Incremental mode: asks one solver about each check under its own assumption,
+// Incremental mode: asks one solver about individual or disjoined checks,
 // assertions before unwinding assertions. Calls violated on each satisfiable
 // one while its model is available, and stops there unless all is set.
 // In incremental BMC, split eligible safety queries and skip the solver call
 // for an unwinding check that already folds to true.
 // violated gets one Model per solver answer, shared by every check that answer violates.
+// With parallelWitness, the driver also accepts a violation callback in
+// a forked process while the individual query is outstanding. Only the
+// winner calls violated. The caller must be single-threaded in this mode.
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                llvm::function_ref<void(const checks::Check &, Model &)> violated,
-               llvm::function_ref<size_t(size_t, Model &)> selectViolation = {});
+               llvm::function_ref<size_t(size_t, Model &)> selectViolation = {},
+               bool parallelWitness = false);
 
 // Checks every still-unchecked check in subset (indices into checks, SIZE_MAX
 // ignored) individually with checkSatAssuming, skipping any already marked

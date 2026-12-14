@@ -1,0 +1,19 @@
+// RUN: -m32 --property termination --max-k-step 3
+// RUN: -m64 --property termination --max-k-step 3
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// At each inner entry the current outer guard excludes i == UINT_MAX.
+#include <limits.h>
+extern unsigned __VERIFIER_nondet_uint(void);
+int main(void) {
+  unsigned n = __VERIFIER_nondet_uint(), i = 0;
+  if (n == UINT_MAX)
+    return 0;
+  while (i < n) {
+    unsigned j = 0;
+    while (j <= i)
+      ++j;
+    ++i;
+    n = i == 1 ? UINT_MAX : 0;
+  }
+  return 0;
+}
