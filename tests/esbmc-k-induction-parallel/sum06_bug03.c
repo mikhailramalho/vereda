@@ -9,8 +9,5 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction-parallel/sum06_bug03
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

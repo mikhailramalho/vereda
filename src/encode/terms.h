@@ -95,6 +95,13 @@ public:
     s.addConstraint(constraints.back());
     ++epoch;
   }
+  // One solver scope around the replayable suffix of an induction walk.
+  struct ConstraintMark {
+    size_t constraints, definitions;
+    uint64_t generation;
+  };
+  ConstraintMark markConstraints();
+  void rollbackConstraints(ConstraintMark mark);
   // A bounded chain of placements has a model independent of every root
   // that does not read a base. Retain its original order for publication.
   void delayLayout() { layoutDelayed = true; }
@@ -118,7 +125,22 @@ public:
   // Enable only on the inductive step, before building any terms. A product
   // of two non-constant terms, and its overflow test, become unknown functions
   // of the operands. Nothing asserts their exact equations afterwards (#1363).
-  void abstractProducts() { productAbstraction = true; }
+  void abstractProducts(bool preserveWidth = false) {
+    productAbstraction = true;
+    preserveProductWidth = preserveWidth;
+  }
+  // Keep the claim and its reader's products at the same original width.
+  // This does not enable expansion in the ordinary arithmetic builders.
+  void preserveProductWidths() { preserveProductWidth = true; }
+  void polynomialVariable(Ref value) {
+    if (preserveProductWidth && value.isBV())
+      polynomialVariables.insert(value.id());
+  }
+  // Explicitly collect a pointwise value under its frame choices, modulo
+  // 2^w, with at most 64 coefficients and degree 64. Unsupported or larger
+  // expressions retain their exact unexpanded operations. Current counters
+  // stay atomic even when their values name the preceding iteration plus one.
+  Ref pointwisePolynomial(Ref value);
   // Enable only on the inductive step. Each function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -135,6 +157,9 @@ public:
     if (!force && keepQueries)
       return;
     s.renew();
+    ++generation;
+    for (const auto &d : definitions)
+      s.addConstraint(d);
     for (const camada::SMTExprRef &c : constraints)
       s.addConstraint(c);
     keepQueries = false;
@@ -328,12 +353,12 @@ public:
       clearScratch();
     return rangeOf(e, known);
   }
-  // Whether cmp, an =, <, <= (unsigned or signed), an overflow test or the
-  // negation of one, holds for every value the ranges of its sides take
-  // under known (1), for none (0), or neither (-1). An overflow test is
-  // settled only when it cannot hold. Not, and, or and Boolean ites are
-  // settled through their operands, where truth, the path's Boolean facts,
-  // also settles a condition it knows.
+  // Whether a comparison or overflow test holds on the path (1), fails
+  // throughout (0), or remains undecided (-1). Combine ranges from known
+  // with Boolean facts from truth, including orders of the same two
+  // bitvector leaves. Unsigned borrow is a strict order test. Other
+  // overflow checks can be ruled out by ranges or relative signs.
+  // Decide not, and, or and Boolean ites through their operands.
   int decide(const Ref &cmp, Known known, KnownBool truth = {});
   // Calls set(x, b) for each term x that cond being true, or false when
   // !holds, bounds tighter than its range under known: x on one side of a
@@ -391,6 +416,9 @@ public:
   // Two sufficient clauses whose disjunction is cond == holds. Only small
   // Boolean connectives are split; forced single-arm choices stay opaque.
   bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
+  // Whether every guard starts with the same literal or its negation,
+  // with both polarities present, including through path joins.
+  bool oppositeBranches(llvm::ArrayRef<Ref> guards) const;
   // For a failed test after a multi-way join, return its common condition
   // and the incoming paths. An empty result keeps the original query.
   Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;
@@ -616,6 +644,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   };
   std::vector<Division> divisions;
   bool productAbstraction = false;
+  bool preserveProductWidth = false;
+  llvm::DenseSet<const void *> polynomialVariables;
+  Ref polynomialBinary(Ref a, Ref b, Op op);
   llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat
@@ -714,6 +745,11 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // set stable across recursive substitute calls).
   llvm::DenseMap<const void *, std::unique_ptr<llvm::DenseSet<const void *>>> freeOf;
   std::vector<camada::SMTExprRef> constraints; // what addConstraint asserted
+  // Definitions belong to hash-consed terms. A cache hit after rollback
+  // can reuse the term without visiting its builder again.
+  void addDefinition(Ref c);
+  std::vector<camada::SMTExprRef> definitions;
+  uint64_t generation = 0;
   uint64_t boundsVersion = 0;
   uint64_t epoch = 0;
   bool layoutDelayed = false;

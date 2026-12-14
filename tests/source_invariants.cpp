@@ -10,16 +10,94 @@
 using namespace llvm;
 using namespace vereda::analysis;
 
+// Check modular elimination independently of which proposals the walker
+// generates. An odd pivot has an inverse, even when it isn't +/-1.
+static void checkCarried() {
+  LLVMContext context;
+  SMDiagnostic diagnostic;
+  auto module = parseAssemblyString(R"(
+define void @f(i1 %more, i8 %n) {
+entry:
+  %slot = alloca i8
+  br label %first
+first:
+  %old = phi i8 [ %n, %entry ], [ %old, %first ]
+  %p = phi ptr [ %slot, %entry ], [ %p, %first ]
+  br i1 %more, label %first, label %exit
+exit:
+  %copy = phi i8 [ %old, %first ]
+  br label %second
+second:
+  %now = phi i8 [ %copy, %exit ], [ %now, %second ]
+  br i1 %more, label %second, label %end
+end:
+  ret void
+}
+)", diagnostic, context);
+  assert(module);
+  auto &f = *module->getFunction("f");
+  auto *first = f.getEntryBlock().getSingleSuccessor();
+  auto *exit = first->getTerminator()->getSuccessor(1);
+  auto *second = exit->getSingleSuccessor();
+  auto *n = f.getArg(1);
+  APInt one(8, 1), three(8, 3);
+  Candidate fact{first, {{&first->front(), one}}, {ConstantRange(one)}, three};
+  fact.ifSignedLE = std::pair{ConstantInt::get(context, one), n};
+  Candidate link{second, {{&exit->front(), three}, {&second->front(), -one}},
+                 {ConstantRange(one)}};
+  auto carried = carriedInvariants({&fact, &link});
+  assert(carried.size() == 1);
+  const auto &c = carried.front();
+  assert(c.header == second && c.allowed == fact.allowed &&
+         c.modulus == three && c.ifSignedLE == fact.ifSignedLE);
+  assert(c.terms.size() == 2 && c.terms[0].first == &second->front() &&
+         c.terms[0].second * three == one &&
+         cast<ConstantInt>(c.terms[1].first)->isOne() && c.terms[1].second * three == one);
+  // A pointer-set fact has no integer range. The later LCSSA equality
+  // must still recover the ordinary integer fact and nothing else.
+  const auto *slot = &f.getEntryBlock().front();
+  Candidate pointer{first, {}, {}};
+  pointer.pointer = first->front().getNextNode();
+  pointer.addresses =
+      std::make_shared<std::vector<const Value *>>(1, slot);
+  Candidate cell{first, {{&first->front(), one}, {slot, -one}}, {ConstantRange(one)}};
+  assert(!sourceInvariant(pointer) && !sourceInvariant(cell));
+  assert(carriedInvariants({&pointer, &cell, &fact, &link}) == carried);
+  assert(carriedInvariants({&fact}).empty());
+  assert(carriedInvariants({&link}).empty());
+  auto reject = [&](Candidate invalid) {
+    assert(carriedInvariants({&fact, &invalid}).empty());
+  };
+  auto invalid = link;
+  invalid.terms[0].second = APInt(8, 2);
+  reject(invalid);
+  invalid = link;
+  invalid.modulus = three;
+  reject(invalid);
+  invalid = link;
+  invalid.ifSignedLE = fact.ifSignedLE;
+  reject(invalid);
+  invalid = link;
+  invalid.allowed = {ConstantRange(one, three)};
+  reject(invalid);
+}
+
 int main() {
-  std::cout << "#include <assert.h>\nint main(void) {\n";
+  checkCarried();
+  std::cout << "#include <assert.h>\n";
+  std::string calls;
   for (unsigned width : {8u, 16u, 32u, 64u}) {
     for (bool uns : {false, true}) {
       LLVMContext context;
       std::string text = R"(
 @i = internal global iWIDTH 0, !dbg !0
 @j = internal global iWIDTH 0, !dbg !1
-define void @f(i1 %more) !dbg !5 {
+declare void @llvm.dbg.value(metadata, metadata, metadata)
+define void @foreign(iWIDTH %x) { ret void }
+define void @f(i1 %more, iWIDTH %n, iWIDTH %m) !dbg !5 {
 entry:
+  #dbg_value(iWIDTH %n, !13, !DIExpression(), !8)
+  #dbg_value(iWIDTH %m, !14, !DIExpression(), !8)
   br label %head
 head:
   br i1 %more, label %body, label %exit, !dbg !8
@@ -43,6 +121,8 @@ exit:
 !10 = distinct !DIGlobalVariable(name: "i", scope: !2, file: !3, line: 1, type: !4, isLocal: true, isDefinition: true)
 !11 = distinct !DIGlobalVariable(name: "j", scope: !2, file: !3, line: 2, type: !4, isLocal: true, isDefinition: true)
 !12 = !{!0, !1}
+!13 = !DILocalVariable(name: "n", arg: 2, scope: !5, file: !3, line: 3, type: !4)
+!14 = !DILocalVariable(name: "m", arg: 3, scope: !5, file: !3, line: 3, type: !4)
 )";
       auto replace = [&](StringRef from, const std::string &to) {
         size_t pos;
@@ -71,6 +151,12 @@ exit:
       assert(!sourceInvariant(invalid));
       invalid.modulus = APInt(width == 8 ? 16 : 8, 3);
       assert(!sourceInvariant(invalid));
+      invalid = c;
+      invalid.positiveProduct = std::pair{i, j};
+      assert(!sourceInvariant(invalid));
+      invalid = c;
+      invalid.prefixStore = i;
+      assert(!sourceInvariant(invalid));
       const char *type = width == 8 ? "char" : width == 16 ? "short" :
                          width == 32 ? "int" : "long long";
       auto literal = [&](const APInt &v) {
@@ -80,33 +166,123 @@ exit:
           return std::string("(-9223372036854775807LL - 1LL)");
         return std::to_string(v.getSExtValue()) + "LL";
       };
-      for (bool multi : {false, true}) {
-        if (multi)
-          c.terms = {{i, APInt(width, 2)}, {j, APInt::getAllOnes(width)}};
-        for (bool wrapped : {false, true}) {
-          c.allowed = {wrapped ? ConstantRange(APInt(width, -2, true), APInt(width, 2)) :
-                                 ConstantRange(APInt(width, 0), APInt(width, 1))};
-          for (uint64_t modulus : {1u, 3u, 7u}) {
-            c.modulus = APInt(width, modulus);
-            expression = sourceInvariant(c);
-            assert(expression);
-            for (uint64_t a : std::initializer_list<uint64_t>{0, 1, 2, 3, 6, 9,
-                               uint64_t(1) << (width - 1), UINT64_MAX}) {
-              for (uint64_t b : std::initializer_list<uint64_t>{0, 1, 6, UINT64_MAX}) {
-                APInt av = APInt(64, a).zextOrTrunc(width);
-                APInt bv = APInt(64, b).zextOrTrunc(width);
-                APInt sum = multi ? av * 2 - bv : av;
-                bool expected = c.allowed.front().contains(sum.urem(*c.modulus));
-                std::cout << "{ " << (uns ? "unsigned " : "signed ") << type
-                          << " i = " << literal(av) << ", j = " << literal(bv)
-                          << "; assert((" << expression->second << ") == "
-                          << expected << "); }\n";
+      auto *n = module->getFunction("f")->getArg(1);
+      auto *zero = ConstantInt::get(IntegerType::get(context, width), 0);
+      auto guarded = c;
+      guarded.ifSignedLE = std::pair{zero, n};
+      assert(sourceInvariant(guarded));
+      // The same local needs all its bits in a signed guard, but a
+      // checked low-bit congruence can survive a partial observation.
+      vereda::ir::WitnessBits bits;
+      auto records = module->getFunction("f")->getEntryBlock().front().getDbgRecordRange();
+      auto *local = cast<DbgVariableRecord>(*records.begin()).getVariable();
+      bits.low[local] = 1;
+      assert(!sourceInvariant(guarded, {}, &bits));
+      auto projected = ordinary;
+      projected.terms.front().first = n;
+      assert(!sourceInvariant(projected, {}, &bits));
+      projected.modulus = APInt(width, 3);
+      assert(!sourceInvariant(projected, {}, &bits));
+      projected.modulus = APInt(width, 4);
+      auto parity = sourceInvariant(projected, {}, &bits);
+      assert(parity && parity->second.find("% 2ULL") != std::string::npos);
+      bits.low[local] = 0;
+      assert(!sourceInvariant(projected, {}, &bits));
+      auto unavailable = guarded;
+      unavailable.ifSignedLE->second = module->getFunction("f")->getArg(0);
+      assert(!sourceInvariant(unavailable));
+      unavailable.ifSignedLE->second = module->getFunction("foreign")->getArg(0);
+      assert(!sourceInvariant(unavailable));
+      unavailable = guarded;
+      unavailable.terms = {{module->getFunction("foreign")->getArg(0), APInt(width, 1)}};
+      assert(!sourceInvariant(unavailable));
+      // An argument without a current, plain debug value cannot be named.
+      // Nor can a source variable that later takes a different SSA value.
+      for (const std::string &record : {
+          std::string(),
+          "  #dbg_value(i" + std::to_string(width) +
+              " %n, !13, !DIExpression(DW_OP_plus_uconst, 1), !8)\n",
+          "  #dbg_value(i" + std::to_string(width) + " %n, !13, !DIExpression(), !8)\n" +
+          "  #dbg_value(i" + std::to_string(width) + " 0, !13, !DIExpression(), !8)\n"}) {
+        auto unavailableText = text;
+        auto begin = unavailableText.find("  #dbg_value");
+        auto end = unavailableText.find('\n', begin);
+        unavailableText.replace(begin, end + 1 - begin, record);
+        auto unavailableModule = parseAssemblyString(unavailableText, diagnostic, context);
+        assert(unavailableModule);
+        Candidate missing{&*std::next(unavailableModule->getFunction("f")->begin()),
+            {{unavailableModule->getGlobalVariable("i", true), APInt(width, 1)}}, c.allowed};
+        missing.ifSignedLE = std::pair{zero, unavailableModule->getFunction("f")->getArg(1)};
+        assert(!sourceInvariant(missing));
+      }
+      // A snapshot may be read as the cell only if every path to the
+      // header preserves it, including the first entry and the backedge.
+      for (unsigned write : {0u, 1u, 2u}) {
+        auto ir = text;
+        std::string ty = "i" + std::to_string(width);
+        std::string store = "  store " + ty + " 1, ptr @i\n";
+        ir.insert(ir.find("  br label %head"), "  %snapshot = load " + ty +
+                  ", ptr @i\n" + (write == 1 ? store : ""));
+        if (write == 2)
+          ir.insert(ir.rfind("  br label %head"), store);
+        auto loaded = parseAssemblyString(ir, diagnostic, context);
+        assert(loaded);
+        auto &entry = loaded->getFunction("f")->getEntryBlock();
+        Candidate snapshot{entry.getNextNode(), {{&entry.front(), APInt(width, 1)}}, c.allowed};
+        assert(sourceInvariant(snapshot).has_value() == (write == 0));
+      }
+      for (unsigned guard : {0u, 1u, 2u}) {
+        // Keep the sanitizer pass from instrumenting thousands of locals
+        // in one stack frame. Each group has independent test inputs.
+        auto group = std::string(uns ? "u" : "s") + std::to_string(width) +
+                     "_guard" + std::to_string(guard);
+        std::cout << "static void " << group << "(void) {\n";
+        calls += group + "();\n";
+        c.ifSignedLE = guard ? guarded.ifSignedLE : std::nullopt;
+        if (guard == 2)
+          c.ifSignedLE = std::pair{n, module->getFunction("f")->getArg(2)};
+        for (bool multi : {false, true}) {
+          c.terms = {{i, APInt(width, 1)}};
+          if (multi)
+            c.terms = {{i, APInt(width, 2)}, {j, APInt::getAllOnes(width)}};
+          for (bool wrapped : {false, true}) {
+            c.allowed = {wrapped ? ConstantRange(APInt(width, -2, true), APInt(width, 2)) :
+                                   ConstantRange(APInt(width, 0), APInt(width, 1))};
+            for (uint64_t modulus : {0u, 1u, 3u, 7u}) {
+              c.modulus = modulus ? std::optional(APInt(width, modulus)) : std::nullopt;
+              expression = sourceInvariant(c);
+              assert(expression);
+              for (uint64_t a : std::initializer_list<uint64_t>{0, 1, 2, 3, 6, 9,
+                                 uint64_t(1) << (width - 1), UINT64_MAX}) {
+                for (uint64_t b : std::initializer_list<uint64_t>{0, 1, 6, UINT64_MAX}) {
+                  APInt av = APInt(64, a).zextOrTrunc(width);
+                  APInt bv = APInt(64, b).zextOrTrunc(width);
+                  APInt sum = multi ? av * 2 - bv : av;
+                  bool antecedent = guard == 0 || (guard == 1 ? !bv.isNegative() : bv.sle(av));
+                  bool expected = !antecedent ||
+                      c.allowed.front().contains(c.modulus ? sum.urem(*c.modulus) : sum);
+                  std::cout << "{ " << (uns ? "unsigned " : "signed ") << type
+                            << " i = " << literal(av) << ", j = " << literal(bv)
+                            << ", n = " << literal(bv) << ", m = " << literal(av)
+                            << "; assert((" << expression->second << ") == "
+                            << expected << "); }\n";
+                  if (!antecedent) {
+                    // Observe whether C evaluates the range when the guard is
+                    // false. The self-reference in the macro names the local i.
+                    std::cout << "{ int reads = 0; " << (uns ? "unsigned " : "signed ") << type
+                              << " i = " << literal(av) << ", j = " << literal(bv)
+                              << ", n = " << literal(bv) << ", m = " << literal(av)
+                              << ";\n#define i (++reads, i)\nassert(" << expression->second
+                              << ");\n#undef i\nassert(reads == 0); }\n";
+                  }
+                }
               }
             }
           }
         }
+        std::cout << "}\n";
       }
     }
   }
-  std::cout << "return 0; }\n";
+  std::cout << "int main(void) {\n" << calls << "return 0; }\n";
 }

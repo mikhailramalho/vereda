@@ -123,9 +123,9 @@ Term Encoder::fresh(Type *ty, const std::string &name) {
   // Inputs are numbered per name, and restoring a checkpoint rewinds the
   // numbers, so the walk after it, its replayed header included, gives
   // each input the name the abandoned walk gave the same one: the retained
-  // solver then reuses what it built for them (#969). A walk stays
-  // resumable only while its suffix asserts no global constraint
-  // (Walk::finalizeStopped), so the abandoned terms constrain no name.
+  // solver then reuses what it built for them (#969). An induction
+  // checkpoint retracts suffix constraints before reusing these inputs.
+  // Base walks discard the checkpoint if the suffix added constraints.
   unsigned n = freshNext[name]++;
   if (unsigned &made = freshMade[name]; n == made) {
     ++made;
@@ -305,9 +305,16 @@ std::optional<Encoder::Fact> Encoder::join(const Fact &a, const Fact &b) {
 }
 
 bool Encoder::isOutsideInput(const Value *v) const {
-  return v->getType()->isIntegerTy() &&
-         (isa<Argument>(v) || (isa<Instruction>(v) &&
-          !outsideInputs->loop.contains(cast<Instruction>(v))));
+  // An enclosing value is stable across the selected iteration. Called
+  // functions have their own frame bindings, even on a repeated call.
+  if (!v->getType()->isIntegerTy())
+    return false;
+  auto &loop = outsideInputs->loop;
+  auto *f = loop.getHeader()->getParent();
+  if (auto *arg = dyn_cast<Argument>(v))
+    return arg->getParent() == f;
+  auto *i = dyn_cast<Instruction>(v);
+  return i && i->getFunction() == f && !loop.contains(i);
 }
 
 void Encoder::bindOutsideInput(const Value *v, const Term &term) {

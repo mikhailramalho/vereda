@@ -8,6 +8,12 @@
 
 namespace vereda::ir {
 
+struct WitnessBits;
+
+// Promote the marked copy's locals and fold short-circuit diamonds.
+llvm::Expected<std::unique_ptr<llvm::Module>> loadMarkers(llvm::StringRef path,
+                                                         llvm::LLVMContext &ctx);
+
 // Rejects mustprogress, strips the flags, attributes and metadata that let
 // LLVM assume no undefined behaviour, and runs the short pass list from the
 // plan (section 4.1): mem2reg, SROA, InstCombine, loop-simplify, LCSSA.
@@ -53,7 +59,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    bool pointerRelationCheck = false,
                                                    bool multiProperty = false,
                                                    bool recurrentStates = false,
-                                                   bool endOverflows = false);
+                                                   bool endOverflows = false,
+                                                   WitnessBits *bits = nullptr);
 
 // Give multiply entered outer loops separate headers per call path before
 // building either the base case or the inductive steps. Acyclic direct calls

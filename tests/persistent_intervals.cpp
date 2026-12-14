@@ -183,11 +183,17 @@ static void testLargeGlobalsBranchesIntervals() {
 
   std::vector<vereda::analysis::Candidate> cands = vereda::analysis::intervalCandidates(*mainFn);
   std::unordered_map<const Value *, ConstantRange> got;
+  std::unordered_map<const Value *, ConstantRange> sparse;
   for (const auto &c : cands) {
     assert(c.header == header);
     assert(c.terms.size() == 1);
-    assert(c.allowed.size() == 1);
-    got.emplace(c.terms[0].first, c.allowed[0]);
+    if (c.allowed.size() == 2) {
+      assert(c.allowed[0] == ConstantRange(APInt(32, 0)));
+      assert(sparse.emplace(c.terms[0].first, c.allowed[1]).second);
+    } else {
+      assert(c.allowed.size() == 1);
+      assert(got.emplace(c.terms[0].first, c.allowed[0]).second);
+    }
   }
   assert(got.size() == N + 1);
   for (uint32_t i = 0; i < N; ++i) {
@@ -196,7 +202,12 @@ static void testLargeGlobalsBranchesIntervals() {
     ConstantRange want(APInt(32, 0),
                        APInt(32, i == 0 ? 11 : static_cast<uint64_t>((i % 7) + 2)));
     assert(it->second == want);
+    if (i % 7 != 0) {
+      assert(sparse.at(globals[i]) == ConstantRange(APInt(32, (i % 7) + 1)));
+      sparse.erase(globals[i]);
+    }
   }
+  assert(sparse.empty());
   auto xIt = got.find(x);
   assert(xIt != got.end());
   assert(xIt->second == ConstantRange(APInt(32, 0), APInt(32, 11)));

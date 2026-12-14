@@ -186,6 +186,19 @@ if(TARGET libvereda)
     "${CMAKE_CURRENT_SOURCE_DIR}/source_invariants.py"
     $<TARGET_FILE:vereda-source-invariants> "${CMAKE_C_COMPILER}")
   set_tests_properties(vereda/source_invariants PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/guarded_witness COMMAND python3
+    "${CMAKE_CURRENT_SOURCE_DIR}/guarded_witness.py"
+    "${PROJECT_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${CMAKE_C_COMPILER}")
+  set_tests_properties(vereda/guarded_witness PROPERTIES LABELS vereda TIMEOUT 120)
+  add_executable(vereda-andersen andersen.cpp)
+  target_link_libraries(vereda-andersen PRIVATE libvereda)
+  add_test(NAME vereda/andersen COMMAND vereda-andersen)
+  set_tests_properties(vereda/andersen PROPERTIES LABELS vereda TIMEOUT 60)
+
+  add_executable(vereda-global-pointer-slots global_pointer_slots.cpp)
+  target_link_libraries(vereda-global-pointer-slots PRIVATE libvereda)
+  add_test(NAME vereda/global_pointer_slots COMMAND vereda-global-pointer-slots)
+  set_tests_properties(vereda/global_pointer_slots PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-invariant-candidates invariant_candidates.cpp)
   target_link_libraries(vereda-invariant-candidates PRIVATE libvereda)
   add_test(NAME vereda/invariant_candidates COMMAND vereda-invariant-candidates)
@@ -298,6 +311,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-constant-chains-bitwise PRIVATE libvereda)
   add_test(NAME vereda/constant_chains_bitwise COMMAND vereda-constant-chains-bitwise)
   set_tests_properties(vereda/constant_chains_bitwise PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-pointwise-polynomials pointwise_polynomials.cpp)
+  target_link_libraries(vereda-pointwise-polynomials PRIVATE libvereda)
+  add_test(NAME vereda/pointwise_polynomials COMMAND vereda-pointwise-polynomials)
+  set_tests_properties(vereda/pointwise_polynomials PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-constant-chains-shifts constant_chains_shifts.cpp)
   target_link_libraries(vereda-constant-chains-shifts PRIVATE libvereda)
   add_test(NAME vereda/constant_chains_shifts COMMAND vereda-constant-chains-shifts)
@@ -339,6 +356,13 @@ if(TARGET libvereda)
             "${LLVM_TOOLS_BINARY_DIR}/llvm-dis" "${CMAKE_BINARY_DIR}/models-32.bc"
             "${CMAKE_BINARY_DIR}/models-64.bc")
   set_tests_properties(vereda/model_attributes PROPERTIES LABELS vereda TIMEOUT 60)
+  foreach(width 32 64)
+    add_test(NAME vereda/witness_input_${width}
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/witness_input.py"
+              "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+              "${LLVM_TOOLS_BINARY_DIR}/clang" "-m${width}")
+    set_tests_properties(vereda/witness_input_${width} PROPERTIES LABELS vereda TIMEOUT 180)
+  endforeach()
   add_test(NAME vereda/frontend_options
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/frontend_options.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
@@ -398,8 +422,23 @@ foreach(suite IN LISTS suites)
                        --clang "${LLVM_TOOLS_BINARY_DIR}/clang" --timeout "${REGRESS_TIMEOUT}"
                        --memory-limit "${REGRESS_MEMORY_LIMIT}" --run-index "${run_index}"
                        "${test}")
-      set_tests_properties("${run_name}" PROPERTIES LABELS "${suite}" TIMEOUT "${backstop}"
-                           SKIP_RETURN_CODE 77)
+      set_tests_properties("${run_name}" PROPERTIES LABELS "${suite}" TIMEOUT "${backstop}")
+      # A blocked counterexample is the failure these regressions test.
+      if(NOT (suite STREQUAL "vereda" AND name MATCHES "^solver_(a1|a7b|big3|prime_branch)_false$"))
+        set_tests_properties("${run_name}" PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
     endforeach()
   endforeach()
 endforeach()
+
+# Explicit target because each guard needs a separate rebuild. Use the
+# configured dependencies even when they live outside the copied sources.
+if(TARGET libvereda)
+  add_custom_target(check-guard-mutation
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/check_guard_mutation.py" --ci
+            --work "${CMAKE_BINARY_DIR}/scratch/guard-mutation"
+            --clang "${LLVM_TOOLS_BINARY_DIR}/clang" --cxx "${CMAKE_CXX_COMPILER}"
+            --llvm-dir "${LLVM_DIR}" --rustc "${RUSTC_EXECUTABLE}"
+            --camada "${camada_DIR}" --mimalloc "${MIMALLOC_SOURCE_DIR}"
+    USES_TERMINAL VERBATIM)
+endif()

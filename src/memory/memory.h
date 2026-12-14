@@ -118,8 +118,16 @@ public:
   size_t objectCount() const { return objects.size(); }
   // Whether the walk has allocated a heap object on any path so far.
   bool anyHeap() const { return firstHeap < objects.size(); }
-  // Snapshot of the object table for rolling back suffix-only allocations in
-  // incremental BMC when no layout, bases, or sizes constraints were emitted.
+  // Induction can retract layout and table constraints, including rows
+  // for prefix objects whose addresses were first used in the suffix.
+  struct LayoutMark {
+    encode::Term end, bases, sizes;
+    llvm::DenseSet<uint64_t> baseRows;
+    bool allBaseRows;
+    std::vector<bool> laidOut;
+  };
+  LayoutMark markLayout() const;
+  void rollbackLayout(LayoutMark mark);
   struct ObjectMark {
     size_t objects = 0;
     uint64_t reserved = 1;
@@ -162,9 +170,13 @@ public:
   // Pointer slots of a returned value, including ABI-coerced aggregates.
   std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
                                      const llvm::DIType *debugType = nullptr);
-  // Set where the program compares pointers converted to integers, the
-  // only way it can see two objects share an address.
+  // Set where the program can see two objects share an address: it compares
+  // pointers converted to integers, or carries one beyond integer arithmetic
+  // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
+  // Even with every conditional allocation present, the induction step
+  // must fit in the reserved layout without reuse or fixed code addresses.
+  bool inductionHeapFits() const { return endBounded && !reuseFreed && codeAddresses.empty(); }
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
@@ -173,6 +185,11 @@ public:
   encode::Term global(const llvm::GlobalValue *g) const;
   // g's object, or no term for a function whose address is not taken.
   encode::Term globalIfAny(const llvm::GlobalValue *g) const;
+  // Recover a scalar from an existing model without flushing memory or
+  // constructing a load. Each byte must already be present at the visit.
+  std::optional<llvm::APInt> knownGlobal(
+      const CellMap &known, const llvm::GlobalVariable &g,
+      llvm::function_ref<const llvm::APInt *(encode::Term)> value) const;
   // Writes every global's initialiser into st; valueOf encodes constants
   // that are pointers into other globals.
   void initialise(State &st, const llvm::Module &m,
@@ -224,6 +241,10 @@ public:
   State merge(llvm::ArrayRef<std::pair<encode::Term, const State *>> arms);
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
+  // Whether later allocations leave this pointer load unchanged when
+  // the slot itself is invariant.
+  bool stablePointerSource(const State &st, encode::Term slot, encode::Term value,
+                           encode::Term guard = {});
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.
@@ -287,6 +308,11 @@ public:
   bool canSummariseFields(encode::Term first, uint64_t stride, encode::Term count, unsigned bytes);
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
                  encode::Term count, Iteration iteration);
+  // Install only the data of a proposed summary, or compare it at an
+  // arbitrary offset. Never narrow provenance or initialization flags.
+  bool prefixObject(State &st, encode::Term p, unsigned bytes);
+  encode::Term prefixData(State &st, State &expected, encode::Term p,
+                          encode::Term checkOffset = {});
   // Gives the n bytes at p nondet contents (__VERIFIER_nondet_memory), or
   // without n the whole object at p, as a call to a function without a body
   // may write any of it; for p into one of several objects, each where p
@@ -325,6 +351,26 @@ public:
   llvm::SmallVector<encode::Term, 8> loopCallObjects(
       const State &st, llvm::ArrayRef<encode::Term> roots);
   void havocLoopCall(State &st, llvm::ArrayRef<encode::Term> objects);
+
+  // Safety induction. Every byte can independently retain an earlier tag
+  // or receive a pointer to any existing object (including private objects).
+  // One summary tag per allocation site represents all older generations.
+  // Resolve a loop-invariant address only within a single heap object.
+  encode::Term heapRange(encode::Term base, uint64_t offset, uint64_t bytes);
+  using HeaderRange = std::pair<encode::Term, uint64_t>;
+  // An absent value denotes a fresh allocation or null. Its slot gets
+  // arbitrary bytes and tags, including every historical generation.
+  struct HeaderStore {
+    encode::Term slot, value;
+  };
+  void havocHeader(State &st, llvm::ArrayRef<encode::Term> roots, bool unknown,
+                   unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {},
+                   llvm::ArrayRef<HeaderRange> ranges = {},
+                   llvm::ArrayRef<HeaderStore> stores = {});
+  encode::Term headerPointer();
+  bool hasHistory() const { return !history.empty(); }
+  encode::Term historical(encode::Term p);
+  encode::Term historicalLeak();
   // The constant globals p may point into, each with where it does: a write
   // there modifies a string literal or an object defined const, which C11
   // leaves undefined (6.4.5p7, 6.7.3p6). A pointer made from an integer is
@@ -405,6 +451,9 @@ public:
   encode::Term untracked(const LeakGraph &graph);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
+  // A header may retain a live or dangling generation. The heap audit
+  // excludes address reuse, so there is no vacancy summary to update.
+  void havocHeapLifetime(State &st, encode::Term p, encode::Term dead);
   // Where p points into a local whose life ended (setLive); locals gets
   // the locals it may point into.
   encode::Term expired(const State &st, encode::Term p, std::vector<uint64_t> &locals);
@@ -505,7 +554,7 @@ private:
   // converted to a pointer, unless integers.
   encode::Term into(encode::Term obj, uint64_t o, bool integers = false,
                     const llvm::DenseMap<const void *, encode::Term> *heapSelectors = nullptr);
-  void havocObject(State &st, uint64_t o, encode::Term prov);
+  void havocObject(State &st, uint64_t o, encode::Term prov, bool header = false);
   // For each object of st that may hold a pointer, the objects other than
   // null it may point to, each with where it does: from its known bytes'
   // provenance and the stores in the arrays that hold its bytes. With
@@ -610,6 +659,9 @@ private:
     bool scalar = false, unchecked = false;
     // Kept by the C library (setLibraryHeld).
     bool libraryHeld = false;
+    // Monotone across paths and lifetime restarts. A speculative free
+    // retained after rollback can only disable an address shortcut.
+    bool possiblyFreed = false;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
   };
@@ -653,6 +705,7 @@ private:
     std::optional<uint64_t> fromObject;
     bool byOffset;
     std::optional<uint64_t> toObject = std::nullopt;
+    bool speculative = false; // may-edge only, never evidence of leak freedom
   };
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
@@ -696,6 +749,10 @@ private:
   // which load knows: comparing the object with the garbage id instead
   // makes the solver go through every provenance store before it.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> garbageOf;
+  // Summary rows have no layout requirements. A concrete instruction
+  // observing their identity requires a separate coverage obligation.
+  llvm::SmallVector<uint64_t, 2> history;
+  encode::Term headerTag(encode::Term choice);
   unsigned fresh = 0;
   unsigned nextBase = 1;
   bool trackInit = false;

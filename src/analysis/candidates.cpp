@@ -1,3 +1,5 @@
+#include "analysis/andersen.h"
+#include "analysis/global_pointer_slots.h"
 #include "analysis/candidates.h"
 #include "ir/callee.h"
 #include "analysis/differences.h"
@@ -5,7 +7,9 @@
 #include "analysis/path_equalities.h"
 #include "analysis/recurrences.h"
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
@@ -13,11 +17,167 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/DebugProgramInstruction.h>
+#include <llvm/Support/Path.h>
+#include <tuple>
 #include <set>
 
 using namespace llvm;
 
 namespace vereda::analysis {
+
+// Match source declarations, not LLVM's numbering of temporaries. Only
+// consider bindings available at the header, before its first instruction.
+// A header phi supersedes any value recorded on the preheader path.
+using Declaration = std::tuple<StringRef, unsigned, unsigned, unsigned>;
+using Bindings = std::map<Declaration, Value *>;
+
+static Declaration declaration(const DIVariable &var) {
+  auto *scope = dyn_cast_or_null<DILexicalBlock>(var.getScope());
+  return {var.getName(), var.getLine(), scope ? scope->getLine() : 0,
+          scope ? scope->getColumn() : 0};
+}
+
+static Bindings headerBindings(BasicBlock *header, DominatorTree &dt) {
+  Bindings result;
+  for (auto *node = dt.getNode(header); node; node = node->getIDom()) {
+    BasicBlock *block = node->getBlock();
+    Bindings local;
+    for (Instruction &inst : *block) {
+      for (DbgRecord &record : inst.getDbgRecordRange()) {
+        auto *d = dyn_cast<DbgVariableRecord>(&record);
+        if (!d || !d->isDbgValue() || !d->getDebugLoc() || d->getDebugLoc().getInlinedAt())
+          continue;
+        Value *v = nullptr;
+        if (!d->hasArgList() && d->getNumVariableLocationOps() == 1 &&
+            !d->getExpression()->getNumElements())
+          v = d->getVariableLocationOp(0);
+        if (auto *def = dyn_cast_or_null<Instruction>(v)) {
+          if (def->getParent() == header ? !isa<PHINode>(def)
+                                         : !dt.dominates(def->getParent(), header))
+            v = nullptr;
+        } else if (!isa_and_nonnull<Argument, ConstantInt>(v))
+          v = nullptr;
+        local[declaration(*d->getVariable())] = v;
+      }
+      if (block == header && !isa<PHINode>(inst))
+        break;
+    }
+    result.insert(local.begin(), local.end());
+  }
+  return result;
+}
+
+// The copy contains one marker. Only import a closed integer DAG. Neither
+// its control flow nor its memory operations are executed in the program.
+std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
+                             std::vector<Candidate> &out) {
+  auto *marker = marked.getFunction("__vereda_marker");
+  if (!marker || !marker->isDeclaration() || !marker->hasOneUse())
+    return "missing or ambiguous marker";
+  auto *call = dyn_cast<CallInst>(*marker->user_begin());
+  if (!call || call->arg_size() != 1 || !call->getArgOperand(0)->getType()->isIntegerTy(1))
+    return "invalid marker signature";
+  Function *copy = call->getFunction();
+  Function *f = program.getFunction(copy->getName());
+  if (!f || f->isDeclaration())
+    return "function unavailable in original program";
+  DominatorTree copyDT(*copy), dt(*f);
+  LoopInfo copyLoops(copyDT), loops(dt);
+  auto *loop = copyLoops.getLoopFor(call->getParent());
+  if (!loop || loop->getHeader() != call->getParent() || !loop->getStartLoc())
+    return "marker is not in a loop header with a start location";
+  DebugLoc start = loop->getStartLoc();
+  BasicBlock *header = nullptr;
+  for (Loop *other : loops.getLoopsInPreorder()) {
+    DebugLoc at = other->getStartLoc();
+    if (at && !at.getInlinedAt() && at.getLine() == start.getLine() &&
+        at.getCol() == start.getCol() &&
+        sys::path::filename(at->getFilename()) == sys::path::filename(start->getFilename())) {
+      if (header)
+        return "ambiguous loop start location";
+      header = other->getHeader();
+    }
+  }
+  if (!header)
+    return "no original loop at the marked start location";
+
+  auto inputs = headerBindings(call->getParent(), copyDT);
+  auto originals = headerBindings(header, dt);
+  auto expr = std::make_shared<WitnessExpression>();
+  expr->origin = origin.str();
+  expr->result = call->getArgOperand(0);
+  SmallPtrSet<Value *, 16> seen;
+  std::string reason = "unsupported integer expression";
+  auto collect = [&](auto &self, Value *v) -> bool {
+    if (!v->getType()->isIntegerTy())
+      return false;
+    if (isa<ConstantInt>(v) || !seen.insert(v).second)
+      return true;
+    auto *i = dyn_cast<Instruction>(v);
+    if (i && i->getParent() == call->getParent() && !isa<PHINode>(i)) {
+      if (auto *load = dyn_cast<LoadInst>(i)) {
+        auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+        if (!g || !load->isSimple()) {
+          reason = "unsupported memory read";
+          return false;
+        }
+        Value *original = program.getNamedGlobal(g->getName());
+        if (!original) {
+          // Entry globals promoted to local SSA carry the original declaration.
+          SmallVector<DIGlobalVariableExpression *, 2> debug;
+          g->getDebugInfo(debug);
+          if (debug.size() == 1)
+            original = originals[declaration(*debug[0]->getVariable())];
+        }
+        auto *global = dyn_cast_or_null<GlobalVariable>(original);
+        if (!original || (global ? global->getValueType() : original->getType()) != v->getType()) {
+          reason = "global unavailable at original width: " + g->getName().str();
+          return false;
+        }
+        expr->inputs.emplace_back(v, original);
+        return true;
+      }
+      if (!isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst>(i))
+        return false;
+      for (Value *op : i->operands())
+        if (!self(self, op))
+          return false;
+      expr->instructions.push_back(i);
+      return true;
+    }
+    Value *original = nullptr;
+    for (const auto &[key, value] : inputs) {
+      if (value != v)
+        continue;
+      Value *match = originals[key];
+      // A vanished header binding must not resolve to the initializer
+      // from a dominating block with the same declaration.
+      auto headerPhi = [](Value *value, BasicBlock *block) {
+        auto *phi = dyn_cast_or_null<PHINode>(value);
+        return phi && phi->getParent() == block;
+      };
+      if (!match || match->getType() != v->getType() || (original && original != match) ||
+          headerPhi(v, call->getParent()) != headerPhi(match, header)) {
+        reason = "missing, widened or ambiguous debug binding for " + std::get<0>(key).str();
+        return false;
+      }
+      original = match;
+    }
+    if (!original) {
+      reason = "no header debug variable for operand";
+      return false;
+    }
+    expr->inputs.emplace_back(v, original);
+    return true;
+  };
+  if (!collect(collect, expr->result))
+    return reason;
+  Candidate c{header, {}, {}};
+  c.witness = std::move(expr);
+  out.push_back(std::move(c));
+  return {};
+}
 
 bool refutedByValues(const Candidate &c, const CandidateValues &values) {
   if (c.allowed.empty() || c.ifSignedLE)
@@ -358,7 +518,7 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         !c.modulus && !c.ifSignedLE && !c.allowed.empty() &&
         !c.allowed.front().isFullSet()) {
       bounded.insert(c.terms.front().first);
-      if (!c.allowed.front().isSingleElement())
+      if (c.allowed.size() > 1 || !c.allowed.front().isSingleElement())
         varyingAtHeader.emplace(c.header, c.terms.front().first);
     }
   SmallPtrSet<Function *, 16> reachable;
@@ -371,6 +531,46 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       if (auto *call = dyn_cast<CallBase>(&i))
         if (Function *callee = ir::calledFunction(*call))
           work.push_back(callee);
+  }
+  // This family uses one-iteration checks. A nested loop (also through a
+  // call) instead needs an exit relation: assuming header correlations
+  // there triggers the inner-transition refinement machinery and its much
+  // larger obligations. Keep these templates in flat loop components.
+  // This is a CFG/call-graph test, independent of task size or solve time.
+  // Mark descendants too: proposing at the inner header would reintroduce
+  // the same obligations into its enclosing step.
+  SmallPtrSet<const BasicBlock *, 32> nestedHeaders;
+  for (Function *f : reachable) {
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    for (Loop *outer : li) {
+      SmallPtrSet<const BasicBlock *, 16> headers;
+      for (Loop *loop : outer->getLoopsInPreorder())
+        headers.insert(loop->getHeader());
+      SmallVector<Function *, 16> callees;
+      auto callsIn = [&](const BasicBlock &block) {
+        for (const Instruction &i : block)
+          if (auto *call = dyn_cast<CallBase>(&i))
+            if (Function *callee = ir::calledFunction(*call); callee && !callee->isDeclaration())
+              callees.push_back(callee);
+      };
+      for (const BasicBlock *block : outer->blocks())
+        callsIn(*block);
+      SmallPtrSet<Function *, 16> seen;
+      while (!callees.empty()) {
+        Function *callee = callees.pop_back_val();
+        if (!seen.insert(callee).second)
+          continue;
+        DominatorTree calleeDT(*callee);
+        LoopInfo calleeLI(calleeDT);
+        for (Loop *loop : calleeLI.getLoopsInPreorder())
+          headers.insert(loop->getHeader());
+        for (const BasicBlock &block : *callee)
+          callsIn(block);
+      }
+      if (headers.size() > 1 || seen.contains(f))
+        nestedHeaders.insert(headers.begin(), headers.end());
+    }
   }
   for (GlobalVariable &g : entry.getParent()->globals()) {
     if (g.isConstant() || !g.getValueType()->isIntegerTy())
@@ -461,7 +661,8 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
   std::vector<Candidate> out;
   auto propose = [&](const BasicBlock *header, const Value *left, const Value *right,
                      const std::vector<APInt> &constants) {
-    if (!varyingAtHeader.contains({header, left}) ||
+    if (nestedHeaders.contains(header) ||
+        !varyingAtHeader.contains({header, left}) ||
         !varyingAtHeader.contains({header, right}) ||
         (isa<PHINode>(left) && !live.contains(left)) ||
         (isa<PHINode>(right) && !live.contains(right)))
@@ -728,6 +929,221 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
   }
 }
 
+// Only propose a single pointwise store indexed by the sole header phi.
+// A conditional store is a proposal too. Preservation has to rule out holes.
+static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
+  auto *header = loop.getHeader();
+  if (loop.getParentLoop() || !loop.getSubLoops().empty() ||
+      !hasSingleElement(header->phis()))
+    return;
+  auto &counter = *header->phis().begin();
+  if (!counter.getType()->isIntegerTy() || counter.getType()->getIntegerBitWidth() < 8 ||
+      counter.getType()->getIntegerBitWidth() > 64)
+    return;
+  StoreInst *store = nullptr;
+  for (BasicBlock *bb : loop.blocks())
+    for (Instruction &i : *bb)
+      if (auto *w = dyn_cast<StoreInst>(&i)) {
+        if (store || !w->isSimple())
+          return;
+        store = w;
+      }
+  if (!store || !store->getValueOperand()->getType()->isIntegerTy())
+    return;
+  auto *gep = dyn_cast<GetElementPtrInst>(store->getPointerOperand());
+  if (!gep || gep->getNumIndices() != 1 || !loop.isLoopInvariant(gep->getPointerOperand()))
+    return;
+  Value *index = gep->getOperand(1);
+  if (isa<TruncInst, SExtInst, ZExtInst>(index))
+    index = cast<Instruction>(index)->getOperand(0);
+  unsigned bits = store->getValueOperand()->getType()->getIntegerBitWidth();
+  if (index != &counter || bits < 8 || bits > 64 || !isPowerOf2_32(bits) ||
+      header->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != bits / 8)
+    return;
+  Candidate c{header, {}, {}};
+  c.prefixStore = store;
+  out.push_back(std::move(c));
+}
+
+// A store through an opaque address can introduce an object missing
+// from the inclusion graph. Try its value together with the load hints.
+// A partial overwrite can change the offset, so propose only object IDs.
+// Entry and preservation still check the actual loaded pointer.
+static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
+                          ArrayRef<const StoreInst *> stores, std::vector<Candidate> &out) {
+  auto *header = loop.getHeader();
+  const auto &dl = header->getDataLayout();
+  SmallSetVector<const Value *, 8> targets, cells;
+  // Bound both the number of checks and the size of each disjunction.
+  constexpr unsigned limit = 16;
+  // Dominating stores supplement the graph even when their destination
+  // is opaque. The graph alone can also supply the entire proposal.
+  for (auto *s : stores)
+    if (dt.dominates(s, header)) {
+      targets.insert(s->getValueOperand());
+      if (targets.size() > limit)
+        return;
+    }
+  for (auto *bb : loop.blocks())
+    for (auto &i : *bb) {
+      auto *s = dyn_cast<StoreInst>(&i);
+      if (!s)
+        continue;
+      auto *load = dyn_cast<LoadInst>(getUnderlyingObject(s->getPointerOperand()));
+      if (!load)
+        continue;
+      auto slots = globalPointerSlots(*load);
+      if (slots.empty())
+        continue;
+      auto hints = graph.hints(load);
+      if (hints.empty())
+        continue;
+      for (auto [base, offset] : hints) {
+        if (!base)
+          targets.insert(ConstantPointerNull::get(cast<PointerType>(load->getType())));
+        else if (auto *g = dyn_cast<GlobalVariable>(base); g && !g->getAddressSpace())
+          targets.insert(base);
+        if (targets.size() > limit)
+          return;
+      }
+      for (auto [base, offset] : slots) {
+        auto *g = cast<GlobalVariable>(const_cast<Value *>(base));
+        auto *index = ConstantInt::get(dl.getIntPtrType(header->getContext()), offset);
+        cells.insert(ConstantExpr::getGetElementPtr(Type::getInt8Ty(header->getContext()), g, index));
+        if (cells.size() > limit)
+          return;
+      }
+    }
+  if (cells.empty() || targets.empty())
+    return;
+  auto addresses = std::make_shared<std::vector<const Value *>>(targets.begin(), targets.end());
+  for (const auto *cell : cells) {
+    Candidate c{header, {}, {}};
+    c.pointer = cell;
+    c.objectsOnly = true;
+    c.addresses = addresses;
+    out.push_back(std::move(c));
+  }
+}
+
+// Try a common finite domain for pointer phis and pointer cells.
+// Constants used to initialise pointers are only hints: the ordinary
+// candidate checks must also cover every alias, call and subsequent store.
+static void pointerSets(Loop &loop, DominatorTree &dt, Andersen &graph,
+                        std::vector<Candidate> &out) {
+  auto *header = loop.getHeader();
+  SmallSetVector<const Value *, 4> values, cells;
+  // A dominating store may select among several addresses. Include
+  // each alternative, including null, without enumerating paths.
+  SmallPtrSet<const Value *, 16> seen;
+  auto addressesOf = [&](const Value *value) {
+    SmallVector<const Value *, 8> pending{value};
+    while (!pending.empty()) {
+      auto *v = pending.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      auto *expr = dyn_cast<GEPOperator>(v);
+      if (isa<GlobalVariable, ConstantPointerNull>(v) ||
+          (expr && isa<ConstantExpr>(expr) && expr->hasAllConstantIndices() &&
+           !expr->getType()->getPointerAddressSpace() &&
+           isa<GlobalVariable>(expr->getPointerOperand())))
+        values.insert(v);
+      else if (auto *select = dyn_cast<SelectInst>(v)) {
+        pending.push_back(select->getTrueValue());
+        pending.push_back(select->getFalseValue());
+      } else if (auto *phi = dyn_cast<PHINode>(v)) {
+        for (const Value *incoming : phi->incoming_values())
+          pending.push_back(incoming);
+      } else if (auto *call = dyn_cast<CallInst>(v)) {
+        // Directly returned static addresses are hints too. Both entry
+        // and preservation still check the real return on each path.
+        if (auto *f = call->getCalledFunction(); f && seen.insert(f).second)
+          for (const BasicBlock &bb : *f)
+            if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+              if (auto *address = dyn_cast_or_null<Constant>(ret->getReturnValue());
+                  address && address->getType() == call->getType())
+                pending.push_back(address);
+      }
+    }
+  };
+  for (const PHINode &phi : header->phis())
+    if (phi.getType()->isPointerTy() && !phi.getType()->getPointerAddressSpace()) {
+      cells.insert(&phi);
+      for (auto [base, off] : graph.hints(&phi)) {
+        if (!base)
+          values.insert(ConstantPointerNull::get(cast<PointerType>(phi.getType())));
+        else if (auto *g = dyn_cast<GlobalVariable>(base); g && !off &&
+                 g->getType() == phi.getType())
+          values.insert(g);
+      }
+      for (const Value *v : phi.incoming_values())
+        addressesOf(v);
+    }
+  if (cells.empty())
+    return;
+  const DataLayout &dl = header->getDataLayout();
+  for (const Instruction &i : instructions(header->getParent())) {
+    auto *s = dyn_cast<StoreInst>(&i);
+    if (!s || !s->isSimple() || !isa<GlobalVariable, ConstantPointerNull, SelectInst>(s->getValueOperand()) ||
+        !s->getValueOperand()->getType()->isPointerTy() ||
+        s->getValueOperand()->getType()->getPointerAddressSpace() ||
+        !isa<Constant>(s->getPointerOperand()) || s->getPointerAddressSpace() ||
+        !dt.dominates(s, header))
+      continue;
+    int64_t off;
+    auto *g = dyn_cast<GlobalVariable>(
+        GetPointerBaseWithConstantOffset(s->getPointerOperand(), off, dl));
+    if (!g || g->isDeclaration() || off < 0 || !g->getValueType()->isSized())
+      continue;
+    TypeSize size = dl.getTypeAllocSize(g->getValueType());
+    if (size.isScalable() || uint64_t(off) + dl.getPointerSize() > size.getFixedValue())
+      continue;
+    cells.insert(s->getPointerOperand());
+    addressesOf(s->getValueOperand());
+  }
+  if (values.empty())
+    return;
+  auto addresses = std::make_shared<std::vector<const Value *>>(values.begin(), values.end());
+  for (const Value *v : cells) {
+    Candidate c{header, {}, {}};
+    c.pointer = v;
+    c.addresses = addresses;
+    out.push_back(std::move(c));
+  }
+}
+
+// A memory value observed before an opaque call is a proposal only.
+// Require the normal initiation and preservation queries for each one.
+// Aliases and calls may refute it, in which case the step is replayed.
+static void stackCells(Loop &loop, DominatorTree &dt, std::vector<Candidate> &out) {
+  SmallPtrSet<const AllocaInst *, 8> cells;
+  bool opaque = false;
+  for (BasicBlock *bb : loop.blocks())
+    for (Instruction &i : *bb) {
+      if (auto *c = dyn_cast<CallBase>(&i)) {
+        auto *f = ir::calledFunction(*c);
+        opaque |= f && f->isDeclaration() && !f->isIntrinsic() && c->mayWriteToMemory() &&
+                  !f->getName().starts_with("__VERIFIER_");
+      }
+      if (auto *load = dyn_cast<LoadInst>(&i))
+        if (auto *a = dyn_cast<AllocaInst>(load->getPointerOperand());
+            a && a->isStaticAlloca() && !loop.contains(a) && load->isSimple() &&
+            a->getAllocatedType() == load->getType() && load->getType()->isIntegerTy())
+          cells.insert(a);
+    }
+  if (!opaque)
+    return;
+  for (auto *a : cells)
+    for (auto *user : a->users())
+      if (auto *store = dyn_cast<StoreInst>(user);
+          store && store->getPointerOperand() == a && !loop.contains(store) &&
+          dt.dominates(store, loop.getHeader()))
+        if (auto *c = dyn_cast<ConstantInt>(store->getValueOperand());
+            c && c->getType() == a->getAllocatedType())
+          out.push_back({loop.getHeader(), {{a, APInt(c->getBitWidth(), 1)}},
+                         {ConstantRange(c->getValue())}});
+}
+
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
                                            bool quotientProducts,
                                            CandidateCallOptions calls) {
@@ -737,9 +1153,19 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
   // scalar/recurrence claims often prove the loop without them, so use the
   // ordinary inconclusive-step retry rather than making eager obligations.
   if (additionalRecurrences) {
-    auto scalar = intervalCandidates(entry, calls);
+    bool forgotGlobals = false;
+    auto scalar = intervalCandidates(entry, calls, &forgotGlobals);
     for (auto &c : globalCellCandidates(entry, scalar))
       out.push_back(std::move(c));
+    // Optimistically preserving a cell through opaque calls gives a unary
+    // proposal, not evidence that it correlates with every bounded cell.
+    if (forgotGlobals) {
+      calls.proposePreserved = true;
+      for (const auto &c : intervalCandidates(entry, calls))
+        if (c.terms.size() == 1 && isa<GlobalVariable>(c.terms.front().first) &&
+            !is_contained(scalar, c))
+          out.push_back(c);
+    }
   }
   // A counting loop's phi reaches the object's size on its last test, so the
   // size bound would be wrong there and cost a restart; the intervals bound
@@ -748,6 +1174,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
   for (const Candidate &c : out)
     if (c.terms.size() == 1)
       bounded.insert(c.terms.front().first);
+  Andersen graph(entry);
   SmallPtrSet<Function *, 16> seen;
   SmallVector<Function *, 16> work{&entry};
   while (!work.empty()) {
@@ -755,6 +1182,33 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
     if (f->isDeclaration() || !seen.insert(f).second)
       continue;
     if (!additionalRecurrences) {
+      // A checked finite pointer set can keep the first symbolic load
+      // from expanding into a read at an arbitrary byte of every object.
+      SmallVector<const StoreInst *, 4> stores;
+      bool pointerPhi = false, indirectWrite = false;
+      for (auto &i : instructions(*f)) {
+        pointerPhi |= isa<PHINode>(i) && i.getType()->isPointerTy();
+        auto *s = dyn_cast<StoreInst>(&i);
+        if (!s)
+          continue;
+        // Skip building loop information only if no store can reach
+        // the load query in storedObjects.
+        indirectWrite |= isa<LoadInst>(getUnderlyingObject(s->getPointerOperand()));
+        if (s->isSimple() && !s->getPointerAddressSpace() &&
+            !isa<Constant>(s->getPointerOperand()) && isa<GlobalVariable>(s->getValueOperand()) &&
+            !s->getValueOperand()->getType()->getPointerAddressSpace())
+          stores.push_back(s);
+      }
+      if (pointerPhi || indirectWrite) {
+        DominatorTree dt(*f);
+        LoopInfo loops(dt);
+        if (pointerPhi)
+          for (Loop *loop : loops)
+            pointerSets(*loop, dt, graph, out);
+        if (indirectWrite)
+          for (Loop *loop : loops.getLoopsInPreorder())
+            storedObjects(*loop, dt, graph, stores, out);
+      }
       if (quotientProducts)
         quotientProductCandidates(*f, out);
       for (auto &c : differenceCandidates(*f))
@@ -771,6 +1225,10 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
             out.push_back(std::move(c));
       for (Loop *loop : loops.getLoopsInPreorder())
         sequentialRanges(*loop, loops, dt, out);
+      for (Loop *loop : loops) {
+        stackCells(*loop, dt, out);
+        writtenPrefix(*loop, out);
+      }
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
     }

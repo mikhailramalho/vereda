@@ -13,8 +13,5 @@ int main()
 }
 
 // Imported from ESBMC regression/k-induction-parallel/count_up_down
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: KNOWNBUG
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

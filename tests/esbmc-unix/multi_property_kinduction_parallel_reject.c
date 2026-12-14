@@ -11,8 +11,5 @@ int main()
   assert(x != 3);
 }
 // Imported from ESBMC regression/esbmc-unix/multi_property_kinduction_parallel_reject
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel --multi-property --max-k-step 10
-// MODE: FUTURE
-// EXPECT: ^ERROR: --k-induction-parallel cannot be combined with --multi-property$
-// Vereda: verdict none
+// EXPECT: ^VERIFICATION FAILED$

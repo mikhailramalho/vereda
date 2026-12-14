@@ -21,8 +21,5 @@ main()
 
 
 // Imported from ESBMC regression/k-induction-parallel/terminator_04
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel --std=gnu89
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

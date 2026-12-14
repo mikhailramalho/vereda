@@ -1,8 +1,7 @@
 // RUN: -m32 --property termination --unwind 3
 // RUN: -m64 --property termination --unwind 3
-// MODE: KNOWNBUG
 // EXPECT: ^TRUE$
-// A loaded successor remains unsupported: a cycle must not be proved terminating.
+// Every link advances toward null beyond the unwind bound.
 struct node { struct node *next; };
 int main(void) {
   struct node a[20] = {

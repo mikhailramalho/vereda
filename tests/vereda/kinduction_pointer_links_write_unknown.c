@@ -1,9 +1,9 @@
 // RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 1
+// EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: a loop pointer recurrence writing its link object
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// The error needs more than one base iteration. At this bound induction
-// must refuse the stale closure, rather than incorrectly proving safety.
+// A later write can invalidate the initial link closure. The bounded
+// base does not reach the error and induction must not prove safety.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 struct node { unsigned value; struct node *next; };

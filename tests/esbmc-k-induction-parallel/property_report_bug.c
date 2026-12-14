@@ -8,9 +8,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/k-induction-parallel/property_report_bug
-// Needs: --k-induction-parallel
 // RUN: --k-induction-parallel
-// MODE: FUTURE
 // EXPECT: ^  FAILED +\[main\.null-pointer-dereference\.1\]  line 7  dereference failure: NULL pointer$
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

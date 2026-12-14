@@ -1,7 +1,9 @@
 // Weighted ranks are reconstructed wide; original updates remain modular.
 #undef NDEBUG
 #include "walker/ranking.h"
+#include "walker/synthesis.h"
 #include "solver/solver.h"
+#include "solver/model.h"
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Dominators.h>
@@ -114,13 +116,59 @@ body:
   assert(loops.getTopLevelLoops().size() == 1);
   walker::Options options;
   return walker::ranking(*loops.getTopLevelLoops().front(), options, encoder, memory,
-      [&](encode::Term query, llvm::ArrayRef<encode::Term>, std::vector<APInt> &) {
+      [&](encode::Term query, llvm::ArrayRef<encode::Term> watch, std::vector<APInt> &values) {
         if (queries) ++*queries;
-        return solver.checkSatAssuming({terms.solverTerm(query)}) == camada::CheckResult::UNSAT;
+        auto answer = solver.checkSatAssuming({terms.solverTerm(query)});
+        if (answer == camada::CheckResult::SAT) {
+          vereda::solver::Model model(solver, terms);
+          for (auto term : watch) {
+            auto *value = model.value(term);
+            assert(value);
+            values.push_back(*value);
+          }
+        }
+        return answer == camada::CheckResult::UNSAT;
       });
 }
 
+// Lexicographic descent needs no coefficient as large as the range of
+// the second coordinate. One transition can reset it to any 64-bit value.
+// The callback counts two distinct nonincrease certificates followed by
+// the UNSAT residual. A single flattened weighted query cannot pass this.
+static void arbitraryReset() {
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto &s = **created;
+  encode::Terms t(s);
+  auto word = s.mkBVSort(64);
+  auto x = t.symbol("x", word), y = t.symbol("y", word);
+  auto fresh = t.symbol("reset", word);
+  auto zero = t.bv(0, 64), one = t.bv(1, 64);
+  auto reset = t.eq(y, zero);
+  auto nx = t.ite(reset, t.sub(x, one), x);
+  auto ny = t.ite(reset, fresh, t.sub(y, one));
+  unsigned proofs = 0;
+  bool ranked = walker::synthesise(t, t.ugt(x, zero), {x, y}, {nx, ny},
+      [&](encode::Term query, ArrayRef<encode::Term> watch, std::vector<APInt> &values) {
+        auto answer = s.checkSatAssuming({t.solverTerm(query)});
+        if (answer == camada::CheckResult::UNSAT) {
+          ++proofs;
+          return true;
+        }
+        assert(answer == camada::CheckResult::SAT);
+        solver::Model model(s, t);
+        for (auto term : watch) {
+          auto *v = model.value(term);
+          assert(v);
+          values.push_back(*v);
+        }
+        return false;
+      });
+  assert(ranked && proofs == 3);
+}
+
 int main() {
+  arbitraryReset();
   struct Case {
     unsigned width, coefficient;
     bool unchanged, bounds, expected;
@@ -135,7 +183,7 @@ int main() {
     cases.push_back({width, 3, false, true, true, {.subtract = true, .reverse = true}});
     cases.push_back({width, 3, false, true, false, {.cycle = true}});
     cases.push_back({width, 3, false, false, false, {.signedGuard = true}});
-    cases.push_back({width, 3, false, true, false, {.recognized = false}});
+    cases.push_back({width, 3, false, true, true, {.recognized = false}});
   }
   // The exit multiplies the i8 header phi directly. With coefficient 17,
   // two extra bits cannot represent the reconstructed rank without wrapping.

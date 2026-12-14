@@ -1,7 +1,8 @@
-// Stage ir: closed static memory addresses for exact recurrent-state proofs.
+// Stage ir: the complete memory footprint for exact recurrent-state proofs.
 #pragma once
 #include "util/assert.h"
 #include <cstdint>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
@@ -70,44 +71,18 @@ inline bool recurrentOverflowField(const llvm::Instruction &i) {
   return e && e->getNumIndices() == 1 && *e->idx_begin() < 2 &&
          recurrentOverflow(e->getAggregateOperand());
 }
-// Every intermediate address stays within the same statically sized object.
-// Thus an inbounds promise on these constant GEPs cannot introduce poison.
-inline const llvm::GlobalVariable *recurrentGlobal(const llvm::Value *v,
-                                                   const llvm::DataLayout &dl,
-                                                   uint64_t bytes = 0,
-                                                   uint64_t align = 1) {
-  uint64_t offset = 0;
-  while (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
-    unsigned bits = dl.getIndexTypeSizeInBits(gep->getType());
-    if (!bits || bits > 64 || gep->getInRange() ||
-        !recurrentIntegerObject(gep->getSourceElementType()))
-      return nullptr;
-    uint64_t max = (uint64_t(1) << (bits - 1)) - 1;
-    for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep);
-         it != end; ++it) {
-      auto *index = llvm::dyn_cast<llvm::ConstantInt>(it.getOperand());
-      if (!index || index->isNegative() ||
-          index->getValue().getActiveBits() >= bits)
-        return nullptr;
-      uint64_t stride = dl.getTypeAllocSize(it.getIndexedType());
-      uint64_t n = index->getZExtValue();
-      if (offset > max || (stride && n > (max - offset) / stride))
-        return nullptr;
-      offset += n * stride;
-    }
-    v = gep->getPointerOperand();
-  }
-  auto *g = llvm::dyn_cast<llvm::GlobalVariable>(v);
-  if (!g || !g->hasInitializer() || g->isThreadLocal() ||
-      g->isExternallyInitialized() ||
-      !recurrentIntegerObject(g->getValueType()) ||
-      !recurrentInitialiser(g->getInitializer()))
-    return nullptr;
-  uint64_t size = dl.getTypeAllocSize(g->getValueType());
-  return offset <= size && bytes <= size - offset &&
-                 g->getAlign().valueOrOne().value() >= align &&
-                 offset % align == 0
-             ? g
-             : nullptr;
-}
+// Half-open union of the bytes an instruction may access at one root.
+struct RecurrentRange {
+  const llvm::Value *root;
+  uint64_t begin, end;
+};
+using RecurrentMemory =
+    llvm::DenseMap<const llvm::Instruction *, llvm::SmallVector<RecurrentRange, 2>>;
+
+// Both the original input and the prepared program must have a complete
+// access plan. Callers have already ruled out recursion and unknown effects.
+bool recurrentMemory(llvm::Function &entry, const llvm::DenseMap<llvm::Function *, bool> &functions,
+                     bool prepared, RecurrentMemory &plan);
+bool recurrentAllocation(const llvm::CallInst &c);
+bool recurrentArrayCall(llvm::CallInst &c, bool prepared);
 } // namespace vereda::ir
