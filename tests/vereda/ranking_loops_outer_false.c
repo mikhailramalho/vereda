@@ -2,7 +2,7 @@
 // RUN: -m64 --property termination --max-k-step 2
 // EXPECT: ^VERIFICATION UNKNOWN
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// The outer transition cannot include the complete inner effect yet.
+// Even an arbitrary inner exit cannot justify strict descent when x can stutter.
 extern int __VERIFIER_nondet_int(void);
 int main(void) {
   unsigned long x = 10000;

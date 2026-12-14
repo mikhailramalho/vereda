@@ -18,9 +18,11 @@ static void checkCarried() {
   auto module = parseAssemblyString(R"(
 define void @f(i1 %more, i8 %n) {
 entry:
+  %slot = alloca i8
   br label %first
 first:
   %old = phi i8 [ %n, %entry ], [ %old, %first ]
+  %p = phi ptr [ %slot, %entry ], [ %p, %first ]
   br i1 %more, label %first, label %exit
 exit:
   %copy = phi i8 [ %old, %first ]
@@ -51,6 +53,16 @@ end:
   assert(c.terms.size() == 2 && c.terms[0].first == &second->front() &&
          c.terms[0].second * three == one &&
          cast<ConstantInt>(c.terms[1].first)->isOne() && c.terms[1].second * three == one);
+  // A pointer-set fact has no integer range. The later LCSSA equality
+  // must still recover the ordinary integer fact and nothing else.
+  const auto *slot = &f.getEntryBlock().front();
+  Candidate pointer{first, {}, {}};
+  pointer.pointer = first->front().getNextNode();
+  pointer.addresses =
+      std::make_shared<std::vector<const Value *>>(1, slot);
+  Candidate cell{first, {{&first->front(), one}, {slot, -one}}, {ConstantRange(one)}};
+  assert(!sourceInvariant(pointer) && !sourceInvariant(cell));
+  assert(carriedInvariants({&pointer, &cell, &fact, &link}) == carried);
   assert(carriedInvariants({&fact}).empty());
   assert(carriedInvariants({&link}).empty());
   auto reject = [&](Candidate invalid) {
@@ -159,6 +171,23 @@ exit:
       auto guarded = c;
       guarded.ifSignedLE = std::pair{zero, n};
       assert(sourceInvariant(guarded));
+      // The same local needs all its bits in a signed guard, but a
+      // checked low-bit congruence can survive a partial observation.
+      vereda::ir::WitnessBits bits;
+      auto records = module->getFunction("f")->getEntryBlock().front().getDbgRecordRange();
+      auto *local = cast<DbgVariableRecord>(*records.begin()).getVariable();
+      bits.low[local] = 1;
+      assert(!sourceInvariant(guarded, {}, &bits));
+      auto projected = ordinary;
+      projected.terms.front().first = n;
+      assert(!sourceInvariant(projected, {}, &bits));
+      projected.modulus = APInt(width, 3);
+      assert(!sourceInvariant(projected, {}, &bits));
+      projected.modulus = APInt(width, 4);
+      auto parity = sourceInvariant(projected, {}, &bits);
+      assert(parity && parity->second.find("% 2ULL") != std::string::npos);
+      bits.low[local] = 0;
+      assert(!sourceInvariant(projected, {}, &bits));
       auto unavailable = guarded;
       unavailable.ifSignedLE->second = module->getFunction("f")->getArg(0);
       assert(!sourceInvariant(unavailable));
@@ -185,6 +214,22 @@ exit:
             {{unavailableModule->getGlobalVariable("i", true), APInt(width, 1)}}, c.allowed};
         missing.ifSignedLE = std::pair{zero, unavailableModule->getFunction("f")->getArg(1)};
         assert(!sourceInvariant(missing));
+      }
+      // A snapshot may be read as the cell only if every path to the
+      // header preserves it, including the first entry and the backedge.
+      for (unsigned write : {0u, 1u, 2u}) {
+        auto ir = text;
+        std::string ty = "i" + std::to_string(width);
+        std::string store = "  store " + ty + " 1, ptr @i\n";
+        ir.insert(ir.find("  br label %head"), "  %snapshot = load " + ty +
+                  ", ptr @i\n" + (write == 1 ? store : ""));
+        if (write == 2)
+          ir.insert(ir.rfind("  br label %head"), store);
+        auto loaded = parseAssemblyString(ir, diagnostic, context);
+        assert(loaded);
+        auto &entry = loaded->getFunction("f")->getEntryBlock();
+        Candidate snapshot{entry.getNextNode(), {{&entry.front(), APInt(width, 1)}}, c.allowed};
+        assert(sourceInvariant(snapshot).has_value() == (write == 0));
       }
       for (unsigned guard : {0u, 1u, 2u}) {
         // Keep the sanitizer pass from instrumenting thousands of locals

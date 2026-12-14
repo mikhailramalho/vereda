@@ -342,6 +342,8 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   }
   if (firstHeap >= mark.objects)
     firstHeap = SIZE_MAX;
+  while (!history.empty() && history.back() >= mark.objects)
+    history.pop_back();
   objects.resize(mark.objects);
   codeAddresses.resize(mark.codeAddresses);
   reserved = mark.reserved;
@@ -377,6 +379,38 @@ void Memory::allocateGlobals(const Module &m,
                              t.boolean(true), exposed(&f), Kind::Code);
       objects.back().constant = &f;
     }
+}
+
+std::optional<APInt> Memory::knownGlobal(
+    const CellMap &known, const GlobalVariable &g,
+    function_ref<const APInt *(Term)> value) const {
+  auto *type = dyn_cast<IntegerType>(g.getValueType());
+  if (!type || type->getBitWidth() > 64 || g.isConstant())
+    return std::nullopt;
+  Term p = globalIfAny(&g);
+  if (!p)
+    return std::nullopt;
+  auto start = key(p);
+  if (!start)
+    return std::nullopt;
+  unsigned w = type->getBitWidth();
+  SmallVector<Term, 8> bytes;
+  for (unsigned i = 0; i < w; i += 8) {
+    const auto *cell = known.find({start->first, start->second + i / 8});
+    if (!cell || !cell->data || !cell->data.isBV() || cell->data.width() != 8)
+      return std::nullopt;
+    bytes.push_back(cell->data);
+  }
+  // Memory accepts little-endian targets only. Discard any high
+  // padding bits just as an integer load would.
+  uint64_t bits = 0;
+  for (unsigned i = 0; i < bytes.size(); ++i) {
+    const APInt *byte = value(bytes[i]);
+    if (!byte || byte->getBitWidth() != 8)
+      return std::nullopt;
+    bits |= byte->getZExtValue() << (8 * i);
+  }
+  return APInt(64, bits).zextOrTrunc(w);
 }
 
 Term Memory::global(const GlobalValue *g) const {
@@ -608,6 +642,19 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
 }
 
 Term Memory::fromAddress(Term a) {
+  if (hasHistory()) {
+    // An integer can encode a previous generation no longer represented
+    // by a concrete layout row. Keep the normal decode as an alternative.
+    unsigned budget = 32;
+    DenseMap<const void *, Term> memo;
+    Term p = fromAddress(a, budget, memo);
+    for (uint64_t id : history) {
+      Term take = t.symbol("history.address#" + std::to_string(fresh++), s.mkBoolSort());
+      Term obj = t.bv(id, ObjBits);
+      p = t.ite(take, ptr(obj, t.sub(a, base(obj))), p);
+    }
+    return p;
+  }
   if (!slotAddresses) {
     unsigned budget = 32;
     llvm::DenseMap<const void *, Term> memo;
@@ -2998,6 +3045,28 @@ Memory::TableBytes Memory::tableBytes(Term root) {
   return result;
 }
 
+bool Memory::stablePointerSource(const State &st, Term slot, Term value, Term guard) {
+  // Integer bytes are decoded against the allocation table at load time.
+  // Zero remains null. Otherwise require stored pointer provenance matching
+  // the loaded object, which the closure has checked is a real object.
+  if (t.isTrue(isNull(value)))
+    return true;
+  // load() may have selected the non-null arm of a stored allocation
+  // result. Compare its tag under the same header guard.
+  Term tag = readByte(st, slot).prov, c, x, y;
+  while (!t.isTrue(t.eq(tag, object(value)))) {
+    if (!guard || !t.projectedChoice(tag, c, x, y))
+      return false;
+    if (t.entails(guard, c))
+      tag = x;
+    else if (t.entails(guard, t.lnot(c)))
+      tag = y;
+    else
+      return false;
+  }
+  return true;
+}
+
 Term Memory::load(State &st, Term p, Type *ty) {
   p = nonNull(p);
   // Distribute only choices of slots in fixed objects. Other leaves can be
@@ -3864,6 +3933,244 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
   return result;
 }
 
+Term Memory::headerTag(Term choice) {
+  Term tag = t.bv(IntProvenance, ObjBits);
+  if (trackGarbage) {
+    Term garbage = t.bv(GarbageProvenance, ObjBits);
+    tag = t.ite(t.eq(choice, garbage), garbage, tag);
+  }
+  // Keep the finite alternatives explicit. Even after select/lambda
+  // reduction candidates() must discover private, unexposed addresses.
+  for (uint64_t id = 0; id < objects.size(); ++id) {
+    if (fieldOwners.count(id))
+      continue; // Split fields are storage, never pointer identities.
+    Term obj = t.bv(id, ObjBits);
+    tag = t.ite(t.eq(choice, obj), obj, tag);
+  }
+  return tag;
+}
+
+Term Memory::headerPointer() {
+  std::string name = "pre.pointer#" + std::to_string(fresh++);
+  Term bits = t.symbol(name + ".bits", s.mkBVSort(ptrBits));
+  Term tag = headerTag(t.symbol(name + ".tag", s.mkBVSort(ObjBits)));
+  // A pointer made from integer bits uses the ordinary integer conversion.
+  // For actual provenance, every offset (including one-past) is possible.
+  return t.ite(t.eq(tag, t.bv(IntProvenance, ObjBits)), fromAddress(bits), ptr(tag, bits));
+}
+
+Term Memory::historical(Term p) {
+  Term any = t.boolean(false);
+  for (uint64_t id : history)
+    any = t.lor(any, t.eq(object(p), t.bv(id, ObjBits)));
+  return any;
+}
+
+Term Memory::historicalLeak() {
+  // Even if every surviving reference names a released generation, another
+  // allocation at the very same site may be live and entirely unreachable.
+  return history.empty() ? t.boolean(false)
+                         : t.symbol("history.lost#" + std::to_string(fresh++), s.mkBoolSort());
+}
+
+Term Memory::heapRange(Term base, uint64_t delta, uint64_t bytes) {
+  Term c, x, y;
+  while (t.choice(base, c, x, y)) {
+    int pick = side(c, false);
+    if (pick < 0)
+      return {};
+    base = pick ? x : y;
+  }
+  auto k = key(base);
+  if (trackInit || !k || !k->first || k->first >= objects.size() ||
+      objects[k->first].kind != Kind::Heap || fieldStorage.count(k->first) ||
+      fieldOwners.count(k->first) || shifts.lookup(k->first) || hasHistory())
+    return {};
+  auto *size = t.constant(objects[k->first].size);
+  if (!size || size->ult(k->second) || size->getZExtValue() - k->second < delta ||
+      size->getZExtValue() - k->second - delta < bytes)
+    return {};
+  return ptr({k->first, k->second + delta});
+}
+
+void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
+                         unsigned sites, bool releases, ArrayRef<Term> slots,
+                         ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores) {
+  DenseSet<uint64_t> targets;
+  for (Term root : roots) {
+    bool unresolved = false;
+    for (uint64_t id : candidates(root, true, &unresolved)) {
+      if (id >= objects.size()) {
+        unknown = true;
+        break;
+      }
+      targets.insert(id);
+      if (auto owner = fieldOwners.find(id); owner != fieldOwners.end())
+        targets.insert(owner->second);
+    }
+    unknown |= unresolved;
+  }
+  // A subsequent indirect write through a slot can reach its entry
+  // value (already in roots) or any new value stored there. Check the
+  // entire union against every slot before changing any memory.
+  if (!stores.empty() && !unknown) {
+    DenseSet<Key> loaded;
+    SmallVector<Key, 8> offsets;
+    for (Term slot : slots) {
+      if (auto src = key(slot)) {
+        loaded.insert(*src);
+        offsets.push_back(*src);
+      } else
+        unknown = true;
+    }
+    for (auto [slot, value] : stores) {
+      auto k = key(slot);
+      if (!k || !k->first || k->first >= objects.size() ||
+          objects[k->first].kind != Kind::Static || fieldOwners.count(k->first) ||
+          fieldStorage.count(k->first) || shifts.lookup(k->first) || trackInit) {
+        unknown = true;
+        break;
+      }
+      offsets.push_back(*k);
+      // New allocations (including failure) are covered below.
+      if (value && loaded.contains(*k)) {
+        auto target = key(value);
+        if (!target)
+          unknown = true;
+        else
+          targets.insert(target->first);
+      }
+    }
+    // Partial overlaps can synthesize a different pointer from pieces
+    // of two stores. Coincident slots have a single last writer.
+    llvm::sort(offsets);
+    for (size_t i = 1; i < offsets.size(); ++i) {
+      auto [id, off] = offsets[i];
+      auto [prev, start] = offsets[i - 1];
+      if (id == prev && off != start && off - start < ptrBits / 8)
+        unknown = true;
+    }
+    for (auto [id, off] : offsets)
+      if (targets.contains(id))
+        unknown = true;
+  }
+  for (Term slot : slots) {
+    const APInt *id = t.constant(object(slot));
+    if (!id || targets.contains(id->getZExtValue()))
+      unknown = true;
+    // Even one overlapping byte can change the next indirect destination.
+    auto src = key(slot);
+    for (auto [p, bytes] : ranges) {
+      auto dst = key(p);
+      if (!src || !dst || (src->first == dst->first &&
+          src->second < dst->second + bytes && dst->second < src->second + ptrBits / 8))
+        unknown = true;
+    }
+  }
+  // A failed allocator returns null. An unchecked write through that
+  // result, including one reached through a wrapper, can hit object 0.
+  if (sites)
+    targets.insert(0);
+  for (unsigned i = 0; i < sites; ++i) {
+    // This is a tag, not one concrete block shared by every old pointer.
+    // Do not consume address space or require an allocation to succeed.
+    auto size = t.symbol("history.size#" + std::to_string(fresh++), s.mkBVSort(ptrBits));
+    allocate(size, 1, t.boolean(false), true, Kind::Heap, &st);
+    history.push_back(objects.size() - 1);
+    targets.insert(history.back());
+  }
+  if (releases || sites) {
+    for (uint64_t id = firstHeap; id < objects.size(); ++id) {
+      if (objects[id].kind != Kind::Heap)
+        continue;
+      objects[id].possiblyFreed = true;
+      st.deadThrough = std::max(st.deadThrough, id);
+      auto dead = t.symbol("history.dead#" + std::to_string(fresh++), s.mkBoolSort());
+      st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
+    }
+    if (reuseFreed) {
+      st.freedCapacity = t.symbol("history.capacity#" + std::to_string(fresh++),
+                                  s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ptrBits + 1)));
+      st.heapLive = t.symbol("history.live#" + std::to_string(fresh++),
+                             s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ObjBits)));
+    }
+  }
+  // A full-width store of a fixed address or null updates data and
+  // provenance together. Independent choices retain the entry bytes
+  // and every possible last store. Allocation results use the ordinary
+  // whole-object havoc, without choosing one historical generation.
+  if (!unknown)
+    for (auto [slot, value] : stores) {
+      if (!value) {
+        targets.insert(key(slot)->first);
+        continue;
+      }
+      Term take = t.symbol("pre.store#" + std::to_string(fresh++), s.mkBoolSort());
+      Term bits = address(value);
+      for (unsigned i = 0; i < ptrBits / 8; ++i) {
+        Term at = bytePtr(slot, i);
+        auto old = readByte(st, at);
+        Term data = t.extract(bits, i * 8 + 7, i * 8);
+        writeByte(st, at, {t.ite(take, data, old.data), t.ite(take, object(value), old.prov)});
+      }
+    }
+  if (targets.empty() && ranges.empty() && !unknown)
+    return;
+  // All partitions share this selector array, indexed by the full
+  // (object, offset) pair. Different bytes never share a choice by fiat.
+  std::string name = "pre.memory#" + std::to_string(fresh++);
+  auto tags = s.mkArraySort(pointerSort(), s.mkBVSort(ObjBits));
+  Term selectors = t.symbol(name + ".tags", tags);
+  Term pick = t.symbol(name + ".pick", s.mkBVSort(ObjBits));
+  Term alternatives = headerTag(pick);
+  Term prov = t.lambda(tags, name + ".provenance", [this, selectors, pick, alternatives](Term j) {
+    return t.substitute(alternatives, pick, t.select(selectors, j));
+  });
+  auto &below = provenanceEdges(prov);
+  below.first = prov;
+  for (uint64_t id = 0; id < objects.size(); ++id)
+    if (!fieldOwners.count(id))
+      below.second.push_back({t.constArray(pointerSort(), t.bv(id, ObjBits)),
+                              std::nullopt, false, std::nullopt, true});
+  Term shared = t.symbol(name + ".data", s.mkArraySort(pointerSort(), s.mkBVSort(8)));
+  if (!unknown)
+    for (auto [p, bytes] : ranges)
+      for (uint64_t i = 0; i < bytes; ++i) {
+        Term at = bytePtr(p, i);
+        writeByte(st, at, {t.select(shared, at), t.select(prov, at)});
+      }
+  Term init;
+  if (trackInit)
+    init = t.symbol(name + ".init", s.mkArraySort(pointerSort(), s.mkBoolSort()));
+  for (uint64_t id = 0; id < objects.size(); ++id) {
+    if ((!unknown && !targets.contains(id)) || objects[id].constant || fieldOwners.count(id))
+      continue;
+    // Full-address partitions use disjoint indices (object, offset).
+    // One arbitrary array supplies independent bytes for every such pair.
+    // Keep separate map entries so later writes still update one partition.
+    // A projected index can alias another object's offset and needs its
+    // own array, as do the owner and partitions of split fields.
+    if (!owned.count(id) && !shifts.lookup(id) && !fieldStorage.count(id)) {
+      if (trackInit)
+        markInitialisedObject(st, id);
+      st.known.eraseObject(id);
+      st.separate.set({id, 0}, {shared, prov});
+    } else
+      havocObject(st, id, prov, true);
+    if (trackInit) {
+      // A byte copy can reset even an initially true flag. Retain only
+      // the flags of objects outside the write set.
+      st.objInit.eraseObject(id);
+      st.initFlushed.set({id, 0}, true);
+      Term prev = st.init, which = t.bv(id, ObjBits);
+      st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
+                         name + ".init." + std::to_string(id), [this, init, prev, which](Term j) {
+        return t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j));
+      });
+    }
+  }
+}
+
 void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
   if (ps.empty())
     return;
@@ -3909,12 +4216,13 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
                          });
     // Each possible edge is unconditional in the conservative graph. A
     // fresh selector here would be unrelated to the bytes' selectors and
-    // could incorrectly suppress a subsequent body call's writes.
+    // could incorrectly suppress a subsequent body call's writes. A
+    // possible target still cannot keep an allocation alive on exit.
     auto &below = provenanceEdges(cell.prov);
     below.first = cell.prov;
     for (Term p : ps)
       below.second.push_back({t.constArray(index, object(p)), std::nullopt,
-                              owned.count(id) != 0});
+                              owned.count(id) != 0, std::nullopt, true});
     st.separate.set({id, 0}, cell);
   }
 }
@@ -4008,7 +4316,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
       edges.push_back({t.constArray(pointerSort(),
                                     t.ite(where, t.bv(x, ObjBits),
                                           t.bv(IntProvenance, ObjBits))),
-                       std::nullopt, false});
+                       std::nullopt, false, std::nullopt, true});
     provenanceEdges(array) = {array, std::move(edges)};
     return array;
   };
@@ -4097,20 +4405,21 @@ void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
   havocObject(st, o, prov);
 }
 
-void Memory::havocObject(State &st, uint64_t o, Term prov) {
+void Memory::havocObject(State &st, uint64_t o, Term prov, bool header) {
   if (trackInit)
     markInitialisedObject(st, o);
   if (auto it = fieldStorage.find(o); it != fieldStorage.end())
     for (const FieldStorage &field : it->second.fields)
-      havocObject(st, field.object, prov);
+      havocObject(st, field.object, prov, header);
   unsigned shift = shifts.lookup(o); // an object of elements, as in fillObject
   SMTSortRef index = owned.count(o) ? s.mkBVSort(ptrBits - shift) : pointerSort();
   std::string id = std::to_string(fresh++);
   st.known.eraseObject(o);
-  // Element summaries have no per-byte provenance representation.
-  if (shift && !prov.isBV())
+  // Element partitions are certified scalar-only by the owner. Header
+  // havoc can use that certificate. Preserve the external-call guard for
+  // all other callers, which require a byte-level provenance array.
+  if (shift && !prov.isBV() && !header)
     throw Unsupported("an arbitrary-header external havoc of an object of elements");
-  // An object of elements holds no pointer.
   Term bytes = shift ? t.bv(IntProvenance, ObjBits)
                      : prov.isBV() ? t.constArray(index, prov) : prov;
   if (!shift && !prov.isBV() && owned.count(o)) {
@@ -4284,6 +4593,11 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             work.push_back(v);
           } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
             for (const ProvEdge &edge : it->second.second) {
+              // The header alphabet is a may-set for call effects. A
+              // guessed edge does not show that any byte keeps a heap
+              // allocation alive. Drop it from the leak proof entirely.
+              if (exact && edge.speculative)
+                continue;
               if (!edge.fromObject)
                 work.push_back(edge.array);
               // Pointers copied into another object than the one whose
@@ -4755,7 +5069,7 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
         else
           for (uint64_t to : objs)
             if (!st.separate.find({to, 0}))
-              edges.push_back({e.array, e.fromObject, e.byOffset, to});
+              edges.push_back({e.array, e.fromObject, e.byOffset, to, e.speculative});
       }
       edges.push_back({below.prov, std::nullopt, byOffset});
       provenanceEdges(after.prov) = {after.prov, std::move(edges)};

@@ -28,6 +28,6 @@ int main(void)
 }
 // Imported from ESBMC regression/k-induction/github_5224_pointer_write_helper
 // RUN: --k-induction --max-inductive-step 3
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL

@@ -2,6 +2,7 @@
 // The pump stays on at water == 1, so methane in the third round reaches
 // the error. This is the FAILED twin of the safe pump relation (#1384).
 // RUN: --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 7
+// EXPECT: Dropped loop invariant candidate .*water.*[+] 2[*].*pump.* on the original transition
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: Dropped loop invariant candidate .*water.*-2[*].*pump
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
