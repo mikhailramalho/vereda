@@ -36,7 +36,6 @@ llvm_map_components_to_libnames(llvm_libs core irreader support passes linker)
 add_library(libvereda STATIC
   src/analysis/memory_safety.cpp
   src/analysis/differences.cpp
-  src/analysis/explicit_state.cpp
   src/analysis/source_invariant.cpp
   src/analysis/andersen.cpp
   src/analysis/global_pointer_slots.cpp

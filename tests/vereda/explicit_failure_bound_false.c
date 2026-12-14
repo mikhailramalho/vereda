@@ -17,3 +17,6 @@ int main(void) {
     else state = 3;
   }
 }
+// Vereda: unmet EXPECT: Checking bound k = 4
+// MODE: FUTURE
+// Vereda: verdict FAILED

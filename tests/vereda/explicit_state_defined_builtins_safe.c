@@ -18,3 +18,6 @@ int main(void) {
     if (a != 1 || b != 0) reach_error();
   }
 }
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

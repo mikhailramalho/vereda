@@ -1,7 +1,5 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
-#include "analysis/explicit_state.h"
-#include "driver/bounds.h"
 #include "driver/parallel.h"
 #include "analysis/candidates.h"
 #include "analysis/octagons.h"
@@ -155,9 +153,6 @@ static cl::opt<bool> vlaSizeCheck(
 static cl::opt<bool> unlimitedScanfCheck(
     "unlimited-scanf-check",
     cl::desc("Check that a scanf string of no width fits its object (default on; =false disables)"),
-    cl::init(true));
-static cl::opt<bool> explicitStateSearch("explicit-state-search",
-    cl::desc("Prove concrete finite-input reactive loops by exhaustive state search"),
     cl::init(true));
 static vereda::driver::Parallel workers;
 static cl::opt<bool> kInductionParallel("k-induction-parallel",
@@ -2022,23 +2017,6 @@ static int run(int argc, char **argv) {
   }
   if (memoryProof())
     return finish(0);
-  unsigned initialBound = 1;
-  if (explicitStateSearch && (property == Property::All || property == Property::UnreachCall) &&
-      !dumpIRToo && !dumpSMTOnly && !dumpSMTToo && dumpDir.empty() &&
-      vereda::solver::available(solverKind)) {
-    std::optional<unsigned> failureBound;
-    if (auto states = vereda::analysis::explicitStates(
-            *fn, property == Property::UnreachCall ? &failureBound : nullptr)) {
-      results();
-      outs() << "\nExplicit-state search exhausted " << *states << " reachable states\n\n";
-      successful();
-      return finish(0);
-    }
-    if (failureBound)
-      if (auto bound = vereda::driver::failureStartBound(*failureBound, kStep, maxKStep,
-                                                        unlimitedKSteps))
-        initialBound = *bound;
-  }
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
   if (dumpSMTOnly && unlimitedKSteps)
@@ -2135,7 +2113,7 @@ static int run(int argc, char **argv) {
   std::vector<std::optional<StepInputs>> samples(stepHeaders.size());
   bool additionalHypotheses = false;
   std::map<const BasicBlock *, bool> witnessReached;
-  for (unsigned k = initialBound; unlimitedKSteps || k <= maxKStep; k += kStep) {
+  for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if (!workers.step() && (unlimitedKSteps || k + kStep <= maxKStep) &&
         k < std::min(unwindsAt, 2 * walked))
       continue;

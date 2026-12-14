@@ -1,7 +1,7 @@
-// RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 7 --k-step 2 --explicit-state-search=false
-// RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction-parallel --max-k-step 7 --k-step 2 --explicit-state-search=false
-// RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 7 --k-step 2 --explicit-state-search=false
-// RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction-parallel --max-k-step 7 --k-step 2 --explicit-state-search=false
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 7 --k-step 2
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction-parallel --max-k-step 7 --k-step 2
+// RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 7 --k-step 2
+// RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction-parallel --max-k-step 7 --k-step 2
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^TRUE$

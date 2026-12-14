@@ -14,3 +14,6 @@ int main(void) {
     if (x == 4294967295UL) state = 4294967295UL; else state = 0;
   }
 }
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN
