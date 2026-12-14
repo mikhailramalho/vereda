@@ -59,8 +59,12 @@ blame unused arrays. Returning UNKNOWN whenever PTRDIFF_MAX is exceeded
 would lose both guarded sort proofs. A SIZE_MAX threshold would spare
 those siblings but introduce a separate source-level policy. The labels
 remain unexplained by any invalid access on a defined LLVM execution.
+Whether an oversized request may end the path under valid-memsafety is
+left to #1825.
 
 [1]:
   https://gitlab.com/sosy-lab/benchmarking/sv-benchmarks/-/merge_requests/1370
 [2]: https://llvm.org/docs/LangRef.html#allocated-objects
 [3]: https://sv-comp.sosy-lab.org/2026/rules.php
+
+Follow-up issues: #1825.
