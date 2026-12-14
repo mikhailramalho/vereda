@@ -31,15 +31,15 @@ deref_constant_int_address).
   deref_garbage_sign), so no check is emitted there.
 - Constant addresses: an address the program writes as a constant that
   names none of its objects is invalid wherever it lies, not only in the
-  first page (natively, `vm.mmap_min_addr` is 65536 here and nothing is
-  mapped at such an address). main took `(char *)0x1000` or `0x10000` for
-  the memory outside the program, which is accessible (#137). Memory::
-  fromAddress marks its result for a constant address as invalid where it
-  is object 0 (where an exposed object lies at that address, it is that
-  object); a stored pointer made from such an address gets byte
-  provenance -4, read as an integer's, and a pointer read back from those
-  bytes is invalid. Only a store whose pointer may be such an address
-  uses -4, so other stores keep -1 and its shortcuts. Fresh outside
+  first page (natively, nothing is normally mapped at such an address).
+  main took `(char *)0x1000` or `0x10000` for the memory outside the
+  program, which is accessible (#137). Memory::fromAddress marks its
+  result for a constant address as invalid where it is object 0 (where an
+  exposed object lies at that address, it is that object); a stored
+  pointer made from such an address gets byte provenance -4 where it is
+  one, read as an integer's, and a pointer read back from those bytes is
+  invalid. Only a store whose pointer may be such an address, past the
+  first page, uses -4, so other stores keep -1 and its shortcuts. Fresh outside
   pointers have symbolic addresses and stay accessible past the first
   page. An address computed from a nondet integer, or from integers the
   program reads, stays the outside memory as on main: telling it from an
@@ -199,7 +199,7 @@ grow by a few hundred bytes, the fresh pointers' constraint and the new
 checks: deref_garbage from 2.7 to 8.8 KB, expired_return_recursive_fail
 from 0.9 to 3.5 KB, the memtrack_typed tests by 0.4 to 1.4 KB each.
 Pointer comparisons are as before (Memory::equal and the address order);
-the box has not measured solving time.
+solving time was not measured.
 
 Vereda's suite (ctest -L vereda, in two halves) passes: 2619 and 2619
 tests. The whole imported set passes after the re-marking.
@@ -209,5 +209,52 @@ from null by arithmetic (array_member_ptr_null_offset_read_fail,
 null_offset_int_read_fail), which this rule reports as an invalid pointer;
 and addresses computed from integers the program reads (not constants),
 which stay the accessible outside memory. #629 stays open for both.
+
+## Stored constant addresses on a guarded path
+
+A review found the mark lost in two places. `s->p = (int *)0x2000` in a
+calloc'd struct, read back under `if (nondet)`, gave TRUE (natively a SEGV
+at 0x2000); without the `if`, or with 8, it gave FALSE_DEREF, and
+`(int *)0x1000` read under `if (s->p)` gave TRUE as well.
+
+First, Memory::store kept provenance -4 only where firstPage(v, true)
+folded to true. For an address past the first page that condition is
+"no object lies there", as one may, so the store fell back to -1. The
+store now writes `ite(none, -4, -1)` where it may be such an address,
+none being that condition and the address being past the first page; one
+in the first page keeps -1, as a load finds it invalid from its bits, so
+a pointer that may be null, moved by a constant, is stored as before.
+
+Second, the walker binds a load's value as Encoder::assuming rewrites it
+under the path's facts, and the rewritten term had no entry in the
+first-page maps, which are keyed by term. A store of
+`take ? (int *)0x2000 : &value` read under `if (take)` lost the mark this
+way in a heap object or a global (a local kept it, as nothing folded).
+Encoder::assuming now calls Memory::rewritten, which gives the new term
+its own walk or the old entry where the two terms are equal.
+
+New tests, each at -m32 and -m64 under valid-memsafety:
+deref_stored_guard_{8,4096,8192}_{false,safe} (a constant stored in a
+heap object, read on a nondet path or under `if (s->p)`),
+deref_stored_choice_{heap,stack,global}_{false,safe} (a choice of the
+constant and a local's address, the read correlated with it),
+deref_stored_copy_global_{false,safe} (memcpy to a global, then `g.p[1]`)
+and deref_stored_replaced_safe (overwritten by a valid pointer before the
+read). main answers TRUE on all of them. Built natively with clang
+-fsanitize=address,undefined at -m64 and run with the nondet value 0 and
+1, every false test stops with a SEGV at its address and every safe one
+runs clean.
+
+The rewritten mem_inttoptr_offset_fail and
+assume_constant_pointer_address_fail keep their new forms: their
+original forms still answer SUCCESSFUL with this change, as they depend
+on objects lying in the first page (see Tests above), not on the mark.
+
+memtrack_list_linked, three runs each, total time reported: 3.84 s on
+main and 3.76 s with the change at -m64, 1.32 s and 1.31 s at -m32. The
+Vereda suite (ctest -L vereda) passes in full with the change and on
+main, the 395 imported tests whose names mention deref, pointer,
+memsafety, null or inttoptr pass with both, and check-guard-mutation
+catches all 20 mutations.
 
 Follow-up issues: #1688 (integer provenance; the two NULL-pointer property ids), #629.

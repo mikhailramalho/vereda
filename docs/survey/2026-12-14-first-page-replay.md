@@ -22,4 +22,6 @@ imports, 20 passed and five skipped. Three depend on permitting objects
 in the first page and two expect a different diagnostic for null plus
 an offset. See #629 and #1688 for remaining limitations.
 
+Follow-up issues: #629, #1688.
+
 [1]: https://github.com/mikhailramalho/vereda/actions/runs/49194990460
