@@ -1792,6 +1792,7 @@ static int run(int argc, char **argv) {
     unchecked.insert("integer-divide-by-zero");
   if (!vlaSizeCheck || property != Property::All)
     unchecked.insert("vla-bound");
+  vereda::ir::WitnessBits witnessBits;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
@@ -1805,7 +1806,9 @@ static int run(int argc, char **argv) {
                        property == Property::ValidMemSafety ||
                            (memoryLeakCheck && noReachableMemoryLeak),
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
-                       multiProperty, property == Property::Termination, endOverflows);
+                       multiProperty, property == Property::Termination, endOverflows,
+                       kInduction && property == Property::UnreachCall && !witnessFile.empty()
+                           ? &witnessBits : nullptr);
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
@@ -2584,7 +2587,7 @@ static int run(int argc, char **argv) {
         };
         auto emit = [&](const auto &candidate) {
           if (auto source = vereda::analysis::sourceInvariant(
-                  candidate, declarations ? declarations->getBuffer() : StringRef()))
+                  candidate, declarations ? declarations->getBuffer() : StringRef(), &witnessBits))
             invariants.push_back({source->first, source->second});
         };
         // Retirement clears step evidence. The all-visits proof is indexed
