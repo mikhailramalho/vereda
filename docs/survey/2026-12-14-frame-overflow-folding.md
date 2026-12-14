@@ -27,3 +27,5 @@ proved the overflow check. Changing the last input to 40000 made
 the second multiplication fail at both widths. All 168 targeted tests passed,
 including the summary tests, kinduction_havoc_elements_safe, ADPCM
 and 24_pids_01.
+
+Follow-up issues: #1834.

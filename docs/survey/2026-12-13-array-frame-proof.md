@@ -55,3 +55,5 @@ store example and a deliberately wrong assertion. Raw IR controls
 exercise a final header access, a 64-bit count spanning the full
 32-bit address space, and a 129-bit count which crashed the old span
 calculation. All three now unroll.
+
+Follow-up issues: #1834.
