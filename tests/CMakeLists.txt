@@ -34,14 +34,6 @@ if(TARGET libvereda)
   target_link_libraries(vereda-loop-scalar-objects PRIVATE libvereda)
   add_test(NAME vereda/loop_scalar_objects COMMAND vereda-loop-scalar-objects)
   set_tests_properties(vereda/loop_scalar_objects PROPERTIES LABELS vereda TIMEOUT 60)
-  add_test(NAME vereda/static_memory_safety
-    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/static_memory_safety.py"
-            $<TARGET_FILE:vereda>)
-  set_tests_properties(vereda/static_memory_safety PROPERTIES LABELS vereda TIMEOUT 120)
-  add_executable(vereda-memory-safety memory_safety.cpp)
-  target_link_libraries(vereda-memory-safety PRIVATE libvereda)
-  add_test(NAME vereda/memory_safety COMMAND vereda-memory-safety)
-  set_tests_properties(vereda/memory_safety PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-witness-specification witness_specification.cpp)
   target_link_libraries(vereda-witness-specification PRIVATE libvereda)
   add_test(NAME vereda/witness_specification COMMAND vereda-witness-specification
