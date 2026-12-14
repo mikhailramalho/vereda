@@ -95,45 +95,17 @@ caller is movdir64b, and in init it is tdxfv_abst_msr_read. Neither occurs
 in the transitive calls from setup or the precondition. The target and
 teardown appear after the entry cover. There were no indirect calls.
 
-## Apply the benchmark fix
-
-The [patch generator](../../contrib/tdx-cmpxchg.py) changes the success
-return to cmp_val, the value in memory before the exchange. Failure
-still returns the unchanged memory value. The patch covers the 16-bit
-C model in the generation header and all 776 preprocessed inputs that
-embed it. The .c sources include the header. YAML verdicts stay intact.
-
-Use a clean, disposable checkout of the revision above. Set repo to the
-Vereda checkout and benchmarks to the SV-Benchmarks checkout, both as
-absolute paths. Run these commands in a scratch directory.
-
-```sh
-python3 "$repo/contrib/tdx-cmpxchg.py" "$benchmarks" > tdx.diff
-git -C "$benchmarks" apply --check "$PWD/tdx.diff"
-git -C "$benchmarks" apply "$PWD/tdx.diff"
-```
-
-Clang 23.1.6 accepted all 776 patched inputs with -std=c11 -fsyntax-only.
-The probe below gives FALSE_REACH on the patched input. Running the
-generator again rejects the modified helper before emitting any patch.
-Vereda never applies this change automatically.
-
 ## Reproduce without induction
 
-Start with an unmodified checkout. Set sv to its c directory and repo
-to a built Vereda checkout. The control below uses the patched input
-from the previous section. Both runs use arbitrary lock words.
+Use absolute paths for repo (built Vereda checkout) and sv (the pinned
+sv-benchmarks c directory). In a scratch directory keep the original
+functions and use arbitrary lock words. The control changes one return.
 
 ```sh
 name=tdh_mr_finalize__invalid_input_hkid__cover_entry_havoc_memory
 src=$sv/intel-tdx-module/$name.i
-for f in lock.i control.i; do
-  input=$src
-  if [ "$f" = control.i ]; then
-    input=$benchmarks/c/intel-tdx-module/$name.i
-  fi
-  sed 's/^int main()/int original_main()/' "$input" > "$f"
-  cat >>"$f" <<'C'
+sed 's/^int main()/int original_main()/' "$src" > lock.i
+cat >>lock.i <<'C'
 
 extern unsigned __VERIFIER_nondet_uint(void);
 int main(void) {
@@ -147,6 +119,9 @@ int main(void) {
   return 0;
 }
 C
+sed '/\*sem = set_val;/{n;s/return set_val;/return cmp_val;/;}' lock.i \
+  > control.i
+for f in lock.i control.i; do
   "$repo/vereda.py" --bin "$repo/build/vereda" -m64 --unwind 1 \
     --property-file "$sv/properties/unreach-call.prp" "$f" || echo "exit $?"
 done
@@ -165,6 +140,6 @@ at the next word. Both builds gave the following counts.
 
 This isolates the contradiction. Changing the helper alone does not prove
 that every other precondition is satisfiable. The benchmark model and
-labels need review upstream. Vereda itself needs no change.
+labels need review upstream. No verifier semantics or fixtures changed.
 
 Follow-up issues: #1801.
