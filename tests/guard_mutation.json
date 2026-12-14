@@ -2,8 +2,8 @@
   {
     "name": "single-phi-origin",
     "file": "src/walker/walker.cpp",
-    "anchor": "if (root && v != root)",
-    "replacement": "if (false)",
+    "anchor": "if (roots.empty() || (shifted && roots.size() != 1))",
+    "replacement": "if (shifted && !roots.empty()) roots.erase(roots.begin(), roots.end() - 1); if (roots.empty())",
     "test": "tests/vereda/kinduction_phi_origin_false.c"
   },
   {

@@ -4115,13 +4115,14 @@ private:
     }
   };
 
-  // GEP, PHI and select preserve the provenance of one of their inputs.
-  // Recover the object only when every possible source is the same
-  // already-bound value. The offset still spans the full pointer width.
+  // A PHI/select cycle can only permute its entry values, even across
+  // many iterations. Give each PHI an independent choice. With GEPs,
+  // retain just a common object and forget the offset as before.
   Term inductionPointer(FunctionInfo &fi, Loop *l, PHINode &phi) {
     SmallVector<const Value *, 8> work{&phi};
     SmallPtrSet<const Value *, 16> seen;
-    const Value *root = nullptr;
+    SmallVector<const Value *, 4> roots;
+    bool shifted = false;
     while (!work.empty()) {
       const Value *v = work.pop_back_val();
       if (!seen.insert(v).second)
@@ -4132,9 +4133,10 @@ private:
         if (auto *p = dyn_cast<PHINode>(i))
           for (auto &u : p->incoming_values())
             work.push_back(u.get());
-        else if (auto *g = dyn_cast<GetElementPtrInst>(i))
+        else if (auto *g = dyn_cast<GetElementPtrInst>(i)) {
+          shifted = true;
           work.push_back(g->getPointerOperand());
-        else if (auto *s = dyn_cast<SelectInst>(i)) {
+        } else if (auto *s = dyn_cast<SelectInst>(i)) {
           work.push_back(s->getTrueValue());
           work.push_back(s->getFalseValue());
         } else
@@ -4144,15 +4146,22 @@ private:
       if (auto *i = dyn_cast<Instruction>(v)) {
         if (!current(fi.li, i, l) || !fi.dt.dominates(i, l->getHeader()))
           return mem.headerPointer();
-      } else if (!isa<Argument>(v))
+      } else if (!isa<Argument, GlobalVariable, ConstantPointerNull>(v))
         return mem.headerPointer();
-      if (root && v != root)
-        return mem.headerPointer();
-      root = v;
+      roots.push_back(v);
     }
-    Term fixed = root ? std::as_const(enc).bound(root) : Term{};
-    if (!fixed)
+    if (roots.empty() || (shifted && roots.size() != 1))
       return mem.headerPointer();
+    Term fixed;
+    for (const Value *v : roots) {
+      Term p = isa<Constant>(v) ? enc.value(v) : std::as_const(enc).bound(v);
+      if (!p)
+        return mem.headerPointer();
+      fixed = fixed ? t.ite(enc.fresh(Type::getInt1Ty(phi.getContext()), "pre.choice"), p, fixed)
+                    : p;
+    }
+    if (!shifted)
+      return fixed;
     Term off = enc.fresh(IntegerType::get(phi.getContext(), mem.pointerBits()),
                          "pre." + phi.getName().str() + ".offset");
     return mem.ptr(mem.object(fixed), off);
@@ -4200,6 +4209,15 @@ private:
       roots.push_back(p);
     }
     SmallVector<Term, 4> slots;
+    SmallVector<memory::Memory::HeaderStore, 4> stores;
+    for (auto [base, offset, value] : writes.assignments) {
+      if (writes.external || writes.releases || opts.uninitCheck)
+        roots.push_back(enc.value(base));
+      else {
+        Term slot = mem.advance(enc.value(base), t.bv(offset, mem.pointerBits()));
+        stores.push_back({slot, isa<CallBase>(value) ? Term{} : enc.value(value)});
+      }
+    }
     for (auto [base, offset, load] : writes.slots) {
       Term slot;
       if (isa<GlobalVariable>(base))
@@ -4263,7 +4281,7 @@ private:
         roots.push_back(enc.value(errnoObject));
     }
     mem.havocHeader(st, roots, writes.unknown || opaque,
-                    writes.sites.size(), writes.releases, slots, ranges);
+                    writes.sites.size(), writes.releases, slots, ranges, stores);
     if (!closure.empty() && !opts.uninitCheck)
       mem.havocLoopCall(st, closure);
     localeUnknown |= writes.external;

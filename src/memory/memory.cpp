@@ -3995,7 +3995,7 @@ Term Memory::heapRange(Term base, uint64_t delta, uint64_t bytes) {
 
 void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                          unsigned sites, bool releases, ArrayRef<Term> slots,
-                         ArrayRef<HeaderRange> ranges) {
+                         ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores) {
   DenseSet<uint64_t> targets;
   for (Term root : roots) {
     bool unresolved = false;
@@ -4010,6 +4010,50 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
     }
     unknown |= unresolved;
   }
+  // A subsequent indirect write through a slot can reach its entry
+  // value (already in roots) or any new value stored there. Check the
+  // entire union against every slot before changing any memory.
+  if (!stores.empty() && !unknown) {
+    DenseSet<Key> loaded;
+    SmallVector<Key, 8> offsets;
+    for (Term slot : slots) {
+      if (auto src = key(slot)) {
+        loaded.insert(*src);
+        offsets.push_back(*src);
+      } else
+        unknown = true;
+    }
+    for (auto [slot, value] : stores) {
+      auto k = key(slot);
+      if (!k || !k->first || k->first >= objects.size() ||
+          objects[k->first].kind != Kind::Static || fieldOwners.count(k->first) ||
+          fieldStorage.count(k->first) || shifts.lookup(k->first) || trackInit) {
+        unknown = true;
+        break;
+      }
+      offsets.push_back(*k);
+      // New allocations (including failure) are covered below.
+      if (value && loaded.contains(*k)) {
+        auto target = key(value);
+        if (!target)
+          unknown = true;
+        else
+          targets.insert(target->first);
+      }
+    }
+    // Partial overlaps can synthesize a different pointer from pieces
+    // of two stores. Coincident slots have a single last writer.
+    llvm::sort(offsets);
+    for (size_t i = 1; i < offsets.size(); ++i) {
+      auto [id, off] = offsets[i];
+      auto [prev, start] = offsets[i - 1];
+      if (id == prev && off != start && off - start < ptrBits / 8)
+        unknown = true;
+    }
+    for (auto [id, off] : offsets)
+      if (targets.contains(id))
+        unknown = true;
+  }
   for (Term slot : slots) {
     const APInt *id = t.constant(object(slot));
     if (!id || targets.contains(id->getZExtValue()))
@@ -4023,6 +4067,10 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
         unknown = true;
     }
   }
+  // A failed allocator returns null. An unchecked write through that
+  // result, including one reached through a wrapper, can hit object 0.
+  if (sites)
+    targets.insert(0);
   for (unsigned i = 0; i < sites; ++i) {
     // This is a tag, not one concrete block shared by every old pointer.
     // Do not consume address space or require an allocation to succeed.
@@ -4047,6 +4095,25 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                              s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ObjBits)));
     }
   }
+  // A full-width store of a fixed address or null updates data and
+  // provenance together. Independent choices retain the entry bytes
+  // and every possible last store. Allocation results use the ordinary
+  // whole-object havoc, without choosing one historical generation.
+  if (!unknown)
+    for (auto [slot, value] : stores) {
+      if (!value) {
+        targets.insert(key(slot)->first);
+        continue;
+      }
+      Term take = t.symbol("pre.store#" + std::to_string(fresh++), s.mkBoolSort());
+      Term bits = address(value);
+      for (unsigned i = 0; i < ptrBits / 8; ++i) {
+        Term at = bytePtr(slot, i);
+        auto old = readByte(st, at);
+        Term data = t.extract(bits, i * 8 + 7, i * 8);
+        writeByte(st, at, {t.ite(take, data, old.data), t.ite(take, object(value), old.prov)});
+      }
+    }
   if (targets.empty() && ranges.empty() && !unknown)
     return;
   // All partitions share this selector array, indexed by the full
