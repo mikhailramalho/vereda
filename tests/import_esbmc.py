@@ -871,6 +871,18 @@ ESBMC_ONLY = [
 
 # Single tests left out, by ESBMC path, with the reason.
 SKIPPED_TESTS = {
+    "cbmc/01_cbmc_ExternExtern2": "expects an ESBMC parsing error",
+    "cbmc/01_cbmc_Forward_Declaration2": "expects an ESBMC parsing error",
+    "cbmc/01_cbmc_Incomplete_Type1": "expects an ESBMC parsing error",
+    "cbmc/01_cbmc_Initialization2": "expects an ESBMC parsing error",
+    "esbmc/github_270_1": "expects an ESBMC parsing error",
+    "esbmc/github_4086_vla_in_struct": "expects an ESBMC parsing error",
+    "esbmc/ppc_macos_unknown_target": "expects an ESBMC parsing error",
+    "esbmc/pragma_unroll_undefined_macro_fail": "expects an ESBMC parsing error",
+    "esbmc/to_union_0_fail": "expects an ESBMC parsing error",
+    "esbmc/to_union_1_fail": "expects an ESBMC parsing error",
+    "esbmc/to_union_2_fail": "expects an ESBMC parsing error",
+    "extensions/vector_gcc_literal_init_false": "expects an ESBMC parsing error",
     "cbmc/01_cbmc_Pointer24": "increments an uninitialized pointer, which C leaves undefined; ESBMC's answer rests on its object model",
     "k-induction/github_6094": "checks ESBMC's own error for --base-k-step, a flag Vereda drops",
     "esbmc/interval_return_scanf_body_fail": "expects ESBMC's scanf model to run in place of the program's own scanf, which writes nothing",

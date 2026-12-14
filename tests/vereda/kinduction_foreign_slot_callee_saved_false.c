@@ -1,7 +1,7 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 8
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 8
+// EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: Inductive step unavailable: unsupported: .*foreign callee pointer
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);

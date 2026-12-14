@@ -2,6 +2,7 @@
 // small loops: what each proposes, and that a wrapping loop gets no interval.
 #undef NDEBUG
 #include "analysis/intervals.h"
+#include "analysis/octagons.h"
 #include "analysis/recurrences.h"
 #include "analysis/differences.h"
 #include "analysis/source_invariant.h"
@@ -306,7 +307,247 @@ exit:
   }
 }
 
+static void octagons() {
+  auto check = [](StringRef text) {
+    auto m = parse(text.str());
+    return described(octagonCandidates(*m->getFunction("main")));
+  };
+  // Implication is modulo the source width. Duplicate nonconstant terms
+  // must not silently lose their multiplicity, even for a prior equation.
+  auto module = parse(R"(
+@p = global i8 0
+@q = global i8 0
+define void @main(i8 %x, i8 %y, i1 %b) {
+entry:
+  ret void
+}
+)");
+  auto *fn = module->getFunction("main");
+  auto *head = &fn->getEntryBlock();
+  auto *x = fn->getArg(0), *y = fn->getArg(1), *b = fn->getArg(2);
+  APInt one(8, 1);
+  Candidate sum{head, {{x, one}, {y, one}}, {ConstantRange(APInt(8, 0))}};
+  assert(coversOctagon(sum, sum));
+  Candidate empty{head, {}, {}};
+  assert(!coversOctagon(empty, sum));
+  assert(!coversOctagon(sum, empty));
+  auto repeated = sum;
+  repeated.terms.push_back({y, one});
+  assert(!coversOctagon(repeated, sum));
+  assert(!coversOctagon(sum, repeated));
+  auto product = sum;
+  product.positiveProduct = std::pair{x, y};
+  assert(!coversOctagon(product, sum));
+  auto equality = sum;
+  equality.terms[1].second = -one;
+  auto parity = sum;
+  parity.modulus = APInt(8, 2);
+  assert(coversOctagon(equality, parity));
+  parity.modulus = APInt(8, 4);
+  assert(!coversOctagon(equality, parity));
+
+  // A unary bound follows from an earlier equation and another bound.
+  // A relation added concurrently must first survive a step itself.
+  Candidate ux{head, {{x, one}}, {ConstantRange(APInt(8, 1), APInt(8, 5))}};
+  Candidate uy{head, {{y, one}}, ux.allowed};
+  Candidate known[] = {equality, ux};
+  assert(!coversOctagon(equality, uy));
+  assert(!coversOctagon(ux, uy));
+  assert(preferExistingBasis(uy, known, {}));
+  assert(!preferExistingBasis(uy, {}, known));
+  known[0].terms.emplace_back(y, -one);
+  assert(!preferExistingBasis(uy, known, {}));
+  known[0] = equality;
+  known[0].terms.emplace_back(ConstantInt::get(x->getType(), 2), one);
+  assert(!preferExistingBasis(uy, known, {}));
+  uy.allowed[0] = ConstantRange(APInt(8, 3), APInt(8, 7));
+  assert(preferExistingBasis(uy, known, {}));
+
+  // Choosing a sparse basis is distinct from implication. Here p-q
+  // does not bound p+q. Both changing coordinates are determined by
+  // the queued equation, so only their independent bounds are needed
+  // for the proposal basis. A repeated q has even total coefficient.
+  auto *p = module->getGlobalVariable("p");
+  auto *q = module->getGlobalVariable("q");
+  Candidate pair{head, {{p, one}, {q, one}}, ux.allowed};
+  Candidate relation{head, {{p, one}, {q, -one}}, sum.allowed};
+  assert(!coversOctagon(relation, pair));
+  assert(preferExistingBasis(pair, {}, relation));
+  assert(!preferExistingBasis(pair, relation, {}));
+  relation.terms.emplace_back(q, -one);
+  assert(!preferExistingBasis(pair, {}, relation));
+  relation.terms.back().second = APInt(8, 2);
+  assert(preferExistingBasis(pair, {}, relation));
+  relation.positiveProduct = std::pair{x, y};
+  assert(!preferExistingBasis(pair, {}, relation));
+
+  Candidate yes{head, {{b, APInt(1, 1)}}, {ConstantRange(APInt(1, 1))}};
+  assert(coversOctagon(yes, yes));
+  for (unsigned n : {0, 1}) {
+    auto invalid = yes;
+    invalid.modulus = APInt(1, n);
+    assert(!coversOctagon(invalid, yes));
+    assert(!coversOctagon(yes, invalid));
+  }
+  // The guard is signed. Widening past the signed upper endpoint too
+  // early invents negative operands and destroys the odd stride.
+  auto stride = check(R"(
+define void @main(i32 %limit, i1 %coin) {
+entry:
+  %ok = icmp sle i32 %limit, 50000001
+  br i1 %ok, label %head, label %done
+head:
+  %x = phi i32 [ 0, %entry ], [ %next, %back ]
+  %trips = icmp slt i32 %x, %limit
+  br i1 %trips, label %back, label %done
+back:
+  %a = add i32 %x, 3
+  %b = add i32 %x, 6
+  %next = select i1 %coin, i32 %a, i32 %b
+  br label %head
+done:
+  ret void
+}
+)");
+  assert(is_contained(stride, std::string("%x urem 3 in [0,1)")));
+
+  auto literal = check(R"(
+@g = internal global i32 4
+define void @main(i1 %coin) {
+entry:
+  br label %head
+head:
+  %n = phi i32 [ 1, %entry ], [ %inc, %head ]
+  %step = load i32, ptr @g
+  %inc = add i32 %n, %step
+  %k = select i1 %coin, i32 4, i32 12
+  store i32 %k, ptr @g
+  br label %head
+}
+)");
+  assert(is_contained(literal, std::string("%n urem 4 in [1,2)")));
+  // Parallel edge substitution. Updating the first phi before reading the
+  // second would give {a,a}, losing the invariant a+b == 15.
+  auto swap = check(R"(
+define void @main() {
+entry:
+  br label %head
+head:
+  %a = phi i8 [ 3, %entry ], [ %b, %head ]
+  %b = phi i8 [ 12, %entry ], [ %a, %head ]
+  br label %head
+}
+)");
+  assert(is_contained(swap, std::string("%b + %a in [15,16)")));
+  auto cells = check(R"(
+@g = global i32 1
+define void @advance(i32 %amount) {
+  %old = load i32, ptr @g
+  %next = add i32 %old, %amount
+  store i32 %next, ptr @g
+  ret void
+}
+define void @main() {
+entry:
+  %x = alloca i32
+  store i32 1, ptr %x
+  br label %head
+head:
+  call void @advance(i32 4)
+  %old = load i32, ptr %x
+  %next = add i32 %old, 4
+  store i32 %next, ptr %x
+  br label %head
+}
+)");
+  assert(is_contained(cells, std::string("@g urem 4 in [1,2)")));
+  assert(is_contained(cells, std::string("%x urem 4 in [1,2)")));
+  assert(is_contained(cells, std::string("%x + -1*@g in [0,1)")));
+  // Neither 2^64 nor its high bit fits a signed machine integer. Preserve
+  // the high-bit stride, but lose the odd factor in 6 at a possible wrap.
+  auto wide = check(R"(
+define void @main() {
+entry:
+  br label %head
+head:
+  %a = phi i64 [ -1, %entry ], [ %next, %head ]
+  %b = phi i64 [ 1, %entry ], [ %sum, %head ]
+  %c = phi i1 [ true, %entry ], [ %flip, %head ]
+  %d = phi i128 [ 0, %entry ], [ %inc, %head ]
+  %e = phi i8 [ 0, %entry ], [ %small, %head ]
+  %next = add i64 %a, -9223372036854775808
+  %sum = add i64 %b, 6
+  %flip = xor i1 %c, true
+  %inc = add i128 %d, 1
+  %small = trunc i128 %inc to i8
+  br label %head
+}
+)");
+  assert(is_contained(wide, std::string("%a urem 9223372036854775808 in [9223372036854775807,-9223372036854775808)")));
+  assert(is_contained(wide, std::string("%b urem 2 in [1,2)")));
+  for (const auto &line : wide)
+    assert(!StringRef(line).starts_with("%c ") && !StringRef(line).starts_with("%d ") &&
+           !StringRef(line).starts_with("%e ") && !StringRef(line).starts_with("%b urem 6"));
+  // The source arc crosses zero with stride 512. All bits of the
+  // truncated values agree, including the sign bit and the i1 case.
+  auto trunc = parse(R"(
+define void @main(i1 %coin) {
+entry:
+  %p = select i1 %coin, i16 -111, i16 401
+  %a = trunc i16 %p to i8
+  %b = trunc i16 %p to i7
+  %c = trunc i16 %p to i1
+  %q = select i1 %coin, i16 -7, i16 5
+  %d = trunc i16 %q to i7
+  br label %head
+head:
+  %byte = phi i8 [ %a, %entry ], [ %a, %head ]
+  %odd = phi i7 [ %b, %entry ], [ %b, %head ]
+  %flag = phi i1 [ %c, %entry ], [ %c, %head ]
+  %rem = phi i7 [ %d, %entry ], [ %d, %head ]
+  br label %head
+}
+)");
+  auto low = octagonCandidates(*trunc->getFunction("main"));
+  unsigned fixed = 0;
+  for (const Candidate &c : low) {
+    unsigned w = c.allowed.front().getBitWidth();
+    if (c.modulus)
+      assert(c.modulus->getBitWidth() == w && c.modulus->ugt(1));
+    if (c.terms.size() != 1)
+      continue;
+    if (c.terms.front().first->getName() == "rem")
+      continue;
+    assert(!c.modulus);
+    assert(c.allowed.front().isSingleElement());
+    assert(c.allowed.front().getLower() == APInt(16, 401).trunc(w));
+    ++fixed;
+  }
+  assert(fixed == 3);
+  assert(is_contained(described(low), std::string("%rem urem 4 in [1,2)")));
+  // With no shared summaries this expands to 2^4096 leaf calls, and
+  // recursive evaluation would require 4096 C++ stack frames.
+  std::string deep = R"(
+define void @main() {
+entry:
+  br label %head
+head:
+  %i = phi i32 [ 1, %entry ], [ %next, %head ]
+  %next = call i32 @f0(i32 %i)
+  br label %head
+}
+)";
+  for (unsigned n = 0; n < 4096; ++n) {
+    std::string call = "call i32 @f" + std::to_string(n + 1) + "(i32 %x)\n";
+    deep += "define i32 @f" + std::to_string(n) + "(i32 %x) {\n"
+            "%a = " + call + "%b = " + call + "ret i32 %b\n}\n";
+  }
+  deep += "define i32 @f4096(i32 %x) { %y = add i32 %x, 2 ret i32 %y }";
+  assert(is_contained(check(deep), std::string("%i urem 2 in [1,2)")));
+}
+
 int main() {
+  octagons();
   nestedCellRelations();
   globalCellRelations();
   descriptionText();
@@ -495,7 +736,26 @@ exit:
 latch:
 )");
   assert(described(intervalCandidates(*overwritten->getFunction("main"))) ==
-         Strings{"@cell in [0,101)"});
+         (Strings{"@cell in [0,101)", "@cell in [0,1) or [100,101)"}));
+
+  // A promoted cell can retain itself or choose adjacent and disjoint
+  // constants. Preserve the hole even across the signed boundary at zero.
+  auto promoted = parse(R"(
+define i32 @main() {
+entry:
+  br label %head
+head:
+  %s = phi i32 [ -1, %entry ], [ %next, %head ]
+  %input = call i32 @__VERIFIER_nondet_uint()
+  %a = icmp eq i32 %input, 1
+  %b = icmp eq i32 %input, 2
+  %keep = select i1 %a, i32 0, i32 %s
+  %next = select i1 %b, i32 7, i32 %keep
+  br label %head
+}
+)");
+  auto domains = described(intervalCandidates(*promoted->getFunction("main")));
+  assert(is_contained(domains, "%s in [-1,1) or [7,8)"));
   auto initialized = cell("", "");
   assert(described(intervalCandidates(*initialized->getFunction("main"))) ==
          Strings{"@cell in [0,1)"});

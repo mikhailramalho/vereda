@@ -1,6 +1,6 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 1
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 1
-// EXPECT: writing an object that may hold pointers
+// EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: ^VERIFICATION UNKNOWN
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);

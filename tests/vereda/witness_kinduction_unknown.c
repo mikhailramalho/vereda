@@ -1,5 +1,5 @@
 // x stays even, but a havocked odd x that reaches 101 satisfies the
-// inductive step at every k (3 is invertible modulo 2^32), and the base case
+// inductive step at every k (the xor and odd multiplier are invertible), and the base case
 // never ends the loop: the run is UNKNOWN and writes no witness.
 // RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --witness -
 // RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --witness -
@@ -14,7 +14,7 @@ int main(void) {
   while (__VERIFIER_nondet_uint()) {
     if (x == 101)
       reach_error();
-    x = 3 * x + 2;
+    x = 3 * (x ^ 2u);
   }
   return 0;
 }
