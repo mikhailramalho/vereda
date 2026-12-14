@@ -28,7 +28,7 @@ gave the following times in seconds from the verifier logs.
 | 86be83bce | 1 | .001 | .114 | .040 | 25.126 | killed in solve 20 |
 | patched | 1 | .002 | 4.899 | 0 | 0 | complete base proof |
 
-A scratch build of 86be83bce logged the header, active inner transitions
+A build of 86be83bce logged the header, active inner transitions
 and query group on each solve. Ten inner-cut retries add transitions for
 the mean, variance and output loops. Dropping each of the three outer
 candidates restarts dependent steps. With all three inner transitions and
@@ -71,7 +71,7 @@ including geo3-ll2 (no-overflow, expected false). Each run uses the same
 front end, incremental BMC and k-induction, a 60 s kill limit and at most
 two simultaneous verifiers on CPUs 60–69.
 
-The supplied bd20445e2 binary predates #1554 and proves batchnorm_2 in
+The bd20445e2 binary predates #1554 and proves batchnorm_2 in
 5.22 s. The main baseline here is the clean build of 046405fd8 (origin/main)
 that reproduces the timeout. The parent comparison is restricted to main
 timeouts and disagreements. Times include the front end for the sample.
@@ -99,7 +99,7 @@ candidate stopping folded base unrolling.
 Both new tests use only a defined reach_error trap and have runs for each
 data model. Native Clang with ASan and UBSan exits normally for the safe
 test and takes the deliberate trap for the false test. LeakSanitizer process
-inspection fails in the sandbox, so native validation disables leak detection.
+inspection fails in the test environment, so native validation disables leak detection.
 The unchanged recursified tests and original two gained benchmarks retain
 two array summaries and their bound-1 results on both data models.
 
@@ -153,7 +153,7 @@ parent and main, recursified — 0 common answers, 0.000 s and 0.000 s.
 
 parent and main, combined — 0 common answers, 0.000 s and 0.000 s.
 
-There are 11 verdict changes from main, all recovered answers. The table includes every measured task, the selected property and wall time in seconds. S means SUCCESSFUL, F means FAILED, T means timeout, and a dash means the parent was outside the requested subset. The parent, main and patched results appear in that order.
+There are 11 verdict changes from main, all recovered answers. The table includes every measured task, the selected property and wall time in seconds. S means SUCCESSFUL, F means FAILED, T means timeout, and a dash means the parent was outside the chosen subset. The parent, main and patched results appear in that order.
 
 | Task | Property | Parent | Main | Patched |
 |---|---|---|---|---|
@@ -421,4 +421,4 @@ There are 11 verdict changes from main, all recovered answers. The table include
 
 The recovered answers are batchnorm_0_safe.c-amalgamation, batchnorm_11_unsafe.c-amalgamation, batchnorm_1_unsafe.c-amalgamation, batchnorm_2_safe.c-amalgamation, batchnorm_3_unsafe.c-amalgamation, batchnorm_4_safe.c-amalgamation, batchnorm_5_unsafe.c-amalgamation, batchnorm_6_safe.c-amalgamation, batchnorm_7_unsafe.c-amalgamation, batchnorm_8_safe.c-amalgamation, poly_4_4_4_4_thresh_0_safe.c-amalgamation.
 
-Follow-up issues: floating-point base solving for the remaining batchnorm and poly timeouts, overflow base solving for geo3-ll2, the remaining recursified timeouts, and loop retirement after actual inner cuts (#1658).
+Follow-up issues: #1835, #1658.
