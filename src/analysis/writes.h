@@ -22,6 +22,14 @@ struct HeaderWrites {
     const llvm::LoadInst *load;
   };
   llvm::SmallVector<Slot, 4> slots;
+  // Whole-slot stores of a global address, null or a fresh allocation.
+  // Their sources bound the targets of later indirect writes.
+  struct Assignment {
+    const llvm::GlobalVariable *base;
+    uint64_t offset;
+    const llvm::Value *value;
+  };
+  llvm::SmallVector<Assignment, 4> assignments;
   struct Range {
     const llvm::Value *base;
     uint64_t offset, bytes;

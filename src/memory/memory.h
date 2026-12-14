@@ -358,9 +358,15 @@ public:
   // Resolve a loop-invariant address only within a single heap object.
   encode::Term heapRange(encode::Term base, uint64_t offset, uint64_t bytes);
   using HeaderRange = std::pair<encode::Term, uint64_t>;
+  // An absent value denotes a fresh allocation or null. Its slot gets
+  // arbitrary bytes and tags, including every historical generation.
+  struct HeaderStore {
+    encode::Term slot, value;
+  };
   void havocHeader(State &st, llvm::ArrayRef<encode::Term> roots, bool unknown,
                    unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {},
-                   llvm::ArrayRef<HeaderRange> ranges = {});
+                   llvm::ArrayRef<HeaderRange> ranges = {},
+                   llvm::ArrayRef<HeaderStore> stores = {});
   encode::Term headerPointer();
   bool hasHistory() const { return !history.empty(); }
   encode::Term historical(encode::Term p);

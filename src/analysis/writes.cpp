@@ -1280,9 +1280,65 @@ HeaderWrites headerWrites(const Loop &loop) {
     auto *i = dyn_cast<Instruction>(base);
     return i && !isa<AllocaInst>(i) && i->getFunction() == owner && !loop.contains(i);
   };
+  // Follow all normal returns of an ordinary call. The walker can
+  // substitute a library operation for some definitions without debug
+  // records, so their IR returns are not authoritative.
+  auto returns = [](const CallBase &call, SmallVectorImpl<const Value *> &out) {
+    auto *f = call.getCalledFunction();
+    if (!f || f->isDeclaration() || call.hasOperandBundles() ||
+        (!f->getSubprogram() && ir::stringOperation(f->getName()) != ir::StringOperation::None))
+      return false;
+    size_t before = out.size();
+    for (const auto &bb : *f)
+      if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+        out.push_back(ret->getReturnValue());
+    return out.size() != before;
+  };
+  // Every alternative must be the direct result of a new allocation
+  // in this iteration, possibly forwarded through a wrapper.
+  auto allocation = [&](const Value *value) {
+    if (writes.sites.empty())
+      return false;
+    SmallVector<const Value *, 4> work{value};
+    SmallPtrSet<const Value *, 8> seen;
+    bool found = false;
+    while (!work.empty()) {
+      auto *c = dyn_cast<CallBase>(work.pop_back_val());
+      // The same wrapper may have run before this loop. Its earlier
+      // result denotes a concrete object rather than a new generation.
+      if (!c || (c->getFunction() == owner && !loop.contains(c)))
+        return false;
+      if (!seen.insert(c).second)
+        continue;
+      if (writes.sites.contains(c))
+        found = true;
+      else if (!returns(*c, work))
+        return false;
+    }
+    return found;
+  };
   for (auto *store : stores) {
     auto *dest = store->getPointerOperand();
     auto *ty = store->getValueOperand()->getType();
+    // A pointer value written to an entire slot has two possible
+    // effects: the slot itself can change, and a subsequent store
+    // through it can reach the new target. Keep both for the walker.
+    if (store->isSimple() && ty->isPointerTy() && !ty->getPointerAddressSpace() &&
+        !store->getPointerAddressSpace() &&
+        (isa<GlobalVariable, ConstantPointerNull>(store->getValueOperand()) ||
+         allocation(store->getValueOperand()))) {
+      int64_t off;
+      auto *g = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(dest, off, dl));
+      if (g && !g->getAddressSpace() && !g->isDeclaration() && !g->isConstant() &&
+          g->getValueType()->isSized() && off >= 0) {
+        auto size = dl.getTypeAllocSize(g->getValueType());
+        if (!size.isScalable() && uint64_t(off) <= size.getFixedValue() &&
+            dl.getPointerSize() <= size.getFixedValue() - off) {
+          writes.assignments.push_back({g, uint64_t(off), store->getValueOperand()});
+          continue;
+        }
+      }
+    }
     auto before = writes.ranges.size();
     if (store->isSimple() && ty->isIntegerTy() &&
         resolve(dest, [&](const Value *base, uint64_t delta) {
@@ -1352,6 +1408,8 @@ HeaderWrites headerWrites(const Loop &loop) {
         writes.unknown = !slots(load);
       else if (auto *call = dyn_cast<CallBase>(i); call && writes.sites.contains(call))
         continue; // Each historical site is independently havocked.
+      else if (auto *call = dyn_cast<CallBase>(i))
+        writes.unknown = !returns(*call, roots);
       else
         writes.unknown = true;
     } else if (isa<Instruction, Argument, GlobalVariable>(v))

@@ -49,6 +49,72 @@ int main() {
                    t.eq(mem.load(st, b, word), t.bv(55, 32))), camada::CheckResult::SAT);
     }
 
+  // Whole-slot stores choose independently. Every target of a later
+  // indirect store can change, including an address absent at entry.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *word = llvm::Type::getInt32Ty(ctx);
+    auto block = [&] {
+      return mem.allocate(t.bv(32, bits), 8, t.boolean(true), true, Memory::Kind::Static);
+    };
+    auto possible = [&](Term condition) {
+      return (*solver)->checkSatAssuming({t.solverTerm(condition)});
+    };
+    Term p = block(), q = mem.advance(p, t.bv(bits / 8, bits));
+    Term a = block(), b = block(), other = block();
+    mem.store(st, p, a, ptr);
+    mem.store(st, q, a, ptr);
+    mem.store(st, a, t.bv(0, 32), word);
+    mem.store(st, b, t.bv(0, 32), word);
+    mem.store(st, other, t.bv(0, 32), word);
+    auto entry = st;
+    mem.havocHeader(st, {a}, false, 0, false, {p}, {}, {{p, b}, {q, b}});
+    Term x = mem.load(st, p, ptr), y = mem.load(st, q, ptr);
+    for (Term u : {a, b})
+      for (Term v : {a, b})
+        assert(possible(t.land(t.eq(x, u), t.eq(y, v))) == camada::CheckResult::SAT);
+    auto changes = [&](auto &state, Term object) {
+      return possible(t.eq(mem.load(state, object, word), t.bv(9, 32)));
+    };
+    assert(changes(st, a) == camada::CheckResult::SAT);
+    assert(changes(st, b) == camada::CheckResult::SAT);
+    assert(changes(st, other) == camada::CheckResult::UNSAT);
+    // A one-byte overlap, an indirect write to a slot or a new target
+    // aliasing a slot must all invalidate the precise union.
+    auto fallback = [&](Term root, Term slot, Term value) {
+      auto state = entry;
+      mem.havocHeader(state, {root}, false, 0, false, {p}, {}, {{slot, value}});
+      assert(changes(state, other) == camada::CheckResult::SAT);
+    };
+    fallback(a, mem.advance(p, t.bv(bits / 8 - 1, bits)), b);
+    fallback(p, p, b);
+    fallback(a, p, p);
+    // Integer bytes that happen to decode to a today cannot certify
+    // that the indirect target stays put after later allocations.
+    auto mark = mem.markObjects();
+    auto raw = entry;
+    mem.store(raw, p, mem.address(a), llvm::Type::getIntNTy(ctx, bits));
+    assert(!mem.stablePointerSource(raw, p, mem.load(raw, p, ptr)));
+    mem.havocHeader(raw, {}, true, 1, true, {p}, {}, {{p, b}});
+    assert(changes(raw, other) == camada::CheckResult::SAT);
+    mem.rollbackObjects(mark);
+    // A fresh allocation source can still name either old generation,
+    // the original target, or null. Neither tag identifies one instance.
+    auto allocated = entry;
+    mem.havocHeader(allocated, {a}, false, 2, false, {p}, {}, {{p, {}}, {q, {}}});
+    Term left = mem.load(allocated, p, ptr), right = mem.load(allocated, q, ptr);
+    assert(possible(t.land(t.eq(left, a), t.eq(right, mem.null()))) == camada::CheckResult::SAT);
+    assert(possible(t.land(mem.historical(left), t.land(mem.historical(right),
+                    t.lnot(t.eq(mem.object(left), mem.object(right)))))) == camada::CheckResult::SAT);
+  }
+
   // The counter can change independently of the adjacent pointer. A
   // partially overlapping write must instead widen the destination set.
   for (unsigned bits : {32u, 64u}) {
@@ -156,6 +222,12 @@ int main() {
     auto arg = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true, Memory::Kind::Static);
     Term alias = t.symbol("choose.slot", (*solver)->mkBoolSort());
     auto entry = mem.initial();
+    // Even a known pointer store cannot preserve initialized bytes when
+    // a copy can also reset them. Require the conservative fallback.
+    auto tracked = entry;
+    mem.store(tracked, a, t.bv(42, 32), word);
+    mem.havocHeader(tracked, {}, false, 0, false, {}, {}, {{arg, heap}});
+    possible(t.lnot(mem.isInitialised(tracked, a, 4)));
     mem.store(entry, arg, t.ite(alias, heap, mem.null()), ptr);
     auto closure = mem.loopCallObjects(entry, {arg, mem.outside()});
     for (unsigned mode : {0u, 1u, 2u}) {

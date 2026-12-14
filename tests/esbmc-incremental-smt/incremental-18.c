@@ -1,6 +1,3 @@
-// KNOWNBUG since #7964: the inductive step proved this only by pinning r1 to
-// its loop-entry target; a sound proof needs the loop-head fixpoint.
-
 #include <assert.h>
 int __VERIFIER_nondet_int();
 int main()
@@ -22,5 +19,3 @@ int main()
 // Imported from ESBMC regression/incremental-smt/incremental-18
 // RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: KNOWNBUG
-// Vereda: verdict UNKNOWN

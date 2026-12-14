@@ -2,9 +2,30 @@
   {
     "name": "single-phi-origin",
     "file": "src/walker/walker.cpp",
-    "anchor": "if (root && v != root)",
-    "replacement": "if (false)",
+    "anchor": "if (roots.empty() || (shifted && roots.size() != 1))",
+    "replacement": "if (shifted && !roots.empty()) roots.erase(roots.begin(), roots.end() - 1); if (roots.empty())",
     "test": "tests/vereda/kinduction_phi_origin_false.c"
+  },
+  {
+    "name": "collapse-phi-choice",
+    "file": "src/walker/walker.cpp",
+    "anchor": "Term fixed;\n    for (const Value *v : roots)",
+    "replacement": "if (!shifted) roots.erase(roots.begin(), roots.end() - 1); Term fixed;\n    for (const Value *v : roots)",
+    "test": "tests/vereda/kinduction_header_phi_choice_false.c"
+  },
+  {
+    "name": "omit-slot-target",
+    "file": "src/memory/memory.cpp",
+    "anchor": "if (value && loaded.contains(*k))",
+    "replacement": "if (false)",
+    "test": "tests/vereda/kinduction_header_slot_target_false.c"
+  },
+  {
+    "name": "ignore-return-roots",
+    "file": "src/analysis/writes.cpp",
+    "anchor": "writes.unknown = !returns(*call, roots);",
+    "replacement": "continue;",
+    "test": "tests/vereda/kinduction_header_return_union_false.c"
   },
   {
     "name": "call-refusal-03",
