@@ -1,3 +1,4 @@
+// From #1750
 // RUN: -m32 --property-file %S/properties/termination.prp
 // RUN: -m64 --property-file %S/properties/termination.prp
 // EXPECT: ^TRUE$

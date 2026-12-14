@@ -1,3 +1,4 @@
+; From #1744
 ; RUN: -m64 --property termination --unwind 6
 ; EXPECT: ^UNKNOWN$
 ; EXPECT-NOT: ^FALSE_TERMINATION$

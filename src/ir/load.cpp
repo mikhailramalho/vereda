@@ -15,6 +15,7 @@
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/CycleAnalysis.h>
+#include <llvm/Analysis/DemandedBits.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/Loads.h>
@@ -5914,13 +5915,44 @@ Expected<std::unique_ptr<Module>> loadMarkers(StringRef path, LLVMContext &ctx) 
   return module;
 }
 
+// BDCE can replace an operand by zero when none of its bits reach
+// an observable use. Debug uses do not count. Before that rewrite,
+// record how much of each local is safe to name in a C predicate.
+static void witnessBits(Module &m, WitnessBits &bits) {
+  for (Function &f : m) {
+    if (f.isDeclaration() || !f.getSubprogram())
+      continue;
+    DominatorTree dt(f);
+    AssumptionCache ac(f);
+    DemandedBits demand(f, ac, dt);
+    for (Instruction &i : instructions(f))
+      for (DbgRecord &rec : i.getDbgRecordRange()) {
+        auto *d = dyn_cast<DbgVariableRecord>(&rec);
+        if (!d || !d->isDbgValue() || d->hasArgList() ||
+            d->getNumVariableLocationOps() != 1 || d->getExpression()->getNumElements())
+          continue;
+        auto *v = dyn_cast_or_null<Instruction>(d->getVariableLocationOp(0));
+        if (!v || !v->getType()->isIntegerTy() || v->getFunction() != &f)
+          continue;
+        APInt used = demand.getDemandedBits(v);
+        if (used.isAllOnes())
+          continue;
+        unsigned n = used.countr_one();
+        auto [it, inserted] = bits.low.try_emplace(d->getVariable(), n);
+        if (!inserted)
+          it->second = std::min(it->second, n);
+      }
+  }
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
                                        bool uninitCheck, bool derefCheck, StringRef errorLabel,
                                        const std::set<std::string> &uncheckedSanitizers,
                                        bool memtrack, bool pointerRelationCheck,
-                                       bool multiProperty, bool recurrentStates, bool endOverflows) {
+                                       bool multiProperty, bool recurrentStates, bool endOverflows,
+                                       WitnessBits *bits) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
@@ -6033,6 +6065,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // Each combining pass can infer poison-generating flags again. Do not let
   // the next pass use them to discard behaviour the walker must check.
   stripUBAssumptions(*module);
+  if (bits)
+    witnessBits(*module, *bits);
   if (Error e = runPipeline(*module, "function(bdce)"))
     return std::move(e);
   stripUBAssumptions(*module);
