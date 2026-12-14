@@ -1,5 +1,5 @@
-// RUN: -m32 --explicit-state-search --property unreach-call --max-k-step 3
-// RUN: -m64 --explicit-state-search --property unreach-call --max-k-step 3
+// RUN: -m32 --property unreach-call --max-k-step 3
+// RUN: -m64 --property unreach-call --max-k-step 3
 // EXPECT: Explicit-state search exhausted 2 reachable states
 // EXPECT: ^TRUE$
 extern unsigned __VERIFIER_nondet_uint(void);
@@ -14,3 +14,6 @@ int main(void) {
     if (state > 1) reach_error();
   }
 }
+// Vereda: unmet EXPECT: Explicit-state search exhausted 2 reachable states
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

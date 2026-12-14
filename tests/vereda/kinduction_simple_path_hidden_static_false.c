@@ -1,8 +1,8 @@
 // A static local in a callee saturates at 10 and then sends state 0 into
 // the 1/2 cycle that reaches the error; the compared states repeat before
 // that, so the simple-path step must not prove the program.
-// RUN: -m32 --k-induction --simple-path --explicit-state-search=false --max-k-step 16
-// RUN: -m64 --k-induction --simple-path --explicit-state-search=false --max-k-step 16
+// RUN: -m32 --k-induction --simple-path --max-k-step 16
+// RUN: -m64 --k-induction --simple-path --max-k-step 16
 // EXPECT: ^VERIFICATION FAILED$
 static unsigned state;
 extern int __VERIFIER_nondet_int(void);

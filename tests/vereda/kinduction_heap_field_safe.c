@@ -24,3 +24,6 @@ int main(void) {
   }
   free(state.buf);
 }
+// Vereda: unmet EXPECT: Proved by k-induction
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

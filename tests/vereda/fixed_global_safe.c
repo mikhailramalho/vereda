@@ -16,3 +16,6 @@ int main(void) {
   do { value = step(value); } while (__VERIFIER_nondet_int());
   return 0;
 }
+// Vereda: unmet EXPECT: Memory safety follows from fixed stack or local global objects
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

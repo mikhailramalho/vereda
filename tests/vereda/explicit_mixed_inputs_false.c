@@ -1,6 +1,6 @@
 // From #1775
-// RUN: -m32 --explicit-state-search --property unreach-call --max-k-step 3
-// RUN: -m64 --explicit-state-search --property unreach-call --max-k-step 3
+// RUN: -m32 --property unreach-call --max-k-step 3
+// RUN: -m64 --property unreach-call --max-k-step 3
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: ^TRUE$
 extern int __VERIFIER_nondet_int(void);

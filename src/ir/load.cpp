@@ -1980,74 +1980,6 @@ static void stripConstantUBAssumptions(Module &m) {
     }
 }
 
-// Prove divisibility by 2^bits through coupled header phis. For example,
-// q starts even and each inner iteration adds two, but neither loop's
-// header alone shows that q stays even. Each obligation follows from all
-// its operands on earlier dynamic instructions (the taken edge for a phi).
-// Thus cycles are inductive, provided we check every entry and update.
-static bool lowBitsZero(Value *v, unsigned bits) {
-  SmallVector<std::pair<Value *, unsigned>, 8> work{{v, bits}};
-  DenseMap<Value *, unsigned> checked;
-  while (!work.empty()) {
-    auto [x, n] = work.pop_back_val();
-    if (checked.lookup(x) >= n)
-      continue;
-    checked[x] = n;
-    if (auto *c = dyn_cast<ConstantInt>(x)) {
-      if (c->getValue().countr_zero() < n)
-        return false;
-      continue;
-    }
-    auto *i = dyn_cast<Instruction>(x);
-    if (!i)
-      return false;
-    switch (i->getOpcode()) {
-    case Instruction::PHI:
-    case Instruction::Add:
-    case Instruction::Sub:
-    case Instruction::Or:
-    case Instruction::Xor:
-      for (Value *op : i->operands())
-        work.emplace_back(op, n);
-      break;
-    case Instruction::Shl: {
-      auto *shift = dyn_cast<ConstantInt>(i->getOperand(1));
-      if (!shift || shift->getValue().uge(i->getType()->getIntegerBitWidth()))
-        return false;
-      if (shift->getValue().ult(n))
-        work.emplace_back(i->getOperand(0), n - shift->getZExtValue());
-      break;
-    }
-    default:
-      return false;
-    }
-  }
-  return true;
-}
-
-// SCEV already reads constant left shifts as products and disjoint ORs
-// as sums. Supply the missing proof for low fields in accumulator deltas
-// after the last combining pass, without changing the walker's bitwise IR.
-static void markDisjointOrs(Module &m) {
-  for (Function &f : m)
-    for (Instruction &i : instructions(f)) {
-      auto *op = dyn_cast<PossiblyDisjointInst>(&i);
-      if (!op || op->isDisjoint() || !i.getType()->isIntegerTy())
-        continue;
-      for (unsigned side : {0u, 1u}) {
-        Value *low = i.getOperand(side);
-        if (auto *mask = dyn_cast<BinaryOperator>(low);
-            mask && mask->getOpcode() == Instruction::And)
-          low = isa<ConstantInt>(mask->getOperand(0)) ? mask->getOperand(0) : mask->getOperand(1);
-        if (auto *c = dyn_cast<ConstantInt>(low);
-            c && lowBitsZero(i.getOperand(1 - side), c->getValue().getActiveBits())) {
-          op->setIsDisjoint(true);
-          break;
-        }
-      }
-    }
-}
-
 // Poison-generating flags, attributes and metadata let LLVM assume no
 // undefined behaviour; the walker must not. Strip them before and between
 // combining passes (which would fold checks with them), and after passes
@@ -6233,7 +6165,6 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           i.eraseFromParent();
   }
   dropUnusedNondetLocals(nondetValues);
-  markDisjointOrs(*module);
   if (endOverflows)
     if (Function *f = module->getFunction(entry);
         f && f->hasFnAttribute("vereda.recurrent.registers") && !checkedCycleCandidate(*module))

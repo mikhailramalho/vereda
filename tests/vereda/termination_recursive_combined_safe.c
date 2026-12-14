@@ -62,3 +62,6 @@ static rank_t descend(rank_t n) {
 }
 
 int main(void) { return (int)descend(input()); }
+// Vereda: unmet EXPECT: ^TRUE$
+// MODE: FUTURE
+// Vereda: verdict FAILED

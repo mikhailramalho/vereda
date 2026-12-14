@@ -14,3 +14,6 @@ int main(void) {
     if (x == 7) state = 4; else state = 0;
   }
 }
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL\b
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

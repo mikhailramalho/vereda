@@ -6,8 +6,6 @@
 // must first prove that each iteration changes only its own element and
 // reads no other iteration's element. Its checks and exact final store
 // then describe every iteration. Unsupported effects keep normal unrolling.
-// Count-only nests can compose invariant or affine outer-varying additive
-// updates through inner exits.
 #pragma once
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -42,7 +40,6 @@ struct Summary {
   bool proveFrame = false; // the access proof did not fold statically
   llvm::SmallVector<llvm::Function *, 2> nestedCallees;
   bool nondet = false; // the body calls a __VERIFIER_nondet_ function
-  llvm::ValueToSCEVMapTy recurrences; // additive header updates through inner loops
   bool boundedInner = false; // the walker must fully unroll small inner loops
 };
 
@@ -53,13 +50,9 @@ public:
   llvm::ScalarEvolution &scev() { return se; }
   // l's summary, or null when l may not have the shape above.
   const Summary *summary(const llvm::Loop *l);
-  // SCEV with l's recovered header recurrences substituted.
-  const llvm::SCEV *evolution(llvm::Value *v, const llvm::Loop *l);
 
 private:
   std::optional<Summary> match(const llvm::Loop *l);
-  bool countsOnly(const llvm::Loop *l);
-  const llvm::SCEV *atScope(llvm::Value *v, const llvm::Loop *l);
   struct Body;
   bool callOk(const llvm::CallBase &c, unsigned depth, Body &body);
   bool collect(llvm::Instruction &inst, unsigned depth, Body &body);

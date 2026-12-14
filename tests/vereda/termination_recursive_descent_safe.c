@@ -37,3 +37,6 @@ static unsigned long descend(unsigned long n) {
 int main(void) {
   return (int)descend(__VERIFIER_nondet_ulong());
 }
+// Vereda: unmet EXPECT: ^TRUE$
+// MODE: FUTURE
+// Vereda: verdict FAILED

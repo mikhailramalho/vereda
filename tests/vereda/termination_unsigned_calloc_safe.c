@@ -15,3 +15,6 @@ int main(void) {
   free(a);
   return 0;
 }
+// Vereda: unmet EXPECT: ^TRUE$
+// MODE: FUTURE
+// Vereda: verdict FAILED

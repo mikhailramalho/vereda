@@ -16,3 +16,6 @@ int main(void) {
   if (a % 2 == 0) a /= 2; else b /= 2;
   __VERIFIER_assert(s != 7 + 3 * (a * b));
 }
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict FAILED

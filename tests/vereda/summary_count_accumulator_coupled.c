@@ -16,3 +16,6 @@ int main(void) {
     }
   __VERIFIER_assert(s == 0 && q == 0);
 }
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict FAILED

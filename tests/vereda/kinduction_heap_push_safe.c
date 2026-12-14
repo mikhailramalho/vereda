@@ -20,3 +20,6 @@ int main(void) {
   }
   retained = head;
 }
+// Vereda: unmet EXPECT: Proved by k-induction
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

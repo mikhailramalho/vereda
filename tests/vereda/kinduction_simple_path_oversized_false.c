@@ -1,5 +1,5 @@
-// RUN: -m32 --property-file %S/properties/unreach-call.prp --explicit-state-search=false --k-induction --simple-path --max-k-step 5
-// RUN: -m64 --property-file %S/properties/unreach-call.prp --explicit-state-search=false --k-induction --simple-path --max-k-step 5
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --simple-path --max-k-step 5
+// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --simple-path --max-k-step 5
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // Choosing the same index four times reaches the error. Failing to

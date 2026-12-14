@@ -1,5 +1,5 @@
-// RUN: -m32 --property-file %S/properties/unreach-call.prp --explicit-state-search=false --k-induction --max-k-step 2
-// RUN: -m64 --property-file %S/properties/unreach-call.prp --explicit-state-search=false --k-induction --max-k-step 2
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 2
+// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 2
 // EXPECT: ^VERIFICATION FAILED$
 
 extern int __VERIFIER_nondet_int(void);
