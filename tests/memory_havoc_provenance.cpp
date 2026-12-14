@@ -49,6 +49,44 @@ int main() {
                    t.eq(mem.load(st, b, word), t.bv(55, 32))), camada::CheckResult::SAT);
     }
 
+  // The counter can change independently of the adjacent pointer. A
+  // partially overlapping write must instead widen the destination set.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *word = llvm::Type::getInt32Ty(ctx);
+    auto heap = [&] {
+      return mem.allocate(t.bv(24, bits), 8, t.boolean(true), true, Memory::Kind::Heap, &st);
+    };
+    Term root = heap(), a = heap(), b = heap();
+    Term c = t.symbol("nonnull", (*solver)->mkBoolSort());
+    Term nullable = t.ite(c, root, mem.null());
+    assert(!mem.heapRange(nullable, 4, 4));
+    mem.setContext(c);
+    Term field = mem.heapRange(nullable, 4, 4);
+    assert(field && !mem.heapRange(root, 21, 4));
+    Term slot = mem.heapRange(root, 8, bits / 8);
+    mem.store(st, slot, a, ptr);
+    mem.store(st, field, t.bv(0, 32), word);
+    mem.store(st, b, t.bv(42, 32), word);
+    auto overlap = st;
+    auto possible = [&](Term condition) {
+      return (*solver)->checkSatAssuming({t.solverTerm(condition)});
+    };
+    mem.havocHeader(st, {a}, false, 0, false, {slot}, {{field, 4}});
+    assert(possible(t.eq(mem.load(st, field, word), t.bv(7, 32))) == camada::CheckResult::SAT);
+    assert(possible(t.lnot(mem.equal(mem.load(st, slot, ptr), a))) == camada::CheckResult::UNSAT);
+    Term cross = mem.heapRange(root, 7, 2);
+    mem.havocHeader(overlap, {a}, false, 0, false, {slot}, {{cross, 2}});
+    assert(possible(t.eq(mem.load(overlap, b, word), t.bv(7, 32))) == camada::CheckResult::SAT);
+  }
+
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
     assert(solver);

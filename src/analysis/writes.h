@@ -22,6 +22,11 @@ struct HeaderWrites {
     const llvm::LoadInst *load;
   };
   llvm::SmallVector<Slot, 4> slots;
+  struct Range {
+    const llvm::Value *base;
+    uint64_t offset, bytes;
+  };
+  llvm::SmallVector<Range, 4> ranges;
   bool unknown = false;
   bool releases = false;
   bool external = false;

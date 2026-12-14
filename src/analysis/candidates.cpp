@@ -976,14 +976,14 @@ static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
   SmallSetVector<const Value *, 8> targets, cells;
   // Bound both the number of checks and the size of each disjunction.
   constexpr unsigned limit = 16;
+  // Dominating stores supplement the graph even when their destination
+  // is opaque. The graph alone can also supply the entire proposal.
   for (auto *s : stores)
     if (dt.dominates(s, header)) {
       targets.insert(s->getValueOperand());
       if (targets.size() > limit)
         return;
     }
-  if (targets.empty())
-    return;
   for (auto *bb : loop.blocks())
     for (auto &i : *bb) {
       auto *s = dyn_cast<StoreInst>(&i);
@@ -1001,7 +1001,7 @@ static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
       for (auto [base, offset] : hints) {
         if (!base)
           targets.insert(ConstantPointerNull::get(cast<PointerType>(load->getType())));
-        else if (isa<GlobalVariable>(base) && base->getType() == load->getType())
+        else if (auto *g = dyn_cast<GlobalVariable>(base); g && !g->getAddressSpace())
           targets.insert(base);
         if (targets.size() > limit)
           return;
@@ -1014,7 +1014,7 @@ static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
           return;
       }
     }
-  if (cells.empty())
+  if (cells.empty() || targets.empty())
     return;
   auto addresses = std::make_shared<std::vector<const Value *>>(targets.begin(), targets.end());
   for (const auto *cell : cells) {
@@ -1185,24 +1185,29 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       // A checked finite pointer set can keep the first symbolic load
       // from expanding into a read at an arbitrary byte of every object.
       SmallVector<const StoreInst *, 4> stores;
-      bool pointerPhi = false;
+      bool pointerPhi = false, indirectWrite = false;
       for (auto &i : instructions(*f)) {
         pointerPhi |= isa<PHINode>(i) && i.getType()->isPointerTy();
-        if (auto *s = dyn_cast<StoreInst>(&i);
-            s && s->isSimple() && !s->getPointerAddressSpace() &&
+        auto *s = dyn_cast<StoreInst>(&i);
+        if (!s)
+          continue;
+        // Skip building loop information only if no store can reach
+        // the load query in storedObjects.
+        indirectWrite |= isa<LoadInst>(getUnderlyingObject(s->getPointerOperand()));
+        if (s->isSimple() && !s->getPointerAddressSpace() &&
             !isa<Constant>(s->getPointerOperand()) && isa<GlobalVariable>(s->getValueOperand()) &&
             !s->getValueOperand()->getType()->getPointerAddressSpace())
           stores.push_back(s);
       }
-      if (pointerPhi || !stores.empty()) {
+      if (pointerPhi || indirectWrite) {
         DominatorTree dt(*f);
         LoopInfo loops(dt);
-        for (Loop *loop : loops) {
-          if (pointerPhi)
+        if (pointerPhi)
+          for (Loop *loop : loops)
             pointerSets(*loop, dt, graph, out);
-          if (!stores.empty())
+        if (indirectWrite)
+          for (Loop *loop : loops.getLoopsInPreorder())
             storedObjects(*loop, dt, graph, stores, out);
-        }
       }
       if (quotientProducts)
         quotientProductCandidates(*f, out);

@@ -3045,11 +3045,26 @@ Memory::TableBytes Memory::tableBytes(Term root) {
   return result;
 }
 
-bool Memory::stablePointerSource(const State &st, Term slot, Term value) {
+bool Memory::stablePointerSource(const State &st, Term slot, Term value, Term guard) {
   // Integer bytes are decoded against the allocation table at load time.
   // Zero remains null. Otherwise require stored pointer provenance matching
   // the loaded object, which the closure has checked is a real object.
-  return t.isTrue(isNull(value)) || t.isTrue(t.eq(readByte(st, slot).prov, object(value)));
+  if (t.isTrue(isNull(value)))
+    return true;
+  // load() may have selected the non-null arm of a stored allocation
+  // result. Compare its tag under the same header guard.
+  Term tag = readByte(st, slot).prov, c, x, y;
+  while (!t.isTrue(t.eq(tag, object(value)))) {
+    if (!guard || !t.projectedChoice(tag, c, x, y))
+      return false;
+    if (t.entails(guard, c))
+      tag = x;
+    else if (t.entails(guard, t.lnot(c)))
+      tag = y;
+    else
+      return false;
+  }
+  return true;
 }
 
 Term Memory::load(State &st, Term p, Type *ty) {
@@ -3958,8 +3973,29 @@ Term Memory::historicalLeak() {
                          : t.symbol("history.lost#" + std::to_string(fresh++), s.mkBoolSort());
 }
 
+Term Memory::heapRange(Term base, uint64_t delta, uint64_t bytes) {
+  Term c, x, y;
+  while (t.choice(base, c, x, y)) {
+    int pick = side(c, false);
+    if (pick < 0)
+      return {};
+    base = pick ? x : y;
+  }
+  auto k = key(base);
+  if (trackInit || !k || !k->first || k->first >= objects.size() ||
+      objects[k->first].kind != Kind::Heap || fieldStorage.count(k->first) ||
+      fieldOwners.count(k->first) || shifts.lookup(k->first) || hasHistory())
+    return {};
+  auto *size = t.constant(objects[k->first].size);
+  if (!size || size->ult(k->second) || size->getZExtValue() - k->second < delta ||
+      size->getZExtValue() - k->second - delta < bytes)
+    return {};
+  return ptr({k->first, k->second + delta});
+}
+
 void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
-                         unsigned sites, bool releases, ArrayRef<Term> slots) {
+                         unsigned sites, bool releases, ArrayRef<Term> slots,
+                         ArrayRef<HeaderRange> ranges) {
   DenseSet<uint64_t> targets;
   for (Term root : roots) {
     bool unresolved = false;
@@ -3978,6 +4014,14 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
     const APInt *id = t.constant(object(slot));
     if (!id || targets.contains(id->getZExtValue()))
       unknown = true;
+    // Even one overlapping byte can change the next indirect destination.
+    auto src = key(slot);
+    for (auto [p, bytes] : ranges) {
+      auto dst = key(p);
+      if (!src || !dst || (src->first == dst->first &&
+          src->second < dst->second + bytes && dst->second < src->second + ptrBits / 8))
+        unknown = true;
+    }
   }
   for (unsigned i = 0; i < sites; ++i) {
     // This is a tag, not one concrete block shared by every old pointer.
@@ -4003,7 +4047,7 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                              s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ObjBits)));
     }
   }
-  if (targets.empty() && !unknown)
+  if (targets.empty() && ranges.empty() && !unknown)
     return;
   // All partitions share this selector array, indexed by the full
   // (object, offset) pair. Different bytes never share a choice by fiat.
@@ -4022,6 +4066,12 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       below.second.push_back({t.constArray(pointerSort(), t.bv(id, ObjBits)),
                               std::nullopt, false, std::nullopt, true});
   Term shared = t.symbol(name + ".data", s.mkArraySort(pointerSort(), s.mkBVSort(8)));
+  if (!unknown)
+    for (auto [p, bytes] : ranges)
+      for (uint64_t i = 0; i < bytes; ++i) {
+        Term at = bytePtr(p, i);
+        writeByte(st, at, {t.select(shared, at), t.select(prov, at)});
+      }
   Term init;
   if (trackInit)
     init = t.symbol(name + ".init", s.mkArraySort(pointerSort(), s.mkBoolSort()));

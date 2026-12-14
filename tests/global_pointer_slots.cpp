@@ -109,6 +109,9 @@ static void check(unsigned bits) {
     entry:
       %direct = call ptr @read(ptr @table)
       %copied = call ptr @copy(ptr byval([2 x ptr]) @table)
+      %beforeTable = getelementptr i8, ptr @table, i32 -1
+      %first = getelementptr i8, ptr %beforeTable, i32 1
+      %wrapped = load ptr, ptr %first
       %byte = getelementptr i8, ptr @packed, i32 1
       %unaligned = load ptr, ptr %byte, align 1
       %masked = and i32 %i, 1
@@ -149,6 +152,8 @@ static void check(unsigned bits) {
   auto slots = [&](StringRef name) { return globalPointerSlots(*cast<LoadInst>(var(name))); };
   using T = std::pair<const Value *, uint64_t>;
   auto *table = module->getNamedGlobal("table");
+  auto wrapped = slots("wrapped");
+  assert(wrapped.size() == 1 && wrapped.front() == T(table, 0));
   auto item = slots("item");
   assert(item.size() == 2 && is_contained(item, T(table, 0)) &&
          is_contained(item, T(table, bits / 8)));

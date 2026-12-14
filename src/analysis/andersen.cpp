@@ -91,7 +91,8 @@ struct Andersen::Graph {
         continue;
       for (auto &[dst, deltas] : n.shifts)
         for (uint64_t delta : deltas)
-          add(dst, {t.first, APInt(dl.getPointerSizeInBits(), t.second + delta).getZExtValue()});
+          add(dst, {t.first, APInt(64, t.second + delta)
+                                 .zextOrTrunc(dl.getPointerSizeInBits()).getZExtValue()});
       if (n.loads.empty() && n.stores.empty())
         continue;
       unsigned cell = field(t);

@@ -1140,9 +1140,10 @@ HeaderWrites headerWrites(const Loop &loop) {
   SmallVector<const Value *, 8> roots;
   SmallVector<const Function *, 8> pending;
   Callers callers;
+  SmallVector<const StoreInst *, 8> stores;
   auto scan = [&](const Instruction &i) {
     if (auto *s = dyn_cast<StoreInst>(&i)) {
-      roots.push_back(s->getPointerOperand());
+      stores.push_back(s);
       writes.addsEdges |= !s->getValueOperand()->getType()->isIntegerTy();
     } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
       roots.push_back(r->getPointerOperand());
@@ -1236,24 +1237,14 @@ HeaderWrites headerWrites(const Loop &loop) {
     for (const Instruction &i : instructions(pending.pop_back_val()))
       scan(i);
 
-  // Try finite global slots first. For other fixed addresses, a second offset
-  // for the same formal (including a recursive shift) loses precision,
-  // so cover all objects instead of picking a single frame or address.
-  auto slots = [&](const LoadInst *load) {
-    SmallVector<std::pair<const Value *, uint64_t>, 4> fields;
-    if (load->getFunction() == owner)
-      fields = globalPointerSlots(*load);
-    else if (auto it = callers.find(load->getFunction()); it != callers.end())
-      fields = globalPointerSlots(*load, it->second);
-    if (!fields.empty()) {
-      for (auto [object, offset] : fields)
-        writes.slots.push_back({object, offset, load});
-      return true;
-    }
-    const auto &dl = load->getDataLayout();
-    SmallVector<std::pair<const Value *, uint64_t>, 4> work{{load->getPointerOperand(), 0}};
+  // Resolve both reads and writes through every call site. A second
+  // offset for the same formal may be a recursive shift. In that case
+  // fall back to whole objects instead of choosing one address.
+  const auto &dl = owner->getDataLayout();
+  auto resolve = [&](const Value *address, auto visit) {
+    SmallVector<std::pair<const Value *, uint64_t>, 4> work{{address, 0}};
     DenseMap<const Argument *, uint64_t> offsets;
-    size_t before = writes.slots.size();
+    bool found = false;
     while (!work.empty()) {
       auto [v, delta] = work.pop_back_val();
       if (!v || !v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
@@ -1279,18 +1270,55 @@ HeaderWrites headerWrites(const Loop &loop) {
         }
         continue;
       }
+      if (!visit(base, delta))
+        return false;
+      found = true;
+    }
+    return found;
+  };
+  auto invariant = [&](const Value *base) {
+    auto *i = dyn_cast<Instruction>(base);
+    return i && !isa<AllocaInst>(i) && i->getFunction() == owner && !loop.contains(i);
+  };
+  for (auto *store : stores) {
+    auto *dest = store->getPointerOperand();
+    auto *ty = store->getValueOperand()->getType();
+    auto before = writes.ranges.size();
+    if (store->isSimple() && ty->isIntegerTy() &&
+        resolve(dest, [&](const Value *base, uint64_t delta) {
+          if (!invariant(base))
+            return false;
+          writes.ranges.push_back({base, delta, dl.getTypeStoreSize(ty).getFixedValue()});
+          return true;
+        }))
+      continue;
+    writes.ranges.resize(before);
+    roots.push_back(dest);
+  }
+  auto slots = [&](const LoadInst *load) {
+    SmallVector<std::pair<const Value *, uint64_t>, 4> fields;
+    if (load->getFunction() == owner)
+      fields = globalPointerSlots(*load);
+    else if (auto it = callers.find(load->getFunction()); it != callers.end())
+      fields = globalPointerSlots(*load, it->second);
+    if (!fields.empty()) {
+      for (auto [object, offset] : fields)
+        writes.slots.push_back({object, offset, load});
+      return true;
+    }
+    return resolve(load->getPointerOperand(), [&](const Value *base, uint64_t delta) {
       std::optional<TypeSize> size;
       if (auto *g = dyn_cast<GlobalVariable>(base);
           g && !g->isDeclaration() && g->getValueType()->isSized())
         size = dl.getTypeAllocSize(g->getValueType());
       else if (auto *a = dyn_cast<AllocaInst>(base); a && a->isStaticAlloca())
         size = a->getAllocationSize(dl);
-      if (!size || size->isScalable() || delta > size->getFixedValue() ||
-          dl.getPointerSize() > size->getFixedValue() - delta)
+      if (!invariant(base) && (!size || size->isScalable() || delta > size->getFixedValue() ||
+                               dl.getPointerSize() > size->getFixedValue() - delta))
         return false;
       writes.slots.push_back({base, delta, load});
-    }
-    return writes.slots.size() != before;
+      return true;
+    });
   };
   SmallPtrSet<const Value *, 16> seen;
   while (!roots.empty() && !writes.unknown) {

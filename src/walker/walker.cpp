@@ -4177,18 +4177,46 @@ private:
       }
       roots.push_back(p);
     }
-    SmallVector<Term, 4> slots;
-    for (auto [base, offset, load] : writes.slots) {
-      if (auto *a = dyn_cast<AllocaInst>(base);
-          a && (a->getFunction() != l->getHeader()->getParent() || !current(fi.li, a, l) ||
-                !fi.dt.dominates(a, l->getHeader()))) {
+    auto binding = [&](const Value *base) -> Term {
+      auto *i = dyn_cast<Instruction>(base);
+      if (!i || !current(fi.li, i, l) || !fi.dt.dominates(i, l->getHeader()))
+        return {};
+      return enc.bound(i);
+    };
+    SmallVector<memory::Memory::HeaderRange, 4> ranges;
+    bool fixed = !writes.external && !writes.releases && writes.sites.empty() &&
+                 !opts.uninitCheck;
+    for (auto [base, offset, bytes] : writes.ranges) {
+      auto p = binding(base);
+      if (!p) {
         writes.unknown = true;
         break;
       }
-      Term slot = mem.advance(enc.value(base), t.bv(offset, mem.pointerBits()));
+      if (fixed && !writes.slots.empty() && bytes < memory::Memory::MinSeparate)
+        if (Term dest = mem.heapRange(p, offset, bytes)) {
+          ranges.emplace_back(dest, bytes);
+          continue;
+        }
+      roots.push_back(p);
+    }
+    SmallVector<Term, 4> slots;
+    for (auto [base, offset, load] : writes.slots) {
+      Term slot;
+      if (isa<GlobalVariable>(base))
+        slot = mem.advance(enc.value(base), t.bv(offset, mem.pointerBits()));
+      else if (Term p = binding(base)) {
+        if (isa<AllocaInst>(base))
+          slot = mem.advance(p, t.bv(offset, mem.pointerBits()));
+        else if (fixed)
+          slot = mem.heapRange(p, offset, mem.pointerBits() / 8);
+      }
+      if (!slot) {
+        writes.unknown = true;
+        break;
+      }
       auto snapshot = st;
       Term value = mem.load(snapshot, slot, load->getType());
-      if (!mem.stablePointerSource(snapshot, slot, value)) {
+      if (!mem.stablePointerSource(snapshot, slot, value, mem.getContext())) {
         writes.unknown = true;
         break;
       }
@@ -4235,7 +4263,7 @@ private:
         roots.push_back(enc.value(errnoObject));
     }
     mem.havocHeader(st, roots, writes.unknown || opaque,
-                    writes.sites.size(), writes.releases, slots);
+                    writes.sites.size(), writes.releases, slots, ranges);
     if (!closure.empty() && !opts.uninitCheck)
       mem.havocLoopCall(st, closure);
     localeUnknown |= writes.external;

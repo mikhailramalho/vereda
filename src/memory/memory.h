@@ -243,7 +243,8 @@ public:
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
   // Whether later allocations leave this pointer load unchanged when
   // the slot itself is invariant.
-  bool stablePointerSource(const State &st, encode::Term slot, encode::Term value);
+  bool stablePointerSource(const State &st, encode::Term slot, encode::Term value,
+                           encode::Term guard = {});
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.
@@ -354,8 +355,12 @@ public:
   // Safety induction. Every byte can independently retain an earlier tag
   // or receive a pointer to any existing object (including private objects).
   // One summary tag per allocation site represents all older generations.
+  // Resolve a loop-invariant address only within a single heap object.
+  encode::Term heapRange(encode::Term base, uint64_t offset, uint64_t bytes);
+  using HeaderRange = std::pair<encode::Term, uint64_t>;
   void havocHeader(State &st, llvm::ArrayRef<encode::Term> roots, bool unknown,
-                   unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {});
+                   unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {},
+                   llvm::ArrayRef<HeaderRange> ranges = {});
   encode::Term headerPointer();
   bool hasHistory() const { return !history.empty(); }
   encode::Term historical(encode::Term p);

@@ -192,7 +192,7 @@ SmallVector<Target, 4> slotsAt(const LoadInst &load, const CallBase *site, Merge
       if (deltas.empty())
         return {};
       for (uint64_t delta : deltas)
-        work.insert({gep->getPointerOperand(), APInt(bits, off + delta).getZExtValue()});
+        work.insert({gep->getPointerOperand(), APInt(64, off + delta).zextOrTrunc(bits).getZExtValue()});
     } else if (auto *s = dyn_cast<SelectInst>(v)) {
       work.insert({s->getTrueValue(), off});
       work.insert({s->getFalseValue(), off});
