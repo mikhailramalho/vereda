@@ -2,7 +2,7 @@
 
 A parity invariant changes the validator's answer on two source examples.
 The eleven lock tasks already pass its reachability check with empty
-witnesses. Keep the production pipeline unchanged pending the requested
+witnesses. Keep the production pipeline unchanged pending a
 validator cost study on the benchmark machine. These experiments test
 proof obligations and validator outcomes only.
 
@@ -33,7 +33,7 @@ and --k-induction --max-k-step 10, matching the data model and entry
 (--function for walk and foo). I read the property report as well as the
 verdict. ESBMC returns exit status zero even for UNKNOWN.
 
-For three empty witnesses I replaced only the empty content in scratch
+For three empty witnesses I replaced only the empty content in
 copies with one loop_invariant at the while keyword, in c_expression
 format. These are experimental inputs to the validator. Vereda emitted
 neither parity predicate.
@@ -114,8 +114,8 @@ using that revision's sources and the first RUN of each. Take the first
 20 TRUE entries reporting induction in the stored vereda-kind-sample
 results, in file order, with the task data model, unreach-call and
 --max-k-step 3. For induction successes request a witness with
---property unreach-call, retaining other flags. Compare the supplied main
-(d7e67cdc8) and worktree (4a4a4d8ea) using the same front end.
+--property unreach-call, retaining other flags. Compare main
+(d7e67cdc8) and this branch (4a4a4d8ea) with the same front end.
 
 | Sample, identical on both builds | Induction TRUE | Other TRUE | FAILED | UNKNOWN | Dump only | Nonempty / induction |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -144,7 +144,7 @@ twin has both a header phi and a merge phi. Both builds prove the safe
 case at k = 1 with empty content and return FAILED with a violation
 sequence on the twin, at ILP32 and LP64. Clang 21 ASan and UBSan runs
 with three nonzero choices followed by zeros return normally and abort
-respectively. The host rejects ILP32 execution with SIGSYS, so qemu-i386
+respectively. The host rejects ILP32 execution with SIGSYS, so an i386 emulator
 ran the same sanitized 32-bit binaries.
 
-Follow-up issues: Measure validator cost on empty witnesses on the benchmark machine, prioritize checked pre-InstCombine congruences if warranted, and investigate the three remaining inconclusive subset validations.
+Follow-up issues: #1817, #1818, #1819.
