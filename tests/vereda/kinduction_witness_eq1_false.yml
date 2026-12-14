@@ -1,0 +1,12 @@
+- entry_type: invariant_set
+  metadata:
+    format_version: "2.1"
+  content:
+    - invariant:
+        type: loop_invariant
+        location:
+          file_name: kinduction_witness_eq1_false.c
+          line: 11
+          column: 3
+        value: 'w == x && y == z'
+        format: c_expression

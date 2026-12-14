@@ -1,9 +1,8 @@
 // RUN: -m32 --property termination --unwind 3
 // RUN: -m64 --property termination --unwind 3
-// Lifetime admission permits tmp, but LLVM conservatively treats its volatile
-// access as capturing the address; the scalar-write audit still refuses it.
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// A volatile store to tmp does not publish its address.
+// EXPECT: Walking main
+// EXPECT: ^TRUE$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 __attribute__((noinline)) static int walk(char *a, unsigned n) {

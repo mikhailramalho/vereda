@@ -18,6 +18,6 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/interval_pointer_write
 // RUN: --k-induction --max-inductive-step 3 --ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL

@@ -24,5 +24,5 @@ int main()
 // Imported from ESBMC regression/incremental-smt/incremental-24
 // RUN: --k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: KNOWNBUG
-// Vereda: verdict UNKNOWN
+// MODE: CORE
+// Vereda: verdict SUCCESSFUL

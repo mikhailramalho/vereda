@@ -14,6 +14,55 @@ frontend, binary, clang = (str(Path(x).resolve()) for x in sys.argv[1:])
 fixture = Path(__file__).parent / "vereda/witness_guarded_safe.c"
 scratch = Path(binary).parent / "scratch"
 scratch.mkdir(exist_ok=True)
+
+
+def check_projected(root, width):
+    # Only bit 0 reaches the safety check. The other bits still exist
+    # in C, even if LLVM discarded them in the loop's recurrence.
+    source = fixture.with_name("kinduction_witness_resume_safe.c")
+    path = root / f"resume-{width}.yml"
+    result = subprocess.run([
+        sys.executable, frontend, "--bin", binary, "--clang", clang,
+        f"-m{width}", str(source), "--k-induction", "--property", "unreach-call",
+        "--witness", str(path)], cwd=root, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = source.read_text().splitlines()
+    outer = next(i for i, text in enumerate(lines, 1) if "while (" in text)
+    predicates = [json.loads(value) for line, value in re.findall(
+        r"^          line: (\d+)\n.*?^        value: ([^\n]*)$",
+        path.read_text(), re.MULTILINE | re.DOTALL) if int(line) == outer]
+    assert predicates, path.read_text()
+    condition = " && ".join(f"({p})" for p in predicates)
+    # Each counter can independently hold any even value after four
+    # iterations. A useful witness must still exclude an odd c0.
+    code = """
+static int accepts(unsigned c0, unsigned c1, unsigned c2, unsigned c3) {
+  return """ + condition + """;
+}
+int main(void) {
+  unsigned values[] = {0, 2, 4, 6, 0xfffffffeu};
+  for (unsigned i = 0; i < 625; ++i)
+    if (!accepts(values[i%5], values[i/5%5], values[i/25%5], values[i/125]))
+      return 1;
+  return accepts(1, 4, 4, 4);
+}
+"""
+    cfile = root / "projected.c"
+    cfile.write_text(code)
+    native = root / "projected"
+    subprocess.run([clang, f"-m{width}", str(cfile), "-o", str(native)], check=True)
+    run_native(native, width, root)
+
+
+def run_native(native, width, root):
+    result = subprocess.run([str(native)], cwd=root,
+                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
+    if width == 32 and result.returncode == -signal.SIGSYS and shutil.which("qemu-i386"):
+        subprocess.run(["qemu-i386", str(native)], cwd=root, check=True)
+    else:
+        result.check_returncode()
+
+
 with tempfile.TemporaryDirectory(dir=scratch) as directory:
     root = Path(directory)
     for width in (32, 64):
@@ -74,9 +123,5 @@ int main(void) {
         for flags in modes:
             subprocess.run([clang, f"-m{width}", "-O1", *flags, str(cfile),
                             "-o", str(native)], check=True)
-            result = subprocess.run([str(native)], cwd=root,
-                                    env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
-            if width == 32 and result.returncode == -signal.SIGSYS and shutil.which("qemu-i386"):
-                subprocess.run(["qemu-i386", str(native)], cwd=root, check=True)
-            else:
-                result.check_returncode()
+            run_native(native, width, root)
+        check_projected(root, width)

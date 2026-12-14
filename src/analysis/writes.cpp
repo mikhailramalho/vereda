@@ -1,4 +1,5 @@
 #include "analysis/writes.h"
+#include "analysis/global_pointer_slots.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
@@ -167,18 +168,46 @@ static bool unreadLocal(const Value *slot, const Function *owner) {
   return true;
 }
 
+// LLVM allows a volatile access to expose its address to the environment.
+// The walker models these stack accesses as ordinary memory operations.
+// Only the address operand stays private. Even in a self-store, the value
+// operand must still be visited independently.
+bool volatileAddressUse(const Use *u) {
+  if (auto *load = dyn_cast<LoadInst>(u->getUser()))
+    return load->isVolatile() && !load->isAtomic();
+  if (auto *store = dyn_cast<StoreInst>(u->getUser()))
+    return store->isVolatile() && !store->isAtomic() &&
+           u == &store->getOperandUse(StoreInst::getPointerOperandIndex());
+  return false;
+}
+
+namespace {
+struct LocalCaptureTracker : CaptureTracker {
+  bool escaped = false;
+  void tooManyUses() override { escaped = true; }
+  bool shouldExplore(const Use *u) override { return !volatileAddressUse(u); }
+  Action captured(const Use *, UseCaptureInfo ci) override {
+    escaped |= capturesAnything(ci.UseCC);
+    return escaped ? Stop : Continue;
+  }
+};
+} // namespace
+
+bool localAddressCaptured(const AllocaInst *a) {
+  LocalCaptureTracker tracker;
+  PointerMayBeCaptured(a, &tracker);
+  return tracker.escaped;
+}
+
 bool framePrivateLocal(const AllocaInst *a) {
   if (!a->isStaticAlloca())
     return false;
-  if (!capturesAnything(PointerMayBeCaptured(a, CaptureComponents::All,
-                                           capturesAnything).WithRet))
+  if (!localAddressCaptured(a))
     return true;
-  struct Tracker : CaptureTracker {
+  struct Tracker : LocalCaptureTracker {
     const AllocaInst *a;
     SmallPtrSet<const Value *, 32> seen;
-    bool escaped = false;
     explicit Tracker(const AllocaInst *a) : a(a) {}
-    void tooManyUses() override { escaped = true; }
     bool addresses(const Value *root) {
       SmallVector<const Value *, 8> work{root};
       SmallPtrSet<const Value *, 16> pointers;
@@ -241,8 +270,7 @@ bool framePrivateLocal(const AllocaInst *a) {
           store && u == &store->getOperandUse(0) &&
           unreadLocal(store->getPointerOperand(), a->getFunction()))
         return ContinueIgnoringReturn;
-      escaped |= capturesAnything(ci.UseCC);
-      return escaped ? Stop : Continue;
+      return LocalCaptureTracker::captured(u, ci);
     }
   } tracker(a);
   PointerMayBeCaptured(a, &tracker);
@@ -428,13 +456,26 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
     }
     if (auto *c = dyn_cast<CallBase>(v)) {
       const Function *f = ir::calledFunction(*c);
-      // The walker gives these builtins a fresh value of the call's type.
-      // Integer and floating results have no pointer provenance. Ordinary
-      // calls, defined functions and pointer-valued nondeterminism still
-      // require a separate proof.
-      if (!f || !f->isDeclaration() || !f->getName().starts_with("__VERIFIER_nondet_") ||
-          !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
+      if (!f || !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
         return true;
+      if (f->isDeclaration()) {
+        // These paths bind a fresh scalar, independently of the memory
+        // havoc. Other declarations may have special return models.
+        if (!f->getName().starts_with("__VERIFIER_nondet_") &&
+            !f->getName().starts_with("__vereda_unknown_target"))
+          return true;
+        continue;
+      }
+      // Follow every return just like an SSA merge. This exact site must
+      // belong to the scanned graph. A preheader call to the same helper
+      // could otherwise borrow the loop's proof for its arguments.
+      auto sites = callers.find(f);
+      if (sites == callers.end() || !is_contained(sites->second, c) ||
+          c->getType() != f->getReturnType())
+        return true;
+      for (const BasicBlock &bb : *f)
+        if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+          work.push_back(ret->getReturnValue());
       continue;
     }
     if (auto *i = dyn_cast<Instruction>(v)) {
@@ -525,6 +566,20 @@ struct Writes {
               load && isa<GlobalVariable>(load->getPointerOperand())) {
             result.pointerRoots.insert(o);
             continue;
+          }
+          // Enumerate the source addresses, never assume the initial
+          // targets. The walker reads the slots from this frame and
+          // checks each of them against the complete havoc plan.
+          if (auto *load = dyn_cast<LoadInst>(o);
+              load && !inCallee && l.contains(load) &&
+              isa<Instruction>(load->getPointerOperand()) &&
+              l.contains(cast<Instruction>(load->getPointerOperand()))) {
+            auto slots = globalPointerSlots(*load);
+            if (!slots.empty()) {
+              for (auto [object, offset] : slots)
+                result.pointerSlots.push_back({object, offset, load});
+              continue;
+            }
           }
           if (inCallee) {
             if (auto *arg = dyn_cast<Argument>(o)) {
@@ -881,6 +936,16 @@ struct Writes {
         // earlier loads require their original binding, not another read.
         if (load->getFunction() == l.getHeader()->getParent() && !l.contains(load))
           refuse();
+        if (load->getFunction() != l.getHeader()->getParent()) {
+          auto fields = globalPointerSlots(*load, callSites);
+          if (!fields.empty()) {
+            for (auto [object, offset] : fields)
+              slots[load].push_back({object, offset, load});
+            out.push_back({load, 0, 0, 0});
+            memo.try_emplace(v, out);
+            return out;
+          }
+        }
         auto locations = resolve(load->getPointerOperand());
         SmallVector<LoopWrites::PointerSlot, 4> mapped;
         for (const Address &a : locations) {
@@ -1030,7 +1095,8 @@ LoopWrites scan(const Loop &l) {
     w.result.mayStoreProvenance |=
         storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
   if (w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
-      w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty()) {
+      w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty() ||
+      !w.result.pointerSlots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
     w.rejectRecursion();
@@ -1062,6 +1128,317 @@ LoopWrites scan(const Loop &l) {
 
 LoopWrites loopWrites(const Loop &l) {
   return scan(l);
+}
+
+// Keep the closure of a step identical for havoc and exact snapshots.
+// Collect every call site even when a function body was already visited.
+template <class Visit>
+static void scanHeader(const Loop &loop, Callers &callers, Visit visit) {
+  SmallVector<const Function *, 8> pending;
+  auto scan = [&](const Instruction &i) {
+    if (auto *c = dyn_cast<CallBase>(&i))
+      if (auto *f = ir::calledFunction(*c); f && !f->isDeclaration()) {
+        auto &sites = callers[f];
+        if (sites.empty())
+          pending.push_back(f);
+        sites.push_back(c);
+        return;
+      }
+    visit(i);
+  };
+  for (const BasicBlock *block : loop.blocks())
+    for (const Instruction &i : *block)
+      scan(i);
+  while (!pending.empty())
+    for (const Instruction &i : instructions(pending.pop_back_val()))
+      scan(i);
+}
+
+SmallVector<const Instruction *, 8> headerAccesses(const Loop &loop) {
+  SmallVector<const Instruction *, 8> accesses;
+  Callers callers;
+  scanHeader(loop, callers, [&](const Instruction &i) {
+    if (isa<LoadInst, StoreInst>(i))
+      accesses.push_back(&i);
+  });
+  return accesses;
+}
+
+// Follow the call graph once. Resolve destinations only after the scan:
+// a formal may have further actuals at a later call site. Losing a base
+// (an integer round trip, loaded pointer, opaque call, ...) widens to all
+// storage, never to just the object that happened to be selected at entry.
+HeaderWrites headerWrites(const Loop &loop) {
+  HeaderWrites writes;
+  const Function *owner = loop.getHeader()->getParent();
+  SmallVector<const Value *, 8> roots;
+  Callers callers;
+  SmallVector<const StoreInst *, 8> stores;
+  auto scan = [&](const Instruction &i) {
+    if (auto *s = dyn_cast<StoreInst>(&i)) {
+      stores.push_back(s);
+      writes.addsEdges |= !s->getValueOperand()->getType()->isIntegerTy();
+    } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
+      roots.push_back(r->getPointerOperand());
+      writes.addsEdges = true;
+    } else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&i)) {
+      roots.push_back(x->getPointerOperand());
+      writes.addsEdges = true;
+    } else if (auto *m = dyn_cast<AnyMemIntrinsic>(&i)) {
+      roots.push_back(m->getRawDest());
+      writes.addsEdges = true;
+    } else if (auto *c = dyn_cast<CallBase>(&i)) {
+      if (c->isInlineAsm()) {
+        if (!ir::registerOnlyAsm(*c))
+          writes.external = writes.unknown = true;
+        return;
+      }
+      const Function *f = ir::calledFunction(*c);
+      if (!f)
+        throw Unsupported("an unresolved induction callee");
+      StringRef n = f->getName();
+      auto pointer = [&](unsigned a) {
+        return a < c->arg_size() && c->getArgOperand(a)->getType()->isPointerTy();
+      };
+      if (n == "malloc" || n == "calloc" || n == "realloc") {
+        if (!c->getType()->isPointerTy() || c->arg_size() != (n == "malloc" ? 1u : 2u) ||
+            (n == "realloc" && !pointer(0)))
+          throw Unsupported("malformed allocation call in induction");
+        writes.sites.insert(c);
+        // Usually the linked realloc body provides malloc, memcpy and
+        // free directly. Cover an unexpanded declaration as well.
+        if (n == "realloc")
+          writes.releases = writes.unknown = true;
+      } else if (n == "free") {
+        if (c->arg_size() != 1 || !pointer(0))
+          throw Unsupported("malformed free call in induction");
+        writes.releases = true;
+      } else if (n == "__VERIFIER_nondet_memory" || n == "__vereda_input_memory" ||
+                 n == "__vereda_havoc" || n == "memcpy" || n == "memset" || n == "memmove") {
+        writes.addsEdges = true;
+        if (!pointer(0) || c->arg_size() < (n.starts_with("mem") ? 3u : 1u))
+          writes.unknown = true;
+        else
+          roots.push_back(c->getArgOperand(0));
+      } else if ((!writesNothing(n, c->arg_size()) ||
+                  (n.starts_with("__vereda_check_") &&
+                   !is_contained<StringRef>({"__vereda_check_call", "__vereda_check_alignment",
+                       "__vereda_check_nonnull", "__vereda_check_divisor",
+                       "__vereda_check_count_zero", "__vereda_check_float_cast_overflow",
+                       "__vereda_check_same_object", "__vereda_check_memory_extent",
+                       "__vereda_check_access", "__vereda_check_deref", "__vereda_check_free"}, n))) &&
+                 n != "llvm.trap" && !(f->isIntrinsic() && c->onlyReadsMemory())) {
+        // Bodyless model effects, such as formatted conversion stores,
+        // need not be covered by the generic readonly call handling.
+        writes.external = true;
+        unsigned params = c->getFunctionType()->getNumParams(), end = c->arg_size();
+        StringRef format;
+        bool fixed = params && params <= end && c->getFunctionType()->isVarArg() &&
+                     getConstantStringInfo(c->getArgOperand(params - 1), format) &&
+                     !format.contains('$');
+        // printf has one fixed parameter (the format) and any number
+        // of variadic arguments. With a known sequential format the
+        // walker models %n stores separately from opaque call effects.
+        // Include every pointer vararg, even after a star or another
+        // conversion, without depending on the parser's argument index.
+        if (fixed && n == "printf" && params == 1) {
+          for (unsigned a = params; a < end; ++a)
+            if (pointer(a))
+              roots.push_back(c->getArgOperand(a));
+        } else
+          writes.implicitWrites = true;
+        if (fixed && (n.ends_with("scanf") || ir::printsFormat(n)))
+          end = params;
+        for (unsigned a = 0; a < end; ++a)
+          if (pointer(a))
+            writes.arguments.insert(getUnderlyingObject(c->getArgOperand(a)));
+      }
+    } else if (!isa<LoadInst>(i) && i.mayWriteToMemory())
+      writes.unknown = true;
+  };
+  scanHeader(loop, callers, scan);
+
+  // Resolve both reads and writes through every call site. A second
+  // offset for the same formal may be a recursive shift. In that case
+  // fall back to whole objects instead of choosing one address.
+  const auto &dl = owner->getDataLayout();
+  auto resolve = [&](const Value *address, auto visit) {
+    SmallVector<std::pair<const Value *, uint64_t>, 4> work{{address, 0}};
+    DenseMap<const Argument *, uint64_t> offsets;
+    bool found = false;
+    while (!work.empty()) {
+      auto [v, delta] = work.pop_back_val();
+      if (!v || !v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
+        return false;
+      int64_t off;
+      const Value *base = GetPointerBaseWithConstantOffset(v, off, dl);
+      if (off < 0 || uint64_t(off) > UINT64_MAX - delta || base->getType()->getPointerAddressSpace())
+        return false;
+      delta += off;
+      if (auto *arg = dyn_cast<Argument>(base)) {
+        auto [it, first] = offsets.try_emplace(arg, delta);
+        if (it->second != delta || arg->getParent() == owner || arg->hasByValAttr())
+          return false;
+        if (!first)
+          continue;
+        auto sites = callers.find(arg->getParent());
+        if (sites == callers.end())
+          return false;
+        for (const auto *site : sites->second) {
+          if (site->paramHasAttr(arg->getArgNo(), Attribute::ByVal))
+            return false;
+          work.push_back({ir::calledArgument(*site, *arg), delta});
+        }
+        continue;
+      }
+      if (!visit(base, delta))
+        return false;
+      found = true;
+    }
+    return found;
+  };
+  auto invariant = [&](const Value *base) {
+    auto *i = dyn_cast<Instruction>(base);
+    return i && !isa<AllocaInst>(i) && i->getFunction() == owner && !loop.contains(i);
+  };
+  // Follow all normal returns of an ordinary call. The walker can
+  // substitute a library operation for some definitions without debug
+  // records, so their IR returns are not authoritative.
+  auto returns = [](const CallBase &call, SmallVectorImpl<const Value *> &out) {
+    auto *f = call.getCalledFunction();
+    if (!f || f->isDeclaration() || call.hasOperandBundles() ||
+        (!f->getSubprogram() && ir::stringOperation(f->getName()) != ir::StringOperation::None))
+      return false;
+    size_t before = out.size();
+    for (const auto &bb : *f)
+      if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+        out.push_back(ret->getReturnValue());
+    return out.size() != before;
+  };
+  // Every alternative must be the direct result of a new allocation
+  // in this iteration, possibly forwarded through a wrapper.
+  auto allocation = [&](const Value *value) {
+    if (writes.sites.empty())
+      return false;
+    SmallVector<const Value *, 4> work{value};
+    SmallPtrSet<const Value *, 8> seen;
+    bool found = false;
+    while (!work.empty()) {
+      auto *c = dyn_cast<CallBase>(work.pop_back_val());
+      // The same wrapper may have run before this loop. Its earlier
+      // result denotes a concrete object rather than a new generation.
+      if (!c || (c->getFunction() == owner && !loop.contains(c)))
+        return false;
+      if (!seen.insert(c).second)
+        continue;
+      if (writes.sites.contains(c))
+        found = true;
+      else if (!returns(*c, work))
+        return false;
+    }
+    return found;
+  };
+  for (auto *store : stores) {
+    auto *dest = store->getPointerOperand();
+    auto *ty = store->getValueOperand()->getType();
+    // A pointer value written to an entire slot has two possible
+    // effects: the slot itself can change, and a subsequent store
+    // through it can reach the new target. Keep both for the walker.
+    if (store->isSimple() && ty->isPointerTy() && !ty->getPointerAddressSpace() &&
+        !store->getPointerAddressSpace() &&
+        (isa<GlobalVariable, ConstantPointerNull>(store->getValueOperand()) ||
+         allocation(store->getValueOperand()))) {
+      int64_t off;
+      auto *g = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(dest, off, dl));
+      if (g && !g->getAddressSpace() && !g->isDeclaration() && !g->isConstant() &&
+          g->getValueType()->isSized() && off >= 0) {
+        auto size = dl.getTypeAllocSize(g->getValueType());
+        if (!size.isScalable() && uint64_t(off) <= size.getFixedValue() &&
+            dl.getPointerSize() <= size.getFixedValue() - off) {
+          writes.assignments.push_back({g, uint64_t(off), store->getValueOperand()});
+          continue;
+        }
+      }
+    }
+    auto before = writes.ranges.size();
+    if (store->isSimple() && ty->isIntegerTy() &&
+        resolve(dest, [&](const Value *base, uint64_t delta) {
+          if (!invariant(base))
+            return false;
+          writes.ranges.push_back({base, delta, dl.getTypeStoreSize(ty).getFixedValue()});
+          return true;
+        }))
+      continue;
+    writes.ranges.resize(before);
+    roots.push_back(dest);
+  }
+  auto slots = [&](const LoadInst *load) {
+    SmallVector<std::pair<const Value *, uint64_t>, 4> fields;
+    if (load->getFunction() == owner)
+      fields = globalPointerSlots(*load);
+    else if (auto it = callers.find(load->getFunction()); it != callers.end())
+      fields = globalPointerSlots(*load, it->second);
+    if (!fields.empty()) {
+      for (auto [object, offset] : fields)
+        writes.slots.push_back({object, offset, load});
+      return true;
+    }
+    return resolve(load->getPointerOperand(), [&](const Value *base, uint64_t delta) {
+      std::optional<TypeSize> size;
+      if (auto *g = dyn_cast<GlobalVariable>(base);
+          g && !g->isDeclaration() && g->getValueType()->isSized())
+        size = dl.getTypeAllocSize(g->getValueType());
+      else if (auto *a = dyn_cast<AllocaInst>(base); a && a->isStaticAlloca())
+        size = a->getAllocationSize(dl);
+      if (!invariant(base) && (!size || size->isScalable() || delta > size->getFixedValue() ||
+                               dl.getPointerSize() > size->getFixedValue() - delta))
+        return false;
+      writes.slots.push_back({base, delta, load});
+      return true;
+    });
+  };
+  SmallPtrSet<const Value *, 16> seen;
+  while (!roots.empty() && !writes.unknown) {
+    const Value *v = getUnderlyingObject(roots.pop_back_val());
+    if (!seen.insert(v).second)
+      continue;
+    if (auto *arg = dyn_cast<Argument>(v); arg && arg->getParent() != owner) {
+      auto it = callers.find(arg->getParent());
+      if (it == callers.end())
+        writes.unknown = true;
+      else
+        for (const CallBase *site : it->second) {
+          if (const Value *actual = ir::calledArgument(*site, *arg))
+            roots.push_back(actual);
+          else
+            writes.unknown = true;
+        }
+    } else if (auto *a = dyn_cast<AllocaInst>(v); a && a->getFunction() != owner) {
+      // inductionCalls has established that this callee-local object
+      // cannot survive a return. It does not exist in the header frame.
+      continue;
+    } else if (auto *i = dyn_cast<Instruction>(v);
+               i && (i->getFunction() != owner || loop.contains(i))) {
+      if (auto *phi = dyn_cast<PHINode>(i))
+        for (const Value *incoming : phi->incoming_values())
+          roots.push_back(incoming);
+      else if (auto *select = dyn_cast<SelectInst>(i))
+        roots.append({select->getTrueValue(), select->getFalseValue()});
+      else if (auto *load = dyn_cast<LoadInst>(i);
+               load && load->isSimple() && !load->getPointerAddressSpace())
+        writes.unknown = !slots(load);
+      else if (auto *call = dyn_cast<CallBase>(i); call && writes.sites.contains(call))
+        continue; // Each historical site is independently havocked.
+      else if (auto *call = dyn_cast<CallBase>(i))
+        writes.unknown = !returns(*call, roots);
+      else
+        writes.unknown = true;
+    } else if (isa<Instruction, Argument, GlobalVariable>(v))
+      writes.roots.insert(v);
+    else
+      writes.unknown = true;
+  }
+  return writes;
 }
 
 } // namespace vereda::analysis

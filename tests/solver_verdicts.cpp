@@ -4,10 +4,13 @@
 // under --incremental-bmc. The checks one model violates share one
 // solver::Model.
 #undef NDEBUG
+#include "solver/joint_query.h"
 #include "solver/model.h"
 #include "solver/solver.h"
 #include <camada/solvers/bitwuzlasolver.h>
 #include <cassert>
+#include <new>
+#include <thread>
 #include <vector>
 
 using namespace vereda;
@@ -38,7 +41,10 @@ struct Counting : camada::BitwuzlaSolver {
   static inline unsigned calls = 0;
   unsigned renewals = 0;
   bool unknown = false;
+  camada::SMTExprRef firstAssumption;
   camada::CheckResult checkSatAssumingImpl(const std::vector<camada::SMTExprRef> &a) override {
+    if (!firstAssumption && a.size() == 1)
+      firstAssumption = a.front();
     ++calls;
     return unknown ? camada::CheckResult::UNKNOWN
                    : camada::BitwuzlaSolver::checkSatAssumingImpl(a);
@@ -130,6 +136,80 @@ int main() {
     Verdict v = decide(q, all);
     assert(v.kind == Verdict::Unknown);
     assert(v.status[0] == Status::NotChecked && v.status[1] == Status::NotChecked);
+  }
+
+  // The child finds a real model but dies after the parent accepts its
+  // offer. Force the interruption before the first assumption can finish,
+  // then require exactly that assumption again with the callback disabled.
+  for (bool excludeFirst : {false, true}) {
+    struct Interrupted : Counting {
+      pid_t parent = getpid();
+      camada::SMTExprRef stopped;
+      camada::CheckResult checkSatAssumingImpl(
+          const std::vector<camada::SMTExprRef> &a) override {
+        if (getpid() == parent) {
+          if (!stopped) {
+            stopped = a.front();
+            assert(solver::JointQuery::active);
+            while (!solver::JointQuery::active->poll())
+              std::this_thread::yield();
+            return camada::CheckResult::UNKNOWN;
+          }
+          assert(!solver::JointQuery::active);
+          if (!firstAssumption)
+            assert(*stopped == *a.front());
+        }
+        return Counting::checkSatAssumingImpl(a);
+      }
+    } s;
+    Counting::calls = 0;
+    encode::Terms t(s);
+    auto x = t.symbol("x", s.mkBVSort(32));
+    auto zero = t.eq(x, t.bv(0, 32));
+    if (excludeFirst)
+      t.addConstraint(t.lnot(zero));
+    checks::Checks checks{{checks::Property::Assertion, {}, "", "", 1, zero},
+                          {checks::Property::Assertion, {}, "", "", 2, t.lnot(zero)}};
+    unsigned reports = 0;
+    auto v = solver::decide(t, checks, false, true, [&](const auto &, solver::Model &) {
+      if (getpid() != s.parent) {
+        if (excludeFirst)
+          throw std::bad_alloc(); // child catches it and exits zero without an index
+        std::_Exit(1);
+      }
+      ++reports;
+    }, {}, /*parallelWitness=*/true);
+    assert(v.kind == Verdict::Violated && v.check == &checks[excludeFirst ? 1 : 0]);
+    assert(v.status[0] == (excludeFirst ? Status::Holds : Status::Fails));
+    assert(v.status[1] == (excludeFirst ? Status::Fails : Status::NotChecked));
+    assert(reports == 1 && Counting::calls == (excludeFirst ? 2 : 1));
+  }
+
+  // Inspect the query itself so this regression is independent of how
+  // long the solver takes to bit-blast the other arm (#1415).
+  for (bool constrained : {false, true}) {
+    Counting s;
+    Counting::calls = 0;
+    encode::Terms t(s);
+    auto x = t.symbol("x", s.mkBVSort(32)), y = t.symbol("y", s.mkBVSort(32));
+    auto left = t.lnot(t.eq(x, t.bv(0, 32)));
+    auto range = t.land(t.ugt(y, t.bv(4, 32)), t.ult(y, t.bv(7, 32)));
+    auto first = t.land(left, range);
+    if (constrained)
+      t.addConstraint(t.lnot(range));
+    checks::Checks checks;
+    checks.push_back({checks::Property::Assertion, {}, "", "", 1, first});
+    checks.push_back({checks::Property::Assertion, {}, "", "", 2,
+                      t.land(left, t.eq(t.mul(y, y), t.bv(3, 32)))});
+    checks.push_back({checks::Property::Assertion, {}, "", "", 3,
+                      t.land(t.lnot(left), t.eq(y, t.bv(7, 32)))});
+    auto v = solver::decide(t, checks, false, true, [](const auto &, solver::Model &) {});
+    assert(s.firstAssumption && *s.firstAssumption == *t.solverTerm(first));
+    assert(v.kind == Verdict::Violated);
+    assert(v.check == &checks[constrained ? 2 : 0]);
+    assert(v.status[0] == (constrained ? Status::Holds : Status::Fails));
+    assert(v.status[1] == (constrained ? Status::Holds : Status::NotChecked));
+    assert(Counting::calls == (constrained ? 3 : 1));
   }
 
   // Under --incremental-bmc, an unwinding check that folds to true fails

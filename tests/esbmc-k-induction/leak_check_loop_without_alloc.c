@@ -16,6 +16,6 @@ int main(void)
 }
 // Imported from ESBMC regression/k-induction/leak_check_loop_without_alloc
 // RUN: --k-induction --max-inductive-step 3 --memory-leak-check --no-assertions
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL

@@ -1,6 +1,6 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 3
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 3
-// EXPECT: Inductive step unavailable: .*loading a pointer through a historical heap link
+// EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: ^VERIFICATION UNKNOWN
 #include <stdlib.h>
 extern unsigned __VERIFIER_nondet_uint(void);

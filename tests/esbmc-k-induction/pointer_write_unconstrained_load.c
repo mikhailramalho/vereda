@@ -1,6 +1,6 @@
-// init writes through termios, loaded through tty, which points to no object
-// even after ext stores through it. The inductive step needs no havoc for that
-// write and proves calls < 3.
+// Only assertion reachability is checked. tty is uninitialized, and
+// pointer checks are disabled. Whatever the store changes, the next
+// signed remainder is less than three.
 extern void abort(void);
 void reach_error() {}
 void __VERIFIER_assert(int c) { if (!c) { ERROR: { reach_error(); abort(); } } }
@@ -33,6 +33,6 @@ int main()
 }
 // Imported from ESBMC regression/k-induction/pointer_write_unconstrained_load
 // RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --property unreach-call
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL
