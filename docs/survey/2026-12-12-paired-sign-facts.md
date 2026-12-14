@@ -1,6 +1,6 @@
 # Signed and unsigned order on the same pair (#368)
 
-The supplied main binary already emits `(assert false)` for the original
+The main binary already emits `(assert false)` for the original
 `assume(v <= u)` unsigned borrow example at both widths. The December 5
 borrow work and December 7 order work reuse Boolean path facts. A gap
 remained when two comparisons use different interpretations of the same
@@ -53,9 +53,9 @@ arithmetic so the failing boundary inputs also have defined behavior.
 At both widths the safe query now reduces to `(assert false)`. The twin
 retains both failures, including the minimum signed value minus one and
 one plus the maximum signed value. Clang 21 ASan and UBSan runs agreed
-with these outcomes. The sandbox blocked native i386 execution, so the
-32-bit binaries ran under qemu-i386. The 64-bit binaries ran directly.
-Leak detection was disabled for the sandbox.
+with these outcomes. Native i386 execution was unavailable, so the
+32-bit binaries ran under an i386 emulator. The 64-bit binaries ran directly.
+Leak detection was disabled.
 
 All 60 verdict comparisons with main agreed (24 successful, 36 failed).
 The sample covered borrow, relational order, path facts, ranges and
@@ -67,4 +67,4 @@ test name. All 5,455 entries were accounted for. Eight were marked
 KNOWNBUG or FUTURE. After isolated retries, all remaining checks passed,
 including the configuration script run directly beyond its CTest timeout.
 
-Follow-up issues: Relations through a third leaf and unsigned addition guarded by a complemented operand remain outside this pair analysis.
+Follow-up issues: #1826, #1827.
