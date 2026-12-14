@@ -1,6 +1,7 @@
 // RUN: -m32 --property termination --unwind 1
 // RUN: -m64 --property termination --unwind 1
-// EXPECT: ^UNKNOWN$
+// EXPECT: repeated loop-header state
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: ^TRUE$
 extern int __VERIFIER_nondet_int(void);
 #ifdef SANITIZER_TEST

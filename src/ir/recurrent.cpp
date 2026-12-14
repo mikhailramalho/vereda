@@ -284,9 +284,7 @@ struct Audit {
   bool access(Instruction &inst, Value *p, Type *ty, uint64_t align) {
     auto *store = dyn_cast<StoreInst>(&inst);
     bool slot = ty && ty->isPointerTy();
-    // A store to i1, for example, does not initialize an entire byte.
-    if (ty && (slot ? ty->getPointerAddressSpace() != 0
-                    : !ty->isIntegerTy() || ty->getIntegerBitWidth() % 8))
+    if (ty && (slot ? ty->getPointerAddressSpace() != 0 : !ty->isIntegerTy()))
       return false;
     uint64_t bytes = ty ? dl.getTypeStoreSize(ty) : 0;
     Targets targets;
@@ -332,7 +330,13 @@ struct Audit {
       if (slot != (type && type->isPointerTy()) ||
           (slot && (type != ty || last || (store && p != root))))
         return false;
-      if (type && !slot) {
+      // A standalone i1 flag (including the destructor guard) is fully
+      // defined by a matching i1 store. Never treat that bit as a byte
+      // of initialization for a wider read, even through another alias.
+      bool flag = type && type->isIntegerTy(1) && ty == type && p == root;
+      if (ty && !slot && !flag && ty->getIntegerBitWidth() % 8)
+        return false;
+      if (type && !slot && !flag) {
         while (auto *array = dyn_cast<ArrayType>(type))
           type = array->getElementType();
         if (dl.getTypeAllocSizeInBits(type) != type->getIntegerBitWidth())

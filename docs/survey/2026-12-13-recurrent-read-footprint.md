@@ -56,9 +56,12 @@ source. A successful calloc starts initialized. A successful malloc
 requires writes covering the bytes later read.
 
 Unknown roots, object escapes into persistent pointer slots, uncertain
-lifetimes, releases, incomplete initialization, partial-byte integer
-accesses, non-total address calculations and unplaced calls refuse
-the proof. Resolution allows 512 work items per address and 32 levels
+lifetimes, releases, incomplete initialization, non-total address
+calculations and unplaced calls refuse the proof. A non-byte integer
+access is declined except for a direct, exact-width access to a scalar
+i1 flag. Destructor lowering uses such a flag to prevent reentry.
+A read of the whole byte after a one-bit write remains ineligible.
+Resolution allows 512 work items per address and 32 levels
 of slot indirection. A snapshot above 4096 distinct bytes is declined
 in full. This avoids expanding a large masked array on every visit.
 The 256 KiB table control still terminates by the ordinary walk.
@@ -80,7 +83,7 @@ The suffixes name tests under tests/vereda/termination_lasso_*.
 | dynamic_load | TRUE | UNKNOWN | FALSE_TERMINATION |
 | dynamic_store | TRUE | UNKNOWN | FALSE_TERMINATION |
 
-All 32 new runs included the repeated-header check. The focused CTest
+All 32 new runs included the repeated-header check. The initial focused CTest
 selection for termination_lasso and kinduction_simple_path passed all
 288 configurations. It includes a fresh choice that can stay in a cycle
 and an oversized induction example whose fourth visit can fail.
@@ -91,5 +94,29 @@ on both builds with termination.prp and --max-k-step 1005. None needed
 a repeated-header claim. These are controls against a spurious cycle.
 All paired runs had a 30 second wall limit and 4 GiB address-space
 limit, with three workers. No run hit either limit.
+
+## Full-suite review
+
+The first suite found two lost destructor proofs and eight new
+non-termination proofs. The direct i1 rule restores both destructor
+cases. The new flag twins exercise a real header check, including a
+terminating execution whose second header differs only in the flag.
+The separate i1-to-i8 controls still require UNKNOWN.
+
+The four termination_loop_cell controls below use --unwind 1. At
+both widths the caller supplies a[1] initialized to 100. In each case
+the next visit can see 100 again, with the same positive guard.
+
+| Suffix | One iteration returning to the initial state |
+| --- | --- |
+| false | Store 100 directly. |
+| alias_false | Decrement to 99, then write 100 through q, which equals p. |
+| callee_false | Decrement to 99, then reset(p) writes 100. |
+| conditional_false | Choose zero so the decrement does not execute. |
+
+The conditional case can repeat the same choice forever. All eight
+runs now require FALSE_TERMINATION and a repeated-header claim. After
+rebuilding, all 34 destructor, flag, partial-byte and loop-cell
+configurations passed.
 
 Related issues: #1805, #1083, #1084.
