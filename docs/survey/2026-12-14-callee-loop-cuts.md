@@ -37,4 +37,6 @@ address-space limit, parallel induction found three counterexamples.
 The other 27 runs reached the time limit, including eight parallel runs
 where a worker also reported memory exhaustion. No run reported TRUE.
 The limit and machine load differ from CI. Only the three counterexamples
-count as correct answers. Follow-up issue #1821 tracks the remaining cost.
+count as correct answers.
+
+Follow-up issues: #1821.
