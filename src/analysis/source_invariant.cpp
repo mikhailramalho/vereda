@@ -464,4 +464,132 @@ std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
   }
   return result;
 }
+
+// Select only values that can be named at this source loop. Follow globals
+// through pointer initializers and callees as well as direct operands.
+HeaderRanges witnessInputs(Loop &loop, const DominatorTree &dt) {
+  auto *header = loop.getHeader();
+  HeaderRanges ranges;
+  DebugLoc point = loop.getStartLoc();
+  if (!point || point.getInlinedAt())
+    return ranges;
+  auto include = [&](const Value *v, Type *ty) {
+    if (!ty->isIntegerTy())
+      return;
+    unsigned w = ty->getIntegerBitWidth();
+    if (w != 8 && w != 16 && w != 32 && w != 64)
+      return;
+    Candidate c{header, {{v, APInt(w, 1)}}, {}};
+    if (variable(v, c, point.get(), w, dt, {}))
+      ranges.try_emplace(v, ConstantRange::getEmpty(w));
+  };
+  for (PHINode &phi : header->phis())
+    include(&phi, phi.getType());
+  SmallVector<const Value *> work;
+  SmallPtrSet<const Value *, 32> seen;
+  for (BasicBlock *block : loop.blocks())
+    for (Instruction &i : *block)
+      for (Value *v : i.operands()) {
+        if (v->getType()->isIntegerTy() && !isa<Constant>(v) && loop.isLoopInvariant(v))
+          include(v, v->getType());
+        work.push_back(v);
+      }
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    if (auto *g = dyn_cast<GlobalVariable>(v); g && g->hasInitializer() && !g->isConstant()) {
+      // InstCombine can sink incoming stores to the header. Then the cell
+      // before that store need not be the C variable at the loop keyword.
+      if (none_of(*header, [&](const Instruction &i) {
+            auto *store = dyn_cast<StoreInst>(&i);
+            return store && store->getPointerOperand() == g && isa<PHINode>(store->getValueOperand());
+          }))
+        include(g, g->getValueType());
+    }
+    if (auto *f = dyn_cast<Function>(v)) {
+      for (const Instruction &i : instructions(f))
+        work.push_back(&i);
+    } else if (auto *user = dyn_cast<User>(v)) {
+      for (const Value *operand : user->operands())
+        work.push_back(operand);
+    }
+  }
+  return ranges;
+}
+
+// A comparison in the body need not hold at entry, on a zero-trip exit,
+// or even on every path to the comparison. Try its two regions only as
+// conjectures about header values. The step also checks a global load's
+// conjecture against the actual cell, even if a store preceded the load.
+std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderRanges &ranges) {
+  Function &f = *const_cast<Function *>(header.getParent());
+  DominatorTree dt(f);
+  LoopInfo loops(dt);
+  Loop *loop = loops.getLoopFor(&header);
+  std::vector<Candidate> result;
+  if (!loop || loop->getHeader() != &header)
+    return result;
+  auto propose = [&](const Value *v, ConstantRange range, std::optional<APInt> mod = {}) {
+    if (!v || range.isFullSet() || range.isEmptySet())
+      return;
+    if (auto *load = dyn_cast<LoadInst>(v); load && load->isSimple() && !ranges.contains(v))
+      v = load->getPointerOperand();
+    auto it = ranges.find(v);
+    unsigned w = range.getBitWidth();
+    if (it == ranges.end() || it->second.getBitWidth() != w)
+      return;
+    Candidate c{&header, {{v, APInt(w, 1)}}, {range}, mod};
+    if (!is_contained(result, c))
+      result.push_back(std::move(c));
+  };
+  auto remainder = [](const Value *v) -> std::optional<APInt> {
+    auto *op = dyn_cast<BinaryOperator>(v);
+    if (!op)
+      return {};
+    auto *k = dyn_cast<ConstantInt>(op->getOperand(1));
+    if (!k || k->isZero())
+      return {};
+    if (op->getOpcode() == Instruction::URem && !k->isOne())
+      return k->getValue();
+    if (op->getOpcode() == Instruction::And && k->getValue().isMask() &&
+        !k->getValue().isAllOnes())
+      return k->getValue() + 1;
+    return {};
+  };
+  for (BasicBlock *block : loop->blocks())
+    for (Instruction &i : *block) {
+      // InstCombine also represents a parity assertion as (x & 1) ^ 1.
+      if (auto mod = remainder(&i); mod && *mod == 2)
+        for (unsigned bit : {0u, 1u})
+          propose(i.getOperand(0), ConstantRange(APInt(mod->getBitWidth(), bit)), mod);
+      auto *cmp = dyn_cast<ICmpInst>(&i);
+      if (!cmp)
+        continue;
+      auto *k = dyn_cast<ConstantInt>(cmp->getOperand(1));
+      if (!k)
+        continue;
+      Value *v = cmp->getOperand(0);
+      auto mod = remainder(v);
+      if (mod)
+        v = cast<BinaryOperator>(v)->getOperand(0);
+      for (auto pred : {cmp->getPredicate(), cmp->getInversePredicate()}) {
+        auto region = ConstantRange::makeExactICmpRegion(pred, k->getValue());
+        if (mod) {
+          ConstantRange residues(APInt(mod->getBitWidth(), 0), *mod);
+          if (region.contains(residues))
+            continue;
+          // A disequality can split the residue set. In that case keep
+          // the original comparison on the remainder without widening.
+          if (auto exact = region.exactIntersectWith(residues))
+            region = *exact;
+        }
+        propose(v, region, mod);
+      }
+    }
+  for (const auto &[value, range] : ranges)
+    propose(value, range);
+  return result;
+}
+
 } // namespace vereda::analysis

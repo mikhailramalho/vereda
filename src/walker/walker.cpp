@@ -3,6 +3,7 @@
 #include "util/assert.h"
 
 #include "analysis/loops.h"
+#include "analysis/source_invariant.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -3394,6 +3395,42 @@ private:
     induct(frame, fi, l, 0);
   }
 
+  // Include the cut itself. At bound one the backedge is often the only
+  // observation different from the initializer. Never learn these hulls as
+  // facts, since a later iteration may leave them.
+  void observeRanges(Loop &loop, FunctionInfo &fi, MutableArrayRef<Arrival> arrivals) {
+    auto *header = loop.getHeader();
+    auto [it, inserted] = opts.witnessRanges->try_emplace(header);
+    auto &ranges = it->second;
+    if (inserted)
+      ranges = analysis::witnessInputs(loop, fi.dt);
+    for (Arrival &a : arrivals) {
+      std::swap(enc.facts, a.facts);
+      llvm::scope_exit restoreFacts([&] { std::swap(enc.facts, a.facts); });
+      auto previous = mem.getContext();
+      mem.setContext(a.guard);
+      llvm::scope_exit restore([&] { mem.setContext(previous); });
+      for (auto &[v, hull] : ranges) {
+        Term x;
+        if (auto *g = dyn_cast<GlobalVariable>(v)) {
+          memory::State st = a.mem;
+          x = mem.load(st, mem.global(g), g->getValueType());
+        } else if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == header) {
+          x = a.phiValues[std::distance(std::as_const(*header).begin(), phi->getIterator())];
+        } else {
+          x = std::as_const(enc).bound(v);
+        }
+        if (!x || !x.isBV() || x.width() != hull.getBitWidth())
+          continue;
+        auto r = t.range(x, [&](const Term &term) { return encode::Encoder::known(enc.facts, term); });
+        unsigned w = x.width();
+        auto range = r ? ConstantRange::getNonEmpty(APInt(w, r->lo), APInt(w, r->hi) + 1)
+                       : ConstantRange::getFull(w);
+        hull = hull.unionWith(range, ConstantRange::Unsigned);
+      }
+    }
+  }
+
   // With no header phis or memory effects, every visit starts with the
   // same state. Fresh inputs can reproduce any later visit on the first.
   // Inspect defined callees too, including calls containing other loops.
@@ -3606,6 +3643,8 @@ private:
           opts.finishedLoops->insert(header);
         return;
       }
+      if (opts.witnessRanges && !l->getParentLoop() && !summary && !iterating)
+        observeRanges(*l, fi, it->second);
       if (baseCandidates)
         candidates(l, fi, it->second, true, false);
       if (recurrent)

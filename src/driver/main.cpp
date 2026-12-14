@@ -473,6 +473,7 @@ struct BMCState {
   vereda::walker::Candidates baseCandidates;
   vereda::walker::CandidateTransition transition;
   std::set<const BasicBlock *> finishedLoops;
+  vereda::analysis::WitnessRanges witnessRanges;
   std::map<const BasicBlock *, vereda::encode::Term> reachedHeaders;
   camada::SMTSolverRef solver;
   vereda::encode::Terms terms;
@@ -1358,6 +1359,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (kInduction && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
+    if (retained && walkOpts.reachedHeaders && candidates && candidates->list.empty())
+      walkOpts.witnessRanges = &state->witnessRanges;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
@@ -2572,12 +2575,54 @@ static int run(int argc, char **argv) {
       // Without a retained base walk (as with --k-step above 1) there is no
       // reachability evidence, and the witness stays empty.
       if (witnessInfo && property == Property::UnreachCall && retained) {
-        // Either proof still needs a feasible base visit. A sequential
-        // step can reach a header the base walk has not yet reached.
+        // With no original proposals, check the observed ranges and source
+        // predicates in a fresh step. Supply only this header's hypotheses:
+        // no replay can rely on an unchecked claim at a preceding loop.
+        if (candidates.list.empty()) {
+          for (size_t j = 0; j < stepHeaders.size(); ++j) {
+            if (retired[j] || !stepCandidates[j].list.empty())
+              continue;
+            vereda::walker::Candidates replay;
+            for (const auto &[header, ranges] : retained->witnessRanges) {
+              if (stepHeaders[j] && header != stepHeaders[j])
+                continue;
+              auto proposals = vereda::analysis::witnessCandidates(*header, ranges);
+              for (auto &c : proposals) {
+                info() << "Witness candidate " << c.describe(candidateSlots) << "\n";
+                replay.list.push_back(std::move(c));
+              }
+            }
+            if (replay.list.empty())
+              continue;
+            // As the step above, the claims must hold on every call path
+            // under the same hypotheses; one dropped on a later path voids
+            // the earlier paths, so walk them all again without it.
+            std::unique_ptr<BMCState> fresh;
+            bool unavailable = false, holds = false;
+            for (auto before = replay.list;; before = replay.list) {
+              auto path = firstPaths[j];
+              size_t invocation = 0;
+              do {
+                fresh.reset();
+                auto result = inductiveStep(*fn, depth, fresh, unavailable, replay, path,
+                                            stepHeaders[j], j, ++invocation);
+                holds = result && *result;
+                if (!result)
+                  consumeError(result.takeError());
+              } while (holds && !path.empty() && calls.next(path));
+              if (!holds || replay.list == before)
+                break;
+            }
+            if (holds)
+              stepCandidates[j] = std::move(replay);
+          }
+        }
         std::unique_ptr<MemoryBuffer> declarations;
         if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
           if (auto buffer = MemoryBuffer::getFile(path))
             declarations = std::move(*buffer);
+        // Either proof still needs a feasible base visit. A sequential
+        // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
         auto reached = [&](const BasicBlock *header) {
           auto it = witnessReached.find(header);
