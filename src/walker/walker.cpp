@@ -3074,16 +3074,68 @@ private:
   // Equality claims also check the frame, including the unwritten suffix,
   // so a same-index update can use the element as it was on entry.
   using PrefixCheck = std::function<void(SmallVectorImpl<Arrival> &)>;
+  // Anchor the scan at its actual entry, which can carry a previous
+  // reduction's exit value. This snapshot is local to the current step.
+  PrefixCheck reduction(Loop *l, SmallVectorImpl<Arrival> &entry, Arrival &pre,
+                        const analysis::Candidate &c, size_t n) {
+    // Multiple distinct entries would need separate guarded snapshots.
+    if (entry.size() != 1)
+      return {};
+    auto [index, sum, delta] = *c.reduction;
+    auto read = [this, index, sum, delta](Arrival &a) {
+      std::swap(enc.facts, a.facts);
+      Term context = mem.getContext();
+      mem.setContext(a.guard);
+      llvm::scope_exit restore([&] {
+        mem.setContext(context);
+        std::swap(enc.facts, a.facts);
+      });
+      Term cur, acc;
+      unsigned p = 0;
+      for (auto &phi : cast<PHINode>(index)->getParent()->phis()) {
+        if (&phi == index)
+          cur = a.phiValues[p];
+        if (&phi == sum)
+          acc = a.phiValues[p];
+        ++p;
+      }
+      if (isa<AllocaInst>(sum)) {
+        auto state = a.mem;
+        acc = mem.load(state, enc.value(sum),
+                       IntegerType::get(sum->getContext(), delta.getBitWidth()));
+      }
+      // Zero extension or truncation defines the proposal only. A wrap
+      // that breaks it must fail preservation on the actual back edge.
+      return t.sub(acc, t.mul(t.bv(delta), enc.resize(cur, delta.getBitWidth(), false)));
+    };
+    Term initial = read(entry.front());
+    auto check = [=, this](SmallVectorImpl<Arrival> &arrivals) {
+      Term bad = t.boolean(false);
+      for (Arrival &a : arrivals)
+        bad = t.lor(bad, t.land(a.guard, t.lnot(t.eq(read(a), initial))));
+      auto &cs = *opts.candidates;
+      cs.checks.resize(cs.list.size(), SIZE_MAX);
+      bool was = std::exchange(assumingIteration, false);
+      cs.checks[n] = claimCandidate(loopLocation(l), "affine reduction", bad, cs.list[n], l);
+      assumingIteration = was;
+    };
+    check(entry);
+    pre.guard = t.land(pre.guard, t.eq(read(pre), initial));
+    return check;
+  }
+
   PrefixCheck writtenPrefix(Loop *l, SmallVectorImpl<Arrival> &entry,
                             memory::State snapshot, Arrival &pre) {
     if (!opts.induction || !opts.candidates || opts.uninitCheck)
       return {};
     auto &list = opts.candidates->list;
     auto it = find_if(list, [&](const auto &c) {
-      return c.header == l->getHeader() && c.prefixStore;
+      return c.header == l->getHeader() && (c.prefixStore || c.reduction);
     });
     if (it == list.end())
       return {};
+    if (it->reduction)
+      return reduction(l, entry, pre, *it, it - list.begin());
     auto *store = cast<StoreInst>(it->prefixStore);
     auto *gep = cast<GetElementPtrInst>(store->getPointerOperand());
     auto *phi = &*l->getHeader()->phis().begin();

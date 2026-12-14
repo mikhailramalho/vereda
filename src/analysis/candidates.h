@@ -70,6 +70,14 @@ struct Candidate {
   // checked locally by each step that uses this store.
   const llvm::Value *prefixStore = nullptr;
 
+  // The accumulator minus delta times the cursor equals its entry value.
+  struct Reduction {
+    const llvm::Value *index, *sum;
+    llvm::APInt delta;
+    bool operator==(const Reduction &) const = default;
+  };
+  std::optional<Reduction> reduction = std::nullopt;
+
   std::shared_ptr<const WitnessExpression> witness = nullptr;
 
   // A pointer phi or a pointer loaded from a fixed static slot belongs
@@ -82,7 +90,7 @@ struct Candidate {
   bool objectsOnly = false;
 
   bool operator==(const Candidate &other) const {
-    return header == other.header && witness == other.witness &&
+    return header == other.header && reduction == other.reduction && witness == other.witness &&
            objectsOnly == other.objectsOnly &&
            pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
            prefixStore == other.prefixStore && terms == other.terms &&
@@ -114,6 +122,11 @@ struct Candidate {
         os << " ";
         v->printAsOperand(os, false, slots);
       }
+      return out;
+    }
+    if (reduction) {
+      os << "affine reduction at ";
+      header->printAsOperand(os, false, slots);
       return out;
     }
     if (prefixStore) {
