@@ -1,6 +1,7 @@
 // From #1744
 // RUN: -m32 --property termination --unwind 12
 // RUN: -m64 --property termination --unwind 12
+// EXPECT: repeated loop-header state
 // EXPECT: ^FALSE_TERMINATION$
 #include <stdlib.h>
 
@@ -23,7 +24,3 @@ int main(void) {
   }
   return 0;
 }
-
-// Vereda: unmet EXPECT: ^FALSE_TERMINATION$
-// MODE: FUTURE
-// Vereda: verdict FAILED

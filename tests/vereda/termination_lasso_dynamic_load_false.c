@@ -13,7 +13,3 @@ int main(void) {
     pos = next[pos & 3];
   return 0;
 }
-
-// Vereda: unmet EXPECT: ^FALSE_TERMINATION$
-// MODE: FUTURE
-// Vereda: verdict FAILED

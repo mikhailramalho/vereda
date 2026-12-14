@@ -1,6 +1,7 @@
 // From #1744
 // RUN: -m32 --property termination --unwind 12
 // RUN: -m64 --property termination --unwind 12
+// EXPECT: repeated loop-header state
 // EXPECT: ^TRUE$
 #include <stdlib.h>
 

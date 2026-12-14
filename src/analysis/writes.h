@@ -48,6 +48,10 @@ struct HeaderWrites {
 
 HeaderWrites headerWrites(const llvm::Loop &loop);
 
+// Explicit accesses of the step, including those in direct callees. For
+// an exact replay the caller first excludes implicit and unknown effects.
+llvm::SmallVector<const llvm::Instruction *, 8> headerAccesses(const llvm::Loop &loop);
+
 struct LoopWrites {
   // Globals and allocas of the loop's function made before the loop. Locals
   // made in the loop or in a callee do not belong to its pre-state.

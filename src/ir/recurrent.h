@@ -1,7 +1,8 @@
-// Stage ir: closed static memory addresses for exact recurrent-state proofs.
+// Stage ir: the complete memory footprint for exact recurrent-state proofs.
 #pragma once
 #include "util/assert.h"
 #include <cstdint>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
@@ -9,8 +10,6 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/IntrinsicInst.h>
-
-namespace llvm { class DominatorTree; }
 
 namespace vereda::ir {
 inline bool recurrentIntegerObject(llvm::Type *ty) {
@@ -72,14 +71,18 @@ inline bool recurrentOverflowField(const llvm::Instruction &i) {
   return e && e->getNumIndices() == 1 && *e->idx_begin() < 2 &&
          recurrentOverflow(e->getAggregateOperand());
 }
-// Inclusive bounds on the starting offset of an access. Globals still
-// require a single constant address.
+// Half-open union of the bytes an instruction may access at one root.
 struct RecurrentRange {
-  uint64_t first = 0, last = 0;
+  const llvm::Value *root;
+  uint64_t begin, end;
 };
-const llvm::Value *recurrentAddress(const llvm::Value *v, const llvm::DataLayout &dl,
-                                    uint64_t bytes = 0, uint64_t align = 1,
-                                    RecurrentRange *range = nullptr);
-bool recurrentArray(llvm::AllocaInst &a, const llvm::DominatorTree &dt, bool prepared);
+using RecurrentMemory =
+    llvm::DenseMap<const llvm::Instruction *, llvm::SmallVector<RecurrentRange, 2>>;
+
+// Both the original input and the prepared program must have a complete
+// access plan. Callers have already ruled out recursion and unknown effects.
+bool recurrentMemory(llvm::Function &entry, const llvm::DenseMap<llvm::Function *, bool> &functions,
+                     bool prepared, RecurrentMemory &plan);
+bool recurrentAllocation(const llvm::CallInst &c);
 bool recurrentArrayCall(llvm::CallInst &c, bool prepared);
 } // namespace vereda::ir

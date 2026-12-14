@@ -1,7 +1,8 @@
 ; From #1744
-; EXPECT: ^FALSE_TERMINATION$
-; EXPECT-NOT: ^TRUE$
 ; RUN: -m64 --property termination --unwind 6
+; EXPECT: ^UNKNOWN$
+; EXPECT-NOT: ^FALSE_TERMINATION$
+; EXPECT-NOT: ^TRUE$
 ; Each successful iteration obtains a different object.
 target datalayout = "e-p:64:64"
 declare ptr @malloc(i64)
@@ -25,7 +26,3 @@ loop:
 exit:
   ret i32 0
 }
-
-; Vereda: unmet EXPECT: ^FALSE_TERMINATION$
-; MODE: FUTURE
-; Vereda: verdict FAILED

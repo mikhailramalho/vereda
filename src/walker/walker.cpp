@@ -175,7 +175,9 @@ struct RecurrentState {
   Term saved;
   SmallVector<Term, 2> phis;
   SmallVector<Term, 8> memory;
-  // The persistent bytes the loop and its callees can store to.
+  // Pointer-valued reads carry provenance in addition to the raw bytes.
+  SmallVector<Term, 2> slots;
+  bool incomplete = false;
   SmallVector<Term, 8> addresses;
 };
 
@@ -2035,15 +2037,17 @@ private:
     }
     if (!recurrentAudit) {
       DenseMap<Function *, bool> audited;
-      recurrentAudit = recurrentFunction(*stack.front(), audited);
+      recurrentAudit = recurrentFunction(*stack.front(), audited) &&
+                       ir::recurrentMemory(*stack.front(), audited, true, recurrentPlan);
     }
     if (!*recurrentAudit && opts.checkedLassoIncomplete)
       *opts.checkedLassoIncomplete = true;
     return *recurrentAudit;
   }
   std::optional<bool> recurrentAudit;
+  ir::RecurrentMemory recurrentPlan;
 
-  // All reachable functions must have exact integer operations, closed static
+  // All reachable functions must have exact integer operations, closed
   // memory and no recursion (audited[g] is false while g is being audited).
   // Other loops may occur in the prefix or in calls: only paths returning to
   // the candidate header participate in its repeated-state claim.
@@ -2052,9 +2056,8 @@ private:
     if (!fresh)
       return it->second;
     for (Argument &a : f.args())
-      if (!a.getType()->isIntegerTy())
+      if (!a.getType()->isIntegerTy() && !a.getType()->isPointerTy())
         return false;
-    const DataLayout &dl = f.getParent()->getDataLayout();
     // Preparation can leave disconnected blocks containing bare unreachable
     // or poison. They cannot occur in a header-to-header execution. Audit the
     // same entry-reachable CFG that the walk uses, including both successors
@@ -2065,6 +2068,11 @@ private:
     for (Instruction &inst : instructions(f)) {
       if (!reachable.contains(inst.getParent()))
         continue;
+      // Induction starts with arbitrary storage. The reachable prefix's
+      // pointer assignments do not bound what a havoced slot can contain.
+      if (opts.induction && inst.getType()->isPointerTy() &&
+          !isa<AllocaInst, GetElementPtrInst>(inst))
+        return false;
       auto ends = [&](Instruction *i) {
         auto *c = dyn_cast_or_null<CallInst>(i);
         Function *callee = c ? ir::calledFunction(*c) : nullptr;
@@ -2079,43 +2087,18 @@ private:
       for (Value *v : inst.operands())
         if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
-             !ir::recurrentAddress(v, dl)))
+             !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v)))
           return false;
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-          !isa<AllocaInst, GetElementPtrInst>(inst) && !ir::recurrentOverflow(&inst))
+          !inst.getType()->isPointerTy() && !ir::recurrentOverflow(&inst))
         return false;
       switch (inst.getOpcode()) {
       case Instruction::Alloca:
-        if (!ir::recurrentArray(cast<AllocaInst>(inst), info(f).dt, true))
-          return false;
-        break;
-      case Instruction::Load: {
-        auto &ld = cast<LoadInst>(inst);
-        if (!ld.isSimple() ||
-            !ir::recurrentAddress(ld.getPointerOperand(), dl,
-                                 dl.getTypeStoreSize(ld.getType()),
-                                 ld.getAlign().value()))
-          return false;
-        break;
-      }
-      case Instruction::Store: {
-        auto &st = cast<StoreInst>(inst);
-        if (!st.isSimple() || !st.getValueOperand()->getType()->isIntegerTy() ||
-            !ir::recurrentAddress(
-                st.getPointerOperand(), dl,
-                dl.getTypeStoreSize(st.getValueOperand()->getType()),
-                st.getAlign().value()))
-          return false;
-        break;
-      }
+      case Instruction::Load:
+      case Instruction::Store:
       case Instruction::GetElementPtr:
-        if (!ir::recurrentAddress(&inst, dl))
-          return false;
-        break;
       case Instruction::ICmp:
-        if (!inst.getOperand(0)->getType()->isIntegerTy())
-          return false;
-        break;
+        break; // Checked together by recurrentMemory.
       case Instruction::Shl:
       case Instruction::LShr:
       case Instruction::AShr: {
@@ -2147,7 +2130,8 @@ private:
         break;
       case Instruction::Call: {
         auto &c = cast<CallInst>(inst);
-        if (ir::recurrentOverflow(&c) || ir::recurrentArrayCall(c, true))
+        if (ir::recurrentOverflow(&c) || ir::recurrentAllocation(c) ||
+            ir::recurrentArrayCall(c, true))
           break;
         Function *callee = ir::calledFunction(c);
         if (!callee || c.hasOperandBundles())
@@ -2210,47 +2194,61 @@ private:
       phis.push_back(balancedPhi(arrivals, reached, p++));
     if (state.phis.empty())
       state.phis = phis;
-    // Only globals and this activation's private arrays persist across
-    // visits. Callee arrays cannot escape and every read is initialised
-    // afresh. Include all possible destinations of a masked store, even
-    // ones it does not select on the first traversal.
-    if (!state.saved) {
-      state.saved = t.boolean(false);
-      Function &f = *l->getHeader()->getParent();
-      const DataLayout &dl = f.getParent()->getDataLayout();
+    // Replay only depends on what a step can read. Simple-path pruning
+    // additionally needs writes visible to a later exit, even if the loop
+    // never reads them. There is one byte union for the entire call tree.
+    if (!state.saved && !state.incomplete) {
       DenseSet<std::pair<const Value *, uint64_t>> seen;
-      SmallVector<BasicBlock *, 32> blocks(l->blocks());
-      SmallPtrSet<Function *, 8> callees;
-      for (size_t b = 0; b < blocks.size(); ++b)
-        for (Instruction &inst : *blocks[b]) {
-          if (auto *c = dyn_cast<CallInst>(&inst))
-            if (Function *callee = ir::calledFunction(*c);
-                callee && !callee->isDeclaration() && callees.insert(callee).second)
-              // Only entry-reachable blocks passed recurrentFunction's audit.
-              for (BasicBlock *block : ReversePostOrderTraversal<Function *>(callee))
-                blocks.push_back(block);
-          auto *st = dyn_cast<StoreInst>(&inst);
-          if (!st)
-            continue;
-          ir::RecurrentRange range;
-          uint64_t size = dl.getTypeStoreSize(st->getValueOperand()->getType());
-          const Value *base = ir::recurrentAddress(st->getPointerOperand(), dl, size,
-                                                   st->getAlign().value(), &range);
-          Term pointer;
-          if (auto *a = dyn_cast<AllocaInst>(base)) {
-            if (a->getFunction() != &f)
-              continue;
-            pointer = enc.bound(a);
-          } else
-            pointer = mem.global(cast<GlobalVariable>(base));
-          for (uint64_t i = range.first; i < range.last + size; ++i)
-            if (seen.insert({base, i}).second)
-              state.addresses.push_back(mem.advance(pointer, t.bv(i, mem.pointerBits())));
+      for (const Instruction *access : analysis::headerAccesses(*l)) {
+        if (!equalities && isa<StoreInst>(access))
+          continue;
+        auto it = recurrentPlan.find(access);
+        if (it == recurrentPlan.end()) {
+          state.incomplete = true;
+          break;
         }
+        for (auto [root, begin, end] : it->second) {
+          // A direct callee's local storage is private and reinitialized
+          // before every read. Suspended callers' storage is persistent.
+          auto *local = dyn_cast<Instruction>(root);
+          if (local && !is_contained(stack, local->getFunction()))
+            continue;
+          Term p = local ? enc.bound(root) : enc.value(root);
+          // Never compare a truncated footprint. Large symbolic ranges
+          // can otherwise turn one visit into millions of byte queries.
+          constexpr size_t maxBytes = 4096;
+          if (!p || end - begin > maxBytes) {
+            state.incomplete = true;
+            break;
+          }
+          Type *ty = isa<StoreInst>(access) ? cast<StoreInst>(access)->getValueOperand()->getType()
+                                            : access->getType();
+          for (uint64_t i = begin; i < end; ++i)
+            if (seen.insert({root, i}).second) {
+              if (i == begin && ty->isPointerTy())
+                state.slots.push_back(p);
+              state.addresses.push_back(mem.advance(p, t.bv(i, mem.pointerBits())));
+            }
+          if (seen.size() > maxBytes) {
+            state.incomplete = true;
+            break;
+          }
+        }
+        if (state.incomplete)
+          break;
+      }
+      state.saved = t.boolean(false);
+    }
+    if (state.incomplete) {
+      if (opts.checkedLassoIncomplete)
+        *opts.checkedLassoIncomplete = true;
+      return;
     }
     memory::State snapshot = merged(arrivals, reached);
     SmallVector<Term, 8> bytes;
     Type *byte = Type::getInt8Ty(l->getHeader()->getContext());
+    for (Term p : state.slots)
+      bytes.push_back(mem.load(snapshot, p, PointerType::getUnqual(byte->getContext())));
     for (Term address : state.addresses) {
       bytes.push_back(mem.load(snapshot, address, byte));
       if (opts.uninitCheck)
@@ -3292,7 +3290,8 @@ private:
                   stack.size() == 1 && !opts.multiProperty;
     if (simple && !recurrentAudit) {
       DenseMap<Function *, bool> audited;
-      recurrentAudit = recurrentFunction(*stack.front(), audited);
+      recurrentAudit = recurrentFunction(*stack.front(), audited) &&
+                       ir::recurrentMemory(*stack.front(), audited, true, recurrentPlan);
     }
     // Also disables optimisations that assume an iteration starts at entry.
     iterating = &iteration;

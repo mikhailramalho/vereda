@@ -19,7 +19,3 @@ int main(void) {
   }
   return 0;
 }
-
-// Vereda: unmet EXPECT: ^FALSE_TERMINATION$
-// MODE: FUTURE
-// Vereda: verdict FAILED
