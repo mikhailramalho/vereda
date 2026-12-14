@@ -12,7 +12,7 @@ sv-benchmarks eb5dbd4c21732c7a6bea1d66a81ac32d29cc8c26. This was also
 GitLab main on review. I checked the local .i, .c, YAML and property
 blobs against that commit. Each YAML names the .i and expects false.
 
-Download the combined results from the Vereda repo in a scratch directory.
+Download the combined results from the Vereda repo into an empty directory.
 The following reads the two XML files directly.
 
 ```sh
@@ -35,13 +35,13 @@ Shard artifacts 16662912006 and 16665043030 independently give 15 and
 zero wrong rows, all TRUE. The combined archive also has 15 even counting
 every wrong status across all sets with havoc_memory in the name. All 15
 were TIMEOUT in the comparison run 48914314107 (artifact 16598422987).
-I could not identify a sixteenth task. The issue example took 16.61 CPU
-seconds in the nightly. Local c53ae6ea runs of that example and key_config
-each hit a 180 s wall cap. They supply no verdict.
+I could not identify a sixteenth task. The issue example took about 17 s
+in the nightly. Local c53ae6ea runs of that example and key_config
+each hit a 180 s wall cap. They give no verdict.
 
 ## Why the lock cannot succeed
 
-Consider defined single-threaded execution of the supplied C. The following
+Consider defined single-threaded execution of the task C source. The following
 functions have the same bodies across the 15 inputs, ignoring whitespace.
 Line numbers refer to the invalid_input_hkid mr_finalize file below.
 
@@ -60,7 +60,7 @@ Line numbers refer to the invalid_input_hkid mr_finalize file below.
   address constraints, then calls non_shared_hpa_metadata_check_and_lock.
   This needs pamt_get_block and a zero return from pamt_walk (4386).
 * In pamt_walk the 1 GB and 2 MB success exits require promotion when
-  the requested lock is exclusive. The 4 KB case must acquire that lock
+  the lock asked for is exclusive. The 4 KB case must acquire that lock
   directly. Earlier shared-lock failures also return errors. Cleanup keeps
   the failed status. The wrappers propagate it, adding operand ID 1 via
   api_error_with_operand_id. No returning error on this path is UINT64_MAX,
@@ -97,8 +97,8 @@ teardown appear after the entry cover. There were no indirect calls.
 
 ## Reproduce without induction
 
-Use absolute paths for repo (built Vereda checkout) and sv (the pinned
-sv-benchmarks c directory). In a scratch directory keep the original
+Use absolute paths for repo (a built copy of Vereda) and sv (the pinned
+sv-benchmarks c directory). In an empty directory keep the original
 functions and use arbitrary lock words. The control changes one return.
 
 ```sh
