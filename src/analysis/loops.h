@@ -2,18 +2,14 @@
 // unrolling them (issue #36), after ESBMC's array loop summaries
 // (esbmc/esbmc#10563). Such a loop exits only at its header, after a number
 // of iterations SCEV computes, or at a block that reports a violation; its
-// header phis have evaluable recurrences; and its body has no side effect but
-// checks, nondet values and at most one store, to a[i] of an array of its
-// own. Each iteration then depends only on its index, so the walker runs one
-// iteration at a nondet index, which keeps every check, and writes the
-// store's effect on the whole array at once. A loop that may not have this
-// shape is unrolled as before. Count-only nests can compose invariant or
-// affine outer-varying additive updates through inner exits. A store loop
-// can contain small bounded inner loops, which the walker must unroll completely
-// in its representative iteration.
+// header phis have evaluable recurrences. For a writing loop the walker
+// must first prove that each iteration changes only its own element and
+// reads no other iteration's element. Its checks and exact final store
+// then describe every iteration. Unsupported effects keep normal unrolling.
+// Count-only nests can compose invariant or affine outer-varying additive
+// updates through inner exits.
 #pragma once
 #include <llvm/ADT/DenseMap.h>
-#include <llvm/ADT/PointerIntPair.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
@@ -37,12 +33,14 @@ struct Counted {
 struct Summary {
   const llvm::SCEV *trips; // iterations of the body: the header's exit count
   llvm::BasicBlock *exit;  // where the header leaves the loop
-  // The one store, if any, at {first,+,stride} with stride at least its
-  // size, into an object no other access in the loop reads but at the same
-  // address.
-  llvm::StoreInst *store = nullptr;
+  // All writes must use this integer type. An affine address gives a
+  // proposed element layout. Otherwise derive it from the symbolic walk.
+  llvm::Type *element = nullptr;
   const llvm::SCEVAddRecExpr *address = nullptr;
   uint64_t stride = 0;
+  bool checkSpan = false; // prove trips * stride fits at loop entry
+  bool proveFrame = false; // the access proof did not fold statically
+  llvm::SmallVector<llvm::Function *, 2> nestedCallees;
   bool nondet = false; // the body calls a __VERIFIER_nondet_ function
   llvm::ValueToSCEVMapTy recurrences; // additive header updates through inner loops
   bool boundedInner = false; // the walker must fully unroll small inner loops
@@ -62,8 +60,9 @@ private:
   std::optional<Summary> match(const llvm::Loop *l);
   bool countsOnly(const llvm::Loop *l);
   const llvm::SCEV *atScope(llvm::Value *v, const llvm::Loop *l);
-  bool callOk(const llvm::CallBase &c, unsigned depth, bool reads);
-  bool sideEffectFree(const llvm::Instruction &inst, unsigned depth, bool reads);
+  struct Body;
+  bool callOk(const llvm::CallBase &c, unsigned depth, Body &body);
+  bool collect(llvm::Instruction &inst, unsigned depth, Body &body);
   const llvm::Value *base(const llvm::Value *pointer, const llvm::Loop *l);
 
   llvm::TargetLibraryInfo tli;
@@ -72,7 +71,6 @@ private:
   Counted counted;
   bool threads; // the program creates threads: no summaries
   llvm::DenseMap<const llvm::Loop *, std::optional<Summary>> cache;
-  llvm::DenseMap<llvm::PointerIntPair<const llvm::Function *, 1, bool>, bool> calleeOk;
 };
 
 } // namespace vereda::analysis
