@@ -218,7 +218,7 @@ def stopped_note(path):
     return STOPPED_NOTE if os.path.getsize(path) >= OUTPUT_LIMIT else ""
 
 
-def execute(cmd, timeout, memory_limit, cwd=None):
+def execute(cmd, timeout, memory_limit, cwd=None, strict=False):
     """Runs cmd in cwd, else in a fresh temporary directory, under timeout seconds and
     memory_limit MB of address space, and returns its output, or None when
     it timed out."""
@@ -243,7 +243,15 @@ def execute(cmd, timeout, memory_limit, cwd=None):
                 os.killpg(proc.pid, signal.SIGKILL)
                 raise
             out.seek(0)
-            return out.read() + stopped_note(path)
+            output = out.read() + stopped_note(path)
+            if strict:
+                values = verdicts(output)
+                codes = {"SUCCESSFUL": 0, "FAILED": 1, "UNKNOWN": 2}
+                if len(values) != 1 or codes[values[0]] != proc.returncode:
+                    print(clip(output))
+                    print(f"Invalid verdict or exit status {proc.returncode}")
+                    sys.exit(6)
+            return output
 
 
 def main():
@@ -255,6 +263,8 @@ def main():
     parser.add_argument("--timeout", type=float, help="seconds before the run is stopped")
     parser.add_argument("--memory-limit", type=int,
                         help="MB of address space for the run and what it starts")
+    parser.add_argument("--strict-verdict", action="store_true",
+                        help="require one verdict and its matching process exit code")
     parser.add_argument("--run-index", type=int, help="execute only this RUN line (one-based)")
     parser.add_argument("test")
     args = parser.parse_args()
@@ -286,7 +296,7 @@ def main():
     cmd += desc["RUN"][index - 1].replace("%S", os.path.dirname(test)).split() + files
     start = time.monotonic()
     out = execute(cmd, args.timeout, args.memory_limit,
-                  desc["CWD"].replace("%S", os.path.dirname(test)) or None)
+                  desc["CWD"].replace("%S", os.path.dirname(test)) or None, args.strict_verdict)
     wall = time.monotonic() - start
     if out is None or out.endswith(STOPPED_NOTE):
         why = (f"TIMEOUT after {args.timeout:g} s" if out is None
