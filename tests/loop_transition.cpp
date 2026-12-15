@@ -1,7 +1,6 @@
 // One loop iteration as a transition relation (walker.h, Transition): scalar
-// phis, an array write next to an object the loop leaves alone, a write in
-// a callee, a nested loop from either side, and a write the pre-state cannot
-// havoc.
+// phis, preserved objects, callee writes and nested loops. Header memory
+// uses the same provenance-preserving may-write havoc as the safety step.
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -92,7 +91,9 @@ struct Run {
   bool sat(const Term &f) {
     return s->checkSatAssuming({t->solverTerm(f)}) == camada::CheckResult::SAT;
   }
-  bool valid(const Term &f) { return !sat(t->lnot(f)); }
+  bool valid(const Term &f) {
+    return s->checkSatAssuming({t->solverTerm(t->lnot(f))}) == camada::CheckResult::UNSAT;
+  }
   // The i32 at element k (an i64 term) of the global array name.
   Term element(memory::State st, llvm::StringRef name, const Term &k) {
     Term p = mem->advance(mem->global(m->getNamedGlobal(name)), t->mul(k, t->bv(4, 64)));
@@ -172,10 +173,10 @@ exit:
   Term g = r.mem->load(tr.preMem, r.mem->global(r.m->getNamedGlobal("g")),
                        llvm::Type::getInt32Ty(r.ctx));
   assert(r.valid(t.eq(g, t.bv(5, 32))));
-  // Every byte at or beyond this iteration's index is still from entry.
+  // A transition has no SCEV prefix hypothesis: future writes are arbitrary too.
   Term unreached = t.symbol("unreached", r.s->mkBVSort(64));
   Term future = t.land(tr.next, t.land(t.ule(i, unreached), t.ult(unreached, t.bv(10, 64))));
-  assert(r.valid(t.implies(future, t.eq(r.element(tr.preMem, "a", unreached), t.bv(0, 32)))));
+  assert(r.sat(t.land(future, t.lnot(t.eq(r.element(tr.preMem, "a", unreached), t.bv(0, 32))))));
   // Earlier writes remain arbitrary, rather than being reset to entry.
   assert(r.sat(t.land(tr.next, t.land(t.ugt(i, t.bv(3, 64)),
       t.lnot(t.eq(r.element(tr.preMem, "a", t.bv(3, 64)), t.bv(0, 32)))))));
@@ -282,8 +283,8 @@ void nested() {
   }
 }
 
-// Rejected pre-states, plus admitted scalar external and pointer-phi transitions.
-void unsupported() {
+// Previously rejected writes now use complete provenance havoc.
+void headerEffects() {
   auto loop = [](const char *globals, const char *body) {
     return std::string(globals) + R"(
 define i32 @main() {
@@ -305,17 +306,22 @@ exit:
   };
   const char *globals = "@pp = global ptr null\n@x = global i32 0\n@ps = global [4 x ptr] "
                         "zeroinitializer\ndeclare void @unknown(i64)\n";
-  // A pointer stored would come back from the havocked pre-state pointing
-  // only to exposed objects.
+  // Pointer stores retain arbitrary object provenance in the pre-state.
   Run stored(loop(globals, "  %p = getelementptr inbounds [4 x ptr], ptr @ps, i64 0, i64 %i\n"
                            "  store ptr @x, ptr %p"),
              "loop");
-  assert(stored.error.find("may hold pointers") != std::string::npos);
+  assert(stored.error.empty() && stored.out.size() == 1);
+  auto &storedTr = stored.out.front();
+  Term ps = stored.mem->global(stored.m->getNamedGlobal("ps"));
+  Term x = stored.mem->global(stored.m->getNamedGlobal("x"));
+  auto *ptrTy = llvm::PointerType::get(stored.ctx, 0);
+  // x's address has not escaped at entry. Havoc must still include its tag.
+  assert(stored.sat(stored.t->eq(stored.mem->load(storedTr.preMem, ps, ptrTy), x)));
   // This invariant load is null: varying offsets could enter outside memory.
   Run loaded(loop(globals, "  %p = getelementptr inbounds i32, ptr %q, i64 %i\n"
                            "  store i32 0, ptr %p"),
              "loop");
-  assert(loaded.error.find("may be null") != std::string::npos);
+  assert(loaded.error.empty() && loaded.out.size() == 1);
   Run unknown(loop(globals, "  call void @unknown(i64 %i)"), "loop");
   assert(unknown.error.empty() && unknown.out.size() == 1);
   assert(unknown.sat(unknown.out[0].next));
@@ -371,14 +377,13 @@ exit:
 }
 )",
               "loop");
-  assert(earlier.error.find("made in another loop") != std::string::npos);
+  assert(earlier.error.empty() && earlier.out.size() == 1);
 }
 
 } // namespace
 
-// Under --ub-uninit-check the loop writes a[0] only, so a[1] keeps its
-// state from before the loop: the read of it may be uninitialised in any
-// iteration, and the transition must keep that check violable.
+// Under --ub-uninit-check a read of a[1] can be uninitialised.
+// Header havoc must keep that check violable in an arbitrary iteration.
 void uninit() {
   Run r(R"(
 declare void @__vereda_uninitialised(ptr captures(none)) memory(argmem: write)
@@ -532,8 +537,7 @@ exit:
   assert(r.error.empty() && r.out.size() == 1);
 }
 
-// Deferring strict checks must retain the extended path's capture proof:
-// a private callee local is safe, but its escaped address is not.
+// Private and escaping callee allocations are both covered by header havoc.
 void extendedCalleeLocal() {
   for (bool escaping : {false, true}) {
     std::string step = R"(
@@ -573,12 +577,8 @@ define i32 @main() {
   ret i32 0
 }
 )", "loop", 0, false, "fill");
-    if (escaping)
-      assert(r.error.find("allocation in its body") != std::string::npos);
-    else {
-      assert(r.error.empty() && r.out.size() == 1);
-      assert(r.sat(r.out[0].next));
-    }
+    assert(r.error.empty() && r.out.size() == 1);
+    assert(r.sat(r.out[0].next));
   }
 }
 
@@ -632,8 +632,8 @@ define i32 @main() {
   assert(extended.sat(extended.out[0].next));
 }
 
-// Effects supported for a known-only loop remain supported. The same
-// effect before a later argument write must reject the extended summary.
+// Allocations and lifetime changes use the same header policy with known
+// destinations and argument destinations.
 void knownOnlyEffects() {
   const std::string declarations = R"(
 @g = global i32 0
@@ -687,8 +687,8 @@ define i32 @main() {
     assert(known.sat(known.out[0].next));
     Run extended(declarations + effect + "  store i32 " + value + ", ptr %p\n" + end + tail,
                  "loop", 0, false, "fill");
-    assert(extended.error.find(local ? "allocation in its body" : "lifetime effects") !=
-           std::string::npos);
+    assert(extended.error.empty() && extended.out.size() == 1);
+    assert(extended.sat(extended.out[0].next));
   }
 }
 
@@ -716,7 +716,7 @@ define i32 @main() {
   ret i32 0
 }
 )", "loop", 0, false, "copy");
-  assert(r.error.find("copying or storing pointers") != std::string::npos);
+  assert(r.error.empty() && r.out.size() == 1);
 }
 
 void copiedInitialisationReset() {
@@ -745,7 +745,10 @@ define i32 @main() {
   ret i32 0
 }
 )", "loop", 0, true, "fill");
-  assert(r.error.find("may copy uninitialised bytes") != std::string::npos);
+  assert(r.error.empty() && r.out.size() == 1);
+  // A copy from an uninitialised source can reset the destination's flags.
+  Term a = r.mem->global(r.m->getNamedGlobal("a"));
+  assert(r.sat(r.t->lnot(r.mem->isInitialised(r.out[0].preMem, a, 4))));
 }
 
 void escapingCalleeLocal() {
@@ -771,7 +774,7 @@ exit:
   ret i32 0
 }
 )", "loop");
-  assert(r.error.find("may hold pointers") != std::string::npos);
+  assert(r.error.empty() && r.out.size() == 1);
 }
 
 // Map each callee formal through all actuals, including a repeated helper
@@ -855,12 +858,11 @@ define i32 @main() {
   ret i32 0
 }
 )", "loop", 0, false, "fill");
-    if (guarded) assert(r.error.empty() && r.out.size() == 1 && r.sat(r.out[0].next));
-    else assert(r.error.find("may be null") != std::string::npos && r.out.empty());
+    assert(r.error.empty() && r.out.size() == 1 && r.sat(r.out[0].next));
   }
 }
 
-// Mapping a formal to a known global does not select the legacy mode.
+// A callee scalar write uses the shared header initialisation policy.
 void mappedKnownInitialisation() {
   Run r(R"(
 @a = global i32 0
@@ -880,7 +882,7 @@ exit:
   ret i32 0
 }
 )", "loop", 0, true);
-  assert(r.error.find("may copy uninitialised bytes") != std::string::npos && r.out.empty());
+  assert(r.error.empty() && r.out.size() == 1);
 }
 
 void mappedConstantActuals() {
@@ -914,12 +916,12 @@ exit:
       Term g = r.mem->load(tr.preMem, r.mem->global(r.m->getNamedGlobal("g")),
                            llvm::Type::getInt32Ty(r.ctx));
       assert(r.valid(r.t->eq(g, r.t->bv(17, 32))));
-    } else assert(!r.error.empty() && r.out.empty());
+    } else assert(r.error.empty() && r.out.size() == 1);
   }
 }
 
-// Unsupported leaves must never be silently dropped from a phi's union.
-void pointerPhiRefusals() {
+// Unknown phi leaves use arbitrary provenance rather than dropping an arm.
+void pointerPhiUnknownSources() {
   const std::string head = R"(
 @a = global [4 x i32] zeroinitializer
 @pp = global ptr null
@@ -952,7 +954,7 @@ exit:
          "  %bad = alloca i32\n",
          "  %bad = call ptr @malloc(i64 4)\n"}) {
     Run r(head + source + "  %p1 = select i1 %choose, ptr %p, ptr %bad\n" + tail, "loop");
-    assert(r.error.find("pointer phi") != std::string::npos && r.out.empty());
+    assert(r.error.empty() && r.out.size() == 1);
   }
   Run null(head + "  %p1 = select i1 %choose, ptr %p, ptr null\n" + tail, "loop");
   assert(null.error.empty() && null.out.size() == 1);
@@ -962,7 +964,7 @@ exit:
   assert(null.sat(null.t->eq(p, null.mem->null())));
   Run freed(head + "  call void @free(ptr %p)\n"
                    "  %p1 = getelementptr i32, ptr %p, i32 1\n" + tail, "loop");
-  assert(freed.error.find("lifetime effects") != std::string::npos && freed.out.empty());
+  assert(freed.error.empty() && freed.out.size() == 1);
 }
 
 // Fixed argument values retain invalid as well as null provenance. No
@@ -1001,11 +1003,9 @@ entry:
   }
 }
 
-// Arguments cannot name a current-frame local, even if it escapes. Other
-// symbolic roots require a private local; a known global stays disjoint.
+// Lifetime havoc covers every pointer-root form, including escaped locals.
 void pointerPhiSymbolicLifetime() {
-  // Volatile address operands stay private. A volatile store of the
-  // address as data must still block the non-argument symbolic roots.
+  // Exercise ordinary and volatile escapes with fixed and symbolic roots.
   for (const char *escape : {"", "  store ptr %tmp, ptr @seed\n",
                              "  store volatile ptr %tmp, ptr @seed\n"})
     for (const char *root : {"%root", "@g", "%loaded", "%integer", "%selected"}) {
@@ -1052,10 +1052,7 @@ entry:
   ret i32 %low
 }
 )", "loop", 0, false, "walk");
-      if (*escape && llvm::StringRef(root) != "%root" && llvm::StringRef(root) != "@g")
-        assert(r.error.find("lifetime effects") != std::string::npos && r.out.empty());
-      else
-        assert(r.error.empty() && r.out.size() == 1);
+      assert(r.error.empty() && r.out.size() == 1);
     }
 }
 
@@ -1090,12 +1087,13 @@ exit:
   Term first = r.t->land(r.t->eq(pre, a), r.t->eq(post, b));
   Term last = r.t->land(r.t->eq(pre, b), r.t->eq(post, r.mem->null()));
   assert(r.sat(first) && r.sat(last));
-  assert(r.valid(r.t->lor(done, r.t->lor(first, last))));
+  // A loaded recurrence uses arbitrary provenance, including both links.
+  assert(r.sat(r.t->land(tr.next, r.t->eq(pre, a))));
 
   // A later iteration could read a pointer to an allocation absent at entry.
   Run mutated(head + "  %fresh = alloca ptr\n"
                      "  store ptr %fresh, ptr @b\n" + tail, "loop");
-  assert(!mutated.error.empty() && mutated.out.empty());
+  assert(mutated.error.empty() && mutated.out.size() == 1);
 }
 
 void pointerPhiUnion() {
@@ -1128,14 +1126,14 @@ exit:
   Term b = r.mem->object(r.mem->global(r.m->getNamedGlobal("b")));
   Term object = r.mem->object(pre);
   assert(r.valid(r.t->lor(r.t->eq(object, a), r.t->eq(object, b))));
-  for (Term id : {a, b})
-    for (uint64_t off : {0ULL, 16ULL, 4096ULL, ~0ULL})
-      assert(r.sat(r.t->land(r.t->eq(object, id),
-                            r.t->eq(r.mem->offset(pre), r.t->bv(off, 64)))));
+  Term pa = r.mem->global(r.m->getNamedGlobal("a"));
+  Term pb = r.mem->global(r.m->getNamedGlobal("b"));
+  assert(r.valid(r.t->lor(r.t->eq(pre, pa), r.t->eq(pre, pb))));
+  assert(r.sat(r.t->eq(pre, pa)) && r.sat(r.t->eq(pre, pb)));
+  assert(!r.sat(r.t->eq(r.mem->offset(pre), r.t->bv(4096, 64))));
 }
 
-// Known-object havoc retains byte-initialisation flags. A new pointer
-// transition must not admit copies that can reset those flags.
+// Header havoc allows initialisation to change when scalar bytes are copied.
 void pointerPhiInitialisation() {
   const std::string head = R"(
 @a = global [4 x i32] zeroinitializer
@@ -1163,8 +1161,7 @@ exit:
 )";
   Run copied(head + "  %v = load i32, ptr %src\n  store i32 %v, ptr @g\n" + tail,
              "loop", 0, true);
-  assert(copied.error.find("copying uninitialised bytes") != std::string::npos &&
-         copied.out.empty());
+  assert(copied.error.empty() && copied.out.size() == 1);
   Run constant(head + "  store i32 7, ptr @g\n" + tail, "loop", 0, true);
   if (!constant.error.empty())
     llvm::errs() << "pointer phi constant store: " << constant.error << '\n';
@@ -1213,7 +1210,9 @@ exit:
     if (uninit) {
       assert(r.valid(r.mem->isInitialised(tr.preMem, g, 4)));
       assert(r.valid(r.mem->isInitialised(tr.preMem, slot, 8)));
-      assert(r.valid(r.mem->isInitialised(tr.preMem, a, 4)));
+      // Written bytes use arbitrary init flags in the shared header state.
+      Term init = r.mem->isInitialised(tr.preMem, a, 4);
+      assert(r.sat(init) && r.sat(r.t->lnot(init)));
     }
   }
 }
@@ -1360,11 +1359,69 @@ exit: ret void
   assert(refused);
 }
 
+// Preserve bytes between a stable heap pointer slot and a fixed write range.
+// A one-byte overlap must invalidate the complete plan before any havoc.
+void heapHeaderRanges() {
+  for (unsigned offset : {12u, 7u}) {
+    Run r(std::string(R"(
+@owner = global ptr null
+@target = global i32 19
+declare ptr @malloc(i64)
+define i32 @main() {
+entry:
+  %heap = call ptr @malloc(i64 16)
+  %ok = icmp ne ptr %heap, null
+  br i1 %ok, label %init, label %exit
+init:
+  store ptr %heap, ptr @owner
+  store ptr @target, ptr %heap
+  %keep = getelementptr i8, ptr %heap, i64 8
+  store i32 17, ptr %keep
+  br label %loop
+loop:
+  %i = phi i32 [0, %init], [%next, %body]
+  %c = icmp ult i32 %i, 100
+  br i1 %c, label %body, label %exit
+body:
+  %p = load ptr, ptr %heap
+  store i32 %i, ptr %p
+  %dest = getelementptr i8, ptr %heap, i64 )") + std::to_string(offset) + R"(
+  store i8 1, ptr %dest
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  ret i32 0
+}
+)", "loop");
+    assert(r.error.empty() && r.out.size() == 1);
+    auto &tr = r.out.front();
+    auto *ptrTy = llvm::PointerType::get(r.ctx, 0);
+    auto *i32 = llvm::Type::getInt32Ty(r.ctx);
+    auto &t = *r.t;
+    Term heap = r.mem->load(tr.preMem, r.mem->global(r.m->getNamedGlobal("owner")), ptrTy);
+    Term target = r.mem->global(r.m->getNamedGlobal("target"));
+    Term keep = r.mem->advance(heap, t.bv(8, 64));
+    Term pointer = r.mem->load(tr.preMem, heap, ptrTy);
+    if (offset == 12) {
+      assert(r.valid(t.implies(tr.next, t.eq(pointer, target))));
+      for (auto state : {tr.preMem, tr.postMem})
+        assert(r.valid(t.implies(tr.next,
+            t.eq(r.mem->load(state, keep, i32), t.bv(17, 32)))));
+      // Indirect destinations are still arbitrary before the checked visit.
+      assert(r.sat(t.land(tr.next, t.eq(r.mem->load(tr.preMem, target, i32), t.bv(99, 32)))));
+    } else {
+      // An overlapping byte can change the next indirect destination.
+      assert(r.sat(t.land(tr.next, t.lnot(t.eq(pointer, target)))));
+    }
+  }
+}
+
 int main() {
+  heapHeaderRanges();
   lazyOutsideReads();
   rankingGuardDependencies();
   pointerPhiInitialisation();
-  pointerPhiRefusals();
+  pointerPhiUnknownSources();
   pointerPhiFixedArgument();
   pointerPhiSymbolicLifetime();
   nullableLinks();
@@ -1378,7 +1435,7 @@ int main() {
   array();
   call();
   nested();
-  unsupported();
+  headerEffects();
   uninit();
   pointerArgument();
   pointerUninit();

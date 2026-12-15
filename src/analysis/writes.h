@@ -1,15 +1,13 @@
-// Stage analysis: the objects one iteration of a loop may write, which the
-// loop transition relation (walker.h, Transition) gives nondet contents in
-// its pre-state while every other object keeps what the loop finds there
-// (survey 2026-11-27-loop-transition-relation).
+// Stage analysis: complete may-write sets for arbitrary loop headers and
+// explicit effects for bounded termination tails and invariant discovery.
 #pragma once
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/LoopInfo.h>
 
 namespace vereda::analysis {
 
-// Safety induction needs an upper bound, not the precise destinations used
-// for ranking. Roots refer only to values available in the header frame.
+// Safety steps and transitions share this upper bound on all earlier writes.
+// Roots refer only to values available in the header frame.
 // An unknown destination includes private addresses passed through callers.
 struct HeaderWrites {
   llvm::SmallSetVector<const llvm::Value *, 4> roots;

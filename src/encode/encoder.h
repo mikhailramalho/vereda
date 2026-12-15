@@ -447,6 +447,8 @@ private:
   Facts narrowFacts;
   uint64_t narrowVersion = 0;
   Terms::NarrowMemo narrowMemo;
+  // Built lazily from assumedFacts, discarded whenever that snapshot changes.
+  std::optional<Terms::OrderRelations> assumedOrders;
   // Results of assuming() for the facts snapshot in assumedFacts, keyed by Term id,
   // and the nodes its walks of data folded in full (Terms::assuming's memo):
   // a value built from an earlier one is walked down to that one only.

@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+namespace llvm { class GlobalVariable; }
+
 namespace vereda::analysis {
 
 inline uint64_t nextCandidateId() {
@@ -31,12 +33,13 @@ inline uint64_t nextCandidateId() {
   return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-// A pure integer expression in a separate module. Only the leaves refer
-// to the verified program. Evaluate the instructions in dependency order.
+// A scalar expression in a separate module. Leaves refer to the verified
+// program. Evaluate in dependency order, checking reads in the arrival memory.
 struct WitnessExpression {
   std::string origin;
   llvm::Value *result;
   std::vector<std::pair<llvm::Value *, const llvm::Value *>> inputs;
+  std::vector<std::pair<llvm::Value *, const llvm::GlobalVariable *>> addresses;
   std::vector<llvm::Instruction *> instructions;
 };
 
