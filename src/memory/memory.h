@@ -483,7 +483,8 @@ public:
   // the heap, an object of exactly n bytes when its size is constant).
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
   // Positive evidence for a witness-only read: p has tracked object
-  // provenance, names an existing live data object, and all n bytes fit.
+  // provenance, names an existing data object (live, where lifetimes are
+  // tracked), and all n bytes fit.
   // Unlike outOfBounds, unknown and unchecked objects are not accepted.
   encode::Term readable(const State &st, encode::Term p, uint64_t n);
   // Marks the object p starts as a scalar, for outOfBounds.
