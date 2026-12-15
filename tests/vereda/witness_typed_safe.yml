@@ -1,0 +1,12 @@
+- entry_type: invariant_set
+  metadata:
+    format_version: "2.1"
+  content:
+    - invariant:
+        type: loop_invariant
+        location:
+          file_name: witness_typed_safe.c
+          line: 11
+          column: 3
+        value: '((long)x + (__LONG_MAX__ - 1)) - (__LONG_MAX__ - 1) == (long)(w & 1U)'
+        format: c_expression

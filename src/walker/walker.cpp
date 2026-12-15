@@ -2579,8 +2579,11 @@ private:
       });
       for (auto [binding, value] : zip(c.witness->inputs, values))
         enc.bind(binding.first, value);
-      for (Instruction *i : c.witness->instructions)
+      for (Instruction *i : c.witness->instructions) {
+        if (auto *call = dyn_cast<CallBase>(i); call && enc.intrinsic(*call))
+          continue;
         enc.encode(*i);
+      }
       return enc.value(c.witness->result);
     }
     if (c.positiveProduct) {

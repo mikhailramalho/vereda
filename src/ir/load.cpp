@@ -5842,6 +5842,68 @@ Expected<std::unique_ptr<Module>> loadMarkers(StringRef path, LLVMContext &ctx) 
   auto module = readModule(path, ctx);
   if (!module)
     return module.takeError();
+  // Materialize validity before mem2reg/simplifycfg can fold the predicate
+  // using C's undefined arithmetic. Reset at each evaluation, so a skipped
+  // short-circuit operand contributes no requirement and no earlier loop
+  // iteration supplies validity for this one.
+  for (Function &f : **module) {
+    if (f.isDeclaration())
+      continue;
+    IRBuilder<> entry(&*f.getEntryBlock().getFirstInsertionPt());
+    auto *valid = entry.CreateAlloca(entry.getInt1Ty(), nullptr, "witness.valid");
+    entry.CreateStore(entry.getTrue(), valid);
+    SmallVector<CallInst *, 16> erase;
+    SmallVector<CallInst *, 16> failures;
+    for (Instruction &i : instructions(f)) {
+      auto *call = dyn_cast<CallInst>(&i);
+      auto *callee = call ? call->getCalledFunction() : nullptr;
+      if (!callee)
+        continue;
+      StringRef name = callee->getName();
+      IRBuilder<> b(call);
+      if (name == "__vereda_marker_begin") {
+        b.CreateStore(b.getTrue(), valid);
+        erase.push_back(call);
+      } else if (name.starts_with("__ubsan_handle_")) {
+        failures.push_back(call);
+      } else if (name == "__vereda_marker" && call->arg_size() == 1) {
+        call->setArgOperand(0, b.CreateAnd(b.CreateLoad(b.getInt1Ty(), valid),
+                                         call->getArgOperand(0)));
+      }
+    }
+    for (auto *call : failures) {
+      auto *handler = call->getParent();
+      auto *exit = dyn_cast<BranchInst>(handler->getTerminator());
+      auto *pred = handler->getSinglePredecessor();
+      auto *branch = pred ? dyn_cast<BranchInst>(pred->getTerminator()) : nullptr;
+      if (exit && exit->isUnconditional() && branch && branch->isConditional() &&
+          ((branch->getSuccessor(0) == handler && branch->getSuccessor(1) == exit->getSuccessor(0)) ||
+           (branch->getSuccessor(1) == handler && branch->getSuccessor(0) == exit->getSuccessor(0)))) {
+        // Keep the sanitizer's exact typed predicate as data, before folding
+        // either edge. This also avoids asking CFG speculation to move the
+        // arithmetic across its own check.
+        IRBuilder<> b(branch);
+        Value *ok = branch->getCondition();
+        if (branch->getSuccessor(0) == handler)
+          ok = b.CreateNot(ok);
+        b.CreateStore(b.CreateAnd(b.CreateLoad(b.getInt1Ty(), valid), ok), valid);
+        auto *next = exit->getSuccessor(0);
+        next->removePredecessor(handler);
+        b.CreateBr(next);
+        branch->eraseFromParent();
+        exit->eraseFromParent();
+        new UnreachableInst(ctx, handler);
+      } else {
+        // A statically failing check can have no conditional predecessor.
+        IRBuilder<> b(call);
+        b.CreateStore(b.getFalse(), valid);
+      }
+      erase.push_back(call);
+    }
+    for (auto *call : erase)
+      call->eraseFromParent();
+  }
+  stripUBAssumptions(**module, /*input=*/true);
   if (Error e = runPipeline(**module, "function(mem2reg,simplifycfg)"))
     return std::move(e);
   return module;

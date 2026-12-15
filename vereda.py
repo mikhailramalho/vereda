@@ -305,7 +305,8 @@ def splice_loop_marker(text, tree, loc, value):
             continue
         start = first["offset"]
         if offset in (begin["offset"], start):
-            return text[:start] + f"__vereda_marker(({value})), ".encode() + text[start:]
+            return text[:start] + (f"__vereda_marker_begin(), "
+                                  f"__vereda_marker(({value})), ").encode() + text[start:]
     raise ValueError("location is not a supported loop or condition")
 
 
@@ -361,7 +362,8 @@ def compile_markers(args, flags, source, tmp, run):
     cmd += ["-iquote", os.path.dirname(os.path.abspath(source))]
     copy = os.path.join(tmp, "marked" + os.path.splitext(source)[1])
     # Restore the original line numbers and filename for debug matching.
-    prefix = f'extern void __vereda_marker(_Bool);\n# 1 {json.dumps(source)}\n'.encode()
+    prefix = (f'extern void __vereda_marker_begin(void);\n'
+              f'extern void __vereda_marker(_Bool);\n# 1 {json.dumps(source)}\n').encode()
     for i, (origin, loc, value) in enumerate(loop_invariants(args.invariant_witness, source)):
         try:
             marked = splice_loop_marker(text, tree, loc, value)
@@ -369,7 +371,13 @@ def compile_markers(args, flags, source, tmp, run):
                 f.write(prefix + marked)
             check_marker(clang_tree(cmd, copy))
             ir = os.path.join(tmp, f"marker-{i}.bc")
-            if run(cmd + [copy, "-o", ir]):
+            # Capture C's typed arithmetic validity before any LLVM folding.
+            # Recovery keeps both edges: loadMarkers turns failures into the
+            # validity operand of the claim, never assumptions about the code.
+            checks = ["-fno-sanitize=all",
+                      "-fsanitize=signed-integer-overflow,shift,integer-divide-by-zero",
+                      "-fsanitize-recover=all", "-fno-sanitize-trap=all"]
+            if run(cmd + checks + [copy, "-o", ir]):
                 raise ValueError("clang rejected the expression")
             yield f"--invariant-markers={origin}:{ir}"
         except ValueError as error:

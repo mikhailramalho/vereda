@@ -10,7 +10,8 @@ namespace vereda::ir {
 
 struct WitnessBits;
 
-// Promote the marked copy's locals and fold short-circuit diamonds.
+// Preserve the marked copy's typed arithmetic validity as part of its claim,
+// then promote locals and fold short-circuit diamonds.
 llvm::Expected<std::unique_ptr<llvm::Module>> loadMarkers(llvm::StringRef path,
                                                          llvm::LLVMContext &ctx);
 

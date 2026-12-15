@@ -110,7 +110,7 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
   SmallPtrSet<Value *, 16> seen;
   std::string reason = "unsupported integer expression";
   auto collect = [&](auto &self, Value *v) -> bool {
-    if (!v->getType()->isIntegerTy())
+    if (!v->getType()->isIntegerTy() && !isa<WithOverflowInst>(v))
       return false;
     if (isa<ConstantInt>(v) || !seen.insert(v).second)
       return true;
@@ -138,11 +138,16 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
         expr->inputs.emplace_back(v, original);
         return true;
       }
-      if (!isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst>(i))
+      if (!isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst,
+               ExtractValueInst, WithOverflowInst>(i))
         return false;
-      for (Value *op : i->operands())
+      for (Value *op : i->operands()) {
+        // An intrinsic's callee is not an expression operand.
+        if (isa<WithOverflowInst>(i) && isa<Function>(op))
+          continue;
         if (!self(self, op))
           return false;
+      }
       expr->instructions.push_back(i);
       return true;
     }
