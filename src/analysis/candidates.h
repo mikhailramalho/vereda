@@ -1,6 +1,6 @@
 // Stage analysis: loop-header invariant candidates, the one interface between
 // whatever proposes an invariant (intervals.h, recurrences.h, differences.h,
-// path_equalities.h, and local global-cell affine proposals) and the
+// path_equalities.h, affine.h, and local global-cell affine proposals) and the
 // k-induction step that uses it (walker::Options::candidates). A candidate is
 // a claim, never a fact: the step checks it where the loop is entered and one
 // iteration after its havoc, and drops one that either check refutes, so a
@@ -41,6 +41,10 @@ struct WitnessExpression {
   std::vector<std::pair<llvm::Value *, const llvm::Value *>> inputs;
   std::vector<std::pair<llvm::Value *, const llvm::GlobalVariable *>> addresses;
   std::vector<llvm::Instruction *> instructions;
+  // Optimisation may express a source scalar as a pure header DAG (for
+  // example truncating a widened phi). Evaluate it from this arrival's phis.
+  std::vector<const llvm::Value *> headerInputs;
+  std::vector<llvm::Instruction *> headerInstructions;
 };
 
 // At every visit of header, the sum of coefficient times value over terms,

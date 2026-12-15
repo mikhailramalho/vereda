@@ -2563,17 +2563,24 @@ private:
     if (c.witness) {
       // Read original operands before binding the private expression. Its
       // temporaries must never become independent scalar transition inputs.
-      SmallVector<Term, 4> values;
-      for (auto [copy, original] : c.witness->inputs)
-        // A debug binding to an alloca is the source pointer's address.
-        // Scalar candidates use an alloca to mean its contents instead.
-        values.push_back(isa<AllocaInst>(original) ? enc.value(original) : input(original));
+      SmallVector<Term, 4> headerValues;
+      for (const Value *v : c.witness->headerInputs)
+        // Header-DAG pointer leaves also denote the allocation's address.
+        headerValues.push_back(isa<AllocaInst>(v) ? enc.value(v) : input(v));
       auto mark = enc.markBindings();
       auto *outside = std::exchange(enc.outsideInputs, nullptr);
       auto undo = make_scope_exit([&] {
         enc.restoreBindings(mark);
         enc.outsideInputs = outside;
       });
+      for (auto [v, value] : zip(c.witness->headerInputs, headerValues))
+        enc.bind(v, value);
+      for (Instruction *i : c.witness->headerInstructions)
+        enc.encode(*i);
+      SmallVector<Term, 4> values;
+      for (auto [copy, original] : c.witness->inputs)
+        // A source pointer bound to an alloca denotes its address.
+        values.push_back(isa<AllocaInst>(original) ? enc.value(original) : input(original));
       for (auto [binding, value] : zip(c.witness->inputs, values))
         enc.bind(binding.first, value);
       for (auto [binding, global] : c.witness->addresses)
@@ -3718,9 +3725,15 @@ private:
         Loop *sub = nested.pop_back_val();
         auto *owner = sub->getHeader()->getParent();
         auto &nestedInfo = info(*owner);
-        uint64_t work = 0, be = boundedBackedges(nestedInfo, sub, UnrolledChecks, work);
-        if (!be)
+        // Only a bound is needed here. boundedBackedges also estimates
+        // concrete unrolling work and rejects defined calls; the effect
+        // audit has already visited those callees and queued their loops.
+        // The frame probe below must still complete without a path cut.
+        auto *bound = dyn_cast<SCEVConstant>(
+            loopsFor(nestedInfo, *owner).scev().getConstantMaxBackedgeTakenCount(sub));
+        if (!bound || bound->getAPInt().ugt(UnrolledChecks))
           return false;
+        uint64_t be = bound->getAPInt().getZExtValue();
         // The iteration we summarise must reach its store: a cut inner loop
         // would otherwise leave an unwritten array at the outer loop's exit.
         std::optional<int> pragma;
