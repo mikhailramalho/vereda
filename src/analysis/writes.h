@@ -36,6 +36,9 @@ struct HeaderWrites {
   bool unknown = false;
   bool releases = false;
   bool external = false;
+  // Opaque calls may change the library locale unless their contract excludes
+  // it.
+  bool changesLocale = false;
   // An unaccounted model effect can write outside the call closure.
   bool implicitWrites = false;
   // A closure can bound the alphabet of opaque-call *provenance* only

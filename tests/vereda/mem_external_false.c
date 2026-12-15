@@ -1,6 +1,6 @@
 // RUN: --unwind 2
 // EXPECT: ^VERIFICATION FAILED$
-// sscanf has no body: the call may write x, so x == 5 is reachable.
+// sscanf reads 5 from the source buffer and stores it in x.
 #include <stdio.h>
 extern void __VERIFIER_assert(int);
 int main(void) {

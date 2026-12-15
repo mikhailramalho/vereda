@@ -1,8 +1,6 @@
-// srand has a model that does nothing, and printf and scanf with a constant
-// format are modelled by the walker, so none of them warns of a missing
-// body; a format the walker cannot read still does.
-// EXPECT-NOT: no body for function (srand|printf|.*scanf)$
-// EXPECT: ^\[WARNING\] no body for function fprintf$
+// The walker models both literal formats and formats resolved from a local
+// buffer, so these library calls do not warn about a missing body.
+// EXPECT-NOT: no body for function (srand|printf|fprintf|.*scanf)$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdio.h>
 #include <stdlib.h>

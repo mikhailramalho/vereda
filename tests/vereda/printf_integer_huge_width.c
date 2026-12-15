@@ -1,7 +1,7 @@
 // RUN: -m32 --unwind 2
 // RUN: -m64 --unwind 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Keep the old exact-%c path separate from the new saturated interval.
+// An overflowing decimal field fails before %n and preserves its target.
 #include <assert.h>
 #include <stdio.h>
 int main(void) {
