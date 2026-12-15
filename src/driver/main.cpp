@@ -1813,7 +1813,7 @@ static int run(int argc, char **argv) {
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
                        multiProperty, property == Property::Termination, endOverflows,
                        kInduction && property == Property::UnreachCall && !witnessFile.empty()
-                           ? &witnessBits : nullptr,
+                           ? &witnessBits : nullptr, !invariantMarkers.empty(),
                        [&](Module &m) {
                          sourceCongruences.clear();
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
