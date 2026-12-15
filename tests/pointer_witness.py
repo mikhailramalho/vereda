@@ -47,11 +47,11 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
             if safe:
                 values = [json.loads(value) for value in re.findall(
                     r"^        value: (.*)$", witness.read_text(), re.MULTILINE)]
-                assert len(values) == 2, witness.read_text()
-                assert all("4ULL" in value and "other" in value and
-                           "((void *)0)" in value for value in values), values
-                assert any("cursor" in value for value in values), values
-                assert any("slot" in value for value in values), values
+                pointer_values = [value for value in values
+                                  if "4ULL" in value and "other" in value and
+                                  "((void *)0)" in value]
+                assert any("cursor" in value for value in pointer_values), values
+                assert any("slot" in value for value in pointer_values), values
                 # Every native iteration checks the actual exported expressions
                 # before evaluating the loop condition, even on a zero-trip exit.
                 condition = " && ".join(f"({value})" for value in values)

@@ -43,20 +43,25 @@ an evenness proof. The witness-only replay now also takes congruence
 proposals from the existing recurrence producer, limited to the current
 header and values present in the retained header observations. It checks
 these in the same fresh initiation and preservation replay as other
-witness-only proposals. This replay runs even when the ordinary proof
-already has candidates: a checked full-width interval can lose a formerly
-exported low-bit predicate without losing the safety verdict. Replay
-results retain separate evidence and supplement the ordinary proof's
-exports. They do not replace its hypotheses or change its verdict.
+witness-only proposals. When the ordinary proof has no candidates, replay
+can supply observed ranges and congruences. When it already has candidates,
+replay is restricted to congruences and runs only if at least one proposal
+is absent from the proof's step lists. Existing copies of a congruence stay
+in that replay's support closure so it checks every hypothesis independently.
+Ordinary range proposals cannot trigger extra step solving after success
+merely because a property file enables witness output. Replay diagnostics
+use a separate witness label, including preservation queries and refuted
+proposals. Results retain separate evidence; they do not replace the proof's
+hypotheses or change its verdict.
 
 For copied header state, a residue proposal follows exact phi-to-phi
 backedge copies to a finite closure. For example, x' = y, y' = z requires
 residue claims about y and z to preserve one about x. The entire closure
 is checked together, including entry and all backedges; cycles terminate
-by value identity. This restores the existing four-counter projection
-regression after retaining its full-width state. Both even and odd proposals
-are still subject to refutation. Replay never imports unobserved terms or
-treats the producer's arithmetic or the copy closure as a proof.
+by value identity. This lets replay check copied counters together when
+the ordinary proof lacks their congruences, even if it already has ranges. Both even and odd proposals remain
+subject to refutation. Replay never imports unobserved terms or treats the
+producer's arithmetic or the copy closure as a proof.
 
 The ordinary success proof, feasible base-header requirement, source scope
 and type checks, and checks over all invocation paths still apply. This
@@ -75,33 +80,47 @@ reject correctness-invariant output. The old local parity regression now
 requires a nonempty witness instead of documenting the missing invariant.
 The witness-input regression now requires successful import of an identity-
 updated global, followed by FAILED for its false relational claim, rather
-than expecting the global to have been optimized away.
+than expecting the global to have been optimized away. At both data models,
+main declines that claim because x is unavailable at its original width;
+this change imports it and preserves the same FAILED verdict.
 
-The focused nine-test run passes. Across 30 relevant source fixtures at both
-data models (60 task configurations), main and this change agree on every
+Across 30 relevant source fixtures at both data models (60 task configurations), main and this change agree on every
 verdict: 36 SUCCESSFUL and 24 FAILED. There are no lost answers. The sample
 includes recurrences, globals, observed ranges and residues, shadowing,
 for-loop scope, retired loops, carried invariants and the new pairs. The
-new safe scalar and conditional-store tests have empty witnesses on main
-and checked parity predicates with this change; their twins remain FAILED.
+safe scalar test has an empty witness on main and checked parity predicates
+with this change. After the main merge, the conditional-store safe test
+already exports parity on main too; it remains regression coverage for
+preserving and naming promoted global state. Both false twins remain FAILED.
 Prepared-IR inspection confirms that full scalar phis survive and that no
 observation helper reaches the walker. Promoted globals retain their source
 binding at the phi; the source-cell guard remains for nonpromotable cells.
 
-Clang 21 compiled all four new C files with ASan and UBSan for both data
-models, using a defined native implementation of nondeterministic input
-and reach_error. All 64-bit runs agree (normal completion for safe tests,
-error exit for the twins), with no sanitizer diagnostics. The host rejects
-native 32-bit execution with SIGSYS. The identical sanitized 32-bit binaries
-agree under qemu-i386, with no sanitizer diagnostics. Native 32-bit execution
-therefore remains unverified on this host.
+The four new C fixtures are also checked with defined native implementations
+of nondeterministic input and reach_error, compiled with ASan and UBSan.
+The safe fixtures complete normally and the false twins reach the error
+exit in the 64-bit checks, without sanitizer diagnostics.
 
-The requested ctest halves reached their outer 295-second cutoffs before
-completion. Their partial outcomes and subsequent repairs are recorded in
-REPORT.md. The complete witness-related subset reports 149 passed, three
-existing skips, and no failures across 152 entries.
-This work does not measure performance or claim external witness-validator
-acceptance. External witness validation was not run; network access was prohibited.
+Review identified two regressions caused by replaying proofs which already
+had candidates: redundant refutation messages in
+kinduction_independent_drop_abstract_safe, and extra step-solving messages
+in kinduction_settled_step_safe. Their original negative expectations are
+kept. The pointer-witness execution test now requires both expected pointer
+predicates while permitting additional checked scalar predicates, such as
+(other == 0LL). All emitted predicates still participate in its native
+header checks.
+
+All 20 focused regression configurations pass, covering both data models
+of the two unchanged negative-expectation tests and the preserved-state
+pairs. The existing guarded-witness execution test also keeps its requirement to admit every
+reachable even counter tuple and reject an odd counter. A blanket ban on
+replay for proofs with candidates loses that parity predicate after
+full-width state retention, so missing congruences receive the narrower
+replay above. The 60-task comparison still gives
+36 SUCCESSFUL and 24 FAILED, identical to main. The 64-bit pointer-witness
+execution checks agree with the verifier for both safe and false fixtures,
+including ASan and UBSan checks of the exported predicates.
+External witness-validator acceptance has not been checked.
 
 ## Remaining scope
 
@@ -113,7 +132,10 @@ value as the source state. Debug
 fragments, aggregates, noninteger recurrence state, and stores through
 aliases need a separate source-location and cell model. Existing scope
 checks continue to decline predicates which cannot safely name a source
-variable. Empty witnesses can therefore still be correct output when no
-source predicate can be discharged.
+variable. Replay enrichment remains partial: proofs with candidates do not
+try additional observed ranges, and congruence proposals remain bounded by
+the existing producer and its copy closure.
+Empty witnesses can therefore still be correct output when no source
+predicate can be discharged.
 
-Follow-up issues: extend preservation to nonpromotable cells with header stores and to aliased and aggregate source cells; preserve noninteger source state; validate the new witnesses with an external validator; run sanitized 32-bit tests on a host permitting native i386 execution.
+Follow-up issues: #1917.
