@@ -169,6 +169,11 @@ if(TARGET libvereda)
     "${CMAKE_CURRENT_SOURCE_DIR}/source_invariants.py"
     $<TARGET_FILE:vereda-source-invariants> "${CMAKE_C_COMPILER}")
   set_tests_properties(vereda/source_invariants PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/exit_binding_witness
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/exit_binding_witness.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+            "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/exit_binding_witness PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/linked_witness COMMAND python3
     "${CMAKE_CURRENT_SOURCE_DIR}/linked_witness.py"
     "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")

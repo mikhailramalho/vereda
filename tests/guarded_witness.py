@@ -85,8 +85,9 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
                             if line == max(loc for loc, _ in entries))
         # Havoc can leave j in range and k too small, or select the other
         # modular solution of the doubled equality. Reject both states.
+        # The completed first counter i can now appear in these predicates.
         probe = """
-static int admitted(int n, int j, int k) {
+static int admitted(int n, int i, int j, int k) {
   return """ + later + """;
 }
 """
@@ -105,9 +106,9 @@ static int input;
 int __VERIFIER_nondet_int(void) { return input; }
 void reach_error(void) { __builtin_trap(); }
 int main(void) {
-  assert(admitted(4, 1, 1));
-  assert(!admitted(4, 1, 0));
-  assert(!admitted(4, 1, -2147483647));
+  assert(admitted(4, 4, 1, 1));
+  assert(!admitted(4, 4, 1, 0));
+  assert(!admitted(4, 4, 1, -2147483647));
   int inputs[] = {-2147483647 - 1, -100, -2, -1, 0, 1, 2, 20, 99, 100, 101};
   for (unsigned k = 0; k < sizeof(inputs) / sizeof(inputs[0]); ++k) {
     input = inputs[k];
