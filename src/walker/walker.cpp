@@ -3252,12 +3252,36 @@ private:
       if (!inserted)
         it->second = t.lor(it->second, guard);
     }
-    // Other invocations of the same IR loop are ordinary sequential loops.
-    // Their exits feed the selected call, or end the path after its step.
-    if (opts.induction && l == inductionLoop && !innerInvocation(l) &&
+    bool selected = opts.induction && l == inductionLoop && !innerInvocation(l) &&
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
-             [](const Caller &caller) { return caller.state.call; })))) {
+             [](const Caller &caller) { return caller.state.call; })));
+    // A deterministic read-only fold covers every finite iteration, even
+    // when this header is a sequential induction cut. Keep ordinary scalar
+    // and writing summaries disabled in the induction step.
+    if (opts.induction && !start && !opts.uninitCheck && !iterating &&
+        !getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count") &&
+        !getBooleanLoopAttribute(l, "llvm.loop.unroll.enable")) {
+      const auto *candidate = loopsFor(fi, *header->getParent()).summary(l);
+      if (candidate && candidate->fold) {
+        bool wasChecking = checkingInduction, wasAssuming = assumingIteration;
+        // The selected loop and its suffix are obligations. Leaving the
+        // prefix's assumption mode active would assume the final assertion.
+        if (selected) {
+          checkingInduction = true;
+          assumingIteration = false;
+        }
+        if (summarise(frame, fi, l, start)) {
+          uncheckedCandidates(l);
+          return;
+        }
+        checkingInduction = wasChecking;
+        assumingIteration = wasAssuming;
+      }
+    }
+    // Other invocations of the same IR loop are ordinary sequential loops.
+    // Their exits feed the selected call, or end the path after its step.
+    if (selected) {
       if (stateless(l)) {
         if (frame.arrivals[header].empty())
           return;
@@ -3670,6 +3694,67 @@ private:
   // is a constant.
   static constexpr uint64_t UnrolledChecks = 256;
 
+  // A symbolic finite modular fold of a deterministic sequence. Equal
+  // DAGs at the same arbitrary index describe equal sequences. The fresh
+  // total is an overapproximation, used only by the safety induction step;
+  // it must never produce a reachable counterexample in the base walk.
+  Term foldTotal(Frame &frame, FunctionInfo &fi, Loop *l,
+                 const analysis::Summary &sum, memory::State state, Term trips) {
+    auto mark = enc.markBindings();
+    auto saved = std::exchange(enc.facts, encode::Encoder::Facts{});
+    llvm::scope_exit restore([&] {
+      enc.restoreBindings(mark);
+      enc.facts = std::move(saved);
+    });
+    Term &index = foldIndices[trips.width()];
+    if (!index)
+      index = enc.fresh(IntegerType::get(sum.fold->getContext(), trips.width()), "fold.index");
+    for (PHINode &phi : l->getHeader()->phis()) {
+      if (&phi == sum.fold)
+        continue;
+      Term value = evaluate(frame, fi, fi.loops->scev().getSCEV(&phi), l, index);
+      if (!value)
+        return {};
+      enc.bind(&phi, value);
+    }
+    SmallPtrSet<const Value *, 16> done;
+    auto build = [&](auto &self, Value *v) -> bool {
+      if (isa<UndefValue, PoisonValue>(v) || v == sum.fold)
+        return false;
+      auto *i = dyn_cast<Instruction>(v);
+      if (!i || !l->contains(i) || isa<PHINode>(i))
+        return true;
+      if (!done.insert(v).second)
+        return true;
+      if (!isa<BinaryOperator, CastInst, ICmpInst, SelectInst, GetElementPtrInst, LoadInst>(i))
+        return false;
+      for (Value *op : i->operands())
+        if (!self(self, op))
+          return false;
+      if (auto *load = dyn_cast<LoadInst>(i))
+        enc.bind(load, mem.load(state, enc.value(load->getPointerOperand()), load->getType()));
+      else
+        enc.encode(*i);
+      return true;
+    };
+    if (!build(build, sum.addend))
+      return {};
+    Term element = enc.value(sum.addend);
+    if (!element.isBV())
+      return {};
+    Term total;
+    for (const auto &fold : folds)
+      if (fold.element == element && fold.trips == trips) {
+        total = fold.total;
+        break;
+      }
+    if (!total) {
+      total = enc.fresh(sum.fold->getType(), "fold.total");
+      folds.push_back({element, trips, total});
+    }
+    return t.ite(t.eq(trips, t.bv(0, trips.width())), t.bv(0, element.width()), total);
+  }
+
   bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
@@ -3684,6 +3769,11 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    // Abstract totals are proof hypotheses, never base-case executions.
+    if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
+      return false;
+    if (!opts.summarise && !sum.fold)
+      return false;
     // A call resumes loop() at every back edge. Try the dynamic frame
     // and span proof once at entry, not on every suffix of a refused loop.
     if (begin && (sum.proveFrame || sum.checkSpan))
@@ -3691,7 +3781,7 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (!sum.element)
+    if (!sum.element && !sum.fold)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
     if (sum.boundedInner || !sum.nestedCallees.empty()) {
@@ -3755,12 +3845,12 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (const APInt *n = t.constant(trips); !sum.element && n && n->ule(UnrolledChecks))
+    if (const APInt *n = t.constant(trips); !sum.element && !sum.fold && n && n->ule(UnrolledChecks))
       return false;
     // With no store, no call (every check is one) and no exit but the
     // header's, an iteration has nothing to walk: the loop is only its
     // header's values after the last one.
-    bool walk = sum.element || l->getExitingBlock() != header ||
+    bool walk = sum.fold || sum.element || l->getExitingBlock() != header ||
                 any_of(l->blocks(), [](BasicBlock *bb) {
                   return any_of(*bb, [](Instruction &i) {
                     return isa<CallBase>(i) && !isa<IntrinsicInst>(i);
@@ -3775,7 +3865,19 @@ private:
     // values the exit takes from the header.
     SmallVector<Term, 2> first;
     SmallVector<std::pair<Value *, Term>, 4> last;
+    Term folded;
+    if (sum.fold) {
+      Term guard = anyGuard(in->second);
+      auto state = merged(in->second, guard);
+      Term total = foldTotal(frame, fi, l, sum, state, trips);
+      if (!total)
+        return false;
+      Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
+      folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
+    }
     auto at = [&](Value *v, const Term &n) {
+      if (v == sum.fold)
+        return n == trips ? folded : t.bv(0, folded.width());
       return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n)
                                       : Term();
     };
@@ -8901,6 +9003,9 @@ private:
   DenseMap<const SCEV *, Term> inputs;
   SmallPtrSet<const Instruction *, 32> prefixProducts;
   unsigned prefixCount = 0;
+  struct Fold { Term element, trips, total; };
+  SmallVector<Fold, 4> folds;
+  DenseMap<unsigned, Term> foldIndices;
   unsigned summaryCount = 0; // names each summary's fresh symbols
   SmallPtrSet<const Loop *, 8> summarised;
   // The loop walked as transitions (iterate()), and the one being walked.
