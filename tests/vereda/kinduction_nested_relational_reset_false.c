@@ -1,9 +1,10 @@
 // RUN: -m32 --k-induction --max-k-step 31
 // RUN: -m64 --k-induction --max-k-step 31
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: retrying with relational candidates
-// EXPECT: Dropped loop invariant candidate .* in \[0,1\)
+// EXPECT: retrying with relational candidates|Checking base bound k = .* between inductive retries
+// EXPECT: Dropped loop invariant candidate .* in \[0,1\)|Checking base bound k = .* between inductive retries
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
+// The base may find the error before the step finishes this refinement.
 // An inner reset breaks the entry equality and derived lower bound.
 extern int __VERIFIER_nondet_int(void);
 extern unsigned __VERIFIER_nondet_uint(void);

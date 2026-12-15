@@ -1,0 +1,68 @@
+// RUN: -m32 --incremental-bmc --k-induction --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --incremental-bmc --k-induction-parallel --property-file %S/properties/unreach-call.prp
+// EXPECT: ^VERIFICATION FAILED$
+// SPDX-FileCopyrightText: 2020 Rory Conlin
+// SPDX-FileCopyrightText: 2023 Edoardo Manino
+// SPDX-License-Identifier: MIT
+// Extracted from sv-benchmarks c/neural-networks/softsign_w32_r1_case_0_unsafe.c-amalgamation.i.
+// Only unreachable declarations and other networks were removed.
+extern void reach_error(void);
+extern float __VERIFIER_nondet_float(void);
+extern void __VERIFIER_assume(int);
+#include "neural_networks/softsign_w32_r1.h"
+int main()
+{
+    float input_array[32] = {0.0f}, output_array[32] = {0.0f};
+ k2c_tensor input_tensor = {&input_array[0],2,32,{1,32,1,1,1}};
+ k2c_tensor output_tensor = {&output_array[0],2,32,{1,32,1,1,1}};
+ input_array[0] = __VERIFIER_nondet_float();
+ input_array[1] = __VERIFIER_nondet_float();
+ input_array[2] = __VERIFIER_nondet_float();
+ input_array[3] = __VERIFIER_nondet_float();
+ input_array[4] = __VERIFIER_nondet_float();
+ input_array[5] = __VERIFIER_nondet_float();
+ input_array[6] = __VERIFIER_nondet_float();
+ input_array[7] = __VERIFIER_nondet_float();
+ input_array[8] = __VERIFIER_nondet_float();
+ input_array[9] = __VERIFIER_nondet_float();
+ input_array[10] = __VERIFIER_nondet_float();
+ input_array[11] = __VERIFIER_nondet_float();
+ input_array[12] = __VERIFIER_nondet_float();
+ input_array[13] = __VERIFIER_nondet_float();
+ input_array[14] = __VERIFIER_nondet_float();
+ input_array[15] = 1.0f;
+ input_array[16] = 1.0f;
+ input_array[17] = 1.0f;
+ input_array[18] = 1.0f;
+ input_array[19] = 1.0f;
+ input_array[20] = 1.0f;
+ input_array[21] = 1.0f;
+ input_array[22] = 1.0f;
+ input_array[23] = 1.0f;
+ input_array[24] = 1.0f;
+ input_array[25] = 1.0f;
+ input_array[26] = 1.0f;
+ input_array[27] = 1.0f;
+ input_array[28] = 1.0f;
+ input_array[29] = 1.0f;
+ input_array[30] = 1.0f;
+ input_array[31] = 1.0f;
+ __VERIFIER_assume(input_array[0] >= -1.0f && input_array[0] <= 1.0f);
+ __VERIFIER_assume(input_array[1] >= -1.0f && input_array[1] <= 1.0f);
+ __VERIFIER_assume(input_array[2] >= -1.0f && input_array[2] <= 1.0f);
+ __VERIFIER_assume(input_array[3] >= -1.0f && input_array[3] <= 1.0f);
+ __VERIFIER_assume(input_array[4] >= -1.0f && input_array[4] <= 1.0f);
+ __VERIFIER_assume(input_array[5] >= -1.0f && input_array[5] <= 1.0f);
+ __VERIFIER_assume(input_array[6] >= -1.0f && input_array[6] <= 1.0f);
+ __VERIFIER_assume(input_array[7] >= -1.0f && input_array[7] <= 1.0f);
+ __VERIFIER_assume(input_array[8] >= -1.0f && input_array[8] <= 1.0f);
+ __VERIFIER_assume(input_array[9] >= -1.0f && input_array[9] <= 1.0f);
+ __VERIFIER_assume(input_array[10] >= -1.0f && input_array[10] <= 1.0f);
+ __VERIFIER_assume(input_array[11] >= -1.0f && input_array[11] <= 1.0f);
+ __VERIFIER_assume(input_array[12] >= -1.0f && input_array[12] <= 1.0f);
+ __VERIFIER_assume(input_array[13] >= -1.0f && input_array[13] <= 1.0f);
+ __VERIFIER_assume(input_array[14] >= -1.0f && input_array[14] <= 1.0f);
+ hop_softsign_w32_r1(&input_tensor,&output_tensor);
+ if(!(__builtin_isgreaterequal(output_array[0], 0.0f))) reach_error();
+    return 0;
+}

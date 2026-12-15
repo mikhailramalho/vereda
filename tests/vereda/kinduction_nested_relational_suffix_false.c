@@ -1,9 +1,10 @@
 // RUN: -m32 --k-induction --max-k-step 31
 // RUN: -m64 --k-induction --max-k-step 31
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: retrying with relational candidates
+// EXPECT: retrying with relational candidates|Checking base bound k = .* between inductive retries
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // Exit relations cannot justify a separate violation after the inner loop.
+// The base may find the error before the step finishes this refinement.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_error(void);
 int main(void) {

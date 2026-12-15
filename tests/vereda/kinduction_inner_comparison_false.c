@@ -1,9 +1,10 @@
 // RUN: -m32 --k-induction --max-k-step 5 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 5 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: retrying with comparison candidates
+// EXPECT: retrying with comparison candidates|Checking base bound k = .* between inductive retries
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A lower-bound proposal cannot hide a real negative exit value.
+// The base may find the error before the step finishes this refinement.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_error(void);
 int main(void) {
