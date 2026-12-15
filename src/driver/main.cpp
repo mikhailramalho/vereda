@@ -500,7 +500,7 @@ struct BMCState {
         terms.observeLayout(term);
     }
     for (const auto &range : trace.summaryRanges())
-      for (auto term : {range.guard, range.index, range.trips})
+      for (auto term : {range.guard, range.index, range.trips, range.lower})
         terms.observeLayout(term);
     for (const auto &arrival : reachedHeaders)
       terms.observeLayout(arrival.second);

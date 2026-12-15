@@ -1,9 +1,9 @@
-// Summarised calls retain their distinct sites and their iteration values.
+// Summary waypoints constrain the entry; the interior remains existential.
 // RUN: --unwind 1 --property unreach-call --witness - -m32
 // RUN: --unwind 1 --property unreach-call --witness - -m64
 // EXPECT: ^\[INFO\] Summarised 1 array loop\(s\)$
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: value: "\\\\result == 1"[\s\S]*value: "\\\\result == 2"[\s\S]*value: "\\\\result == 3"[\s\S]*value: "\\\\result == 4"[\s\S]*value: "\\\\result == 5"[\s\S]*value: "\\\\result == 6"
+// EXPECT: value: "\\\\result == 1"[\s\S]*value: "\\\\result == 2"
 // EXPECT-NOT: unwinding assertion
 // EXPECT-NOT: no witness
 extern unsigned char __VERIFIER_nondet_uchar(void);

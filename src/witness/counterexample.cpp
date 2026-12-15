@@ -176,7 +176,22 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   SmallString<128> keyBuf;
   std::string textBuf;
   bool abstractSuffix = false;
+  size_t summaryRange = 0, position = 0;
   for (const walker::Step &step : trace) {
+    const auto &ranges = trace.summaryRanges();
+    if (summaryRange < ranges.size() && ranges[summaryRange].begin == position) {
+      const auto &range = ranges[summaryRange++];
+      if (model.reaches(range.guard)) {
+        os << "\n[ARRAY SUMMARY]\n  ";
+        writeLoc(trace.loc(step));
+        os << "\n  Showing the model-selected iteration; intervening iterations "
+              "are represented by the array summary.\n";
+        // The next concrete state can differ even when the symbolic term
+        // is identical to an earlier state in another summarized range.
+        last.clear();
+      }
+    }
+    ++position;
     if (step.kind == walker::Step::ScalarSummary) {
       const APInt *entered = model.value(step.guard);
       if (!abstractSuffix && (!entered || !entered->isZero())) {

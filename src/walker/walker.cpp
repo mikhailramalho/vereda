@@ -3820,7 +3820,7 @@ private:
     }
     frame.arrivals.erase(header);
     // Keep this separate from nondet ranges, whose witnesses can replay
-    // each iteration. A scalar model state is not a concrete prefix replay.
+    // an entry iteration. A scalar model state is not a concrete prefix replay.
     if (!sum.element && !sum.nondet) {
       Term entered = t.land(guard, t.ult(lower, trips));
       if (!t.isFalse(entered))
@@ -3837,8 +3837,10 @@ private:
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
-      if (opts.witness && sum.nondet)
-        trace.summarise(traceBegin, k, trips, guard);
+      // Counterexamples also need to distinguish a symbolic iteration from
+      // a concrete prefix, including when no witness was requested.
+      if (sum.element || sum.nondet)
+        trace.summarise(traceBegin, k, trips, guard, lower);
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
       frame.arrivals[sum.exit] = std::move(prefixExits);

@@ -4,6 +4,7 @@
 #include "util/assert.h"
 
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
@@ -226,6 +227,30 @@ std::optional<Summary> Loops::match(const Loop *l) {
             se.getSCEV(st->getPointerOperand()));
         if (ar && ar->getLoop() == l && ar->isAffine())
           sum.address = ar;
+      }
+    }
+    // The frame contract admits just one cell per iteration. Two distinct
+    // addresses in one basic block cannot both fit it: reaching the second
+    // store necessarily executes the first. Inspect callees too (collect has
+    // already audited them), without walking any calls or inner loops.
+    // Unknown and mutually exclusive addresses still go to the frame proof.
+    for (size_t i = 0; i < body.writes.size(); ++i) {
+      auto *a = body.writes[i];
+      int64_t aOffset;
+      const Value *aBase = GetPointerBaseWithConstantOffset(a->getPointerOperand(), aOffset, dl);
+      for (auto *b : ArrayRef(body.writes).drop_front(i + 1)) {
+        if (a->getParent() != b->getParent())
+          continue;
+        int64_t bOffset;
+        const Value *bBase = GetPointerBaseWithConstantOffset(b->getPointerOperand(), bOffset, dl);
+        if (aBase == bBase && aOffset != bOffset)
+          return std::nullopt;
+        if (a->getFunction() == header->getParent()) {
+          auto *delta = dyn_cast<SCEVConstant>(se.getMinusSCEV(
+              se.getSCEV(a->getPointerOperand()), se.getSCEV(b->getPointerOperand())));
+          if (delta && !delta->getAPInt().isZero())
+            return std::nullopt;
+        }
       }
     }
     sum.stride = size;

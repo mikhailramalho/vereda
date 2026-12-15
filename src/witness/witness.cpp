@@ -424,6 +424,28 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   // The input file of each interned location, or null.
   DenseMap<uint32_t, const Source *> sourceByLoc;
   StringSet<> omitted;
+  // A follow waypoint constrains the next visit to its source site. After
+  // skipping a summary's interior, do not let a later occurrence at one of
+  // its sites bind an earlier skipped visit. A waypoint at a different site
+  // establishes that we have left the gap and releases those sites again.
+  StringSet<> skippedSites;
+  auto site = [&](const walker::Step &step) {
+    const auto &loc = trace.loc(step);
+    unsigned line = loc.line;
+    // A multi-line condition is serialized at its keyword, rather than at
+    // the IR expression's line. Compare the sites the validator will see.
+    if (step.kind == walker::Step::Branch) {
+      auto file = files.find(loc.file);
+      if (file != files.end()) {
+        auto [it, fresh] = keywordCache.try_emplace(KeywordKey{&file->second, loc.line, loc.col});
+        if (fresh)
+          it->second = keyword(file->second, loc.line, loc.col);
+        if (it->second)
+          line = it->second->first;
+      }
+    }
+    return std::to_string(line) + ":" + loc.file;
+  };
   auto omit = [&](const walker::Step &step, StringRef reason) {
     std::string key =
         std::to_string(step.loc) + ":" + std::to_string(step.text) + ":" + reason.str();
@@ -466,12 +488,15 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     if (!src->second || !stepLoc.line)
       return false;
     const Source &source = *src->second;
+    if (skippedSites.contains(site(step)))
+      return false;
     if (step.kind == walker::Step::Branch) {
       auto [it, fresh] =
           keywordCache.try_emplace(KeywordKey{&source, stepLoc.line, stepLoc.col});
       if (fresh)
         it->second = keyword(source, stepLoc.line, stepLoc.col);
       if (it->second) {
+        skippedSites.clear();
         lastBranching = content.size();
         waypoint(os, "branching", stepLoc.file, it->second->first, it->second->second,
                  stepLoc.function, trace.text(step));
@@ -482,6 +507,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     if (value.empty())
       omit(step, "cannot represent call result");
     if (!value.empty()) {
+      skippedSites.clear();
       lastBranching = std::string::npos;
       auto [it, fresh] =
           retColCache.try_emplace(RetColKey{&source, stepLoc.line, stepLoc.col, step.text});
@@ -503,21 +529,40 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     const APInt *entered = model.value(summary.guard);
     const APInt *count = entered && entered->isOne() ? model.value(summary.trips) : nullptr;
     if (count) {
-      // APInt keeps the loop's own width; no host-width trip-count limit.
-      APInt iteration(count->getBitWidth(), 0), trips = *count;
-      for (; iteration.ult(trips) && !target && !unreplayedScalar; ++iteration)
+      // Follow waypoints consume the next matching source visit, rather
+      // than searching for a matching value. Only the entry iteration is a
+      // concrete prefix. Emitting a last-iteration return here would constrain
+      // the second iteration instead. Leave the interior existential, as the
+      // formula does, and retain its exit through the next distinct waypoint.
+      APInt trips = *count;
+      const APInt *lower = summary.lower ? model.value(summary.lower) : nullptr;
+      APInt first = lower ? *lower : APInt(trips.getBitWidth(), 0);
+      if (first.ult(trips)) {
         for (size_t i = summary.begin; i < summary.end; ++i) {
           walker::Step step = trace[i];
-          // Assignment/assumption terms are irrelevant to violation witnesses.
           if (step.kind == walker::Step::Assignment || step.kind == walker::Step::Assumption ||
               (step.kind == walker::Step::Check && step.check != violated))
             continue;
-          step.guard = model.atIteration(step.guard, summary.index, iteration);
+          step.guard = model.atIteration(step.guard, summary.index, first);
           if (step.value)
-            step.value = model.atIteration(step.value, summary.index, iteration);
+            step.value = model.atIteration(step.value, summary.index, first);
           if (visit(step))
             break;
         }
+        // The selected violation is an event, not a guessed concrete prefix.
+        // Its target can be reached after any number of omitted iterations.
+        if (!target && !unreplayedScalar)
+          for (size_t i = summary.begin; i < summary.end; ++i)
+            if (trace[i].kind == walker::Step::Check && trace[i].check == violated) {
+              visit(trace[i]);
+              if (target)
+                break;
+            }
+        if (!target)
+          for (size_t i = summary.begin; i < summary.end; ++i)
+            if (trace[i].kind == walker::Step::Call || trace[i].kind == walker::Step::Branch)
+              skippedSites.insert(site(trace[i]));
+      }
     } else if (!entered || !entered->isZero()) {
       for (size_t i = summary.begin; i < summary.end; ++i)
         if (trace[i].kind == walker::Step::Call || trace[i].kind == walker::Step::Branch)
