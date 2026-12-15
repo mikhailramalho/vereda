@@ -23,7 +23,9 @@ unsigned __VERIFIER_nondet_uint(void);
 int __VERIFIER_nondet_int(void);
 unsigned long __VERIFIER_nondet_ulong(void);
 int __vereda_c_locale(void);
+extern int __vereda_c_numeric;
 void __VERIFIER_assume(int);
+void __vereda_format_unsupported(void);
 size_t __vereda_object_size(const void *p);
 
 // Byte len of the text goes to s[len] if len < cap. These are macros so
@@ -35,7 +37,7 @@ size_t __vereda_object_size(const void *p);
     ++len;                                                                                 \
   } while (0)
 #define PAD(c, k)                                                                          \
-  for (int k_ = (k); k_ > 0; --k_)                                                         \
+  for (int64_t k_ = (k); k_ > 0; --k_)                                                         \
   PUT(c)
 
 // The text of %s for the string at p, its wide characters narrowed (the C
@@ -43,8 +45,8 @@ size_t __vereda_object_size(const void *p);
 // and with glibc's text for a null p, so that the pointer read is never a
 // choice of the two: a read through such a choice takes every known byte,
 // the format's too, to the memory arrays, and the format no longer folds.
-static size_t string(char *s, size_t cap, size_t len, const void *p, int wide, int prec,
-                     int width, int left) {
+static uint64_t string(char *s, size_t cap, uint64_t len, const void *p, int wide, int prec,
+                     int64_t width, int left) {
 #define AT(i) (wide ? (char)((const wchar_t *)p)[i] : ((const char *)p)[i])
   // A string with no NUL in its object reads one character past the
   // object's end, which the bounds check reports (C17 7.21.6.1p8: without
@@ -76,7 +78,7 @@ static int wide_length(wint_t ch, int c_locale) {
   return n;
 }
 
-static size_t wide_bytes(char *s, size_t cap, size_t len, wint_t ch, int n,
+static uint64_t wide_bytes(char *s, size_t cap, uint64_t len, wint_t ch, int n,
                          int c_locale) {
   if (ch <= 127 || c_locale) {
     if (n)
@@ -92,8 +94,8 @@ static size_t wide_bytes(char *s, size_t cap, size_t len, wint_t ch, int n,
   return len;
 }
 
-static size_t wide_string(char *s, size_t cap, size_t len, const wchar_t *p,
-                          int prec, int width, int left, int *failed) {
+static uint64_t wide_string(char *s, size_t cap, uint64_t len, const wchar_t *p,
+                          int prec, int64_t width, int left, int *failed) {
   int c_locale = __vereda_c_locale();
   size_t room = __vereda_object_size(p) / sizeof(wchar_t), count = 0, total = 0;
   while ((prec < 0 || total < (unsigned)prec) && p[count] && count < room) {
@@ -161,9 +163,30 @@ static int allocation_fails(void) {
 // may fail to grow it before any conversion, which then does not run (no
 // later %n store or source read). Failing between two literal characters
 // has no effect that failing at the next conversion lacks.
-static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed,
+// Locale-dependent grouping preserves a shared count without selecting a
+// particular separator or grouping rule. Zero digits are possible at precision
+// zero; only the field width supplies a mandatory lower bound.
+static uint64_t locale_text(char *s, size_t cap, uint64_t len, uint64_t width,
+                            uint64_t most) {
+  if (most < width)
+    most = width;
+  uint64_t k = ((uint64_t)__VERIFIER_nondet_uint() << 32) |
+               __VERIFIER_nondet_uint();
+  __VERIFIER_assume(k >= width && k <= most);
+  size_t avail = len < cap ? cap - len : 0;
+  for (size_t j = 0; j < avail && j < k; ++j) {
+    char ch = __VERIFIER_nondet_char();
+    __VERIFIER_assume(ch != 0);
+    s[len + j] = ch;
+  }
+  return len + k;
+}
+
+// Inline the shared engine so a non-allocating entry has no unreachable
+// allocation-failure calls in its IR call graph.
+static __attribute__((always_inline)) uint64_t format(char *s, size_t cap, const char *f, va_list ap, int *failed,
                      int *nomem) {
-  size_t len = 0;
+  uint64_t len = 0;
   for (; *f; ++f) {
     if (nomem && *f == '%' && allocation_fails()) {
       *nomem = 1;
@@ -173,7 +196,9 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
       PUT(*f);
       continue;
     }
-    int left = 0, plus = 0, space = 0, alt = 0, zero = 0, width = 0, prec = -1;
+    int left = 0, plus = 0, space = 0, alt = 0, zero = 0, grouped = 0,
+        prec = -1;
+    int64_t width = 0;
     for (++f;; ++f) {
       if (*f == '-')
         left = 1;
@@ -185,6 +210,8 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
         alt = 1;
       else if (*f == '0')
         zero = 1;
+      else if (*f == '\'')
+        grouped = 1;
       else
         break;
     }
@@ -196,8 +223,14 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
         width = -width;
       }
     }
-    for (; *f >= '0' && *f <= '9'; ++f)
+    for (; *f >= '0' && *f <= '9'; ++f) {
+      if (width > (INT_MAX - (*f - '0')) / 10) {
+        errno = EOVERFLOW;
+        *failed = 1;
+        return len;
+      }
       width = width * 10 + (*f - '0');
+    }
     if (*f == '.') {
       prec = 0;
       if (*++f == '*') {
@@ -206,8 +239,14 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
         if (prec < 0)
           prec = -1;
       }
-      for (; *f >= '0' && *f <= '9'; ++f)
+      for (; *f >= '0' && *f <= '9'; ++f) {
+        if (prec > (INT_MAX - (*f - '0')) / 10) {
+          errno = EOVERFLOW;
+          *failed = 1;
+          return len;
+        }
         prec = prec * 10 + (*f - '0');
+      }
     }
     // The length: H for hh, q for ll and j, l for l, z and t (as wide as
     // long on Linux), h and L as written.
@@ -275,16 +314,19 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
                    0, conv == 'p' ? -1 : prec, width, left);
     } else if (conv == 'n') {
       void *at = va_arg(ap, void *);
+      int count = len > INT_MAX ? -1 : (int)len;
+      if (len > INT_MAX)
+        errno = EOVERFLOW;
       if (size == 'H')
-        *(signed char *)at = len;
+        *(signed char *)at = count;
       else if (size == 'h')
-        *(short *)at = len;
+        *(short *)at = count;
       else if (size == 'l')
-        *(long *)at = len;
+        *(long *)at = count;
       else if (size == 'q' || size == 'L')
-        *(long long *)at = len;
+        *(long long *)at = count;
       else
-        *(int *)at = len;
+        *(int *)at = count;
     } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' ||
                conv == 'X' || conv == 'p') {
       unsigned long long u;
@@ -313,6 +355,17 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
           u = (unsigned char)u;
         else if (size == 'h')
           u = (unsigned short)u;
+      }
+      if (grouped && !__vereda_c_numeric &&
+          (conv == 'd' || conv == 'i' || conv == 'u') && (u || prec != 0)) {
+        // Locale grouping is implementation dependent. Preserve bounded
+        // output and its count without guessing a locale's separators.
+        uint64_t digits = prec > 20 ? (uint64_t)prec : 20;
+        uint64_t most = digits + MB_LEN_MAX * (digits - 1) + 1;
+        if (most < (uint64_t)width)
+          most = width;
+        len = locale_text(s, cap, len, width, most);
+        continue;
       }
       unsigned base = conv == 'o' ? 8 : conv == 'x' || conv == 'X' ? 16 : 10;
       char ten = conv == 'X' ? 'A' : 'a';
@@ -374,11 +427,11 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
       }
       if (!nd && prec) // zero is one digit, or none with a precision of 0
         nd = 1;
-      int zeros = prec > nd ? prec - nd : 0;
+      int64_t zeros = prec > nd ? prec - nd : 0;
       if (conv == 'o' && alt && !zeros && (u || !nd))
         zeros = 1;
       int prefix = alt && u && (conv == 'x' || conv == 'X');
-      int fill = width - (sign != 0) - 2 * prefix - zeros - nd;
+      int64_t fill = width - (sign != 0) - 2 * prefix - zeros - nd;
       if (zero && !left && prec < 0 && fill > 0) {
         zeros += fill;
         fill = 0;
@@ -413,6 +466,10 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
                       : conv == 'e' || conv == 'E' ? digits + 9
                       : conv == 'g' || conv == 'G' ? (digits ? digits : 1) + 8
                       : (prec < 0 ? 16 : digits) + 12;
+      if (grouped && !__vereda_c_numeric) {
+        len = locale_text(s, cap, len, width, (uint64_t)most * (1 + MB_LEN_MAX));
+        continue;
+      }
       if (most < (unsigned)width)
         most = width;
       unsigned lo = (unsigned)width > 1 ? (unsigned)width : 1;
@@ -433,17 +490,27 @@ static size_t format(char *s, size_t cap, const char *f, va_list ap, int *failed
         }
       }
       len += k;
+    } else {
+      // An unknown conversion must not silently disappear: that would
+      // invent buffer contents and counts for following %n conversions.
+      __vereda_format_unsupported();
     }
   }
   return len;
 }
 
 // The result as an int; a length past INT_MAX fails (EOVERFLOW in POSIX).
-static int result(size_t len) { return len > INT_MAX ? -1 : (int)len; }
+static int result(uint64_t len) {
+  if (len > INT_MAX) {
+    errno = EOVERFLOW;
+    return -1;
+  }
+  return (int)len;
+}
 
 int vsnprintf(char *s, size_t n, const char *f, va_list ap) {
   int failed = 0;
-  size_t len = format(s, n ? n - 1 : 0, f, ap, &failed, NULL);
+  uint64_t len = format(s, n ? n - 1 : 0, f, ap, &failed, NULL);
   if (n)
     s[len < n - 1 ? len : n - 1] = 0;
   return failed ? -1 : result(len);
@@ -460,7 +527,7 @@ int vasprintf(char **p, const char *f, va_list ap) {
   __VERIFIER_assume(size > 0);
   char *s = malloc(size);
   int failed = 0, nomem = !s;
-  size_t len = nomem ? 0 : format(s, size - 1, f, ap, &failed, &nomem);
+  uint64_t len = nomem ? 0 : format(s, size - 1, f, ap, &failed, &nomem);
   if (!failed && !nomem && allocation_fails())
     nomem = 1;
   if (failed || nomem) {

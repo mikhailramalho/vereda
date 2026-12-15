@@ -282,15 +282,16 @@ namespace {
 // had before: checks, assumptions, nondet values, allocation, and the
 // intrinsics it ignores.
 bool writesNothing(StringRef name, unsigned args) {
-  return (name.starts_with("__VERIFIER_nondet_") && name != "__VERIFIER_nondet_memory") ||
+  return (name.starts_with("__VERIFIER_nondet_") &&
+          name != "__VERIFIER_nondet_memory") ||
          name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
          (name == "assert" && args == 1) || name == "reach_error" ||
-         name == "__VERIFIER_error" || name == "__vereda_error_label" || isAssertFail(name, args) ||
-         name == "abort" || name == "exit" || name == "_Exit" || name == "malloc" ||
-         name == "calloc" ||
+         name == "__VERIFIER_error" || name == "__vereda_error_label" ||
+         isAssertFail(name, args) || name == "abort" || name == "exit" ||
+         name == "_Exit" || name == "malloc" || name == "calloc" ||
          name == "free" || name.starts_with("__vereda_check_") ||
          name == "__vereda_uninitialised" || name == "__vereda_object_size" ||
-         name == "__vereda_library_held" ||
+         name == "__vereda_c_locale" || name == "__vereda_library_held" ||
          // The walker turns this trap into a check, with no memory write.
          name == "llvm.ubsantrap" ||
          // The failing branch carries the nonnull test. The walker reports
@@ -298,8 +299,10 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "__ubsan_handle_nonnull_arg" ||
          name == "__ubsan_handle_divrem_overflow_abort" ||
          name == "__ubsan_handle_invalid_builtin_abort" ||
-         name == "__ubsan_handle_float_cast_overflow_abort" || name.starts_with("llvm.lifetime") ||
-         name.starts_with("llvm.stacksave") || name.starts_with("llvm.stackrestore");
+         name == "__ubsan_handle_float_cast_overflow_abort" ||
+         name.starts_with("llvm.lifetime") ||
+         name.starts_with("llvm.stacksave") ||
+         name.starts_with("llvm.stackrestore");
 }
 
 bool copiedInitialisation(const Value *root) {
@@ -1063,7 +1066,7 @@ HeaderWrites headerWrites(const Loop &loop) {
     } else if (auto *c = dyn_cast<CallBase>(&i)) {
       if (c->isInlineAsm()) {
         if (!ir::registerOnlyAsm(*c))
-          writes.external = writes.unknown = true;
+          writes.changesLocale = writes.external = writes.unknown = true;
         return;
       }
       const Function *f = ir::calledFunction(*c);
@@ -1104,6 +1107,8 @@ HeaderWrites headerWrites(const Loop &loop) {
         // Bodyless model effects, such as formatted conversion stores,
         // need not be covered by the generic readonly call handling.
         writes.external = true;
+        writes.changesLocale |=
+            !f->isIntrinsic() && !c->hasFnAttr("vereda.preserves_locale");
         writes.implicitWrites = true;
         for (unsigned a = 0; a < c->arg_size(); ++a)
           if (pointer(a))

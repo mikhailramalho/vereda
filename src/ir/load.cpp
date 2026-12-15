@@ -5130,13 +5130,34 @@ static void eliminateTailRecursion(Module &m) {
 }
 
 // Whether printf format f has a %p or %n conversion, or one cut short.
-static bool pointsOrCounts(StringRef f) {
+static bool pointsOrCounts(StringRef f, bool counts = true) {
   for (size_t i = f.find('%'); i != StringRef::npos; i = f.find('%', i + 1)) {
-    i = f.find_first_not_of("0123456789$-+ #'.*hljztLq", i + 1);
-    if (i == StringRef::npos || f[i] == 'p' || f[i] == 'n')
+    i = f.find_first_not_of("0123456789$-+ #'I.*hljztLq", i + 1);
+    if (i == StringRef::npos || f[i] == 'p' || (counts && f[i] == 'n'))
       return true;
   }
   return false;
+}
+
+// Every possible format must keep pointer values private before printf's
+// variadic operands can be marked non-capturing. %n writes the pointee but
+// does not publish its address; %p does publish it. Cyclic/unknown formats
+// conservatively keep their original capture contract.
+static bool privatePrintFormat(Value *v, SmallPtrSetImpl<Value *> &active) {
+  StringRef f;
+  if (getConstantStringInfo(v, f))
+    return !pointsOrCounts(f, false);
+  if (!active.insert(v).second)
+    return false;
+  bool result = false;
+  if (auto *s = dyn_cast<SelectInst>(v))
+    result = privatePrintFormat(s->getTrueValue(), active) &&
+             privatePrintFormat(s->getFalseValue(), active);
+  else if (auto *p = dyn_cast<PHINode>(v))
+    result = all_of(p->incoming_values(),
+                    [&](Value *a) { return privatePrintFormat(a, active); });
+  active.erase(v);
+  return result;
 }
 
 // Links the models a module calls without defining, after its passes, so
@@ -5181,6 +5202,10 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   for (Function &f : m)
     if (!f.isDeclaration() && !own.contains(&f)) {
       linked.insert(&f);
+      // Inlined model helpers can leave constant-false allocation branches.
+      // Remove only unreachable blocks before auditing their call graphs;
+      // broader CFG canonicalisation can invent extra unreachable checks.
+      removeUnreachableBlocks(f);
       for (Instruction &inst : instructions(f))
         if (auto *d = dyn_cast<PossiblyDisjointInst>(&inst))
           d->setIsDisjoint(false);
@@ -6323,6 +6348,41 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (name != "putenv" && name != "openlog")
           call->addParamAttr(i, noCap);
       }
+      // Formatted input stores values, never destination addresses. A
+      // printf %n also keeps its destination private, even though it writes.
+      SmallPtrSet<Value *, 8> activeFormats;
+      StringRef plain = name;
+      if (!plain.consume_front("__isoc99_"))
+        plain.consume_front("__isoc23_");
+      bool scanArgs =
+          is_contained<StringRef>({"scanf", "fscanf", "sscanf"}, plain);
+      bool printArgs =
+          is_contained<StringRef>({"printf", "fprintf", "dprintf", "syslog",
+                                   "err", "errx", "warn", "warnx"},
+                                  name);
+      bool libraryReturn =
+          af.getReturnType()->isIntegerTy(32) ||
+          (af.getReturnType()->isVoidTy() &&
+           is_contained<StringRef>({"syslog", "err", "errx", "warn", "warnx"},
+                                   name));
+      bool librarySignature = libraryReturn &&
+                              af.getCallingConv() == CallingConv::C &&
+                              call->getCallingConv() == CallingConv::C &&
+                              call->getFunctionType() == af.getFunctionType();
+      if ((librarySignature && (scanArgs || printArgs)) ||
+          name == "__vereda_format_unsupported")
+        call->addFnAttr(
+            Attribute::get(module->getContext(), "vereda.preserves_locale"));
+
+      bool privateArgs =
+          librarySignature &&
+          (scanArgs || (printArgs && print &&
+                        privatePrintFormat(call->getArgOperand(params - 1),
+                                           activeFormats)));
+      if (privateArgs)
+        for (unsigned i = params; i < call->arg_size(); ++i)
+          if (call->getArgOperand(i)->getType()->isPointerTy())
+            call->addParamAttr(i, noCap);
       if (print && params < call->arg_size() &&
           getConstantStringInfo(call->getArgOperand(params - 1), f) && !pointsOrCounts(f))
         for (unsigned i = params; i < call->arg_size(); ++i)
@@ -6344,6 +6404,31 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                MemoryEffects::errnoMemOnly(ModRefInfo::Mod));
     }
   }
+  // The buffered formatting models consume and update ap but never retain
+  // the va_list object's address. LLVM cannot infer that across the pointer
+  // loads and stores which implement va_arg on both supported ABIs.
+  for (Function &f : *module) {
+    if (f.isDeclaration() || f.getSubprogram())
+      continue;
+    int ap = StringSwitch<int>(f.getName())
+                 .Case("vsnprintf", 3)
+                 .Cases({"vsprintf", "vasprintf"}, 2)
+                 .Case("__vsnprintf_chk", 5)
+                 .Case("__vsprintf_chk", 4)
+                 .Case("__vasprintf_chk", 3)
+                 .Default(-1);
+    if (ap >= 0 && unsigned(ap) < f.arg_size())
+      f.getArg(ap)->addAttr(noCap);
+  }
+  // va_start/end initialise and retire the caller's va_list; they do not
+  // retain its address beyond the call. LLVM's conservative intrinsic
+  // contract otherwise makes a private variadic frame look captured.
+  for (Function &f : *module)
+    if (f.getIntrinsicID() == Intrinsic::vastart ||
+        f.getIntrinsicID() == Intrinsic::vaend)
+      for (User *u : f.users())
+        if (auto *c = dyn_cast<CallBase>(u))
+          c->addParamAttr(0, noCap);
   // Infer captures(none) on defined functions and linked models (e.g. strcmp)
   // so globals passed only to non-capturing calls are not marked exposed.
   if (Error e = runPipeline(*module, "cgscc(function-attrs)"))

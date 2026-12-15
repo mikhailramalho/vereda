@@ -10,11 +10,15 @@
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
-#include <llvm/ADT/ScopeExit.h>
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CaptureTracking.h>
@@ -25,16 +29,13 @@
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InlineAsm.h>
-#include <llvm/IR/DebugInfo.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
-#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Intrinsics.h>
-#include <algorithm>
-#include <cstdlib>
-#include <limits>
 #include <memory>
 
 using namespace llvm;
@@ -208,6 +209,22 @@ struct Frame {
   DenseMap<const Loop *, std::pair<BasicBlock *, bool>> cutAfterTests;
 };
 
+// POSIX argument positions are one-based; an ordinary decimal width does
+// not advance the parser here. Saturation only represents an impossible
+// argument index beyond LLVM's unsigned argument count.
+static std::optional<unsigned> formatPosition(StringRef f, size_t &i) {
+  size_t end = i;
+  uint64_t n = 0;
+  while (end < f.size() && isDigit(f[end])) {
+    n = std::min<uint64_t>(UINT_MAX, n * 10 + f[end] - '0');
+    ++end;
+  }
+  if (end == i || end == f.size() || f[end] != '$' || !n)
+    return std::nullopt;
+  i = end + 1;
+  return unsigned(n);
+}
+
 // A conversion of a scanf format (C17 7.21.6.2), as glibc reads it: S and
 // C are ls and lc, and m (POSIX) has the argument point to a pointer that
 // the call sets to a buffer it allocates.
@@ -215,34 +232,57 @@ struct Conversion {
   char conv;
   StringRef length;
   uint64_t width = 0;
+  std::optional<unsigned> position;
   bool suppressed = false, alloc = false;
 };
 
 // The conversions of format f in order. A printf format's flags and
 // precision read as unknown conversions, which still finds each %n.
-static SmallVector<Conversion, 4> conversions(StringRef f) {
+static SmallVector<Conversion, 4> conversions(StringRef f, bool *complete = nullptr) {
+  if (complete)
+    *complete = true;
   SmallVector<Conversion, 4> out;
   for (size_t i = 0; i < f.size(); ++i) {
-    if (f[i] != '%' || ++i == f.size() || f[i] == '%')
+    if (f[i] != '%')
+      continue;
+    if (++i == f.size()) {
+      if (complete)
+        *complete = false;
+      break;
+    }
+    if (f[i] == '%')
       continue;
     Conversion cv;
-    cv.suppressed = f[i] == '*';
+    cv.position = formatPosition(f, i);
+    cv.suppressed = i < f.size() && f[i] == '*';
     i += cv.suppressed;
     for (; i < f.size() && isDigit(f[i]); ++i)
       cv.width = cv.width * 10 + (f[i] - '0');
     size_t from = i;
     for (; i < f.size() && StringRef("hljztLqm").contains(f[i]); ++i)
       cv.alloc |= f[i] == 'm';
-    if (i == f.size())
+    if (i == f.size()) {
+      if (complete)
+        *complete = false;
       break;
+    }
     cv.length = f.slice(from, i);
     cv.conv = f[i];
     if (cv.conv == 'S' || cv.conv == 'C') {
       cv.conv = toLower(cv.conv);
       cv.length = "l";
     }
-    if (cv.conv == '[') // the set may start with ] or ^]
-      i = std::min(f.find(']', i + (f.substr(i + 1).starts_with("^") ? 3 : 2)), f.size());
+    if (cv.conv == '[') { // the set may start with ] or ^]
+      size_t first = i + 1;
+      if (first < f.size() && f[first] == '^')
+        ++first;
+      if (first < f.size() && f[first] == ']')
+        ++first;
+      size_t end = f.find(']', first);
+      if (end == StringRef::npos && complete)
+        *complete = false;
+      i = std::min(end, f.size());
+    }
     out.push_back(cv);
   }
   return out;
@@ -254,22 +294,26 @@ static SmallVector<Conversion, 4> conversions(StringRef f) {
 // each * width or precision in printf. None where a conversion is not one
 // of the standard's or glibc's, so that nothing is guessed.
 static std::optional<unsigned> formatArguments(StringRef f, bool scanf) {
-  unsigned n = 0;
+  unsigned n = 0, sequential = 0;
   if (scanf) {
     for (const Conversion &cv : conversions(f)) {
       if (!StringRef("diouxXaAeEfFgGcs[pn").contains(cv.conv))
         return std::nullopt;
-      n += !cv.suppressed;
+      if (!cv.suppressed)
+        n = std::max(n, cv.position ? *cv.position : ++sequential);
     }
     return n;
   }
   for (size_t i = 0; i < f.size(); ++i) {
     if (f[i] != '%' || (i + 1 < f.size() && f[++i] == '%'))
       continue;
+    auto position = formatPosition(f, i);
     auto number = [&] {
-      if (i < f.size() && f[i] == '*')
-        ++n, ++i;
-      else
+      if (i < f.size() && f[i] == '*') {
+        ++i;
+        auto at = formatPosition(f, i);
+        n = std::max(n, at ? *at : ++sequential);
+      } else
         while (i < f.size() && isDigit(f[i]))
           ++i;
     };
@@ -284,7 +328,8 @@ static std::optional<unsigned> formatArguments(StringRef f, bool scanf) {
       ++i;
     if (i == f.size() || !StringRef("diouxXeEfFgGaAcsCSpnm").contains(f[i]))
       return std::nullopt;
-    n += f[i] != 'm';
+    if (f[i] != 'm')
+      n = std::max(n, position ? *position : ++sequential);
   }
   return n;
 }
@@ -2404,7 +2449,11 @@ private:
       // to headerWrites. This walk only bounds the call/loop structure and
       // excludes stack generations and implicit state we cannot project.
       if (callee->isDeclaration()) {
-        if (inside && callee->isIntrinsic() &&
+        bool privateVaList = (callee->getIntrinsicID() == Intrinsic::vastart ||
+                              callee->getIntrinsicID() == Intrinsic::vaend ||
+                              callee->getIntrinsicID() == Intrinsic::vacopy) &&
+                             c->arg_size() && privateLocal(c->getArgOperand(0));
+        if (inside && callee->isIntrinsic() && !privateVaList &&
             (n.starts_with("llvm.va_") || n.starts_with("llvm.coro.")))
           throw Unsupported("k-induction with stateful intrinsic " + n.str());
         continue;
@@ -4382,7 +4431,7 @@ private:
                     writes.sites.size(), writes.releases, slots, ranges, stores);
     if (!closure.empty() && !opts.uninitCheck)
       mem.havocLoopCall(st, closure);
-    localeUnknown |= writes.external;
+    localeUnknown |= writes.changesLocale;
     SmallVector<Term, 2> pre;
     for (PHINode &phi : l->getHeader()->phis()) {
       Type *ty = phi.getType();
@@ -6179,6 +6228,9 @@ private:
       for (unsigned i : ir::stringArrayOperands(c))
         stringArrayRead(c, guard, c.getArgOperand(i), st);
     }
+    if (!callee->getSubprogram())
+      if (auto formatted = bufferedIntegers(c, name, guard, st))
+        return *formatted;
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -6218,6 +6270,8 @@ private:
                 "pclose of a stream popen did not open", "");
       return t.boolean(false);
     }
+    if (name == "__vereda_format_unsupported")
+      throw Unsupported("unmodelled buffered formatting conversion");
     if (name == "__vereda_unsupported_lock")
       throw Unsupported("invalid or unsupported inline asm LOCK prefix at " +
                         ir::location(c).display());
@@ -6594,9 +6648,82 @@ private:
     unsigned params = c.getFunctionType()->getNumParams(), end = c.arg_size();
     StringRef f;
     bool format = c.getFunctionType()->isVarArg() && params &&
-                  getConstantStringInfo(c.getArgOperand(params - 1), f) && !f.contains('$');
-    bool scanf = format && name.ends_with("scanf");
-    bool print = format && ir::printsFormat(name);
+                  getConstantStringInfo(c.getArgOperand(params - 1), f);
+    SmallVector<std::pair<Term, std::string>, 4> formats;
+    bool unresolvedFormat = false;
+    bool inputFormat = name.ends_with("scanf");
+    bool outputFormat = ir::printsFormat(name);
+    if (!format && c.getFunctionType()->isVarArg() && params &&
+        c.getArgOperand(params - 1)->getType()->isPointerTy() &&
+        is_contained(ir::stringOperands(c), params - 1) &&
+        (inputFormat || outputFormat)) {
+      // Resolve pointer choices and mutable format buffers from the current
+      // memory, rather than treating every variadic pointer as an opaque write.
+      std::function<void(Term, Term)> collect = [&](Term p, Term when) {
+        Term condition, yes, no;
+        if (pointerChoice(p, condition, yes, no)) {
+          collect(yes, t.land(when, condition));
+          collect(no, t.land(when, t.lnot(condition)));
+          return;
+        }
+        if (t.isFalse(when))
+          return;
+        // The format read has already emitted the invalid-pointer check.
+        // In multi-property mode retain that check without trying to decode
+        // bytes from a null or dead object after the failed access.
+        if (t.isTrue(mem.equal(p, mem.null())) || t.isTrue(dead(p, st))) {
+          formats.emplace_back(when, "");
+          return;
+        }
+        auto bytes = stringBytes(c.getContext(), p, st, UINT64_MAX,
+                                 MaxStringRead);
+        if (bytes && !bytes->terminated && all_of(bytes->bytes, [&](Term b) {
+              return t.constant(b) && !t.constant(b)->isZero();
+            })) {
+          formats.emplace_back(
+              when,
+              ""); // The preceding full string read reports its missing end.
+          return;
+        }
+        if (!bytes || !bytes->terminated) {
+          unresolvedFormat = true;
+          return;
+        }
+        std::function<void(size_t, Term, std::string)> decode =
+            [&](size_t i, Term path, std::string text) {
+              if (t.isFalse(path))
+                return;
+              if (i == bytes->bytes.size()) {
+                unresolvedFormat = true;
+                return;
+              }
+              Term byte = enc.assuming(t.given(bytes->bytes[i], path, true));
+              if (const APInt *v = t.constant(byte)) {
+                if (v->isZero())
+                  formats.emplace_back(path, std::move(text));
+                else
+                  decode(i + 1, path, text + char(v->getZExtValue()));
+                return;
+              }
+              Term condition, yes, no;
+              if (t.choice(byte, condition, yes, no)) {
+                decode(i, t.land(path, condition), text);
+                decode(i, t.land(path, t.lnot(condition)), std::move(text));
+              } else {
+                // An arbitrary byte has no finite format grammar to summarize.
+                // Retain the opaque call's destination havoc, as for main.
+                unresolvedFormat = true;
+              }
+            };
+        decode(0, when, "");
+      };
+      collect(enc.value(c.getArgOperand(params - 1)), logged(c, st));
+      format = !unresolvedFormat;
+      if (unresolvedFormat)
+        formats.clear();
+    }
+    bool scanf = format && inputFormat;
+    bool print = format && outputFormat;
     // With fewer arguments than the format consumes the behaviour is
     // undefined (C17 7.21.6.1p2, 7.21.6.2p2): the C library would read past
     // those passed, as a function with a body does (#1398).
@@ -6634,15 +6761,39 @@ private:
     if (!c.onlyReadsMemory() && !writesOnlyLock(name)) {
       MemoryEffects effects = c.getMemoryEffects();
       bool other = isModSet(effects.getModRef(IRMemLocation::Other));
+      // Library formatted I/O has no callback into arbitrary retained user
+      // memory. Its explicit stream, standard stream and conversion stores
+      // account for its effects; errno is handled separately below. Treating
+      // it as an opaque external also erased %n targets on output failure.
+      bool libraryFormat =
+          (scanf || print) && callee->getReturnType()->isIntegerTy(32) &&
+          callee->getCallingConv() == CallingConv::C &&
+          c.getCallingConv() == CallingConv::C &&
+          c.getFunctionType() == callee->getFunctionType() &&
+          is_contained<StringRef>(
+              {"printf", "fprintf", "dprintf", "scanf", "fscanf", "sscanf"},
+              plain);
+      if (libraryFormat)
+        other = false;
       // A pointer it only reads through may still hold pointers it follows.
       SmallVector<Term, 8> written, read;
       for (unsigned i = 0; i < end; ++i) {
+        // A character string is read as bytes, never traversed as a graph
+        // of pointers. Arbitrary header bytes can carry provenance tags;
+        // following those tags used to havoc sscanf's source after printing.
+        if (libraryFormat && is_contained(ir::stringOperands(c), i))
+          continue;
         Value *a = c.getArgOperand(i);
         auto *g = dyn_cast<GlobalVariable>(a->stripPointerCasts());
         if (a->getType()->isPointerTy())
           (c.onlyReadsMemory(i) || (g && g->isConstant()) ? read : written)
               .push_back(enc.value(a));
       }
+      if (libraryFormat && (plain == "printf" || plain == "scanf"))
+        if (GlobalVariable *stream = c.getModule()->getNamedGlobal(
+                plain == "printf" ? "stdout" : "stdin"))
+          written.push_back(
+              mem.load(st, mem.global(stream), stream->getValueType()));
       if (other) {
         LibFunc lib;
         localeUnknown |= !tlii.getLibFunc(name, lib);
@@ -6650,7 +6801,7 @@ private:
           written.push_back(enc.value(g));
         written.push_back(mem.outside());
       }
-      if (other && opts.induction && mem.hasHistory()) {
+      if ((other || libraryFormat) && opts.induction && mem.hasHistory()) {
         // A bodyless call may follow links without an explicit LLVM
         // load. The overapproximating graph includes every possible
         // retained target, independent of the current arrival guard.
@@ -6663,14 +6814,38 @@ private:
             return t.boolean(false);
           }
       }
-      mem.havocCall(st, written, read, other);
+      mem.havocCall(st, written, read, other || libraryFormat);
       if (errnoObject && isModSet(effects.getModRef(IRMemLocation::ErrnoMem)))
         mem.havoc(st, enc.value(errnoObject));
     }
-    if (scanf)
+    if (!formats.empty()) {
+      Term after = t.boolean(false);
+      SmallVector<std::pair<Term, Term>, 4> results;
+      memory::State before = st;
+      for (const auto &[when, text] : formats) {
+        memory::State branch = before;
+        Term branchGuard = t.land(guard, when);
+        if (scanf) {
+          after = t.lor(after, scan(c, text, name, tag(), branchGuard, branch));
+          results.emplace_back(when, enc.value(&c));
+        } else {
+          memory::State input = *printInput;
+          results.emplace_back(
+              when, printed(c, text, tag(), branchGuard, branch, input));
+        }
+        st = mem.ite(when, branch, st);
+      }
+      if (!c.getType()->isVoidTy())
+        enc.bind(&c, t.choose(results));
+      return scanf ? after : guard;
+    } else if (scanf) {
       return scan(c, f, name, tag(), guard, st);
-    if (print)
-      printed(c, f, tag(), guard, st, *printInput);
+    } else if (print) {
+      Term result = printed(c, f, tag(), guard, st, *printInput);
+      if (!c.getType()->isVoidTy())
+        enc.bind(&c, result);
+      return guard;
+    }
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag(), true));
     return guard;
@@ -6874,7 +7049,7 @@ private:
   // Other lengths stay nondet, as they may pass INT_MAX, where
   // glibc stores -1. A *
   // width or precision takes an argument of its own, and glibc's %m none.
-  void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
+  Term printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
                memory::State &st, memory::State &input) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
@@ -6884,14 +7059,14 @@ private:
                 callee->getCallingConv() == CallingConv::C && c.getCallingConv() == CallingConv::C &&
                 c.getFunctionType() == callee->getFunctionType() &&
                 callee->getReturnType()->isIntegerTy(32) && tlii.getLibFunc(*callee, lib);
-    Term reached = logged(c, input);
+    Term reached = t.land(guard, logged(c, input));
     SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
     std::optional<uint64_t> upper = 0;
     uint64_t lower = 0;
     constexpr uint64_t limit = uint64_t(INT_MAX) + 1;
     Term boundedCount;
-    Term exactCount = t.bv(0, 32);
+    Term exactCount = t.bv(0, 64);
     bool boundedOutput = false;
     // The numeric locale chooses the decimal point and the separators of
     // the grouping flag; the C locale has a one-byte point and no separator.
@@ -6900,57 +7075,85 @@ private:
     auto length = [&](uint64_t lo, std::optional<uint64_t> hi, Term exact = {}) {
       if (!exact && hi && lo == *hi)
         exact = t.bv(lo, 32);
-      exactCount = exactCount && exact ? t.add(exactCount, exact) : Term();
+      exactCount = exactCount && exact
+                       ? t.add(exactCount, enc.resize(exact, 64, false))
+                       : Term();
       lower = std::min(limit, lower + lo);
       upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
       boundedCount = {};
     };
-    for (size_t i = 0; i < f.size() && arg < c.arg_size(); ++i) {
+    for (size_t i = 0; i < f.size(); ++i) {
       if (f[i] != '%' || i + 1 == f.size() || f[++i] == '%') {
         if (count)
           ++*count;
         length(1, 1);
         continue;
       }
-      bool grouped = false, alternate = false, sign = false;
-      for (; i < f.size() && StringRef("-+ #0'").contains(f[i]); ++i)
-        grouped |= f[i] == '\'', alternate |= f[i] == '#', sign |= f[i] == '+' || f[i] == ' ';
+      auto position = formatPosition(f, i);
+      bool grouped = false, localizedDigits = false, alternate = false,
+           sign = false;
+      for (; i < f.size() && StringRef("-+ #0'I").contains(f[i]); ++i)
+        grouped |= f[i] == '\'', localizedDigits |= f[i] == 'I',
+            alternate |= f[i] == '#', sign |= f[i] == '+' || f[i] == ' ';
       bool star = i < f.size() && f[i] == '*';
       std::optional<uint64_t> fieldWidth;
-      if (star && arg < c.arg_size() && c.getArgOperand(arg)->getType()->isIntegerTy(32)) {
-        if (const APInt *v = t.constant(enc.value(c.getArgOperand(arg)))) {
+      Term field;
+      unsigned widthArg = arg;
+      if (star) {
+        size_t afterStar = i + 1;
+        auto at = formatPosition(f, afterStar);
+        widthArg = at ? c.getFunctionType()->getNumParams() + *at - 1 : arg++;
+        i = afterStar;
+      }
+      if (star && widthArg < c.arg_size() &&
+          c.getArgOperand(widthArg)->getType()->isIntegerTy(32)) {
+        Term value = enc.value(c.getArgOperand(widthArg));
+        field =
+            t.ite(t.slt(value, t.bv(0, 32)), t.sub(t.bv(0, 32), value), value);
+        if (const APInt *v = t.constant(value)) {
           int64_t w = v->getSExtValue();
           fieldWidth = w < 0 ? uint64_t(-w) : uint64_t(w);
         }
       }
-      arg += star;
-      i += star;
       uint64_t width = 0, boundedWidth = 0;
       for (; i < f.size() && isDigit(f[i]); ++i) {
         width = width * 10 + (f[i] - '0');
         boundedWidth = std::min(limit, boundedWidth * 10 + (f[i] - '0'));
       }
+      if (!star && boundedWidth > INT_MAX) {
+        reached = t.boolean(false); // glibc rejects an overflowing decimal
+                                    // field during parsing.
+        break;
+      }
       if (!star)
         fieldWidth = boundedWidth;
+      if (fieldWidth)
+        field = t.bv(*fieldWidth, 32);
       Term precision;
       if (i < f.size() && f[i] == '.') {
         ++i;
         if (i < f.size() && f[i] == '*') {
-          if (arg < c.arg_size())
-            precision = enc.value(c.getArgOperand(arg));
-          ++arg;
           ++i;
+          auto at = formatPosition(f, i);
+          unsigned precisionArg =
+              at ? c.getFunctionType()->getNumParams() + *at - 1 : arg++;
+          if (precisionArg < c.arg_size())
+            precision = enc.value(c.getArgOperand(precisionArg));
         } else {
           uint64_t digits = 0;
           for (; i < f.size() && isDigit(f[i]); ++i)
-            digits = std::min<uint64_t>(INT_MAX, digits * 10 + (f[i] - '0'));
+            digits = std::min<uint64_t>(limit, digits * 10 + (f[i] - '0'));
+          if (digits > INT_MAX) {
+            reached = t.boolean(false);
+            break;
+          }
           precision = t.bv(digits, 32);
         }
       }
       size_t from = i;
       for (; i < f.size() && StringRef("hljztLq").contains(f[i]); ++i)
         ;
-      if (i == f.size() || arg >= c.arg_size())
+      if (i == f.size())
         break;
       StringRef l = f.slice(from, i);
       if (f[i] == 'm') {
@@ -6968,7 +7171,12 @@ private:
         }
         continue;
       }
-      Value *a = c.getArgOperand(arg++);
+      unsigned valueArg =
+          position ? c.getFunctionType()->getNumParams() + *position - 1
+                   : arg++;
+      if (valueArg >= c.arg_size())
+        break;
+      Value *a = c.getArgOperand(valueArg);
       if (f[i] != 'n') {
         // A string is read through its end or its precision, unless a wide
         // conversion before it may have failed first.
@@ -6988,19 +7196,27 @@ private:
           *count += std::max<uint64_t>(width, 1);
         else
           count.reset();
-        if (f[i] == 'c' && l.empty() && !star) {
-          uint64_t n = std::max<uint64_t>(*fieldWidth, 1);
-          length(n, n);
-        } else if (libc && StringRef("diuoxX").contains(f[i]) && a->getType()->isIntegerTy() &&
-                   (ptr == 4 || ptr == 8) &&
-                   fieldWidth &&
-                   (l.empty() || l == "hh" || l == "h" || l == "l" || l == "ll" ||
-                    l == "q" || l == "j" || l == "z" || l == "t")) {
+        if (f[i] == 'c' && l.empty() && field) {
+          Term n = t.ite(t.ult(field, t.bv(1, 32)), t.bv(1, 32), field);
+          length(std::max<uint64_t>(fieldWidth.value_or(0), 1),
+                 std::max<uint64_t>(fieldWidth.value_or(limit), 1), n);
+          boundedOutput = true;
+        } else if (libc && StringRef("diuoxX").contains(f[i]) &&
+                   a->getType()->isIntegerTy() && (ptr == 4 || ptr == 8) &&
+                   field &&
+                   (l.empty() || l == "hh" || l == "h" || l == "l" ||
+                    l == "ll" || l == "q" || l == "j" || l == "z" ||
+                    l == "t")) {
           const APInt *v = precision ? t.constant(precision) : nullptr;
-          if (precision && (!v || v->getBitWidth() != 32)) {
+          if (precision && precision.width() != 32) {
             length(0, std::nullopt);
           } else {
-            uint64_t prec = !v || v->isNegative() ? 1 : v->getZExtValue();
+            uint64_t prec = !precision || (v && v->isNegative()) ? 1
+                            : v ? v->getZExtValue()
+                                : INT_MAX;
+            Term precValue = !precision ? t.bv(1, 32)
+                                        : t.ite(t.slt(precision, t.bv(0, 32)),
+                                                t.bv(1, 32), precision);
             unsigned bits = l == "hh" ? 8 : l == "h" ? 16
                             : l == "ll" || l == "q" || l == "j" ? 64
                             : l.empty() ? 32 : 8 * ptr;
@@ -7014,6 +7230,9 @@ private:
             // most MB_LEN_MAX bytes after each digit but the last, as in
             // conversionLength.
             uint64_t most = std::max(digits, prec);
+            if (localizedDigits && !cNumeric)
+              most *= 16; // One multibyte alternative digit, at most MB_LEN_MAX
+                          // bytes.
             if (grouped && !cNumeric)
               most += 16 * (most - 1);
             Term exact;
@@ -7021,7 +7240,8 @@ private:
             // This retains the argument's relation to the path condition,
             // including an induction hypothesis, without unrolling division.
             Term value = enc.value(a);
-            if ((!grouped || cNumeric) && value.width() >= bits) {
+            if (((!grouped && !localizedDigits) || cNumeric) &&
+                value.width() >= bits) {
               if (value.width() > bits)
                 value = t.extract(value, bits - 1, 0);
               Term zero = t.bv(0, bits);
@@ -7039,29 +7259,55 @@ private:
                   break;
                 power *= radix;
               }
-              if (!prec)
-                exact = t.ite(nonzero, exact, t.bv(0, 32));
+              exact =
+                  t.ite(t.land(t.eq(precValue, t.bv(0, 32)), t.lnot(nonzero)),
+                        t.bv(0, 32), exact);
               if (alternate && f[i] == 'o') {
                 // # supplies a leading zero unless precision already does;
                 // even zero with precision zero still writes one zero.
                 exact = t.ite(nonzero, t.add(exact, t.bv(1, 32)), t.bv(1, 32));
               }
-              exact = t.ite(t.ult(exact, t.bv(prec, 32)), t.bv(prec, 32), exact);
+              exact = t.ite(t.ult(exact, precValue), precValue, exact);
               if (signedDecimal)
                 exact = t.add(exact, t.ite(sign ? t.boolean(true) : negative,
                                           t.bv(1, 32), t.bv(0, 32)));
               else if (alternate && (f[i] == 'x' || f[i] == 'X'))
                 exact = t.add(exact, t.ite(nonzero, t.bv(2, 32), t.bv(0, 32)));
-              exact = t.ite(t.ult(exact, t.bv(*fieldWidth, 32)),
-                            t.bv(*fieldWidth, 32), exact);
+              exact = t.ite(t.ult(exact, field), field, exact);
             }
-            length(std::max(lo, *fieldWidth), std::max(*fieldWidth, most + prefix), exact);
+            length(std::max(lo, fieldWidth.value_or(0)),
+                   std::max(fieldWidth.value_or(limit), most + prefix), exact);
             boundedOutput = true;
           }
+        } else if (libc && f[i] == 's' && l.empty() && wide.empty() &&
+                   a->getType()->isPointerTy() && field) {
+          auto bytes = stringBytes(c.getContext(), enc.value(a), input,
+                                   UINT64_MAX, MaxStringRead);
+          Term size;
+          if (bytes && bytes->terminated) {
+            size = t.bv(bytes->bytes.size(), 32);
+            for (size_t j = bytes->bytes.size(); j-- > 0;)
+              size = t.ite(t.eq(bytes->bytes[j], t.bv(0, 8)), t.bv(j, 32), size);
+            if (precision)
+              size = t.ite(
+                  t.land(t.sge(precision, t.bv(0, 32)), t.ult(precision, size)),
+                  precision, size);
+            size = t.ite(t.ult(size, field), field, size);
+          }
+          auto range =
+              conversionLength(f[i], l, a, precision, alternate, sign, grouped,
+                               ptr, cNumeric, checked, f.substr(i).contains('%'), input);
+          length(fieldWidth.value_or(0),
+                 range ? std::optional(std::max(range->second,
+                                                fieldWidth.value_or(limit)))
+                       : std::nullopt,
+                 size);
+          boundedOutput = true;
         } else if (auto n = libc && fieldWidth
-                                ? conversionLength(f[i], l, a, precision, alternate, sign,
-                                                   grouped, ptr, cNumeric, checked,
-                                                   f.substr(i).contains('%'), input)
+                                ? conversionLength(
+                                      f[i], l, a, precision, alternate, sign,
+                                      grouped, ptr, cNumeric, checked,
+                                      f.substr(i).contains('%'), input)
                                 : std::nullopt) {
           length(std::max(n->first, *fieldWidth), std::max(n->second, *fieldWidth));
           boundedOutput = true;
@@ -7073,7 +7319,8 @@ private:
       for (auto [w, string, precision] : wide)
         reached = t.land(reached, widePrinted(c, w, string, precision, tag, input));
       wide.clear();
-      if (!count && upper && *upper <= INT_MAX && boundedOutput) {
+      if (!count && (exactCount || (upper && *upper <= INT_MAX)) &&
+          boundedOutput) {
         // A stream error can stop before %n, leaving even an initially
         // negative target unchanged. Do not lose that path when bounding it.
         reached = t.land(reached, enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".output_ok"));
@@ -7092,15 +7339,23 @@ private:
       // the incoming bytes on paths where an earlier conversion failed.
       Term value;
       if (count) {
-        value = t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true));
+        value = *count > INT_MAX
+                    ? t.bv(-1, 8 * n)
+                    : t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true));
+      } else if (exactCount) {
+        // glibc's buffer-done operation reports an overflowing count as -1;
+        // %n stores that signed count, including through longer destinations.
+        value = t.ite(t.ugt(exactCount, t.bv(INT_MAX, 64)), t.bv(-1, 8 * n),
+                      enc.resize(exactCount, 8 * n, false));
       } else if (upper && *upper <= INT_MAX) {
         if (!boundedCount) {
-          boundedCount = exactCount ? exactCount : enc.fresh(Type::getInt32Ty(c.getContext()), tag);
+          boundedCount = enc.fresh(Type::getInt32Ty(c.getContext()), tag);
           t.addConstraint(t.land(t.uge(boundedCount, t.bv(lower, 32)),
                                 t.ule(boundedCount, t.bv(*upper, 32))));
         }
         value = n < 4 ? t.extract(boundedCount, 8 * n - 1, 0)
                      : n > 4 ? t.zext(boundedCount, 8 * n - 32) : boundedCount;
+        exactCount = t.zext(boundedCount, 32);
       } else {
         value = enc.fresh(ty, tag);
       }
@@ -7110,6 +7365,610 @@ private:
       st = mem.ite(reached, written, st);
       input = mem.ite(reached, writtenInput, input);
     }
+    if (c.getType()->isVoidTy())
+      return {};
+    Term result = enc.fresh(c.getType(), tag + ".result", true);
+    // Stream failure must have a negative return, including a failure before
+    // a %n store. Successful output shares the count used by every %n.
+    if (exactCount) {
+      Term ok = t.land(reached, t.ule(exactCount, t.bv(INT_MAX, 64)));
+      ok = t.land(
+          ok, enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".complete"));
+      result = t.ite(ok, enc.resize(exactCount, 32, false), t.bv(-1, 32));
+    } else {
+      t.addConstraint(
+          t.lor(t.lnot(guard), t.lor(reached, t.slt(result, t.bv(0, 32)))));
+    }
+    return result;
+  }
+
+  // A finite destination lets integer buffered output be encoded byte by
+  // byte without unwinding the formatter's implementation loops. The field
+  // lengths remain symbolic; the object's extent bounds only actual stores.
+  // Other conversions continue through the C model.
+  std::optional<Term> bufferedIntegers(CallBase &c, StringRef name, Term guard,
+                                       memory::State &st) {
+    if (name != "snprintf" && name != "sprintf")
+      return std::nullopt;
+    unsigned fixed = name == "snprintf" ? 3 : 2;
+    if (c.arg_size() < fixed)
+      return std::nullopt;
+    StringRef f;
+    if (!getConstantStringInfo(c.getArgOperand(fixed - 1), f))
+      return std::nullopt;
+    // Validate before making any effects. Reuse printf's argument grammar.
+    unsigned need = 0;
+    auto fieldFits = [&](size_t &i) {
+      uint64_t value = 0;
+      for (; i < f.size() && isDigit(f[i]); ++i) {
+        if (value > (uint64_t(INT_MAX) - (f[i] - '0')) / 10)
+          return false;
+        value = value * 10 + f[i] - '0';
+      }
+      return true;
+    };
+    for (size_t i = 0; i < f.size(); ++i) {
+      if (f[i] != '%')
+        continue;
+      if (++i == f.size())
+        return std::nullopt;
+      if (f[i] == '%')
+        continue;
+      formatPosition(f, i);
+      while (i < f.size() && StringRef("-+ #0").contains(f[i]))
+        ++i;
+      if (i < f.size() && f[i] == '*') {
+        ++need;
+        ++i;
+        formatPosition(f, i);
+      }
+      if (!fieldFits(i))
+        return std::nullopt;
+      if (i < f.size() && f[i] == '.') {
+        ++i;
+        if (i < f.size() && f[i] == '*') {
+          ++need;
+          ++i;
+          formatPosition(f, i);
+        }
+        if (!fieldFits(i))
+          return std::nullopt;
+      }
+      size_t lengthStart = i;
+      while (i < f.size() && StringRef("hljztq").contains(f[i]))
+        ++i;
+      if (i < f.size() && f[i] == 'c' && i != lengthStart)
+        return std::nullopt;
+      if (i == f.size() || !StringRef("diuoxXnc").contains(f[i]))
+        return std::nullopt;
+      ++need;
+    }
+    if (auto actual = formatArguments(f, false))
+      need = *actual;
+    if (c.arg_size() - fixed < need)
+      return std::nullopt; // The C model retains the missing-argument check.
+    Term dest = enc.value(c.getArgOperand(0));
+    const APInt *size = t.constant(mem.size(mem.object(dest))),
+                *off = t.constant(mem.offset(dest));
+    if (!size || !off || off->ugt(*size) ||
+        (*size - *off).ugt(memory::Memory::MaxBytes))
+      return std::nullopt;
+    uint64_t room = (*size - *off).getZExtValue();
+    // The byte summary replaces the model's format loads as well as its
+    // stores, so retain the format's terminator and initialization checks.
+    stringRead(c, guard, enc.value(c.getArgOperand(fixed - 1)), st);
+    unsigned w = mem.pointerBits(), arg = fixed;
+    Type *i8 = Type::getInt8Ty(c.getContext());
+    Term zero = t.bv(0, 64), one = t.bv(1, 64), len = zero;
+    Term n = fixed == 3 ? enc.resize(enc.value(c.getArgOperand(1)), 64, false)
+                        : t.bv(w == 32 ? UINT32_MAX : UINT64_MAX, 64);
+    Term hasBuffer = t.lnot(t.eq(n, zero));
+    Term cap = t.ite(hasBuffer, t.sub(n, one), zero);
+    Term active = guard;
+    auto maximum = [&](Term a, Term b) { return t.ite(t.ult(a, b), b, a); };
+    auto minimum = [&](Term a, Term b) { return t.ite(t.ult(a, b), a, b); };
+    auto append = [&](Term count, auto character) {
+      Term end = t.add(len, count);
+      Term writesBytes =
+          t.land(active, t.land(t.ult(len, cap), t.lnot(t.eq(count, zero))));
+      storeChecks(c, writesBytes, mem.advance(dest, enc.resize(len, w, false)),
+                  1, st);
+      // The first and last byte cover the contiguous store range. Use the
+      // ordinary store check so its property identity and diagnostic survive
+      // replacing the C formatter's loop with this summary.
+      Term last = t.sub(minimum(cap, end), one);
+      storeChecks(c, writesBytes,
+                  mem.advance(dest, enc.resize(last, w, false)), 1, st);
+      for (uint64_t k = 0; k < room; ++k) {
+        Term index = t.bv(k, 64);
+        Term touched = t.land(
+            active, t.land(t.ult(index, cap),
+                           t.land(t.uge(index, len), t.ult(index, end))));
+        if (t.isFalse(touched))
+          continue;
+        memory::State written = st;
+        mem.store(written, mem.advance(dest, t.bv(k, w)),
+                  character(t.sub(index, len)), i8);
+        st = mem.ite(touched, written, st);
+      }
+      len = end;
+    };
+    auto repeat = [&](Term count, char ch) {
+      append(count, [&](Term) { return t.bv((unsigned char)ch, 8); });
+    };
+    auto argument = [&](std::optional<unsigned> position = std::nullopt) {
+      unsigned index = position ? fixed + *position - 1 : arg++;
+      return enc.value(c.getArgOperand(index));
+    };
+    auto decimal = [&](size_t &i) {
+      uint64_t result = 0;
+      for (; i < f.size() && isDigit(f[i]); ++i) {
+        assert(result <= (uint64_t(INT_MAX) - (f[i] - '0')) / 10 &&
+               "field checked before effects");
+        result = result * 10 + f[i] - '0';
+      }
+      return t.bv(result, 64);
+    };
+    for (size_t i = 0; i < f.size(); ++i) {
+      if (f[i] != '%' || f[++i] == '%') {
+        repeat(one, f[i]);
+        continue;
+      }
+      auto position = formatPosition(f, i);
+      bool plus = false, space = false, alternate = false, zeroFill = false;
+      Term left = t.boolean(false);
+      while (StringRef("-+ #0").contains(f[i])) {
+        if (f[i] == '-')
+          left = t.boolean(true);
+        plus |= f[i] == '+';
+        space |= f[i] == ' ';
+        alternate |= f[i] == '#';
+        zeroFill |= f[i] == '0';
+        ++i;
+      }
+      Term width;
+      if (f[i] == '*') {
+        ++i;
+        auto at = formatPosition(f, i);
+        Term v = enc.resize(argument(at), 64, true), negative = t.slt(v, zero);
+        left = t.lor(left, negative);
+        width = t.ite(negative, t.sub(zero, v), v);
+      } else
+        width = decimal(i);
+      Term precision = one, specified = t.boolean(false);
+      if (f[i] == '.') {
+        ++i;
+        if (f[i] == '*') {
+          ++i;
+          auto at = formatPosition(f, i);
+          Term v = enc.resize(argument(at), 64, true);
+          specified = t.sge(v, zero);
+          precision = t.ite(specified, v, one);
+        } else {
+          precision = decimal(i);
+          specified = t.boolean(true);
+        }
+      }
+      size_t from = i;
+      while (StringRef("hljztq").contains(f[i]))
+        ++i;
+      StringRef l = f.slice(from, i);
+      char cv = f[i];
+      unsigned bits = l == "hh"                           ? 8
+                      : l == "h"                          ? 16
+                      : l == "ll" || l == "q" || l == "j" ? 64
+                      : l.empty()                         ? 32
+                                                          : w;
+      Value *a = c.getArgOperand(position ? fixed + *position - 1 : arg++);
+      if (cv == 'n') {
+        if (!a->getType()->isPointerTy())
+          throw Unsupported("nonpointer buffered count argument");
+        Term p = enc.value(a);
+        storeChecks(c, active, p, bits / 8, st);
+        memory::State written = st;
+        Term count = t.ite(t.ugt(len, t.bv(INT_MAX, 64)), t.bv(-1, bits),
+                           enc.resize(len, bits, false));
+        mem.store(written, p, count, Type::getIntNTy(c.getContext(), bits));
+        st = mem.ite(active, written, st);
+        continue;
+      }
+      if (!a->getType()->isIntegerTy())
+        throw Unsupported("noninteger buffered conversion argument");
+      Term v = enc.resize(enc.value(a), bits, false);
+      bool signedDecimal = cv == 'd' || cv == 'i';
+      Term negative = signedDecimal ? enc.assuming(t.slt(v, t.bv(0, bits)))
+                                    : t.boolean(false);
+      Term magnitude = t.ite(negative, t.sub(t.bv(0, bits), v), v);
+      unsigned radix = cv == 'o' ? 8 : cv == 'x' || cv == 'X' ? 16 : 10;
+      Term nd = one, nonzero = t.lnot(t.eq(magnitude, t.bv(0, bits)));
+      SmallVector<uint64_t, 24> powers{1};
+      uint64_t max = bits == 64 ? UINT64_MAX : (uint64_t(1) << bits) - 1;
+      for (uint64_t power = radix; power <= max;) {
+        powers.push_back(power);
+        nd = t.ite(enc.assuming(t.given(t.uge(magnitude, t.bv(power, bits)),
+                                          guard, true)),
+                   t.bv(powers.size(), 64), nd);
+        if (power > max / radix)
+          break;
+        power *= radix;
+      }
+      nd = t.ite(t.land(t.eq(precision, zero), t.lnot(nonzero)), zero, nd);
+      Term digits = maximum(nd, precision);
+      if (alternate && cv == 'o')
+        digits = maximum(digits, t.ite(nonzero, t.add(nd, one), one));
+      Term sign =
+          signedDecimal
+              ? t.ite(plus || space ? t.boolean(true) : negative, one, zero)
+              : zero;
+      Term prefix = alternate && (cv == 'x' || cv == 'X')
+                        ? t.ite(nonzero, t.bv(2, 64), zero)
+                        : zero;
+      Term text = t.add(t.add(digits, sign), prefix);
+      Term fill = t.sub(maximum(width, text), text);
+      Term padZeros =
+          t.land(t.boolean(zeroFill), t.land(t.lnot(left), t.lnot(specified)));
+      if (cv == 'c') {
+        if (!l.empty())
+          throw Unsupported("wide buffered character conversion");
+        Term fill = t.sub(maximum(width, one), one);
+        repeat(t.ite(left, zero, fill), ' ');
+        append(one, [&](Term) { return enc.resize(enc.value(a), 8, false); });
+        repeat(t.ite(left, fill, zero), ' ');
+        continue;
+      }
+      repeat(t.ite(t.lor(left, padZeros), zero, fill), ' ');
+      append(sign, [&](Term) {
+        return t.ite(negative, t.bv('-', 8), t.bv(plus ? '+' : ' ', 8));
+      });
+      append(prefix, [&](Term at) {
+        return t.ite(t.eq(at, zero), t.bv('0', 8), t.bv(cv, 8));
+      });
+      repeat(t.add(t.sub(digits, nd), t.ite(padZeros, fill, zero)), '0');
+      SmallVector<Term, 24> digitValues;
+      // Split decimal uint64 values at 10^9, as the C model does. Keeping
+      // the digit divisions at 32 bits avoids a chain of wide divisions.
+      Term quotient = magnitude, middle, top;
+      if (bits == 64 && radix == 10) {
+        Term high = t.udiv(magnitude, t.bv(1000000000, 64));
+        top = t.udiv(magnitude, t.bv(1000000000000000000ULL, 64));
+        middle =
+            t.extract(t.sub(high, t.mul(top, t.bv(1000000000, 64))), 31, 0);
+        quotient = t.extract(
+            t.sub(magnitude, t.mul(high, t.bv(1000000000, 64))), 31, 0);
+        top = t.extract(top, 31, 0);
+      }
+      for (size_t k = 0; k < powers.size(); ++k) {
+        if (middle && k == 9)
+          quotient = middle;
+        if (top && k == 18)
+          quotient = top;
+        digitValues.push_back(enc.resize(
+            t.urem(quotient, t.bv(radix, quotient.width())), bits, false));
+        quotient = t.udiv(quotient, t.bv(radix, quotient.width()));
+      }
+      append(nd, [&](Term at) {
+        Term exponent = t.sub(t.sub(nd, one), at), digit = t.bv(0, bits);
+        for (auto [k, value] : enumerate(digitValues))
+          digit = t.ite(t.eq(exponent, t.bv(k, 64)), value, digit);
+        Term d = enc.resize(digit, 8, false);
+        return t.ite(t.ult(d, t.bv(10, 8)), t.add(d, t.bv('0', 8)),
+                     t.add(d, t.bv((cv == 'X' ? 'A' : 'a') - 10, 8)));
+      });
+      repeat(t.ite(left, fill, zero), ' ');
+    }
+    Term end = minimum(cap, len), touched = t.land(active, hasBuffer);
+    Term p = mem.advance(dest, enc.resize(end, w, false));
+    storeChecks(c, touched, p, 1, st);
+    memory::State written = st;
+    mem.store(written, p, t.bv(0, 8), i8);
+    st = mem.ite(touched, written, st);
+    if (errnoObject) {
+      memory::State overflowed = st;
+      mem.store(overflowed, enc.value(errnoObject), t.bv(EOVERFLOW, 32),
+                errnoObject->getValueType());
+      st =
+          mem.ite(t.land(guard, t.ugt(len, t.bv(INT_MAX, 64))), overflowed, st);
+    }
+    enc.bind(&c, t.ite(t.land(t.ule(len, t.bv(INT_MAX, 64)), active),
+                       enc.resize(len, 32, false), t.bv(-1, 32)));
+    // Remember a complete single integer's inverse conversion. A later
+    // sscanf can use the original value without rediscovering the decimal
+    // division identities in the solver. Match every byte, not the address:
+    // writes, aliases, merged paths and loop havoc invalidate this fact.
+    if (is_contained<StringRef>(
+            {"%d", "%i", "%u", "%ld", "%lu", "%lld", "%llu"}, f) &&
+        c.arg_size() == fixed + 1) {
+      Term value = enc.value(c.getArgOperand(fixed));
+      unsigned bits = f.size() == 2 ? 32 : f.size() == 3 ? w : 64;
+      uint64_t most = bits == 32 ? 12 : 21;
+      if (value.width() >= bits && room >= most &&
+          t.isTrue(
+              enc.assuming(t.given(t.uge(n, t.bv(most, 64)), guard, true)))) {
+        IntegerText text{
+            std::string(f), enc.resize(value, bits, false), active, {}};
+        for (uint64_t j = 0; j < room; ++j)
+          text.bytes.push_back(mem.load(st, mem.advance(dest, t.bv(j, w)), i8));
+        integerTexts.push_back(std::move(text));
+      }
+    }
+    return guard;
+  }
+
+  // Integer and narrow character sscanf conversions read the actual bytes.
+  // The finite object supplies the loop bound; neither the value nor its decimal length
+  // is guessed. Cursor, matching failure, EOF and assignment suppression are
+  // shared across conversions, including literals and %n.
+  std::optional<Term> scanString(CallBase &c, StringRef f, StringRef name,
+                                 Term guard, memory::State &st) {
+    if (!name.ends_with("sscanf"))
+      return std::nullopt;
+    // Eligibility is decided before any conversion writes memory or emits
+    // checks. Calls outside this grammar keep the established havoc model.
+    bool complete;
+    auto items = conversions(f, &complete);
+    if (!complete)
+      return std::nullopt;
+    for (const Conversion &cv : items)
+      if (cv.alloc || !StringRef("diuoxXncs[").contains(cv.conv) ||
+          (StringRef("cs[").contains(cv.conv) && !cv.length.empty())) {
+        return std::nullopt;
+      }
+    Term source = enc.value(c.getArgOperand(0));
+    if (c.arg_size() == 3 && c.getArgOperand(2)->getType()->isPointerTy()) {
+      const APInt *size = t.constant(mem.size(mem.object(source))),
+                  *off = t.constant(mem.offset(source));
+      if (size && off && off->ule(*size)) {
+        for (const IntegerText &text : llvm::reverse(integerTexts)) {
+          if (text.format != f || (*size - *off) != text.bytes.size() ||
+              !t.isTrue(enc.assuming(t.given(text.guard, guard, true))))
+            continue;
+          bool same = true;
+          for (auto [j, b] : enumerate(text.bytes))
+            if (!t.isTrue(t.eq(
+                    b, mem.load(st,
+                                mem.advance(source, t.bv(j, mem.pointerBits())),
+                                Type::getInt8Ty(c.getContext()))))) {
+              same = false;
+              break;
+            }
+          if (!same)
+            continue;
+          Term dest = enc.value(c.getArgOperand(2));
+          storeChecks(c, guard, dest, text.value.width() / 8, st);
+          memory::State written = st;
+          mem.store(written, dest, text.value,
+                    Type::getIntNTy(c.getContext(), text.value.width()));
+          st = mem.ite(guard, written, st);
+          enc.bind(&c, t.bv(1, 32));
+          return guard;
+        }
+      }
+    }
+    auto input = stringBytes(c.getContext(), source, st, UINT64_MAX,
+                             MaxStringRead);
+    // The byte at the object boundary is not an implicit end of input.
+    // Without a known terminator retain the opaque scanner, rather than
+    // inventing EOF or expanding a parser over arbitrary runtime strings.
+    if (!input || !input->terminated)
+      return std::nullopt;
+    // Selecting a byte at a symbolic cursor makes this parser quadratic in
+    // symbolic input bytes. Keep the existing symbolic string-read domain;
+    // larger inputs retain scan's conversion-sized havoc. Concrete strings
+    // still fold their cursors and can use the full string-read domain.
+    if (input->bytes.size() > MaxSymbolicStringRead &&
+        any_of(input->bytes, [&](Term b) { return !t.constant(b); }))
+      return std::nullopt;
+    for (Term &b : input->bytes)
+      b = enc.assuming(t.given(b, guard, true));
+    unsigned w = mem.pointerBits(), arg = c.getFunctionType()->getNumParams();
+    Term pos = t.bv(0, w), active = t.boolean(true), assigned = t.bv(0, 32);
+    Term eof = t.boolean(false);
+    auto number = [&](uint64_t n) { return t.bv(n, w); };
+    auto byte = [&](Term at) {
+      Term ch = t.bv(0, 8);
+      for (auto [i, b] : enumerate(input->bytes))
+        ch = t.ite(t.eq(at, number(i)), b, ch);
+      return ch;
+    };
+    auto is = [&](Term ch, char c) {
+      return t.eq(ch, t.bv((unsigned char)c, 8));
+    };
+    auto space = [&](Term ch) {
+      return t.lor(is(ch, ' '),
+                   t.land(t.uge(ch, t.bv(9, 8)), t.ule(ch, t.bv(13, 8))));
+    };
+    auto skipSpace = [&] {
+      for (size_t j = 0; j < input->bytes.size(); ++j)
+        pos =
+            t.ite(t.land(active, space(byte(pos))), t.add(pos, number(1)), pos);
+    };
+    auto stop = [&](Term ok, Term empty) {
+      eof = t.lor(eof, t.land(active, t.land(t.lnot(ok), empty)));
+      active = t.land(active, ok);
+    };
+    for (size_t i = 0; i < f.size(); ++i) {
+      if (isSpace(f[i])) {
+        skipSpace();
+        continue;
+      }
+      if (f[i] != '%' || (i + 1 < f.size() && f[i + 1] == '%')) {
+        char literal = f[i];
+        if (literal == '%')
+          ++i;
+        Term ch = byte(pos);
+        stop(is(ch, literal), is(ch, 0));
+        pos = t.ite(active, t.add(pos, number(1)), pos);
+        continue;
+      }
+      ++i;
+      auto position = formatPosition(f, i);
+      if (position)
+        arg = c.getFunctionType()->getNumParams() + *position - 1;
+      bool suppressed = i < f.size() && f[i] == '*';
+      i += suppressed;
+      uint64_t width = 0;
+      for (; i < f.size() && isDigit(f[i]); ++i)
+        width = width > (UINT64_MAX - 9) / 10 ? UINT64_MAX
+                                              : width * 10 + f[i] - '0';
+      size_t from = i;
+      while (i < f.size() && StringRef("hljztLq").contains(f[i]))
+        ++i;
+      assert(i < f.size() && "conversion checked before effects");
+      StringRef l = f.slice(from, i);
+      char cv = f[i];
+      unsigned bits = l == "hh"                                       ? 8
+                      : l == "h"                                      ? 16
+                      : l == "ll" || l == "L" || l == "q" || l == "j" ? 64
+                      : l.empty()                                     ? 32
+                                                                      : w;
+      StringRef set;
+      bool inverted = false;
+      if (cv == '[') {
+        size_t first = ++i;
+        inverted = i < f.size() && f[i] == '^';
+        i += inverted;
+        if (i < f.size() && f[i] == ']')
+          ++i;
+        while (i < f.size() && f[i] != ']')
+          ++i;
+        assert(i < f.size() && "scanset checked before effects");
+        set = f.slice(first + inverted, i);
+      }
+      if (StringRef("cs[").contains(cv)) {
+        if (!suppressed && arg >= c.arg_size())
+          break;
+        Value *a = suppressed ? nullptr : c.getArgOperand(arg++);
+        Term p = a && a->getType()->isPointerTy() ? enc.value(a) : Term{};
+        if (cv == 's')
+          skipSpace();
+        Term empty = is(byte(pos), 0), count = number(0), reading = active;
+        uint64_t field = cv == 'c' && !width ? 1 : width;
+        for (size_t j = 0; j < input->bytes.size(); ++j) {
+          Term ch = byte(pos), match = t.lnot(is(ch, 0));
+          if (cv == 's')
+            match = t.land(match, t.lnot(space(ch)));
+          if (cv == '[') {
+            Term member = t.boolean(false);
+            for (size_t k = 0; k < set.size(); ++k) {
+              if (set[k] == '-' && k && k + 1 < set.size() &&
+                  (unsigned char)set[k - 1] <= (unsigned char)set[k + 1]) {
+                member = t.lor(
+                    member,
+                    t.land(t.uge(ch, t.bv((unsigned char)set[k - 1], 8)),
+                           t.ule(ch, t.bv((unsigned char)set[k + 1], 8))));
+              } else
+                member = t.lor(member, is(ch, set[k]));
+            }
+            match = t.land(match, inverted ? t.lnot(member) : member);
+          }
+          if (field)
+            match = t.land(
+                match, t.ult(enc.resize(count, 64, false), t.bv(field, 64)));
+          reading = t.land(reading, match);
+          if (t.isFalse(reading))
+            break;
+          if (p) {
+            Term at = mem.advance(p, count), touched = t.land(guard, reading);
+            storeChecks(c, touched, at, 1, st);
+            memory::State written = st;
+            mem.store(written, at, ch, Type::getInt8Ty(c.getContext()));
+            st = mem.ite(touched, written, st);
+          }
+          count = t.ite(reading, t.add(count, number(1)), count);
+          pos = t.ite(reading, t.add(pos, number(1)), pos);
+        }
+        stop(t.lnot(t.eq(count, number(0))), empty);
+        if (p && cv != 'c') {
+          Term at = mem.advance(p, count), touched = t.land(guard, active);
+          storeChecks(c, touched, at, 1, st);
+          memory::State written = st;
+          mem.store(written, at, t.bv(0, 8), Type::getInt8Ty(c.getContext()));
+          st = mem.ite(touched, written, st);
+        }
+        if (!suppressed)
+          assigned = t.ite(active, t.add(assigned, t.bv(1, 32)), assigned);
+        continue;
+      }
+      Term value;
+      if (cv == 'n') {
+        value = enc.resize(pos, bits, false);
+      } else {
+        skipSpace();
+        Term ch = byte(pos), empty = is(ch, 0);
+        Term begin = pos;
+        Term negative = is(ch, '-');
+        Term sign = t.lor(negative, is(ch, '+'));
+        pos = t.ite(t.land(active, sign), t.add(pos, number(1)), pos);
+        auto room = [&] {
+          return width ? t.ult(enc.resize(t.sub(pos, begin), 64, false),
+                               t.bv(width, 64))
+                       : t.boolean(true);
+        };
+        ch = byte(pos);
+        Term leadingZero = t.land(room(), is(ch, '0'));
+        Term next = byte(t.add(pos, number(1)));
+        Term prefix = t.land(leadingZero, t.lor(is(next, 'x'), is(next, 'X')));
+        if (width)
+          prefix = t.land(prefix, t.ult(t.add(t.sub(pos, begin), number(1)),
+                                        number(width)));
+        if (cv != 'i' && cv != 'x' && cv != 'X')
+          prefix = t.boolean(false);
+        Term base =
+            cv == 'i' ? t.ite(prefix, t.bv(16, bits),
+                              t.ite(leadingZero, t.bv(8, bits), t.bv(10, bits)))
+                      : t.bv(cv == 'o'                ? 8
+                             : cv == 'x' || cv == 'X' ? 16
+                                                      : 10,
+                             bits);
+        pos = t.ite(t.land(active, prefix), t.add(pos, number(2)), pos);
+        Term any = t.boolean(false), reading = active,
+             magnitude = t.bv(0, bits);
+        for (size_t j = 0; j < input->bytes.size(); ++j) {
+          ch = byte(pos);
+          Term decimal =
+              t.land(t.uge(ch, t.bv('0', 8)), t.ule(ch, t.bv('9', 8)));
+          Term low = t.land(t.uge(ch, t.bv('a', 8)), t.ule(ch, t.bv('f', 8)));
+          Term high = t.land(t.uge(ch, t.bv('A', 8)), t.ule(ch, t.bv('F', 8)));
+          Term digit = enc.resize(
+              t.ite(decimal, t.sub(ch, t.bv('0', 8)),
+                    t.ite(low, t.add(t.sub(ch, t.bv('a', 8)), t.bv(10, 8)),
+                          t.add(t.sub(ch, t.bv('A', 8)), t.bv(10, 8)))),
+              bits, false);
+          reading = t.land(
+              reading, t.land(room(), t.land(t.lor(decimal, t.lor(low, high)),
+                                             t.ult(digit, base))));
+          // A defined scanf integer conversion has a representable result
+          // (C17 7.21.6.2p10), so accumulation in that representation is exact.
+          Term accumulated = t.add(t.mul(magnitude, base), digit);
+          magnitude = t.ite(reading, accumulated, magnitude);
+          pos = t.ite(reading, t.add(pos, number(1)), pos);
+          any = t.lor(any, reading);
+          if (t.isFalse(reading))
+            break;
+        }
+        stop(any, empty);
+        value = enc.resize(
+            t.ite(negative, t.sub(t.bv(0, bits), magnitude), magnitude), bits,
+            false);
+      }
+      if (suppressed)
+        continue;
+      if (arg >= c.arg_size())
+        break; // The shared argument-count check reports the missing argument.
+      Value *a = c.getArgOperand(arg++);
+      if (a->getType()->isPointerTy()) {
+        Term p = enc.value(a);
+        storeChecks(c, t.land(guard, active), p, bits / 8, st);
+        memory::State written = st;
+        mem.store(written, p, value, Type::getIntNTy(c.getContext(), bits));
+        st = mem.ite(t.land(guard, active), written, st);
+      }
+      if (cv != 'n')
+        assigned = t.ite(active, t.add(assigned, t.bv(1, 32)), assigned);
+    }
+    enc.bind(&c, t.ite(t.land(eof, t.eq(assigned, t.bv(0, 32))), t.bv(-1, 32),
+                       assigned));
+    return guard;
   }
 
   // The variadic arguments of scanf, fscanf and sscanf for a constant format
@@ -7123,6 +7982,8 @@ private:
   // written only when the conversions before it were, if any.
   Term scan(CallBase &c, StringRef f, StringRef name, const std::string &tag,
                   Term guard, memory::State &st) {
+    if (auto parsed = scanString(c, f, name, guard, st))
+      return *parsed;
     unsigned arg = c.getFunctionType()->getNumParams();
     Term r = enc.fresh(c.getType(), tag);
     enc.bind(&c, r);
@@ -7131,7 +7992,9 @@ private:
     bool unlimited = opts.unlimitedScanfCheck && !name.ends_with("sscanf") &&
                      !name.ends_with("swscanf");
     for (const Conversion &cv : conversions(f)) {
-      if (arg == c.arg_size())
+      if (cv.position)
+        arg = c.getFunctionType()->getNumParams() + *cv.position - 1;
+      if (arg >= c.arg_size())
         break;
       if (cv.suppressed)
         continue;
@@ -9069,8 +9932,14 @@ private:
   // except the models' stdin, stdout and stderr objects, whose contents no
   // program reads and which a call that gets the stream writes anyway.
   GlobalVariable *errnoObject = nullptr;
-  // Whether a call to code Vereda does not see, which may change the
-  // locale, has been walked on any path; wide conversions then may succeed.
+  // A byte-validated inverse of a completed buffered integer conversion.
+  struct IntegerText {
+    std::string format;
+    Term value, guard;
+    SmallVector<Term, 24> bytes;
+  };
+  SmallVector<IntegerText, 4> integerTexts;
+  // Whether unseen code may have changed the locale on any walked path.
   bool localeUnknown = false;
   SmallVector<GlobalVariable *, 4> externs;
 };

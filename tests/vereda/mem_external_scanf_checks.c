@@ -1,6 +1,6 @@
 // The writes of sscanf's conversions get a store's checks, which a correct
-// call passes: each fits its object, and a %s of no width claims only its
-// null (#718).
+// call passes: each fits its object, including the characters and
+// terminator of an unbounded %s (#718).
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdio.h>
 #include <stdlib.h>

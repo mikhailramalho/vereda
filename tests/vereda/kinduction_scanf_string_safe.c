@@ -1,5 +1,3 @@
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
 // RUN: -m32 --k-induction --max-k-step 3
 // RUN: -m64 --k-induction --max-k-step 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
