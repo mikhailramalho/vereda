@@ -278,8 +278,8 @@ def loop_invariants(path, source):
 
 
 def splice_loop_marker(text, tree, loc, value):
-    """Insert at clang's condition start. The comma needs no closing
-    delimiter, so the condition can end anywhere, including in a macro."""
+    """Insert at a while/for condition, or before a do body. Each prefix
+    leaves the original statement and its closing delimiters intact."""
     lines = [0] + [m.end() for m in re.finditer(b"\n", text)]
     line, col = loc.get("line"), loc.get("column")
     if type(line) is not int or type(col) is not int or not 1 <= line <= len(lines):
@@ -288,6 +288,7 @@ def splice_loop_marker(text, tree, loc, value):
     if col <= 0 or offset >= (lines[line] if line < len(lines) else len(text)):
         raise ValueError("invalid column")
 
+    matches = []
     pending = [(tree, None)]
     while pending:
         node, function = pending.pop()
@@ -295,6 +296,17 @@ def splice_loop_marker(text, tree, loc, value):
         if kind == "FunctionDecl":
             function = node.get("name")
         pending.extend((child, function) for child in children)
+        if kind == "DoStmt" and loc.get("function", function) == function:
+            begin = node.get("range", {}).get("begin", {})
+            # Only a literal main-file keyword has an unambiguous insertion
+            # point. In particular, never insert inside a macro spelling.
+            start = begin.get("offset")
+            if (start == offset and "includedFrom" not in begin and
+                    begin.get("tokLen") == 2 and text[start:start + 2] == b"do"):
+                # The always-true if visits the marker before the body,
+                # outside its declaration scope, including on first entry.
+                matches.append((start + 2, f" if ((__vereda_marker(({value})), 1)) "))
+            continue
         index = {"WhileStmt": 0, "ForStmt": 2}.get(kind)
         if index is None or index >= len(children) or loc.get("function", function) != function:
             continue
@@ -305,7 +317,10 @@ def splice_loop_marker(text, tree, loc, value):
             continue
         start = first["offset"]
         if offset in (begin["offset"], start):
-            return text[:start] + f"__vereda_marker(({value})), ".encode() + text[start:]
+            matches.append((start, f"__vereda_marker(({value})), "))
+    if len(matches) == 1:
+        start, prefix = matches[0]
+        return text[:start] + prefix.encode() + text[start:]
     raise ValueError("location is not a supported loop or condition")
 
 
@@ -529,12 +544,12 @@ def write_witness_declarations(cmd, path, source):
                         pending.extend(child.get("inner", []))
                     if not has_loop:
                         continue
-                    for obj in sorted(objects.keys() - hidden):
+                    visible = {obj: dict(local=objects[obj][0], type=objects[obj][1])
+                               for obj in sorted(objects.keys() - hidden)}
+                    if visible:
                         records.append(dict(unit=os.path.abspath(source), function=name,
-                                            function_local=functions[name],
-                                            object=obj, object_local=objects[obj][0],
-                                            type=objects[obj][1]))
-            json.dump(records, output)
+                                            function_local=functions[name], objects=visible))
+            json.dump(records, output, separators=(",", ":"))
         return clang.returncode == 0
     except (OSError, ValueError, KeyError, RecursionError, MemoryError):
         return False
@@ -582,7 +597,7 @@ def compile_and_link(args, flags, inputs, tmp, run):
     if declarations:
         args.declarations = os.path.join(tmp, "linked.decls")
         with open(args.declarations, "w", encoding="ascii") as stream:
-            json.dump(declarations, stream)
+            json.dump(declarations, stream, separators=(",", ":"))
     if len(irs) == 1:
         return irs[0]
     print(tag, "Linking", len(irs), "modules")

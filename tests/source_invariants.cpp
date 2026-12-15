@@ -82,10 +82,134 @@ end:
   reject(invalid);
 }
 
+// Pointer export must preserve the complete address set, including offsets.
+// This exercises rejections independently of which candidates are proposed.
+static std::string checkPointers() {
+  std::string calls;
+  for (unsigned width : {32u, 64u}) {
+    LLVMContext context;
+    std::string text = R"(
+target datalayout = "e-p:WIDTH:WIDTH"
+@array = internal global [2 x i32] zeroinitializer, !dbg !0
+@other = internal global i32 0, !dbg !1
+define void @f(i1 %more) !dbg !5 {
+entry:
+  br label %head
+head:
+  %p = phi ptr [ @array, %entry ], [ %p, %body ]
+  #dbg_value(ptr %p, !13, !DIExpression(), !8)
+  br i1 %more, label %body, label %exit, !dbg !8
+body:
+  br label %head
+exit:
+  ret void
+}
+!llvm.dbg.cu = !{!2}
+!llvm.module.flags = !{!9}
+!0 = !DIGlobalVariableExpression(var: !10, expr: !DIExpression())
+!1 = !DIGlobalVariableExpression(var: !11, expr: !DIExpression())
+!2 = distinct !DICompileUnit(language: DW_LANG_C11, file: !3, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug, globals: !12)
+!3 = !DIFile(filename: "test.c", directory: "/")
+!4 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!5 = distinct !DISubprogram(name: "f", scope: !3, file: !3, line: 3, type: !6, scopeLine: 3, spFlags: DISPFlagDefinition, unit: !2)
+!6 = !DISubroutineType(types: !7)
+!7 = !{null}
+!8 = !DILocation(line: 5, column: 3, scope: !5)
+!9 = !{i32 2, !"Debug Info Version", i32 3}
+!10 = distinct !DIGlobalVariable(name: "array", scope: !2, file: !3, line: 1, type: !15, isLocal: true, isDefinition: true)
+!11 = distinct !DIGlobalVariable(name: "other", scope: !2, file: !3, line: 2, type: !4, isLocal: true, isDefinition: true)
+!12 = !{!0, !1}
+!13 = !DILocalVariable(name: "cursor", scope: !5, file: !3, line: 4, type: !14)
+!14 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !4, size: WIDTH)
+!15 = !DICompositeType(tag: DW_TAG_array_type, baseType: !4, size: 64, elements: !16)
+!16 = !{!17}
+!17 = !DISubrange(count: 2)
+)";
+    size_t pos;
+    while ((pos = text.find("WIDTH")) != std::string::npos)
+      text.replace(pos, 5, std::to_string(width));
+    SMDiagnostic diagnostic;
+    auto module = parseAssemblyString(text, diagnostic, context);
+    assert(module);
+    auto *head = module->getFunction("f")->getEntryBlock().getSingleSuccessor();
+    auto *array = module->getGlobalVariable("array", true);
+    auto *other = module->getGlobalVariable("other", true);
+    auto address = [&](int offset) -> Constant * {
+      return ConstantExpr::getGetElementPtr(Type::getInt8Ty(context), array,
+          ConstantInt::get(IntegerType::get(context, width), offset, true));
+    };
+    Candidate c{head, {}, {}};
+    c.pointer = &head->front();
+    c.addresses = std::make_shared<std::vector<const Value *>>(
+        std::initializer_list<const Value *>{array, address(4), address(8), other,
+                                             ConstantPointerNull::get(PointerType::getUnqual(context))});
+    auto source = sourceInvariant(c);
+    assert(source);
+    // Pointer predicates use C function names after linking, just as integers do.
+    auto *function = module->getFunction("f");
+    function->setName("f.1");
+    assert(sourceInvariant(c)->first.function == "f");
+    function->setName("f");
+    if (width == 64) {
+      module->setDataLayout("e-p:64:64:64:32");
+      auto indexed = sourceInvariant(c);
+      assert(indexed && indexed->second == source->second);
+      module->setDataLayout("e-p:64:64");
+    }
+    auto rejectDebug = [&](StringRef from, StringRef to) {
+      std::string altered = text;
+      auto at = altered.find(from.str());
+      assert(at != std::string::npos);
+      altered.replace(at, from.size(), to.str());
+      LLVMContext otherContext;
+      auto badModule = parseAssemblyString(altered, diagnostic, otherContext);
+      assert(badModule);
+      auto *badHead = badModule->getFunction("f")->getEntryBlock().getSingleSuccessor();
+      Candidate bad{badHead, {}, {}};
+      bad.pointer = &badHead->front();
+      bad.addresses = std::make_shared<std::vector<const Value *>>(1,
+          ConstantPointerNull::get(PointerType::getUnqual(otherContext)));
+      assert(!sourceInvariant(bad));
+    };
+    rejectDebug("type: !14)", "type: !4)");
+    rejectDebug("baseType: !4, size: " + std::to_string(width) + ")",
+                "baseType: !6, size: " + std::to_string(width) + ")");
+    rejectDebug("line: 4, type: !14)", "line: 6, type: !14)");
+    rejectDebug("#dbg_value(ptr %p, !13, !DIExpression(), !8)", "");
+    auto reject = [&](const Value *bad) {
+      auto invalid = c;
+      invalid.addresses = std::make_shared<std::vector<const Value *>>(
+          std::initializer_list<const Value *>{array, bad});
+      assert(!sourceInvariant(invalid));
+    };
+    reject(address(-1));
+    reject(address(9));
+    reject(module->getFunction("f"));
+    auto invalid = c;
+    invalid.objectsOnly = true;
+    assert(!sourceInvariant(invalid));
+    invalid = c;
+    invalid.addresses = std::make_shared<std::vector<const Value *>>();
+    assert(!sourceInvariant(invalid));
+    // No incomplete disjunction: one missing name rejects the entire set.
+    other->setMetadata(LLVMContext::MD_dbg, nullptr);
+    assert(!sourceInvariant(c));
+    std::string name = "pointer_tests_" + std::to_string(width);
+    std::cout << "static void " << name << "(void) {\n"
+              << "int array[2], other, outside[3]; int *cursor;\n"
+              << "int *accepted[] = {array, array+1, array+2, &other, 0};\n"
+              << "for (unsigned n=0; n<5; ++n) { cursor=accepted[n]; assert("
+              << source->second << "); }\n"
+              << "cursor=outside+1; assert(!(" << source->second << "));\n}\n";
+    calls += name + "();\n";
+  }
+  return calls;
+}
+
 int main() {
   checkCarried();
   std::cout << "#include <assert.h>\n";
-  std::string calls;
+  std::string calls = checkPointers();
   for (unsigned width : {8u, 16u, 32u, 64u}) {
     for (bool uns : {false, true}) {
       LLVMContext context;
@@ -230,16 +354,17 @@ exit:
         global->setName("i.1");
         Candidate renamed{&*std::next(function->begin()), {{global, APInt(width, 1)}}, c.allowed};
         const std::string evidence = R"([{"unit":"/test.c","function":"f",
-          "function_local":true,"object":"i","object_local":true,"type":"integer"}])";
+          "function_local":true,"objects":{"i":{"local":true,"type":"integer"}}}])";
+        const WitnessDeclarations declarations(evidence);
         assert(!sourceInvariant(renamed));
-        assert(sourceInvariant(renamed, evidence));
-        assert(sourceInvariant(renamed, evidence)->first.function == "f");
-        for (const std::string &field : {"/test.c", "function_local", "object_local", "integer"}) {
+        assert(sourceInvariant(renamed, declarations));
+        assert(sourceInvariant(renamed, declarations)->first.function == "f");
+        for (const std::string &field : {"/test.c", "function_local", "\"local\"", "integer"}) {
           auto wrong = evidence;
-          wrong.replace(wrong.find(field), field.size(), "wrong");
-          assert(!sourceInvariant(renamed, wrong));
+          wrong.replace(wrong.find(field), field.size(), field == "\"local\"" ? "\"wrong\"" : "wrong");
+          assert(!sourceInvariant(renamed, WitnessDeclarations(wrong)));
         }
-        assert(!sourceInvariant(renamed, "not JSON"));
+        assert(!sourceInvariant(renamed, WitnessDeclarations("not JSON")));
         // Even identical CU paths cannot make another TU's internal object
         // the binding in this function. External linkage deliberately can.
         auto foreignText = late;
@@ -259,13 +384,13 @@ exit:
         auto *foreignGlobal = foreignModule->getGlobalVariable("i", true);
         Candidate foreignCell{&*std::next(foreignFunction->begin()),
                               {{foreignGlobal, APInt(width, 1)}}, c.allowed};
-        assert(!sourceInvariant(foreignCell, evidence));
+        assert(!sourceInvariant(foreignCell, declarations));
         foreignGlobal->setLinkage(GlobalValue::ExternalLinkage);
         auto externalEvidence = evidence;
-        auto linkage = externalEvidence.find("object_local\":true");
-        externalEvidence.replace(linkage, std::string("object_local\":true").size(),
-                                 "object_local\":false");
-        assert(sourceInvariant(foreignCell, externalEvidence));
+        auto linkage = externalEvidence.find("\"local\":true");
+        externalEvidence.replace(linkage, std::string("\"local\":true").size(),
+                                 "\"local\":false");
+        assert(sourceInvariant(foreignCell, WitnessDeclarations(externalEvidence)));
       }
       // A snapshot may be read as the cell only if every path to the
       // header preserves it, including the first entry and the backedge.

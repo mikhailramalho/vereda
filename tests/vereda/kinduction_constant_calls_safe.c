@@ -2,9 +2,8 @@
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 128
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by base case \(complete unwinding\)
-// EXPECT-NOT: Solving inductive step
-// Fixed-trip reductions finish in the base case; duplicating their loop
-// headers needlessly opens inconclusive steps at each intermediate bound.
+// Fixed-trip reductions can finish in the base case when their step is
+// inconclusive. A finite cut must still get its first induction attempt.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 static unsigned sum(unsigned *a) {

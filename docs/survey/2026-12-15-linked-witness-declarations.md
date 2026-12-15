@@ -18,7 +18,7 @@ case.
 
 Collect the AST of each C unit with its actual compilation arguments before
 linking. JSON records retain the original compilation-unit path, source
-function and object names, their linkage, and the declared canonical integer
+function and object names, their linkage, and the declared canonical
 type. Earlier static declarations continue to establish internal linkage for
 later extern declarations and function definitions with no storage class.
 Keep the existing exclusions for macro names, renamed declarations, local
@@ -29,7 +29,8 @@ than the LLVM symbol that the linker can rename. An internal object must belong
 to that exact debug compilation-unit node. Equal paths alone do not establish
 internal object identity: the same source can be compiled twice. An external
 object instead requires its linked symbol to equal the declared source name.
-Require the recorded linkage and canonical integer type to match as well.
+Require the recorded linkage to match, and the canonical type spelling for
+integer predicates.
 The ordinary debug type, width, signedness, qualification and lexical checks
 still apply. Proven declaration identity replaces the module-wide duplicate
 name rejection; distinct internal objects from other units cannot hide the
@@ -70,26 +71,29 @@ source basenames. Renderer tests reject wrong CU paths, linkage, types and
 malformed evidence, distinguish internal objects even with equal CU paths,
 and accept the corresponding external binding across distinct units.
 
-## Validation
+## Review corrections and validation
 
-The supplied configure and final build succeeded. All five linked regression
-entries and the renderer test passed. Twenty explicitly recorded tasks at both
-data models gave forty comparisons with main: both binaries returned twenty-six
-SUCCESSFUL and fourteen FAILED, with no UNKNOWN, wrong answer or lost answer.
-The sample covers global, snapshot, shadowing, for-scope, carried, residue and
-retired witnesses plus the linked twins; its filenames are in REPORT.md.
+Preserve pointer and object name uses together with proven declaration identity.
+Clang already checks compatible declarations for a binding, so pointer and object
+uses do not require a basic integer debug type. A regression declares an array
+and a scalar before `run`, defines them afterwards, and checks that both pointer
+set invariants are exported and hold on native executions. Its pointer-valued
+`slot` is also defined after `run`, exercising pointer declaration evidence.
+The pointer renderer now uses the original debug function name, as the integer
+renderer already does; a unit check covers an LLVM-renamed static function.
 
-Both prescribed ctest halves reached the fixed outer limit without reported
-failures. Continuations and isolated retries reconciled the complete 6,505-entry
-manifest: 6,280 passed, 223 skipped and 2 unfinished. The two existing
-summary_count_accumulator entries also produced no verdict under the required
-limit when retried individually. These results remain unverified, rather than
-being counted as passing. No timing claims or benchmark sweeps are made.
+Parse declaration evidence once per export pass rather than once per global
+lookup. Group visible objects under each function, avoiding repeated compilation
+unit paths, function names and linkage in every object record. Keep canonical
+integer types for the integer comparison and retain all visible bindings.
 
-The bundled Clang lacks the 32-bit ASan runtime, so sanitizer checks use the
-installed system Clang. Native 32-bit execution is blocked by the sandbox's
-syscall policy (SIGSYS); the same ASan+UBSan binaries execute with qemu-i386.
-Native 64-bit execution remains available. The CI check attempts native
-execution first and uses the established emulator fallback only for SIGSYS.
+The linked integration check skips only the 32-bit native sanitizer runs when
+the compiler reports a missing sanitizer runtime. Verifier checks still run at
+both widths. Apply the same runtime rule to the pointer integration check.
+Native execution uses the host directly.
 
-Follow-up issues: source spellings available only through global alias declarations need their own declaration-to-cell evidence; native 32-bit sanitizer execution needs validation outside this sandbox; the two existing accumulator ctest verdicts need confirmation beyond the imposed cutoff.
+On an ldv-linux-3.4 input, grouping reduces declaration evidence from 27,714 to
+5,868 bytes while retaining all 84 visible bindings across four functions.
+Validation details and any unavailable checks are recorded in REPORT.md.
+
+Follow-up issues: #1907.

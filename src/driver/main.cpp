@@ -2017,7 +2017,7 @@ static int run(int argc, char **argv) {
   std::vector<vereda::walker::InductionCalls::Path> firstPaths(stepHeaders.size());
   for (size_t i = 0; i < stepHeaders.size(); ++i)
     if (stepHeaders[i])
-      firstPaths[i] = calls.firstRepeated(*stepHeaders[i]);
+      firstPaths[i] = calls.firstPath(*stepHeaders[i]);
   bool repeatedEntries = any_of(firstPaths, [](const auto &path) { return !path.empty(); });
   std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   // LoopInfo's order is not program order. A completed loop can lose its
@@ -2132,17 +2132,6 @@ static int run(int argc, char **argv) {
         return r;
     }
     walked = k;
-    // Preserve complete base unwinding for fixed-trip calls. When SCEV
-    // gives the open cut a finite bound we can reach, let the base advance
-    // to it before trying the shared steps. A later cut may still need
-    // induction. UINT_MAX also represents a saturated trip count.
-    if (repeatedEntries && !workers.step() && !dumpSMTOnly &&
-        unwindsAt > k && unwindsAt != UINT_MAX) {
-      uint64_t next = uint64_t(k) +
-          ((uint64_t(unwindsAt) - k + kStep - 1) / kStep) * kStep;
-      if (unlimitedKSteps || next <= maxKStep)
-        continue;
-    }
     if (workers.base()) {
       std::vector<char> data(width);
       std::memcpy(data.data(), &k, sizeof(k));
@@ -2578,6 +2567,8 @@ static int run(int argc, char **argv) {
         if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
           if (auto buffer = MemoryBuffer::getFile(path))
             declarations = std::move(*buffer);
+        vereda::analysis::WitnessDeclarations declarationEvidence(
+            declarations ? declarations->getBuffer() : StringRef());
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
@@ -2589,7 +2580,7 @@ static int run(int argc, char **argv) {
         };
         auto emit = [&](const auto &candidate) {
           if (auto source = vereda::analysis::sourceInvariant(
-                  candidate, declarations ? declarations->getBuffer() : StringRef(), &witnessBits))
+                  candidate, declarationEvidence, &witnessBits))
             invariants.push_back({source->first, source->second});
         };
         // Retirement clears step evidence. The all-visits proof is indexed

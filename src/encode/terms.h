@@ -339,6 +339,16 @@ public:
   using Known = llvm::function_ref<std::optional<Bounds>(const Ref &)>;
   // A path's Boolean value: 0 or 1 when known, -1 otherwise.
   using KnownBool = llvm::function_ref<int(const Ref &)>;
+  // Orders known on one path. Edges mean <=, with a strict bit for <.
+  // Signed and unsigned orders stay separate; equality contributes to both.
+  struct OrderRelations {
+    using Edges = llvm::DenseMap<const void *,
+                                llvm::SmallVector<std::pair<const void *, bool>, 2>>;
+    Edges unsignedEdges, signedEdges;
+  };
+  // Read a Boolean fact by its term id, as persistent fact maps key it.
+  void addOrderFact(OrderRelations &relations, const void *id, bool holds) const;
+  int orderTruth(const OrderRelations &relations, const Ref &condition) const;
   // The values a term of at most 64 bits may take: lo + stride * i for
   // i = 0, 1, ... up to hi, with no wrap past its width (a strided
   // interval, as in value-set analysis). Known for constants, symbols given
@@ -348,6 +358,10 @@ public:
   struct Range {
     uint64_t lo, hi, stride;
   };
+  // Enable read abstraction while proving an array summary. Changing
+  // modes invalidates range caches, whose answers depend on this choice.
+  bool readRanges() const { return arrayReadRanges; }
+  void setReadRanges(bool enabled);
   std::optional<Range> range(const Ref &e, Known known = {}) {
     if (known)
       clearScratch();
@@ -680,6 +694,11 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Per array and constant index, what select gave: a read walks up to 256
   // stores, and a load of an element reads it once per byte.
   llvm::DenseMap<std::pair<const void *, const void *>, Ref> selects;
+  bool arrayReadRanges = false;
+  // Possible values of a read through stores, array choices and a filled
+  // base. Missing array contents leave the range unknown.
+  std::optional<llvm::SmallVector<Ref, 8>> selectValues(const Node &n, Known known);
+
   // rangeOf: range, with each term also narrowed to the bounds known gives it.
   // Such a range holds only on known's path, so it is not kept, and nothing
   // folds by it but decide. A supplied fact is reused, including nullopt;
