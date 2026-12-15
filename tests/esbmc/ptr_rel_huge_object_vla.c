@@ -23,6 +23,6 @@ int main(void)
 // Imported from ESBMC regression/esbmc/ptr_rel_huge_object_vla
 // RUN: --vla-size-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: KNOWNBUG
+// MODE: FUTURE
 // Vereda: verdict FAILED
 // With the size check off, an object above PTRDIFF_MAX gets size 0 (#1825), so one-past-the-end is out of its bounds.

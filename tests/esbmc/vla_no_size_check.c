@@ -17,3 +17,6 @@ int main(void)
 // Imported from ESBMC regression/esbmc/vla_no_size_check
 // RUN: --vla-size-check=false -m32
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict FAILED
+// At -m32 the array is 4 GB, above PTRDIFF_MAX: no such stack object exists natively, so with the size check off it gets size 0 (#1825) and the store is out of bounds. The sv-benchmarks label (init-3-u, TRUE) is wrong.
