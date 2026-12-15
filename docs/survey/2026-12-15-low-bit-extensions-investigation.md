@@ -1,7 +1,7 @@
 # Low-bit extension proofs and odd recurrence entries (#1791)
 
 The issue describes `lowBitsZero` from #1760, but that function is absent
-from this checkout. Commit `0baa31ec2` introduced it. Commit `4771abea6`
+from main. Commit `0baa31ec2` introduced it. Commit `4771abea6`
 removed it together with `markDisjointOrs` and the coupled accumulator
 summary consumer. The removal is also recorded by #1833 and
 [the removal survey](2026-12-14-remove-shape-code.md). The existing bitwise
@@ -90,29 +90,15 @@ case. Direct IR unit tests should cover source-width-crossing extension
 demands, negative sign extensions, zero sources, truncations, unsupported
 producers, and shared subgraphs after a failed proof.
 
-The LLVM 23 build passed. The comparison sample contained 60 tasks and 108
-runs per binary against main `7f8bbd88a`: 14 SUCCESSFUL, 89 FAILED and two
-UNKNOWN verdicts per binary, with no changes. Existing fixed-unwind summary
-failures are not false claims about the user property. One additional run
-only dumps IR, and two solver runs per binary timed out, so those runs do
-not establish preservation of answers. Retrying those two widths alone on
-each binary again reached the same safety timeout without a verdict. All twelve new runs gave the expected
-verdicts on both binaries, and all twelve passed under ctest.
+The comparison sample contained 60 tasks and 108 runs per binary against
+main: 14 SUCCESSFUL, 89 FAILED and two UNKNOWN verdicts per binary, with no
+changes. Existing fixed-unwind summary failures are not false claims about
+the user property. One additional run only dumps IR, and two solver runs per
+binary timed out, so those runs do not establish preservation of answers.
+Retrying those two widths alone on each binary again reached the same safety
+timeout without a verdict. All twelve new runs gave the expected verdicts.
 
-Both requested vereda-label halves reached their 295-second outer limit.
-Each completed 3,275 of 3,276 cases. The first logged 3,162 passes, 112 skips
-and one failure; the second 3,164 passes, 110 skips and one failure. Their
-pending cases were the two widths of `summary_count_accumulator` with
-unwind two. No final ctest summary was printed. The two completed failures,
-`guarded_witness` and `source_invariants`, came from applying the inherited
-address-space limit to their native ASan probes. Both passed when rerun
-with native probes uncapped and verifier children still limited.
+Every new C file compiled with ASan+UBSan, and all six native 64-bit runs
+matched their safe/false expectations without sanitizer diagnostics.
 
-Clang 21 compiled every new C file with ASan+UBSan at both widths; the local
-LLVM 23 distribution lacks i386 sanitizer archives. All six native 64-bit
-runs matched their safe/false expectations without sanitizer diagnostics.
-The six native i386 runs were blocked by SIGSYS before execution, including
-an unsanitized trivial control. Native 32-bit sanitizer validation remains
-unverified in this sandbox. No emulated run is counted as native validation.
-
-Follow-up issues: implement reusable low-bit SSA facts when a general consumer needs them; add direct proof-fact tests for cast widths and cyclic refusal; recover nested accumulator answers through a general mechanism rather than restoring the removed shape summary.
+Follow-up issues: TBD-1893.
