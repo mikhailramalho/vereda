@@ -5,11 +5,14 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 
 using namespace llvm;
 
 namespace vereda::analysis {
 namespace {
+enum class NameUse { Integer, Pointer, Object };
+
 struct Variable {
   std::string name;
   bool isUnsigned;
@@ -84,7 +87,8 @@ const GlobalVariable *stableCell(const LoadInst &load, const BasicBlock *header)
 }
 
 std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
-                                    const DILocation *point, unsigned width) {
+                                    const DILocation *point, unsigned width,
+                                    NameUse use = NameUse::Integer) {
   if (!var || !identifier(var->getName()))
     return std::nullopt;
   if (isa<DILocalScope>(var->getScope()) && !contains(var->getScope(), point->getScope()))
@@ -132,7 +136,20 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
     if (derived->getTag() == dwarf::DW_TAG_volatile_type ||
         derived->getTag() == dwarf::DW_TAG_atomic_type)
       return std::nullopt;
+    if (derived->getTag() == dwarf::DW_TAG_pointer_type)
+      break;
     qualified = derived->getBaseType();
+  }
+  if (use == NameUse::Object)
+    return qualified ? std::optional<Variable>(Variable{var->getName().str(), false, var})
+                     : std::nullopt;
+  if (use == NameUse::Pointer) {
+    auto *pointer = dyn_cast_or_null<DIDerivedType>(qualified);
+    if (!pointer || pointer->getTag() != dwarf::DW_TAG_pointer_type ||
+        pointer->getSizeInBits() != width ||
+        isa_and_nonnull<DISubroutineType>(ir::stripTypedefs(pointer->getBaseType())))
+      return std::nullopt;
+    return Variable{var->getName().str(), false, var};
   }
   auto *type = dyn_cast_or_null<DIBasicType>(ir::stripTypedefs(var->getType()));
   if (!type || type->getSizeInBits() != width)
@@ -147,7 +164,7 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
 std::optional<Variable> variable(const Value *value, const Candidate &c,
                                  const DILocation *point, unsigned width,
                                  const DominatorTree &dt,
-                                 StringRef declarations) {
+                                 StringRef declarations, NameUse use = NameUse::Integer) {
   const Function &f = *c.header->getParent();
   const DILocalVariable *var = nullptr;
   if (auto *g = dyn_cast<GlobalVariable>(value)) {
@@ -167,7 +184,7 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
           !declarations.contains(("\n" + f.getName() + " " + g->getName() + "\n").str()))
         return std::nullopt;
     }
-    return checkedName(global, f, point, width);
+    return checkedName(global, f, point, width, use);
   } else {
     auto *phi = dyn_cast<PHINode>(value);
     bool headerPhi = phi && phi->getParent() == c.header;
@@ -251,7 +268,7 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
           // Multiple current aliases are interchangeable. Check each
           // independently so an out-of-scope copy cannot hide a valid one.
           if (unchanged(d->getVariable()))
-            if (auto name = checkedName(d->getVariable(), f, point, width))
+            if (auto name = checkedName(d->getVariable(), f, point, width, use))
               return name;
           continue;
         }
@@ -266,8 +283,8 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
   if (!var)
     if (auto *load = dyn_cast<LoadInst>(value))
       if (auto *cell = stableCell(*load, c.header))
-        return variable(cell, c, point, width, dt, declarations);
-  return checkedName(var, f, point, width);
+        return variable(cell, c, point, width, dt, declarations, use);
+  return checkedName(var, f, point, width, use);
 }
 
 std::string number(const APInt &x, bool uns) {
@@ -282,13 +299,7 @@ std::string number(const APInt &x, bool uns) {
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &c, StringRef declarations, const ir::WitnessBits *bits) {
-  if (!c.header || c.allowed.empty() || c.terms.empty() ||
-      c.positiveProduct || c.prefixStore)
-    return std::nullopt;
-  unsigned width = c.allowed.front().getBitWidth();
-  if (width != 8 && width != 16 && width != 32 && width != 64)
-    return std::nullopt;
-  if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
+  if (!c.header || c.positiveProduct || c.prefixStore || c.witness)
     return std::nullopt;
   Function &f = *const_cast<Function *>(c.header->getParent());
   DominatorTree dt(f);
@@ -298,6 +309,69 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     return std::nullopt;
   DebugLoc point = loop->getStartLoc();
   if (!point || point.getInlinedAt())
+    return std::nullopt;
+  if (c.pointer) {
+    // Object membership does not imply equality of addresses. Export only
+    // exact sets, and only when every alternative has a source spelling.
+    if (c.objectsOnly || !c.addresses || c.addresses->empty())
+      return std::nullopt;
+    const DataLayout &dl = c.header->getDataLayout();
+    unsigned width = dl.getPointerSizeInBits();
+    if (width != 32 && width != 64)
+      return std::nullopt;
+    auto pointer = variable(c.pointer, c, point.get(), width, dt, declarations,
+                            NameUse::Pointer);
+    if (!pointer)
+      return std::nullopt;
+    if (auto *g = dyn_cast<GlobalVariable>(c.pointer))
+      for (const Instruction &i : *c.header)
+        if (auto *store = dyn_cast<StoreInst>(&i);
+            store && store->getPointerOperand() == g &&
+            isa<PHINode>(store->getValueOperand()))
+          return std::nullopt;
+    std::string expression;
+    for (const Value *address : *c.addresses) {
+      std::string target;
+      if (isa<ConstantPointerNull>(address)) {
+        target = "((void *)0)";
+      } else {
+        const Value *base = address;
+        APInt offset(dl.getIndexSizeInBits(0), 0);
+        if (auto *gep = dyn_cast<GEPOperator>(address)) {
+          if (gep->getPointerAddressSpace() || !gep->accumulateConstantOffset(dl, offset))
+            return std::nullopt;
+          base = gep->getPointerOperand();
+        }
+        auto *global = dyn_cast<GlobalVariable>(base);
+        if (!global || global->getAddressSpace() || !global->getValueType()->isSized())
+          return std::nullopt;
+        auto object = variable(global, c, point.get(), 0, dt, declarations, NameUse::Object);
+        if (!object)
+          return std::nullopt;
+        auto size = dl.getTypeAllocSize(global->getValueType());
+        // Byte arithmetic stays within the C object's representation (or
+        // exactly one past). Reject unknown extents and out-of-object GEPs.
+        if (size.isScalable() || offset.isNegative() ||
+            offset.getZExtValue() > size.getFixedValue() ||
+            ir::stripTypedefs(object->declaration->getType())->getSizeInBits() !=
+                size.getFixedValue() * 8)
+          return std::nullopt;
+        target = "((void *)&" + object->name + ")";
+        if (!offset.isZero())
+          target = "((void *)((unsigned char *)&" + object->name + " + " +
+                   number(offset, true) + "))";
+      }
+      expression += (expression.empty() ? "" : " || ") +
+                    ("(((void *)" + pointer->name + ") == " + target + ")");
+    }
+    return std::pair{ir::location(point, f.getName()), expression};
+  }
+  if (c.allowed.empty() || c.terms.empty())
+    return std::nullopt;
+  unsigned width = c.allowed.front().getBitWidth();
+  if (width != 8 && width != 16 && width != 32 && width != 64)
+    return std::nullopt;
+  if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
     return std::nullopt;
   auto retained = [&](const Variable &v) {
     if (bits)
