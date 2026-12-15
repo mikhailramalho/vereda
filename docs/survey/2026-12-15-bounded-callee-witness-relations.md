@@ -1,7 +1,7 @@
 # Relational witnesses for bounded callee cells
 
 Issue #1830 follows #1788 and contributes to #1176. On
-`kinduction_callee_slot_safe`, the supplied main binary proves safety by
+`kinduction_callee_slot_safe`, the main binary proves safety by
 induction at bound one, but exports only `u` in [0,100] and `w` in [0,101].
 Those intervals are true at the loop keyword. They discard the correlation
 created when a callee assigns `w = u + 1` through stable pointer globals.
@@ -54,19 +54,18 @@ The new offset-three fixture exercises {65535, 3} with the same mechanism.
 The witness harness compiles the emitted C expressions at both data models,
 checks the initial state and every allowed nondeterministic update, and
 requires rejection of the two independent-range counterexamples. It fails
-against the supplied main binary. The renderer truth-table test additionally
+against the main binary. The renderer truth-table test additionally
 checks zero-extension of signed and unsigned operands through 8-to-16,
 16-to-32 and 32-to-64 bit sums, including all-one bit patterns.
 
 The safe fixture and its FAILED twin use only verifier builtins and the
 unreach-call property. Sanitized native harnesses enumerate inputs 0 through
 100 through the actual program loop. LP64 returns normally for the safe
-fixture and reaches the error stub for the twin. Direct ILP32 execution is
-blocked by the execution environment with SIGSYS; the same ASan+UBSan
-binaries produce the expected outcomes under an i386 emulator. Both native
-harnesses are uncapped because ASan reserves a large virtual address range.
+fixture and reaches the error stub for the twin. The witness expression
+harness uses ASan and UBSan and skips ILP32 sanitizer execution when the
+compiler lacks the runtime.
 
-The supplied main binary and the changed binary agree on 24 relevant tasks
+The main binary and the changed binary agree on 24 relevant tasks
 (12 C files at both data models), using each fixture's own RUN flags:
 10 SUCCESSFUL, eight FAILED and six UNKNOWN. There are no verdict changes.
 ESBMC independently validates the stronger witnesses for both safe fixtures
@@ -75,7 +74,12 @@ passed, including the invariant base and inductive-step obligations. The
 two CTest halves and resumed batches cover 6,505 distinct tests: 6,280
 passed, 225 skipped and none failed after isolated reruns. The existing
 FUTURE accumulator variants remain timed out at the normal regression
-limit. The accompanying worktree report records the summary lines and
-execution limitations. There were no performance experiments.
+limit. There were no performance experiments.
 
-Follow-up issues: refine relational disjunctions with exact initial-state guards.
+Review validation keeps the pointer-set renderer intact and the per-operand
+retained-width helper separate. The conditional-candidate mutation anchor
+tracks the integer-width guard and still removes only loop invariance. All
+20 CI mutations are caught, with none unnoticed or invalid. Focused source
+renderer, candidate applicability and callee-witness checks pass.
+
+Follow-up issues: #1918.

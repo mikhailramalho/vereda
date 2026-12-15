@@ -3,6 +3,7 @@
 #include "driver/parallel.h"
 #include "analysis/candidates.h"
 #include "analysis/octagons.h"
+#include "analysis/affine.h"
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
 #include "checks/checks.h"
@@ -678,13 +679,19 @@ static bool strengthenStep(const StepInputs &inputs,
       for (const auto &[v, a] : c.terms)
         if (!point.contains(v))
           return true;
+    // A queued equality or stronger congruence may fail preservation.
+    // Keep its independently checked residue even if this sample satisfies
+    // it: the stronger claim can mask the need for that supporting fact.
+    if (c.modulus && llvm::any_of(queued, [&](const auto &prior) {
+          return (!prior.modulus ||
+                  prior.modulus->getBitWidth() != c.modulus->getBitWidth() ||
+                  *prior.modulus != *c.modulus) &&
+                 vereda::analysis::coversOctagon(prior, c);
+        }))
+      return true;
     if (!excludes(c))
       continue;
-    // Preserve an independently checked residue directly implied by a
-    // queued equality. The equality itself may fail preservation.
-    if (!blocked || (c.modulus && llvm::any_of(queued, [&](const auto &prior) {
-          return !prior.modulus && vereda::analysis::coversOctagon(prior, c);
-        })))
+    if (!blocked)
       return true;
     if (c.terms.size() != 1)
       continue;
@@ -2017,7 +2024,7 @@ static int run(int argc, char **argv) {
   std::vector<vereda::walker::InductionCalls::Path> firstPaths(stepHeaders.size());
   for (size_t i = 0; i < stepHeaders.size(); ++i)
     if (stepHeaders[i])
-      firstPaths[i] = calls.firstRepeated(*stepHeaders[i]);
+      firstPaths[i] = calls.firstPath(*stepHeaders[i]);
   bool repeatedEntries = any_of(firstPaths, [](const auto &path) { return !path.empty(); });
   std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   // LoopInfo's order is not program order. A completed loop can lose its
@@ -2132,17 +2139,6 @@ static int run(int argc, char **argv) {
         return r;
     }
     walked = k;
-    // Preserve complete base unwinding for fixed-trip calls. When SCEV
-    // gives the open cut a finite bound we can reach, let the base advance
-    // to it before trying the shared steps. A later cut may still need
-    // induction. UINT_MAX also represents a saturated trip count.
-    if (repeatedEntries && !workers.step() && !dumpSMTOnly &&
-        unwindsAt > k && unwindsAt != UINT_MAX) {
-      uint64_t next = uint64_t(k) +
-          ((uint64_t(unwindsAt) - k + kStep - 1) / kStep) * kStep;
-      if (unlimitedKSteps || next <= maxKStep)
-        continue;
-    }
     if (workers.base()) {
       std::vector<char> data(width);
       std::memcpy(data.data(), &k, sizeof(k));
@@ -2393,6 +2389,30 @@ static int run(int argc, char **argv) {
           hasSafetyStep()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        auto relevantHeader = [&](const auto &c) {
+          for (size_t j = 0; j < stepHeaders.size(); ++j)
+            if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&
+                (!solvedDepth[j] || stepHeaders[j] == c.header ||
+                 llvm::is_contained(stepCandidates[j].headers, c.header)))
+              return true;
+          return false;
+        };
+        vereda::util::Stopwatch affineTime;
+        for (auto &c : vereda::analysis::affineCandidates(
+                 *fn, {property == Property::UnreachCall, multiProperty})) {
+          if (!relevantHeader(c))
+            continue;
+          auto equivalent = [&](const auto &known) {
+            return vereda::analysis::sameAffineEquality(known, c);
+          };
+          if (!llvm::any_of(candidates.list, equivalent) && !llvm::any_of(extra, equivalent))
+            extra.push_back(std::move(c));
+        }
+        // Relational equalities can supply independent induction hypotheses
+        // even when a queued claim already excludes the step sample. Keep
+        // them for the base and preservation checks rather than using that
+        // single sample to discard the whole affine family.
+        info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
         // The reduced domain shares the ordinary prefix and transition
         // screens. A range proposed here is never an induction assumption
         // until its entry and preservation obligations have been added.
@@ -2403,18 +2423,18 @@ static int run(int argc, char **argv) {
         for (auto &c : projections) {
           // No additional claim on a settled suffix can strengthen
           // an earlier inconclusive step that never visits that header.
-          bool relevant = false;
-          for (size_t j = 0; j < stepHeaders.size(); ++j)
-            if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&
-                (!solvedDepth[j] || stepHeaders[j] == c.header ||
-                 llvm::is_contained(stepCandidates[j].headers, c.header)))
-              relevant = true;
-          if (!relevant)
+          if (!relevantHeader(c))
             continue;
           auto covers = [&](const auto &known) {
             // A newly queued equality can fail induction when its low bits
             // are preserved. Retain the congruence as an independent
             // obligation. Scaled low-bit equations are still duplicates.
+            // A stronger queued stride can fail across wrap even though
+            // its divisor is inductive. Check the divisor independently.
+            if (c.modulus && known.modulus &&
+                (c.modulus->getBitWidth() != known.modulus->getBitWidth() ||
+                 *c.modulus != *known.modulus))
+              return false;
             if (c.modulus && !known.modulus &&
                 llvm::any_of(known.terms, [](const auto &term) { return term.second[0]; }))
               return false;

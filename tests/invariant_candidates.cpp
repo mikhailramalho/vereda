@@ -2,6 +2,7 @@
 // small loops: what each proposes, and that a wrapping loop gets no interval.
 #undef NDEBUG
 #include "analysis/intervals.h"
+#include "analysis/affine.h"
 #include "analysis/octagons.h"
 #include "analysis/recurrences.h"
 #include "analysis/differences.h"
@@ -546,8 +547,244 @@ head:
   assert(is_contained(check(deep), std::string("%i urem 2 in [1,2)")));
 }
 
+// This recurrence is not a constant delta: its two affine branch images
+// preserve x+3*y=19 even after i8 wrap. z is deliberately unsupported.
+static void affineHulls() {
+  auto m = parse(R"(
+define i32 @main(i1 %choice, i8 %unknown) {
+entry:
+  br label %head
+head:
+  %x = phi i8 [1, %entry], [%nx, %merge]
+  %y = phi i8 [6, %entry], [%ny, %merge]
+  %z = phi i8 [0, %entry], [%nz, %merge]
+  br i1 %choice, label %left, label %right
+left:
+  %four = shl i8 %x, 2
+  %nine = mul i8 %y, 9
+  %lx = add i8 %four, %nine
+  %twice = mul i8 %y, -2
+  %ly = sub i8 %twice, %x
+  br label %merge
+right:
+  %rx = add i8 %x, 3
+  %ry = sub i8 %y, 1
+  br label %merge
+merge:
+  %nx = phi i8 [%lx, %left], [%rx, %right]
+  %ny = phi i8 [%ly, %left], [%ry, %right]
+  %nz = udiv i8 %z, %unknown
+  br label %head
+}
+)");
+  auto cs = affineCandidates(*m->getFunction("main"));
+  assert(cs.size() == 1);
+  const auto &c = cs.front();
+  assert(c.terms.size() == 2);
+  assert(c.terms[0].first->getName() == "x");
+  assert(c.terms[0].second == APInt(8, 1));
+  assert(c.terms[1].first->getName() == "y");
+  assert(c.terms[1].second == APInt(8, 3));
+  assert(c.allowed.front() == ConstantRange(APInt(8, 19)));
+  Candidate repeated = c;
+  repeated.terms.push_back({c.terms[0].first, APInt(8, 2)});
+  repeated.terms.push_back({c.terms[0].first, APInt(8, -2, true)});
+  repeated.terms.push_back({ConstantInt::get(Type::getInt8Ty(ctx), 7), APInt(8, 1)});
+  repeated.allowed[0] = ConstantRange(APInt(8, 26));
+  std::reverse(repeated.terms.begin(), repeated.terms.end());
+  assert(sameAffineEquality(c, repeated));
+  repeated.allowed[0] = ConstantRange(APInt(8, 27));
+  assert(!sameAffineEquality(c, repeated));
+  // Destroying the relation on one predecessor must make the join top.
+  auto text = std::string(R"(
+define i32 @main(i1 %c) {
+entry:
+  br label %head
+head:
+  %x = phi i8 [0, %entry], [%nx, %body]
+  %y = phi i8 [0, %entry], [%ny, %body]
+  br label %body
+body:
+  %nx = add i8 %x, 1
+  %a = add i8 %y, 3
+  %b = add i8 %y, 4
+  %ny = select i1 %c, i8 %a, i8 %b
+  br label %head
+}
+)");
+  auto top = parse(text);
+  assert(affineCandidates(*top->getFunction("main")).empty());
+  // Simultaneous swap, multiple entries, and a cast forgotten independently.
+  auto swap = parse(R"(
+define i32 @main(i1 %c, i16 %wide) {
+entry:
+  br i1 %c, label %one, label %two
+one:
+  br label %head
+two:
+  br label %head
+head:
+  %x = phi i8 [1, %one], [2, %two], [%y, %body]
+  %y = phi i8 [2, %one], [1, %two], [%x, %body]
+  %z = phi i8 [0, %one], [0, %two], [%cast, %body]
+  br label %body
+body:
+  %cast = trunc i16 %wide to i8
+  br label %head
+}
+)");
+  auto swapped = affineCandidates(*swap->getFunction("main"));
+  assert(swapped.size() == 1);
+  assert(swapped[0].terms.size() == 2);
+  assert(swapped[0].terms[0].second.isOne());
+  assert(swapped[0].terms[1].second.isOne());
+  assert(swapped[0].allowed[0] == ConstantRange(APInt(8, 3)));
+}
+
+// Exercise the analysis on symbolic parameters, cyclic nesting and calls
+// whose LLVM function type differs from the callee's declared type.
+static void affineParametersAndCalls() {
+  auto m = parse(R"(
+define void @main() {
+  call void (...) @middle()
+  ret void
+}
+define void @middle() {
+  call void (...) @leaf(i8 7, i1 true)
+  ret void
+}
+define void @leaf(i8 %seed, i1 %again) {
+entry:
+  br label %outer
+outer:
+  %x = phi i8 [%seed, %entry], [%ix, %back]
+  %y = phi i8 [0, %entry], [%iy, %back]
+  br label %inner
+inner:
+  %ix = phi i8 [%x, %outer], [%nx, %inner]
+  %iy = phi i8 [%y, %outer], [%ny, %inner]
+  %nx = add i8 %ix, 3
+  %ny = sub i8 %iy, 1
+  br i1 %again, label %inner, label %back
+back:
+  br i1 %again, label %outer, label %exit
+exit:
+  ret void
+}
+)");
+  auto *site = cast<CallBase>(&m->getFunction("main")->getEntryBlock().front());
+  assert(!site->getCalledFunction());
+  auto cs = affineCandidates(*m->getFunction("main"));
+  assert(!cs.empty());
+  auto *leaf = m->getFunction("leaf");
+  auto *outer = &*std::next(leaf->begin());
+  auto *inner = &*std::next(leaf->begin(), 2);
+  auto *x = &outer->front(), *y = x->getNextNode();
+  Candidate expected{outer,
+      {{x, APInt(8, 1)}, {y, APInt(8, 3)}, {leaf->getArg(0), APInt(8, -1, true)}},
+      {ConstantRange(APInt(8, 0))}};
+  assert(any_of(cs, [&](const Candidate &c) { return sameAffineEquality(c, expected); }));
+  // Inner-loop parameters are independent of one another. Its equations
+  // relate carried coordinates to both outer header values, not to seed.
+  expected.header = inner;
+  expected.terms = {{&inner->front(), APInt(8, 1)},
+                    {inner->front().getNextNode(), APInt(8, 3)},
+                    {x, APInt(8, -1, true)}, {y, APInt(8, -3, true)}};
+  assert(any_of(cs, [&](const Candidate &c) { return sameAffineEquality(c, expected); }));
+}
+
+static void affinePropertyRelevance() {
+  auto m = parse(R"(
+declare void @reach_error()
+define void @main(i1 %again) {
+entry:
+  call void @private()
+  br label %head
+head:
+  %x = phi i32 [0, %entry], [%nx, %back]
+  %y = phi i32 [0, %entry], [%ny, %back]
+  %unused = phi i32 [0, %entry], [%nu, %back]
+  %bad = icmp ne i32 %x, %y
+  br i1 %bad, label %error, label %back
+back:
+  %nx = add i32 %x, 1
+  %ny = add i32 %y, 1
+  %nu = add i32 %unused, 3
+  br i1 %again, label %head, label %exit
+error:
+  call void @reach_error()
+  unreachable
+exit:
+  ret void
+}
+define void @private() {
+entry:
+  br label %head
+head:
+  %p = phi i32 [0, %entry], [%np, %head]
+  %q = phi i32 [0, %entry], [%nq, %head]
+  %np = add i32 %p, 1
+  %nq = add i32 %q, 1
+  br label %head
+}
+)");
+  auto all = affineCandidates(*m->getFunction("main"));
+  assert(all.size() > 1);
+  auto cs = affineCandidates(*m->getFunction("main"), {true});
+  assert(cs.size() == 1);
+  assert(cs[0].header->getParent()->getName() == "main");
+  assert(cs[0].terms.size() == 2);
+  for (auto &[v, k] : cs[0].terms)
+    assert(v->getName() == "x" || v->getName() == "y");
+}
+
+static void affineRelationLattice() {
+  for (unsigned width : {8u, 32u}) {
+    std::string ir = R"(
+define void @main() {
+entry:
+  br label %head
+head:
+  %c = phi TYPE [0, %entry], [%nc, %head]
+  %b = phi TYPE [0, %entry], [%nb, %head]
+  %a = phi TYPE [0, %entry], [%na, %head]
+  %nc = add TYPE %c, 3
+  %nb = add TYPE %b, 2
+  %na = add TYPE %a, 1
+  br label %head
+}
+)";
+    size_t pos;
+    while ((pos = ir.find("TYPE")) != std::string::npos)
+      ir.replace(pos, 4, "i" + std::to_string(width));
+    auto m = parse(ir);
+    auto cs = affineCandidates(*m->getFunction("main"));
+    assert(cs.size() == 2);
+    // Since a advances by one, a saturated relation basis has determinant
+    // +/-1 in the c,b coordinates. A merely primitive rational basis has
+    // determinant 2 here, losing equalities after reduction modulo 2^w.
+    APInt coefficients[2][3] = {{APInt(width, 0), APInt(width, 0), APInt(width, 0)},
+                               {APInt(width, 0), APInt(width, 0), APInt(width, 0)}};
+    for (unsigned i = 0; i < 2; ++i) {
+      assert(cs[i].allowed[0] == ConstantRange(APInt(width, 0)));
+      for (const auto &[v, k] : cs[i].terms) {
+        unsigned j = v->getName() == "c" ? 0 : v->getName() == "b" ? 1 : 2;
+        coefficients[i][j] = k;
+      }
+      assert((3 * coefficients[i][0] + 2 * coefficients[i][1] + coefficients[i][2]).isZero());
+    }
+    auto det = coefficients[0][0] * coefficients[1][1] -
+               coefficients[0][1] * coefficients[1][0];
+    assert(det.isOne() || det.isAllOnes());
+  }
+}
+
 int main() {
   octagons();
+  affineHulls();
+  affineParametersAndCalls();
+  affineRelationLattice();
+  affinePropertyRelevance();
   nestedCellRelations();
   globalCellRelations();
   descriptionText();

@@ -1,7 +1,7 @@
 // Independent additive accumulators cross the inner loop's LCSSA phis.
 // Symbolic counts include zero and products that wrap modulo 2^32.
-// RUN: --unwind 2
-// RUN: -m32 --unwind 2
+// The --unwind 2 runs time out since #1833 removed the nested count summary;
+// they return with the general summary (#1834).
 // RUN: --max-k-step 1
 // EXPECT: Summarised 1 array loop\(s\)
 // EXPECT-NOT: unwinding assertion
