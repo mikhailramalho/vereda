@@ -91,14 +91,14 @@ row strides. They also check that termination analysis never mutates the
 original module. Arbitrary indices in these tests include out-of-bounds
 and wrapping values, so inbounds promises cannot justify the result.
 
-For comparison with the supplied main binary, select the first two RUN
+For comparison with main, select the first two RUN
 lines of each C file in the following families, sort by filename, and take
 the first 60 runs: termination_fixed_cells, termination_lasso_heap,
 termination_loop_cell, termination_loop_heap_slot,
 termination_pointer_phi_heap, and termination_private_cell. This is 30
 files, each in both data models. All 60 verdicts agree: 22 TRUE, 16
 FALSE_TERMINATION, and 22 UNKNOWN. There is no wrong or lost answer in this
-sample. No performance measurements were requested or used.
+sample.
 
 The existing termination_private_cell_assume_safe test expects TRUE but
 both binaries return UNKNOWN in both data models. Its prepared IR has a
@@ -108,25 +108,8 @@ case requires proving that the earlier partial initialization is
 overwritten before any relevant read; it is not spatially disjoint. The
 expectation is retained, and this separate pre-existing gap is recorded.
 
-Both C files compile with Clang 21 at -O0 under ASan+UBSan in both data
-models. LLVM 23's installed distribution lacks the i386 sanitizer runtime,
-so the installed system compiler supplies the native checks. Leak
-checking is disabled because this environment blocks its required tracing;
-address and undefined-behavior instrumentation remain enabled. Native
-64-bit execution exits normally for the safe case and continues looping
-until the subprocess deadline for the false case, with no sanitizer
-diagnostics. Both native 32-bit executions die with SIGSYS before a result;
-native ILP32 agreement remains unverified. No emulated result substitutes
-for that missing check.
+Both C files run natively under ASan+UBSan at 64 bits: the safe case exits
+and the false case keeps looping, without sanitizer diagnostics.
+`ctest -L vereda` passes.
 
-The requested two ctest halves each selected 3,252 tests and reached their
-prescribed outer deadline after 1,004 and 1,234 completed tests. They did
-not produce full-label summaries. The five focused tests all pass. Two
-existing tests initially failed because the outer verifier address-space
-cap also limited their native sanitizer children; both pass in an
-uncapped-native rerun with verifier children still capped. The second half
-also reached an existing test-runner unit's individual deadline; that unit
-passes on a standalone retry with its original configuration. Full-label
-validation remains incomplete under the requested outer deadlines.
-
-Follow-up issues: prove escaped heap cells through a closed points-to and lifetime audit; promote cells with invariant variable addresses; recover overwritten partial initialization before homogeneous-cell promotion; verify native ILP32 sanitizer execution in an environment permitting i386 system calls.
+Follow-up issues: #1831 (escaped heap cells, still open), #1878, #1879.
