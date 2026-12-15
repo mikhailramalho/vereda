@@ -6,8 +6,6 @@ import os
 from pathlib import Path
 import re
 import resource
-import shutil
-import signal
 import subprocess
 import tempfile
 
@@ -90,10 +88,6 @@ int main(void) {
             assert compiled.returncode == 0, compiled.stdout + compiled.stderr
             env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0"}
             executed = run([str(native)], cwd=root, env=env)
-            if (width == 32 and executed.returncode == -signal.SIGSYS and
-                    shutil.which("qemu-i386")):
-                print("m32: host rejected the syscall ABI; executing with qemu-i386")
-                executed = run(["qemu-i386", str(native)], cwd=root, env=env)
             assert executed.returncode == (0 if safe else 77), executed.stdout + executed.stderr
             assert not executed.stderr, executed.stderr
             print(f"m{width} {'safe' if safe else 'false'}: verifier and native agree"

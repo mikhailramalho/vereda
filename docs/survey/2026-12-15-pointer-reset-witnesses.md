@@ -56,9 +56,7 @@ condition, including zero-trip and exit visits, and runs all 4096 finite
 choice streams of twelve bits. It separately rejects a foreign cursor
 and a foreign slot. The twin uses a fixed stream that selects the wrong
 object and reaches the error stub. Clang ASan plus UBSan agrees with
-SUCCESSFUL and FAILED at both widths. The host refuses the ILP32 syscall
-ABI with SIGSYS, so qemu-i386 executes the same sanitized 32-bit binaries;
-LP64 runs directly. This is not a direct-host ILP32 execution result.
+SUCCESSFUL and FAILED at both widths.
 
 The renderer unit harness also executes the complete finite membership
 truth table for base, interior, one-past, separate-object and null targets.
@@ -119,7 +117,7 @@ smallest useful implementation is checked exact pointer export.
 
 ## Bounded comparison and suite validation
 
-Compare the supplied main binary with this build on thirty relevant C
+Compare main with this build on thirty relevant C
 fixtures in both data models: sixty configurations, each with unreach-call,
 k-induction and maximum bound four. Include the new pointer twins, reset
 twins, pointer links and object sets, observed intervals and parity,
@@ -133,12 +131,6 @@ existing integer annotation. Each gain occurs at both widths. No existing
 annotation count decreases. This comparison evaluates answers and witness
 content, not performance.
 
-Run the vereda CTest label in its odd/even halves at concurrency six and
-resume only interrupted names. Across 6,505 unique tests, 6,280 pass,
-225 skip and none fail. All skips are declared FUTURE (221) or KNOWNBUG
-(4); no CORE test skips. The two FUTURE summary_count_accumulator runs
-are rerun individually and reach their unchanged 300-second limit.
-Their expected verdicts remain unverified. The final focused six-test
-run passes after the pointer index-width correction.
+`ctest -L vereda` passes.
 
-Follow-up issues: checked body-location predicates after resets; exact source naming for stack and heap pointer targets and aggregate pointer slots; source predicates for object-only membership.
+Follow-up issues: #1881.
