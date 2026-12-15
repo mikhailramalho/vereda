@@ -5,8 +5,6 @@
 #include "ir/load.h"
 #include "util/assert.h"
 
-#include <llvm/ADT/DenseSet.h>
-#include <llvm/ADT/Hashing.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
@@ -232,8 +230,7 @@ static void assumeExits(ArrayRef<Function *> functions, const Function &entry, M
 // The proof copy may optimize only total integer operations. LLVM's UB
 // reasoning about a load/store, division or poison could otherwise remove an
 // infinite path, even if an inferred assume no longer survives the passes.
-static bool totalIntegerSSA(const Function &f, const MDNode *origin,
-                            const SmallPtrSetImpl<Function *> *recursive = nullptr) {
+static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
   if (!f.getReturnType()->isVoidTy() && !f.getReturnType()->isIntegerTy())
     return false;
   for (const Argument &arg : f.args())
@@ -275,13 +272,7 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin,
                     !call.hasOperandBundles();
       bool trusted = origin && call.getIntrinsicID() == Intrinsic::assume &&
                      call.getMetadata("vereda.verifier.assume") == origin;
-      bool descent = recursive && callee && recursive->contains(callee) &&
-                     call.getFunctionType() == callee->getFunctionType() &&
-                     call.getCallingConv() == CallingConv::C &&
-                     callee->getCallingConv() == CallingConv::C &&
-                     !call.hasOperandBundles();
-      bool blocks = recursive && verifierAssume(call);
-      if (call.isTailCall() || (!trusted && !nondet && !descent && !blocks))
+      if (call.isTailCall() || (!trusted && !nondet))
         return false;
       break;
     }
@@ -290,64 +281,6 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin,
     }
   }
   return true;
-}
-
-// Share the expression for a helper's result before the next inlining
-// round copies it. In a chain calling the previous level at a and a+1,
-// the two copies overlap at every interior offset. Normalize the constant
-// offsets modulo the integer width so (a+1)+k and a+(k+1) share a node.
-// The proof copy has already dropped poison flags. Only merge identical
-// pure operations dominated by the earlier occurrence in the same block.
-// In particular two nondet calls must still make independent choices.
-static void shareHelperExpressions(Function &f) {
-  struct Expression {
-    static unsigned getHashValue(const Instruction *i) {
-      return hash_combine(i->getOpcode(), i->getType(),
-                          hash_combine_range(i->value_op_begin(), i->value_op_end()));
-    }
-    static bool isEqual(const Instruction *a, const Instruction *b) {
-      return a->isIdenticalTo(b);
-    }
-  };
-  auto normalize = [](Instruction &i) -> Value * {
-    using namespace PatternMatch;
-    Value *base, *x;
-    ConstantInt *offset, *inner;
-    if (!match(&i, m_c_Add(m_Value(base), m_ConstantInt(offset))) &&
-        !match(&i, m_Sub(m_Value(base), m_ConstantInt(offset))))
-      return &i;
-    APInt delta = offset->getValue();
-    if (i.getOpcode() == Instruction::Sub)
-      delta.negate();
-    if (match(base, m_c_Add(m_Value(x), m_ConstantInt(inner)))) {
-      base = x;
-      delta += inner->getValue();
-    }
-    if (delta.isZero())
-      return base;
-    if (base == i.getOperand(0) && i.getOpcode() == Instruction::Add)
-      return &i;
-    return BinaryOperator::CreateAdd(base, ConstantInt::get(i.getContext(), delta),
-                                     "", i.getIterator());
-  };
-  for (BasicBlock &block : f) {
-    for (Instruction &i : make_early_inc_range(block)) {
-      if (Value *v = normalize(i); v != &i) {
-        i.replaceAllUsesWith(v);
-        i.eraseFromParent();
-      }
-    }
-    DenseSet<Instruction *, Expression> seen;
-    for (Instruction &i : make_early_inc_range(block)) {
-      if (!isa<BinaryOperator, CastInst, ICmpInst, SelectInst>(i))
-        continue;
-      auto [it, fresh] = seen.insert(&i);
-      if (!fresh) {
-        i.replaceAllUsesWith(*it);
-        i.eraseFromParent();
-      }
-    }
-  }
 }
 
 // A private array can hold both the counter and its limit. Account for every
@@ -513,21 +446,6 @@ static void weakenCopy(Function &f, MDNode *origin = nullptr) {
           node != origin)
         inst.setMetadata(kind, nullptr);
   }
-}
-
-// Replace an integer or void call by a fresh nondet value of its type.
-static void replaceByNondet(CallInst *call) {
-  if (!call->getType()->isVoidTy()) {
-    std::string name = "__VERIFIER_nondet_termination_i" +
-                       std::to_string(call->getType()->getIntegerBitWidth());
-    // Function::Create gives a fresh declaration even if the source used
-    // this name, so no existing definition or signature supplies behaviour.
-    auto *nondet = Function::Create(FunctionType::get(call->getType(), false),
-                                    GlobalValue::ExternalLinkage, name, call->getModule());
-    IRBuilder<> builder(call);
-    call->replaceAllUsesWith(builder.CreateCall(nondet));
-  }
-  call->eraseFromParent();
 }
 
 // Why an inline asm ir left in place may hide a loop from the proof and the
@@ -791,109 +709,15 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
   }
   if (!p.callbacks)
     assumeExits(functions, *main, origin);
-  // A helper is loop-free total integer code without an assumption once its
-  // own helper calls are inlined (totalIntegerSSA checks those calls as it
-  // checks a recursive component's). Inlining a call to one gives SCEV only
-  // its result. Where no branch, assumption, memory access, other call or
-  // return to a caller depends on that result, a fresh nondet value stands
-  // for it with the same counts, where inlining a chain of helpers each
-  // calling the next twice copies the last one exponentially often (#1314).
-  SmallPtrSet<Function *, 16> helpers;
-  {
-    SmallVector<Function *, 16> loopFree;
-    for (Function *f : functions)
-      if (LoopInfo(DominatorTree(*f)).empty())
-        loopFree.push_back(f);
-    for (bool grown = true; grown;) {
-      grown = false;
-      for (Function *f : loopFree)
-        if (!helpers.contains(f) && totalIntegerSSA(*f, nullptr, &helpers)) {
-          helpers.insert(f);
-          grown = true;
-        }
-    }
-  }
-  // Debug variable records survive merging their instructions and would
-  // still double at every level. Keep source locations for diagnostics.
-  for (Function *f : helpers)
-    for (Instruction &inst : instructions(*f))
-      inst.dropDbgRecords();
-  for (Function *f : functions) {
-    auto helperCall = [&](Instruction &inst) {
-      auto *call = dyn_cast<CallInst>(&inst);
-      Function *callee = call ? ir::calledFunction(*call) : nullptr;
-      return callee && helpers.contains(callee) &&
-             call->getFunctionType() == callee->getFunctionType() &&
-             !call->hasOperandBundles() && !call->isMustTailCall();
-    };
-    SmallPtrSet<Instruction *, 32> used;
-    SmallVector<Instruction *, 64> work;
-    for (Instruction &inst : instructions(*f))
-      if (!helperCall(inst) && !(isa<ReturnInst>(inst) && f == main) &&
-          !is_contained<unsigned>({Instruction::PHI, Instruction::Add, Instruction::Sub,
-                                   Instruction::Mul, Instruction::And, Instruction::Or,
-                                   Instruction::Xor, Instruction::Select, Instruction::Trunc,
-                                   Instruction::ZExt, Instruction::SExt, Instruction::ICmp,
-                                   Instruction::Shl, Instruction::LShr, Instruction::AShr},
-                                  inst.getOpcode()) &&
-          used.insert(&inst).second)
-        work.push_back(&inst);
-    while (!work.empty())
-      for (Value *operand : work.pop_back_val()->operands())
-        if (auto *inst = dyn_cast<Instruction>(operand); inst && used.insert(inst).second)
-          work.push_back(inst);
-    SmallVector<CallInst *, 8> unused;
-    for (Instruction &inst : instructions(*f))
-      if (helperCall(inst) && !used.contains(&inst))
-        unused.push_back(cast<CallInst>(&inst));
-    for (CallInst *call : unused)
-      replaceByNondet(call);
-  }
   // The functions the copy's entry still reaches.
-  auto reach = [&] {
-    SmallVector<Function *, 16> reached{main};
-    SmallPtrSet<Function *, 16> seen{main};
-    for (size_t i = 0; i < reached.size(); ++i)
-      for (Instruction &inst : instructions(*reached[i]))
-        if (auto *call = dyn_cast<CallInst>(&inst))
-          if (Function *callee = ir::calledFunction(*call);
-              callee && !callee->isDeclaration() && seen.insert(callee).second)
-            reached.push_back(callee);
-    return reached;
-  };
-  SmallVector<Function *, 16> reached = reach();
-  // Inline loop-free callees left with only total integer operations, such
-  // as assume_abort_if_not, so their assumptions reach the caller's loops.
-  // The audit above rules out recursion.
-  bool summarized = false;
-  for (bool inlined = true; inlined;) {
-    inlined = false;
-    SmallVector<CallInst *, 8> calls; // inlining splits blocks: collect first
-    for (Function *f : reached)
-      for (Instruction &inst : instructions(*f))
-        if (auto *call = dyn_cast<CallInst>(&inst))
-          if (Function *callee = ir::calledFunction(*call);
-              callee && !callee->isDeclaration() && totalIntegerSSA(*callee, origin) &&
-              LoopInfo(DominatorTree(*callee)).empty())
-            calls.push_back(call);
-    SmallPtrSet<Function *, 16> changed;
-    for (CallInst *call : calls) {
-      Function *caller = call->getFunction();
-      InlineFunctionInfo info;
-      if (InlineFunction(*call, info).isSuccess()) {
-        inlined = true;
-        if (helpers.contains(caller))
-          changed.insert(caller);
-      }
-    }
-    for (Function *f : changed) {
-      if (totalIntegerSSA(*f, nullptr)) {
-        shareHelperExpressions(*f);
-        summarized = true;
-      }
-    }
-  }
-  reached = reach();
+  SmallVector<Function *, 16> reached{main};
+  SmallPtrSet<Function *, 16> seen{main};
+  for (size_t i = 0; i < reached.size(); ++i)
+    for (Instruction &inst : instructions(*reached[i]))
+      if (auto *call = dyn_cast<CallInst>(&inst))
+        if (Function *callee = ir::calledFunction(*call);
+            callee && !callee->isDeclaration() && seen.insert(callee).second)
+          reached.push_back(callee);
   bool trusted = any_of(reached, [&](Function *f) {
     return any_of(instructions(*f), [&](const Instruction &inst) {
       return inst.getMetadata("vereda.verifier.assume") == origin;
@@ -943,9 +767,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
         return raw.result;
     }
   }
-  // Even without assumptions the copy now exposes the chain's recurrence
-  // to SCEV. Keep the original counting fallback if it cannot prove a bound.
-  if (!trusted && !summarized)
+  if (!trusted)
     return counted();
   if (any_of(reached, [&](Function *f) { return !totalIntegerSSA(*f, origin); })) {
     // Ask SCEV without the optimization passes, retaining memory operations

@@ -1,7 +1,7 @@
 // RUN: -m32
 // RUN: -m64
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^\[PROGRESS\] Checking bound k = 4$
+// EXPECT: ^\[PROGRESS\] Checking bound k = 2$
 // EXPECT-NOT: ^\[PROGRESS\] Checking bound k = 3$
 // EXPECT: null pointer passed as argument
 // EXPECT-NOT: VERIFICATION UNKNOWN

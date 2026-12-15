@@ -9,6 +9,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/Support/Error.h>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -190,6 +191,10 @@ struct Options {
   // first time: a run that finds no violation then ends UNKNOWN. Without
   // it, such a walk throws Unsupported.
   std::string *incomplete = nullptr;
+  // The driver's next doubled bound on its existing incremental schedule,
+  // or zero if no later configured bound remains. A proven-finite tail may
+  // finish in this step when its remaining header visits fit that window.
+  std::function<unsigned(unsigned)> nextBound;
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of

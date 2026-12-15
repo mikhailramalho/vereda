@@ -501,7 +501,7 @@ struct BMCState {
         terms.observeLayout(term);
     }
     for (const auto &range : trace.summaryRanges())
-      for (auto term : {range.guard, range.index, range.trips})
+      for (auto term : {range.guard, range.index, range.trips, range.lower})
         terms.observeLayout(term);
     for (const auto &arrival : reachedHeaders)
       terms.observeLayout(arrival.second);
@@ -639,6 +639,23 @@ static bool hasSafetyStep() {
   return property == Property::All || property == Property::UnreachCall ||
          property == Property::NoOverflow || property == Property::ValidFree ||
          property == Property::ValidMemSafety || property == Property::ValidMemCleanup;
+}
+
+// The existing finite-cut progression doubles the last walked bound, rounded
+// onto the configured k-step sequence. Its last configured bound is never
+// skipped. Share that same window with finite tails in the walker.
+static unsigned nextDoublingBound(unsigned bound) {
+  if (!bound)
+    return 0;
+  uint64_t step = kStep;
+  uint64_t last = unlimitedKSteps ? UINT_MAX : maxKStep.getValue();
+  if (last <= bound)
+    return 0;
+  last = bound + ((last - bound) / step) * step;
+  if (last <= bound)
+    return 0;
+  uint64_t next = uint64_t(bound) + ((uint64_t(bound) + step - 1) / step) * step;
+  return static_cast<unsigned>(std::min(next, last));
 }
 
 static unsigned boundedUnrollLimit(unsigned bound) {
@@ -1353,6 +1370,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     walkOpts.unlimitedScanfCheck = unlimitedScanfCheck;
     walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
+    if (incrementalBMC)
+      walkOpts.nextBound = nextDoublingBound;
     if (candidates)
       walkOpts.candidates = &state->baseCandidates;
     if (finishedLoops)
@@ -1812,7 +1831,7 @@ static int run(int argc, char **argv) {
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
                        multiProperty, property == Property::Termination, endOverflows,
                        kInduction && property == Property::UnreachCall && !witnessFile.empty()
-                           ? &witnessBits : nullptr);
+                           ? &witnessBits : nullptr, !invariantMarkers.empty());
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
@@ -2101,7 +2120,7 @@ static int run(int argc, char **argv) {
   std::map<const BasicBlock *, bool> witnessReached;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if (!workers.step() && (unlimitedKSteps || k + kStep <= maxKStep) &&
-        k < std::min(unwindsAt, 2 * walked))
+        k < std::min(unwindsAt, nextDoublingBound(walked)))
       continue;
     // Extend the prefix stopped at the cut loop or recursive call when the walk
     // kept one (see walker::Incremental); otherwise start afresh.
@@ -2598,6 +2617,8 @@ static int run(int argc, char **argv) {
         if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
           if (auto buffer = MemoryBuffer::getFile(path))
             declarations = std::move(*buffer);
+        vereda::analysis::WitnessDeclarations declarationEvidence(
+            declarations ? declarations->getBuffer() : StringRef());
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
@@ -2609,7 +2630,7 @@ static int run(int argc, char **argv) {
         };
         auto emit = [&](const auto &candidate) {
           if (auto source = vereda::analysis::sourceInvariant(
-                  candidate, declarations ? declarations->getBuffer() : StringRef(), &witnessBits))
+                  candidate, declarationEvidence, &witnessBits))
             invariants.push_back({source->first, source->second});
         };
         // Retirement clears step evidence. The all-visits proof is indexed

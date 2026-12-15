@@ -1,6 +1,6 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 4 --invariant-witness %S/do_witness_false.yml
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 4 --invariant-witness %S/do_witness_false.yml
-// EXPECT: Imported 3 witness candidates
+// EXPECT: Imported 4 witness candidates
 // EXPECT: ^VERIFICATION FAILED$
 
 // The first do header sees i == 0. Only the trailing test can see i == 12.

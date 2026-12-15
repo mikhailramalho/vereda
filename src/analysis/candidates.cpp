@@ -27,7 +27,8 @@ using namespace llvm;
 namespace vereda::analysis {
 
 // Match source declarations, not LLVM's numbering of temporaries. Only
-// consider bindings available at the header, before its first instruction.
+// consider values available at entry, including captured integer DAGs over
+// header phis. Ordinary debug updates inside the header are not entry bindings.
 // A header phi supersedes any value recorded on the preheader path.
 using Declaration = std::tuple<StringRef, unsigned, unsigned, unsigned>;
 using Bindings = std::map<Declaration, Value *>;
@@ -38,11 +39,33 @@ static Declaration declaration(const DIVariable &var) {
           scope ? scope->getColumn() : 0};
 }
 
-static Bindings headerBindings(BasicBlock *header, DominatorTree &dt) {
+static bool integerOperation(const Instruction *i) {
+  return isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst>(i) &&
+         i->getOpcode() != Instruction::SDiv && i->getOpcode() != Instruction::UDiv &&
+         i->getOpcode() != Instruction::SRem && i->getOpcode() != Instruction::URem;
+}
+
+static bool headerValue(Value *v, BasicBlock *header, DominatorTree &dt) {
+  if (!v || (!v->getType()->isIntegerTy() && !v->getType()->isPointerTy()))
+    return false;
+  if (isa<Argument, ConstantInt>(v))
+    return true;
+  auto *i = dyn_cast_or_null<Instruction>(v);
+  if (!i)
+    return false;
+  if (i->getParent() != header)
+    return dt.dominates(i->getParent(), header);
+  return isa<PHINode>(i) || (i->getType()->isIntegerTy() && integerOperation(i) &&
+      all_of(i->operands(), [&](Value *op) { return headerValue(op, header, dt); }));
+}
+
+static Bindings headerBindings(BasicBlock *header, DominatorTree &dt,
+                               std::set<Declaration> *observed = nullptr) {
   Bindings result;
   for (auto *node = dt.getNode(header); node; node = node->getIDom()) {
     BasicBlock *block = node->getBlock();
     Bindings local;
+    std::set<Declaration> capturedDeclarations;
     for (Instruction &inst : *block) {
       for (DbgRecord &record : inst.getDbgRecordRange()) {
         auto *d = dyn_cast<DbgVariableRecord>(&record);
@@ -52,15 +75,27 @@ static Bindings headerBindings(BasicBlock *header, DominatorTree &dt) {
         if (!d->hasArgList() && d->getNumVariableLocationOps() == 1 &&
             !d->getExpression()->getNumElements())
           v = d->getVariableLocationOp(0);
-        if (auto *def = dyn_cast_or_null<Instruction>(v)) {
-          if (def->getParent() == header ? !isa<PHINode>(def)
-                                         : !dt.dominates(def->getParent(), header))
-            v = nullptr;
-        } else if (!isa_and_nonnull<Argument, ConstantInt>(v))
+        bool captured = block == header && inst.getMetadata("vereda.witness.entry");
+        if (!headerValue(v, header, dt))
           v = nullptr;
-        local[declaration(*d->getVariable())] = v;
+        if (!captured)
+          if (auto *def = dyn_cast_or_null<Instruction>(v);
+              def && def->getParent() == header && !isa<PHINode>(def))
+            v = nullptr;
+        auto key = declaration(*d->getVariable());
+        if (captured && observed)
+          observed->insert(key);
+        // Entry observations take precedence over body debug updates.
+        // Still read the first ordinary instruction's records for source
+        // pointers, which do not have an integer observation.
+        if (captured) {
+          capturedDeclarations.insert(key);
+          local[key] = v;
+        } else if (!capturedDeclarations.contains(key))
+          local[key] = v;
       }
-      if (block == header && !isa<PHINode>(inst))
+      if (block == header && !isa<PHINode>(inst) &&
+          !inst.getMetadata("vereda.witness.entry"))
         break;
     }
     result.insert(local.begin(), local.end());
@@ -103,11 +138,23 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
     return "no original loop at the marked start location";
 
   auto inputs = headerBindings(call->getParent(), copyDT);
-  auto originals = headerBindings(header, dt);
+  std::set<Declaration> observed;
+  auto originals = headerBindings(header, dt, &observed);
   auto expr = std::make_shared<WitnessExpression>();
   expr->origin = origin.str();
   expr->result = call->getArgOperand(0);
-  SmallPtrSet<Value *, 16> seen;
+  SmallPtrSet<Value *, 16> seen, originalSeen;
+  auto originalDAG = [&](auto &self, Value *v) -> void {
+    if (!originalSeen.insert(v).second)
+      return;
+    auto *i = dyn_cast<Instruction>(v);
+    if (i && i->getParent() == header && !isa<PHINode>(i)) {
+      for (Value *op : i->operands())
+        self(self, op);
+      expr->headerInstructions.push_back(i);
+    } else
+      expr->headerInputs.push_back(v);
+  };
   std::string reason = "unsupported integer expression";
   auto collect = [&](auto &self, Value *v) -> bool {
     if (!v->getType()->isIntegerTy() && !v->getType()->isPointerTy())
@@ -160,6 +207,8 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
           reason = "global unavailable at original width: " + g->getName().str();
           return false;
         }
+        if (!global)
+          originalDAG(originalDAG, original);
         expr->inputs.emplace_back(v, original);
         return true;
       }
@@ -178,12 +227,16 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
       Value *match = originals[key];
       // A vanished header binding must not resolve to the initializer
       // from a dominating block with the same declaration.
-      auto headerPhi = [](Value *value, BasicBlock *block) {
-        auto *phi = dyn_cast_or_null<PHINode>(value);
-        return phi && phi->getParent() == block;
+      auto headerPhi = [&](auto &self, Value *value, BasicBlock *block) -> bool {
+        auto *i = dyn_cast_or_null<Instruction>(value);
+        if (!i || i->getParent() != block)
+          return false;
+        return isa<PHINode>(i) || (integerOperation(i) && any_of(i->operands(),
+            [&](Value *op) { return self(self, op, block); }));
       };
       if (!match || match->getType() != v->getType() || (original && original != match) ||
-          headerPhi(v, call->getParent()) != headerPhi(match, header)) {
+          (!observed.contains(key) &&
+           headerPhi(headerPhi, v, call->getParent()) != headerPhi(headerPhi, match, header))) {
         reason = "missing, widened or ambiguous debug binding for " + std::get<0>(key).str();
         return false;
       }
@@ -193,6 +246,7 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
       reason = "no header debug variable for operand";
       return false;
     }
+    originalDAG(originalDAG, original);
     expr->inputs.emplace_back(v, original);
     return true;
   };

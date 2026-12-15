@@ -61,11 +61,11 @@ struct ObjectName {
 };
 
 // A contiguous trace fragment walked at a symbolic loop index. The witness
-// replays it in iteration order, substituting the concrete index in each
-// guard and returned value. Summaries cannot nest.
+// selects a subsequence in iteration order, substituting the concrete index
+// in each guard and returned value. Summaries cannot nest.
 struct SummaryTrace {
   size_t begin, end;
-  encode::Term index, trips, guard;
+  encode::Term index, trips, guard, lower;
 };
 
 class Trace {
@@ -139,8 +139,10 @@ public:
     while (!summaries.empty() && summaries.back().end > n)
       summaries.pop_back();
   }
-  void summarise(size_t begin, encode::Term index, encode::Term trips, encode::Term guard) {
-    summaries.push_back({begin, size(), index, trips, guard});
+  void summarise(size_t begin, encode::Term index, encode::Term trips, encode::Term guard,
+                 encode::Term lower = {}) {
+    if (begin != size())
+      summaries.push_back({begin, size(), index, trips, guard, lower});
   }
   const auto &summaryRanges() const { return summaries; }
   const Step &operator[](size_t i) const { return steps[i]; }
