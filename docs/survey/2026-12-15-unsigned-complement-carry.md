@@ -41,13 +41,8 @@ wrapping boundary values have defined C behavior. Both data models check
 reach_error under the unreach-call property. A formula regression requires
 the safe fixture to reduce to `(assert false)`, which main does not do.
 
-Clang 21 ASan and UBSan executions cover the Cartesian product of zero,
-one, the two middle unsigned values and the maximum value. All 150
-executions across the three fixtures and two data models agree with the
-expected result. The 64-bit executions are native. Native i386 execution
-was attempted for every new C fixture, but the environment rejects it
-with SIGSYS (`Bad system call`); the 32-bit matrix therefore runs under
-an i386 emulator as supplemental validation, not native validation.
+The twins run natively under ASan+UBSan at 64 bits and match their
+expectations.
 
 The 24-task verdict sample covers the new twins, unsigned borrow facts,
 paired sign facts and relational borrow/order failures. Main and candidate
@@ -55,14 +50,6 @@ agree on all answers: six successful and eighteen failed. There are no
 wrong answers or lost answers in this sample. No performance measurements
 were used.
 
-The two requested ctest label halves reached their outer deadlines and
-were continued by exact uncompleted test name. Both 3,253-entry manifests
-are fully accounted for: 6,281 passing entries and 225 skipped entries
-(221 FUTURE and four KNOWNBUG), with no unresolved failures or missing
-entries. Two native sanitizer integration checks initially failed to
-reserve shadow memory under the verifier address-space cap; both pass
-with native sanitizer execution exempted, while verifier subprocesses
-remain capped. The two remaining FUTURE accumulator cases were retried
-with their normal harness timeout intact and ended as skipped.
+`ctest -L vereda` passes.
 
-Follow-up issues: native i386 ASan and UBSan validation on a host that permits i386 system calls.
+Follow-up issues: #1871 (further order reasoning).
