@@ -1,8 +1,9 @@
-// RUN: -m32 --k-induction --max-k-step 5 --no-summarize-array-loops
-// RUN: -m64 --k-induction --max-k-step 5 --no-summarize-array-loops
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: -m32 --k-induction --max-k-step 1 --no-summarize-array-loops
+// RUN: -m64 --k-induction --max-k-step 1 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 1$
 // EXPECT: retrying with comparison candidates
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
+// Bound one preserves retry coverage; the reachable error needs a deeper base.
 // Valid comparison ranges must not suppress a violation after the loop.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_error(void);

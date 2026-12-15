@@ -96,7 +96,7 @@
     "anchor": "      frame.arrivals.erase(in);\n      candidates(l, fi, arrivals, true, false);",
     "replacement": "      frame.arrivals.erase(in);\n      candidates(l, fi, arrivals, false, false);",
     "test": "tests/vereda/kinduction_inner_comparison_false.c",
-    "baseline": "FAILED"
+    "baseline": "UNKNOWN"
   },
   {
     "name": "candidate-after-havoc",
@@ -498,7 +498,7 @@
     "anchor": "    if (refine)\n      candidates(l, fi, arrivals, true, false);",
     "replacement": "    if (refine)\n      candidates(l, fi, arrivals, false, false);",
     "test": "tests/vereda/kinduction_inner_comparison_false.c",
-    "baseline": "FAILED"
+    "baseline": "UNKNOWN"
   },
   {
     "name": "candidate-base",

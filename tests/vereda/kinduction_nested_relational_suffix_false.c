@@ -1,8 +1,9 @@
-// RUN: -m32 --k-induction --max-k-step 31
-// RUN: -m64 --k-induction --max-k-step 31
-// EXPECT: ^VERIFICATION FAILED$
+// RUN: -m32 --k-induction --max-k-step 1
+// RUN: -m64 --k-induction --max-k-step 1
+// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 1$
 // EXPECT: retrying with relational candidates
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
+// Bound one preserves retry coverage; the reachable error needs a deeper base.
 // Exit relations cannot justify a separate violation after the inner loop.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_error(void);

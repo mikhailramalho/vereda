@@ -753,7 +753,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                     bool *abstracted = nullptr, bool linearOnly = false,
                                     bool propertyFirst = false,
                                     std::optional<StepInputs> *sample = nullptr,
-                                    bool witnessReplay = false) {
+                                    bool witnessReplay = false,
+                                    function_ref<bool()> advanceBase = {}) {
   auto stepInfo = [&]() -> raw_ostream & {
     if (witnessReplay)
       return info() << "Witness replay: ";
@@ -801,7 +802,14 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     retained.reset();
   };
   try {
+    bool advance = false;
     for (;;) {
+      // Refining an arbitrary-state transition supplies no base execution.
+      // Give the reachable prefix one bound between retries, retaining every
+      // step obligation. Only a terminal base verdict can end this step early.
+      if (advance && advanceBase && advanceBase())
+        return false;
+      advance = false;
       if (!retained || !retained->resumable()) {
         candidates.evidence.clear();
         candidates.headers.clear();
@@ -1135,6 +1143,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           stepInfo() << "Reachable inner cut; retrying with its transition in "
                  << cut->second->getParent()->getName() << ":" << cut->second->getName() << "\n";
           retained.reset();
+          advance = true;
           continue;
         }
       }
@@ -1158,6 +1167,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           stepInfo() << "Inconclusive inner transition; retrying with header candidates in "
                  << (*refine)->getParent()->getName() << ":" << (*refine)->getName() << "\n";
           retained.reset();
+          advance = true;
           continue;
         }
         // Conditional updates may defeat SCEV's bounds. Try comparisons only
@@ -1179,6 +1189,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           stepInfo() << "Inconclusive inner transition; retrying with comparison candidates in "
                  << (*compare)->getParent()->getName() << ":" << (*compare)->getName() << "\n";
           retained.reset();
+          advance = true;
           continue;
         }
         // Relations across nested exits also need the enclosing headers.
@@ -1215,6 +1226,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (relations) {
           stepInfo() << "Inconclusive inner transition; retrying with relational candidates\n";
           retained.reset();
+          advance = true;
           continue;
         }
         // An arbitrary iteration may need several predecessor visits to
@@ -1224,6 +1236,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           inductInner = true;
           initialQuery = true;
           retained.reset();
+          advance = true;
           continue;
         }
       }
@@ -2133,8 +2146,14 @@ static int run(int argc, char **argv) {
   std::vector<std::optional<StepInputs>> samples(stepHeaders.size());
   bool additionalHypotheses = false;
   std::map<const BasicBlock *, bool> witnessReached;
+  std::vector<const BasicBlock *> latestFinished;
+  std::vector<bool> latestBaseHolds;
+  bool latestFiniteBase = false;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
-    if (!workers.step() && (unlimitedKSteps || k + kStep <= maxKStep) &&
+    // The base and step bounds can differ after a cooperative retry. Keep
+    // the intervening induction opportunities and reuse the larger exact
+    // prefix; an incremental walk must never move backwards.
+    if (!workers.step() && k > walked && (unlimitedKSteps || k + kStep <= maxKStep) &&
         k < std::min(unwindsAt, nextDoublingBound(walked)))
       continue;
     // Extend the prefix stopped at the cut loop or recursive call when the walk
@@ -2164,6 +2183,11 @@ static int run(int argc, char **argv) {
       baseHolds.assign(data.begin() + flags + 2 * stepHeaders.size(), data.end());
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         witnessReached[stepHeaders[j]] = data[flags + stepHeaders.size() + j];
+      walked = k;
+    } else if (k <= walked) {
+      finishedLoops = latestFinished;
+      baseHolds = latestBaseHolds;
+      finiteBase = latestFiniteBase;
     } else {
       if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
                       kInduction ? &finishedLoops : nullptr,
@@ -2171,8 +2195,11 @@ static int run(int argc, char **argv) {
                       kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
                       kInduction ? &finiteBase : nullptr); r != BoundTooSmall)
         return r;
+      walked = k;
+      latestFinished = finishedLoops;
+      latestBaseHolds = baseHolds;
+      latestFiniteBase = finiteBase;
     }
-    walked = k;
     if (workers.base()) {
       std::vector<char> data(width);
       std::memcpy(data.data(), &k, sizeof(k));
@@ -2303,11 +2330,32 @@ static int run(int argc, char **argv) {
         std::vector<const BasicBlock *> dependencies;
         do {
           bool usedInner = false;
+          std::optional<int> baseResult;
+          auto advanceBase = [&] {
+            if (workers.step() || !incomplete.empty())
+              return false;
+            unsigned next = nextDoublingBound(walked);
+            if (!next)
+              return false;
+            progress("Checking base bound k = " + std::to_string(next) +
+                     " between inductive retries");
+            // The suspended step still refers to this IR even if the base
+            // finishes its walk. Keep the module until both are destroyed.
+            int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
+                        &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase);
+            walked = next;
+            if (r != BoundTooSmall)
+              baseResult = r;
+            return baseResult.has_value();
+          };
           auto result = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
                                       stepCandidates[j], path, stepHeaders[j], j, ++invocation,
                                       &usedInner, linearOnly,
                                       additionalHypotheses && stepHeaders.size() > 1,
-                                      !additionalRecurrences && depth == 1 ? &samples[j] : nullptr);
+                                      !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
+                                      /*witnessReplay=*/false, advanceBase);
+          if (baseResult)
+            return *baseResult;
           if (!result) {
             errs() << "vereda: " << toString(result.takeError()) << "\n";
             return finish(ErrorExit);
