@@ -1,0 +1,16 @@
+// RUN: -m32 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --witness -
+// RUN: -m64 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --witness -
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT-NOT: type: loop_invariant
+// Start just below unsigned wraparound.
+extern unsigned __VERIFIER_nondet_uint(void);
+extern void reach_error(void);
+int main(void) {
+  unsigned value = 4294967294u;
+  while (__VERIFIER_nondet_uint()) {
+    if (value % 2u)
+      reach_error();
+    value += 1u;
+  }
+  return 0;
+}

@@ -1,4 +1,5 @@
 #include "analysis/source_invariant.h"
+#include "analysis/recurrences.h"
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
@@ -913,7 +914,7 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
   std::vector<Candidate> result;
   if (!loop || loop->getHeader() != &header)
     return result;
-  auto propose = [&](const Value *v, ConstantRange range, std::optional<APInt> mod = {}) {
+  auto proposeOne = [&](const Value *v, ConstantRange range, std::optional<APInt> mod) {
     if (!v || range.isFullSet() || range.isEmptySet())
       return;
     if (auto *load = dyn_cast<LoadInst>(v); load && load->isSimple() && !ranges.contains(v))
@@ -925,6 +926,27 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
     Candidate c{&header, {{v, APInt(w, 1)}}, {range}, mod};
     if (!is_contained(result, c))
       result.push_back(std::move(c));
+  };
+  auto propose = [&](const Value *v, ConstantRange range, std::optional<APInt> mod = {}) {
+    SmallVector<const Value *, 8> pending{v};
+    SmallPtrSet<const Value *, 8> seen;
+    while (!pending.empty()) {
+      const Value *value = pending.pop_back_val();
+      if (!value || !seen.insert(value).second)
+        continue;
+      proposeOne(value, range, mod);
+      // If next x is exactly the old y, preserving x's congruence also
+      // needs a claim about y. Follow the finite copy closure, including
+      // cycles. Every member is still only a checked proposal.
+      auto *phi = dyn_cast<PHINode>(value);
+      if (!mod || !phi || phi->getParent() != &header)
+        continue;
+      for (unsigned n = 0; n < phi->getNumIncomingValues(); ++n)
+        if (loop->contains(phi->getIncomingBlock(n)))
+          if (auto *copy = dyn_cast<PHINode>(phi->getIncomingValue(n));
+              copy && copy->getParent() == &header)
+            pending.push_back(copy);
+    }
   };
   auto remainder = [](const Value *v) -> std::optional<APInt> {
     auto *op = dyn_cast<BinaryOperator>(v);
@@ -972,6 +994,16 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
     }
   for (const auto &[value, range] : ranges)
     propose(value, range);
+  // The property expression may already be constant even though its source
+  // recurrence was retained. Reuse the recurrence producer's congruences;
+  // an observed interval cannot express parity. These are proposals for the
+  // same fresh initiation/preservation replay as the comparisons above.
+  for (auto &c : recurrenceCandidates(f, /*additional=*/true))
+    if (c.header == &header && c.modulus &&
+        llvm::all_of(c.terms, [&](const auto &term) {
+          return isa<ConstantInt>(term.first) || ranges.contains(term.first);
+        }) && !is_contained(result, c))
+      result.push_back(std::move(c));
   return result;
 }
 
