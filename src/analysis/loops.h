@@ -63,6 +63,7 @@ private:
   bool collect(llvm::Instruction &inst, unsigned depth, Body &body);
   const llvm::Value *base(const llvm::Value *pointer, const llvm::Loop *l);
 
+  llvm::DominatorTree &dt;
   llvm::TargetLibraryInfo tli;
   llvm::AssumptionCache ac;
   llvm::ScalarEvolution se;

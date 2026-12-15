@@ -109,6 +109,15 @@ if(TARGET libvereda)
   set_tests_properties(vereda/model_dead_reads PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/test_configurations COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_configurations.py")
   set_tests_properties(vereda/test_configurations PROPERTIES LABELS vereda TIMEOUT 30)
+
+  add_executable(vereda-summary-frame-admission summary_frame_admission.cpp)
+  target_link_libraries(vereda-summary-frame-admission PRIVATE libvereda)
+  add_test(NAME vereda/summary_frame_admission COMMAND vereda-summary-frame-admission)
+  set_tests_properties(vereda/summary_frame_admission PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/summary_sparse_witness COMMAND python3
+    "${CMAKE_CURRENT_SOURCE_DIR}/summary_sparse_witness.py"
+    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/summary_sparse_witness PROPERTIES LABELS vereda TIMEOUT 120)
   add_executable(vereda-scalar-summary-trace scalar_summary_trace.cpp)
   target_link_libraries(vereda-scalar-summary-trace PRIVATE libvereda)
   add_test(NAME vereda/scalar_summary_trace COMMAND vereda-scalar-summary-trace)

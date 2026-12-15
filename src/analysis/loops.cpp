@@ -4,6 +4,7 @@
 #include "util/assert.h"
 
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
@@ -15,7 +16,7 @@ namespace vereda::analysis {
 
 Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryInfoImpl &tlii,
              Counted counted, bool threads)
-    : tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
+    : dt(dt), tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
 
 const Summary *Loops::summary(const Loop *l) {
   if (auto it = cache.find(l); it != cache.end())
@@ -226,6 +227,34 @@ std::optional<Summary> Loops::match(const Loop *l) {
             se.getSCEV(st->getPointerOperand()));
         if (ar && ar->getLoop() == l && ar->isAffine())
           sum.address = ar;
+      }
+    }
+    // The frame contract admits just one cell per iteration. Two distinct
+    // addresses in a block that dominates the latch cannot both fit it:
+    // every completed iteration executes both stores.
+    // Unknown and mutually exclusive addresses still go to the frame proof.
+    for (size_t i = 0; i < body.writes.size(); ++i) {
+      auto *a = body.writes[i];
+      // Conditional and callee blocks can be unreachable under the entry
+      // state. Leave them to the guarded trial walk.
+      if (a->getFunction() != header->getParent() ||
+          !dt.dominates(a->getParent(), l->getLoopLatch()))
+        continue;
+      int64_t aOffset;
+      const Value *aBase = GetPointerBaseWithConstantOffset(a->getPointerOperand(), aOffset, dl);
+      for (auto *b : ArrayRef(body.writes).drop_front(i + 1)) {
+        if (a->getParent() != b->getParent())
+          continue;
+        int64_t bOffset;
+        const Value *bBase = GetPointerBaseWithConstantOffset(b->getPointerOperand(), bOffset, dl);
+        if (aBase == bBase && aOffset != bOffset)
+          return std::nullopt;
+        if (a->getFunction() == header->getParent()) {
+          auto *delta = dyn_cast<SCEVConstant>(se.getMinusSCEV(
+              se.getSCEV(a->getPointerOperand()), se.getSCEV(b->getPointerOperand())));
+          if (delta && !delta->getAPInt().isZero())
+            return std::nullopt;
+        }
       }
     }
     sum.stride = size;
