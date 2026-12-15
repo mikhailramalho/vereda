@@ -3424,21 +3424,25 @@ Term Memory::load(State &st, Term p, Type *ty) {
             mayBe(obj, GarbageProvenance))
           low = t.land(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), tame),
                        t.ult(t.sub(bits, t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
-        // Integer bytes include byte-wise copies of pointer representations.
-        // Decode their address against the objects present now, just as an
-        // inttoptr does. Environment and runtime bytes keep their open-world
-        // meaning; they can name memory outside the program. Only once an
-        // address that names no object exists: decoding every integer
-        // load made solving 6-10% slower on programs with none.
-        if (hasNoObjectAddresses && mayBe(obj, IntProvenance))
-          noObject = t.lor(noObject, t.eq(obj, t.bv(IntProvenance, ObjBits)));
-        if (!t.isFalse(noObject)) {
-          noObject = t.land(noObject,
-              t.land(t.eq(object(conv), t.bv(0, ObjBits)),
-                     t.lnot(t.eq(bits, t.bv(0, ptrBits)))));
-          hasNoObjectAddresses |= !t.isFalse(noObject);
-        }
-        firstPageOf.try_emplace(r.id(), r, t.lor(low, noObject));
+        // A stored address that named no object names one now if an object
+        // allocated since covers it, as a fresh conversion would (#75).
+        Term none = noObject, decoded;
+        if (conv)
+          decoded = t.land(t.eq(object(conv), t.bv(0, ObjBits)),
+                           t.lnot(t.eq(bits, t.bv(0, ptrBits))));
+        if (!t.isFalse(noObject))
+          none = noObject = t.land(noObject, decoded);
+        // Integer bytes, as a byte-wise copy of a pointer, decode against the
+        // objects present, as an inttoptr does (#1836); one in the first page
+        // is low already. Only the dereference sees it: stored again, the
+        // bytes stay an integer's and decode again, and keeping it out of
+        // noObjectOf keeps the stored provenance of programs with none of
+        // them constant. Environment and runtime bytes stay open-world.
+        if (conv && mayBe(obj, IntProvenance))
+          none = t.lor(none, t.land(t.land(t.eq(obj, t.bv(IntProvenance, ObjBits)),
+                                           t.uge(bits, t.bv(FirstPage, ptrBits))),
+                                    decoded));
+        firstPageOf.try_emplace(r.id(), r, t.lor(low, none));
         noObjectOf.try_emplace(r.id(), r, noObject);
       }
       return r;

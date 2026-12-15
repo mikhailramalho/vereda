@@ -16,17 +16,19 @@ bytes as a pointer decodes them against the objects present, as an inttoptr
 does, so a byte-wise copy keeps the mark; environment and runtime bytes
 keep their open-world meaning.
 
-Decoding every integer load unconditionally made solving 6-10% slower on
-hash_fun.i (`--unwind 5`, -m32) and memtrack_list_linked, which have no such
-addresses: pointers made from a failed allocation (`&p->l` with `p` null)
-are stored as integer bytes. The load decoding now runs only once an
-address that names no object exists; with that the two tasks time as main.
-The gap left: integer bytes that never passed through an inttoptr (an
-integer memcpy'd into a pointer) before any such address exists are still
-taken as open world.
+Integer bytes loaded as a pointer, such as a memcpy of an integer into a
+pointer or a union's integer member read through its pointer member, decode
+against the objects present at every load, whatever came before. The result
+marks only the loaded pointer's dereference check, not the stored-mark map:
+stored again, the bytes stay an integer's and decode again at the next load.
+A first version fed it into that map and gated it on an earlier no-object
+address; feeding the map made the stored provenance symbolic and solving
+6-25% slower on hash_fun.i (`--unwind 5`, -m32) and memtrack_list_linked,
+and the gate missed bytes loaded before any inttoptr. Now both time as main.
 
 A write through a nondet integer address at or above the first page is now
-an invalid dereference, as natively it is; `mem_lazy_layout_fromaddress`
-turns the pointer check off to keep testing only its aliasing claim.
+an invalid dereference, as natively it is: `mem_lazy_layout_fromaddress_deref`
+expects it, and `mem_lazy_layout_fromaddress` turns the pointer check off to
+keep testing only its aliasing claim.
 
 Follow-up issues: none
