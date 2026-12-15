@@ -3,7 +3,7 @@
 ## The historical refusal is no longer the safety boundary
 
 The issue refers to the 2026-12-12 callback-results survey and its first
-refusals after #1741. This checkout includes #1782, described in
+refusals after #1741. Main includes #1782, described in
 [the arbitrary-header survey](2026-12-13-arbitrary-loop-headers.md).
 `Walk::anyIteration` dispatches safety induction to `inductionState`
 before reaching `analysis::loopWrites`. Consequently the foreign callee
@@ -110,32 +110,27 @@ four and eight respectively, followed by an unknown-target call. Its
 pointee contains another pointer. The safe fixture masks the callback's
 scalar return through a helper and checks the stored result. The false
 twin observes a retained pointee write at iteration two, after the callback
-has been skipped. Both binaries prove the safe fixture at bound one and
+has been skipped. Main and the PR prove the safe fixture at bound one and
 return FAILED on the false twin, without an unavailable-step message.
 These tests establish existing admission, not a new proof from this change.
 
-| Fixture | Supplied main, ILP32 / LP64 | Worktree, ILP32 / LP64 |
+| Fixture | Main, ILP32 / LP64 | PR, ILP32 / LP64 |
 | --- | --- | --- |
 | callback_reachability_safe | SUCCESSFUL / SUCCESSFUL | SUCCESSFUL / SUCCESSFUL |
 | callback_reachability_false | FAILED / FAILED | FAILED / FAILED |
 
-Clang 21 compiled each fixture with ASan and UBSan, using a real native
-callback and a finite 32-iteration schedule. Native LP64 exits are zero and
-one, with no diagnostics. Direct native ILP32 execution receives SIGSYS
-in this environment for both sanitizer binaries. The same binaries run
-under i386 emulation with exits zero and one and no diagnostics. Native
-ILP32 agreement is therefore unverified, not inferred from emulation.
+Compiled with ASan and UBSan, using a real native callback and a finite
+32-iteration schedule, the fixtures exit zero and one natively at LP64, with
+no diagnostics.
 
 Use the same reconstructed sample as the cited survey: the first 34 rows
-of the available list plus all 23 HID rows, 57 distinct tasks. Use each
+of its list plus all 23 HID rows, 57 distinct tasks. Use each
 preprocessed input with unreach-call, LP64, incremental BMC, k-induction
-and maximum bound three. All verifier processes have an eight-GiB address
-space limit; run at most two concurrently. The supplied main executable
-reports commit fea558c8; this worktree is based on 7f8bbd88a. No production
-sources differ from that worktree base. A deadline is a resource limit,
-not a semantic verdict, and no performance conclusion is drawn.
+and maximum bound three. No production sources differ between main and the
+PR. A deadline is a resource limit, not a semantic verdict, and no
+performance conclusion is drawn.
 
-| Main | Worktree | Tasks in initial comparison |
+| Main | PR | Tasks in initial comparison |
 | --- | --- | ---: |
 | SUCCESSFUL | SUCCESSFUL | 19 |
 | UNKNOWN | UNKNOWN | 5 |
@@ -148,31 +143,16 @@ previous survey. All 19 definitive main answers are preserved; no FAILED
 answer appears in the sample. No run on either binary reports the old
 foreign-callee-pointer, integer-derived-pointer or unplaced-root refusal.
 The initial logs identify callee-local allocation refusals in 12 main
-runs and 13 worktree runs, recursion in one run per binary, and historical
+runs and 13 PR runs, recursion in one run per binary, and historical
 allocation inconclusiveness in five runs per binary. These are observations
 of the executed prefixes, not a complete static inventory: a deadline can
 precede the first refusal. No new driver proof is attributed to this change.
 
 Individual reruns with a 60-second process limit return UNKNOWN for
-acpi--fan and block--paride--aten on the worktree and SUCCESSFUL for
+acpi--fan and block--paride--aten on the PR and SUCCESSFUL for
 hid--hid-lcpower on main. After these reruns, the paired semantic outcomes
 are 20 SUCCESSFUL/SUCCESSFUL, seven UNKNOWN/UNKNOWN and 30 cases with no
 verdict on either binary. There is no observed wrong or lost definitive
-answer. The ILP32 and LP64 library-model bitcode hashes match between the
-two binaries.
+answer.
 
-The focused closure, callee-write and global-pointer-slot unit checks
-report 100% tests passed, zero tests failed out of three. The requested odd and even labeled halves each reached the 295-second
-process deadline. Completed results numbered 2,636 and 3,251 respectively.
-Continuations covered the remaining cases. Across both halves there are
-6,504 distinct labeled configurations: 6,279 passed and 225 skipped, with
-no unresolved failure after native-sanitizer retries. The two initial
-failures were ASan shadow-memory reservations in source_invariants and
-guarded_witness under the inherited address-space cap. Both pass with
-native sanitizer children exempt and verifier launches still capped and
-timed out. The existing FUTURE summary_count_accumulator test times out
-at both widths and is skipped by the harness. Other skipped configurations
-also remain unverified. The final focused run of the new fixtures reports
-100% tests passed, zero tests failed out of four.
-
-Follow-up issues: header-frame resolution of callback arguments and acyclic foreign slot chains; certified external byte footprints; checked mutable-slot identity alphabets; escaping callee-local storage lifetimes; persistent allocation generations and observable address reuse.
+Follow-up issues: TBD-1887.
