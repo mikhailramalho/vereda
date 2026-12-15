@@ -1,11 +1,10 @@
 # Witness candidates at source loop entries
 
-Issue #1725 follows #1099 and PR #1709. The supplied main executable and the
-original frontend reproduce six independent rejection paths: unsupported do
-and empty-for source ranges, macro keyword spelling locations, debug bindings
-lost to widening, source locals dead at the header, and sanitizer control flow
-in a marked copy. Remainder expressions also bypassed the frontend's division
-rejection despite having the same zero-divisor and signed-overflow hazards.
+Issue #1725 follows #1099 and PR #1709. The merge includes #1840's do
+insertion and memory-witness support. This change completes empty-for and macro
+source insertion, preserves integer locals at loop entry, and reconstructs
+widened header values. Review also exposed an overbroad division/remainder
+rejection in the frontend; constant nonzero divisors must remain usable.
 
 ## Source insertion
 
@@ -18,9 +17,7 @@ at the expanded loop entry. This preserves macros in the expression and names
 introduced by a for initializer. Linemarkers restore the invocation's exact
 source line and column at the expanded loop keyword, including expansions with
 statements before the keyword. An ambiguous expansion is rejected. A do claim is placed at body entry, before the first iteration and every
-backedge, rather than in the latch condition. Compound bodies receive a marker
-after their opening brace; unbraced statements receive a compound wrapper that
-includes their terminating semicolon and intervening comments. An omitted for
+backedge, rather than in the latch condition. The marker uses #1840's always-true if immediately after the literal do keyword, outside the body's declaration scope. Macro do keywords use the same placement after preprocessing. An omitted for
 condition becomes a marker followed by true. Lexical punctuation scanning
 honors strings, character literals, comments, nested delimiters, and physical
 line splices. The original translation unit is never rewritten for verification.
@@ -28,9 +25,9 @@ line splices. The original translation unit is never rewritten for verification.
 The marked copy is compiled without sanitizer flags. Its only purpose is to
 supply a closed integer expression, whose initiation and preservation are
 checked independently. Sanitizers, their operand checks, and all property
-selection remain on the original program. Both division and remainder are
-rejected in the AST before constant folding, including apparently harmless
-constant remainders. Calls and side effects retain their existing rejection.
+selection remain on the original program. Division and remainder require a nonzero integer constant divisor in the AST.
+Signed division by minus one additionally requires a constant numerator that
+cannot be the minimum signed value; the same rule applies to remainder. Calls and side effects retain their existing rejection.
 
 ## Exact observations of source state
 
@@ -45,10 +42,18 @@ its next ordinary read. Entry-only globals are localized later in the loader;
 a second observation phase covers those new slots before their promotion too. The barrier preserves exactly that source value;
 it does not extrapolate an initializer across a loop.
 
+The observer declaration has `memory(inaccessiblemem: readwrite) nounwind willreturn`,
+so temporary calls preserve the observed function's ordinary-memory and return attributes.
 After the optimization pipeline, every observation call is removed. Its SSA
 operand becomes a debug value on a dedicated inert entry anchor (freezing the
 constant false). The anchor distinguishes these captured entry bindings from
 ordinary debug updates belonging to instructions executed inside the header.
+Binding collection also reads records on the first ordinary instruction for
+unobserved pointers, while captured integer bindings retain precedence.
+Pointer phis and dominating pointer instructions remain admissible bindings.
+Alloca leaves denote addresses both during header reconstruction and in the
+subsequent private-expression binding phase. This
+preserves the memory-witness support brought in by the merge.
 The program retains no observation load from memory: only promotable slots
 were observed. No new safety checks are inserted and no existing check is
 removed by the observation mechanism. The option is enabled only for an input
@@ -67,8 +72,8 @@ initiation, preservation, and candidate-refutation obligations are unchanged.
 
 The observation call can be implemented as a no-op accepting its scalar
 argument. Optimizations must preserve that permitted implementation too, so
-removing the calls after optimization selects a legal execution of the ghost
-extension rather than imposing a constraint on program state. A candidate is
+removing the calls after optimization selects a legal execution of the observed
+program rather than imposing a constraint on program state. A candidate is
 a predicate of those observed values. Entry and backedge obligations establish
 that predicate before it can support a safety proof; a refuted predicate is
 discarded. Reconstructing a header expression from the arrival's own leaves is
@@ -80,17 +85,18 @@ integer width, or identify declarations by LLVM temporary numbering.
 
 ## Regression evidence
 
-Six safe/failing pairs cover do, empty for, macro keyword, unsigned-char
+Five safe/failing pairs cover empty for, macro keyword, unsigned-char
 widening, overwritten header locals, and sanitized candidate arithmetic. Each
-pair runs at both target widths. The all-checks pair additionally runs with
-all properties enabled. The safe programs maintain a masked relation even
+pair runs at both target widths. “All-checks mode” refers only to the extra test
+RUN lines in kinduction_marker_all with `--property all -DALL_CHECKS`.
+The safe programs maintain a masked relation even
 between iterations where a property is checked; the twins violate it before
 the third checked bound. A false witness must be refuted, never trusted.
 Frontend tests also exercise macro for/do keywords, variadic for-header macros,
 whole-loop macros, promoted unsigned-char globals and their failing twin,
 conditions that update a variable after the entry observation, an unbraced do with a
 comment before its semicolon, nested semicolons in a for initializer's struct
-definition, and remainder rejection before folding.
+definition, and constant-divisor validation before folding.
 
 The older witness fixtures had stale physical line numbers, so several were
 testing rejection instead of their named expression. Their locations now name
@@ -101,10 +107,9 @@ root, avoiding interference from stale-temporary cleanup in concurrent runs.
 
 The sanitizer executions use a deterministic implementation of the nondeterministic
 builtin and a trapping implementation of the assertion builtin. Native 64-bit
-ASan+UBSan executions agree with every expectation. Native 32-bit executions
-are blocked by the execution sandbox's i386 syscall restriction (SIGSYS);
-the same 32-bit sanitizer binaries agree under qemu-i386. This is supplemental
-execution evidence, not a claim of native 32-bit validation.
+ASan+UBSan executions agree with every expectation. Fresh executions of all
+25 distinct frontend-test programs also agree: 17 safe exits and eight deliberate
+traps, with no sanitizer diagnostic.
 
 A quadratic probe exposed the existing product abstraction: symbolic products
 become uninterpreted functions without exact refinement and can refute an
@@ -112,25 +117,30 @@ otherwise inductive quadratic claim. This issue does not change that separate
 abstraction. The regression sources instead use bitvector relations
 that exercise the new binding mechanism without requiring product refinement.
 
-The final focused suite has 51 tests: zero failures and one existing FUTURE
-skip without a supplied witness. Comparing 56 configurations with the supplied
-main executable, using the same frontend for both, preserves every definite
-answer and adds six SUCCESSFUL answers: dead-header locals, widened locals,
-and promoted bytes, each at both target widths. The original frontend and main
-return UNKNOWN on all twelve safe shape/width reproductions. No wrong verdict
-was observed. Four prepared local/promoted byte modules also pass LLVM's IR
-verifier at both widths.
+The focused witness/marker suite completes 189 tests: 187 pass, one retains its
+existing FUTURE skip, and one cannot execute its native 32-bit validation in
+this environment. Both witness_input widths and all four do-witness runs pass.
+The 24 marker configurations compared with the main executable preserve every
+definite verdict and add four proofs: dead-header and widened locals at both
+widths. All ten remaining marker sources, including the two extra all-checks
+executions, agree with native 64-bit ASan+UBSan results.
 
-The prescribed 295-second odd/even full-label runs hit their outer limits, so
-their unfinished tests were resumed in bounded batches. Interrupted cases were
-retried individually, allowing the existing regression timeout to finish.
-All 6528 tests have a completed result: half one has 3151 passed and 113 skipped;
-half two has 3154 passed and 110 skipped. There are no reported failures.
-The two accumulator RUNs are skipped after their 300-second regression timeout;
-they did not yield a verified verdict. Other skips retain their existing test
-modes. The first initial half precedes the final promoted-global and entry-anchor
-adjustment; affected witness cases are rerun in the final focused suite.
-Native i386 execution and the skipped cases remain validation limitations,
-rather than weakened checks.
+An additional 82 width configurations cover C witness fixtures whose RUN lines
+do not already request both widths. Of these, 76 meet their existing expectations
+and two retain the nonlinear-without-witness FUTURE skip. Two 32-bit runs emit
+the correct ILP32 metadata instead of the fixtures' LP64-only expectation.
+The long-based INT64_MIN fixture correctly becomes safe with 32-bit long, and
+Clang rejects the __int128 fixture for i386. These are width-specific fixture
+limitations; they do not establish an incorrect verifier answer.
 
-Follow-up issues: Extend observations to memory cells; refine symbolic products for nonlinear candidate preservation; execute the 32-bit sanitizer twins natively on a host permitting the i386 syscall ABI; rerun the timed-out accumulator cases on the benchmark host.
+Individual before/after outcomes and remaining execution limitations are
+recorded in REPORT.md. The duplicate do twins were removed in favor of #1840's safe and
+failing fixtures; macro and unbraced do coverage remains in witness_input.py. Its relational
+do safe/failing cases also retain the removed twins' distinct relation between
+two changing locals.
+The entry anchor and its binding precedence address the same do-loop binding
+failure as PR #1867's first-record rule, so that PR is unnecessary for that fix
+once this change lands. This conclusion concerns its binding fix, not unrelated
+work that might later be added to that branch.
+
+Follow-up issues: #1902.

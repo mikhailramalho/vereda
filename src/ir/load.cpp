@@ -5769,6 +5769,9 @@ static SmallVector<Function *, 4> keepWitnessLocals(Module &m, bool promotedGlob
           observer = Function::Create(FunctionType::get(b.getVoidTy(), {type}, false),
                                       GlobalValue::ExternalLinkage,
                                       "__vereda_observe_local", m);
+          observer->setMemoryEffects(MemoryEffects::inaccessibleMemOnly(ModRefInfo::ModRef));
+          observer->addFnAttr(Attribute::NoUnwind);
+          observer->addFnAttr(Attribute::WillReturn);
           observers.push_back(observer);
         }
         auto *call = b.CreateCall(observer, {b.CreateLoad(type, slot)});

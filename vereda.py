@@ -284,8 +284,7 @@ class MacroLoop(ValueError):
 
 def source_tokens(text, start):
     """C punctuation/literals with physical offsets, after line splicing.
-    Comments and quoted punctuation must not delimit a loop's condition or
-    the semicolon following an AST statement's last token."""
+    Comments and quoted punctuation must not delimit an empty for condition."""
     logical, positions = bytearray(), []
     i = start
     while i < len(text):
@@ -305,8 +304,8 @@ def source_tokens(text, start):
 
 
 def splice_loop_marker(text, tree, loc, value):
-    """Use clang's loop ranges to insert a condition or body-entry marker.
-    A comma needs no closing delimiter when the condition ends in a macro."""
+    """Insert at a while/for condition, or before a do body. Each prefix
+    leaves the original statement and its closing delimiters intact."""
     lines = [0] + [m.end() for m in re.finditer(b"\n", text)]
     line, col = loc.get("line"), loc.get("column")
     if type(line) is not int or type(col) is not int or not 1 <= line <= len(lines):
@@ -315,6 +314,7 @@ def splice_loop_marker(text, tree, loc, value):
     if col <= 0 or offset >= (lines[line] if line < len(lines) else len(text)):
         raise ValueError("invalid column")
 
+    matches = []
     pending = [(tree, None)]
     while pending:
         node, function = pending.pop()
@@ -334,6 +334,17 @@ def splice_loop_marker(text, tree, loc, value):
         if "expansionLoc" in node["range"]["begin"] and offset in (
                 begin["offset"], expansion.get("offset")):
             raise MacroLoop(begin["offset"], function)
+        if kind == "DoStmt" and loc.get("function", function) == function:
+            begin = node.get("range", {}).get("begin", {})
+            # Only a literal main-file keyword has an unambiguous insertion
+            # point. In particular, never insert inside a macro spelling.
+            start = begin.get("offset")
+            if (start == offset and "includedFrom" not in begin and
+                    begin.get("tokLen") == 2 and text[start:start + 2] == b"do"):
+                # The always-true if visits the marker before the body,
+                # outside its declaration scope, including on first entry.
+                matches.append((start + 2, f" if ((__vereda_marker(({value})), 1)) "))
+            continue
         if kind == "ForStmt" and not first:
             # A missing condition is true. Find its slot with C tokens,
             # ignoring semicolons in strings and comments and nested parens.
@@ -353,23 +364,10 @@ def splice_loop_marker(text, tree, loc, value):
             continue
         start = first["offset"]
         if offset in (begin["offset"], start):
-            if kind == "DoStmt":
-                # A do invariant describes the body entry, before the first
-                # iteration as well as every backedge, not the latch test.
-                body = children[0]
-                if body.get("kind") == "CompoundStmt":
-                    start += first.get("tokLen", 1)
-                    return text[:start] + f" __vereda_marker(({value})); ".encode() + text[start:]
-                end = body["range"]["end"]
-                end = end.get("expansionLoc", end)
-                stop = end["offset"] + end.get("tokLen", 1)
-                for word, _, token_end in source_tokens(text, stop):
-                    if word == b";":
-                        stop = token_end
-                    break
-                return (text[:start] + f"{{ __vereda_marker(({value})); ".encode()
-                        + text[start:stop] + b" }" + text[stop:])
-            return text[:start] + f"__vereda_marker(({value})), ".encode() + text[start:]
+            matches.append((start, f"__vereda_marker(({value})), "))
+    if len(matches) == 1:
+        start, prefix = matches[0]
+        return text[:start] + prefix.encode() + text[start:]
     raise ValueError("location is not a supported loop or condition")
 
 
@@ -387,7 +385,74 @@ def clang_tree(cmd, source):
     return json.loads(ast.stdout)
 
 
-def check_marker(tree):
+def integer_bounds(node, long_bits):
+    info = node.get("type", {})
+    spelling = info.get("desugaredQualType", info.get("qualType", ""))
+    bits = (128 if "__int128" in spelling else 64 if "long long" in spelling
+            else long_bits if "long" in spelling else 16 if "short" in spelling
+            else 8 if "char" in spelling else 1 if spelling == "_Bool" else 32)
+    unsigned = "unsigned" in spelling or spelling == "_Bool"
+    return (0, (1 << bits) - 1) if unsigned else (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+
+
+def integer_constant(node, long_bits):
+    """Evaluate integer constant arithmetic without treating C overflow as math."""
+    kind, children = node.get("kind"), node.get("inner", [])
+    low, high = integer_bounds(node, long_bits)
+
+    def converted(value):
+        if value is None:
+            return None
+        if low == 0:
+            return value % (high + 1)
+        return value if low <= value <= high else None
+
+    if kind in ("IntegerLiteral", "CharacterLiteral", "ConstantExpr") and "value" in node:
+        return int(node["value"])
+    if kind in ("ParenExpr", "ImplicitCastExpr", "CStyleCastExpr") and len(children) == 1:
+        if kind != "ParenExpr" and node.get("castKind") not in (
+                "NoOp", "IntegralCast", "IntegralToBoolean", "LValueToRValue"):
+            return None
+        value = integer_constant(children[0], long_bits)
+        if node.get("castKind") == "IntegralToBoolean" and value is not None:
+            return int(bool(value))
+        return converted(value)
+    values = [integer_constant(child, long_bits) for child in children]
+    if any(value is None for value in values):
+        return None
+    if kind == "UnaryOperator" and len(values) == 1:
+        value = values[0]
+        operation = {"+": lambda: value, "-": lambda: -value,
+                     "~": lambda: ~value, "!": lambda: int(not value)}.get(node.get("opcode"))
+        return converted(operation()) if operation else None
+    if kind == "BinaryOperator" and len(values) == 2:
+        left, right = values
+        opcode = node.get("opcode")
+        if opcode in ("/", "%"):
+            operand_low, _ = integer_bounds(children[0], long_bits)
+            if right == 0 or (operand_low < 0 and left == operand_low and right == -1):
+                return None
+            quotient = (abs(left) // abs(right)) * (-1 if (left < 0) != (right < 0) else 1)
+            return converted(quotient if opcode == "/" else left - quotient * right)
+        if opcode in ("<<", ">>"):
+            operand_low, operand_high = integer_bounds(children[0], long_bits)
+            bits = operand_high.bit_length() + (operand_low < 0)
+            if not 0 <= right < bits or left < 0:
+                return None
+            return converted(left << right if opcode == "<<" else left >> right)
+        operation = {"+": lambda: left + right, "-": lambda: left - right,
+                     "*": lambda: left * right, "&": lambda: left & right,
+                     "|": lambda: left | right, "^": lambda: left ^ right,
+                     "==": lambda: int(left == right), "!=": lambda: int(left != right),
+                     "<": lambda: int(left < right), "<=": lambda: int(left <= right),
+                     ">": lambda: int(left > right), ">=": lambda: int(left >= right),
+                     "&&": lambda: int(bool(left) and bool(right)),
+                     "||": lambda: int(bool(left) or bool(right))}.get(opcode)
+        return converted(operation()) if operation else None
+    return None
+
+
+def check_marker(tree, long_bits=64):
     # Reject these before promotion or folding can erase the offending operation.
     pending = [tree]
     while pending:
@@ -408,7 +473,14 @@ def check_marker(tree):
                     arg.get("opcode") in ("=", "++", "--"):
                 raise ValueError("side effect or call in expression")
             if arg.get("opcode") in ("/", "%"):
-                raise ValueError("potentially undefined division or remainder")
+                operands = arg.get("inner", [])
+                divisor = integer_constant(operands[1], long_bits) if len(operands) == 2 else None
+                minimum, _ = integer_bounds(arg, long_bits)
+                # Signed division and remainder both overflow at MIN / -1.
+                numerator = integer_constant(operands[0], long_bits) if operands else None
+                if divisor is None or divisor == 0 or (minimum < 0 and divisor == -1 and
+                                                       (numerator is None or numerator == minimum)):
+                    raise ValueError("potentially undefined division or remainder")
             args.extend(arg.get("inner", []))
         return
     raise ValueError("missing marker call")
@@ -508,7 +580,7 @@ def compile_markers(args, flags, source, tmp, run):
                 copy = os.path.join(tmp, "marked.i")
             with open(copy, "wb") as f:
                 f.write(marked)
-            check_marker(clang_tree(cmd, copy))
+            check_marker(clang_tree(cmd, copy), 32 if args.m32 and not args.m64 else 64)
             ir = os.path.join(tmp, f"marker-{i}.bc")
             if run(cmd + [copy, "-o", ir]):
                 raise ValueError("clang rejected the expression")
