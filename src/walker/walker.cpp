@@ -238,30 +238,51 @@ struct Conversion {
 
 // The conversions of format f in order. A printf format's flags and
 // precision read as unknown conversions, which still finds each %n.
-static SmallVector<Conversion, 4> conversions(StringRef f) {
+static SmallVector<Conversion, 4> conversions(StringRef f, bool *complete = nullptr) {
+  if (complete)
+    *complete = true;
   SmallVector<Conversion, 4> out;
   for (size_t i = 0; i < f.size(); ++i) {
-    if (f[i] != '%' || ++i == f.size() || f[i] == '%')
+    if (f[i] != '%')
+      continue;
+    if (++i == f.size()) {
+      if (complete)
+        *complete = false;
+      break;
+    }
+    if (f[i] == '%')
       continue;
     Conversion cv;
     cv.position = formatPosition(f, i);
-    cv.suppressed = f[i] == '*';
+    cv.suppressed = i < f.size() && f[i] == '*';
     i += cv.suppressed;
     for (; i < f.size() && isDigit(f[i]); ++i)
       cv.width = cv.width * 10 + (f[i] - '0');
     size_t from = i;
     for (; i < f.size() && StringRef("hljztLqm").contains(f[i]); ++i)
       cv.alloc |= f[i] == 'm';
-    if (i == f.size())
+    if (i == f.size()) {
+      if (complete)
+        *complete = false;
       break;
+    }
     cv.length = f.slice(from, i);
     cv.conv = f[i];
     if (cv.conv == 'S' || cv.conv == 'C') {
       cv.conv = toLower(cv.conv);
       cv.length = "l";
     }
-    if (cv.conv == '[') // the set may start with ] or ^]
-      i = std::min(f.find(']', i + (f.substr(i + 1).starts_with("^") ? 3 : 2)), f.size());
+    if (cv.conv == '[') { // the set may start with ] or ^]
+      size_t first = i + 1;
+      if (first < f.size() && f[first] == '^')
+        ++first;
+      if (first < f.size() && f[first] == ']')
+        ++first;
+      size_t end = f.find(']', first);
+      if (end == StringRef::npos && complete)
+        *complete = false;
+      i = std::min(end, f.size());
+    }
     out.push_back(cv);
   }
   return out;
@@ -6634,7 +6655,8 @@ private:
           formats.emplace_back(when, "");
           return;
         }
-        auto bytes = stringBytes(c.getContext(), p, st);
+        auto bytes = stringBytes(c.getContext(), p, st, UINT64_MAX,
+                                 MaxStringRead);
         if (bytes && !bytes->terminated && all_of(bytes->bytes, [&](Term b) {
               return t.constant(b) && !t.constant(b)->isZero();
             })) {
@@ -7239,7 +7261,8 @@ private:
           }
         } else if (libc && f[i] == 's' && l.empty() && wide.empty() &&
                    a->getType()->isPointerTy() && field) {
-          auto bytes = stringBytes(c.getContext(), enc.value(a), input);
+          auto bytes = stringBytes(c.getContext(), enc.value(a), input,
+                                   UINT64_MAX, MaxStringRead);
           Term size;
           if (bytes && bytes->terminated) {
             size = t.bv(bytes->bytes.size(), 32);
@@ -7253,7 +7276,7 @@ private:
           }
           auto range =
               conversionLength(f[i], l, a, precision, alternate, sign, grouped,
-                               ptr, cNumeric, checked, true, input);
+                               ptr, cNumeric, checked, f.substr(i).contains('%'), input);
           length(fieldWidth.value_or(0),
                  range ? std::optional(std::max(range->second,
                                                 fieldWidth.value_or(limit)))
@@ -7355,6 +7378,15 @@ private:
       return std::nullopt;
     // Validate before making any effects. Reuse printf's argument grammar.
     unsigned need = 0;
+    auto fieldFits = [&](size_t &i) {
+      uint64_t value = 0;
+      for (; i < f.size() && isDigit(f[i]); ++i) {
+        if (value > (uint64_t(INT_MAX) - (f[i] - '0')) / 10)
+          return false;
+        value = value * 10 + f[i] - '0';
+      }
+      return true;
+    };
     for (size_t i = 0; i < f.size(); ++i) {
       if (f[i] != '%')
         continue;
@@ -7370,8 +7402,8 @@ private:
         ++i;
         formatPosition(f, i);
       }
-      while (i < f.size() && isDigit(f[i]))
-        ++i;
+      if (!fieldFits(i))
+        return std::nullopt;
       if (i < f.size() && f[i] == '.') {
         ++i;
         if (i < f.size() && f[i] == '*') {
@@ -7379,8 +7411,8 @@ private:
           ++i;
           formatPosition(f, i);
         }
-        while (i < f.size() && isDigit(f[i]))
-          ++i;
+        if (!fieldFits(i))
+          return std::nullopt;
       }
       size_t lengthStart = i;
       while (i < f.size() && StringRef("hljztq").contains(f[i]))
@@ -7421,9 +7453,12 @@ private:
           t.land(active, t.land(t.ult(len, cap), t.lnot(t.eq(count, zero))));
       storeChecks(c, writesBytes, mem.advance(dest, enc.resize(len, w, false)),
                   1, st);
-      lengthCheck(c, active, enc.resize(minimum(cap, end), w, false), {dest},
-                  "dereference failure: formatted output exceeds object bounds",
-                  checks::Property::ArrayBounds);
+      // The first and last byte cover the contiguous store range. Use the
+      // ordinary store check so its property identity and diagnostic survive
+      // replacing the C formatter's loop with this summary.
+      Term last = t.sub(minimum(cap, end), one);
+      storeChecks(c, writesBytes,
+                  mem.advance(dest, enc.resize(last, w, false)), 1, st);
       for (uint64_t k = 0; k < room; ++k) {
         Term index = t.bv(k, 64);
         Term touched = t.land(
@@ -7448,8 +7483,8 @@ private:
     auto decimal = [&](size_t &i) {
       uint64_t result = 0;
       for (; i < f.size() && isDigit(f[i]); ++i) {
-        if (result > (uint64_t(INT_MAX) - (f[i] - '0')) / 10)
-          throw Unsupported("unrepresentable formatted field");
+        assert(result <= (uint64_t(INT_MAX) - (f[i] - '0')) / 10 &&
+               "field checked before effects");
         result = result * 10 + f[i] - '0';
       }
       return t.bv(result, 64);
@@ -7647,16 +7682,15 @@ private:
                                  Term guard, memory::State &st) {
     if (!name.ends_with("sscanf"))
       return std::nullopt;
-    auto items = conversions(f);
-    bool integers = any_of(items, [](const Conversion &cv) {
-      return StringRef("diuoxX").contains(cv.conv);
-    });
+    // Eligibility is decided before any conversion writes memory or emits
+    // checks. Calls outside this grammar keep the established havoc model.
+    bool complete;
+    auto items = conversions(f, &complete);
+    if (!complete)
+      return std::nullopt;
     for (const Conversion &cv : items)
       if (cv.alloc || !StringRef("diuoxXncs[").contains(cv.conv) ||
           (StringRef("cs[").contains(cv.conv) && !cv.length.empty())) {
-        if (integers)
-          throw Unsupported(
-              "integer sscanf mixed with an unmodelled conversion");
         return std::nullopt;
       }
     Term source = enc.value(c.getArgOperand(0));
@@ -7690,9 +7724,20 @@ private:
         }
       }
     }
-    auto input = stringBytes(c.getContext(), source, st);
-    if (!input)
-      throw Unsupported("integer sscanf source has no finite object extent");
+    auto input = stringBytes(c.getContext(), source, st, UINT64_MAX,
+                             MaxStringRead);
+    // The byte at the object boundary is not an implicit end of input.
+    // Without a known terminator retain the opaque scanner, rather than
+    // inventing EOF or expanding a parser over arbitrary runtime strings.
+    if (!input || !input->terminated)
+      return std::nullopt;
+    // Selecting a byte at a symbolic cursor makes this parser quadratic in
+    // symbolic input bytes. Keep the existing symbolic string-read domain;
+    // larger inputs retain scan's conversion-sized havoc. Concrete strings
+    // still fold their cursors and can use the full string-read domain.
+    if (input->bytes.size() > MaxSymbolicStringRead &&
+        any_of(input->bytes, [&](Term b) { return !t.constant(b); }))
+      return std::nullopt;
     for (Term &b : input->bytes)
       b = enc.assuming(t.given(b, guard, true));
     unsigned w = mem.pointerBits(), arg = c.getFunctionType()->getNumParams();
@@ -7748,8 +7793,7 @@ private:
       size_t from = i;
       while (i < f.size() && StringRef("hljztLq").contains(f[i]))
         ++i;
-      if (i == f.size())
-        throw Unsupported("incomplete sscanf conversion");
+      assert(i < f.size() && "conversion checked before effects");
       StringRef l = f.slice(from, i);
       char cv = f[i];
       unsigned bits = l == "hh"                                       ? 8
@@ -7767,8 +7811,7 @@ private:
           ++i;
         while (i < f.size() && f[i] != ']')
           ++i;
-        if (i == f.size())
-          throw Unsupported("unterminated sscanf scanset");
+        assert(i < f.size() && "scanset checked before effects");
         set = f.slice(first + inverted, i);
       }
       if (StringRef("cs[").contains(cv)) {

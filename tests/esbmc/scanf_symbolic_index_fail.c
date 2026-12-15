@@ -13,3 +13,6 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/scanf_symbolic_index_fail
 // EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict SUCCESSFUL
+// The program is safe: sscanf writes exactly what the source string gives, so the assertion holds. ESBMC's FAILED comes from its havoc of scanf destinations.

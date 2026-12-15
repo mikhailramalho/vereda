@@ -4917,8 +4917,13 @@ void Memory::set(State &st, Term p, Term byte, uint64_t n) {
     writeInitRange(st, p, n, t.boolean(true));
   if (fillObject(st, p, byte, n) || fillRange(st, p, byte, n))
     return;
-  if (n > MaxBytes)
-    throw Unsupported("a fill of " + std::to_string(n) + " bytes, not of a whole object");
+  if (n > MaxBytes) {
+    // The range representation also covers nullable and symbolic pointers.
+    // In multi-property mode an invalid access can continue after its check;
+    // its size must not turn already collected violations into UNKNOWN.
+    set(st, p, byte, t.bv(n, ptrBits), std::nullopt);
+    return;
+  }
   setBytes(st, p, byte, n);
 }
 
