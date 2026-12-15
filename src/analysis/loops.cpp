@@ -285,6 +285,43 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
     return std::nullopt;
+  // Recognise a deterministic modular fold independently of SCEV. The
+  // representative iteration need not know its partial total: nothing in
+  // the body may observe it except this wrapping add/subtract. Calls and
+  // writes would invalidate congruence of the scanned sequences.
+  for (PHINode &phi : header->phis()) {
+    if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)))
+      continue;
+    auto *update = dyn_cast<BinaryOperator>(phi.getIncomingValueForBlock(l->getLoopLatch()));
+    if (sum.fold || !body.writes.empty() || body.nondet || !l->isInnermost() ||
+        !update || (update->getOpcode() != Instruction::Add &&
+                    update->getOpcode() != Instruction::Sub) ||
+        update->hasNoSignedWrap() || update->hasNoUnsignedWrap())
+      return std::nullopt;
+    Value *addend = update->getOperand(1);
+    if (update->getOperand(0) != &phi) {
+      if (update->getOpcode() != Instruction::Add || addend != &phi)
+        return std::nullopt;
+      addend = update->getOperand(0);
+    }
+    for (User *user : phi.users())
+      if (auto *i = dyn_cast<Instruction>(user); l->contains(i) && i != update)
+        return std::nullopt;
+    for (User *user : update->users())
+      if (user != &phi)
+        return std::nullopt;
+    for (BasicBlock *bb : l->blocks()) {
+      // No conditional writes, early exits, assumptions or hidden effects.
+      if (bb != header && !isa<UncondBrInst>(bb->getTerminator()))
+        return std::nullopt;
+      for (Instruction &i : *bb)
+        if (isa<CallBase>(i))
+          return std::nullopt;
+    }
+    sum.fold = &phi;
+    sum.addend = addend;
+    sum.subtract = update->getOpcode() == Instruction::Sub;
+  }
   return sum;
 }
 
