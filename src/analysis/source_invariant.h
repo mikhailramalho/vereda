@@ -8,6 +8,7 @@ namespace llvm { class Loop; class DominatorTree; }
 
 namespace vereda::analysis {
 // No expression when debug information cannot name the header state exactly.
+// Optional Clang JSON evidence records CU paths, source names, linkage and types.
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &candidate, llvm::StringRef declarations = {},
     const ir::WitnessBits *bits = nullptr);

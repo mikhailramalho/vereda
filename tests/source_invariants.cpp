@@ -215,12 +215,68 @@ exit:
         missing.ifSignedLE = std::pair{zero, unavailableModule->getFunction("f")->getArg(1)};
         assert(!sourceInvariant(missing));
       }
+      // Evidence identifies the original CU and source names, including
+      // internal symbols renamed by llvm-link. Reject mismatched evidence.
+      {
+        auto late = text;
+        auto loc = late.find("line: 1, type: !4");
+        late.replace(loc, std::string("line: 1").size(), "line: 20");
+        auto linked = parseAssemblyString(late, diagnostic, context);
+        assert(linked);
+        auto *function = linked->getFunction("f");
+        function->setLinkage(GlobalValue::InternalLinkage);
+        function->setName("f.1");
+        auto *global = linked->getGlobalVariable("i", true);
+        global->setName("i.1");
+        Candidate renamed{&*std::next(function->begin()), {{global, APInt(width, 1)}}, c.allowed};
+        const std::string evidence = R"([{"unit":"/test.c","function":"f",
+          "function_local":true,"object":"i","object_local":true,"type":"integer"}])";
+        assert(!sourceInvariant(renamed));
+        assert(sourceInvariant(renamed, evidence));
+        assert(sourceInvariant(renamed, evidence)->first.function == "f");
+        for (const std::string &field : {"/test.c", "function_local", "object_local", "integer"}) {
+          auto wrong = evidence;
+          wrong.replace(wrong.find(field), field.size(), "wrong");
+          assert(!sourceInvariant(renamed, wrong));
+        }
+        assert(!sourceInvariant(renamed, "not JSON"));
+        // Even identical CU paths cannot make another TU's internal object
+        // the binding in this function. External linkage deliberately can.
+        auto foreignText = late;
+        auto units = foreignText.find("!llvm.dbg.cu = !{!2}");
+        foreignText.replace(units, std::string("!llvm.dbg.cu = !{!2}").size(),
+                            "!llvm.dbg.cu = !{!2, !15}");
+        auto scope = foreignText.find("name: \"i\", scope: !2");
+        foreignText.replace(scope, std::string("name: \"i\", scope: !2").size(),
+                            "name: \"i\", scope: !15");
+        foreignText += R"(
+!15 = distinct !DICompileUnit(language: DW_LANG_C11, file: !3, producer: "other", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+)";
+        auto foreignModule = parseAssemblyString(foreignText, diagnostic, context);
+        assert(foreignModule);
+        auto *foreignFunction = foreignModule->getFunction("f");
+        foreignFunction->setLinkage(GlobalValue::InternalLinkage);
+        auto *foreignGlobal = foreignModule->getGlobalVariable("i", true);
+        Candidate foreignCell{&*std::next(foreignFunction->begin()),
+                              {{foreignGlobal, APInt(width, 1)}}, c.allowed};
+        assert(!sourceInvariant(foreignCell, evidence));
+        foreignGlobal->setLinkage(GlobalValue::ExternalLinkage);
+        auto externalEvidence = evidence;
+        auto linkage = externalEvidence.find("object_local\":true");
+        externalEvidence.replace(linkage, std::string("object_local\":true").size(),
+                                 "object_local\":false");
+        assert(sourceInvariant(foreignCell, externalEvidence));
+      }
       // A snapshot may be read as the cell only if every path to the
       // header preserves it, including the first entry and the backedge.
+      for (bool alias : {false, true})
       for (unsigned write : {0u, 1u, 2u}) {
         auto ir = text;
         std::string ty = "i" + std::to_string(width);
-        std::string store = "  store " + ty + " 1, ptr @i\n";
+        if (alias)
+          ir.insert(0, "@alias = internal alias " + ty + ", ptr @i\n");
+        std::string store = "  store " + ty + " 1, ptr " +
+                            (alias ? "@alias\n" : "@i\n");
         ir.insert(ir.find("  br label %head"), "  %snapshot = load " + ty +
                   ", ptr @i\n" + (write == 1 ? store : ""));
         if (write == 2)

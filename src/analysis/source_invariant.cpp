@@ -5,6 +5,8 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/JSON.h>
+#include <llvm/Support/Path.h>
 
 using namespace llvm;
 
@@ -62,8 +64,63 @@ const GlobalVariable *stableCell(const LoadInst &load, const BasicBlock *header)
   return g;
 }
 
+// The source name and linkage identify a declaration within its original CU.
+// LLVM may rename internal symbols while linking; those names are not C names.
+std::string unitPath(const DICompileUnit *unit) {
+  if (!unit || !unit->getFile())
+    return {};
+  SmallString<256> path(unit->getFile()->getFilename());
+  if (!sys::path::is_absolute(path)) {
+    path = unit->getFile()->getDirectory();
+    sys::path::append(path, unit->getFile()->getFilename());
+  }
+  sys::path::remove_dots(path, true);
+  return path.str().str();
+}
+
+bool declaredGlobal(const Function &f, const GlobalVariable &g,
+                    const DIGlobalVariable &global, StringRef declarations) {
+  auto *sp = f.getSubprogram();
+  if (!sp || !sp->getUnit() || !isa<DICompileUnit>(global.getScope()))
+    return false;
+  auto parsed = json::parse(declarations);
+  if (!parsed) {
+    consumeError(parsed.takeError());
+    return false;
+  }
+  auto *records = parsed->getAsArray();
+  if (!records)
+    return false;
+  for (const auto &record : *records) {
+    auto *r = record.getAsObject();
+    if (!r || r->getString("unit") != unitPath(sp->getUnit()) ||
+        r->getString("function") != sp->getName() ||
+        r->getBoolean("function_local") != f.hasLocalLinkage() ||
+        r->getString("object") != global.getName() ||
+        r->getBoolean("object_local") != g.hasLocalLinkage())
+      continue;
+    auto *type = dyn_cast_or_null<DIBasicType>(ir::stripTypedefs(global.getType()));
+    auto sourceType = r->getString("type");
+    if (!type || !sourceType)
+      continue;
+    StringRef spelling = *sourceType;
+    spelling.consume_front("const ");
+    if (spelling != type->getName())
+      continue;
+    if (g.hasLocalLinkage()) {
+      if (global.getScope() != sp->getUnit())
+        continue;
+    } else if (g.getName() != global.getName()) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
-                                    const DILocation *point, unsigned width) {
+                                    const DILocation *point, unsigned width,
+                                    bool declarationIdentity = false) {
   if (!var || !identifier(var->getName()))
     return std::nullopt;
   if (isa<DILocalScope>(var->getScope()) && !contains(var->getScope(), point->getScope()))
@@ -99,12 +156,16 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
       if (auto *d = dyn_cast<DbgVariableRecord>(&rec); d && clashes(d->getVariable()))
         return std::nullopt;
   }
-  for (const GlobalVariable &global : f.getParent()->globals()) {
-    SmallVector<DIGlobalVariableExpression *, 2> debug;
-    global.getDebugInfo(debug);
-    for (const auto *d : debug)
-      if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
-        return std::nullopt;
+  // A proven file-scope binding distinguishes otherwise identical names in
+  // other CUs. Without that evidence keep the original ambiguity check.
+  if (!declarationIdentity) {
+    for (const GlobalVariable &global : f.getParent()->globals()) {
+      SmallVector<DIGlobalVariableExpression *, 2> debug;
+      global.getDebugInfo(debug);
+      for (const auto *d : debug)
+        if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
+          return std::nullopt;
+    }
   }
   const DIType *qualified = var->getType();
   while (auto *derived = dyn_cast_or_null<DIDerivedType>(qualified)) {
@@ -137,16 +198,15 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
     auto *global = debug[0]->getVariable();
     if (g->getName() != global->getName() && !g->hasLocalLinkage())
       return std::nullopt;
-    // Debug metadata records the definition. Earlier file-scope declarations
-    // in this translation unit come from Clang in declaration order.
-    if (global->getFile() != point->getFile() || !global->getLine() ||
-        global->getLine() >= point->getLine()) {
-      if (!isa<DICompileUnit>(global->getScope()) ||
-          g->getName() != global->getName() || !identifier(f.getName()) ||
-          !declarations.contains(("\n" + f.getName() + " " + g->getName() + "\n").str()))
-        return std::nullopt;
-    }
-    return checkedName(global, f, point, width);
+    bool declared = declaredGlobal(f, *g, *global, declarations);
+    // Without AST evidence retain the conservative definition-location rule.
+    // An internal definition in another CU never establishes source visibility.
+    auto *sp = f.getSubprogram();
+    if (!declared && (global->getFile() != point->getFile() || !global->getLine() ||
+        global->getLine() >= point->getLine() || !sp ||
+        (isa<DICompileUnit>(global->getScope()) && global->getScope() != sp->getUnit())))
+      return std::nullopt;
+    return checkedName(global, f, point, width, declared);
   } else {
     auto *phi = dyn_cast<PHINode>(value);
     bool headerPhi = phi && phi->getParent() == c.header;
@@ -346,7 +406,9 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
       return std::nullopt;
     expression = "!(" + *left + " <= " + *right + ") || (" + expression + ")";
   }
-  return std::pair{ir::location(point, f.getName()), expression};
+  // Linked internal functions may have LLVM suffixes absent from the C source.
+  auto *subprogram = point->getScope()->getSubprogram();
+  return std::pair{ir::location(point, subprogram->getName()), expression};
 }
 
 namespace {
