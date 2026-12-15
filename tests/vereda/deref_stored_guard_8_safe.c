@@ -1,18 +1,19 @@
 // RUN: -m32 --property-file %S/properties/valid-memsafety.prp
 // RUN: -m64 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^TRUE$
-// A constant pointer stored in a heap object retains its provenance
-// when loaded on a guarded path. Allocation failure is a safe exit.
+// A constant pointer stored in a heap object is replaced by a valid one
+// on the paths that read it. Allocation failure is a safe exit.
 #include <stdlib.h>
 extern int __VERIFIER_nondet_int(void);
-extern void __VERIFIER_assume(int);
 struct S { int *p; };
 int main(void) {
+  int value = 0;
   struct S *s = calloc(1, sizeof *s);
   if (!s) return 0;
   s->p = (int *)8;
   int take = __VERIFIER_nondet_int();
-  __VERIFIER_assume(!take);
+  if (take)
+    s->p = &value;
   int r = 0;
   if (take)
     r = *s->p;

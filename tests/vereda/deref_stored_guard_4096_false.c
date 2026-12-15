@@ -2,8 +2,8 @@
 // RUN: -m64 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^FALSE_DEREF$
 // EXPECT: invalid-pointer-dereference
-// A constant pointer stored in a heap object retains its provenance
-// when loaded on a guarded path. Allocation failure is a safe exit.
+// A constant pointer stored in a heap object keeps its mark
+// when read on a guarded path. Allocation failure is a safe exit.
 #include <stdlib.h>
 struct S { int *p; };
 int main(void) {
