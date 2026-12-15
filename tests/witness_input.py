@@ -12,7 +12,7 @@ command = [sys.executable, frontend, "--bin", binary, "--clang", clang, width,
            "--property-file", str(prop), "--max-k-step", "4"]
 
 
-def check(program, claims, *messages, status=0, induction=True):
+def check(program, claims, *messages, status=0, induction=True, column=3, absent=()):
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory)
         (root / "main.c").write_text(program)
@@ -23,7 +23,7 @@ def check(program, claims, *messages, status=0, induction=True):
             else:
                 content = []
                 for line, value in claims:
-                    loc = dict(file_name="main.c", line=line, column=3, function="main")
+                    loc = dict(file_name="main.c", line=line, column=column, function="main")
                     inv = dict(type="loop_invariant", location=loc, format="c_expression", value=value)
                     content.append(dict(invariant=inv))
                 data = yaml.safe_dump([dict(entry_type="invariant_set", content=content)])
@@ -34,6 +34,8 @@ def check(program, claims, *messages, status=0, induction=True):
         assert result.returncode == status, result.stdout
         for message in messages:
             assert message in result.stdout, result.stdout
+        for message in absent:
+            assert message not in result.stdout, result.stdout
         if status == 6:
             assert "VERIFICATION " not in result.stdout
         else:
@@ -116,3 +118,45 @@ check(globals_case.replace("x ^= 1U", "x ^= 0U"), [(5, "x == (w & 1U)")],
       "Dropped witness entry 1 claim 1: global unavailable", status=1)
 check(globals_case.replace("x ^= 1U", "x ^= 2U"), [(5, "x == (w & 1U)")],
       "Imported witness entry 1 claim 1", status=1)
+
+# A do claim belongs before the body, including on its first execution.
+# Its operands must bind outside the body's declaration scope. A continue
+# visits the trailing condition, then the marker only if the loop repeats.
+do_loop = """void reach_error(void) { __builtin_trap(); }
+int main(void) {
+  unsigned x = 0, i = 0;
+  do {
+    if (i == 0 && x != 0) reach_error();
+    x += 8;
+    ++i;
+    { unsigned x = 1; if (!x) reach_error(); }
+    if (i < 3) continue;
+  } while (i < 12);
+  return 0;
+}
+"""
+check(do_loop, [(4, "x % 8u == 0"), (4, "i != 0")],
+      "Imported 2 witness candidates", "Dropped loop invariant candidate witness entry 1 claim 2",
+      absent=("Dropped loop invariant candidate witness entry 1 claim 1",))
+check(do_loop.replace("x != 0", "x == 0"), [(4, "i != 0")],
+      "Imported 1 witness candidate", status=1)
+# The trailing while is not the do header. Nor can a macro-generated
+# keyword be used as an insertion point.
+check(do_loop, [(10, "i != 0")], "no witness markers compiled", column=5)
+check(do_loop, [(10, "i != 0")], "no witness markers compiled", column=12)
+macro_do = "#define DO do\n" + do_loop.replace("  do {", "  DO {")
+check(macro_do, [(5, "i != 0")], "no witness markers compiled")
+# A single expression statement needs no search for a closing delimiter.
+unbraced_do = do_loop.replace("  do {", "  do").replace(
+    """    if (i == 0 && x != 0) reach_error();
+    x += 8;
+    ++i;
+    { unsigned x = 1; if (!x) reach_error(); }
+    if (i < 3) continue;
+  } while (i < 12);""",
+    "    (i == 0 && x != 0 ? (reach_error(), 0) : 0), x += 8, ++i; while (i < 12);")
+check(unbraced_do, [(4, "x % 8u == 0"), (4, "i != 0")],
+      "Imported 2 witness candidates", "Dropped loop invariant candidate witness entry 1 claim 2",
+      absent=("Dropped loop invariant candidate witness entry 1 claim 1",))
+check(unbraced_do.replace("x != 0", "x == 0"), [(4, "i != 0")],
+      "Imported 1 witness candidate", status=1)
