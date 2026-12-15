@@ -448,11 +448,11 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     return std::nullopt;
   if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
     return std::nullopt;
-  auto retained = [&](const Variable &v) {
+  auto retained = [&](const Variable &v, unsigned operandWidth) {
     if (bits)
       if (auto it = bits->low.find(v.declaration); it != bits->low.end())
-        return std::min(width, it->second);
-    return width;
+        return std::min(operandWidth, it->second);
+    return operandWidth;
   };
   unsigned low = width;
   std::vector<std::string> terms;
@@ -466,14 +466,31 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
         return std::nullopt;
       term = number(constant->getValue(), true);
     } else {
-      auto var = variable(v, c, point.get(), width, dt, declarations);
+      unsigned operandWidth = width;
+      if (c.zeroExtendTerms) {
+        Type *ty = isa<GlobalVariable>(v) ? cast<GlobalVariable>(v)->getValueType() : v->getType();
+        if (!ty->isIntegerTy() || ty->getIntegerBitWidth() > width)
+          return std::nullopt;
+        operandWidth = ty->getIntegerBitWidth();
+      }
+      auto var = variable(v, c, point.get(), operandWidth, dt, declarations);
       if (!var)
         return std::nullopt;
       // A factor of 2^n shifts out the top n bits of this operand.
       // For example, 2*i - j needs only the low 31 bits of a 32-bit i.
-      low = std::min(low, retained(*var) + coefficient.countr_zero());
-      term = "((unsigned long long)" + var->name + ")";
-      if (!c.modulus && c.terms.size() == 1 && coefficient.isOne())
+      if (c.zeroExtendTerms && retained(*var, operandWidth) != operandWidth)
+        return std::nullopt;
+      if (!c.zeroExtendTerms)
+        low = std::min(low, retained(*var, width) + coefficient.countr_zero());
+      std::string name = var->name;
+      if (c.zeroExtendTerms) {
+        const char *cast = operandWidth == 8 ? "unsigned char" : operandWidth == 16 ?
+                           "unsigned short" : operandWidth == 32 ? "unsigned int" :
+                           "unsigned long long";
+        name = "((" + std::string(cast) + ")" + name + ")";
+      }
+      term = "((unsigned long long)" + name + ")";
+      if (!c.zeroExtendTerms && !c.modulus && c.terms.size() == 1 && coefficient.isOne())
         single = var;
     }
     if (!coefficient.isOne())
@@ -535,7 +552,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
       if (isa<GlobalVariable, AllocaInst>(v))
         return std::nullopt;
       auto var = variable(v, c, point.get(), width, dt, declarations);
-      if (!var || retained(*var) != width)
+      if (!var || retained(*var, width) != width)
         return std::nullopt;
       if (!var->isUnsigned)
         return "((long long)" + var->name + ")";
@@ -652,8 +669,8 @@ namespace {
 // constraint can consume this substitution but cannot supply it.
 using Sum = decltype(Candidate::terms);
 std::optional<Sum> solveFor(const Candidate &eq, const Value *x) {
-  if (eq.modulus || eq.ifSignedLE || eq.positiveProduct || eq.prefixStore ||
-      eq.witness || eq.pointer ||
+  if (eq.zeroExtendTerms || eq.modulus || eq.ifSignedLE || eq.positiveProduct ||
+      eq.prefixStore || eq.witness || eq.pointer ||
       eq.allowed.size() != 1 || !eq.allowed.front().isSingleElement())
     return std::nullopt;
   APInt rhs = eq.allowed.front().getLower();
@@ -792,7 +809,8 @@ std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
           std::vector<Candidate> facts;
           for (const Candidate *fact : checked)
             if (fact->header == old->getParent() && !fact->positiveProduct &&
-                !fact->prefixStore && !fact->witness && !fact->pointer && !fact->allowed.empty() &&
+                !fact->prefixStore && !fact->witness && !fact->pointer && !fact->zeroExtendTerms &&
+                !fact->allowed.empty() &&
                 fact->allowed.front().getBitWidth() == coefficient.getBitWidth() &&
                 llvm::none_of(fact->terms, [](const auto &t) {
                   return isa<GlobalVariable, AllocaInst>(t.first);
@@ -899,6 +917,9 @@ HeaderRanges witnessInputs(Loop &loop, const DominatorTree &dt) {
         work.push_back(operand);
     }
   }
+  for (auto left = ranges.begin(); left != ranges.end(); ++left)
+    for (auto right = std::next(left); right != ranges.end(); ++right)
+      ranges.differences.push_back({left->first, right->first, {}});
   return ranges;
 }
 
@@ -994,6 +1015,18 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
     }
   for (const auto &[value, range] : ranges)
     propose(value, range);
+  for (const auto &difference : ranges.differences) {
+    if (difference.allowed.empty() || any_of(difference.allowed, [](const ConstantRange &r) {
+          return r.isFullSet() || r.isEmptySet();
+        }))
+      continue;
+    unsigned w = difference.allowed.front().getBitWidth();
+    Candidate c{&header, {{difference.left, APInt(w, 1)},
+                         {difference.right, APInt::getAllOnes(w)}}, {}};
+    c.allowed.append(difference.allowed.begin(), difference.allowed.end());
+    c.zeroExtendTerms = true;
+    result.push_back(std::move(c));
+  }
   // The property expression may already be constant even though its source
   // recurrence was retained. Reuse the recurrence producer's congruences;
   // an observed interval cannot express parity. These are proposals for the

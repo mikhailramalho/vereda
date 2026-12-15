@@ -2458,7 +2458,11 @@ private:
       return true;
     }
     unsigned w = c.allowed.empty() ? 0 : c.allowed[0].getBitWidth();
-    auto fits = [&](Type *ty) { return ty->isIntegerTy(w); };
+    auto fits = [&](Type *ty) {
+      return ty->isIntegerTy(w) || (c.zeroExtendTerms && ty->isIntegerTy() &&
+                                    ty->getIntegerBitWidth() > 1 &&
+                                    ty->getIntegerBitWidth() < w);
+    };
     if (!w || c.terms.empty() || c.header != l->getHeader())
       return false;
     if (c.modulus && (c.modulus->getBitWidth() != w || c.modulus->isZero()))
@@ -2470,7 +2474,7 @@ private:
         return false;
     if (c.ifSignedLE)
       for (const Value *v : {c.ifSignedLE->first, c.ifSignedLE->second}) {
-        if (!v || !fits(v->getType()) || !l->isLoopInvariant(v))
+        if (!v || !v->getType()->isIntegerTy(w) || !l->isLoopInvariant(v))
           return false;
         if (auto *i = dyn_cast<Instruction>(v)) {
           if (i->getFunction() != c.header->getParent() || i->getParent() == c.header ||
@@ -2621,6 +2625,8 @@ private:
     APInt constantSum(w, 0);
     for (const auto &[v, coefficient] : c.terms) {
       Term x = input(v);
+      if (c.zeroExtendTerms)
+        x = enc.resize(x, w, false);
       if (coefficient.getBitWidth() == 1) // a boolean term
         x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
       if (const APInt *k = t.constant(x)) {
@@ -3165,7 +3171,7 @@ private:
       auto previous = mem.getContext();
       mem.setContext(a.guard);
       llvm::scope_exit restore([&] { mem.setContext(previous); });
-      for (auto &[v, hull] : ranges) {
+      auto input = [&](const Value *v) {
         Term x;
         if (auto *g = dyn_cast<GlobalVariable>(v)) {
           memory::State st = a.mem;
@@ -3175,13 +3181,29 @@ private:
         } else {
           x = std::as_const(enc).bound(v);
         }
-        if (!x || !x.isBV() || x.width() != hull.getBitWidth())
-          continue;
+        return x;
+      };
+      auto observed = [&](Term x, unsigned w) {
+        if (!x || !x.isBV() || x.width() != w)
+          return ConstantRange::getFull(w);
         auto r = t.range(x, [&](const Term &term) { return encode::Encoder::known(enc.facts, term); });
-        unsigned w = x.width();
-        auto range = r ? ConstantRange::getNonEmpty(APInt(w, r->lo), APInt(w, r->hi) + 1)
-                       : ConstantRange::getFull(w);
-        hull = hull.unionWith(range, ConstantRange::Unsigned);
+        return r ? ConstantRange::getNonEmpty(APInt(w, r->lo), APInt(w, r->hi) + 1)
+                 : ConstantRange::getFull(w);
+      };
+      DenseMap<const Value *, Term> values;
+      for (auto &[v, hull] : ranges) {
+        Term x = input(v);
+        values[v] = x;
+        hull = hull.unionWith(observed(x, hull.getBitWidth()), ConstantRange::Unsigned);
+      }
+      for (auto &difference : ranges.differences) {
+        Term x = values.lookup(difference.left), y = values.lookup(difference.right);
+        unsigned w = std::max(ranges.find(difference.left)->second.getBitWidth(),
+                              ranges.find(difference.right)->second.getBitWidth());
+        auto range = observed(x && y ? t.sub(enc.resize(x, w, false), enc.resize(y, w, false))
+                                     : Term(), w);
+        if (!is_contained(difference.allowed, range))
+          difference.allowed.push_back(range);
       }
     }
   }
@@ -9101,8 +9123,11 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
       x = t.bv(constant->getValue());
     else if (auto it = visit.values.find(value); it != visit.values.end())
       x = it->second;
-    if (!x || x.width() != width || coefficient.getBitWidth() != width)
+    if (!x || coefficient.getBitWidth() != width ||
+        (x.width() != width && (!c.zeroExtendTerms || !x.isBV() || x.width() > width)))
       return std::nullopt;
+    if (c.zeroExtendTerms && x.width() < width)
+      x = t.zext(x, width - x.width());
     if (width == 1)
       x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
     sum = t.add(sum, t.mul(t.bv(coefficient), x));
