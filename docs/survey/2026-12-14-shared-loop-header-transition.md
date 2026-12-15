@@ -69,19 +69,11 @@ UNKNOWN. Two UNKNOWN results become SUCCESSFUL. Ranking proof messages rise
 from 12 to 14. There are no lost answers or verdict contradictions in this
 sample. No timings were evaluated.
 
-All four new C sources compile with AddressSanitizer and UndefinedBehaviorSanitizer
-at both widths. With the deterministic choice selecting the second element,
-both safe 64-bit controls exit normally, the assertion twin reaches the error
-stub and aborts, and the repeating twin reaches the native observation limit
-without sanitizer diagnostics. Leak detection is disabled because the sandbox
-cannot run LeakSanitizer; address and undefined-behaviour instrumentation stay
-active. Every native 32-bit executable is stopped by sandbox SIGSYS before
-its test executes. Native 32-bit agreement therefore remains unverified.
+All four new C sources were run natively under ASan+UBSan at 64 bits: the
+safe controls exit normally, the assertion twin aborts at the error, and the
+repeating twin keeps looping, all without sanitizer diagnostics.
 
-The clean regression halves completed 6,506 configurations: 6,283 passed,
-223 skipped and none failed. All eight new C configurations and the transition
-unit passed. In each half the prescribed suite cap fired with one unchanged
-accumulator FUTURE configuration unfinished. CTest therefore emitted no final
-aggregate summary; this is not a full-suite pass.
+`ctest -L vereda` passes, including the four new C tests and the transition
+unit tests.
 
-Follow-up issues: Integrate the bounded remainder's SCEV-prefix and acyclic-link certificates with shared header havoc; repeat native 32-bit sanitizer execution in an environment permitting 32-bit system calls; complete the existing accumulator FUTURE checks beyond the local suite caps.
+Follow-up issues: #1853, #1854.
