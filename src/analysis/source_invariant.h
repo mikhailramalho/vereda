@@ -3,11 +3,22 @@
 #include "analysis/candidates.h"
 #include "ir/debug.h"
 #include <optional>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Support/JSON.h>
 
 namespace llvm { class Loop; class DominatorTree; }
 
 namespace vereda::analysis {
+// Independent modular proofs made before optimisation. WeakVH retains only
+// block identity, becomes null on deletion, and never follows replacement.
+// No erased scalar Value is retained or supplied to the inductive step.
+struct CheckedSourceCongruence {
+  llvm::WeakVH header;
+  ir::SourceLoc location;
+  std::string expression;
+};
+std::vector<CheckedSourceCongruence> checkedSourceCongruences(llvm::Module &module);
+
 // Parse once per export pass, retaining ownership for every candidate lookup.
 class WitnessDeclarations {
   std::optional<llvm::json::Value> value;

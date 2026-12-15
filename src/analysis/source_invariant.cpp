@@ -557,6 +557,94 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
   return std::pair{ir::location(point, subprogram->getName()), expression};
 }
 
+std::vector<CheckedSourceCongruence> checkedSourceCongruences(Module &module) {
+  std::vector<CheckedSourceCongruence> result;
+  for (Function &f : module) {
+    if (f.isDeclaration())
+      continue;
+    DominatorTree dt(f);
+    LoopInfo loops(dt);
+    auto ordered = loops.getLoopsInPreorder();
+    for (Loop *loop : ordered) {
+      auto point = loop->getStartLoc();
+      if (!point || point.getInlinedAt())
+        continue;
+      // One source annotation must denote exactly one loop in this function.
+      if (count_if(ordered, [&](Loop *other) {
+            auto loc = other->getStartLoc();
+            return loc && loc->getFile() == point->getFile() &&
+                   loc.getLine() == point.getLine() && loc.getCol() == point.getCol();
+          }) != 1)
+        continue;
+      for (PHINode &phi : loop->getHeader()->phis()) {
+        auto *type = dyn_cast<IntegerType>(phi.getType());
+        if (!type)
+          continue;
+        unsigned width = type->getBitWidth();
+        if (width != 8 && width != 16 && width != 32 && width != 64)
+          continue;
+        unsigned low = width - 1;
+        SmallVector<APInt> entries;
+        bool valid = true, backedge = false;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+          Value *v = phi.getIncomingValue(i);
+          if (!loop->contains(phi.getIncomingBlock(i))) {
+            auto *constant = dyn_cast<ConstantInt>(v);
+            if (!constant) {
+              valid = false;
+              break;
+            }
+            entries.push_back(constant->getValue());
+            continue;
+          }
+          backedge = true;
+          if (v == &phi)
+            continue;
+          auto *update = dyn_cast<BinaryOperator>(v);
+          if (!update || (update->getOpcode() != Instruction::Add &&
+                          update->getOpcode() != Instruction::Sub)) {
+            valid = false;
+            break;
+          }
+          auto *stride = dyn_cast<ConstantInt>(update->getOperand(1));
+          Value *old = update->getOperand(0);
+          if (!stride && update->getOpcode() == Instruction::Add) {
+            stride = dyn_cast<ConstantInt>(old);
+            old = update->getOperand(1);
+          }
+          if (!stride || old != &phi) {
+            valid = false;
+            break;
+          }
+          low = std::min(low, stride->getValue().countr_zero());
+        }
+        if (!valid || !backedge || entries.empty())
+          continue;
+        for (const APInt &entry : entries)
+          low = std::min(low, (entry - entries.front()).countr_zero());
+        if (!low)
+          continue;
+        APInt modulus = APInt::getOneBitSet(width, low);
+        APInt residue = entries.front().urem(modulus);
+        if (any_of(entries, [&](const APInt &entry) { return entry.urem(modulus) != residue; }))
+          continue;
+        // This is an exact proof in Z/(2^width): every incoming entry has
+        // the residue, and every backedge adds or subtracts a multiple of
+        // the modulus. Negation preserves the number of low zero bits.
+        // Restrict source export to an exact unsigned debug binding.
+        Candidate c{loop->getHeader(), {{&phi, APInt(width, 1)}},
+                    {ConstantRange(residue)}, modulus};
+        auto name = variable(&phi, c, point.get(), width, dt, {});
+        if (!name || !name->isUnsigned)
+          continue;
+        if (auto source = sourceInvariant(c))
+          result.push_back({loop->getHeader(), source->first, source->second});
+      }
+    }
+  }
+  return result;
+}
+
 namespace {
 // Solve an unconditional equality for x in Z/(2^width). Only odd
 // coefficients are units. A checked range, implication or remainder
