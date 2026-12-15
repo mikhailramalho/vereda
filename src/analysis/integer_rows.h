@@ -40,55 +40,6 @@ inline void primitive(std::vector<APInt> &row) {
     x = compact(x.sext(w).sdiv(gcd));
 }
 
-// The capped path-equality producer historically selects small primitive
-// rational generators. Keep its ordering: a different lattice basis can have
-// large coefficients even when small useful equalities exist in the module.
-// Affine hulls instead use the complete integer kernel below.
-inline std::vector<std::vector<APInt>>
-rationalKernel(std::vector<std::vector<APInt>> rows, unsigned columns) {
-  std::vector<unsigned> pivots;
-  for (unsigned col = 0; col < columns && pivots.size() < rows.size(); ++col) {
-    unsigned p = pivots.size(), r = p;
-    while (r < rows.size() && rows[r][col].isZero())
-      ++r;
-    if (r == rows.size())
-      continue;
-    std::swap(rows[p], rows[r]);
-    primitive(rows[p]);
-    for (r = p + 1; r < rows.size(); ++r) {
-      APInt factor = rows[r][col];
-      for (unsigned j = col; j < columns; ++j)
-        rows[r][j] = sum(product(rows[r][j], rows[p][col]),
-                         negative(product(rows[p][j], factor)));
-      primitive(rows[r]);
-    }
-    pivots.push_back(col);
-  }
-  std::vector<std::vector<APInt>> out;
-  for (unsigned free = 0; free < columns; ++free) {
-    if (llvm::is_contained(pivots, free))
-      continue;
-    std::vector<APInt> v(columns, APInt(2, 0));
-    v[free] = APInt(2, 1);
-    for (unsigned i = pivots.size(); i-- > 0;) {
-      unsigned p = pivots[i];
-      APInt right(2, 0);
-      for (unsigned j = p + 1; j < columns; ++j)
-        right = sum(right, product(rows[i][j], v[j]));
-      for (APInt &x : v)
-        x = product(x, rows[i][p]);
-      v[p] = negative(right);
-      primitive(v);
-    }
-    auto first = llvm::find_if(v, [](const APInt &x) { return !x.isZero(); });
-    if (first != v.end() && first->isNegative())
-      for (APInt &x : v)
-        x = negative(x);
-    out.push_back(std::move(v));
-  }
-  return out;
-}
-
 // Restrict Z^columns by each equation in turn. Euclidean column operations
 // are unimodular: they preserve the entire integer lattice, rather than just
 // its rational span. Once the coefficient vector is (g,0,...), discarding

@@ -679,13 +679,19 @@ static bool strengthenStep(const StepInputs &inputs,
       for (const auto &[v, a] : c.terms)
         if (!point.contains(v))
           return true;
+    // A queued equality or stronger congruence may fail preservation.
+    // Keep its independently checked residue even if this sample satisfies
+    // it: the stronger claim can mask the need for that supporting fact.
+    if (c.modulus && llvm::any_of(queued, [&](const auto &prior) {
+          return (!prior.modulus ||
+                  prior.modulus->getBitWidth() != c.modulus->getBitWidth() ||
+                  *prior.modulus != *c.modulus) &&
+                 vereda::analysis::coversOctagon(prior, c);
+        }))
+      return true;
     if (!excludes(c))
       continue;
-    // Preserve an independently checked residue directly implied by a
-    // queued equality. The equality itself may fail preservation.
-    if (!blocked || (c.modulus && llvm::any_of(queued, [&](const auto &prior) {
-          return !prior.modulus && vereda::analysis::coversOctagon(prior, c);
-        })))
+    if (!blocked)
       return true;
     if (c.terms.size() != 1)
       continue;
@@ -2403,7 +2409,6 @@ static int run(int argc, char **argv) {
           return false;
         };
         vereda::util::Stopwatch affineTime;
-        size_t affineStart = extra.size();
         for (auto &c : vereda::analysis::affineCandidates(
                  *fn, {property == Property::UnreachCall, multiProperty})) {
           if (!relevantHeader(c))
@@ -2414,14 +2419,10 @@ static int run(int argc, char **argv) {
           if (!llvm::any_of(candidates.list, equivalent) && !llvm::any_of(extra, equivalent))
             extra.push_back(std::move(c));
         }
-        if (depth == 1 && samples[blockedStep] && extra.size() > affineStart &&
-            !strengthenStep(*samples[blockedStep], candidates.list,
-                            ArrayRef(extra).take_front(affineStart),
-                            ArrayRef(extra).drop_front(affineStart))) {
-          info() << "Step model needs no additional affine equalities ("
-                 << extra.size() - affineStart << " skipped)\n";
-          extra.resize(affineStart);
-        }
+        // Relational equalities can supply independent induction hypotheses
+        // even when a queued claim already excludes the step sample. Keep
+        // them for the base and preservation checks rather than using that
+        // single sample to discard the whole affine family.
         info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
         // The reduced domain shares the ordinary prefix and transition
         // screens. A range proposed here is never an induction assumption
@@ -2439,6 +2440,12 @@ static int run(int argc, char **argv) {
             // A newly queued equality can fail induction when its low bits
             // are preserved. Retain the congruence as an independent
             // obligation. Scaled low-bit equations are still duplicates.
+            // A stronger queued stride can fail across wrap even though
+            // its divisor is inductive. Check the divisor independently.
+            if (c.modulus && known.modulus &&
+                (c.modulus->getBitWidth() != known.modulus->getBitWidth() ||
+                 *c.modulus != *known.modulus))
+              return false;
             if (c.modulus && !known.modulus &&
                 llvm::any_of(known.terms, [](const auto &term) { return term.second[0]; }))
               return false;
