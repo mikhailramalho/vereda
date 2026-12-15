@@ -16,6 +16,27 @@ struct Variable {
   const DIVariable *declaration;
 };
 
+// LCSSA can leave the source variable's last debug assignment at the old
+// header. A phi whose incoming operands are all identical copies precisely
+// that SSA value, including on a loop's final condition visit.
+const Value *withoutCopies(const Value *value) {
+  SmallPtrSet<const Value *, 8> seen;
+  while (auto *phi = dyn_cast<PHINode>(value)) {
+    if (!seen.insert(value).second || !phi->getNumIncomingValues())
+      break;
+    const Value *incoming = phi->getIncomingValue(0);
+    // Undef can choose differently at each use; a debug kill is not an
+    // assignment of a stable snapshot. Poison is an UndefValue as well.
+    if (incoming == value || isa<UndefValue>(incoming) ||
+        any_of(phi->incoming_values(), [&](const Value *v) {
+          return v != incoming;
+        }))
+      break;
+    value = incoming;
+  }
+  return value;
+}
+
 bool identifier(StringRef name) {
   return !name.empty() && (isAlpha(name.front()) || name.front() == '_') &&
          all_of(name, [](char c) { return isAlnum(c) || c == '_'; });
@@ -162,18 +183,53 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
         return std::nullopt;
       }
     }
-    // A dominating SSA value may be an old source value. Ignore a debug
-    // alias if any assignment to that source variable names a different value.
+    // A dominating SSA value may be an old source value. On every path to
+    // the annotation, the last assignment must still name this exact value.
+    // Earlier assignments (including a callee's input or an inner counter's
+    // initial value) do not invalidate a subsequent, dominating assignment.
     auto unchanged = [&](const DILocalVariable *local) {
+      // Address and fragment locations can change through memory without
+      // another debug assignment. Keep the original refusal of mixed or
+      // compound location histories; reaching values alone cannot frame them.
       for (const Instruction &i : instructions(f))
         for (const DbgRecord &rec : i.getDbgRecordRange())
           if (auto *d = dyn_cast<DbgVariableRecord>(&rec);
               d && d->getVariable() == local &&
               (!d->isDbgValue() || d->hasArgList() ||
                d->getNumVariableLocationOps() != 1 ||
-               d->getExpression()->getNumElements() ||
-               d->getVariableLocationOp(0) != value))
+               d->getExpression()->getNumElements()))
             return false;
+      SmallVector<const BasicBlock *> work;
+      SmallPtrSet<const BasicBlock *, 16> seen;
+      append_range(work, predecessors(c.header));
+      while (!work.empty()) {
+        const BasicBlock *block = work.pop_back_val();
+        if (!seen.insert(block).second)
+          continue;
+        bool assigned = false;
+        for (const Instruction &i : reverse(*block)) {
+          for (const DbgRecord &rec : reverse(i.getDbgRecordRange())) {
+            auto *d = dyn_cast<DbgVariableRecord>(&rec);
+            if (!d || d->getVariable() != local)
+              continue;
+            if (!d->isDbgValue() || d->isKillLocation() || d->hasArgList() ||
+                d->getNumVariableLocationOps() != 1 ||
+                d->getExpression()->getNumElements() ||
+                withoutCopies(d->getVariableLocationOp(0)) != withoutCopies(value) ||
+                !d->getDebugLoc() || d->getDebugLoc().getInlinedAt())
+              return false;
+            assigned = true;
+            break;
+          }
+          if (assigned)
+            break;
+        }
+        if (!assigned) {
+          if (pred_empty(block))
+            return false;
+          append_range(work, predecessors(block));
+        }
+      }
       return true;
     };
     for (const Instruction &i : instructions(f)) {
@@ -184,13 +240,15 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
         continue;
       for (const DbgRecord &rec : i.getDbgRecordRange()) {
         auto *d = dyn_cast<DbgVariableRecord>(&rec);
-        if (!d || !d->isDbgValue() || d->hasArgList() ||
+        if (!d || !d->isDbgValue() || d->isKillLocation() || d->hasArgList() ||
             d->getNumVariableLocationOps() != 1 || d->getExpression()->getNumElements() ||
-            d->getVariableLocationOp(0) != value || !d->getDebugLoc() ||
+            (headerPhi ? d->getVariableLocationOp(0) != value
+                       : withoutCopies(d->getVariableLocationOp(0)) != withoutCopies(value)) ||
+            !d->getDebugLoc() ||
             d->getDebugLoc().getInlinedAt())
           continue;
         if (!headerPhi) {
-          // Multiple immutable aliases are interchangeable. Check each
+          // Multiple current aliases are interchangeable. Check each
           // independently so an out-of-scope copy cannot hide a valid one.
           if (unchanged(d->getVariable()))
             if (auto name = checkedName(d->getVariable(), f, point, width))
