@@ -1,6 +1,6 @@
 // RUN: -m32 --property-file %S/properties/valid-memsafety.prp --k-induction
 // EXPECT: ^TRUE$
-// The guarded sibling: the byte count fits size_t, so no wrap (#1825).
+// The guarded sibling: a million ints stay below PTRDIFF_MAX bytes (#1825).
 extern void abort(void);
 
 extern void __assert_fail (const char *__assertion, const char *__file,

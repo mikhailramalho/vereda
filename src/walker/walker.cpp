@@ -8048,29 +8048,27 @@ private:
       uint64_t elemSize = dl.getTypeAllocSize(a->getAllocatedType());
       Term count = enc.value(a->getArraySize());
       Term ok = t.boolean(true);
-      Term wraps = t.boolean(false);
       bool zeroSize = elemSize == 0;
       if (elemSize) {
         // Compare before truncating or multiplying, so allocation-size
         // arithmetic cannot wrap an oversized request into a small one.
         unsigned width = std::max(64u, std::max(bits, count.width()));
-        APInt elem(width, elemSize);
-        APInt limit = APInt::getSignedMaxValue(bits).zextOrTrunc(width).udiv(elem);
+        APInt limit = APInt::getSignedMaxValue(bits).zextOrTrunc(width);
+        limit = limit.udiv(APInt(width, elemSize));
         zeroSize = limit.isZero();
-        Term wide = enc.resize(count, width, false);
-        ok = t.ule(wide, t.bv(limit));
-        wraps = t.ugt(wide, t.bv(APInt::getMaxValue(bits).zextOrTrunc(width).udiv(elem)));
+        ok = t.ule(enc.resize(count, width, false), t.bv(limit));
       }
       Term violated = t.land(guard, t.lnot(ok));
       bool sizeChecked = opts.vlaSizeCheck && counts(false);
       if (sizeChecked && !t.isFalse(violated))
         assertion(inst, violated, "alloca: size exceeds PTRDIFF_MAX", "");
       // Do not assume ok globally: that would erase this violation and
-      // checks reached earlier on the same path. Without the size check, a
-      // request whose byte count still fits size_t ends the path (the native
-      // stack overflows), but one whose byte count wraps gets the wrapped
-      // size, as the generated code reserves, so later accesses past it fail.
-      guard = t.land(guard, sizeChecked ? ok : t.lor(ok, wraps));
+      // checks reached earlier on the same path. Without the size check the
+      // path goes on with an empty object: native code moves the stack
+      // pointer by the wrapped byte count and keeps running, so later
+      // accesses land outside any object.
+      if (sizeChecked)
+        guard = t.land(guard, ok);
       mem.setContext(guard);
       if (t.isFalse(guard)) {
         enc.bind(a, mem.null());
@@ -8078,6 +8076,8 @@ private:
       }
       Term size = zeroSize ? t.bv(0, bits)
                            : t.mul(enc.resize(count, bits, false), t.bv(elemSize, bits));
+      if (!sizeChecked)
+        size = t.ite(ok, size, t.bv(0, bits));
       newLocal(frame, *a, size, guard, st);
       return true;
     }

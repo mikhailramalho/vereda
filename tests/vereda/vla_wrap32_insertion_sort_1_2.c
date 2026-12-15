@@ -1,6 +1,7 @@
 // RUN: -m32 --property-file %S/properties/valid-memsafety.prp --k-induction
-// EXPECT: ^TRUE$
-// The guarded sibling: the byte count fits size_t, so no wrap (#1825).
+// EXPECT: ^FALSE_DEREF$
+// The guard still allows 2^29 or more ints, above PTRDIFF_MAX bytes; native
+// -m32 code with such a count crashes at the first store (#1825).
 extern void abort(void);
 extern void __assert_fail(const char *, const char *, unsigned int, const char *) __attribute__ ((__nothrow__ , __leaf__)) __attribute__ ((__noreturn__));
 void reach_error() { __assert_fail("0", "insertion_sort-1-2.c", 3, "reach_error"); }

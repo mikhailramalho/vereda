@@ -21,22 +21,24 @@ reports stack-overflow.
 
 ## Change
 
-When the size check is not counted, a request whose byte count still fits
-size_t ends the path as before: native execution exhausts the stack, which
-no property covers. A request whose byte count wraps size_t continues with
-the wrapped size, the amount the generated code reserves, so accesses past
-it fail valid-deref. An unused wrapped array is not blamed. Default checks
-keep #222's behaviour: the size assertion, then the path ends.
+When the size check is not counted, an oversized request no longer ends the
+path: it gives an empty object, so any access through it fails valid-deref,
+and an unused array is not blamed. This covers both wrapped byte counts and
+those within size_t but above PTRDIFF_MAX: with -m64 and ASan,
+n = 2^62 - 1 (SIZE_MAX - 3 bytes) also reports
+dynamic-stack-buffer-overflow at v[0], as the stack pointer wraps. Default
+checks keep #222's behaviour: the size assertion, then the path ends.
 
 ## Results
 
 The four tasks now give FALSE_DEREF at k = 1 under -m32 valid-memsafety.
-The guarded siblings insertion_sort-1-2.c and sum_array-2-1.i stay TRUE
-with --k-induction, since their guards keep the byte count within size_t.
-alloca_limit_symbolic_zero_count.ll (size check off, 2^32-byte elements on
-ILP32) now fails its assertion: a nonzero count wraps the byte count to zero
-and the path continues. The 64-bit twins
-(wrapped and stored: FALSE_DEREF; wrapped and unused: TRUE; within size_t:
-TRUE) match native execution.
+sum_array-2-1.i (a million ints) stays TRUE with --k-induction.
+insertion_sort-1-2.c now gives FALSE_DEREF: its guard still admits counts
+from 2^29, above PTRDIFF_MAX bytes on ILP32, and native -m32 code crashes on
+such a count. With the size check off or under unreach-call, the #222 tests
+alloca_limit_disabled.c, alloca_limit_property.c and
+alloca_limit_symbolic_zero_count.ll now fail, as native code runs on past
+the request. The 64-bit twins (wrapped, SIZE_MAX - 3 bytes, unused) match
+native execution.
 
 Follow-up issues: none.
