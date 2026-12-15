@@ -182,4 +182,4 @@ properties for puts, fputs and the nested diagnostic respectively.
 Native 64-bit ASan+UBSan runs return normally for the safe obligations and
 reach the error stub for their twins.
 
-Follow-up issues: TBD-1886.
+Follow-up issues: #1897.
