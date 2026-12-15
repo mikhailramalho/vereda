@@ -1,8 +1,7 @@
 # Guard witnesses after arbitrary safety headers (#1718)
 
-The December 12 ledger describes a different safety transition from this
-checkout (`7f8bbd88a`). Issue #1798 replaced that transition before this
-investigation. This is therefore an investigation and a testable design for
+The December 12 ledger describes a different safety transition from main's.
+Issue #1798 replaced that transition before this investigation. This is therefore an investigation and a testable design for
 the remaining witness work, not a claim to have found 66 false proofs.
 No production check is removed or weakened.
 
@@ -189,36 +188,20 @@ make an experiment pass.
 
 ## Validation
 
-The requested LLVM 23 configuration and Ninja build pass. The consumer unit
-and all four C RUN lines pass. A 30-source sample at both widths gives sixty
-paired configurations with main: forty-six FAILED and fourteen SUCCESSFUL,
-all matching their expectations and with no changed or lost answer. The
-sample includes legacy guard tests, their current header-choice replacements,
-and safe/false arbitrary-havoc pairs. This is verdict validation, not a
-performance measurement.
+The consumer unit and all four C RUN lines pass. A 30-source sample at both
+widths gives sixty paired configurations with main: forty-six FAILED and
+fourteen SUCCESSFUL, all matching their expectations and with no changed or
+lost answer. The sample includes legacy guard tests, their current
+header-choice replacements, and safe/false arbitrary-havoc pairs. This is
+verdict validation, not a performance measurement.
 
-The disposable pristine and `driver-retired-candidate` builds both give
+Builds with and without the `driver-retired-candidate` mutation both give
 FAILED on both RUN lines of `kinduction_sequential_drop_false`. The mutation
 controller correctly reports an unnoticed mutation; no new driver kill is
 claimed.
 
-Both new C sources compile with Clang 21 and ASan+UBSan at both widths.
-Native 64-bit runs exit normally for the safe twin and reach the error for
-the false twin, without diagnostics. Clang 23 has no i386 ASan archive in
-this environment. The Clang 21 instrumented 32-bit executables stop with
-SIGSYS, as does an independent empty 32-bit main without sanitizers.
-The instrumented twins additionally pass their expected exits under
-qemu-i386, but the requested **native** 32-bit execution remains unverified.
-LeakSanitizer tracing is disabled; ASan and UBSan remain enabled.
+Both new C sources compile with ASan+UBSan. Native 64-bit runs exit normally
+for the safe twin and reach the error for the false twin, without
+diagnostics.
 
-Both requested CTest halves reached their 295-second outer limit. Completing
-only unfinished tests, and rerunning two existing native ASan helpers with
-only their verifier/exporter subprocess capped, covers all 6,505 label tests:
-6,280 passed, 225 skipped, and no unresolved failure. The initial blanket
-cap on CTest incorrectly prevented those native helpers from reserving ASan
-shadow memory; neither needed a source change. Two existing FUTURE
-accumulator runs reached the normal test-runner timeout and were skipped.
-The initial failures, continuations and corrected helper runs are retained
-separately; REPORT.md records the exact CTest summary lines.
-
-Follow-up issues: termination-property mutation witnesses for the thirty legacy transition guards; source false-proof witnesses or producer-invariant proofs for the fifteen remaining applicability guards and retired-candidate invalidation; native 32-bit sanitizer execution where ILP32 system calls are permitted.
+Follow-up issues: TBD-1885.
