@@ -6,7 +6,7 @@
         type: loop_invariant
         location:
           file_name: kinduction_witness_nonlinear.c
-          line: 9
+          line: 8
           column: 3
         value: 'x == (w & 1U)'
         format: c_expression

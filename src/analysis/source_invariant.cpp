@@ -5,11 +5,22 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Path.h>
 #include <llvm/IR/Operator.h>
 
 using namespace llvm;
 
 namespace vereda::analysis {
+WitnessDeclarations::WitnessDeclarations(StringRef text) {
+  if (text.empty())
+    return;
+  auto parsed = json::parse(text);
+  if (parsed)
+    value = std::move(*parsed);
+  else
+    consumeError(parsed.takeError());
+}
+
 namespace {
 enum class NameUse { Integer, Pointer, Object };
 
@@ -86,9 +97,67 @@ const GlobalVariable *stableCell(const LoadInst &load, const BasicBlock *header)
   return g;
 }
 
+// The source name and linkage identify a declaration within its original CU.
+// LLVM may rename internal symbols while linking; those names are not C names.
+std::string unitPath(const DICompileUnit *unit) {
+  if (!unit || !unit->getFile())
+    return {};
+  SmallString<256> path(unit->getFile()->getFilename());
+  if (!sys::path::is_absolute(path)) {
+    path = unit->getFile()->getDirectory();
+    sys::path::append(path, unit->getFile()->getFilename());
+  }
+  sys::path::remove_dots(path, true);
+  return path.str().str();
+}
+
+bool declaredGlobal(const Function &f, const GlobalVariable &g,
+                    const DIGlobalVariable &global,
+                    const WitnessDeclarations &declarations, NameUse use) {
+  auto *sp = f.getSubprogram();
+  if (!sp || !sp->getUnit() || !isa<DICompileUnit>(global.getScope()))
+    return false;
+  const auto *records = declarations.records();
+  if (!records)
+    return false;
+  for (const auto &record : *records) {
+    auto *r = record.getAsObject();
+    if (!r || r->getString("unit") != unitPath(sp->getUnit()) ||
+        r->getString("function") != sp->getName() ||
+        r->getBoolean("function_local") != f.hasLocalLinkage())
+      continue;
+    auto *objects = r->getObject("objects");
+    auto *object = objects ? objects->getObject(global.getName()) : nullptr;
+    if (!object || object->getBoolean("local") != g.hasLocalLinkage())
+      continue;
+    // Clang has checked compatible declarations for this binding. Pointer and
+    // object uses also admit arrays and derived types; checkedName validates
+    // their debug type and qualifications separately.
+    if (use == NameUse::Integer) {
+      auto *type = dyn_cast_or_null<DIBasicType>(ir::stripTypedefs(global.getType()));
+      auto sourceType = object->getString("type");
+      if (!type || !sourceType)
+        continue;
+      StringRef spelling = *sourceType;
+      spelling.consume_front("const ");
+      if (spelling != type->getName())
+        continue;
+    }
+    if (g.hasLocalLinkage()) {
+      if (global.getScope() != sp->getUnit())
+        continue;
+    } else if (g.getName() != global.getName()) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
                                     const DILocation *point, unsigned width,
-                                    NameUse use = NameUse::Integer) {
+                                    NameUse use = NameUse::Integer,
+                                    bool declarationIdentity = false) {
   if (!var || !identifier(var->getName()))
     return std::nullopt;
   if (isa<DILocalScope>(var->getScope()) && !contains(var->getScope(), point->getScope()))
@@ -124,12 +193,16 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
       if (auto *d = dyn_cast<DbgVariableRecord>(&rec); d && clashes(d->getVariable()))
         return std::nullopt;
   }
-  for (const GlobalVariable &global : f.getParent()->globals()) {
-    SmallVector<DIGlobalVariableExpression *, 2> debug;
-    global.getDebugInfo(debug);
-    for (const auto *d : debug)
-      if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
-        return std::nullopt;
+  // A proven file-scope binding distinguishes otherwise identical names in
+  // other CUs. Without that evidence keep the original ambiguity check.
+  if (!declarationIdentity) {
+    for (const GlobalVariable &global : f.getParent()->globals()) {
+      SmallVector<DIGlobalVariableExpression *, 2> debug;
+      global.getDebugInfo(debug);
+      for (const auto *d : debug)
+        if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
+          return std::nullopt;
+    }
   }
   const DIType *qualified = var->getType();
   while (auto *derived = dyn_cast_or_null<DIDerivedType>(qualified)) {
@@ -164,7 +237,7 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
 std::optional<Variable> variable(const Value *value, const Candidate &c,
                                  const DILocation *point, unsigned width,
                                  const DominatorTree &dt,
-                                 StringRef declarations, NameUse use = NameUse::Integer) {
+                                 const WitnessDeclarations &declarations, NameUse use = NameUse::Integer) {
   const Function &f = *c.header->getParent();
   const DILocalVariable *var = nullptr;
   if (auto *g = dyn_cast<GlobalVariable>(value)) {
@@ -175,16 +248,16 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
     auto *global = debug[0]->getVariable();
     if (g->getName() != global->getName() && !g->hasLocalLinkage())
       return std::nullopt;
-    // Debug metadata records the definition. Earlier file-scope declarations
-    // in this translation unit come from Clang in declaration order.
-    if (global->getFile() != point->getFile() || !global->getLine() ||
-        global->getLine() >= point->getLine()) {
-      if (!isa<DICompileUnit>(global->getScope()) ||
-          g->getName() != global->getName() || !identifier(f.getName()) ||
-          !declarations.contains(("\n" + f.getName() + " " + g->getName() + "\n").str()))
-        return std::nullopt;
-    }
-    return checkedName(global, f, point, width, use);
+    bool declared = declaredGlobal(f, *g, *global, declarations, use);
+    // Without AST evidence retain the conservative definition-location rule.
+    // An internal definition in another CU never establishes source visibility.
+    auto *sp = f.getSubprogram();
+    if (!declared && (global->getFile() != point->getFile() || !global->getLine() ||
+        global->getLine() >= point->getLine() || !sp ||
+        (isa<DICompileUnit>(global->getScope()) && global->getScope() != sp->getUnit())))
+      return std::nullopt;
+    return checkedName(global, f, point, width, use, declared);
+
   } else {
     auto *phi = dyn_cast<PHINode>(value);
     bool headerPhi = phi && phi->getParent() == c.header;
@@ -298,7 +371,7 @@ std::string number(const APInt &x, bool uns) {
 }
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
-    const Candidate &c, StringRef declarations, const ir::WitnessBits *bits) {
+    const Candidate &c, const WitnessDeclarations &declarations, const ir::WitnessBits *bits) {
   if (!c.header || c.positiveProduct || c.prefixStore || c.witness)
     return std::nullopt;
   Function &f = *const_cast<Function *>(c.header->getParent());
@@ -364,7 +437,8 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
       expression += (expression.empty() ? "" : " || ") +
                     ("(((void *)" + pointer->name + ") == " + target + ")");
     }
-    return std::pair{ir::location(point, f.getName()), expression};
+    auto *subprogram = point->getScope()->getSubprogram();
+    return std::pair{ir::location(point, subprogram->getName()), expression};
   }
   if (c.allowed.empty() || c.terms.empty())
     return std::nullopt;
@@ -478,7 +552,9 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
       return std::nullopt;
     expression = "!(" + *left + " <= " + *right + ") || (" + expression + ")";
   }
-  return std::pair{ir::location(point, f.getName()), expression};
+  // Linked internal functions may have LLVM suffixes absent from the C source.
+  auto *subprogram = point->getScope()->getSubprogram();
+  return std::pair{ir::location(point, subprogram->getName()), expression};
 }
 
 namespace {
