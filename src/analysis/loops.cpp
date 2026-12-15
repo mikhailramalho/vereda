@@ -21,23 +21,7 @@ Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryIn
 const Summary *Loops::summary(const Loop *l) {
   if (auto it = cache.find(l); it != cache.end())
     return it->second ? &*it->second : nullptr;
-  // Populate inner loops first in post-order so match() reads cached
-  // subloop summaries instead of recursing.
-  SmallVector<std::pair<const Loop *, bool>, 8> work{{l, false}};
-  while (!work.empty()) {
-    auto [cur, ready] = work.pop_back_val();
-    if (cache.contains(cur))
-      continue;
-    if (!ready) {
-      work.push_back({cur, true});
-      for (const Loop *sub : cur->getSubLoops())
-        if (!cache.contains(sub))
-          work.push_back({sub, false});
-      continue;
-    }
-    cache.try_emplace(cur, match(cur));
-  }
-  auto it = cache.find(l);
+  auto it = cache.try_emplace(l, match(l)).first;
   return it->second ? &*it->second : nullptr;
 }
 
@@ -211,11 +195,6 @@ std::optional<Summary> Loops::match(const Loop *l) {
         return std::nullopt;
   sum.nondet = body.nondet;
   sum.nestedCallees = std::move(body.nested);
-  if (!l->isInnermost()) {
-    if (body.writes.empty())
-      return std::nullopt;
-    sum.boundedInner = true;
-  }
   if (!body.writes.empty()) {
     sum.element = body.writes.front()->getValueOperand()->getType();
     uint64_t size = dl.getTypeStoreSize(sum.element);

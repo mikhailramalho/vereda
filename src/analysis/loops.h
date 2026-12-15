@@ -45,7 +45,6 @@ struct Summary {
   llvm::PHINode *fold = nullptr;
   llvm::Value *addend = nullptr;
   bool subtract = false;
-  bool boundedInner = false; // the walker must fully unroll small inner loops
 };
 
 class Loops {
