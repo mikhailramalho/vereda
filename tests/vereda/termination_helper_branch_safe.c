@@ -1,9 +1,10 @@
 // RUN: -m32 --property-file %S/properties/termination.prp --unwind 3
 // RUN: -m64 --property-file %S/properties/termination.prp --unwind 3
-// EXPECT: ^SCEV bounds every loop and no function recurses$
+// EXPECT: ^A linear ranking bounds every continuing iteration of each remaining loop$
 // EXPECT: ^TRUE$
 // Each level returns a-1 modulo the unsigned width. The proof needs
-// the result in the loop guard, with overlapping calls at a+k (#1340).
+// the result in the loop guard through the ordinary ranking transition,
+// with overlapping calls at a+k (#1340).
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 
