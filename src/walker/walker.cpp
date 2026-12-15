@@ -358,12 +358,6 @@ public:
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
-        // A static loop cannot be both a sequential transition and an
-        // inner unrolling in the same walk.
-        for (Loop *inner : inductionInnerLoops)
-          if (!inner->getParentLoop() &&
-              inductionContexts.contains({inner->getHeader()->getParent(), 0}))
-            throw Unsupported("k-induction with both outer and inner calls to a loop");
         auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
         inductionLoop = info(selected).li.getLoopFor(opts.inductionHeader);
         if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
@@ -2319,7 +2313,7 @@ private:
   // unrolling keeps its cuts in assumed iterations; a reachable cut may
   // request an arbitrary-iteration transition on a subsequent walk.
   void inductionInner(Loop *l) {
-    if (l == inductionLoop)
+    if (l == inductionLoop && !opts.inductionHeader)
       throw Unsupported("k-induction needs one outer loop, entered once");
     inductionInnerLoops.insert(l);
     for (Loop *inner : l->getSubLoops())
@@ -2333,7 +2327,7 @@ private:
                       DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
       throw Unsupported("k-induction through recursion");
-    if (!inductionContexts.insert({&f, body}).second)
+    if (!inductionContexts.insert({&f, unsigned(body != 0)}).second)
       return;
     active.insert(&f);
     for (Loop *l : info(f).li) {
@@ -2568,17 +2562,24 @@ private:
     if (c.witness) {
       // Read original operands before binding the private expression. Its
       // temporaries must never become independent scalar transition inputs.
-      SmallVector<Term, 4> values;
-      for (auto [copy, original] : c.witness->inputs)
-        // A debug binding to an alloca is the source pointer's address.
-        // Scalar candidates use an alloca to mean its contents instead.
-        values.push_back(isa<AllocaInst>(original) ? enc.value(original) : input(original));
+      SmallVector<Term, 4> headerValues;
+      for (const Value *v : c.witness->headerInputs)
+        // Header-DAG pointer leaves also denote the allocation's address.
+        headerValues.push_back(isa<AllocaInst>(v) ? enc.value(v) : input(v));
       auto mark = enc.markBindings();
       auto *outside = std::exchange(enc.outsideInputs, nullptr);
       auto undo = make_scope_exit([&] {
         enc.restoreBindings(mark);
         enc.outsideInputs = outside;
       });
+      for (auto [v, value] : zip(c.witness->headerInputs, headerValues))
+        enc.bind(v, value);
+      for (Instruction *i : c.witness->headerInstructions)
+        enc.encode(*i);
+      SmallVector<Term, 4> values;
+      for (auto [copy, original] : c.witness->inputs)
+        // A source pointer bound to an alloca denotes its address.
+        values.push_back(isa<AllocaInst>(original) ? enc.value(original) : input(original));
       for (auto [binding, value] : zip(c.witness->inputs, values))
         enc.bind(binding.first, value);
       for (auto [binding, global] : c.witness->addresses)
@@ -3226,6 +3227,19 @@ private:
     return nested;
   }
 
+  // LoopInfo describes a static header. Its role in this walk also depends
+  // on the active calls: the same header can be sequential here and nested
+  // at another invocation. A caller suspended at a loop-body call keeps that
+  // context until the callee returns, including through loop-free wrappers.
+  bool innerInvocation(const Loop *l) {
+    if (l->getParentLoop())
+      return true;
+    return llvm::any_of(callStack, [&](const Caller &caller) {
+      CallBase *call = caller.state.call;
+      return info(*call->getFunction()).li.getLoopFor(call->getParent()) != nullptr;
+    });
+  }
+
   bool stateless(Loop *l) {
     return l->getHeader()->phis().empty() && registerNest(l);
   }
@@ -3238,12 +3252,36 @@ private:
       if (!inserted)
         it->second = t.lor(it->second, guard);
     }
-    // Other invocations of the same IR loop are ordinary sequential loops.
-    // Their exits feed the selected call, or end the path after its step.
-    if (opts.induction && l == inductionLoop &&
+    bool selected = opts.induction && l == inductionLoop && !innerInvocation(l) &&
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
-             [](const Caller &caller) { return caller.state.call; })))) {
+             [](const Caller &caller) { return caller.state.call; })));
+    // A deterministic read-only fold covers every finite iteration, even
+    // when this header is a sequential induction cut. Keep ordinary scalar
+    // and writing summaries disabled in the induction step.
+    if (opts.induction && !start && !opts.uninitCheck && !iterating &&
+        !getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count") &&
+        !getBooleanLoopAttribute(l, "llvm.loop.unroll.enable")) {
+      const auto *candidate = loopsFor(fi, *header->getParent()).summary(l);
+      if (candidate && candidate->fold) {
+        bool wasChecking = checkingInduction, wasAssuming = assumingIteration;
+        // The selected loop and its suffix are obligations. Leaving the
+        // prefix's assumption mode active would assume the final assertion.
+        if (selected) {
+          checkingInduction = true;
+          assumingIteration = false;
+        }
+        if (summarise(frame, fi, l, start)) {
+          uncheckedCandidates(l);
+          return;
+        }
+        checkingInduction = wasChecking;
+        assumingIteration = wasAssuming;
+      }
+    }
+    // Other invocations of the same IR loop are ordinary sequential loops.
+    // Their exits feed the selected call, or end the path after its step.
+    if (selected) {
       if (stateless(l)) {
         if (frame.arrivals[header].empty())
           return;
@@ -3280,12 +3318,12 @@ private:
       innerTransition(frame, fi, l);
       return;
     }
-    if (opts.induction && inductionInnerLoops.contains(l) &&
+    if (opts.induction && innerInvocation(l) &&
         is_contained(opts.abstractInner, header)) {
       innerTransition(frame, fi, l);
       return;
     }
-    if (opts.inductionHeader && !inductionInnerLoops.contains(l)) {
+    if (opts.inductionHeader && !innerInvocation(l)) {
       if (checkingInduction) {
         frame.arrivals.erase(header);
       } else {
@@ -3305,7 +3343,7 @@ private:
     // Under termination such a path is the violation, so the loop unrolls
     // and the bound's unwinding check reports it.
     if (opts.property != Property::Termination &&
-        !(opts.induction && inductionInnerLoops.contains(l)) && endless(fi, l)) {
+        !(opts.induction && innerInvocation(l)) && endless(fi, l)) {
       frame.arrivals.erase(header);
       return;
     }
@@ -3320,7 +3358,7 @@ private:
         pragma = 0;
     }
     uint64_t maxBackedges = 0;
-    bool inner = opts.induction && inductionInnerLoops.contains(l);
+    bool inner = opts.induction && innerInvocation(l);
     if (opts.maxBoundedUnroll && !start && (!opts.induction || inner)) {
       uint64_t work = 0;
       maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
@@ -3329,7 +3367,7 @@ private:
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
     if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start)) {
+        !(opts.induction && innerInvocation(l)) && summarise(frame, fi, l, start)) {
       uncheckedCandidates(l);
       return;
     }
@@ -3656,6 +3694,67 @@ private:
   // is a constant.
   static constexpr uint64_t UnrolledChecks = 256;
 
+  // A symbolic finite modular fold of a deterministic sequence. Equal
+  // DAGs at the same arbitrary index describe equal sequences. The fresh
+  // total is an overapproximation, used only by the safety induction step;
+  // it must never produce a reachable counterexample in the base walk.
+  Term foldTotal(Frame &frame, FunctionInfo &fi, Loop *l,
+                 const analysis::Summary &sum, memory::State state, Term trips) {
+    auto mark = enc.markBindings();
+    auto saved = std::exchange(enc.facts, encode::Encoder::Facts{});
+    llvm::scope_exit restore([&] {
+      enc.restoreBindings(mark);
+      enc.facts = std::move(saved);
+    });
+    Term &index = foldIndices[trips.width()];
+    if (!index)
+      index = enc.fresh(IntegerType::get(sum.fold->getContext(), trips.width()), "fold.index");
+    for (PHINode &phi : l->getHeader()->phis()) {
+      if (&phi == sum.fold)
+        continue;
+      Term value = evaluate(frame, fi, fi.loops->scev().getSCEV(&phi), l, index);
+      if (!value)
+        return {};
+      enc.bind(&phi, value);
+    }
+    SmallPtrSet<const Value *, 16> done;
+    auto build = [&](auto &self, Value *v) -> bool {
+      if (isa<UndefValue, PoisonValue>(v) || v == sum.fold)
+        return false;
+      auto *i = dyn_cast<Instruction>(v);
+      if (!i || !l->contains(i) || isa<PHINode>(i))
+        return true;
+      if (!done.insert(v).second)
+        return true;
+      if (!isa<BinaryOperator, CastInst, ICmpInst, SelectInst, GetElementPtrInst, LoadInst>(i))
+        return false;
+      for (Value *op : i->operands())
+        if (!self(self, op))
+          return false;
+      if (auto *load = dyn_cast<LoadInst>(i))
+        enc.bind(load, mem.load(state, enc.value(load->getPointerOperand()), load->getType()));
+      else
+        enc.encode(*i);
+      return true;
+    };
+    if (!build(build, sum.addend))
+      return {};
+    Term element = enc.value(sum.addend);
+    if (!element.isBV())
+      return {};
+    Term total;
+    for (const auto &fold : folds)
+      if (fold.element == element && fold.trips == trips) {
+        total = fold.total;
+        break;
+      }
+    if (!total) {
+      total = enc.fresh(sum.fold->getType(), "fold.total");
+      folds.push_back({element, trips, total});
+    }
+    return t.ite(t.eq(trips, t.bv(0, trips.width())), t.bv(0, element.width()), total);
+  }
+
   bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
@@ -3670,6 +3769,11 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    // Abstract totals are proof hypotheses, never base-case executions.
+    if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
+      return false;
+    if (!opts.summarise && !sum.fold)
+      return false;
     // A call resumes loop() at every back edge. Try the dynamic frame
     // and span proof once at entry, not on every suffix of a refused loop.
     if (begin && (sum.proveFrame || sum.checkSpan))
@@ -3677,7 +3781,7 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (!sum.element)
+    if (!sum.element && !sum.fold)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
     if (sum.boundedInner || !sum.nestedCallees.empty()) {
@@ -3689,9 +3793,15 @@ private:
         Loop *sub = nested.pop_back_val();
         auto *owner = sub->getHeader()->getParent();
         auto &nestedInfo = info(*owner);
-        uint64_t work = 0, be = boundedBackedges(nestedInfo, sub, UnrolledChecks, work);
-        if (!be)
+        // Only a bound is needed here. boundedBackedges also estimates
+        // concrete unrolling work and rejects defined calls; the effect
+        // audit has already visited those callees and queued their loops.
+        // The frame probe below must still complete without a path cut.
+        auto *bound = dyn_cast<SCEVConstant>(
+            loopsFor(nestedInfo, *owner).scev().getConstantMaxBackedgeTakenCount(sub));
+        if (!bound || bound->getAPInt().ugt(UnrolledChecks))
           return false;
+        uint64_t be = bound->getAPInt().getZExtValue();
         // The iteration we summarise must reach its store: a cut inner loop
         // would otherwise leave an unwritten array at the outer loop's exit.
         std::optional<int> pragma;
@@ -3735,12 +3845,12 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (const APInt *n = t.constant(trips); !sum.element && n && n->ule(UnrolledChecks))
+    if (const APInt *n = t.constant(trips); !sum.element && !sum.fold && n && n->ule(UnrolledChecks))
       return false;
     // With no store, no call (every check is one) and no exit but the
     // header's, an iteration has nothing to walk: the loop is only its
     // header's values after the last one.
-    bool walk = sum.element || l->getExitingBlock() != header ||
+    bool walk = sum.fold || sum.element || l->getExitingBlock() != header ||
                 any_of(l->blocks(), [](BasicBlock *bb) {
                   return any_of(*bb, [](Instruction &i) {
                     return isa<CallBase>(i) && !isa<IntrinsicInst>(i);
@@ -3755,7 +3865,19 @@ private:
     // values the exit takes from the header.
     SmallVector<Term, 2> first;
     SmallVector<std::pair<Value *, Term>, 4> last;
+    Term folded;
+    if (sum.fold) {
+      Term guard = anyGuard(in->second);
+      auto state = merged(in->second, guard);
+      Term total = foldTotal(frame, fi, l, sum, state, trips);
+      if (!total)
+        return false;
+      Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
+      folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
+    }
     auto at = [&](Value *v, const Term &n) {
+      if (v == sum.fold)
+        return n == trips ? folded : t.bv(0, folded.width());
       return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n)
                                       : Term();
     };
@@ -5106,7 +5228,7 @@ private:
       cut.loopHeader = static_cast<const Loop *>(key)->getHeader();
     if (isLoop && opts.innerCuts) {
       auto *l = static_cast<const Loop *>(key);
-      if (inductionInnerLoops.contains(const_cast<Loop *>(l))) {
+      if (innerInvocation(l)) {
         std::pair<size_t, const BasicBlock *> cut{claims.lookup({key, nullptr}), l->getHeader()};
         if (!is_contained(*opts.innerCuts, cut))
           opts.innerCuts->push_back(cut);
@@ -5633,7 +5755,7 @@ private:
         if (f && f->isDeclaration() && f->getName().starts_with("__VERIFIER_nondet_") &&
             call->getParent() == bb && isa<ConstantInt>(cmp->getOperand(1))) {
           Loop *l = info(*bb->getParent()).li.getLoopFor(bb);
-          if (l && inductionInnerLoops.contains(l) && l->getHeader() == bb &&
+          if (l && innerInvocation(l) && l->getHeader() == bb &&
               l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1))) {
             *opts.partialInner = true;
             taken[l->contains(br->getSuccessor(0)) ? 0 : 1] = t.boolean(false);
@@ -8883,6 +9005,9 @@ private:
   DenseMap<const SCEV *, Term> inputs;
   SmallPtrSet<const Instruction *, 32> prefixProducts;
   unsigned prefixCount = 0;
+  struct Fold { Term element, trips, total; };
+  SmallVector<Fold, 4> folds;
+  DenseMap<unsigned, Term> foldIndices;
   unsigned summaryCount = 0; // names each summary's fresh symbols
   SmallPtrSet<const Loop *, 8> summarised;
   // The loop walked as transitions (iterate()), and the one being walked.
@@ -9023,11 +9148,16 @@ bool InductionCalls::next(Path &path) const {
   return false;
 }
 
-InductionCalls::Path InductionCalls::firstRepeated(const BasicBlock &header) const {
+InductionCalls::Path InductionCalls::firstPath(const BasicBlock &header) const {
   Path path;
   extendPath(*this, header.getParent(), path);
-  if (llvm::none_of(path, [&](const CallBase *c) {
-        return incoming.at(ir::calledFunction(*c)).size() > 1;
+  // A sole direct use at every level establishes one invocation, so keep
+  // the retained single-invocation walk. Count all uses, including calls
+  // from loop bodies absent from incoming: a unique outside path need not
+  // be the only dynamic invocation. Non-call uses remain conservative.
+  if (llvm::all_of(path, [](const CallBase *c) {
+        const Function *f = ir::calledFunction(*c);
+        return f->hasOneUse() && isa<CallBase>(*f->user_begin());
       }))
     path.clear();
   return path;
@@ -9066,7 +9196,7 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry, InductionCalls
     for (Function *callee : reverse(callees))
       pending.push_back(callee);
   }
-  if (headers.size() == 1 && calls->firstRepeated(*headers.front()).empty())
+  if (headers.size() == 1 && calls->firstPath(*headers.front()).empty())
     headers.clear();
   return headers;
 }

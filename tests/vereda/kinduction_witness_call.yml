@@ -6,7 +6,7 @@
         type: loop_invariant
         location:
           file_name: kinduction_witness_call.c
-          line: 12
+          line: 11
           column: 3
         value: '__VERIFIER_nondet_uint() == 0'
         format: c_expression
