@@ -1,0 +1,16 @@
+- entry_type: invariant_set
+  content:
+    - invariant: &claim
+        type: loop_invariant
+        format: c_expression
+        location: {file_name: do_witness_safe.c, function: main, line: 14, column: 3}
+        value: "x / 8u * 8u == x"
+    - invariant:
+        <<: *claim
+        value: "x % 8u == 0"
+    - invariant:
+        <<: *claim
+        value: "i != 0"
+    - invariant:
+        <<: *claim
+        value: "i + 1 <= 12"
