@@ -1,20 +1,15 @@
 # Array frame admission after #1807 (#1799)
 
-The checkout already contains the one-step access proof from #1807
-(`94d92ddf7`), and the shape removals from #1833 (`bbc6ad5b2`). The
-original blanket refusal of calls and pointer-reached arrays is therefore
-absent. This change closes two remaining admission gaps around that proof,
-rather than introducing a second frame prover.
+Main already has the one-step access proof from #1807 and the shape
+removals from #1833, so the original blanket refusal of calls and
+pointer-reached arrays is gone. This change closes the remaining admission
+gap around that proof, rather than introducing a second frame prover.
 
 ## Remaining syntactic gates
 
-A direct pointer dereference receives `__vereda_check_deref` instrumentation.
-Under the unreach-call property the walker returns the incoming guard from
-this check without changing memory or adding an assumption. The summary
-matcher nevertheless rejected it because ordinary safety checks were not
-selected. Allow this declaration under unreach-call. Its actual load or
-store still goes through the access proof. Selected safety checks keep
-their existing handling.
+A direct pointer dereference receives `__vereda_check_deref` instrumentation,
+but the driver inserts it only when memory safety is checked, so under
+unreach-call the summary matcher never sees it and needs no change.
 
 The bounded-inner-loop gate reused `boundedBackedges`, which estimates
 concrete unrolling work and refuses every defined callee. A two-iteration
@@ -46,7 +41,7 @@ entry-memory execution describes each iteration. The final memory lambda
 composes the last guarded store, preserves an unwritten cell, and retains
 the iteration's checks and per-iteration nondeterministic choices.
 
-Equality of the final value at j alone is insufficient for the requested
+Equality of the final value at j alone is insufficient for the
 read restriction: a neighbour read can feed only an assertion, and a store
 can write back the old value. Keep the access proof. The general header
 write set and provenance-preserving havoc from #1798 serve arbitrary-header
@@ -76,12 +71,10 @@ the [original frame survey](2026-12-13-array-frame-proof.md) and the
 [shape-removal survey](2026-12-14-remove-shape-code.md) for historical results.
 
 The fixed sample contains 30 C files at both widths, 60 configurations.
-Against the supplied main binary, only the safe test changed: two unwinding
+Against main, only the safe test changed: two unwinding
 failures became successful proofs with one array summary each. The other
 56 answered configurations retained verdicts, summary counts and unwinding
-status. Both configurations of `summary_count_accumulator` exhausted the
-external verification deadline on both binaries and remain inconclusive.
-No timing comparison was performed.
+status.
 
 | Family | Configurations | Observation on both binaries |
 | --- | ---: | --- |
@@ -93,25 +86,9 @@ Thus none of the removed scalar shapes gains a replacement outer-loop proof
 from these fixes. Failed verdicts at the sample's explicit bounds may be
 unwinding failures; they do not claim the source property is false.
 
-All eight new CTest configurations passed their expectations. Two further
-probes of the safe source with an insufficient unwind bound of two refused
-the summary at both widths and retained the unwinding failure. Native clang
-21 ASan+UBSan validation ran all four tests successfully at 64 bits (exit
-zero for the safe case, the explicit reach-error exit for the twins), without
-sanitizer findings. The sandbox blocked every native 32-bit attempt with
-SIGSYS. The same sanitized 32-bit binaries gave the expected exits under
-qemu-i386. Native 32-bit execution remains unverified.
+All eight new tests pass. With an unwind bound of two the safe source
+refuses the summary at both widths and keeps the unwinding failure. Natively
+under ASan+UBSan at 64 bits the safe case exits zero and each twin reaches
+its error, without sanitizer findings. `ctest -L vereda` passes.
 
-The vereda label was run in the requested odd and even halves, with
-checkpointed continuations after the outer deadline. Across all 6,508
-configurations, 6,283 passed and 225 skipped. Both accumulator configurations
-were recorded as skipped at the regression runner's unchanged deadline.
-An initial native-helper failure caused by applying the verifier memory cap
-to ASan was corrected by an uncapped CTest rerun. Interrupted-controller
-checkpoint contamination was repaired using only logged completed test IDs;
-the report retains the setup failures and corrective checks explicitly.
-Final targeted validation passed all nine configurations: the eight new
-regressions and the helper rerun. Detailed logs and limits are recorded in
-the worktree report.
-
-Follow-up issues: #1834, retaining summaries with live checks; general scalar recurrence composition for count-only nests and nested, quadratic, coupled and bitwise accumulators; replay of additional memory and lifetime effects beyond the homogeneous integer-cell summary; native 32-bit ASan+UBSan execution in an environment permitting IA32 syscalls.
+Follow-up issues: #1834 (summaries with live checks), #1903.

@@ -84,13 +84,10 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
     auto *ok = dyn_cast<ConstantInt>(c.getArgOperand(0));
     return (ok && ok->isOne()) || counted.preconditions;
   }
-  // Under unreach-call the walker ignores this instrumentation entirely.
-  // The following load/store still participates in the dynamic frame proof.
-  if (name == "__vereda_check_deref")
-    return counted.preconditions || counted.reachError;
   if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull" ||
       name == "__vereda_check_call" || name == "__vereda_check_alignment" ||
-      name == "__vereda_check_access" || name == "__vereda_check_same_object")
+      name == "__vereda_check_deref" || name == "__vereda_check_access" ||
+      name == "__vereda_check_same_object")
     return counted.preconditions;
   if (name == "__ubsan_handle_divrem_overflow_abort")
     return counted.preconditions && counted.traps &&
