@@ -2598,6 +2598,8 @@ static int run(int argc, char **argv) {
         if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
           if (auto buffer = MemoryBuffer::getFile(path))
             declarations = std::move(*buffer);
+        vereda::analysis::WitnessDeclarations declarationEvidence(
+            declarations ? declarations->getBuffer() : StringRef());
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
@@ -2609,7 +2611,7 @@ static int run(int argc, char **argv) {
         };
         auto emit = [&](const auto &candidate) {
           if (auto source = vereda::analysis::sourceInvariant(
-                  candidate, declarations ? declarations->getBuffer() : StringRef(), &witnessBits))
+                  candidate, declarationEvidence, &witnessBits))
             invariants.push_back({source->first, source->second});
         };
         // Retirement clears step evidence. The all-visits proof is indexed
