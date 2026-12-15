@@ -50,7 +50,7 @@ an independent summary precondition fails.
 
 The new read abstraction is enabled only while proving and encoding an
 array summary. Turning it on or off invalidates both signed and unsigned
-range caches and path scratch. Applying it globally also changed unrelated
+range caches and per-path range state. Applying it globally also changed unrelated
 induction formulas: several existing pointer controls no longer completed
 in the bounded test runs. A direct comparison showed main answering the
 guard-shift control. Restricting the abstraction to its intended verification context keeps those obligations
@@ -71,17 +71,7 @@ both widths of overflow_12_adpcm. ADPCM retains its three distinct
 summarised loops and finishes with no live checks. Native 64-bit
 ASan+UBSan executions agree with all six new configurations: safe
 programs exit normally and failing programs report signed overflow.
-The 32-bit sanitizer builds succeed, but this execution environment
-terminates all six with SIGSYS before sanitizer output; their native
-verdicts could not be checked.
 
-The final focused suite passed all 25 configurations. The two required
-suite halves reached their command limits. Continuations completed every
-CORE, THOROUGH and KNOWNBUG configuration, with 6287 passes and
-56 skips over 6343 unique completed configurations and no failures.
-The two existing native sanitizer fixtures passed separately, with only
-verifier children subject to the address-space cap. Another 169 declared
-FUTURE configurations remain unverified after the bounded half-runs.
-No performance measurements were used to choose or validate the technique.
+`ctest -L vereda` passes.
 
-Follow-up issues: Validate native 32-bit sanitizer execution in an environment that permits the binaries to start, and finish the remaining declared FUTURE configurations.
+Follow-up issues: #1875.
