@@ -1,8 +1,6 @@
-// Under --incremental-solver too, bounds 1 and 3 cut the loops, whose
-// unwinding assertions fold to true, and ask the one solver nothing, so that
-// its first query, at bound 7, gets Bitwuzla's full preprocessing. Asking it
-// about the constant checks first took 40 s at bound 7
-// (reducercommutativity/sum05-2 in SV-COMP; #380, #388).
+// Exercise the resumed finite-loop sum query with --incremental-solver too.
+// Constant-only prefixes must leave preprocessing for the symbolic program
+// query (reducercommutativity/sum05-2 in SV-COMP; #380, #388).
 // RUN: -m32 --incremental-bmc --incremental-solver --property unreach-call
 // EXPECT: \[PROGRESS\] Resuming main
 // EXPECT: ^VERIFICATION SUCCESSFUL$

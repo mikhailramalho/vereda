@@ -1,7 +1,6 @@
-// Bounds 1 and 3 cut the loops, whose unwinding assertions fold to true:
-// they ask the resumed solver nothing, so that its first query, at bound 7,
-// gets Bitwuzla's full preprocessing, which proves the sums equal in 0.1 s.
-// Asking it about the constant checks first took 40 s at bound 7
+// A symbolic exit keeps the first bound cut. A later bound resumes the
+// prefix before comparing the sums. Constant-only checks must leave full
+// preprocessing for the symbolic program query
 // (reducercommutativity/sum05-2 in SV-COMP).
 // RUN: -m32 --incremental-bmc --property unreach-call
 // EXPECT: \[PROGRESS\] Resuming main

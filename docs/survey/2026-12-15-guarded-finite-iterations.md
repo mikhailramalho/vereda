@@ -1,128 +1,115 @@
-# Guarded finite iterations with shared work accounting — issue 1742
+# Guarded finite tails within the existing bound schedule — issue 1742
 
-A small proven maximum can authorize more ordinary guarded iterations before
-solving the current incremental bound. It cannot discharge an unwinding check.
-This change implements that permission for incremental unreach-call base walks.
+## General rule
 
-## Cause and permission
+An incremental unreach-call walk may finish a proven-finite loop tail within
+its current bound step when the remaining header visits fit the driver's
+existing next-bound window. This replaces the fixed finite-loop limits of
+64 backedges, 1,024 shared extra iterations and 262,144 instructions. The
+ownership flags, instruction charging and finite-loop allowance accounting
+are removed.
 
-The earlier combinations survey correctly identified two obstacles. The existing
-folding permission requires both an unchanged continuation guard and no new open
-claim. An assertion helper can add a symbolic claim and abort its failing path,
-changing the continuation guard even when the loop counter is constant. Removing
-only the open-claim condition does not visit the last round reliably.
+The driver already skips toward a doubled bound for finite cuts, rounds onto
+the configured k-step sequence, and preserves its last configured bound.
+`nextDoublingBound` now supplies that same calculation both to the driver's
+existing progression and to the walker. It returns zero when no later
+configured bound remains. There is no new CLI switch or scheduling constant.
 
-The new permission uses ScalarEvolution's constant maximum backedge-taken count,
-including symbolic early exits. The maximum must be at most 64. Each granted
-header visit must remain within that proven maximum and below the existing
-largest permitted depth. Defined callees are allowed. The ordinary walker still
-executes every header, body, call, assertion, assumption and memory operation,
-using its original path guards. No state is summarized or assumed to exit on the
-strength of the maximum. Induction, other properties, closed loops and explicit
-per-loop bounds keep their existing policy. Explicit fixed global unwinds use
-the nonincremental walk and do not receive this permission.
+Let the constant SCEV maximum backedge count be m, the current header index be
+i, and the existing next-bound window be h. Another ordinary iteration is
+permitted when i is at most m and the remaining m minus i plus one header
+visits fit h. Including the final header test matters. The implementation
+compares the original APInt with i plus h, without narrowing the proven count.
+The window is recomputed from the current bound after resume; it is not a
+shared allowance and nothing is charged or replenished.
 
-## Accounting
+A maximum authorizes execution, never an assumed exit. Every visited header,
+body, defined call, assertion, assumption and memory operation keeps its
+original path guard. A continuation beyond the proven maximum uses the
+ordinary cut, checkpoint and unwinding machinery. Nested loops and callees
+keep their own cuts, and existing path-cut provenance prevents a stopped
+inner path from certifying that an outer loop finished.
 
-All extra iterations share the existing extra-iteration counter, initially the
-bounded-unroll allowance, at most 1,024. Each extension consumes one iteration
-before its region runs. A suspended call resumes the same iteration and does
-not charge it again. A nested extra iteration consumes another unit.
+Explicit global unwind remains nonincremental. Explicit per-loop and active
+pragma bounds keep their existing policy. Candidate-collecting induction
+bases stay aligned with the step bounds; induction and other properties are
+outside this permission. A first-bound-only incremental run has no next
+window and retains its cut. The finite permission neither consults nor
+consumes the pre-existing folding allowance. The older folding and
+nonincremental feasibility-query policies remain separate.
 
-The new permission also requires remaining instruction allowance, initially
-262,144. These are scheduling limits, not proof thresholds or estimates of
-execution time. The 64-backedge limit admits the requested 8–16-round family;
-the larger shared counters admit calls and several finite loops while bounding
-the number of additional permissions issued.
+This bounds extra header traversal by an existing bound window, not the
+instructions, memory or time inside a round or callee. A legal round can
+still be expensive. Iteration indices in checkpoints and traces use unsigned;
+an input exceeding that representation returns unsupported/UNKNOWN instead
+of wrapping into an earlier index. That check proves no program property.
 
-An active iteration flag lives in each loop's frame state. Instruction traversal
-checks the current frame and suspended callers. If any owns an extra iteration,
-each visited IR instruction consumes at most one remaining instruction unit.
-PHIs count once, debug records do not count. Overlapping outer and inner regions
-do not multiply instruction charges. Work in a resumed caller's block and in
-defined callees therefore consumes the same allowance. Both counters survive
-incremental resume; replayed work also consumes allowance rather than refunding
-it from a checkpoint. A fresh walker starts with fresh counters.
+## Why completing every finite maximum was rejected
 
-This is a soft work limit. A granted round finishes even if its instructions or
-callees exhaust it. Further guarded extensions then use the ordinary legal cut,
-checkpoint and unwind path. Nested loops can themselves cut; those cuts remain
-obligations and prevent an outer loop being marked finished merely because no
-path returned. The older folding-only permission remains unchanged, including
-its own eligibility and iteration cap; its executed extra-round instructions
-also consume the new permission's work allowance. This is not a strict bound
-on total IR, analysis work, memory, solver work, or the cost of one callee.
+A constant maximum can come from the counter's type range rather than a
+small reachable interval. Completing every such maximum postponed the normal
+solver phase in tail_forward_both_arms_false, despite its input assumptions
+allowing only a short counterexample. Testing guard feasibility before every
+extension fixed that example but pulled deliberately hard prefix claims into
+new queries in solver_a1_false and solver_a7b_false. Both exhausted the test
+runner's memory limit. Those extra queries are absent from the final rule.
+The existing bound progression now decides when larger tails get another
+solver phase; no size or work heuristic substitutes for it.
 
-## Regression evidence
+## Regressions
 
-The safe and false C twins have a symbolic early exit, defined helper calls, and
-an intermediate claim that a bounded integer square cannot equal two. The claim
-stays symbolic in the walker and its failing helper path stops returning. The
-false twin fails at round 15 with the nondeterministic value seven; the safe twin
-keeps every claim true. Each runs at both pointer widths with summaries disabled.
-On main both return their correct verdict at bounds 1, 3, 7, 15, 17. With this
-change each returns the same verdict at bound 1. Both versions remain UNKNOWN
-when explicitly limited to the first incremental bound, which disables the
-extra allowance. That walk retains two checks, including the symbolic claim.
-The false twin additionally checks the printed last-round trace.
+The safe and false C twins retain their symbolic early exit, defined helper
+calls, and symbolic intermediate square claim. The false twin reaches round
+fifteen for the nondeterministic value seven; the safe twin keeps its claims
+true. Both pointer widths now finish through bounds one, three and seven.
+The main binary needs one, three, seven, fifteen and seventeen for
+the same correct verdicts. Both binaries remain UNKNOWN when restricted to
+the first incremental bound. Explicit fixed-unwind controls also remain
+UNKNOWN with the live cut retained.
 
-The C++ regression checks both widths directly against the solver: an earlier
-failure remains satisfiable, a last-round target appears only when reached,
-and a live cut never becomes completion evidence. Cases include defined
-callees, nested loops, instruction exhaustion within a callee, a cut inside a
-callee, shared nested iteration exhaustion, the largest permitted depth,
-resume without refilling work, and a hard per-loop bound. A nested boundary pair uses 189 and 190 instruction
-units: 21 initial inner instructions and three 56-instruction extra outer rounds
-consume 189; the exiting header needs one unit left to receive permission. The
-189-unit case keeps a cut, while 190 completes. Charging overlapping inner work
-twice would fail the completing case. Larger ordinary
-bounds still reach the target after the allowance is exhausted.
+The C++ unit keeps earlier and late failures, defined callees, finite nesting,
+a live cut inside a callee, resume, hard local bounds, all-checks mode and
+candidate-collecting base walks. It sets the folding allowance to zero and
+supplies the ordinary doubled bound progression. Counts of sixty-five and
+sixteen hundred demonstrate that finite tails have no old size or shared
+iteration cap; the latter traverses more extra callee instructions than the
+removed instruction allowance. A symbolic trip count constrained by an
+assumption keeps its ordinary cut until a sufficient ordinary bound. Tests
+whose sole purpose was exhausting or refilling removed allowances are dropped.
 
-Both C twins compile with clang 21 and ASan plus UBSan at both widths. Native
-64-bit runs give the expected safe exit and the false twin's reach-error exit,
-with no sanitizer findings. Leak detection is disabled because the execution
-sandbox traces processes. Native 32-bit execution is blocked by SIGSYS, including
-an unsanitized empty main control. The same sanitized 32-bit binaries give the
-expected exits under qemu-i386, with no sanitizer findings. This supplements
-verification but does not fulfill native 32-bit validation on this host. Clang
-23 supplies the verifier frontend; its installed runtime lacks 32-bit ASan.
+Both preprocessing programs and their RUN lines are restored to the original
+nonvolatile versions. The first bound cuts, while a later bound resumes the
+prefix and completes the finite loops. Their comments now describe that
+behavior without the old fixed-bound or timing claims. The witness-input
+regressions remain unchanged: their induction coverage and ignored-witness
+control still apply.
+
+The targeted run reports `100% tests passed, 0 tests failed out of 15`, covering
+the unit, both twins and widths, both preprocessing modes, both witness-input
+widths, both solver-prefix regressions and both tail-forward widths.
 
 ## Named combinations sample
 
-The full sample is the 25 ILP32 inputs
-`pals_lcr.N.1.ufo.BOUNDED-2N.pals+Problem12_labelLL` with N from 4 through 8 and
-LL in 01, 02, 04, 05, 09. Compare main's supplied binary `7f8bbd88a` and the
-changed binary with the original unreach-call property and normal defaults.
-All 25 changed runs return FALSE_REACH at bound 1, with the final traced i2 equal
-to 2N−1 and the failed property `assert.assertion.1`. The other branch remains
-cut: one property is reported unchecked. Problem12's bound never advances.
+The full sample is the 25 ILP32 inputs pals_lcr.N.1.ufo.BOUNDED-2N.pals plus
+Problem12_labelLL, with N from four through eight and LL in 01, 02, 04, 05 and
+09, as specified in the earlier combinations survey. All 25 changed runs give
+FALSE_REACH at assert.assertion.1 with final traced i2 equal to 2N minus one.
+N equal to four or five finishes at bound three; six through eight finish at
+bound seven. Each retains two unchecked properties. No passing prefix is
+mistaken for a safety proof.
 
-All 25 main first-bound controls (`--max-k-step 1 --k-step 2`) are UNKNOWN
-with a main1 cut. All 25 ordinary main runs reach the external 12-second run limit without a
-verdict. As a depth control, all 25 main runs with global unwind 1 and local
-`main1:0:2N+1` return the same FALSE_REACH verdict. These controls preserve the
-combined program and its dispatcher. No wrong answer or lost answer was observed;
-the bounded ordinary main runs alone cannot establish its eventual verdict.
-No timing conclusion is drawn. Witness files were not independently replayed.
+All 25 answers agree with the main binary's explicit local-depth
+controls: global unwind one, with main1's loop set to 2N plus one. Ordinary
+main runs reached the external twelve-second limit without a verdict. The
+changed sample used a sixty-second external limit and all runs completed.
+These are test controls, not verifier policies; no timing conclusion follows.
+The combined programs, dispatcher, property files and original path guards
+remain intact. Benchmark witnesses were not independently replayed.
 
-## Suite validation
+## Validation
 
-The final targeted run reports `100% tests passed, 0 tests failed out of 3`.
-Two existing preprocessing regressions retain their intended resume coverage by
-using a volatile local cap: SCEV no longer proves their five-round maximum,
-while the actual loop and checks remain. Their final targeted run reports
-`100% tests passed, 0 tests failed out of 2`.
+Natively under ASan+UBSan at 64 bits, the twins and the restored
+preprocessing programs reach the expected safe or error exits without
+sanitizer findings. `ctest -L vereda` passes.
 
-Both required vereda-label halves reach 3,269 of 3,270 registrations before the
-external suite limit. Half one has 3,154 passed, 112 skipped and three failures;
-half two has 3,158 passed, 110 skipped and one failure. Neither prints a final
-percentage summary before being stopped. The unfinished registrations are the
-existing FUTURE accumulator-summary case at 32 and 64 bits, which uses the All
-property and does not receive the new permission. Of the completed failures,
-two are the corrected resume-marker expectations above and two are native ASan
-executables inheriting the verifier address-space cap. Exempting those native
-executables resolves both: source-invariants reports `100% tests passed, 0 tests
-failed out of 1`, and guarded witness-predicate validation exits zero while its
-verifier frontend remains capped. No completed case loses a correct verdict.
-
-Follow-up issues: native 32-bit sanitizer validation on a host allowing the 32-bit syscall ABI; strict resumable instruction accounting inside a granted round; independent progress on blocked claims as tracked by issue 1415.
+Follow-up issues: #1906.

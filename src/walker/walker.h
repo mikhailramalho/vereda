@@ -9,6 +9,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/Support/Error.h>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -139,8 +140,7 @@ struct Options {
   // loop unrolls to completion in one walk (and skips per-iteration solver
   // feasibility queries), 0 when explicit --unwind N is active. Under
   // incremental BMC, also how many iterations past the bound the loops whose
-  // exit tests fold (or small proven finite unreach-call loops) get in all,
-  // shared across calls and nested loops, including incremental resumes.
+  // exit tests fold get in all, over the walk.
   unsigned maxBoundedUnroll = 0;
   // --unwindsetname: the bound of some loops, by function and loop number,
   // in place of unwind.
@@ -191,9 +191,11 @@ struct Options {
   // first time: a run that finds no violation then ends UNKNOWN. Without
   // it, such a walk throws Unsupported.
   std::string *incomplete = nullptr;
-  // Shared instruction allowance for guarded finite-loop extensions. A round
-  // already granted finishes even if it exhausts this soft work limit.
-  unsigned maxGuardedInstructions = 262144;
+  // The driver's next doubled bound on its existing incremental schedule,
+  // or zero if no later configured bound remains. A proven-finite tail may
+  // finish in this step when its remaining header visits fit that window.
+  std::function<unsigned(unsigned)> nextBound;
+
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of

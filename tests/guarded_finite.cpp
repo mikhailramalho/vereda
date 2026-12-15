@@ -1,5 +1,5 @@
-// Guarded finite unrolling retains failures and cuts, shares work across calls,
-// and resumes without replenishing the allowance or losing its prefix claims.
+// Proven-finite tails use the existing next-bound window without allowances.
+// Guarded execution preserves earlier failures, nested cuts and hard bounds.
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
@@ -12,13 +12,22 @@
 
 using namespace vereda;
 
-static void run(unsigned width, unsigned work, bool nested, bool hard, unsigned trips = 1024) {
+struct Case {
+  bool nested = false, hard = false, innerCut = false, allChecks = false,
+       collecting = false, assumedBound = false;
+  unsigned rounds = 4;
+};
+
+static void run(unsigned width, Case config = {}) {
+  auto [nested, hard, innerCut, allChecks, collecting, assumedBound, rounds] = config;
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diag;
   std::string ir = "target datalayout = \"e-p:" + std::to_string(width) + ":" +
                    std::to_string(width) + "\"\n";
   ir += R"(
 declare i1 @__VERIFIER_nondet_bool()
+declare i32 @__VERIFIER_nondet_uint()
+declare void @__VERIFIER_assume(i1)
 declare void @reach_error()
 @g = global i32 0
 define void @helper(i1 %ok) {
@@ -42,8 +51,8 @@ innerbody:
   br label %inner
 done:
 )";
-  // Enough callee work to exhaust a small allowance in a granted round.
-  for (unsigned i = 0; i < 20; ++i)
+  // Defined callees execute their ordinary effects in every round.
+  for (unsigned i = 0; i < 260; ++i)
     ir += "  store volatile i32 " + std::to_string(i) + ", ptr @g\n";
   ir += R"(
   ret void
@@ -65,6 +74,25 @@ exit:
   ret i32 0
 }
 )";
+  auto count = ir.find("%more = icmp ult i32 %i, 4");
+  ir.replace(count, std::string("%more = icmp ult i32 %i, 4").size(),
+             "%more = icmp ult i32 %i, " + std::to_string(rounds));
+  if (innerCut) {
+    auto test = ir.find("%more = icmp ult i32 %j, 4");
+    ir.replace(test, std::string("%more = icmp ult i32 %j, 4").size(),
+               "%more = call i1 @__VERIFIER_nondet_bool()");
+  }
+  if (assumedBound) {
+    // SCEV has only the counter type's maximum. The path assumption, rather
+    // than a separate traversal allowance, must discharge the ordinary cut.
+    auto entry = ir.find("  %ok = call i1 @__VERIFIER_nondet_bool()");
+    ir.insert(entry, "  %limit = call i32 @__VERIFIER_nondet_uint()\n"
+                     "  %inrange = icmp ule i32 %limit, " + std::to_string(rounds) +
+                     "\n  call void @__VERIFIER_assume(i1 %inrange)\n");
+    auto test = ir.find("%more = icmp ult i32 %i, ");
+    ir.replace(test, ir.find('\n', test) - test,
+               "%more = icmp ult i32 %i, %limit");
+  }
   auto m = llvm::parseAssemblyString(ir, diag, ctx);
   assert(m);
   auto created = solver::create(camada::SolverKind::Bitwuzla, true);
@@ -76,17 +104,21 @@ exit:
   checks::Checks checks;
   walker::Trace trace;
   walker::Options opts;
-  opts.property = walker::Property::UnreachCall;
+  opts.property = allChecks ? walker::Property::All : walker::Property::UnreachCall;
   opts.summarise = opts.showIterations = false;
-  opts.maxBoundedUnroll = trips;
-  opts.maxGuardedInstructions = work;
+  // No folding allowance: the finite rule is independent of it.
+  opts.maxBoundedUnroll = 0;
+  opts.nextBound = [](unsigned bound) { return 2 * bound; };
   if (hard)
     opts.loopBounds[{"main", 0}] = 1;
+  walker::Candidates candidates;
+  if (collecting)
+    opts.candidates = &candidates;
   std::set<const llvm::BasicBlock *> finished;
   opts.finishedLoops = &finished;
   auto &main = *m->getFunction("main");
   walker::Incremental walk(main, opts, encoder, memory, checks, trace);
-  auto verify = [&](bool complete) {
+  auto verify = [&](bool expectLate, bool expectCut) {
     bool cut = false, late = false, early = false;
     for (const auto &c : checks) {
       bool sat = s->checkSatAssuming({terms.solverTerm(c.violated)}) == camada::CheckResult::SAT;
@@ -98,42 +130,43 @@ exit:
         early |= sat;
     }
     assert(early); // A later continuation never erases a prior failing round.
-    if (late != complete)
-      fprintf(stderr, "width=%u work=%u nested=%d hard=%d trips=%u late=%d expected=%d cut=%d\n",
-              width, work, nested, hard, trips, late, complete, cut);
-    assert(late == complete);
-    assert(cut != complete);
-    if (!complete)
+    if (late != expectLate || cut != expectCut)
+      fprintf(stderr, "width=%u nested=%d hard=%d rounds=%u innerCut=%d late=%d cut=%d\n",
+              width, nested, hard, rounds, innerCut, late, cut);
+    assert(late == expectLate);
+    assert(cut == expectCut);
+    if (expectCut)
       assert(!finished.contains(&*std::next(main.begin())));
   };
   assert(!walk.advance(1));
-  // The nested fixture charges 21 initial inner instructions and 56 for
-  // each of three outer rounds, then needs permission for the exiting header.
-  // With 190 units it finishes; double charging inner work would cut early.
-  bool complete = work >= 190 && trips > (nested ? 20u : 4u);
-  verify(complete && !hard);
-  if (complete && !hard)
-    return; // The driver never resumes a completed walk.
-  if (!hard) {
-    // Bound two still needs more guarded rounds; a resume must not refill work.
-    assert(!walk.advance(2));
-    verify(complete);
-    assert(!walk.advance(5));
-    verify(true);
+  verify(assumedBound, true);
+  if (hard)
+    return;
+  // The remaining header visits fit the existing doubled window here.
+  unsigned bound = (rounds + 3) / 3;
+  assert(!walk.advance(bound));
+  verify(assumedBound || (!allChecks && !collecting),
+         innerCut || allChecks || collecting || assumedBound);
+  if (allChecks || collecting || assumedBound) {
+    assert(!walk.advance(rounds + 1));
+    verify(true, false);
   }
+
 }
 int main() {
-  for (unsigned width : {32u, 64u})
+  for (unsigned width : {32u, 64u}) {
     for (bool nested : {false, true}) {
-      run(width, 262144, nested, false);
-      run(width, 1, nested, false);
-      run(width, 30, nested, false);
-      run(width, 262144, nested, true);
-      run(width, 262144, nested, false, 3);
-      if (nested) {
-        run(width, 262144, nested, false, 8);
-        run(width, 189, nested, false);
-        run(width, 190, nested, false);
-      }
+      run(width, {.nested = nested});
+      run(width, {.nested = nested, .hard = true});
+      run(width, {.nested = nested, .allChecks = true});
+      run(width, {.nested = nested, .collecting = true});
+      if (nested)
+        run(width, {.nested = true, .innerCut = true});
     }
+    run(width, {.assumedBound = true});
+  }
+  // Counts beyond the removed size and shared-iteration allowances. The
+  // latter also executes more callee instructions than the old work limit.
+  run(64, {.rounds = 65});
+  run(64, {.rounds = 1600});
 }
