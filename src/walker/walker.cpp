@@ -3319,6 +3319,12 @@ private:
       if (!pragma && getBooleanLoopAttribute(l, "llvm.loop.unroll.enable"))
         pragma = 0;
     }
+    uint64_t maxBackedges = 0;
+    bool inner = opts.induction && inductionInnerLoops.contains(l);
+    if (opts.maxBoundedUnroll && !start && (!opts.induction || inner)) {
+      uint64_t work = 0;
+      maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
+    }
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
@@ -3364,12 +3370,6 @@ private:
               loopsFor(fi, *header->getParent()).scev().getBackedgeTakenCount(l)))
         if (n->getAPInt().ule(SmallConstantLoop))
           knownBackedges = n->getAPInt().getZExtValue();
-    uint64_t maxBackedges = 0;
-    bool inner = opts.induction && inductionInnerLoops.contains(l);
-    if (opts.maxBoundedUnroll && !start && (!opts.induction || inner)) {
-      uint64_t work = 0;
-      maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
-    }
     std::string locDisplay;
     if (opts.showIterations)
       locDisplay = loopLocation(l).display();
@@ -3590,19 +3590,6 @@ private:
       trial.drive(frame, l, 0);
       if (trial.pathCuts || trial.truncatedInner)
         return false;
-      // The non-header exits lead to failure blocks that the probe has
-      // not walked yet. A check there can stay symbolic at a free index
-      // even when every concrete load folds (overflow_12_adpcm). Prefer
-      // unrolling within the existing work budget, preserving summaries
-      // when the user has imposed an explicit bound.
-      if (opts.maxBoundedUnroll && opts.loopBounds.empty() && !sum.nondet &&
-          any_of(frame.arrivals, [&](const auto &edge) {
-            return edge.first != sum.exit && !l->contains(edge.first) && !edge.second.empty();
-          })) {
-        uint64_t work = 0;
-        if (boundedBackedges(fi, l, opts.maxBoundedUnroll, work))
-          return false;
-      }
     }
 
     // A callee's element address need not have a recurrence in the
@@ -3724,6 +3711,10 @@ private:
         nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
       }
     }
+    bool readRanges = t.readRanges();
+    if (sum.element)
+      t.setReadRanges(true);
+    auto restoreReadRanges = scope_exit([&] { t.setReadRanges(readRanges); });
     ScalarEvolution &se = loops.scev();
     // SCEV sees through the LCSSA phi that carries a value out of an
     // earlier loop, to an AddRec of that loop or a value in it: the phi's
