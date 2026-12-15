@@ -34,6 +34,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-loop-scalar-objects PRIVATE libvereda)
   add_test(NAME vereda/loop_scalar_objects COMMAND vereda-loop-scalar-objects)
   set_tests_properties(vereda/loop_scalar_objects PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-carried-projection carried_projection.cpp)
+  target_link_libraries(vereda-carried-projection PRIVATE libvereda)
+  add_test(NAME vereda/carried_projection COMMAND vereda-carried-projection)
+  set_tests_properties(vereda/carried_projection PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-witness-specification witness_specification.cpp)
   target_link_libraries(vereda-witness-specification PRIVATE libvereda)
   add_test(NAME vereda/witness_specification COMMAND vereda-witness-specification
@@ -165,6 +169,10 @@ if(TARGET libvereda)
     "${CMAKE_CURRENT_SOURCE_DIR}/guarded_witness.py"
     "${PROJECT_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${CMAKE_C_COMPILER}")
   set_tests_properties(vereda/guarded_witness PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/merged_witness COMMAND python3
+    "${CMAKE_CURRENT_SOURCE_DIR}/merged_witness.py"
+    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/merged_witness PROPERTIES LABELS vereda TIMEOUT 180)
   add_executable(vereda-andersen andersen.cpp)
   target_link_libraries(vereda-andersen PRIVATE libvereda)
   add_test(NAME vereda/andersen COMMAND vereda-andersen)
