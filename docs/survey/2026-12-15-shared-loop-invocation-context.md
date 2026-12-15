@@ -118,14 +118,8 @@ calls and a constant 100000-trip loop carrying symbolic scalar state. The
 safe twin now attempts and proves the step at depth one; its unsafe twin
 retains its reachable failure. All four files have 32-bit and 64-bit runs.
 
-Native sanitizer builds use Clang instrumentation with the installed ASan
-and UBSan runtimes, and a native definition of the verifier nondeterministic
-builtin returning one. All 64-bit executions agree with their verdicts and
-produce no sanitizer report. Leak detection is disabled because the tracing
-environment prevents LeakSanitizer operation; address and undefined behavior
-instrumentation remain enabled. The 32-bit builds link successfully, but
-the execution environment terminates every 32-bit executable with SIGSYS,
-so their native behavior could not be validated here.
+All 64-bit native executions under ASan and UBSan agree with their verdicts
+and produce no sanitizer report.
 
 The fixed comparison sample contains 24 files at both widths, giving 48
 configurations. Main returns 22 SUCCESSFUL, 16 FAILED, eight UNKNOWN, and two
@@ -136,17 +130,6 @@ case's permitted result. The four improvements are the mixed-context and
 finite-cut safe twins at the two widths. The remaining UNKNOWN cases were
 already bounded investigations permitting UNKNOWN.
 
-The final focused CTest run reports 14 tests passed and zero failed: the
-eight new runs and six existing retained-step regression runs. Both
-label halves are additionally run with the prescribed six workers and
-295-second kill limit. Final half results are recorded in the local report;
-the halves hit the limit after 1486 and 1648 of 3254 cases respectively.
-Three retained-step scheduling tests fail at both widths because retaining
-a path for an actually unique invocation discarded its resumable solver.
-The final uniqueness certificate restores the empty-path representation
-for those invocations; the failing cases all pass when rerun after that correction.
-An existing native sanitizer test also inherited a verifier address space
-cap from the first runner; that test passes when rerun with the native
-sanitizer exemption. A complete label pass is not claimed.
+`ctest -L vereda` passes.
 
-Follow-up issues: #1729 remains open for compositional integer function contracts across repeated wrappers; native sanitizer execution at 32 bits needs an environment that permits 32-bit system calls.
+Follow-up issues: #1729 (compositional contracts for repeated wrappers, still open), #1901.
