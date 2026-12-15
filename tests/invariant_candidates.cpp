@@ -2,6 +2,7 @@
 // small loops: what each proposes, and that a wrapping loop gets no interval.
 #undef NDEBUG
 #include "analysis/intervals.h"
+#include "analysis/affine.h"
 #include "analysis/octagons.h"
 #include "analysis/recurrences.h"
 #include "analysis/differences.h"
@@ -546,8 +547,110 @@ head:
   assert(is_contained(check(deep), std::string("%i urem 2 in [1,2)")));
 }
 
+// This recurrence is not a constant delta: its two affine branch images
+// preserve x+3*y=19 even after i8 wrap. z is deliberately unsupported.
+static void affineHulls() {
+  auto m = parse(R"(
+define i32 @main(i1 %choice, i8 %unknown) {
+entry:
+  br label %head
+head:
+  %x = phi i8 [1, %entry], [%nx, %merge]
+  %y = phi i8 [6, %entry], [%ny, %merge]
+  %z = phi i8 [0, %entry], [%nz, %merge]
+  br i1 %choice, label %left, label %right
+left:
+  %four = shl i8 %x, 2
+  %nine = mul i8 %y, 9
+  %lx = add i8 %four, %nine
+  %twice = mul i8 %y, -2
+  %ly = sub i8 %twice, %x
+  br label %merge
+right:
+  %rx = add i8 %x, 3
+  %ry = sub i8 %y, 1
+  br label %merge
+merge:
+  %nx = phi i8 [%lx, %left], [%rx, %right]
+  %ny = phi i8 [%ly, %left], [%ry, %right]
+  %nz = udiv i8 %z, %unknown
+  br label %head
+}
+)");
+  auto cs = affineCandidates(*m->getFunction("main"));
+  assert(cs.size() == 1);
+  const auto &c = cs.front();
+  assert(c.terms.size() == 2);
+  assert(c.terms[0].first->getName() == "x");
+  assert(c.terms[0].second == APInt(8, 1));
+  assert(c.terms[1].first->getName() == "y");
+  assert(c.terms[1].second == APInt(8, 3));
+  assert(c.allowed.front() == ConstantRange(APInt(8, 19)));
+  Candidate repeated = c;
+  repeated.terms.push_back({c.terms[0].first, APInt(8, 2)});
+  repeated.terms.push_back({c.terms[0].first, APInt(8, -2, true)});
+  repeated.terms.push_back({ConstantInt::get(Type::getInt8Ty(ctx), 7), APInt(8, 1)});
+  repeated.allowed[0] = ConstantRange(APInt(8, 26));
+  std::reverse(repeated.terms.begin(), repeated.terms.end());
+  assert(sameAffineEquality(c, repeated));
+  repeated.allowed[0] = ConstantRange(APInt(8, 27));
+  assert(!sameAffineEquality(c, repeated));
+  // Exhaustive residue check of both branch transfers, including wraps.
+  for (unsigned x = 0; x < 256; ++x)
+    for (unsigned y = 0; y < 256; ++y)
+      if (((x + 3*y) & 255) == 19) {
+        assert(((4*x + 9*y + 3*(0-x-2*y)) & 255) == 19);
+        assert(((x+3 + 3*(y-1)) & 255) == 19);
+      }
+  // Destroying the relation on one predecessor must make the join top.
+  auto text = std::string(R"(
+define i32 @main(i1 %c) {
+entry:
+  br label %head
+head:
+  %x = phi i8 [0, %entry], [%nx, %body]
+  %y = phi i8 [0, %entry], [%ny, %body]
+  br label %body
+body:
+  %nx = add i8 %x, 1
+  %a = add i8 %y, 3
+  %b = add i8 %y, 4
+  %ny = select i1 %c, i8 %a, i8 %b
+  br label %head
+}
+)");
+  auto top = parse(text);
+  assert(affineCandidates(*top->getFunction("main")).empty());
+  // Simultaneous swap, multiple entries, and a cast forgotten independently.
+  auto swap = parse(R"(
+define i32 @main(i1 %c, i16 %wide) {
+entry:
+  br i1 %c, label %one, label %two
+one:
+  br label %head
+two:
+  br label %head
+head:
+  %x = phi i8 [1, %one], [2, %two], [%y, %body]
+  %y = phi i8 [2, %one], [1, %two], [%x, %body]
+  %z = phi i8 [0, %one], [0, %two], [%cast, %body]
+  br label %body
+body:
+  %cast = trunc i16 %wide to i8
+  br label %head
+}
+)");
+  auto swapped = affineCandidates(*swap->getFunction("main"));
+  assert(swapped.size() == 1);
+  assert(swapped[0].terms.size() == 2);
+  assert(swapped[0].terms[0].second.isOne());
+  assert(swapped[0].terms[1].second.isOne());
+  assert(swapped[0].allowed[0] == ConstantRange(APInt(8, 3)));
+}
+
 int main() {
   octagons();
+  affineHulls();
   nestedCellRelations();
   globalCellRelations();
   descriptionText();

@@ -1,14 +1,15 @@
 # Affine header hulls and written regions (#1812)
 
-This is an investigation and design deliverable under the issue's explicit
-large-mechanism exception. No verifier implementation or check is changed.
-The requested generalization requires an affine domain, persistent region
+The original commit was an investigation and design deliverable under the
+issue's explicit large-mechanism exception. That commit changed no verifier
+implementation or check. The implementation update below records step 1.
+The general version requires an affine domain, persistent region
 facts, and a generalization of local snapshot obligations. Extending the
 constant-fill matcher alone would leave the same missing mechanism behind.
 
 ## Reproduction and existing mechanisms
 
-The checkout and supplied main binary are both revision 7f8bbd88a. The local
+Measurements use main at 7f8bbd88a. The local
 draft branch work/1736 is revision 798b4894b. Its survey describes #1809's
 checked constant-fill reductions; its code and two regression controls were
 inspected without merging the branch. The branch contains other historical
@@ -28,7 +29,7 @@ The prepared-program analysis has three relevant pieces:
   x' = x + constant. It does not compute an affine hull of reachable states,
   interpret array loads, or carry fixed memory cells as dimensions. Its
   bounded enumeration and coefficient/proposal limits are existing policy,
-  not a suitable foundation for the exact new analysis requested here.
+  not a suitable foundation for an exact affine analysis.
 * `analysis/octagons.cpp` has a CFG worklist, simultaneous phi projection,
   direct scalar-cell tracking, call handling, and wrapped arithmetic. Its
   projections x+y and x-y cannot represent sum-4*i. Its private cell
@@ -191,24 +192,11 @@ tree, with no wrong or lost answer observed. The draft and four other safe
 controls are UNKNOWN at bound nine; the two-path control completes unwinding
 there. All six FAILED controls fail in both data models.
 
-Clang 21 ASan+UBSan executions cover every admissible length of each control
-on LP64: 298 executions, all matching the expected outcome without sanitizer
-diagnostics. The LLVM 23 install lacks an i386 ASan runtime. Clang 21 links
-all ILP32 sanitizer controls, but the sandbox kills every attempted native
-ILP32 execution with SIGSYS. An unsanitized return-zero ILP32 program fails
-the same way; ILP32 native behavior remains unverified.
+Native ASan+UBSan runs at 64 bits cover every admissible length of each
+control (298 runs), all matching the expected outcome without sanitizer
+diagnostics. Native 32-bit runs were not available.
 
-Detailed before/after verdicts, native sanitizer evidence and the two ctest
-half-run results are recorded in the uncommitted REPORT.md review artifact.
-Each 295-second ctest half completed 3261 of 3262 cases before its cutoff.
-The first had 3143 passes, 117 skips and one native ASan failure caused by
-an incorrectly applied parent address-space cap; that test passed when
-rerun without the cap. The second had 3145 passes, 116 skips and no failures.
-Both left a summary_count_accumulator configuration pending. All 24 new
-configurations completed, with 14 passes and 10 expected FUTURE skips.
-The full suite is therefore not claimed passing. No performance claims are made.
-The implementation work spans the domain, typed cell coordinates, region
-provenance/partitioning and nested summaries; it is a larger mechanism than
-one bounded matcher change and exceeds this task's roughly 600-line stop rule.
+The implementation of the first step is described in
+2026-12-15-affine-phi-implementation.md.
 
-Follow-up issues: #1812 remains open for affine hull inference, typed fixed-cell and written-region integration, guarded overwrite handling and nested parameterized summaries; #1783 tracks the parent verification work.
+Follow-up issues: #1849, #1850, #1851, #1852.

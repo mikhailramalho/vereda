@@ -3,6 +3,7 @@
 #include "driver/parallel.h"
 #include "analysis/candidates.h"
 #include "analysis/octagons.h"
+#include "analysis/affine.h"
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
 #include "checks/checks.h"
@@ -2393,6 +2394,15 @@ static int run(int argc, char **argv) {
           hasSafetyStep()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        vereda::util::Stopwatch affineTime;
+        for (auto &c : vereda::analysis::affineCandidates(*fn)) {
+          auto equivalent = [&](const auto &known) {
+            return vereda::analysis::sameAffineEquality(known, c);
+          };
+          if (!llvm::any_of(candidates.list, equivalent) && !llvm::any_of(extra, equivalent))
+            extra.push_back(std::move(c));
+        }
+        info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
         // The reduced domain shares the ordinary prefix and transition
         // screens. A range proposed here is never an induction assumption
         // until its entry and preservation obligations have been added.
