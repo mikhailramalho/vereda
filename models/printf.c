@@ -23,6 +23,7 @@ unsigned __VERIFIER_nondet_uint(void);
 int __VERIFIER_nondet_int(void);
 unsigned long __VERIFIER_nondet_ulong(void);
 int __vereda_c_locale(void);
+extern int __vereda_c_numeric;
 void __VERIFIER_assume(int);
 void __vereda_format_unsupported(void);
 size_t __vereda_object_size(const void *p);
@@ -162,6 +163,25 @@ static int allocation_fails(void) {
 // may fail to grow it before any conversion, which then does not run (no
 // later %n store or source read). Failing between two literal characters
 // has no effect that failing at the next conversion lacks.
+// Locale-dependent grouping preserves a shared count without selecting a
+// particular separator or grouping rule. Zero digits are possible at precision
+// zero; only the field width supplies a mandatory lower bound.
+static uint64_t locale_text(char *s, size_t cap, uint64_t len, uint64_t width,
+                            uint64_t most) {
+  if (most < width)
+    most = width;
+  uint64_t k = ((uint64_t)__VERIFIER_nondet_uint() << 32) |
+               __VERIFIER_nondet_uint();
+  __VERIFIER_assume(k >= width && k <= most);
+  size_t avail = len < cap ? cap - len : 0;
+  for (size_t j = 0; j < avail && j < k; ++j) {
+    char ch = __VERIFIER_nondet_char();
+    __VERIFIER_assume(ch != 0);
+    s[len + j] = ch;
+  }
+  return len + k;
+}
+
 // Inline the shared engine so a non-allocating entry has no unreachable
 // allocation-failure calls in its IR call graph.
 static __attribute__((always_inline)) uint64_t format(char *s, size_t cap, const char *f, va_list ap, int *failed,
@@ -176,7 +196,8 @@ static __attribute__((always_inline)) uint64_t format(char *s, size_t cap, const
       PUT(*f);
       continue;
     }
-    int left = 0, plus = 0, space = 0, alt = 0, zero = 0, prec = -1;
+    int left = 0, plus = 0, space = 0, alt = 0, zero = 0, grouped = 0,
+        prec = -1;
     int64_t width = 0;
     for (++f;; ++f) {
       if (*f == '-')
@@ -189,6 +210,8 @@ static __attribute__((always_inline)) uint64_t format(char *s, size_t cap, const
         alt = 1;
       else if (*f == '0')
         zero = 1;
+      else if (*f == '\'')
+        grouped = 1;
       else
         break;
     }
@@ -333,6 +356,17 @@ static __attribute__((always_inline)) uint64_t format(char *s, size_t cap, const
         else if (size == 'h')
           u = (unsigned short)u;
       }
+      if (grouped && !__vereda_c_numeric &&
+          (conv == 'd' || conv == 'i' || conv == 'u') && (u || prec != 0)) {
+        // Locale grouping is implementation dependent. Preserve bounded
+        // output and its count without guessing a locale's separators.
+        uint64_t digits = prec > 20 ? (uint64_t)prec : 20;
+        uint64_t most = digits + MB_LEN_MAX * (digits - 1) + 1;
+        if (most < (uint64_t)width)
+          most = width;
+        len = locale_text(s, cap, len, width, most);
+        continue;
+      }
       unsigned base = conv == 'o' ? 8 : conv == 'x' || conv == 'X' ? 16 : 10;
       char ten = conv == 'X' ? 'A' : 'a';
       // The digits, last first, from the end of tmp, each at a fixed place.
@@ -432,6 +466,10 @@ static __attribute__((always_inline)) uint64_t format(char *s, size_t cap, const
                       : conv == 'e' || conv == 'E' ? digits + 9
                       : conv == 'g' || conv == 'G' ? (digits ? digits : 1) + 8
                       : (prec < 0 ? 16 : digits) + 12;
+      if (grouped && !__vereda_c_numeric) {
+        len = locale_text(s, cap, len, width, (uint64_t)most * (1 + MB_LEN_MAX));
+        continue;
+      }
       if (most < (unsigned)width)
         most = width;
       unsigned lo = (unsigned)width > 1 ? (unsigned)width : 1;

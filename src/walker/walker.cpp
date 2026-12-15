@@ -6609,6 +6609,7 @@ private:
     bool format = c.getFunctionType()->isVarArg() && params &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f);
     SmallVector<std::pair<Term, std::string>, 4> formats;
+    bool unresolvedFormat = false;
     bool inputFormat = name.ends_with("scanf");
     bool outputFormat = ir::printsFormat(name);
     if (!format && c.getFunctionType()->isVarArg() && params &&
@@ -6642,21 +6643,42 @@ private:
               ""); // The preceding full string read reports its missing end.
           return;
         }
-        if (!bytes || !bytes->terminated)
-          throw Unsupported("unresolved formatted I/O format");
-        std::string text;
-        for (Term byte : bytes->bytes) {
-          const APInt *v = t.constant(byte);
-          if (!v)
-            throw Unsupported("symbolic formatted I/O format byte");
-          if (v->isZero())
-            break;
-          text += char(v->getZExtValue());
+        if (!bytes || !bytes->terminated) {
+          unresolvedFormat = true;
+          return;
         }
-        formats.emplace_back(when, std::move(text));
+        std::function<void(size_t, Term, std::string)> decode =
+            [&](size_t i, Term path, std::string text) {
+              if (t.isFalse(path))
+                return;
+              if (i == bytes->bytes.size()) {
+                unresolvedFormat = true;
+                return;
+              }
+              Term byte = enc.assuming(t.given(bytes->bytes[i], path, true));
+              if (const APInt *v = t.constant(byte)) {
+                if (v->isZero())
+                  formats.emplace_back(path, std::move(text));
+                else
+                  decode(i + 1, path, text + char(v->getZExtValue()));
+                return;
+              }
+              Term condition, yes, no;
+              if (t.choice(byte, condition, yes, no)) {
+                decode(i, t.land(path, condition), text);
+                decode(i, t.land(path, t.lnot(condition)), std::move(text));
+              } else {
+                // An arbitrary byte has no finite format grammar to summarize.
+                // Retain the opaque call's destination havoc, as for main.
+                unresolvedFormat = true;
+              }
+            };
+        decode(0, when, "");
       };
       collect(enc.value(c.getArgOperand(params - 1)), logged(c, st));
-      format = true;
+      format = !unresolvedFormat;
+      if (unresolvedFormat)
+        formats.clear();
     }
     bool scanf = format && inputFormat;
     bool print = format && outputFormat;
@@ -6766,18 +6788,21 @@ private:
           results.emplace_back(when, enc.value(&c));
         } else {
           memory::State input = *printInput;
-          printed(c, text, tag(), branchGuard, branch, input);
+          results.emplace_back(
+              when, printed(c, text, tag(), branchGuard, branch, input));
         }
         st = mem.ite(when, branch, st);
       }
-      if (scanf) {
+      if (!c.getType()->isVoidTy())
         enc.bind(&c, t.choose(results));
-        return after;
-      }
+      return scanf ? after : guard;
     } else if (scanf) {
       return scan(c, f, name, tag(), guard, st);
     } else if (print) {
-      printed(c, f, tag(), guard, st, *printInput);
+      Term result = printed(c, f, tag(), guard, st, *printInput);
+      if (!c.getType()->isVoidTy())
+        enc.bind(&c, result);
+      return guard;
     }
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.fresh(c.getType(), tag(), true));
@@ -6982,7 +7007,7 @@ private:
   // Other lengths stay nondet, as they may pass INT_MAX, where
   // glibc stores -1. A *
   // width or precision takes an argument of its own, and glibc's %m none.
-  void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
+  Term printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
                memory::State &st, memory::State &input) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
@@ -7212,6 +7237,29 @@ private:
                    std::max(fieldWidth.value_or(limit), most + prefix), exact);
             boundedOutput = true;
           }
+        } else if (libc && f[i] == 's' && l.empty() && wide.empty() &&
+                   a->getType()->isPointerTy() && field) {
+          auto bytes = stringBytes(c.getContext(), enc.value(a), input);
+          Term size;
+          if (bytes && bytes->terminated) {
+            size = t.bv(bytes->bytes.size(), 32);
+            for (size_t j = bytes->bytes.size(); j-- > 0;)
+              size = t.ite(t.eq(bytes->bytes[j], t.bv(0, 8)), t.bv(j, 32), size);
+            if (precision)
+              size = t.ite(
+                  t.land(t.sge(precision, t.bv(0, 32)), t.ult(precision, size)),
+                  precision, size);
+            size = t.ite(t.ult(size, field), field, size);
+          }
+          auto range =
+              conversionLength(f[i], l, a, precision, alternate, sign, grouped,
+                               ptr, cNumeric, checked, true, input);
+          length(fieldWidth.value_or(0),
+                 range ? std::optional(std::max(range->second,
+                                                fieldWidth.value_or(limit)))
+                       : std::nullopt,
+                 size);
+          boundedOutput = true;
         } else if (auto n = libc && fieldWidth
                                 ? conversionLength(
                                       f[i], l, a, precision, alternate, sign,
@@ -7264,6 +7312,7 @@ private:
         }
         value = n < 4 ? t.extract(boundedCount, 8 * n - 1, 0)
                      : n > 4 ? t.zext(boundedCount, 8 * n - 32) : boundedCount;
+        exactCount = t.zext(boundedCount, 32);
       } else {
         value = enc.fresh(ty, tag);
       }
@@ -7273,6 +7322,21 @@ private:
       st = mem.ite(reached, written, st);
       input = mem.ite(reached, writtenInput, input);
     }
+    if (c.getType()->isVoidTy())
+      return {};
+    Term result = enc.fresh(c.getType(), tag + ".result", true);
+    // Stream failure must have a negative return, including a failure before
+    // a %n store. Successful output shares the count used by every %n.
+    if (exactCount) {
+      Term ok = t.land(reached, t.ule(exactCount, t.bv(INT_MAX, 64)));
+      ok = t.land(
+          ok, enc.fresh(Type::getInt1Ty(c.getContext()), tag + ".complete"));
+      result = t.ite(ok, enc.resize(exactCount, 32, false), t.bv(-1, 32));
+    } else {
+      t.addConstraint(
+          t.lor(t.lnot(guard), t.lor(reached, t.slt(result, t.bv(0, 32)))));
+    }
+    return result;
   }
 
   // A finite destination lets integer buffered output be encoded byte by
@@ -7466,10 +7530,9 @@ private:
       uint64_t max = bits == 64 ? UINT64_MAX : (uint64_t(1) << bits) - 1;
       for (uint64_t power = radix; power <= max;) {
         powers.push_back(power);
-        nd = t.add(
-            nd, t.ite(enc.assuming(t.given(t.uge(magnitude, t.bv(power, bits)),
-                                           guard, true)),
-                      one, zero));
+        nd = t.ite(enc.assuming(t.given(t.uge(magnitude, t.bv(power, bits)),
+                                          guard, true)),
+                   t.bv(powers.size(), 64), nd);
         if (power > max / radix)
           break;
         power *= radix;
@@ -7506,13 +7569,32 @@ private:
         return t.ite(t.eq(at, zero), t.bv('0', 8), t.bv(cv, 8));
       });
       repeat(t.add(t.sub(digits, nd), t.ite(padZeros, fill, zero)), '0');
+      SmallVector<Term, 24> digitValues;
+      // Split decimal uint64 values at 10^9, as the C model does. Keeping
+      // the digit divisions at 32 bits avoids a chain of wide divisions.
+      Term quotient = magnitude, middle, top;
+      if (bits == 64 && radix == 10) {
+        Term high = t.udiv(magnitude, t.bv(1000000000, 64));
+        top = t.udiv(magnitude, t.bv(1000000000000000000ULL, 64));
+        middle =
+            t.extract(t.sub(high, t.mul(top, t.bv(1000000000, 64))), 31, 0);
+        quotient = t.extract(
+            t.sub(magnitude, t.mul(high, t.bv(1000000000, 64))), 31, 0);
+        top = t.extract(top, 31, 0);
+      }
+      for (size_t k = 0; k < powers.size(); ++k) {
+        if (middle && k == 9)
+          quotient = middle;
+        if (top && k == 18)
+          quotient = top;
+        digitValues.push_back(enc.resize(
+            t.urem(quotient, t.bv(radix, quotient.width())), bits, false));
+        quotient = t.udiv(quotient, t.bv(radix, quotient.width()));
+      }
       append(nd, [&](Term at) {
         Term exponent = t.sub(t.sub(nd, one), at), digit = t.bv(0, bits);
-        for (auto [k, power] : enumerate(powers))
-          digit = t.ite(
-              t.eq(exponent, t.bv(k, 64)),
-              t.urem(t.udiv(magnitude, t.bv(power, bits)), t.bv(radix, bits)),
-              digit);
+        for (auto [k, value] : enumerate(digitValues))
+          digit = t.ite(t.eq(exponent, t.bv(k, 64)), value, digit);
         Term d = enc.resize(digit, 8, false);
         return t.ite(t.ult(d, t.bv(10, 8)), t.add(d, t.bv('0', 8)),
                      t.add(d, t.bv((cv == 'X' ? 'A' : 'a') - 10, 8)));
@@ -7534,6 +7616,26 @@ private:
     }
     enc.bind(&c, t.ite(t.land(t.ule(len, t.bv(INT_MAX, 64)), active),
                        enc.resize(len, 32, false), t.bv(-1, 32)));
+    // Remember a complete single integer's inverse conversion. A later
+    // sscanf can use the original value without rediscovering the decimal
+    // division identities in the solver. Match every byte, not the address:
+    // writes, aliases, merged paths and loop havoc invalidate this fact.
+    if (is_contained<StringRef>(
+            {"%d", "%i", "%u", "%ld", "%lu", "%lld", "%llu"}, f) &&
+        c.arg_size() == fixed + 1) {
+      Term value = enc.value(c.getArgOperand(fixed));
+      unsigned bits = f.size() == 2 ? 32 : f.size() == 3 ? w : 64;
+      uint64_t most = bits == 32 ? 12 : 21;
+      if (value.width() >= bits && room >= most &&
+          t.isTrue(
+              enc.assuming(t.given(t.uge(n, t.bv(most, 64)), guard, true)))) {
+        IntegerText text{
+            std::string(f), enc.resize(value, bits, false), active, {}};
+        for (uint64_t j = 0; j < room; ++j)
+          text.bytes.push_back(mem.load(st, mem.advance(dest, t.bv(j, w)), i8));
+        integerTexts.push_back(std::move(text));
+      }
+    }
     return guard;
   }
 
@@ -7558,6 +7660,36 @@ private:
         return std::nullopt;
       }
     Term source = enc.value(c.getArgOperand(0));
+    if (c.arg_size() == 3 && c.getArgOperand(2)->getType()->isPointerTy()) {
+      const APInt *size = t.constant(mem.size(mem.object(source))),
+                  *off = t.constant(mem.offset(source));
+      if (size && off && off->ule(*size)) {
+        for (const IntegerText &text : llvm::reverse(integerTexts)) {
+          if (text.format != f || (*size - *off) != text.bytes.size() ||
+              !t.isTrue(enc.assuming(t.given(text.guard, guard, true))))
+            continue;
+          bool same = true;
+          for (auto [j, b] : enumerate(text.bytes))
+            if (!t.isTrue(t.eq(
+                    b, mem.load(st,
+                                mem.advance(source, t.bv(j, mem.pointerBits())),
+                                Type::getInt8Ty(c.getContext()))))) {
+              same = false;
+              break;
+            }
+          if (!same)
+            continue;
+          Term dest = enc.value(c.getArgOperand(2));
+          storeChecks(c, guard, dest, text.value.width() / 8, st);
+          memory::State written = st;
+          mem.store(written, dest, text.value,
+                    Type::getIntNTy(c.getContext(), text.value.width()));
+          st = mem.ite(guard, written, st);
+          enc.bind(&c, t.bv(1, 32));
+          return guard;
+        }
+      }
+    }
     auto input = stringBytes(c.getContext(), source, st);
     if (!input)
       throw Unsupported("integer sscanf source has no finite object extent");
@@ -9730,8 +9862,14 @@ private:
   // except the models' stdin, stdout and stderr objects, whose contents no
   // program reads and which a call that gets the stream writes anyway.
   GlobalVariable *errnoObject = nullptr;
-  // Whether a call to code Vereda does not see, which may change the
-  // locale, has been walked on any path; wide conversions then may succeed.
+  // A byte-validated inverse of a completed buffered integer conversion.
+  struct IntegerText {
+    std::string format;
+    Term value, guard;
+    SmallVector<Term, 24> bytes;
+  };
+  SmallVector<IntegerText, 4> integerTexts;
+  // Whether unseen code may have changed the locale on any walked path.
   bool localeUnknown = false;
   SmallVector<GlobalVariable *, 4> externs;
 };
