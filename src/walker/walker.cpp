@@ -8059,11 +8059,16 @@ private:
         ok = t.ule(enc.resize(count, width, false), t.bv(limit));
       }
       Term violated = t.land(guard, t.lnot(ok));
-      if (opts.vlaSizeCheck && counts(false) && !t.isFalse(violated))
+      bool sizeChecked = opts.vlaSizeCheck && counts(false);
+      if (sizeChecked && !t.isFalse(violated))
         assertion(inst, violated, "alloca: size exceeds PTRDIFF_MAX", "");
       // Do not assume ok globally: that would erase this violation and
-      // checks reached earlier on the same path.
-      guard = t.land(guard, ok);
+      // checks reached earlier on the same path. Without the size check the
+      // path goes on with an empty object: native code moves the stack
+      // pointer by the wrapped byte count and keeps running, so later
+      // accesses land outside any object.
+      if (sizeChecked)
+        guard = t.land(guard, ok);
       mem.setContext(guard);
       if (t.isFalse(guard)) {
         enc.bind(a, mem.null());
@@ -8071,6 +8076,8 @@ private:
       }
       Term size = zeroSize ? t.bv(0, bits)
                            : t.mul(enc.resize(count, bits, false), t.bv(elemSize, bits));
+      if (!sizeChecked)
+        size = t.ite(ok, size, t.bv(0, bits));
       newLocal(frame, *a, size, guard, st);
       return true;
     }

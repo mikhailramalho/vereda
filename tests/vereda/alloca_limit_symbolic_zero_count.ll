@@ -1,6 +1,8 @@
-; Only a zero count survives when an element exceeds the pointer width.
+; An element exceeding the pointer width wraps the byte count of any nonzero
+; count, so without the size check such a count survives with an empty
+; object (#1825).
 ; RUN: --vla-size-check=false
-; EXPECT: ^VERIFICATION SUCCESSFUL$
+; EXPECT: ^VERIFICATION FAILED$
 target datalayout = "e-p:32:32"
 define i32 @main() {
   %n = call i32 @__VERIFIER_nondet_uint()

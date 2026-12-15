@@ -1,5 +1,7 @@
 // RUN: --vla-size-check=false
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: array bounds violated
+// Without the size check the request gives an empty object (#1825).
 // EXPECT-NOT: alloca: size exceeds PTRDIFF_MAX
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);
