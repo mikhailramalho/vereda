@@ -204,4 +204,4 @@ Both new C sources compile with ASan+UBSan. Native 64-bit runs exit normally
 for the safe twin and reach the error for the false twin, without
 diagnostics.
 
-Follow-up issues: TBD-1885.
+Follow-up issues: #1896.
