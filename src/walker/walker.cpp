@@ -201,6 +201,7 @@ struct Frame {
     Term entered;
     size_t claimsBefore;
     uint64_t cutsAtEntry;
+    bool extra = false; // this iteration consumes the shared extra-work allowance
   };
   DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
@@ -1895,8 +1896,8 @@ private:
     return true;
   }
 
-  // Back-edge count up to which a constant-count loop skips unreachable()
-  // during unrolling without --unwind, letting term folding end it instead.
+  // Small proven back-edge counts: defer feasibility queries without a
+  // bound, or permit guarded finite rounds in incremental unreach-call.
   static constexpr uint64_t SmallConstantLoop = 64;
   static constexpr uint64_t MaxBoundedInsts = 16384;
 
@@ -3370,6 +3371,16 @@ private:
       uint64_t work = 0;
       maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
     }
+    // Permission to keep walking ordinary guarded iterations, not an exit
+    // proof. Unlike boundedBackedges(), this admits defined callees: their
+    // actual work is charged below, including across suspension and resume.
+    uint64_t guardedBackedges = 0;
+    if (incremental && opts.property == Property::UnreachCall && !opts.induction &&
+        !closed && set == opts.loopBounds.end() && opts.maxBoundedUnroll)
+      if (auto *n = dyn_cast<SCEVConstant>(
+              loopsFor(fi, *header->getParent()).scev().getConstantMaxBackedgeTakenCount(l)))
+        if (n->getAPInt().ule(SmallConstantLoop))
+          guardedBackedges = n->getAPInt().getZExtValue();
     std::string locDisplay;
     if (opts.showIterations)
       locDisplay = loopLocation(l).display();
@@ -3431,12 +3442,19 @@ private:
                       openClaims == progress.claimsBefore;
         // A folded inner visit keeps the exact entry state and all effects.
         // Never extend the induction hypothesis or assume a loop finishes.
-        // Once a guard or claim changes, keep the ordinary cut and retry.
+        // This folding permission stops when a guard or claim changes.
         if (opts.induction)
           folded &= inner && i <= maxBackedges;
-        if (unwind && i >= unwind && folded)
+        // Keep every check and path guard, even when an assertion aborts.
+        // The pre-existing folding permission is independent of this work cap.
+        bool guarded = guardedBackedges && i <= guardedBackedges &&
+                       i < opts.maxBoundedUnroll && foldBudget && extraWorkLeft;
+        // Grant a whole iteration. Never interrupt instructions or a callee
+        // when the work allowance expires; the next legal bound cuts instead.
+        frame.unrolled[l].extra = unwind && i >= unwind && (folded || guarded);
+        if (frame.unrolled[l].extra)
           --foldBudget;
-        if (unwind && i >= unwind && !folded) {
+        if (unwind && i >= unwind && !folded && !guarded) {
           if (iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
             return;
@@ -5468,8 +5486,21 @@ private:
   }
 
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
+    // The active frame and suspended callers retain iteration ownership.
+    // Overlapping extra rounds charge each executed instruction only once.
+    auto extra = [](const Frame &f) {
+      return llvm::any_of(f.iteration, [&](const auto &visit) {
+        auto it = f.unrolled.find(visit.first);
+        return it != f.unrolled.end() && it->second.extra;
+      });
+    };
+    bool charge = extra(frame) || llvm::any_of(callStack, [&](const Caller &c) {
+      return extra(c.frame);
+    });
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
+      if (charge && extraWorkLeft)
+        --extraWorkLeft;
       for (const DbgRecord &rec : inst.getDbgRecordRange()) {
         if (trackExitRoots)
           updateNamedRoot(frame, rec, guard);
@@ -8788,8 +8819,12 @@ private:
   TargetLibraryInfoImpl tlii;
   bool incremental;
   size_t openClaims = 0; // claims made whose violation did not fold to false
-  // Iterations past the bound left for loops whose exit tests fold.
+  // Shared extra iterations, including the guarded finite-loop permission.
+  // These counters persist across incremental resume; replay is charged too.
   unsigned foldBudget = opts.maxBoundedUnroll;
+  // A soft limit: a granted iteration always finishes, including its calls.
+  // Exhaustion only withholds future extensions; it proves no property.
+  uint64_t extraWorkLeft = opts.maxGuardedInstructions;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
   struct Stopped {

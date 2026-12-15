@@ -12,10 +12,11 @@ void reach_error(void);
 #define N 5
 int sum(int x[N]) {
   long long ret = 0;
-  // A nondet n keeps the loop's exit test from folding (#1325); assuming
-  // n >= N after the loop keeps its trip count.
+  // The symbolic exit prevents folding. The volatile cap prevents a proven
+  // small SCEV maximum, so this regression still exercises solver resume.
   int n = __VERIFIER_nondet_int();
-  for (int i = 0; i < N && i < n; i++)
+  volatile int limit = N;
+  for (int i = 0; i < limit && i < n; i++)
     ret = ret + x[i];
   __VERIFIER_assume(n >= N);
   return ret;
