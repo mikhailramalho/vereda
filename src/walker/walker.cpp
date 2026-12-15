@@ -6691,7 +6691,8 @@ private:
   // the integer its argument points to, of the size its length modifier
   // gives, checked as a store. Literal text and %c give an exact count;
   // bounded conversions (integers, and those conversionLength knows) give a
-  // range, and other lengths stay nondet, as they may pass INT_MAX, where
+  // range. Integer digits also retain their dependence on the argument.
+  // Other lengths stay nondet, as they may pass INT_MAX, where
   // glibc stores -1. A *
   // width or precision takes an argument of its own, and glibc's %m none.
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
@@ -6711,12 +6712,16 @@ private:
     uint64_t lower = 0;
     constexpr uint64_t limit = uint64_t(INT_MAX) + 1;
     Term boundedCount;
+    Term exactCount = t.bv(0, 32);
     bool boundedOutput = false;
     // The numeric locale chooses the decimal point and the separators of
     // the grouping flag; the C locale has a one-byte point and no separator.
     bool cNumeric = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_numeric"));
     bool cMessages = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_messages"));
-    auto length = [&](uint64_t lo, std::optional<uint64_t> hi) {
+    auto length = [&](uint64_t lo, std::optional<uint64_t> hi, Term exact = {}) {
+      if (!exact && hi && lo == *hi)
+        exact = t.bv(lo, 32);
+      exactCount = exactCount && exact ? t.add(exactCount, exact) : Term();
       lower = std::min(limit, lower + lo);
       upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
       boundedCount = {};
@@ -6832,7 +6837,46 @@ private:
             uint64_t most = std::max(digits, prec);
             if (grouped && !cNumeric)
               most += 16 * (most - 1);
-            length(std::max(lo, *fieldWidth), std::max(*fieldWidth, most + prefix));
+            Term exact;
+            // Count digits with comparisons against powers of the radix.
+            // This retains the argument's relation to the path condition,
+            // including an induction hypothesis, without unrolling division.
+            Term value = enc.value(a);
+            if ((!grouped || cNumeric) && value.width() >= bits) {
+              if (value.width() > bits)
+                value = t.extract(value, bits - 1, 0);
+              Term zero = t.bv(0, bits);
+              Term negative = t.slt(value, zero);
+              bool signedDecimal = f[i] == 'd' || f[i] == 'i';
+              Term magnitude = signedDecimal ? t.ite(negative, t.sub(zero, value), value) : value;
+              Term nonzero = t.lnot(t.eq(magnitude, zero));
+              exact = t.bv(1, 32);
+              uint64_t radix = decimal ? 10 : f[i] == 'o' ? 8 : 16;
+              uint64_t max = bits == 64 ? UINT64_MAX : (uint64_t(1) << bits) - 1;
+              for (uint64_t power = radix; power <= max;) {
+                exact = t.add(exact, t.ite(t.uge(magnitude, t.bv(power, bits)),
+                                         t.bv(1, 32), t.bv(0, 32)));
+                if (power > max / radix)
+                  break;
+                power *= radix;
+              }
+              if (!prec)
+                exact = t.ite(nonzero, exact, t.bv(0, 32));
+              if (alternate && f[i] == 'o') {
+                // # supplies a leading zero unless precision already does;
+                // even zero with precision zero still writes one zero.
+                exact = t.ite(nonzero, t.add(exact, t.bv(1, 32)), t.bv(1, 32));
+              }
+              exact = t.ite(t.ult(exact, t.bv(prec, 32)), t.bv(prec, 32), exact);
+              if (signedDecimal)
+                exact = t.add(exact, t.ite(sign ? t.boolean(true) : negative,
+                                          t.bv(1, 32), t.bv(0, 32)));
+              else if (alternate && (f[i] == 'x' || f[i] == 'X'))
+                exact = t.add(exact, t.ite(nonzero, t.bv(2, 32), t.bv(0, 32)));
+              exact = t.ite(t.ult(exact, t.bv(*fieldWidth, 32)),
+                            t.bv(*fieldWidth, 32), exact);
+            }
+            length(std::max(lo, *fieldWidth), std::max(*fieldWidth, most + prefix), exact);
             boundedOutput = true;
           }
         } else if (auto n = libc && fieldWidth
@@ -6872,7 +6916,7 @@ private:
         value = t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true));
       } else if (upper && *upper <= INT_MAX) {
         if (!boundedCount) {
-          boundedCount = enc.fresh(Type::getInt32Ty(c.getContext()), tag);
+          boundedCount = exactCount ? exactCount : enc.fresh(Type::getInt32Ty(c.getContext()), tag);
           t.addConstraint(t.land(t.uge(boundedCount, t.bv(lower, 32)),
                                 t.ule(boundedCount, t.bv(*upper, 32))));
         }
