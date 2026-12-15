@@ -1,9 +1,11 @@
 // Extending a finite loop needs no unwinding-only query before its known
 // bound, but the assertion reached after it must still be checked.
-// RUN: --no-summarize-array-loops
-// RUN: --no-summarize-array-loops --incremental-solver
-// RUN: --no-summarize-array-loops --fresh-solver
-// RUN: --no-summarize-array-loops --max-k-step 5 --k-step 2
+// Candidate-collecting induction bases retain step bounds and exercise
+// deferral independently of the finite-tail continuation.
+// RUN: --k-induction --no-summarize-array-loops
+// RUN: --k-induction --no-summarize-array-loops --incremental-solver
+// RUN: --k-induction --no-summarize-array-loops --fresh-solver
+// RUN: --k-induction --no-summarize-array-loops --max-k-step 5 --k-step 2
 // EXPECT: Deferring unwinding-only solve
 // EXPECT: Resuming main
 // EXPECT: ^VERIFICATION FAILED$

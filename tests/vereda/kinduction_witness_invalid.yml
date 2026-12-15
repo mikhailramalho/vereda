@@ -6,7 +6,7 @@
         type: loop_invariant
         location:
           file_name: kinduction_witness_invalid.c
-          line: 12
+          line: 11
           column: 3
         value: 'no_such_variable == 0'
         format: c_expression

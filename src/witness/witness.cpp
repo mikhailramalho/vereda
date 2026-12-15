@@ -424,6 +424,26 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   // The input file of each interned location, or null.
   DenseMap<uint32_t, const Source *> sourceByLoc;
   StringSet<> omitted;
+  // A later branch at a skipped site must not constrain an earlier visit.
+  // Calls are handled by replaying their full required prefix instead.
+  StringSet<> skippedSites;
+  auto site = [&](const walker::Step &step) {
+    const auto &loc = trace.loc(step);
+    unsigned line = loc.line;
+    // A multi-line condition is serialized at its keyword, rather than at
+    // the IR expression's line. Compare the sites the validator will see.
+    if (step.kind == walker::Step::Branch) {
+      auto file = files.find(loc.file);
+      if (file != files.end()) {
+        auto [it, fresh] = keywordCache.try_emplace(KeywordKey{&file->second, loc.line, loc.col});
+        if (fresh)
+          it->second = keyword(file->second, loc.line, loc.col);
+        if (it->second)
+          line = it->second->first;
+      }
+    }
+    return std::to_string(line) + ":" + loc.file;
+  };
   auto omit = [&](const walker::Step &step, StringRef reason) {
     std::string key =
         std::to_string(step.loc) + ":" + std::to_string(step.text) + ":" + reason.str();
@@ -467,11 +487,14 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       return false;
     const Source &source = *src->second;
     if (step.kind == walker::Step::Branch) {
+      if (skippedSites.contains(site(step)))
+        return false;
       auto [it, fresh] =
           keywordCache.try_emplace(KeywordKey{&source, stepLoc.line, stepLoc.col});
       if (fresh)
         it->second = keyword(source, stepLoc.line, stepLoc.col);
       if (it->second) {
+        skippedSites.clear();
         lastBranching = content.size();
         waypoint(os, "branching", stepLoc.file, it->second->first, it->second->second,
                  stepLoc.function, trace.text(step));
@@ -482,6 +505,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     if (value.empty())
       omit(step, "cannot represent call result");
     if (!value.empty()) {
+      skippedSites.clear();
       lastBranching = std::string::npos;
       auto [it, fresh] =
           retColCache.try_emplace(RetColKey{&source, stepLoc.line, stepLoc.col, step.text});
@@ -492,6 +516,13 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     }
     return false;
   };
+  // Freeze observations before substitutions introduce extra array reads.
+  std::map<size_t, std::vector<encode::Term>> reads;
+  for (const auto &summary : trace.summaryRanges())
+    for (size_t i = summary.begin; i < summary.end; ++i)
+      if (trace[i].kind == walker::Step::Call)
+        reads[i] = model.replayReads(trace[i].value, summary.index);
+
   size_t range = 0;
   for (size_t pos = 0; pos < trace.size() && !target && !unreplayedScalar;) {
     const auto &ranges = trace.summaryRanges();
@@ -503,12 +534,45 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     const APInt *entered = model.value(summary.guard);
     const APInt *count = entered && entered->isOne() ? model.value(summary.trips) : nullptr;
     if (count) {
-      // APInt keeps the loop's own width; no host-width trip-count limit.
-      APInt iteration(count->getBitWidth(), 0), trips = *count;
-      for (; iteration.ult(trips) && !target && !unreplayedScalar; ++iteration)
+      APInt trips = *count;
+      const APInt *lower = summary.lower ? model.value(summary.lower) : nullptr;
+      APInt first = lower ? *lower : APInt(trips.getBitWidth(), 0);
+      // A return waypoint binds the next call at its site. Replay the prefix
+      // through the last observed choice, including intervening calls. Reads
+      // outside this range cannot affect its summarized memory. Unobserved
+      // suffixes stay existential and cost no per-iteration work.
+      APInt end = first;
+      for (size_t i = summary.begin; i < summary.end; ++i) {
+        if (trace[i].kind == walker::Step::Call) {
+          for (auto read : reads[i]) {
+            const APInt *v = model.value(read);
+            if (!v) { end = trips; break; }
+            APInt at = v->zextOrTrunc(trips.getBitWidth());
+            if (at.uge(first) && at.ult(trips) && at.uge(end))
+              end = at + 1;
+          }
+          // Reusing a call site after the loop needs all preceding calls at
+          // that site, even when their return values are otherwise unused.
+          for (size_t j = summary.end; j < trace.size(); ++j) {
+            if (trace[j].kind == walker::Step::Check && trace[j].check == violated &&
+                model.reaches(trace[j].guard))
+              break;
+            if (trace[j].kind == walker::Step::Call && trace[j].loc == trace[i].loc &&
+                model.reaches(trace[j].guard))
+              end = trips;
+          }
+        }
+        if (trace[i].kind == walker::Step::Check && trace[i].check == violated &&
+            model.reaches(trace[i].guard)) {
+          const APInt *at = model.value(summary.index);
+          if (!at) end = trips;
+          else if (at->uge(first) && at->ult(trips) && at->uge(end)) end = *at + 1;
+        }
+      }
+      for (APInt iteration = first; iteration.ult(end) && !target && !unreplayedScalar;
+           ++iteration) {
         for (size_t i = summary.begin; i < summary.end; ++i) {
           walker::Step step = trace[i];
-          // Assignment/assumption terms are irrelevant to violation witnesses.
           if (step.kind == walker::Step::Assignment || step.kind == walker::Step::Assumption ||
               (step.kind == walker::Step::Check && step.check != violated))
             continue;
@@ -518,6 +582,11 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
           if (visit(step))
             break;
         }
+      }
+      if (end.ult(trips) && !target)
+        for (size_t i = summary.begin; i < summary.end; ++i)
+          if (trace[i].kind == walker::Step::Branch)
+            skippedSites.insert(site(trace[i]));
     } else if (!entered || !entered->isZero()) {
       for (size_t i = summary.begin; i < summary.end; ++i)
         if (trace[i].kind == walker::Step::Call || trace[i].kind == walker::Step::Branch)

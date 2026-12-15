@@ -2414,6 +2414,14 @@ Ref Terms::smulo(const Ref &a, const Ref &b) {
 }
 #undef FOLD2
 
+std::vector<Ref> Terms::readIndices(const Ref &array) const {
+  std::vector<Ref> result;
+  for (const auto &entry : entries)
+    if (entry.n.op == Op::Select && entry.n.a == array)
+      result.push_back(entry.n.b);
+  return result;
+}
+
 Ref Terms::select(const Ref &array, const Ref &index) {
   if (!constant(index))
     return uncached(array, index);

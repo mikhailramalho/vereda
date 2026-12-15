@@ -5,6 +5,7 @@
 #include <camada/camada.h>
 #include <llvm/ADT/APInt.h>
 #include <optional>
+#include <algorithm>
 #include <unordered_map>
 
 namespace vereda::solver {
@@ -41,6 +42,17 @@ public:
   encode::Term atIteration(const encode::Term &e, const encode::Term &index,
                            const llvm::APInt &iteration) {
     return terms.substitute(e, index, terms.bv(iteration));
+  }
+
+  // Snapshot the formula's reads of a summarized nondet call. Its template
+  // read at index is not an observation of another concrete iteration.
+  std::vector<encode::Term> replayReads(encode::Term call, encode::Term index) {
+    encode::Term array, at;
+    if (!terms.selected(call, array, at) || at != index)
+      return {};
+    auto reads = terms.readIndices(array);
+    std::erase(reads, index);
+    return reads;
   }
 
   // Records that e is known to be true in this model, avoiding a solver

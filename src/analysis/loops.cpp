@@ -4,6 +4,7 @@
 #include "util/assert.h"
 
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
@@ -15,7 +16,7 @@ namespace vereda::analysis {
 
 Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryInfoImpl &tlii,
              Counted counted, bool threads)
-    : tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
+    : dt(dt), tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
 
 const Summary *Loops::summary(const Loop *l) {
   if (auto it = cache.find(l); it != cache.end())
@@ -228,6 +229,34 @@ std::optional<Summary> Loops::match(const Loop *l) {
           sum.address = ar;
       }
     }
+    // The frame contract admits just one cell per iteration. Two distinct
+    // addresses in a block that dominates the latch cannot both fit it:
+    // every completed iteration executes both stores.
+    // Unknown and mutually exclusive addresses still go to the frame proof.
+    for (size_t i = 0; i < body.writes.size(); ++i) {
+      auto *a = body.writes[i];
+      // Conditional and callee blocks can be unreachable under the entry
+      // state. Leave them to the guarded trial walk.
+      if (a->getFunction() != header->getParent() ||
+          !dt.dominates(a->getParent(), l->getLoopLatch()))
+        continue;
+      int64_t aOffset;
+      const Value *aBase = GetPointerBaseWithConstantOffset(a->getPointerOperand(), aOffset, dl);
+      for (auto *b : ArrayRef(body.writes).drop_front(i + 1)) {
+        if (a->getParent() != b->getParent())
+          continue;
+        int64_t bOffset;
+        const Value *bBase = GetPointerBaseWithConstantOffset(b->getPointerOperand(), bOffset, dl);
+        if (aBase == bBase && aOffset != bOffset)
+          return std::nullopt;
+        if (a->getFunction() == header->getParent()) {
+          auto *delta = dyn_cast<SCEVConstant>(se.getMinusSCEV(
+              se.getSCEV(a->getPointerOperand()), se.getSCEV(b->getPointerOperand())));
+          if (delta && !delta->getAPInt().isZero())
+            return std::nullopt;
+        }
+      }
+    }
     sum.stride = size;
     if (sum.address) {
       auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));
@@ -285,6 +314,43 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
     return std::nullopt;
+  // Recognise a deterministic modular fold independently of SCEV. The
+  // representative iteration need not know its partial total: nothing in
+  // the body may observe it except this wrapping add/subtract. Calls and
+  // writes would invalidate congruence of the scanned sequences.
+  for (PHINode &phi : header->phis()) {
+    if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)))
+      continue;
+    auto *update = dyn_cast<BinaryOperator>(phi.getIncomingValueForBlock(l->getLoopLatch()));
+    if (sum.fold || !body.writes.empty() || body.nondet || !l->isInnermost() ||
+        !update || (update->getOpcode() != Instruction::Add &&
+                    update->getOpcode() != Instruction::Sub) ||
+        update->hasNoSignedWrap() || update->hasNoUnsignedWrap())
+      return std::nullopt;
+    Value *addend = update->getOperand(1);
+    if (update->getOperand(0) != &phi) {
+      if (update->getOpcode() != Instruction::Add || addend != &phi)
+        return std::nullopt;
+      addend = update->getOperand(0);
+    }
+    for (User *user : phi.users())
+      if (auto *i = dyn_cast<Instruction>(user); l->contains(i) && i != update)
+        return std::nullopt;
+    for (User *user : update->users())
+      if (user != &phi)
+        return std::nullopt;
+    for (BasicBlock *bb : l->blocks()) {
+      // No conditional writes, early exits, assumptions or hidden effects.
+      if (bb != header && !isa<UncondBrInst>(bb->getTerminator()))
+        return std::nullopt;
+      for (Instruction &i : *bb)
+        if (isa<CallBase>(i))
+          return std::nullopt;
+    }
+    sum.fold = &phi;
+    sum.addend = addend;
+    sum.subtract = update->getOpcode() == Instruction::Sub;
+  }
   return sum;
 }
 

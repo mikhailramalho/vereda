@@ -64,6 +64,7 @@
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
 #include <set>
 
@@ -5717,6 +5718,98 @@ static void tagDeclaredAllocas(Module &m) {
           a->setMetadata(DeclaredVariable, MDNode::get(m.getContext(), {d.getVariable()}));
 }
 
+// Observations preserve source scalar state, including locals whose next
+// source read follows an overwrite. They are not assumptions or checks. Add
+// them after safety instrumentation and remove them after optimisation; only
+// their SSA operands and declaration records survive for candidate import.
+static SmallVector<Function *, 4> keepWitnessLocals(Module &m, bool promotedGlobals = false) {
+  SmallVector<Function *, 4> observers;
+  DenseMap<Type *, Function *> byType;
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    DominatorTree dt(f);
+    LoopInfo loops(dt);
+    struct Local {
+      AllocaInst *slot;
+      DILocalVariable *variable;
+      Instruction *declaration;
+      DebugLoc location;
+    };
+    SmallVector<Local, 8> locals;
+    SmallPtrSet<AllocaInst *, 8> seen;
+    for (Instruction &i : instructions(f))
+      for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
+        if (auto *a = dyn_cast_or_null<AllocaInst>(d.getAddress());
+            d.isDbgDeclare() && a && a->getAllocatedType()->isIntegerTy() &&
+            !d.getExpression()->getNumElements() && isAllocaPromotable(a))
+          if (seen.insert(a).second)
+            locals.push_back({a, d.getVariable(), d.getInstruction(), d.getDebugLoc()});
+    if (promotedGlobals)
+      for (Instruction &i : instructions(f)) {
+        auto *a = dyn_cast<AllocaInst>(&i);
+        auto *tag = a ? a->getMetadata("vereda.witness.global") : nullptr;
+        if (!a || !a->getAllocatedType()->isIntegerTy() || !isAllocaPromotable(a) ||
+            !tag || !seen.insert(a).second)
+          continue;
+        auto *var = cast<DILocalVariable>(tag->getOperand(0));
+        locals.push_back({a, var, a, DILocation::get(m.getContext(), var->getLine(), 0,
+                                                   var->getScope())});
+      }
+    for (Loop *loop : loops.getLoopsInPreorder()) {
+      auto *at = &*loop->getHeader()->getFirstInsertionPt();
+      IRBuilder<> b(at);
+      for (auto [slot, variable, declaration, location] : locals) {
+        // A declaration inside the body does not name header state.
+        if (!dt.dominates(declaration, at) || declaration == at)
+          continue;
+        Type *type = slot->getAllocatedType();
+        Function *&observer = byType[type];
+        if (!observer) {
+          observer = Function::Create(FunctionType::get(b.getVoidTy(), {type}, false),
+                                      GlobalValue::ExternalLinkage,
+                                      "__vereda_observe_local", m);
+          observer->setMemoryEffects(MemoryEffects::inaccessibleMemOnly(ModRefInfo::ModRef));
+          observer->addFnAttr(Attribute::NoUnwind);
+          observer->addFnAttr(Attribute::WillReturn);
+          observers.push_back(observer);
+        }
+        auto *call = b.CreateCall(observer, {b.CreateLoad(type, slot)});
+        call->setMetadata("vereda.witness.local", MDNode::get(m.getContext(), variable));
+        call->setDebugLoc(location);
+      }
+    }
+  }
+  return observers;
+}
+
+static void restoreWitnessLocals(Module &m, ArrayRef<Function *> observers) {
+  DIBuilder dib(m, true);
+  DenseMap<BasicBlock *, Instruction *> anchors;
+  for (Function *observer : observers) {
+    for (User *user : make_early_inc_range(observer->users())) {
+      auto *call = cast<CallInst>(user);
+      auto *var = cast<DILocalVariable>(call->getMetadata("vereda.witness.local")->getOperand(0));
+      // Put the binding at the header entry. The observed operand is exactly
+      // the value read there, even if no ordinary use kept it live.
+      auto *&at = anchors[call->getParent()];
+      if (!at) {
+        // A dedicated, inert anchor separates captured entry bindings from
+        // ordinary debug updates of instructions executed inside the header.
+        auto insert = call->getParent()->getFirstInsertionPt();
+        insert.setHeadBit(true);
+        at = new FreezeInst(ConstantInt::getFalse(m.getContext()), "", insert);
+        at->setMetadata("vereda.witness.entry", MDNode::get(m.getContext(), {}));
+      }
+      dib.insertDbgValueIntrinsic(call->getArgOperand(0), var, dib.createExpression(),
+                                  call->getDebugLoc().get(), at->getIterator());
+      call->eraseFromParent();
+    }
+    observer->eraseFromParent();
+  }
+  dib.finalize();
+}
+
 // Preserve byte-copy provenance through SROA and InstCombine. Turning a
 // memcpy into integer loads and stores loses which bytes held a pointer;
 // this matters for the tracked-heap-block rule even in character storage.
@@ -5806,6 +5899,7 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
       DIGlobalVariable *v = vars[0]->getVariable();
       DILocalVariable *local =
           dib.createAutoVariable(sp, v->getName(), v->getFile(), v->getLine(), v->getType());
+      a->setMetadata("vereda.witness.global", MDNode::get(m.getContext(), local));
       DILocation *declared = DILocation::get(m.getContext(), v->getLine(), 0, sp);
       if (witness)
         dib.insertDeclare(a, local, dib.createExpression(),
@@ -5976,7 +6070,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        const std::set<std::string> &uncheckedSanitizers,
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
-                                       WitnessBits *bits) {
+                                       WitnessBits *bits, bool witnessLocals) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
@@ -6051,6 +6145,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   tagDeclaredAllocas(*module);
   auto transfers = memtrack ? keepMemoryTransfers(*module)
                            : SmallVector<std::pair<Function *, std::string>, 4>();
+  auto observations = witnessLocals ? keepWitnessLocals(*module) : SmallVector<Function *, 4>();
   // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
   // as llvm.expect, which the walker does not know.
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
@@ -6173,9 +6268,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // the gap; mem2reg and loop shaping preserve the full scalar values.
   dropWitnessState(witnessAnchors);
   witnessAnchors.clear();
-  if (promoteEntryGlobals(*module, entry, memtrack, bits != nullptr))
+  if (promoteEntryGlobals(*module, entry, memtrack, bits != nullptr)) {
+    if (witnessLocals) {
+      auto globals = keepWitnessLocals(*module, true);
+      observations.append(globals.begin(), globals.end());
+    }
     if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))
       return std::move(e);
+  }
   if (bits)
     witnessAnchors = keepWitnessState(*module);
   // These intercepted helpers retain no pointer provenance or absolute
@@ -6267,6 +6367,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (isa<AssumeInst>(i))
           i.eraseFromParent();
   }
+  restoreWitnessLocals(*module, observations);
   dropUnusedNondetLocals(nondetValues);
   dropWitnessState(witnessAnchors);
   if (endOverflows)
