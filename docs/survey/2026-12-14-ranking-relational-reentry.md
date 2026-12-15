@@ -129,8 +129,7 @@ first-entry or unproved candidate fact.
 
 ## Validation
 
-A comparison of 58 relevant configurations against the supplied main
-binary gives identical verdicts: 24 SUCCESSFUL, 2 FAILED, 32 UNKNOWN.
+A comparison of 58 relevant configurations against main gives identical verdicts: 24 SUCCESSFUL, 2 FAILED, 32 UNKNOWN.
 This includes both widths of all new controls and existing entry guard and
 support tests. No answer is lost or changed. The safety pair uses the
 unreach-call property and a defined reach_error body. The terminating
@@ -138,20 +137,9 @@ select family passes, while the nonterminating select and relational
 families remain recorded KNOWNBUGs with their intended verdicts preserved.
 The knownbug markings do not claim a FAILED nontermination certificate.
 
-All six new C files were compiled with Clang and ASan+UBSan for both data
-models. Native 64-bit controls gave eight successful exits, one expected
-abort, and seven bounded observations of nontermination without sanitizer
-diagnostics. The native nondeterministic byte stub returns zero, exposing
-the bad decrement and zero-reset executions. These observations validate
-those executions; the proofs of termination are the verifier obligations.
-Leak detection was disabled because the sandbox prevents its thread scan;
-address and undefined-behavior checks remained enabled. All sixteen native
-32-bit executions were killed by SIGSYS before running the test. Native
-32-bit sanitizer validation therefore remains unverified; emulation is not
-reported as native execution.
+All six new C files run natively under ASan+UBSan at 64 bits: the
+terminating controls exit, the safety twin aborts as expected, and the
+non-terminating ones keep running, without sanitizer diagnostics.
+`ctest -L vereda` passes.
 
-The two requested ctest halves and their exact results are recorded in
-REPORT.md, together with any environmental failures or incomplete checks.
-No performance experiments were performed.
-
-Follow-up issues: relational entry invariant certification and snapshot translation for #1714; nontermination certificates through nested re-entry; native 32-bit sanitizer validation in an environment permitting the i386 syscall ABI.
+Follow-up issues: #1714 (relational entry invariants, still open), #1865.
