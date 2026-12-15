@@ -278,8 +278,8 @@ def loop_invariants(path, source):
 
 
 def splice_loop_marker(text, tree, loc, value):
-    """Insert at clang's condition start. The comma needs no closing
-    delimiter, so the condition can end anywhere, including in a macro."""
+    """Insert at the loop entry: its condition, or the body of a do-loop.
+    The comma lets a condition end anywhere, including in a macro."""
     lines = [0] + [m.end() for m in re.finditer(b"\n", text)]
     line, col = loc.get("line"), loc.get("column")
     if type(line) is not int or type(col) is not int or not 1 <= line <= len(lines):
@@ -295,6 +295,28 @@ def splice_loop_marker(text, tree, loc, value):
         if kind == "FunctionDecl":
             function = node.get("name")
         pending.extend((child, function) for child in children)
+        if kind == "DoStmt" and children and loc.get("function", function) == function:
+            begin = node["range"]["begin"]
+            body = children[0].get("range", {})
+            first, last = body.get("begin", {}), body.get("end", {})
+            if all("offset" in p and "includedFrom" not in p for p in (begin, first, last)):
+                if offset == begin["offset"]:
+                    start = first["offset"]
+                    end = last["offset"] + last["tokLen"]
+                    # Clang excludes the trailing semicolon of an expression
+                    # statement. Follow enclosing statements to their last
+                    # body, which may instead end in a compound statement.
+                    terminal = children[0]
+                    while terminal.get("kind") in ("IfStmt", "WhileStmt", "ForStmt",
+                            "SwitchStmt", "LabelStmt", "CaseStmt", "DefaultStmt", "AttributedStmt"):
+                        terminal = terminal["inner"][-1]
+                    if terminal.get("kind") != "CompoundStmt" and text[end - 1:end] != b";":
+                        semi = re.match(rb"(?:\s|/\*.*?\*/|//[^\n]*(?:\n|$))*;", text[end:], re.S)
+                        if not semi:
+                            raise ValueError("unsupported do-loop body range")
+                        end += semi.end()
+                    return (text[:start] + f"{{ __vereda_marker(({value})); ".encode() +
+                            text[start:end] + b" }" + text[end:])
         index = {"WhileStmt": 0, "ForStmt": 2}.get(kind)
         if index is None or index >= len(children) or loc.get("function", function) != function:
             continue

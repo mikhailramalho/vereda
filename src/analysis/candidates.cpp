@@ -58,7 +58,15 @@ static Bindings headerBindings(BasicBlock *header, DominatorTree &dt) {
             v = nullptr;
         } else if (!isa_and_nonnull<Argument, ConstantInt>(v))
           v = nullptr;
-        local[declaration(*d->getVariable())] = v;
+        auto key = declaration(*d->getVariable());
+        if (block == header) {
+          // Records at the same instruction are ordered source updates.
+          // In particular, after the entry phi's binding LLVM can salvage
+          // a body assignment as an expression of that phi. The first
+          // record describes entry; later records must not replace it.
+          local.try_emplace(key, v);
+        } else
+          local[key] = v;
       }
       if (block == header && !isa<PHINode>(inst))
         break;

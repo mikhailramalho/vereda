@@ -155,6 +155,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-kinduction-incremental PRIVATE libvereda)
   add_test(NAME vereda/kinduction_incremental COMMAND vereda-kinduction-incremental)
   set_tests_properties(vereda/kinduction_incremental PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-witness-bindings witness_bindings.cpp)
+  target_link_libraries(vereda-witness-bindings PRIVATE libvereda)
+  add_test(NAME vereda/witness_bindings COMMAND vereda-witness-bindings)
+  set_tests_properties(vereda/witness_bindings PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-source-invariants source_invariants.cpp)
   target_link_libraries(vereda-source-invariants PRIVATE libvereda)
   add_test(NAME vereda/source_invariants COMMAND python3
@@ -324,6 +328,11 @@ if(TARGET libvereda)
             "${CMAKE_BINARY_DIR}/models-64.bc")
   set_tests_properties(vereda/model_attributes PROPERTIES LABELS vereda TIMEOUT 60)
   foreach(width 32 64)
+    add_test(NAME vereda/do_witness_${width}
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/do_witness.py"
+              "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+              "${LLVM_TOOLS_BINARY_DIR}/clang" "-m${width}")
+    set_tests_properties(vereda/do_witness_${width} PROPERTIES LABELS vereda TIMEOUT 180)
     add_test(NAME vereda/witness_input_${width}
       COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/witness_input.py"
               "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
