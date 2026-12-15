@@ -1,4 +1,5 @@
 #include "analysis/path_equalities.h"
+#include "analysis/integer_rows.h"
 #include <algorithm>
 #include <functional>
 #include <llvm/ADT/DenseMap.h>
@@ -16,35 +17,14 @@ using namespace llvm;
 
 namespace vereda::analysis {
 namespace {
-// Elimination uses signed integers with enough bits for every operation. The
-// deltas themselves are residues; choosing their signed representatives can
-// miss modular relations, but any integer kernel vector is also a modular one.
-APInt compact(APInt x) {
-  return x.sextOrTrunc(std::max(2u, x.getSignificantBits()));
-}
-APInt negative(const APInt &x) { return compact(-x.sext(x.getBitWidth() + 1)); }
-APInt product(const APInt &a, const APInt &b) {
-  unsigned w = a.getBitWidth() + b.getBitWidth();
-  return compact(a.sext(w) * b.sext(w));
-}
-APInt sum(const APInt &a, const APInt &b) {
-  unsigned w = std::max(a.getBitWidth(), b.getBitWidth()) + 1;
-  return compact(a.sext(w) + b.sext(w));
-}
-void primitive(std::vector<APInt> &row) {
-  unsigned w = 2;
-  for (const APInt &x : row)
-    w = std::max(w, x.getBitWidth() + 1);
-  APInt gcd(w, 0);
-  for (const APInt &x : row)
-    gcd = APIntOps::GreatestCommonDivisor(gcd, x.sext(w).abs());
-  if (gcd.isZero())
-    return;
-  for (APInt &x : row)
-    x = compact(x.sext(w).sdiv(gcd));
-}
-std::vector<std::vector<APInt>> kernel(std::vector<std::vector<APInt>> rows,
-                                       unsigned columns) {
+using namespace integer_rows;
+
+// The capped path-equality producer historically selects small primitive
+// rational generators. Keep its ordering: a different lattice basis can have
+// large coefficients even when small useful equalities exist in the module.
+// Affine hulls instead use the shared complete integer kernel.
+std::vector<std::vector<APInt>>
+rationalKernel(std::vector<std::vector<APInt>> rows, unsigned columns) {
   std::vector<unsigned> pivots;
   for (unsigned col = 0; col < columns && pivots.size() < rows.size(); ++col) {
     unsigned p = pivots.size(), r = p;
@@ -311,7 +291,7 @@ std::vector<Candidate> pathEqualityCandidates(Function &f) {
       continue;
     unsigned proposed = 0;
     for (auto &[w, phis] : groups) {
-      for (const auto &v : kernel(std::move(matrices[w]), phis.size())) {
+      for (const auto &v : rationalKernel(std::move(matrices[w]), phis.size())) {
         if (proposed == 4)
           break;
         if (llvm::any_of(v, [](const APInt &x) {

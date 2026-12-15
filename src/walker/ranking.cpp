@@ -5,6 +5,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -21,12 +22,158 @@ namespace {
 // Start with no instances and add signs until every incoming edge and
 // transfer is closed. Thus induction on the executed instructions covers
 // every visit, even for mutually recursive phis. Unknown producers (in
-// particular loads and calls) supply all signs. Never consult nowrap flags.
+// particular unaudited loads and calls) supply all signs. Never consult nowrap flags.
 class EntrySigns {
   enum : unsigned { Negative = 1, Zero = 2, Positive = 4, All = 7 };
   DominatorTree &dt;
   DenseMap<Value *, unsigned> signs;
   DenseSet<Value *> unaudited;
+  struct Cell {
+    Value *root;
+    Type *type;
+    SmallVector<StoreInst *> stores;
+    SmallVector<LoadInst *> loads;
+    unsigned mask = 0;
+  };
+  SmallVector<Cell> cells;
+  DenseMap<LoadInst *, unsigned> loadCell;
+
+  // These modeled calls do not write program bytes. Lifetime starts on a
+  // tracked local are admitted below only in the function entry block.
+  static bool marker(const CallBase &call) {
+    auto *f = call.getCalledFunction();
+    return f && f->isDeclaration() &&
+        (f->getName() == "__vereda_uninitialised" ||
+         f->getIntrinsicID() == Intrinsic::lifetime_start ||
+         f->getIntrinsicID() == Intrinsic::lifetime_end);
+  }
+
+  // Audit the entire object, not just the target loop. Only one full-width
+  // integer cell is admitted; every derived address must have offset zero.
+  // Any escape, overlapping access, atomic operation or callee store declines
+  // the object. This is deliberately independent of alias-analysis guesses.
+  void discover(Function &f, function_ref<bool(Instruction &)> total) {
+    const DataLayout &dl = f.getDataLayout();
+    bool assembly = !f.getParent()->getModuleInlineAsm().empty();
+    bool opaque = false;
+    bool unknownWrite = false;
+    for (Function &fn : *f.getParent())
+      for (Instruction &i : instructions(fn))
+        if (auto *call = dyn_cast<CallBase>(&i)) {
+          assembly |= call->isInlineAsm();
+          if ((!call->getCalledFunction() || call->getCalledFunction()->isDeclaration()) &&
+              !total(i) && !marker(*call))
+            opaque = true;
+        }
+    // An address need not escape for a forged or otherwise opaque pointer
+    // to designate it. Account for every module write as well as every use
+    // of the candidate root. Other stores must stay within a fixed object;
+    // callees are covered by inspecting their bodies, never by attributes.
+    for (Function &fn : *f.getParent())
+      for (Instruction &i : instructions(fn)) {
+        if (!i.mayWriteToMemory())
+          continue;
+        if (auto *call = dyn_cast<CallBase>(&i)) {
+          auto *callee = call->getCalledFunction();
+          if (total(i) || marker(*call) || (callee && !callee->isDeclaration()))
+            continue;
+        }
+        auto *store = dyn_cast<StoreInst>(&i);
+        if (!store) {
+          unknownWrite = true;
+          continue;
+        }
+        int64_t offset = 0;
+        Value *base = GetPointerBaseWithConstantOffset(store->getPointerOperand(), offset, dl);
+        std::optional<TypeSize> extent;
+        if (auto *g = dyn_cast<GlobalVariable>(base))
+          extent = dl.getTypeAllocSize(g->getValueType());
+        else if (auto *a = dyn_cast<AllocaInst>(base); a && a->isStaticAlloca())
+          extent = a->getAllocationSize(dl);
+        auto size = dl.getTypeStoreSize(store->getValueOperand()->getType());
+        if (offset < 0 || !extent || extent->isScalable() || size.isScalable() ||
+            uint64_t(offset) > extent->getFixedValue() ||
+            size.getFixedValue() > extent->getFixedValue() - uint64_t(offset))
+          unknownWrite = true;
+      }
+    if (assembly || opaque || unknownWrite)
+      return;
+    SmallVector<Value *> roots;
+    for (GlobalVariable &g : f.getParent()->globals())
+      if (!g.isThreadLocal() && !g.isExternallyInitialized())
+        roots.push_back(&g);
+    for (Instruction &i : instructions(f))
+      if (auto *a = dyn_cast<AllocaInst>(&i); a && a->isStaticAlloca())
+        roots.push_back(a);
+    for (Value *root : roots) {
+      Cell cell{root, nullptr, {}, {}};
+      SmallVector<Value *> work{root};
+      SmallPtrSet<Value *, 8> seen;
+      bool valid = !root->getType()->getPointerAddressSpace();
+      while (valid && !work.empty()) {
+        Value *p = work.pop_back_val();
+        if (!seen.insert(p).second)
+          continue;
+        for (User *u : p->users()) {
+          if (auto *g = dyn_cast<GEPOperator>(u)) {
+            APInt offset(dl.getIndexTypeSizeInBits(g->getType()), 0);
+            if (g->accumulateConstantOffset(dl, offset) && offset.isZero()) {
+              work.push_back(cast<Value>(u));
+              continue;
+            }
+          }
+          if (auto *c = dyn_cast<CallBase>(u); c && marker(*c) &&
+              isa<AllocaInst>(root) && c->getFunction() == &f &&
+              (c->getCalledFunction()->getIntrinsicID() != Intrinsic::lifetime_start ||
+               c->getParent() == &f.getEntryBlock()))
+            continue;
+          Type *ty = nullptr;
+          if (auto *l = dyn_cast<LoadInst>(u);
+              l && l->getPointerOperand() == p && l->isSimple() && l->getFunction() == &f) {
+            ty = l->getType();
+            cell.loads.push_back(l);
+          } else if (auto *s = dyn_cast<StoreInst>(u);
+                     s && s->getPointerOperand() == p && s->isSimple() && s->getFunction() == &f) {
+            ty = s->getValueOperand()->getType();
+            cell.stores.push_back(s);
+          }
+          if (!ty || !ty->isIntegerTy() || (cell.type && cell.type != ty)) {
+            valid = false;
+            break;
+          }
+          cell.type = ty;
+        }
+      }
+      if (!valid || cell.loads.empty())
+        continue;
+      if (!all_of(seen, [&](Value *p) {
+            return all_of(p->users(), [&](User *u) {
+              auto *c = dyn_cast<CallBase>(u);
+              return !c || !c->getCalledFunction() ||
+                     c->getCalledFunction()->getIntrinsicID() != Intrinsic::lifetime_start ||
+                     all_of(cell.stores, [&](StoreInst *s) { return dt.dominates(c, s); });
+            });
+          }))
+        continue;
+      auto bytes = dl.getTypeStoreSize(cell.type);
+      if (auto *g = dyn_cast<GlobalVariable>(root)) {
+        if (dl.getTypeAllocSize(g->getValueType()) != bytes || !g->hasInitializer() ||
+            g->getInitializer()->getType() != cell.type)
+          continue;
+        cell.mask = possible(g->getInitializer());
+      } else {
+        auto *a = cast<AllocaInst>(root);
+        if (a->getAllocationSize(dl) != std::optional<TypeSize>(bytes) ||
+            !all_of(cell.loads, [&](LoadInst *l) {
+              return any_of(cell.stores, [&](StoreInst *s) { return dt.dominates(s, l); });
+            }))
+          continue;
+      }
+      for (LoadInst *l : cell.loads)
+        loadCell[l] = cells.size();
+      cells.push_back(std::move(cell));
+    }
+  }
 
   static unsigned classify(const ConstantRange &r) {
     if (r.isEmptySet())
@@ -42,10 +189,25 @@ class EntrySigns {
     return isa<Instruction>(v) ? signs.lookup(v) : All;
   }
 
+  unsigned filtered(Value *v, ICmpInst *cmp, bool taken) const {
+    unsigned mask = possible(v);
+    if (!cmp || unaudited.contains(v))
+      return mask;
+    bool swapped = cmp->getOperand(1) == v;
+    if (cmp->getOperand(swapped ? 1 : 0) != v)
+      return mask;
+    auto *c = dyn_cast<ConstantInt>(cmp->getOperand(swapped ? 0 : 1));
+    if (!c)
+      return mask;
+    auto pred = swapped ? cmp->getSwappedPredicate() : cmp->getPredicate();
+    return mask & classify(ConstantRange::makeExactICmpRegion(
+        taken ? pred : CmpInst::getInversePredicate(pred), c->getValue()));
+  }
+
   // A branch testing this very SSA value constrains it on its taken
   // edge and at uses dominated by that edge. The definition dominates
   // the test, so re-executing the definition en route to such a use
-  // would require passing the test again. No facts transfer to a reload.
+  // would require passing the test again. Guard facts alone never transfer to a reload.
   unsigned at(Value *v, BasicBlock *block, BasicBlock *to = nullptr) const {
     unsigned mask = possible(v);
     if (!isa<Instruction, Argument>(v) || unaudited.contains(v))
@@ -54,11 +216,6 @@ class EntrySigns {
       auto *cmp = dyn_cast<ICmpInst>(user);
       if (!cmp)
         continue;
-      bool swapped = cmp->getOperand(1) == v;
-      auto *c = dyn_cast<ConstantInt>(cmp->getOperand(swapped ? 0 : 1));
-      if (!c)
-        continue;
-      auto pred = swapped ? cmp->getSwappedPredicate() : cmp->getPredicate();
       for (User *test : cmp->users()) {
         auto *br = dyn_cast<CondBrInst>(test);
         if (!br || br->getSuccessor(0) == br->getSuccessor(1))
@@ -67,8 +224,7 @@ class EntrySigns {
           auto *dest = br->getSuccessor(edge);
           if ((br->getParent() == block && dest == to) ||
               dt.dominates(BasicBlockEdge(br->getParent(), dest), block))
-            mask &= classify(ConstantRange::makeExactICmpRegion(
-                edge ? CmpInst::getInversePredicate(pred) : pred, c->getValue()));
+            mask &= filtered(v, cmp, edge == 0);
         }
       }
     }
@@ -94,13 +250,22 @@ class EntrySigns {
 
   unsigned transfer(Instruction *inst) const {
     unsigned result = 0;
+    if (auto *load = dyn_cast<LoadInst>(inst)) {
+      auto it = loadCell.find(load);
+      return it == loadCell.end() ? All : cells[it->second].mask;
+    }
     if (auto *phi = dyn_cast<PHINode>(inst)) {
       for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
         result |= at(phi->getIncomingValue(i), phi->getIncomingBlock(i), phi->getParent());
       return result;
     }
-    if (auto *s = dyn_cast<SelectInst>(inst))
-      return possible(s->getTrueValue()) | possible(s->getFalseValue());
+    if (auto *s = dyn_cast<SelectInst>(inst)) {
+      // Each operand is used only under its own condition. As with a
+      // branch, filter only the tested SSA value, never a related reload.
+      auto *cmp = dyn_cast<ICmpInst>(s->getCondition());
+      return filtered(s->getTrueValue(), cmp, true) |
+             filtered(s->getFalseValue(), cmp, false);
+    }
     switch (inst->getOpcode()) {
     case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
       ranges(inst->getOperand(0), [&](const ConstantRange &x) {
@@ -123,9 +288,10 @@ class EntrySigns {
 
 public:
   EntrySigns(DominatorTree &dt, function_ref<bool(Instruction &)> total) : dt(dt) {
+    discover(*dt.getRoot()->getParent(), total);
     // Preserve the guard audit through the full dependency graph, including
-    // phi cycles. A simple load is an opaque SSA root. Its address and the
-    // contents of memory never participate in the proof.
+    // phi cycles. Simple loads remain audited roots; tracked cells additionally
+    // require the whole-object audit above.
     SmallVector<Instruction *> work, invalid;
     for (Instruction &i : instructions(*dt.getRoot()->getParent())) {
       if (!i.getType()->isIntegerTy())
@@ -143,7 +309,24 @@ public:
         if (auto *use = dyn_cast<Instruction>(u); use && use->getType()->isIntegerTy())
           invalid.push_back(use);
     }
-    while (!work.empty()) {
+    // Memory and SSA form one finite monotone system. A changed store value
+    // wakes every read of its cell, including reads preceding it in the CFG.
+    bool changed = true;
+    while (changed || !work.empty()) {
+      changed = false;
+      for (Cell &cell : cells) {
+        unsigned mask = cell.mask;
+        for (StoreInst *s : cell.stores)
+          mask |= unaudited.contains(s->getValueOperand()) ? All :
+                  at(s->getValueOperand(), s->getParent());
+        if (mask != cell.mask) {
+          cell.mask = mask;
+          changed = true;
+          work.append(cell.loads.begin(), cell.loads.end());
+        }
+      }
+      if (work.empty())
+        continue;
       Instruction *i = work.pop_back_val();
       unsigned added = transfer(i) & ~signs.lookup(i);
       if (!added)
@@ -155,7 +338,8 @@ public:
     }
   }
 
-  void constrain(Loop &loop, Transition &tr, encode::Encoder &enc, bool prefix) const {
+  void constrain(Loop &loop, Transition &tr, encode::Encoder &enc,
+                 memory::Memory &mem, bool prefix) const {
     auto &t = enc.terms();
     BasicBlock *header = loop.getHeader();
     auto restrict = [&](unsigned mask, encode::Term x) {
@@ -169,6 +353,20 @@ public:
       if (!(mask & Positive))
         tr.next = t.land(tr.next, t.lnot(t.slt(zero, x)));
     };
+    // The cell invariant holds at a header only after initialization. Locals
+    // allocated or initialized inside the target are not pre-state facts.
+    for (const Cell &cell : cells) {
+      if (auto *a = dyn_cast<AllocaInst>(cell.root))
+        if (!dt.dominates(a, header) ||
+            !any_of(cell.stores, [&](StoreInst *s) { return dt.dominates(s, header); }))
+          continue;
+      auto p = isa<GlobalVariable>(cell.root) ? mem.globalIfAny(cast<GlobalVariable>(cell.root)) :
+                                              enc.bound(cell.root);
+      if (p) {
+        auto state = tr.preMem;
+        restrict(cell.mask, mem.load(state, p, cell.type));
+      }
+    }
     unsigned index = 0;
     for (PHINode &phi : header->phis())
       restrict(possible(&phi), tr.pre[index++]);
@@ -450,7 +648,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (relations.size() != 1)
     return false;
   auto &tr = relations.front();
-  EntrySigns(analysis->dt, total).constrain(target, tr, enc, prefix);
+  EntrySigns(analysis->dt, total).constrain(target, tr, enc, mem, prefix);
   auto &t = enc.terms();
   SmallVector<encode::Term> pre, post;
   auto observe = [&](encode::Term x, encode::Term y) {

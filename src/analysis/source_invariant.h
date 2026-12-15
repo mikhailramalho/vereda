@@ -18,6 +18,7 @@ struct CheckedSourceCongruence {
 };
 std::vector<CheckedSourceCongruence> checkedSourceCongruences(llvm::Module &module);
 
+// Integer predicates and exact pointer sets over named static objects.
 // No expression when debug information cannot name the header state exactly.
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &candidate, llvm::StringRef declarations = {},
