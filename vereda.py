@@ -277,9 +277,36 @@ def loop_invariants(path, source):
             yield origin, loc, value
 
 
+class MacroLoop(ValueError):
+    def __init__(self, offset, function):
+        self.offset, self.function = offset, function
+
+
+def source_tokens(text, start):
+    """C punctuation/literals with physical offsets, after line splicing.
+    Comments and quoted punctuation must not delimit a loop's condition or
+    the semicolon following an AST statement's last token."""
+    logical, positions = bytearray(), []
+    i = start
+    while i < len(text):
+        splice = re.match(rb"\\\r?\n", text[i:i+3])
+        if splice:
+            i += splice.end()
+        else:
+            logical.append(text[i])
+            positions.append(i)
+            i += 1
+    for token in re.finditer(rb'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s]',
+                             logical, re.S):
+        word = token.group()
+        if word.startswith((b"/*", b"//")):
+            continue
+        yield word, positions[token.start()], positions[token.end() - 1] + 1
+
+
 def splice_loop_marker(text, tree, loc, value):
-    """Insert at clang's condition start. The comma needs no closing
-    delimiter, so the condition can end anywhere, including in a macro."""
+    """Use clang's loop ranges to insert a condition or body-entry marker.
+    A comma needs no closing delimiter when the condition ends in a macro."""
     lines = [0] + [m.end() for m in re.finditer(b"\n", text)]
     line, col = loc.get("line"), loc.get("column")
     if type(line) is not int or type(col) is not int or not 1 <= line <= len(lines):
@@ -295,16 +322,53 @@ def splice_loop_marker(text, tree, loc, value):
         if kind == "FunctionDecl":
             function = node.get("name")
         pending.extend((child, function) for child in children)
-        index = {"WhileStmt": 0, "ForStmt": 2}.get(kind)
+        index = {"WhileStmt": 0, "ForStmt": 2, "DoStmt": 0}.get(kind)
         if index is None or index >= len(children) or loc.get("function", function) != function:
             continue
         begin = node["range"]["begin"]
+        begin = begin.get("expansionLoc", begin)
+        if "offset" not in begin or "includedFrom" in begin:
+            continue
         first = children[index].get("range", {}).get("begin", {})
+        expansion = first.get("expansionLoc", first)
+        if "expansionLoc" in node["range"]["begin"] and offset in (
+                begin["offset"], expansion.get("offset")):
+            raise MacroLoop(begin["offset"], function)
+        if kind == "ForStmt" and not first:
+            # A missing condition is true. Find its slot with C tokens,
+            # ignoring semicolons in strings and comments and nested parens.
+            pos = begin["offset"]
+            depth = 0
+            for word, _, stop in source_tokens(text, pos):
+                if word in (b"(", b"{", b"["):
+                    depth += 1
+                elif word in (b")", b"}", b"]"):
+                    depth -= 1
+                elif word == b";" and depth == 1:
+                    if offset == pos:
+                        return text[:stop] + f" __vereda_marker(({value})), 1".encode() + text[stop:]
+                    break
         first = first.get("expansionLoc", first)
         if any("offset" not in p or "includedFrom" in p for p in (begin, first)):
             continue
         start = first["offset"]
         if offset in (begin["offset"], start):
+            if kind == "DoStmt":
+                # A do invariant describes the body entry, before the first
+                # iteration as well as every backedge, not the latch test.
+                body = children[0]
+                if body.get("kind") == "CompoundStmt":
+                    start += first.get("tokLen", 1)
+                    return text[:start] + f" __vereda_marker(({value})); ".encode() + text[start:]
+                end = body["range"]["end"]
+                end = end.get("expansionLoc", end)
+                stop = end["offset"] + end.get("tokLen", 1)
+                for word, _, token_end in source_tokens(text, stop):
+                    if word == b";":
+                        stop = token_end
+                    break
+                return (text[:start] + f"{{ __vereda_marker(({value})); ".encode()
+                        + text[start:stop] + b" }" + text[stop:])
             return text[:start] + f"__vereda_marker(({value})), ".encode() + text[start:]
     raise ValueError("location is not a supported loop or condition")
 
@@ -343,17 +407,89 @@ def check_marker(tree):
             if arg.get("kind") in ("CallExpr", "CompoundAssignOperator", "StmtExpr") or \
                     arg.get("opcode") in ("=", "++", "--"):
                 raise ValueError("side effect or call in expression")
-            if arg.get("opcode") == "/":
-                raise ValueError("potentially undefined division")
+            if arg.get("opcode") in ("/", "%"):
+                raise ValueError("potentially undefined division or remainder")
             args.extend(arg.get("inner", []))
         return
     raise ValueError("missing marker call")
+
+
+def expanded_loop_marker(cmd, text, source, prefix, macro, value, tmp):
+    """Expand the claim at the macro's original preprocessing context, then
+    type-check it at the expanded loop entry. No expanded program is verified."""
+    line = text[:macro.offset].count(b"\n") + 1
+    col = macro.offset - text.rfind(b"\n", 0, macro.offset)
+    number = 0
+    while True:
+        begin = f"__vereda_claim_begin_{number}".encode()
+        end = f"__vereda_claim_end_{number}".encode()
+        if all(name not in text and name not in value.encode() for name in (begin, end)):
+            break
+        number += 1
+    restore = f'\n# {line} {json.dumps(source)}\n'.encode() + b" " * (col - 1)
+    raw = os.path.join(tmp, "expand-marker.c")
+    expanded = os.path.join(tmp, "expanded-marker.i")
+    with open(raw, "wb") as stream:
+        stream.write(b"#undef " + begin + b"\n#undef " + end + b"\n" + prefix
+                     + text[:macro.offset] + begin + b"(" + value.encode() + b")" + end
+                     + restore + text[macro.offset:])
+    preprocess = [arg for arg in cmd if arg not in ("-c", "-emit-llvm")]
+    if subprocess.run(preprocess + ["-E", raw, "-o", expanded], check=False).returncode:
+        raise ValueError("clang rejected the macro expansion")
+    with open(expanded, "rb") as stream:
+        output = stream.read()
+    starts = list(re.finditer(rb"\b" + begin + rb"\b", output))
+    ends = list(re.finditer(rb"\b" + end + rb"\b", output))
+    if len(starts) != 1 or len(ends) != 1 or starts[0].end() >= ends[0].start():
+        raise ValueError("ambiguous expanded claim boundaries")
+    expression = output[starts[0].end():ends[0].start()].decode()
+    output = output[:starts[0].start()] + output[ends[0].end():]
+    with open(expanded, "wb") as stream:
+        stream.write(output)
+    tree = clang_tree(cmd, expanded)
+
+    # Linemarkers recover physical spans belonging to the macro's source line.
+    # Expansion can place other statements before the keyword on that line.
+    spans, file, logical, offset = [], None, 1, 0
+    for physical in output.splitlines(keepends=True):
+        marker = re.match(rb'^\s*#\s*(\d+)\s+("(?:\\.|[^"\\])*")', physical)
+        if marker:
+            logical = int(marker[1])
+            file = json.loads(marker[2])
+        else:
+            if file and os.path.basename(file) == os.path.basename(source) and logical == line:
+                spans.append((offset, offset + len(physical)))
+            logical += 1
+        offset += len(physical)
+    matches, pending = [], [(tree, None)]
+    while pending:
+        node, function = pending.pop()
+        if node.get("kind") == "FunctionDecl":
+            function = node.get("name")
+        pending.extend((child, function) for child in node.get("inner", []))
+        at = node.get("range", {}).get("begin", {}).get("offset", -1)
+        if (node.get("kind") in ("WhileStmt", "ForStmt", "DoStmt") and
+                function == macro.function and any(a <= at < b for a, b in spans)):
+            matches.append(at)
+    if len(matches) != 1:
+        raise ValueError("ambiguous expanded loop location")
+    at = matches[0]
+    physical_line = output[:at].count(b"\n") + 1
+    physical_col = at - output.rfind(b"\n", 0, at)
+    marked = splice_loop_marker(output, tree, dict(line=physical_line, column=physical_col,
+                                function=macro.function), expression)
+    # The original loop's debug start is the macro invocation, even when its
+    # expansion emits a declaration or an enclosing statement before the loop.
+    return marked[:at] + restore + marked[at:]
 
 
 def compile_markers(args, flags, source, tmp, run):
     # Compile independently so a malformed or target-specific claim cannot
     # suppress its siblings. Only the unmodified module is ever verified.
     compiled, mapping = physical_lines(source, tmp)
+    # Sanitizers belong to the verified program. A candidate is a pure,
+    # separately checked expression, not an instrumented execution path.
+    flags = [f for f in flags if not f.startswith(("-fsanitize", "-fno-sanitize"))]
     cmd = clang_command(args, flags, mapping)
     with open(compiled, "rb") as f:
         text = f.read()
@@ -364,9 +500,14 @@ def compile_markers(args, flags, source, tmp, run):
     prefix = f'extern void __vereda_marker(_Bool);\n# 1 {json.dumps(source)}\n'.encode()
     for i, (origin, loc, value) in enumerate(loop_invariants(args.invariant_witness, source)):
         try:
-            marked = splice_loop_marker(text, tree, loc, value)
+            try:
+                marked = prefix + splice_loop_marker(text, tree, loc, value)
+                copy = os.path.join(tmp, "marked" + os.path.splitext(source)[1])
+            except MacroLoop as macro:
+                marked = expanded_loop_marker(cmd, text, source, prefix, macro, value, tmp)
+                copy = os.path.join(tmp, "marked.i")
             with open(copy, "wb") as f:
-                f.write(prefix + marked)
+                f.write(marked)
             check_marker(clang_tree(cmd, copy))
             ir = os.path.join(tmp, f"marker-{i}.bc")
             if run(cmd + [copy, "-o", ir]):

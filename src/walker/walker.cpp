@@ -2568,15 +2568,22 @@ private:
     if (c.witness) {
       // Read original operands before binding the private expression. Its
       // temporaries must never become independent scalar transition inputs.
-      SmallVector<Term, 4> values;
-      for (auto [copy, original] : c.witness->inputs)
-        values.push_back(input(original));
+      SmallVector<Term, 4> headerValues;
+      for (const Value *v : c.witness->headerInputs)
+        headerValues.push_back(input(v));
       auto mark = enc.markBindings();
       auto *outside = std::exchange(enc.outsideInputs, nullptr);
       auto undo = make_scope_exit([&] {
         enc.restoreBindings(mark);
         enc.outsideInputs = outside;
       });
+      for (auto [v, value] : zip(c.witness->headerInputs, headerValues))
+        enc.bind(v, value);
+      for (Instruction *i : c.witness->headerInstructions)
+        enc.encode(*i);
+      SmallVector<Term, 4> values;
+      for (auto [copy, original] : c.witness->inputs)
+        values.push_back(input(original));
       for (auto [binding, value] : zip(c.witness->inputs, values))
         enc.bind(binding.first, value);
       for (Instruction *i : c.witness->instructions)

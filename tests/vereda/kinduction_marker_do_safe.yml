@@ -1,0 +1,10 @@
+- entry_type: invariant_set
+  content:
+  - invariant:
+      type: loop_invariant
+      format: c_expression
+      value: x == (w & 255u)
+      location:
+        file_name: kinduction_marker_do_safe.c
+        line: 11
+        column: 3
