@@ -5,11 +5,16 @@
 ; EXPECT-NOT: ^FALSE_TERMINATION$
 ; The second header differs only in this flag. The next call exits.
 ; A gate of one would permit an unreachable cycle, so a ranking
-; proof over an arbitrary header cannot discharge this control.
+; proof over an arbitrary header cannot discharge this control. Keep the
+; gate written in the callee too, so a memory invariant in main cannot
+; bypass the repeated-state query this regression exercises.
 @gate = global i32 0, align 4
 @slot = global ptr @gate, align 8
 @flag = global i1 true, align 1
 define i1 @flip() {
+  %g = load i32, ptr @gate, align 4
+  %g2 = mul i32 %g, %g
+  store i32 %g2, ptr @gate, align 4
   %old = load i1, ptr @flag, align 1
   %next = xor i1 %old, true
   store i1 %next, ptr @flag, align 1
