@@ -3,10 +3,21 @@
 #include "analysis/candidates.h"
 #include "ir/debug.h"
 #include <optional>
+#include <llvm/IR/ValueHandle.h>
 
 namespace llvm { class Loop; class DominatorTree; }
 
 namespace vereda::analysis {
+// Independent modular proofs made before optimisation. WeakVH retains only
+// block identity, becomes null on deletion, and never follows replacement.
+// No erased scalar Value is retained or supplied to the inductive step.
+struct CheckedSourceCongruence {
+  llvm::WeakVH header;
+  ir::SourceLoc location;
+  std::string expression;
+};
+std::vector<CheckedSourceCongruence> checkedSourceCongruences(llvm::Module &module);
+
 // No expression when debug information cannot name the header state exactly.
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &candidate, llvm::StringRef declarations = {},

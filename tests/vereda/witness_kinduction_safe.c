@@ -1,12 +1,13 @@
 // A k-induction proof under unreach-call writes a correctness witness: an
-// invariant_set with no invariants, in the data model of the run.
+// invariant_set with a separately checked parity invariant.
 // RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --witness -
 // RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --witness -
 // EXPECT: Proved by k-induction
 // EXPECT: entry_type: "invariant_set"
 // EXPECT: specification: "CHECK\( init\(main\(\)\), LTL\(G ! call\(reach_error\(\)\)\) \)"
 // EXPECT: data_model: "(ILP32|LP64)"
-// EXPECT: ^  content: \[\]$
+// EXPECT: loop_invariant
+// EXPECT: % 2ULL
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: violation_sequence
 // EXPECT-NOT: no witness

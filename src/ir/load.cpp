@@ -5884,7 +5884,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        const std::set<std::string> &uncheckedSanitizers,
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
-                                       WitnessBits *bits) {
+                                       WitnessBits *bits,
+                                       std::function<void(Module &)> beforeCombine) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
@@ -5991,6 +5992,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
+  if (beforeCombine)
+    beforeCombine(*module);
   if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)"))
     return std::move(e);
   restoreMissingArguments(missingArguments);
