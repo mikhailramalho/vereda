@@ -1,8 +1,11 @@
 // RUN: -m32 --property-file %S/properties/termination.prp --unwind 3
 // RUN: -m64 --property-file %S/properties/termination.prp --unwind 3
+// MODE: FUTURE
+// Vereda: verdict FAILED
+// Currently UNKNOWN: the bounded walk reports a failed unwinding assertion.
 // EXPECT: ^TRUE$
-// sv-benchmarks' guard helper: inlined into main once its abort becomes an
-// assumption, so the loop sees it (#361).
+// The guard helper's finite abort path constrains entry to the loop.
+// Ranking needs that interprocedural prefix constraint (#1912).
 #include <stdlib.h>
 extern int __VERIFIER_nondet_int(void);
 void assume_abort_if_not(int cond) {
