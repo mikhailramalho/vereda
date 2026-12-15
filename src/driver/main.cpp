@@ -1353,7 +1353,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (kInduction && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
-    if (retained && walkOpts.reachedHeaders && candidates && candidates->list.empty())
+    if (retained && walkOpts.reachedHeaders)
       walkOpts.witnessRanges = &state->witnessRanges;
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
@@ -2532,47 +2532,47 @@ static int run(int argc, char **argv) {
       // Without a retained base walk (as with --k-step above 1) there is no
       // reachability evidence, and the witness stays empty.
       if (witnessInfo && property == Property::UnreachCall && retained) {
-        // With no original proposals, check the observed ranges and source
-        // predicates in a fresh step. Supply only this header's hypotheses:
+        std::vector<vereda::walker::Candidates> witnessReplays;
+        // Check observed ranges and source predicates even when the ordinary
+        // proof had candidates: full-width ranges can omit a useful residue.
+        // Supply only this header's hypotheses in a fresh step:
         // no replay can rely on an unchecked claim at a preceding loop.
-        if (candidates.list.empty()) {
-          for (size_t j = 0; j < stepHeaders.size(); ++j) {
-            if (retired[j] || !stepCandidates[j].list.empty())
+        for (size_t j = 0; j < stepHeaders.size(); ++j) {
+          if (retired[j])
+            continue;
+          vereda::walker::Candidates replay;
+          for (const auto &[header, ranges] : retained->witnessRanges) {
+            if (stepHeaders[j] && header != stepHeaders[j])
               continue;
-            vereda::walker::Candidates replay;
-            for (const auto &[header, ranges] : retained->witnessRanges) {
-              if (stepHeaders[j] && header != stepHeaders[j])
-                continue;
-              auto proposals = vereda::analysis::witnessCandidates(*header, ranges);
-              for (auto &c : proposals) {
-                info() << "Witness candidate " << c.describe(candidateSlots) << "\n";
-                replay.list.push_back(std::move(c));
-              }
+            auto proposals = vereda::analysis::witnessCandidates(*header, ranges);
+            for (auto &c : proposals) {
+              info() << "Witness candidate " << c.describe(candidateSlots) << "\n";
+              replay.list.push_back(std::move(c));
             }
-            if (replay.list.empty())
-              continue;
-            // As the step above, the claims must hold on every call path
-            // under the same hypotheses; one dropped on a later path voids
-            // the earlier paths, so walk them all again without it.
-            std::unique_ptr<BMCState> fresh;
-            bool unavailable = false, holds = false;
-            for (auto before = replay.list;; before = replay.list) {
-              auto path = firstPaths[j];
-              size_t invocation = 0;
-              do {
-                fresh.reset();
-                auto result = inductiveStep(*fn, depth, fresh, unavailable, replay, path,
-                                            stepHeaders[j], j, ++invocation);
-                holds = result && *result;
-                if (!result)
-                  consumeError(result.takeError());
-              } while (holds && !path.empty() && calls.next(path));
-              if (!holds || replay.list == before)
-                break;
-            }
-            if (holds)
-              stepCandidates[j] = std::move(replay);
           }
+          if (replay.list.empty())
+            continue;
+          // As the step above, the claims must hold on every call path
+          // under the same hypotheses; one dropped on a later path voids
+          // the earlier paths, so walk them all again without it.
+          std::unique_ptr<BMCState> fresh;
+          bool unavailable = false, holds = false;
+          for (auto before = replay.list;; before = replay.list) {
+            auto path = firstPaths[j];
+            size_t invocation = 0;
+            do {
+              fresh.reset();
+              auto result = inductiveStep(*fn, depth, fresh, unavailable, replay, path,
+                                          stepHeaders[j], j, ++invocation);
+              holds = result && *result;
+              if (!result)
+                consumeError(result.takeError());
+            } while (holds && !path.empty() && calls.next(path));
+            if (!holds || replay.list == before)
+              break;
+          }
+          if (holds)
+            witnessReplays.push_back(std::move(replay));
         }
         std::unique_ptr<MemoryBuffer> declarations;
         if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
@@ -2600,13 +2600,18 @@ static int run(int argc, char **argv) {
               reached(candidates.list[n].header))
             emit(candidates.list[n]);
         // Each step-proved candidate needs both discharged step obligations.
-        for (const auto &cs : stepCandidates)
+        auto collect = [&](const auto &cs) {
           for (size_t n = 0; n < cs.list.size() && n < cs.evidence.size(); ++n)
             if (cs.evidence[n].entryChecked && cs.evidence[n].stepChecked &&
                 reached(cs.list[n].header)) {
               checked.push_back(&cs.list[n]);
               emit(cs.list[n]);
             }
+        };
+        for (const auto &cs : stepCandidates)
+          collect(cs);
+        for (const auto &cs : witnessReplays)
+          collect(cs);
         for (const auto &derived : vereda::analysis::carriedInvariants(checked))
           emit(derived);
       }
