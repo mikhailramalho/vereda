@@ -7,6 +7,7 @@
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -20,6 +21,7 @@
 #include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/MathExtras.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/Cloning.h>
@@ -348,12 +350,17 @@ static void shareHelperExpressions(Function &f) {
   }
 }
 
-// A private array can hold both the counter and its limit. Partition its
-// accesses by byte offset only when every use is accounted for. Equal-width
-// whole integers on a common grid are either identical cells or disjoint.
-// This needs neither LLVM alias assumptions nor UB-based dead code removal.
+// A private array can hold both the counter and its limit. Account for every
+// use, including variable GEPs. A variable address is a constant plus multiples
+// of 2^k, modulo the pointer index width. Equal-width aligned integer accesses
+// with different residues cannot overlap, even when an index wraps or is out
+// of bounds. This uses neither LLVM alias promises nor UB-based elimination.
 static bool promoteFixedCells(Function &f) {
   const DataLayout &dl = f.getDataLayout();
+  // The walker advances offsets at pointer width. Do not mix that arithmetic
+  // with a different GEP index width in this proof.
+  if (dl.getIndexSizeInBits(0) != dl.getPointerSizeInBits(0))
+    return false;
   DominatorTree dt(f);
   SmallVector<AllocaInst *, 8> slots;
   SmallVector<AllocaInst *, 8> objects;
@@ -370,18 +377,35 @@ static bool promoteFixedCells(Function &f) {
       SmallVector<StoreInst *, 4> stores;
     };
     SmallDenseMap<uint64_t, Cell, 4> cells;
+    unsigned bits = dl.getIndexSizeInBits(0);
+    struct Address {
+      Value *ptr;
+      APInt offset;
+      // bits means a constant address; otherwise the variable part is a
+      // multiple of 2^variableBits. Losing correlations only rejects proofs.
+      unsigned variableBits;
+    };
+    SmallVector<Address, 8> variableAccesses;
     SmallVector<Instruction *, 2> starts, ends;
     Type *type = nullptr;
-    SmallVector<std::pair<Value *, uint64_t>, 8> addresses{{a, 0}};
-    auto collect = [&](Value *ptr, uint64_t offset) {
+    SmallVector<Address, 8> addresses{{a, APInt(bits, 0), bits}};
+    auto collect = [&](const Address &address) {
+      auto [ptr, offset, variableBits] = address;
       for (User *user : ptr->users()) {
         if (auto *gep = dyn_cast<GetElementPtrInst>(user)) {
-          APInt delta(dl.getIndexSizeInBits(0), 0);
-          if (gep->getPointerOperand() != ptr || !gep->hasAllConstantIndices() ||
-              !gep->accumulateConstantOffset(dl, delta) || delta.isNegative() ||
-              delta.getLimitedValue() > size->getFixedValue() - offset)
+          APInt delta(bits, 0);
+          SmallMapVector<Value *, APInt, 4> variables;
+          if (gep->getPointerOperand() != ptr ||
+              !gep->collectOffset(dl, bits, variables, delta))
             return false;
-          addresses.emplace_back(gep, offset + delta.getZExtValue());
+          unsigned nextBits = variableBits;
+          for (const auto &[index, stride] : variables)
+            nextBits = std::min(nextBits, stride.countr_zero());
+          APInt nextOffset = offset + delta;
+          if (nextBits == bits &&
+              (nextOffset.isNegative() || nextOffset.getLimitedValue() > size->getFixedValue()))
+            return false;
+          addresses.push_back({gep, nextOffset, nextBits});
           continue;
         }
         if (auto *call = dyn_cast<CallInst>(user); call && ptr == a &&
@@ -399,11 +423,17 @@ static bool promoteFixedCells(Function &f) {
         Type *access;
         if (auto *load = dyn_cast<LoadInst>(user); load && load->isSimple()) {
           access = load->getType();
-          cells[offset].loads.push_back(load);
+          if (variableBits == bits)
+            cells[offset.getZExtValue()].loads.push_back(load);
+          else
+            variableAccesses.push_back(address);
         } else if (auto *store = dyn_cast<StoreInst>(user);
                    store && store->getPointerOperand() == ptr && store->isSimple()) {
           access = store->getValueOperand()->getType();
-          cells[offset].stores.push_back(store);
+          if (variableBits == bits)
+            cells[offset.getZExtValue()].stores.push_back(store);
+          else
+            variableAccesses.push_back(address);
         } else {
           return false;
         }
@@ -412,19 +442,30 @@ static bool promoteFixedCells(Function &f) {
           return false;
         type = access;
         uint64_t bytes = type->getIntegerBitWidth() / 8;
-        if (offset % bytes || bytes > size->getFixedValue() - offset)
+        if (offset.urem(bytes))
+          return false;
+        if (variableBits == bits ? bytes > size->getFixedValue() - offset.getZExtValue()
+                                 : !isPowerOf2_64(bytes) || Log2_64(bytes) > variableBits)
           return false;
       }
       return true;
     };
     bool valid = true;
     while (valid && !addresses.empty()) {
-      auto [ptr, offset] = addresses.pop_back_val();
-      valid = collect(ptr, offset);
+      Address address = addresses.pop_back_val();
+      valid = collect(address);
     }
     if (!valid)
       continue;
     for (auto &[offset, cell] : cells) {
+      // All accesses have the same width and alignment. A matching residue
+      // may alias: retain that cell in memory. Include reads, since they must
+      // still observe writes to the cell. A different residue proves
+      // disjointness for every value of every variable index.
+      if (any_of(variableAccesses, [&](const Address &access) {
+            return (access.offset - APInt(bits, offset)).countr_zero() >= access.variableBits;
+          }))
+        continue;
       // Every read must follow a write in the same lifetime. Reject a
       // possible path from an end to a read, even across a loop backedge.
       if (cell.loads.empty() || !any_of(cell.stores, [&](StoreInst *store) {
@@ -871,7 +912,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
     });
   };
   if (all_of(reached, definedOperands)) {
-    // Promote fixed stack cells on an independent copy.
+    // Promote disjoint fixed stack cells on an independent copy.
     ValueToValueMapTy map;
     auto loopCopy = CloneModule(*copy, map);
     MDNode *loopOrigin = MDNode::getDistinct(copy->getContext(), {});

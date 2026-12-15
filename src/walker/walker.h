@@ -161,7 +161,7 @@ struct Options {
   bool simplePath = false;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
-  // For a repeated header, select one invocation by its calls, innermost first.
+  // Select a sequential invocation by its calls, innermost first.
   std::vector<const llvm::CallBase *> inductionPath;
   // Inner loops whose reachable checked cut requested a transition instead.
   std::vector<const llvm::BasicBlock *> abstractInner;
@@ -201,8 +201,9 @@ struct Options {
 struct InductionCalls {
   using Path = std::vector<const llvm::CallBase *>;
   std::map<const llvm::Function *, Path> incoming;
-  // Empty for a unique invocation.
-  Path firstRepeated(const llvm::BasicBlock &header) const;
+  // Empty when every function on the path has just one direct use. Count
+  // loop-body and non-call uses too before treating an invocation as unique.
+  Path firstPath(const llvm::BasicBlock &header) const;
   bool next(Path &path) const;
 };
 
@@ -222,9 +223,8 @@ llvm::Error walk(llvm::Function &entry, const Options &opts, encode::Encoder &en
 // built from the pre-state's symbols, so next with post = f(pre) is the
 // relation.
 struct Transition {
-  // Header phis in order, with affine recurrences sharing an iteration
-  // number where a finite SCEV bound is evaluable. Written memory is nondet,
-  // except for bytes proved unreached at that iteration (analysis/writes.h).
+  // Header phis in order. Memory outside the complete header may-write
+  // set keeps its entry value; written bytes retain arbitrary provenance.
   std::vector<encode::Term> pre;
   memory::State preMem;
   // Where the iteration takes a back edge, and the phis and memory there.
@@ -245,9 +245,8 @@ std::shared_ptr<TransitionAnalysis> transitionAnalysis(
 // Walks entry as walk() does, but each time the walk reaches the loop headed
 // by header, walks one iteration of it as a Transition instead of unrolling
 // it, appends that to out, and goes on after the loop from the iteration's
-// exits, which over-approximate every way out of the loop. A pointer phi
-// without fixed object terms (possibly null or invalid), or a write the
-// pre-state cannot havoc, is unsupported.
+// exits, which over-approximate every way out of the loop. The safety step
+// supplies the same header write set, provenance havoc and pointer choices.
 llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         const Options &opts, encode::Encoder &enc, memory::Memory &mem,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out,
