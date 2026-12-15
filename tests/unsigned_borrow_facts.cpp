@@ -48,6 +48,13 @@ int main() {
     enc.facts = parent;
     assert(enc.assuming(borrow) == borrow);
     assert(t.decide(borrow, {}) == -1);
+    enc.facts = {};
+    enc.learn(t.ule(v, other), enc.facts);
+    enc.learn(t.ule(other, u), enc.facts);
+    assert(t.isFalse(enc.assuming(borrow)));
+    enc.facts = parent;
+    assert(enc.assuming(borrow) == borrow);
+
   }
   // Exhaust every pair of order facts, including repetitions (a single
   // fact), in both polarities. Use concrete arithmetic as the oracle.
@@ -95,6 +102,75 @@ int main() {
   assert(t.isFalse(enc.assuming(t.usubo(b, a))));
   enc.facts = {};
   assert(enc.assuming(t.ule(a, b)) == t.ule(a, b));
+  // Three-leaf oracle: all 64 valuations of two-bit leaves and every pair
+  // of order facts in both polarities. Every graph answer must be entailed.
+  auto tiny = (*solver)->mkBVSort(2);
+  Term leaves[] = {t.symbol("triple_a", tiny), t.symbol("triple_b", tiny),
+                   t.symbol("triple_c", tiny)};
+  std::vector<Term> triple;
+  std::vector<uint64_t> tripleModels;
+  for (unsigned i = 0; i < 3; ++i)
+    for (unsigned j = 0; j < 3; ++j) {
+      if (i == j) continue;
+      Term x = leaves[i], y = leaves[j];
+      for (unsigned op = 0; op < 6; ++op) {
+        Term q[] = {t.ult(x, y), t.ule(x, y), t.slt(x, y), t.sle(x, y),
+                    t.eq(x, y), t.usubo(x, y)};
+        triple.push_back(q[op]);
+        uint64_t model = 0;
+        for (unsigned assignment = 0; assignment < 64; ++assignment) {
+          int u = (assignment >> (2 * i)) & 3;
+          int v = (assignment >> (2 * j)) & 3;
+          int su = u < 2 ? u : u - 4, sv = v < 2 ? v : v - 4;
+          bool value[] = {u < v, u <= v, su < sv, su <= sv, u == v, u < v};
+          if (value[op]) model |= uint64_t{1} << assignment;
+        }
+        tripleModels.push_back(model);
+      }
+    }
+  for (unsigned f = 0; f < triple.size(); ++f)
+    for (unsigned g = f; g < triple.size(); ++g)
+      for (bool first : {false, true})
+        for (bool second : {false, true}) {
+          if (triple[f] == triple[g] && first != second) continue;
+          uint64_t path = (first ? tripleModels[f] : ~tripleModels[f]) &
+                          (second ? tripleModels[g] : ~tripleModels[g]);
+          if (!path) continue;
+          Terms::OrderRelations relations;
+          t.addOrderFact(relations, triple[f].id(), first);
+          t.addOrderFact(relations, triple[g].id(), second);
+          for (unsigned q = 0; q < triple.size(); ++q) {
+            int answer = t.orderTruth(relations, triple[q]);
+            if (answer >= 0)
+              assert((path & tripleModels[q]) == (answer ? path : 0));
+          }
+        }
+  Terms::OrderRelations relations;
+  Term x = leaves[0], y = leaves[1], z = leaves[2];
+  t.addOrderFact(relations, t.ule(x, y).id(), true);
+  t.addOrderFact(relations, t.ule(y, z).id(), true);
+  assert(t.orderTruth(relations, t.usubo(z, x)) == 0);
+  assert(t.orderTruth(relations, t.ult(x, z)) == -1);
+  t.addOrderFact(relations, t.ult(x, y).id(), true);
+  assert(t.orderTruth(relations, t.ult(x, z)) == 1);
+  relations = Terms::OrderRelations();
+  t.addOrderFact(relations, t.ule(x, y).id(), true);
+  t.addOrderFact(relations, t.sle(y, z).id(), true);
+  assert(t.orderTruth(relations, t.ule(x, z)) == -1);
+  relations = Terms::OrderRelations();
+  t.addOrderFact(relations, t.ule(x, y).id(), true);
+  t.addOrderFact(relations, t.ule(y, z).id(), true);
+  t.addOrderFact(relations, t.ule(z, x).id(), true);
+  assert(t.orderTruth(relations, t.eq(x, z)) == 1);
+  assert(t.orderTruth(relations, t.ult(x, z)) == 0);
+  // Restoring a snapshot must discard transitive answers from its child.
+  enc.facts = {};
+  enc.learn(t.ule(x, y), enc.facts);
+  auto oneLink = enc.facts;
+  enc.learn(t.ule(y, z), enc.facts);
+  assert(t.isFalse(enc.assuming(t.usubo(z, x))));
+  enc.facts = oneLink;
+  assert(enc.assuming(t.usubo(z, x)) == t.usubo(z, x));
   // Recursive decisions share one work budget, including the borrow bridge.
   auto sort = (*solver)->mkBVSort(32);
   Term chain = t.boolean(true);

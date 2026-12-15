@@ -11,6 +11,7 @@
 #include <cassert>
 #include <string>
 #include <iostream>
+#include <utility>
 #include <vector>
 
 using namespace vereda;
@@ -167,8 +168,88 @@ static void arbitraryReset() {
   assert(ranked && proofs == 3);
 }
 
+// The enclosing loop supplies a new step on every entry. The select's
+// false operand is the tested value; the zero-reset twin permits stutter.
+static bool selectEntry(unsigned width, bool reset, bool reverse) {
+  LLVMContext context;
+  std::string text = R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+target triple = "x86_64-unknown-linux-gnu"
+declare i8 @__VERIFIER_nondet_uchar()
+define void @f() {
+entry:
+  br label %outer
+outer:
+  %step = phi iWIDTH [1, %entry], [%selected, %latch]
+  %i = phi i32 [0, %entry], [%ni, %latch]
+  br label %inner
+inner:
+  %x = phi iWIDTH [100, %outer], [%nx, %body]
+  %more = icmp sgt iWIDTH %x, 0
+  br i1 %more, label %body, label %latch
+body:
+  %nx = sub iWIDTH %x, %step
+  br label %inner
+latch:
+  %fresh = call i8 @__VERIFIER_nondet_uchar()
+  %wide = zext i8 %fresh to iWIDTH
+  %zero = icmp eq iWIDTH %wide, 0
+  %selected = select i1 %zero, iWIDTH RESET, iWIDTH %wide
+  %ni = add i32 %i, 1
+  %again = icmp ult i32 %ni, 6
+  br i1 %again, label %outer, label %exit
+exit:
+  ret void
+})";
+  if (reverse) {
+    auto pos = text.find("%zero = icmp eq iWIDTH %wide, 0");
+    text.replace(pos, std::string("%zero = icmp eq iWIDTH %wide, 0").size(),
+                 "%zero = icmp ne iWIDTH 0, %wide");
+    pos = text.find("select i1 %zero, iWIDTH RESET, iWIDTH %wide");
+    text.replace(pos, std::string("select i1 %zero, iWIDTH RESET, iWIDTH %wide").size(),
+                 "select i1 %zero, iWIDTH %wide, iWIDTH RESET");
+  }
+  for (auto [from, to] : {std::pair{"WIDTH", std::to_string(width)},
+                          std::pair{"RESET", std::string(reset ? "1" : "0")}}) {
+    size_t pos;
+    while ((pos = text.find(from)) != std::string::npos)
+      text.replace(pos, std::string(from).size(), to);
+  }
+  SMDiagnostic diagnostic;
+  auto module = parseAssemblyString(text, diagnostic, context);
+  assert(module);
+  auto created = solver::create(camada::SolverKind::Bitwuzla);
+  assert(created);
+  auto &solver = **created;
+  encode::Terms terms(solver);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  Function &function = *module->getFunction("f");
+  DominatorTree dt(function);
+  LoopInfo loops(dt);
+  auto *inner = loops.getTopLevelLoops().front()->getSubLoops().front();
+  return walker::ranking(*inner, {}, encoder, memory,
+      [&](encode::Term query, ArrayRef<encode::Term> watch, std::vector<APInt> &values) {
+        auto answer = solver.checkSatAssuming({terms.solverTerm(query)});
+        if (answer == camada::CheckResult::SAT) {
+          vereda::solver::Model model(solver, terms);
+          for (auto term : watch) {
+            auto *v = model.value(term);
+            assert(v);
+            values.push_back(*v);
+          }
+        }
+        return answer == camada::CheckResult::UNSAT;
+      });
+}
+
 int main() {
   arbitraryReset();
+  for (unsigned width : {32u, 64u})
+    for (bool reverse : {false, true}) {
+      assert(selectEntry(width, true, reverse));
+      assert(!selectEntry(width, false, reverse));
+    }
   struct Case {
     unsigned width, coefficient;
     bool unchanged, bounds, expected;
