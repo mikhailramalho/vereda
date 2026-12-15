@@ -30,6 +30,45 @@ static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
 }
 
 int main() {
+  // Disjointness must hold for every index, including pointer-index wrap.
+  // Stride 12 with residue 4 can wrap to zero; stride 16 with residue 8
+  // cannot. Reads need the same audit as writes: an unpromoted read must
+  // continue to observe every store to a promoted cell.
+  for (unsigned bits : {32u, 64u}) {
+    for (unsigned stride : {3u, 4u}) {
+      for (unsigned column : {0u, 2u}) {
+        for (bool read : {false, true}) {
+          std::string index = "i" + std::to_string(bits);
+          std::string row = "[" + std::to_string(stride) + " x i32]";
+          std::string ir = "target datalayout = \"e-p:" + std::to_string(bits) +
+                           ":" + std::to_string(bits) + "\"\n";
+          ir += "define void @main(" + index + " %index) {\n";
+          ir += R"(
+          entry:
+            %a = alloca [32 x i32]
+            %limit = getelementptr i32, ptr %a, i32 1
+            store i32 0, ptr %a
+            store i32 100, ptr %limit
+            br label %loop
+          loop:
+            %counter = load i32, ptr %a
+            %n = load i32, ptr %limit
+            %more = icmp ne i32 %counter, %n
+            br i1 %more, label %body, label %exit
+          body:
+            %next = add i32 %counter, 2
+            store i32 %next, ptr %a
+          )";
+          ir += "%variable = getelementptr " + row + ", ptr %a, " + index +
+                " %index, i32 " + std::to_string(column) + "\n";
+          ir += read ? "%read = load i32, ptr %variable\n"
+                     : "store i32 0, ptr %variable\n";
+          ir += "br label %loop\nexit:\nret void\n}";
+          check(ir, stride == 4 && column == 2);
+        }
+      }
+    }
+  }
   // No assume is needed to use a helper result. Two uses of the same
   // choice cancel, but two calls can differ by one and cancel the descent.
   // Neither proof attempt may change the module the walker sees.
