@@ -1,0 +1,10 @@
+- entry_type: invariant_set
+  content:
+    - invariant:
+        type: loop_invariant
+        location:
+          file_name: kind_witness_indirect_false.c
+          line: 12
+          column: 3
+        value: '(*p & 7u) == 0'
+        format: c_expression

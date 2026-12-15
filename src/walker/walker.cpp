@@ -2564,7 +2564,9 @@ private:
       // temporaries must never become independent scalar transition inputs.
       SmallVector<Term, 4> values;
       for (auto [copy, original] : c.witness->inputs)
-        values.push_back(input(original));
+        // A debug binding to an alloca is the source pointer's address.
+        // Scalar candidates use an alloca to mean its contents instead.
+        values.push_back(isa<AllocaInst>(original) ? enc.value(original) : input(original));
       auto mark = enc.markBindings();
       auto *outside = std::exchange(enc.outsideInputs, nullptr);
       auto undo = make_scope_exit([&] {
@@ -2573,9 +2575,33 @@ private:
       });
       for (auto [binding, value] : zip(c.witness->inputs, values))
         enc.bind(binding.first, value);
-      for (Instruction *i : c.witness->instructions)
-        enc.encode(*i);
-      return enc.value(c.witness->result);
+      for (auto [binding, global] : c.witness->addresses)
+        enc.bind(binding, mem.global(global));
+      memory::State snapshot = a.mem;
+      Term valid = t.boolean(true);
+      for (Instruction *i : c.witness->instructions) {
+        if (auto *load = dyn_cast<LoadInst>(i)) {
+          Term p = enc.value(load->getPointerOperand());
+          uint64_t n = mem.layout().getTypeStoreSize(load->getType()).getFixedValue();
+          // Invalid witness reads refute the candidate, independently of
+          // the property. They never prune a program path or add a program
+          // violation. Require positive evidence of tracked, live storage.
+          valid = t.land(valid, mem.readable(snapshot, p, n));
+          valid = t.land(valid, mem.aligned(p, load->getAlign().value()));
+          valid = t.land(valid, mem.isInitialised(snapshot, p, n));
+          if (t.isFalse(valid))
+            return valid;
+          try {
+            enc.bind(load, mem.load(snapshot, p, load->getType()));
+          } catch (const Unsupported &) {
+            // A detached expression that the memory representation cannot
+            // evaluate is unusable evidence, not a limitation of the program.
+            return t.boolean(false);
+          }
+        } else
+          enc.encode(*i);
+      }
+      return t.land(valid, enc.value(c.witness->result));
     }
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;
@@ -2985,7 +3011,7 @@ private:
       memory::State st = merged(arrivals, guard);
       mem.setContext(guard);
       auto snapshot = st;
-      auto pre = anyIteration(frame, fi, l, st, guard, common(arrivals));
+      auto pre = headerState(fi, l, st);
       // The arbitrary header assumes every active candidate below. For a
       // pointer-set hypothesis, enumerate its values with fresh choices
       // instead of selecting arbitrary bytes at a symbolic pointer and
@@ -3300,6 +3326,12 @@ private:
       if (!pragma && getBooleanLoopAttribute(l, "llvm.loop.unroll.enable"))
         pragma = 0;
     }
+    uint64_t maxBackedges = 0;
+    bool inner = opts.induction && innerInvocation(l);
+    if (opts.maxBoundedUnroll && !start && (!opts.induction || inner)) {
+      uint64_t work = 0;
+      maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
+    }
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
@@ -3345,12 +3377,6 @@ private:
               loopsFor(fi, *header->getParent()).scev().getBackedgeTakenCount(l)))
         if (n->getAPInt().ule(SmallConstantLoop))
           knownBackedges = n->getAPInt().getZExtValue();
-    uint64_t maxBackedges = 0;
-    bool inner = opts.induction && innerInvocation(l);
-    if (opts.maxBoundedUnroll && !start && (!opts.induction || inner)) {
-      uint64_t work = 0;
-      maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
-    }
     std::string locDisplay;
     if (opts.showIterations)
       locDisplay = loopLocation(l).display();
@@ -3571,19 +3597,6 @@ private:
       trial.drive(frame, l, 0);
       if (trial.pathCuts || trial.truncatedInner)
         return false;
-      // The non-header exits lead to failure blocks that the probe has
-      // not walked yet. A check there can stay symbolic at a free index
-      // even when every concrete load folds (overflow_12_adpcm). Prefer
-      // unrolling within the existing work budget, preserving summaries
-      // when the user has imposed an explicit bound.
-      if (opts.maxBoundedUnroll && opts.loopBounds.empty() && !sum.nondet &&
-          any_of(frame.arrivals, [&](const auto &edge) {
-            return edge.first != sum.exit && !l->contains(edge.first) && !edge.second.empty();
-          })) {
-        uint64_t work = 0;
-        if (boundedBackedges(fi, l, opts.maxBoundedUnroll, work))
-          return false;
-      }
     }
 
     // A callee's element address need not have a recurrence in the
@@ -3705,6 +3718,10 @@ private:
         nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
       }
     }
+    bool readRanges = t.readRanges();
+    if (sum.element)
+      t.setReadRanges(true);
+    auto restoreReadRanges = scope_exit([&] { t.setReadRanges(readRanges); });
     ScalarEvolution &se = loops.scev();
     // SCEV sees through the LCSSA phi that carries a value out of an
     // earlier loop, to an AddRec of that loop or a value in it: the phi's
@@ -3874,7 +3891,7 @@ private:
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
     auto facts = common(arrivals);
-    auto pre = anyIteration(frame, fi, l, st, guard, facts);
+    auto pre = headerState(fi, l, st);
     BasicBlock *header = l->getHeader();
     Transition iteration;
     auto *outer = std::exchange(iterating, &iteration);
@@ -3955,7 +3972,7 @@ private:
     tr.preMem = merged(arrivals, guard);
     auto snapshot = tr.preMem;
     mem.setContext(guard);
-    SmallVector<Term, 2> pre = anyIteration(frame, fi, l, tr.preMem, guard, common(arrivals));
+    SmallVector<Term, 2> pre = headerState(fi, l, tr.preMem);
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
@@ -4039,7 +4056,7 @@ private:
   // A PHI/select cycle can only permute its entry values, even across
   // many iterations. Give each PHI an independent choice. With GEPs,
   // retain just a common object and forget the offset as before.
-  Term inductionPointer(FunctionInfo &fi, Loop *l, PHINode &phi) {
+  Term headerPointer(FunctionInfo &fi, Loop *l, PHINode &phi) {
     SmallVector<const Value *, 8> work{&phi};
     SmallPtrSet<const Value *, 16> seen;
     SmallVector<const Value *, 4> roots;
@@ -4088,10 +4105,11 @@ private:
     return mem.ptr(mem.object(fixed), off);
   }
 
+  // Shared by the safety step, ranking and candidate transitions.
   // Preserve the prefix's SSA bindings and memory outside the complete
   // may-write set. Speculate on fixed slots only if the memory stage
   // validates disjointness from the complete union before any havoc.
-  SmallVector<Term, 2> inductionState(FunctionInfo &fi, Loop *l, memory::State &st) {
+  SmallVector<Term, 2> headerState(FunctionInfo &fi, Loop *l, memory::State &st) {
     auto writes = analysis::headerWrites(*l);
     SmallVector<Term, 8> roots;
     for (const Value *root : writes.roots) {
@@ -4212,23 +4230,26 @@ private:
       if (!containsPointer(ty))
         pre.push_back(enc.fresh(ty, "pre." + phi.getName().str()));
       else if (ty->isPointerTy() && !ty->getPointerAddressSpace())
-        pre.push_back(inductionPointer(fi, l, phi));
+        pre.push_back(headerPointer(fi, l, phi));
       else
         throw Unsupported("a header aggregate or address space without a provenance encoding");
     }
     return pre;
   }
 
+  // A bounded termination tail can additionally use SCEV prefixes or an
+  // acyclic link rank. This is separate from the arbitrary transition used
+  // by ranking and candidate screening, which uses headerState.
   // Cover every header state from iteration first onward. Written objects
   // and phis are fresh unless an affine recurrence proves a prefix containing
   // every earlier write. Bytes outside those prefixes keep their entry values.
   // Throws Unsupported when the existing whole-object policy cannot apply.
-  SmallVector<Term, 2> anyIteration(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
-                                  Term &guard, const encode::Encoder::Facts &facts,
-                                  unsigned first = 0, bool requireLinkRank = false) {
+  SmallVector<Term, 2> boundedRemainder(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
+                                     Term &guard, const encode::Encoder::Facts &facts,
+                                     unsigned first, bool requireLinkRank) {
     BasicBlock *header = l->getHeader();
     if (opts.induction)
-      return inductionState(fi, l, st);
+      return headerState(fi, l, st);
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
     DenseSet<const void *> pointerReadObjects;
@@ -4858,7 +4879,7 @@ private:
   // Under termination, a loop bounded by SCEV ends on every path from its entry
   // (analysis/termination.h), so it needs no unwinding check: at the bound,
   // one iteration from a state that covers the start of every iteration
-  // left (anyIteration) stands for them all, and the paths that leave l in
+  // left (boundedRemainder) stands for them all, and the paths that leave l in
   // it go on after l. Its checks and the loops and calls in it are walked
   // as in any iteration, so the bound decides only the loops neither SCEV
   // nor a null-tested pointer walk can count (#363). False, with nothing
@@ -4874,7 +4895,7 @@ private:
   bool iterateRest(Frame &frame, FunctionInfo &fi, Loop *l, unsigned i) {
     if (opts.property != Property::Termination || summary || iterating)
       return false;
-    // anyIteration overapproximates the prefix, including caller registers
+    // boundedRemainder overapproximates the prefix, including caller registers
     // and globals. A later callee lasso needs a genuinely reachable state,
     // even after this loop has returned, so keep audited graphs concrete.
     if (!stack.empty() && stack.front()->hasFnAttribute("vereda.recurrent.registers"))
@@ -4902,7 +4923,7 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre;
     try {
-      pre = anyIteration(frame, fi, l, st, guard, common(arrivals), i, requireLinkRank);
+      pre = boundedRemainder(frame, fi, l, st, guard, common(arrivals), i, requireLinkRank);
     } catch (const Unsupported &) {
       known->second = false;
       return false;
@@ -6698,7 +6719,8 @@ private:
   // the integer its argument points to, of the size its length modifier
   // gives, checked as a store. Literal text and %c give an exact count;
   // bounded conversions (integers, and those conversionLength knows) give a
-  // range, and other lengths stay nondet, as they may pass INT_MAX, where
+  // range. Integer digits also retain their dependence on the argument.
+  // Other lengths stay nondet, as they may pass INT_MAX, where
   // glibc stores -1. A *
   // width or precision takes an argument of its own, and glibc's %m none.
   void printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
@@ -6718,12 +6740,16 @@ private:
     uint64_t lower = 0;
     constexpr uint64_t limit = uint64_t(INT_MAX) + 1;
     Term boundedCount;
+    Term exactCount = t.bv(0, 32);
     bool boundedOutput = false;
     // The numeric locale chooses the decimal point and the separators of
     // the grouping flag; the C locale has a one-byte point and no separator.
     bool cNumeric = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_numeric"));
     bool cMessages = t.isTrue(cLocale(*c.getModule(), input, "__vereda_c_messages"));
-    auto length = [&](uint64_t lo, std::optional<uint64_t> hi) {
+    auto length = [&](uint64_t lo, std::optional<uint64_t> hi, Term exact = {}) {
+      if (!exact && hi && lo == *hi)
+        exact = t.bv(lo, 32);
+      exactCount = exactCount && exact ? t.add(exactCount, exact) : Term();
       lower = std::min(limit, lower + lo);
       upper = upper && hi ? std::optional(std::min(limit, *upper + *hi)) : std::nullopt;
       boundedCount = {};
@@ -6839,7 +6865,46 @@ private:
             uint64_t most = std::max(digits, prec);
             if (grouped && !cNumeric)
               most += 16 * (most - 1);
-            length(std::max(lo, *fieldWidth), std::max(*fieldWidth, most + prefix));
+            Term exact;
+            // Count digits with comparisons against powers of the radix.
+            // This retains the argument's relation to the path condition,
+            // including an induction hypothesis, without unrolling division.
+            Term value = enc.value(a);
+            if ((!grouped || cNumeric) && value.width() >= bits) {
+              if (value.width() > bits)
+                value = t.extract(value, bits - 1, 0);
+              Term zero = t.bv(0, bits);
+              Term negative = t.slt(value, zero);
+              bool signedDecimal = f[i] == 'd' || f[i] == 'i';
+              Term magnitude = signedDecimal ? t.ite(negative, t.sub(zero, value), value) : value;
+              Term nonzero = t.lnot(t.eq(magnitude, zero));
+              exact = t.bv(1, 32);
+              uint64_t radix = decimal ? 10 : f[i] == 'o' ? 8 : 16;
+              uint64_t max = bits == 64 ? UINT64_MAX : (uint64_t(1) << bits) - 1;
+              for (uint64_t power = radix; power <= max;) {
+                exact = t.add(exact, t.ite(t.uge(magnitude, t.bv(power, bits)),
+                                         t.bv(1, 32), t.bv(0, 32)));
+                if (power > max / radix)
+                  break;
+                power *= radix;
+              }
+              if (!prec)
+                exact = t.ite(nonzero, exact, t.bv(0, 32));
+              if (alternate && f[i] == 'o') {
+                // # supplies a leading zero unless precision already does;
+                // even zero with precision zero still writes one zero.
+                exact = t.ite(nonzero, t.add(exact, t.bv(1, 32)), t.bv(1, 32));
+              }
+              exact = t.ite(t.ult(exact, t.bv(prec, 32)), t.bv(prec, 32), exact);
+              if (signedDecimal)
+                exact = t.add(exact, t.ite(sign ? t.boolean(true) : negative,
+                                          t.bv(1, 32), t.bv(0, 32)));
+              else if (alternate && (f[i] == 'x' || f[i] == 'X'))
+                exact = t.add(exact, t.ite(nonzero, t.bv(2, 32), t.bv(0, 32)));
+              exact = t.ite(t.ult(exact, t.bv(*fieldWidth, 32)),
+                            t.bv(*fieldWidth, 32), exact);
+            }
+            length(std::max(lo, *fieldWidth), std::max(*fieldWidth, most + prefix), exact);
             boundedOutput = true;
           }
         } else if (auto n = libc && fieldWidth
@@ -6879,7 +6944,7 @@ private:
         value = t.bv(APInt(8 * n, *count, false, /*implicitTrunc=*/true));
       } else if (upper && *upper <= INT_MAX) {
         if (!boundedCount) {
-          boundedCount = enc.fresh(Type::getInt32Ty(c.getContext()), tag);
+          boundedCount = exactCount ? exactCount : enc.fresh(Type::getInt32Ty(c.getContext()), tag);
           t.addConstraint(t.land(t.uge(boundedCount, t.bv(lower, 32)),
                                 t.ule(boundedCount, t.bv(*upper, 32))));
         }
