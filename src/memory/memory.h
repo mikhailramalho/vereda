@@ -425,7 +425,7 @@ public:
   InvalidFree invalidFree(const State &st, encode::Term p);
   // Where p was read from bytes of a heap or stack object that nothing
   // wrote and is not null, or is in the first page but not null, or is a
-  // constant address naming no object (#629): dereferencing it is undefined.
+  // program-supplied address naming no object: dereferencing it is undefined.
   encode::Term garbage(encode::Term p);
   bool mayHoldGarbage(uint64_t o) const;
   // Whether bytes nothing wrote are told apart from an integer's, which
@@ -779,13 +779,14 @@ private:
   // A pointer a load or outsideAddress made -> where it is in the first
   // page, which they know: the environment's never is, nor a stored null.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> firstPageOf;
-  // Where p is in object 0 at an offset in 1 .. FirstPage - 1, or at a
-  // constant nonzero one, through its choices; with constantOnly, only a
-  // constant one past the first page.
-  encode::Term firstPage(encode::Term p, bool constantOnly = false);
-  // A pointer a load or fromAddress made -> where it is a constant address
-  // past the first page that names no object.
-  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> constantOf;
+  // Where p is a nonnull address supplied by the program that names no
+  // object, or is in the first page. With noObjectOnly, only the former.
+  encode::Term firstPage(encode::Term p, bool noObjectOnly = false);
+  // The no-object condition from address decoding, kept through arithmetic,
+  // stores and rewrites. Addresses need not be literals.
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> noObjectOf;
+  bool hasNoObjectAddresses = false;
+  encode::Term preserveNoObject(encode::Term p, encode::Term result);
   // Whether a provenance term may be v, through choices, stores and fills.
   bool mayBe(encode::Term prov, int64_t v);
   bool arrayMayBe(encode::Term array, int64_t v);

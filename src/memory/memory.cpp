@@ -32,7 +32,7 @@ static const int64_t GarbageProvenance = -2;
 // integer's, but a pointer read from it is null or past the first page.
 static const int64_t EnvProvenance = -3;
 // A pointer the program made from an address that names no object, a
-// constant one or one in the first page (Memory::firstPage): its bytes read
+// literal or computed (Memory::firstPage): its bytes read
 // as an integer's, but a pointer read from them is invalid.
 static const int64_t NoObjectProvenance = -4;
 // A pointer the runtime wrote (main's argv past the modelled entries, envp's
@@ -60,7 +60,18 @@ Term Memory::object(Term p) {
 }
 Term Memory::offset(Term p) { return t.extract(p, ptrBits - 1, 0); }
 Term Memory::advance(Term p, Term delta) {
-  return t.advancePointer(p, delta);
+  Term r = t.advancePointer(p, delta);
+  return preserveNoObject(p, r);
+}
+Term Memory::preserveNoObject(Term p, Term r) {
+  if (hasNoObjectAddresses && r != p && !t.constant(r)) {
+    Term none = firstPage(p, true);
+    if (!t.isFalse(none)) {
+      noObjectOf.try_emplace(r.id(), r, none);
+      firstPageOf.try_emplace(r.id(), r, t.lor(firstPage(r), none));
+    }
+  }
+  return r;
 }
 Term Memory::mask(Term p, Term m) {
   if (const APInt *mv = t.constant(m); mv && mv->isAllOnes())
@@ -68,18 +79,20 @@ Term Memory::mask(Term p, Term m) {
   Term c, x, y;
   if (t.split(p, c, x, y))
     return t.ite(c, mask(x, m), mask(y, m));
-  Term obj = object(p);
+  Term obj = object(p), r;
   if (const APInt *id = t.constant(obj); id && id->ult(objects.size())) {
     uint64_t o = id->getZExtValue();
     if (o == 0)
-      return ptr(obj, t.bvand(offset(p), m));
+      r = ptr(obj, t.bvand(offset(p), m));
     // When m only clears bits already zero in base(o), ((base + off) & m) - base == off & m.
     uint64_t a = objects[o].align;
     if (const APInt *mv = t.constant(m);
         mv && a > 1 && isPowerOf2_64(a) && (~*mv).ult(a))
-      return ptr(obj, t.bvand(offset(p), m));
+      r = ptr(obj, t.bvand(offset(p), m));
   }
-  return ptr(obj, t.sub(t.bvand(address(p), m), base(obj)));
+  if (!r)
+    r = ptr(obj, t.sub(t.bvand(address(p), m), base(obj)));
+  return preserveNoObject(p, r);
 }
 Term Memory::bytePtr(Term p, uint64_t i) {
   if (!i)
@@ -603,7 +616,7 @@ Term Memory::outsideAddress(Term a) {
   // A constraint on the fresh address, not ite(a < FirstPage, 0, a): the
   // choice made the driver formulas twice as slow to solve.
   t.addConstraint(t.lor(t.eq(a, t.bv(0, ptrBits)), t.uge(a, t.bv(FirstPage, ptrBits))));
-  Term r = fromAddress(a);
+  Term r = convertAddress(a);
   if (!t.constant(r))
     firstPageOf.try_emplace(r.id(), r, t.boolean(false));
   return r;
@@ -667,13 +680,15 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
 
 Term Memory::fromAddress(Term a) {
   Term r = convertAddress(a);
-  // A constant address names an object only where one lies (#629): where
-  // the result is object 0, the program made up the address.
-  if (const APInt *c = t.constant(a); c && !c->isZero() && !t.constant(r)) {
-    Term none = t.eq(object(r), t.bv(0, ObjBits));
+  // Decoding searches the exposed objects that exist. Its object-zero arm
+  // is an address the program supplied without an object, independently of
+  // whether the integer was a literal, arithmetic, a choice, or copied bytes.
+  Term none = t.land(t.eq(object(r), t.bv(0, ObjBits)),
+                     t.lnot(t.eq(a, t.bv(0, ptrBits))));
+  hasNoObjectAddresses |= !t.isFalse(none);
+  if (!t.constant(r)) {
     firstPageOf.try_emplace(r.id(), r, none);
-    if (c->uge(FirstPage))
-      constantOf.try_emplace(r.id(), r, none);
+    noObjectOf.try_emplace(r.id(), r, none);
   }
   return r;
 }
@@ -1062,8 +1077,8 @@ Term Memory::garbage(Term p) {
   return t.lor(low, memo.lookup(root.id()));
 }
 
-Term Memory::firstPage(Term root, bool constantOnly) {
-  auto &loaded = constantOnly ? constantOf : firstPageOf;
+Term Memory::firstPage(Term root, bool noObjectOnly) {
+  auto &loaded = noObjectOnly ? noObjectOf : firstPageOf;
   // A worklist, as isNullMemo: the choices can chain once per iteration.
   DenseMap<const void *, Term> memo;
   SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
@@ -1092,15 +1107,15 @@ Term Memory::firstPage(Term root, bool constantOnly) {
         else if (const APInt *id = t.constant(o); !id || id->isZero())
           program = false;
       }
-      // A constant address in object 0 names none of the program's objects
+      // A literal address in object 0 names none of the program's objects
       // (fromAddress would have picked one), wherever it lies: no
       // environment gave it, as its pointers have symbolic addresses.
       const APInt *off = t.constant(offset(p));
       if (program)
         memo[p.id()] = t.boolean(false);
-      else if (off && !off->isZero() && (!constantOnly || off->uge(FirstPage)))
+      else if (off && !off->isZero() && (!noObjectOnly || off->uge(FirstPage)))
         memo[p.id()] = t.eq(obj, t.bv(0, ObjBits));
-      else if (constantOnly)
+      else if (noObjectOnly)
         memo[p.id()] = t.boolean(false);
       else
         memo[p.id()] = t.land(t.eq(obj, t.bv(0, ObjBits)),
@@ -1122,15 +1137,15 @@ Term Memory::firstPage(Term root, bool constantOnly) {
 }
 
 void Memory::rewritten(Term from, Term to) {
-  for (bool constantOnly : {false, true}) {
-    auto &loaded = constantOnly ? constantOf : firstPageOf;
+  for (bool noObjectOnly : {false, true}) {
+    auto &loaded = noObjectOnly ? noObjectOf : firstPageOf;
     auto it = loaded.find(from.id());
     if (it == loaded.end() || t.isFalse(it->second.second) || loaded.count(to.id()))
       continue;
     // What from's entry says holds of to where the two are equal, which is
     // where the facts that rewrote one into the other hold.
     Term known = t.land(it->second.second, t.eq(from, to));
-    Term own = firstPage(to, constantOnly);
+    Term own = firstPage(to, noObjectOnly);
     loaded.try_emplace(to.id(), to, t.lor(own, known));
   }
 }
@@ -3162,7 +3177,7 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
     // ite(ok, p, null).
     Term obj = object(v);
     Term made = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(t.eq(offset(v), t.bv(0, ptrBits))));
-    // A constant address past the first page that names no object keeps
+    // An integer address that names no object keeps
     // that mark, on the paths where it is one: where an object may lie at
     // that address, the mark is the condition that none does. One in the
     // first page needs no mark, as a load finds it invalid from its bits.
@@ -3387,7 +3402,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
       Term noObject = is(NoObjectProvenance);
       Term isInt = t.lor(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), noObject),
                          t.lor(is(RuntimeProvenance), tame));
-      Term conv = t.isFalse(isInt) ? Term() : fromAddress(a);
+      Term conv = t.isFalse(isInt) ? Term() : convertAddress(a);
       Term r = t.isTrue(isInt)  ? conv
                : t.isFalse(isInt) ? ptr(obj, t.sub(bits, base(obj)))
                                   : t.ite(isInt, conv, ptr(obj, t.sub(bits, base(obj))));
@@ -3409,13 +3424,26 @@ Term Memory::load(State &st, Term p, Type *ty) {
             mayBe(obj, GarbageProvenance))
           low = t.land(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), tame),
                        t.ult(t.sub(bits, t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
-        // A stored constant address that named no object names one now
-        // if an object allocated since covers it, as a fresh conversion of
-        // the address, unstored, would (#75).
+        // A stored address that named no object names one now if an object
+        // allocated since covers it, as a fresh conversion would (#75).
+        Term none = noObject, decoded;
+        if (conv)
+          decoded = t.land(t.eq(object(conv), t.bv(0, ObjBits)),
+                           t.lnot(t.eq(bits, t.bv(0, ptrBits))));
         if (!t.isFalse(noObject))
-          noObject = t.land(noObject, t.eq(object(conv), t.bv(0, ObjBits)));
-        firstPageOf.try_emplace(r.id(), r, t.lor(low, noObject));
-        constantOf.try_emplace(r.id(), r, noObject);
+          none = noObject = t.land(noObject, decoded);
+        // Integer bytes, as a byte-wise copy of a pointer, decode against the
+        // objects present, as an inttoptr does (#1836); one in the first page
+        // is low already. Only the dereference sees it: stored again, the
+        // bytes stay an integer's and decode again, and keeping it out of
+        // noObjectOf keeps the stored provenance of programs with none of
+        // them constant. Environment and runtime bytes stay open-world.
+        if (conv && mayBe(obj, IntProvenance))
+          none = t.lor(none, t.land(t.land(t.eq(obj, t.bv(IntProvenance, ObjBits)),
+                                           t.uge(bits, t.bv(FirstPage, ptrBits))),
+                                    decoded));
+        firstPageOf.try_emplace(r.id(), r, t.lor(low, none));
+        noObjectOf.try_emplace(r.id(), r, noObject);
       }
       return r;
     }

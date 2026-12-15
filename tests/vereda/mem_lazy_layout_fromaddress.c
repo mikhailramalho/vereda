@@ -1,6 +1,9 @@
 // Globals passed only to non-capturing calls (like strcmp or assert) are not
 // exposed, so an outside pointer cannot alias them; exposed globals are laid
 // out on demand when fromAddress runs and remain aligned and above the first page.
+// The write through a made-up address names no object (#1836); the check is
+// off so that the test keeps asking only whether it can alias secret.
+// RUN: --ub-pointer-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <assert.h>
 #include <stdint.h>
