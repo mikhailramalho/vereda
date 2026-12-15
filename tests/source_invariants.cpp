@@ -487,6 +487,31 @@ exit:
         Candidate snapshot{entry.getNextNode(), {{&entry.front(), APInt(width, 1)}}, c.allowed};
         assert(sourceInvariant(snapshot).has_value() == (write == 0));
       }
+      if (width < 64) {
+        unsigned wide = width * 2;
+        Candidate extended{head, {{i, APInt(wide, 1)}, {j, APInt::getAllOnes(wide)}},
+                           {ConstantRange(APInt(wide, 1)), ConstantRange(APInt::getAllOnes(wide))}};
+        assert(!sourceInvariant(extended));
+        extended.zeroExtendTerms = true;
+        auto rendered = sourceInvariant(extended);
+        assert(rendered);
+        auto group = std::string(uns ? "u" : "s") + std::to_string(width) + "_extended";
+        std::cout << "static void " << group << "(void) {\n";
+        calls += group + "();\n";
+        for (uint64_t a : {uint64_t(0), uint64_t(1), uint64_t(2), UINT64_MAX})
+          for (uint64_t b : {uint64_t(0), uint64_t(1), uint64_t(2), UINT64_MAX}) {
+            APInt av = APInt(64, a).trunc(width), bv = APInt(64, b).trunc(width);
+            APInt difference = av.zext(wide) - bv.zext(wide);
+            bool expected = any_of(extended.allowed, [&](const ConstantRange &r) {
+              return r.contains(difference);
+            });
+            assert(refutedByValues(extended, {{i, av}, {j, bv}}) == !expected);
+            std::cout << "{ " << (uns ? "unsigned " : "signed ") << type
+                      << " i = " << literal(av) << ", j = " << literal(bv)
+                      << "; assert((" << rendered->second << ") == " << expected << "); }\n";
+          }
+        std::cout << "}\n";
+      }
       for (unsigned guard : {0u, 1u, 2u}) {
         // Keep the sanitizer pass from instrumenting thousands of locals
         // in one stack frame. Each group has independent test inputs.
