@@ -189,6 +189,21 @@ class EntrySigns {
     return isa<Instruction>(v) ? signs.lookup(v) : All;
   }
 
+  unsigned filtered(Value *v, ICmpInst *cmp, bool taken) const {
+    unsigned mask = possible(v);
+    if (!cmp || unaudited.contains(v))
+      return mask;
+    bool swapped = cmp->getOperand(1) == v;
+    if (cmp->getOperand(swapped ? 1 : 0) != v)
+      return mask;
+    auto *c = dyn_cast<ConstantInt>(cmp->getOperand(swapped ? 0 : 1));
+    if (!c)
+      return mask;
+    auto pred = swapped ? cmp->getSwappedPredicate() : cmp->getPredicate();
+    return mask & classify(ConstantRange::makeExactICmpRegion(
+        taken ? pred : CmpInst::getInversePredicate(pred), c->getValue()));
+  }
+
   // A branch testing this very SSA value constrains it on its taken
   // edge and at uses dominated by that edge. The definition dominates
   // the test, so re-executing the definition en route to such a use
@@ -201,11 +216,6 @@ class EntrySigns {
       auto *cmp = dyn_cast<ICmpInst>(user);
       if (!cmp)
         continue;
-      bool swapped = cmp->getOperand(1) == v;
-      auto *c = dyn_cast<ConstantInt>(cmp->getOperand(swapped ? 0 : 1));
-      if (!c)
-        continue;
-      auto pred = swapped ? cmp->getSwappedPredicate() : cmp->getPredicate();
       for (User *test : cmp->users()) {
         auto *br = dyn_cast<CondBrInst>(test);
         if (!br || br->getSuccessor(0) == br->getSuccessor(1))
@@ -214,8 +224,7 @@ class EntrySigns {
           auto *dest = br->getSuccessor(edge);
           if ((br->getParent() == block && dest == to) ||
               dt.dominates(BasicBlockEdge(br->getParent(), dest), block))
-            mask &= classify(ConstantRange::makeExactICmpRegion(
-                edge ? CmpInst::getInversePredicate(pred) : pred, c->getValue()));
+            mask &= filtered(v, cmp, edge == 0);
         }
       }
     }
@@ -250,8 +259,13 @@ class EntrySigns {
         result |= at(phi->getIncomingValue(i), phi->getIncomingBlock(i), phi->getParent());
       return result;
     }
-    if (auto *s = dyn_cast<SelectInst>(inst))
-      return possible(s->getTrueValue()) | possible(s->getFalseValue());
+    if (auto *s = dyn_cast<SelectInst>(inst)) {
+      // Each operand is used only under its own condition. As with a
+      // branch, filter only the tested SSA value, never a related reload.
+      auto *cmp = dyn_cast<ICmpInst>(s->getCondition());
+      return filtered(s->getTrueValue(), cmp, true) |
+             filtered(s->getFalseValue(), cmp, false);
+    }
     switch (inst->getOpcode()) {
     case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
       ranges(inst->getOperand(0), [&](const ConstantRange &x) {

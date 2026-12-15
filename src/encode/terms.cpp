@@ -2936,6 +2936,67 @@ static uint64_t toUnsigned(int64_t v, unsigned w) { return uint64_t(v) & umax(w)
 // the unsigned and the signed order agree.
 static bool oneSide(uint64_t lo, uint64_t hi, unsigned w) { return lo >> (w - 1) == hi >> (w - 1); }
 
+void Terms::setReadRanges(bool enabled) {
+  if (arrayReadRanges == enabled)
+    return;
+  arrayReadRanges = enabled;
+  ranges.clear();
+  sranges.clear();
+  clearScratch();
+}
+
+std::optional<llvm::SmallVector<Ref, 8>>
+Terms::selectValues(const Node &read, Known known) {
+  if (!arrayReadRanges)
+    return std::nullopt;
+  llvm::SmallVector<Ref, 8> values, pending{read.a};
+  llvm::DenseSet<const void *> seen;
+  // Memory's byte-array indices include an object id and can exceed 64
+  // bits. Disagreement in any word, including its stride residue, proves
+  // the full indices unequal; equality needs every word to be singleton.
+  llvm::SmallVector<std::optional<Range>, 2> index;
+  for (unsigned low = 0; low < read.b.width(); low += 64)
+    index.push_back(rangeOf(extract(read.b, std::min(low + 63, read.b.width() - 1), low), known));
+  while (!pending.empty()) {
+    Ref array = pending.pop_back_val();
+    if (!seen.insert(array.id()).second)
+      continue;
+    if (Ref value = filledWith(array)) {
+      values.push_back(value);
+      continue;
+    }
+    const Node *n = node(array);
+    if (!n)
+      return std::nullopt;
+    if (n->op == Op::Ite) {
+      pending.append({n->b, n->c});
+      continue;
+    }
+    if (n->op != Op::Store)
+      return std::nullopt;
+    bool disjoint = false, same = true;
+    for (unsigned part = 0; part < index.size(); ++part) {
+      unsigned low = 64 * part;
+      auto at = rangeOf(extract(n->b, std::min(low + 63, n->b.width() - 1), low), known);
+      const auto &wanted = index[part];
+      same &= wanted && at && wanted->lo == wanted->hi && at->lo == at->hi &&
+              wanted->lo == at->lo;
+      if (!wanted || !at)
+        continue;
+      uint64_t stride = std::gcd(wanted->stride, at->stride);
+      disjoint |= wanted->hi < at->lo || at->hi < wanted->lo ||
+                  (stride && wanted->lo % stride != at->lo % stride);
+    }
+    if (!disjoint)
+      values.push_back(n->c);
+    // When this write certainly supplies the read, the base is irrelevant.
+    same |= read.b == n->b;
+    if (!same)
+      pending.push_back(n->a);
+  }
+  return values;
+}
+
 std::optional<Terms::Range>
 Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 #ifndef NDEBUG
@@ -2988,8 +3049,12 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
     bool ite = n->op == Op::Ite;
     Ref k0 = ite ? n->b : (one || byConst || (bvand && constant(n->b))) ? n->a : Ref();
     Ref k1 = ite ? n->c : (two || (bvand && constant(n->a))) ? n->b : Ref();
+    llvm::SmallVector<Ref, 8> children{k0, k1};
+    if (n->op == Op::Select)
+      if (auto values = selectValues(*n, known))
+        children.append(*values);
     size_t before = stack.size();
-    for (const Ref &k : {k0, k1})
+    for (const Ref &k : children)
       if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
           !cache.count(k.id()))
         stack.push_back(k);
@@ -3099,6 +3164,18 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     if ((a = get(n.a)) && !(a->hi >> (n.a.width() - 1)))
       r = a;
     break;
+  case Op::Select:
+    if (auto values = selectValues(n, known)) {
+      for (const Ref &value : *values) {
+        a = get(value);
+        if (!a) {
+          r.reset();
+          break;
+        }
+        r = r ? make(std::min(r->lo, a->lo), std::max(r->hi, a->hi), 1) : a;
+      }
+    }
+    break;
   case Op::Ite:
     if (!(a = get(n.b)) || !(b = get(n.c)))
       break;
@@ -3115,7 +3192,8 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
 // The least and greatest of a op b (+, - or *) over signed intervals a and
 // b, when no value wraps past w bits.
 static std::optional<std::pair<int64_t, int64_t>>
-signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, unsigned w) {
+signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, unsigned w,
+         bool wrapping = false) {
   using S = __int128;
   S lo, hi;
   if (op == '+') {
@@ -3124,11 +3202,12 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
     lo = S(a.first) - b.second, hi = S(a.second) - b.first;
   } else {
     // Multiplying by smin(w) = 2^(w-1) (e.g. from shl(x, w-1)) yields 0 for
-    // even x and smin(w) for odd x, always within [smin(w), 0].
-    if (b.first == b.second && b.first == smin(w))
+    // even x and smin(w) for odd x, always within [smin(w), 0]. This is
+    // a range of the wrapped value, never evidence that overflow is absent.
+    if (wrapping && b.first == b.second && b.first == smin(w))
       return a.first == 0 && a.second == 0 ? std::make_pair(int64_t(0), int64_t(0))
                                            : std::make_pair(smin(w), int64_t(0));
-    if (a.first == a.second && a.first == smin(w))
+    if (wrapping && a.first == a.second && a.first == smin(w))
       return b.first == 0 && b.second == 0 ? std::make_pair(int64_t(0), int64_t(0))
                                            : std::make_pair(smin(w), int64_t(0));
     S c[] = {S(a.first) * b.first, S(a.first) * b.second, S(a.second) * b.first,
@@ -3165,9 +3244,17 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
                     n->op == Op::SRem) &&
                    constant(n->b);
     bool ite = n && n->op == Op::Ite;
+    llvm::SmallVector<Ref, 8> children{
+        ite ? n->b : arith || ext || byConst ? n->a : Ref(),
+        ite ? n->c : arith ? n->b : Ref()};
+    std::optional<llvm::SmallVector<Ref, 8>> selected;
+    if (n && n->op == Op::Select) {
+      selected = selectValues(*n, known);
+      if (selected)
+        children.append(*selected);
+    }
     size_t before = stack.size();
-    for (const Ref &k :
-         {ite ? n->b : arith || ext || byConst ? n->a : Ref(), ite ? n->c : arith ? n->b : Ref()})
+    for (const Ref &k : children)
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
         stack.push_back(k);
     // Past the budget, a term whose operands this query has not seen takes
@@ -3201,7 +3288,7 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
     if (arith)
       if (auto a = cache.lookup(n->a.id()))
         if (auto b = cache.lookup(n->b.id()))
-          if (auto r = signedOp(n->op == Op::Add ? '+' : n->op == Op::Sub ? '-' : '*', *a, *b, w))
+          if (auto r = signedOp(n->op == Op::Add ? '+' : n->op == Op::Sub ? '-' : '*', *a, *b, w, true))
             meet(r->first, r->second);
     if (byConst) {
       const APInt *c = constant(n->b);
@@ -3246,6 +3333,21 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
         }
         meet(int64_t(std::max<S>(rlo, smin(w))), int64_t(std::min<S>(rhi, smax(w))));
       }
+    }
+    if (selected && !selected->empty()) {
+      int64_t low = smax(w), high = smin(w);
+      bool complete = true;
+      for (const Ref &value : *selected) {
+        auto r = cache.lookup(value.id());
+        if (!r) {
+          complete = false;
+          break;
+        }
+        low = std::min(low, r->first);
+        high = std::max(high, r->second);
+      }
+      if (complete)
+        meet(low, high);
     }
     if (ite) {
       auto a = cache.lookup(n->b.id()), b = cache.lookup(n->c.id());
