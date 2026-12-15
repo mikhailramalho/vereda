@@ -48,6 +48,20 @@ int main() {
     enc.facts = parent;
     assert(enc.assuming(borrow) == borrow);
     assert(t.decide(borrow, {}) == -1);
+    auto carry = t.uaddo(u, v);
+    for (Term safe : {t.ule(u, t.bvnot(v)), t.ult(u, t.bvnot(v)),
+                      t.ule(v, t.bvnot(u)), t.ult(v, t.bvnot(u)),
+                      t.eq(u, t.bvnot(v))}) {
+      enc.facts = {};
+      enc.learn(safe, enc.facts);
+      assert(t.isFalse(enc.assuming(carry)));
+    }
+    enc.facts = {};
+    enc.learn(t.ult(t.bvnot(v), u), enc.facts);
+    assert(t.isTrue(enc.assuming(carry)));
+    enc.facts = {};
+    enc.learn(t.ule(u, t.bvnot(other)), enc.facts);
+    assert(enc.assuming(carry) == carry);
   }
   // Exhaust every pair of order facts, including repetitions (a single
   // fact), in both polarities. Use concrete arithmetic as the oracle.
@@ -95,25 +109,69 @@ int main() {
   assert(t.isFalse(enc.assuming(t.usubo(b, a))));
   enc.facts = {};
   assert(enc.assuming(t.ule(a, b)) == t.ule(a, b));
-  // Recursive decisions share one work budget, including the borrow bridge.
-  auto sort = (*solver)->mkBVSort(32);
-  Term chain = t.boolean(true);
-  std::vector<Term> comparisons;
-  for (unsigned i = 0; i < 200; ++i) {
-    auto u = t.symbol("budget_u" + std::to_string(i), sort);
-    auto v = t.symbol("budget_v" + std::to_string(i), sort);
-    comparisons.push_back(t.ult(u, v));
-    comparisons.push_back(t.ule(v, u));
-    chain = t.land(t.usubo(u, v), chain);
+  // Exhaust concrete assignments independently of the term builder, including
+  // equality at the largest non-wrapping sum and ambiguous strict boundaries.
+  for (unsigned width : {1u, 2u, 3u, 4u}) {
+    auto sort = (*solver)->mkBVSort(width);
+    Term x = t.symbol("carry_x" + std::to_string(width), sort);
+    Term y = t.symbol("carry_y" + std::to_string(width), sort);
+    std::vector<Term> facts{t.ule(x, t.bvnot(y)), t.ult(t.bvnot(y), x),
+                            t.ule(y, t.bvnot(x)), t.ult(t.bvnot(x), y),
+                            t.ult(x, t.bvnot(y)), t.ule(t.bvnot(y), x),
+                            t.ult(y, t.bvnot(x)), t.ule(t.bvnot(x), y),
+                            t.eq(x, t.bvnot(y))};
+    unsigned max = (1u << width) - 1;
+    for (unsigned f = 0; f < facts.size(); ++f)
+      for (bool polarity : {false, true}) {
+        bool yes = false, no = false;
+        for (unsigned a = 0; a <= max; ++a)
+          for (unsigned b = 0; b <= max; ++b) {
+            bool values[] = {a <= (max ^ b), (max ^ b) < a,
+                             b <= (max ^ a), (max ^ a) < b,
+                             a < (max ^ b), (max ^ b) <= a,
+                             b < (max ^ a), (max ^ a) <= b,
+                             a == (max ^ b)};
+            if (values[f] == polarity) {
+              yes |= a + b > max;
+              no |= a + b <= max;
+            }
+          }
+        auto truth = [&](const Term &q) { return q == facts[f] ? int(polarity) : -1; };
+        int answer = t.decide(t.uaddo(x, y), {}, truth);
+        assert(answer == (yes && no ? -1 : int(yes)));
+        enc.facts = {};
+        enc.learn(polarity ? facts[f] : t.lnot(facts[f]), enc.facts);
+        auto result = enc.assuming(t.uaddo(x, y));
+        assert(t.isTrue(result) == (yes && !no));
+        assert(t.isFalse(result) == (no && !yes));
+        enc.facts = {};
+        assert(enc.assuming(t.uaddo(x, y)) == t.uaddo(x, y));
+      }
+    assert(t.decide(t.uaddo(x, y), {}) == -1);
+    auto signedTruth = [&](const Term &q) { return q == t.sle(x, t.bvnot(y)) ? 1 : -1; };
+    assert(t.decide(t.uaddo(x, y), {}, signedTruth) == -1);
   }
-  unsigned calls = 0, comparisonCalls = 0;
-  auto unknown = [&](const Term &x) {
-    ++calls;
-    if (std::find(comparisons.begin(), comparisons.end(), x) != comparisons.end())
-      ++comparisonCalls;
-    return -1;
-  };
-  assert(t.decide(chain, {}, unknown) == -1);
-  assert(comparisonCalls > 0);
-  assert(calls <= 64);
+  // Recursive decisions share one work budget, including both bridges.
+  auto sort = (*solver)->mkBVSort(32);
+  for (bool carry : {false, true}) {
+    Term chain = t.boolean(true);
+    std::vector<Term> comparisons;
+    for (unsigned i = 0; i < 200; ++i) {
+      auto u = t.symbol("budget_u" + std::to_string(i), sort);
+      auto v = t.symbol("budget_v" + std::to_string(i), sort);
+      comparisons.push_back(carry ? t.ult(t.bvnot(v), u) : t.ult(u, v));
+      comparisons.push_back(carry ? t.ule(u, t.bvnot(v)) : t.ule(v, u));
+      chain = t.land(carry ? t.uaddo(u, v) : t.usubo(u, v), chain);
+    }
+    unsigned calls = 0, comparisonCalls = 0;
+    auto unknown = [&](const Term &x) {
+      ++calls;
+      if (std::find(comparisons.begin(), comparisons.end(), x) != comparisons.end())
+        ++comparisonCalls;
+      return -1;
+    };
+    assert(t.decide(chain, {}, unknown) == -1);
+    assert(comparisonCalls > 0);
+    assert(calls <= 64);
+  }
 }

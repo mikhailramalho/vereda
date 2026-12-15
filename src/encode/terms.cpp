@@ -3317,7 +3317,11 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   };
   auto possibleOrders = [&]() -> unsigned {
     const Ref &a = n->a, &b = n->b;
-    if (!truth || !leaf(a) || !leaf(b) || !a.isBV() || !b.isBV())
+    auto orderLeaf = [&](const Ref &x) {
+      const Node *shape = node(x);
+      return leaf(x) || (shape && shape->op == Op::BVNot && leaf(shape->a));
+    };
+    if (!truth || !orderLeaf(a) || !orderLeaf(b) || !a.isBV() || !b.isBV())
       return All;
     unsigned possible = All;
     auto restrict = [&](const Ref &condition, unsigned mask) {
@@ -3438,6 +3442,17 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
       if (int d = decided(ule(n->b, n->a), known, truth, depth + 1); d >= 0)
         return !d;
     }
+    // In w bits, ~b = 2^w - 1 - b, so a + b overflows exactly
+    // when ~b < a. Check both orientations because path facts retain
+    // operand order. Recursive decisions share this query's work budget.
+    if (n->op == Op::UAddO && truth)
+      for (auto [a, b] : {std::pair(n->a, n->b), std::pair(n->b, n->a)}) {
+        Ref limit = bvnot(b);
+        if (int d = decided(ult(limit, a), known, truth, depth + 1); d >= 0)
+          return d;
+        if (int d = decided(ule(a, limit), known, truth, depth + 1); d >= 0)
+          return !d;
+      }
     using U = unsigned __int128;
     std::optional<Range> x = rangeOf(n->a, known), y = x ? rangeOf(n->b, known) : std::nullopt;
     if (!x || !y)

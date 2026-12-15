@@ -356,8 +356,9 @@ public:
   // Whether a comparison or overflow test holds on the path (1), fails
   // throughout (0), or remains undecided (-1). Combine ranges from known
   // with Boolean facts from truth, including orders of the same two
-  // bitvector leaves. Unsigned borrow is a strict order test. Other
-  // overflow checks can be ruled out by ranges or relative signs.
+  // bitvector leaves or their complements. Unsigned borrow and carry are
+  // exact order tests; carry compares against a complemented operand.
+  // Other overflow checks can be ruled out by ranges or relative signs.
   // Decide not, and, or and Boolean ites through their operands.
   int decide(const Ref &cmp, Known known, KnownBool truth = {});
   // Calls set(x, b) for each term x that cond being true, or false when
