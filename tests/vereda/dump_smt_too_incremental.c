@@ -2,7 +2,7 @@
 // solving it.
 // RUN: --dump-smt-too --incremental-bmc
 // EXPECT: Checking bound k = 1\n(.*\n)*\(check-sat\)(.*\n)*\[INFO\] Bound 1 too small
-// EXPECT: Checking bound k = 3\n(.*\n)*\(check-sat\)(.*\n)*VERIFICATION SUCCESSFUL
+// EXPECT: Checking bound k = 2\n(.*\n)*\(check-sat\)(.*\n)*VERIFICATION SUCCESSFUL
 extern void __VERIFIER_assert(int);
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assume(int);

@@ -34,6 +34,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 
 using namespace llvm;
@@ -3408,6 +3409,16 @@ private:
               loopsFor(fi, *header->getParent()).scev().getBackedgeTakenCount(l)))
         if (n->getAPInt().ule(SmallConstantLoop))
           knownBackedges = n->getAPInt().getZExtValue();
+    // A finite tail fitting the next scheduled window belongs to this step.
+    // maximum authorizes ordinary guarded execution, never an assumed exit.
+    // Calls and nested cuts retain their ordinary checks and checkpoints.
+    // Candidate-collecting base walks keep their bound aligned with induction.
+    const SCEVConstant *finiteBackedges = nullptr;
+    if (incremental && !opts.induction && !opts.candidates && !closed && !pragma &&
+        set == opts.loopBounds.end())
+      finiteBackedges = dyn_cast<SCEVConstant>(
+          loopsFor(fi, *header->getParent()).scev().getConstantMaxBackedgeTakenCount(l));
+    unsigned finiteWindow = opts.nextBound ? opts.nextBound(unwind) : 0;
     std::string locDisplay;
     if (opts.showIterations)
       locDisplay = loopLocation(l).display();
@@ -3469,12 +3480,19 @@ private:
                       openClaims == progress.claimsBefore;
         // A folded inner visit keeps the exact entry state and all effects.
         // Never extend the induction hypothesis or assume a loop finishes.
-        // Once a guard or claim changes, keep the ordinary cut and retry.
+        // This folding permission stops when a guard or claim changes.
         if (opts.induction)
           folded &= inner && i <= maxBackedges;
-        if (unwind && i >= unwind && folded)
+        // Keep every check and path guard, even when an assertion aborts.
+        // Finite rounds do not consume or depend on the folding allowance.
+        // Include the final header test. This uses the driver's existing
+        // next bound, not a separate loop-size or shared-work allowance.
+        bool guarded = finiteBackedges && finiteWindow &&
+                       finiteBackedges->getAPInt().uge(i) &&
+                       finiteBackedges->getAPInt().ult(finiteWindow);
+        if (unwind && i >= unwind && folded && !guarded)
           --foldBudget;
-        if (unwind && i >= unwind && !folded) {
+        if (unwind && i >= unwind && !folded && !guarded) {
           if (iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
             return;
@@ -3575,6 +3593,10 @@ private:
       if (pendingCall || (stopped && stopped->immediate))
         return;
       frame.iteration.erase(l);
+      // Iteration indices in checkpoints and traces use unsigned. Never wrap
+      // one into an earlier round if an input exceeds that representation.
+      if (i == std::numeric_limits<unsigned>::max())
+        throw Unsupported("loop iteration index exceeds its representation");
     }
   }
 
@@ -8905,7 +8927,7 @@ private:
   TargetLibraryInfoImpl tlii;
   bool incremental;
   size_t openClaims = 0; // claims made whose violation did not fold to false
-  // Iterations past the bound left for loops whose exit tests fold.
+  // Shared extra iterations for the pre-existing folding permission.
   unsigned foldBudget = opts.maxBoundedUnroll;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;

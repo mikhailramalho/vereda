@@ -1,13 +1,12 @@
 // Under incremental BMC, --dump-smt-only prints each bound's formula after a
 // line naming the bound, without solving, and goes on until the walk finishes
-// the loop: bound 7 unwinds its six iterations. Bounds 3, 5 and 6 only add
-// iterations of a loop SCEV bounds, so they are skipped as when solving.
+// the loop: at bound 4 its six iterations fit before the next bound.
+// Bound 3 only adds iterations of a loop SCEV bounds, so it is skipped.
 // RUN: --dump-smt-only --no-summarize-array-loops
 // EXPECT: ^; bound 1\n\(set-logic
 // EXPECT: ^; bound 2$
 // EXPECT: ^; bound 4$
-// EXPECT: ^; bound 7$
-// EXPECT-NOT: ^; bound (3|5|6|8)$
+// EXPECT-NOT: ^; bound (3|5|6|7|8)$
 // EXPECT-NOT: VERIFICATION
 extern void __VERIFIER_assert(int);
 extern int __VERIFIER_nondet_int(void);

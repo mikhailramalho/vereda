@@ -4,7 +4,7 @@
 ; EXPECT-NOT: Bound .*<unknown>|Bound .*line 0
 ; EXPECT: ^VERIFICATION SUCCESSFUL$
 ; u * u != 2 always holds, but the walker cannot fold it: the loop's
-; iterations keep an open check, so the loop stays cut at the bound (#1325).
+; iterations keep an open check, so the first bound stays cut outside the finite window.
 declare i32 @__VERIFIER_nondet_uint()
 declare void @__VERIFIER_assert(i32)
 
@@ -19,7 +19,7 @@ loop:
   %okarg = zext i1 %ok to i32
   call void @__VERIFIER_assert(i32 %okarg)
   %next = add i32 %i, 1
-  %more = icmp ult i32 %next, 2
+  %more = icmp ult i32 %next, 3
   br i1 %more, label %loop, label %exit
 exit:
   ret i32 0
