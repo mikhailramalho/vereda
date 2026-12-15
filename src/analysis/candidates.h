@@ -41,6 +41,10 @@ struct WitnessExpression {
   std::vector<std::pair<llvm::Value *, const llvm::Value *>> inputs;
   std::vector<std::pair<llvm::Value *, const llvm::GlobalVariable *>> addresses;
   std::vector<llvm::Instruction *> instructions;
+  // Optimisation may express a source scalar as a pure header DAG (for
+  // example truncating a widened phi). Evaluate it from this arrival's phis.
+  std::vector<const llvm::Value *> headerInputs;
+  std::vector<llvm::Instruction *> headerInstructions;
 };
 
 // At every visit of header, the sum of coefficient times value over terms,

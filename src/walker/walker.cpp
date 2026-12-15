@@ -2562,17 +2562,24 @@ private:
     if (c.witness) {
       // Read original operands before binding the private expression. Its
       // temporaries must never become independent scalar transition inputs.
-      SmallVector<Term, 4> values;
-      for (auto [copy, original] : c.witness->inputs)
-        // A debug binding to an alloca is the source pointer's address.
-        // Scalar candidates use an alloca to mean its contents instead.
-        values.push_back(isa<AllocaInst>(original) ? enc.value(original) : input(original));
+      SmallVector<Term, 4> headerValues;
+      for (const Value *v : c.witness->headerInputs)
+        // Header-DAG pointer leaves also denote the allocation's address.
+        headerValues.push_back(isa<AllocaInst>(v) ? enc.value(v) : input(v));
       auto mark = enc.markBindings();
       auto *outside = std::exchange(enc.outsideInputs, nullptr);
       auto undo = make_scope_exit([&] {
         enc.restoreBindings(mark);
         enc.outsideInputs = outside;
       });
+      for (auto [v, value] : zip(c.witness->headerInputs, headerValues))
+        enc.bind(v, value);
+      for (Instruction *i : c.witness->headerInstructions)
+        enc.encode(*i);
+      SmallVector<Term, 4> values;
+      for (auto [copy, original] : c.witness->inputs)
+        // A source pointer bound to an alloca denotes its address.
+        values.push_back(isa<AllocaInst>(original) ? enc.value(original) : input(original));
       for (auto [binding, value] : zip(c.witness->inputs, values))
         enc.bind(binding.first, value);
       for (auto [binding, global] : c.witness->addresses)
