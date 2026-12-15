@@ -2991,7 +2991,7 @@ private:
       memory::State st = merged(arrivals, guard);
       mem.setContext(guard);
       auto snapshot = st;
-      auto pre = anyIteration(frame, fi, l, st, guard, common(arrivals));
+      auto pre = headerState(fi, l, st);
       // The arbitrary header assumes every active candidate below. For a
       // pointer-set hypothesis, enumerate its values with fresh choices
       // instead of selecting arbitrary bytes at a symbolic pointer and
@@ -3867,7 +3867,7 @@ private:
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
     auto facts = common(arrivals);
-    auto pre = anyIteration(frame, fi, l, st, guard, facts);
+    auto pre = headerState(fi, l, st);
     BasicBlock *header = l->getHeader();
     Transition iteration;
     auto *outer = std::exchange(iterating, &iteration);
@@ -3948,7 +3948,7 @@ private:
     tr.preMem = merged(arrivals, guard);
     auto snapshot = tr.preMem;
     mem.setContext(guard);
-    SmallVector<Term, 2> pre = anyIteration(frame, fi, l, tr.preMem, guard, common(arrivals));
+    SmallVector<Term, 2> pre = headerState(fi, l, tr.preMem);
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
@@ -4032,7 +4032,7 @@ private:
   // A PHI/select cycle can only permute its entry values, even across
   // many iterations. Give each PHI an independent choice. With GEPs,
   // retain just a common object and forget the offset as before.
-  Term inductionPointer(FunctionInfo &fi, Loop *l, PHINode &phi) {
+  Term headerPointer(FunctionInfo &fi, Loop *l, PHINode &phi) {
     SmallVector<const Value *, 8> work{&phi};
     SmallPtrSet<const Value *, 16> seen;
     SmallVector<const Value *, 4> roots;
@@ -4081,10 +4081,11 @@ private:
     return mem.ptr(mem.object(fixed), off);
   }
 
+  // Shared by the safety step, ranking and candidate transitions.
   // Preserve the prefix's SSA bindings and memory outside the complete
   // may-write set. Speculate on fixed slots only if the memory stage
   // validates disjointness from the complete union before any havoc.
-  SmallVector<Term, 2> inductionState(FunctionInfo &fi, Loop *l, memory::State &st) {
+  SmallVector<Term, 2> headerState(FunctionInfo &fi, Loop *l, memory::State &st) {
     auto writes = analysis::headerWrites(*l);
     SmallVector<Term, 8> roots;
     for (const Value *root : writes.roots) {
@@ -4205,23 +4206,26 @@ private:
       if (!containsPointer(ty))
         pre.push_back(enc.fresh(ty, "pre." + phi.getName().str()));
       else if (ty->isPointerTy() && !ty->getPointerAddressSpace())
-        pre.push_back(inductionPointer(fi, l, phi));
+        pre.push_back(headerPointer(fi, l, phi));
       else
         throw Unsupported("a header aggregate or address space without a provenance encoding");
     }
     return pre;
   }
 
+  // A bounded termination tail can additionally use SCEV prefixes or an
+  // acyclic link rank. This is separate from the arbitrary transition used
+  // by ranking and candidate screening, which uses headerState.
   // Cover every header state from iteration first onward. Written objects
   // and phis are fresh unless an affine recurrence proves a prefix containing
   // every earlier write. Bytes outside those prefixes keep their entry values.
   // Throws Unsupported when the existing whole-object policy cannot apply.
-  SmallVector<Term, 2> anyIteration(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
-                                  Term &guard, const encode::Encoder::Facts &facts,
-                                  unsigned first = 0, bool requireLinkRank = false) {
+  SmallVector<Term, 2> boundedRemainder(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
+                                     Term &guard, const encode::Encoder::Facts &facts,
+                                     unsigned first, bool requireLinkRank) {
     BasicBlock *header = l->getHeader();
     if (opts.induction)
-      return inductionState(fi, l, st);
+      return headerState(fi, l, st);
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
     DenseSet<const void *> pointerReadObjects;
@@ -4851,7 +4855,7 @@ private:
   // Under termination, a loop bounded by SCEV ends on every path from its entry
   // (analysis/termination.h), so it needs no unwinding check: at the bound,
   // one iteration from a state that covers the start of every iteration
-  // left (anyIteration) stands for them all, and the paths that leave l in
+  // left (boundedRemainder) stands for them all, and the paths that leave l in
   // it go on after l. Its checks and the loops and calls in it are walked
   // as in any iteration, so the bound decides only the loops neither SCEV
   // nor a null-tested pointer walk can count (#363). False, with nothing
@@ -4867,7 +4871,7 @@ private:
   bool iterateRest(Frame &frame, FunctionInfo &fi, Loop *l, unsigned i) {
     if (opts.property != Property::Termination || summary || iterating)
       return false;
-    // anyIteration overapproximates the prefix, including caller registers
+    // boundedRemainder overapproximates the prefix, including caller registers
     // and globals. A later callee lasso needs a genuinely reachable state,
     // even after this loop has returned, so keep audited graphs concrete.
     if (!stack.empty() && stack.front()->hasFnAttribute("vereda.recurrent.registers"))
@@ -4895,7 +4899,7 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre;
     try {
-      pre = anyIteration(frame, fi, l, st, guard, common(arrivals), i, requireLinkRank);
+      pre = boundedRemainder(frame, fi, l, st, guard, common(arrivals), i, requireLinkRank);
     } catch (const Unsupported &) {
       known->second = false;
       return false;
