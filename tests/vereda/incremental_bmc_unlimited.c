@@ -1,10 +1,12 @@
 // --unlimited-k-steps raises the bound past --max-k-step's 50 until the
 // verdict no longer depends on it: the bug here needs 120 iterations.
-// --k-step 2 checks every other bound and still gets there (#84). The
+// --k-step 2 checks every other bound and still gets there (#84): at 63,
+// the whole finite run fits before the next scheduled bound. The
 // walks print no line per iteration: at each bound they repeat every
 // iteration, and an unbounded run wrote gigabytes of them.
 // RUN: --no-summarize-array-loops --incremental-bmc --unlimited-k-steps --k-step 2
-// EXPECT: Checking bound k = 121$
+// EXPECT: Checking bound k = 63$
+// EXPECT-NOT: Checking bound k = 121$
 // EXPECT-NOT: Checking bound k = 2$
 // EXPECT-NOT: Unwinding loop
 // EXPECT: ^VERIFICATION FAILED$

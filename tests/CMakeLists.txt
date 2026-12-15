@@ -14,6 +14,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-source-congruences PRIVATE libvereda)
   add_test(NAME vereda/source_congruences COMMAND vereda-source-congruences)
   set_tests_properties(vereda/source_congruences PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-guarded-finite guarded_finite.cpp)
+  target_link_libraries(vereda-guarded-finite PRIVATE libvereda)
+  add_test(NAME vereda/guarded_finite COMMAND vereda-guarded-finite)
+  set_tests_properties(vereda/guarded_finite PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-float-miter float_miter.cpp)
   target_link_libraries(vereda-float-miter PRIVATE libvereda)
   add_test(NAME vereda/float_miter COMMAND vereda-float-miter)
@@ -42,6 +46,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-loop-scalar-objects PRIVATE libvereda)
   add_test(NAME vereda/loop_scalar_objects COMMAND vereda-loop-scalar-objects)
   set_tests_properties(vereda/loop_scalar_objects PROPERTIES LABELS vereda TIMEOUT 60)
+  add_executable(vereda-carried-projection carried_projection.cpp)
+  target_link_libraries(vereda-carried-projection PRIVATE libvereda)
+  add_test(NAME vereda/carried_projection COMMAND vereda-carried-projection)
+  set_tests_properties(vereda/carried_projection PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-witness-specification witness_specification.cpp)
   target_link_libraries(vereda-witness-specification PRIVATE libvereda)
   add_test(NAME vereda/witness_specification COMMAND vereda-witness-specification
@@ -105,6 +113,15 @@ if(TARGET libvereda)
   set_tests_properties(vereda/model_dead_reads PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/test_configurations COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_configurations.py")
   set_tests_properties(vereda/test_configurations PROPERTIES LABELS vereda TIMEOUT 30)
+
+  add_executable(vereda-summary-frame-admission summary_frame_admission.cpp)
+  target_link_libraries(vereda-summary-frame-admission PRIVATE libvereda)
+  add_test(NAME vereda/summary_frame_admission COMMAND vereda-summary-frame-admission)
+  set_tests_properties(vereda/summary_frame_admission PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/summary_sparse_witness COMMAND python3
+    "${CMAKE_CURRENT_SOURCE_DIR}/summary_sparse_witness.py"
+    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/summary_sparse_witness PROPERTIES LABELS vereda TIMEOUT 120)
   add_executable(vereda-scalar-summary-trace scalar_summary_trace.cpp)
   target_link_libraries(vereda-scalar-summary-trace PRIVATE libvereda)
   add_test(NAME vereda/scalar_summary_trace COMMAND vereda-scalar-summary-trace)
@@ -173,6 +190,11 @@ if(TARGET libvereda)
     "${CMAKE_CURRENT_SOURCE_DIR}/source_invariants.py"
     $<TARGET_FILE:vereda-source-invariants> "${CMAKE_C_COMPILER}")
   set_tests_properties(vereda/source_invariants PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/exit_binding_witness
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/exit_binding_witness.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+            "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/exit_binding_witness PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/linked_witness COMMAND python3
     "${CMAKE_CURRENT_SOURCE_DIR}/linked_witness.py"
     "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
@@ -181,6 +203,10 @@ if(TARGET libvereda)
     "${CMAKE_CURRENT_SOURCE_DIR}/guarded_witness.py"
     "${PROJECT_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${CMAKE_C_COMPILER}")
   set_tests_properties(vereda/guarded_witness PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/merged_witness COMMAND python3
+    "${CMAKE_CURRENT_SOURCE_DIR}/merged_witness.py"
+    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/merged_witness PROPERTIES LABELS vereda TIMEOUT 180)
   add_test(NAME vereda/pointer_witness COMMAND python3
     "${CMAKE_CURRENT_SOURCE_DIR}/pointer_witness.py"
     "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
