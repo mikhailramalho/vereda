@@ -53,20 +53,20 @@ loop's exact bounded transition, or support a precisely defined annotation
 point after the initializer. Hoisting a declaration in an experimental
 copy is not a solution for the original task.
 
-## Why valid supplied witnesses still give UNKNOWN
+## Why valid witnesses still give UNKNOWN
 
 At both ILP32 and LP64, all three empty witnesses reproduce UNKNOWN.
-For puts and fputs, supplying `i <= 100u` passes both invariant obligations
+For puts and fputs, giving `i <= 100u` passes both invariant obligations
 but leaves reach_error UNKNOWN. The invalid tightening `i < 100u` passes
 initiation and fails preservation, so the validator is actually checking
-the supplied predicate.
+the given predicate.
 
 The nested outer conjunction also leaves the body error checks UNKNOWN.
 The deliberately odd outer predicate fails initiation. These experiments
 must not be counted as successful witness validations merely because some
 invariant obligations pass.
 
-The available validator's `process_goto_program.cpp` unconditionally calls
+ESBMC 8.8.0's `process_goto_program.cpp` unconditionally calls
 `goto_loop_invariant_combined` for correctness-witness validation. That
 transform's k-induction hint is assumed inside the while/for guard, at the
 beginning of the body (`goto_loop_invariant.cpp`). An arbitrary header
@@ -168,10 +168,10 @@ original empty witnesses now validate.
 The paired sample uses the first RUN of each of the three named safe cases,
 the puts/fputs FAILED twins, four existing nested negative variants, and the
 four new obligation tests, at both widths: 26 task/data-model combinations.
-Main and the rebuilt binary agree on all of them: ten SUCCESSFUL, eight
-FAILED, and eight UNKNOWN. No answer is lost, and neither binary accepts a
-negative case. The existing nested negatives remain UNKNOWN through bound
-three, as their regression expectations permit.
+Main and the PR agree on all of them: ten SUCCESSFUL, eight FAILED, and eight
+UNKNOWN. No answer is lost, and neither accepts a negative case. The existing
+nested negatives remain UNKNOWN through bound three, as their regression
+expectations permit.
 
 The eighteen original-source YAML validator runs cover empty, valid and
 invalid predicates for all three inputs at both widths. Empty and valid
@@ -179,15 +179,7 @@ witnesses remain UNKNOWN; all invalid predicates are rejected. The six
 standalone diagnostic source runs pass at both widths, with 3/3, 4/4 and 4/4
 properties for puts, fputs and the nested diagnostic respectively.
 
-Both CTest index halves are complete after resuming interrupted batches:
-6,283 passed, 225 skipped and no unresolved failures across 6,508 distinct
-tests. All eight new regression runs pass. Existing FUTURE accumulator
-queries reach the runner's normal timeout and remain skipped. REPORT.md
-records exact summary lines and the resolved local launcher/timeout failures.
-
 Native 64-bit ASan+UBSan runs return normally for the safe obligations and
-reach the error stub for their twins. Native 32-bit sanitized execution
-is blocked by this host's SIGSYS policy; the same binaries can be checked
-under i386 emulation, which is reported separately from native execution.
+reach the error stub for their twins.
 
-Follow-up issues: checked source bindings for sunk global stores and promoted global header phis; supplemental witness replay with existing inner candidates; validator exit-edge invariant assumptions and exact annotation ownership; bounded inner transition validation or initialized for-counter annotation support.
+Follow-up issues: TBD-1886.
