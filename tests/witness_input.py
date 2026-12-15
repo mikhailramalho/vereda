@@ -160,3 +160,58 @@ check(unbraced_do, [(4, "x % 8u == 0"), (4, "i != 0")],
       absent=("Dropped loop invariant candidate witness entry 1 claim 1",))
 check(unbraced_do.replace("x != 0", "x == 0"), [(4, "i != 0")],
       "Imported 1 witness candidate", status=1)
+
+# An indirect read is a predicate over each arrival's own memory, including
+# its pointer provenance and byte bounds. A rejected claim must leave the
+# original reach-error check in place.
+indirect = """void reach_error(void) { __builtin_trap(); }
+unsigned cells[2];
+unsigned *p;
+void update(void) { p[1] = p[1] * 3u + 8u; }
+int main(void) {
+  p = cells;
+  for (unsigned i = 0; i < 100; ++i) {
+    if (i % 5 == 2 && (p[1] & 7u)) reach_error();
+    update();
+  }
+  return 0;
+}
+"""
+check(indirect, None, status=2)
+check(indirect, [(7, "(p[1] & 7u) == 0")],
+      "Imported 1 witness candidate", "Proved by k-induction")
+check(indirect, [(7, "(cells[1] & 7u) == 0")],
+      "Imported 1 witness candidate", "Proved by k-induction")
+check(indirect, [(7, "(p[1] & 7u) == 1")],
+      "Imported 1 witness candidate", "Dropped loop invariant candidate witness", status=2)
+check(indirect, [(7, "p[2] == 0")],
+      "Imported 1 witness candidate", "Dropped loop invariant candidate witness", status=2)
+check(indirect, [(7, "p[1] == 0")],
+      "Imported 1 witness candidate", "Dropped loop invariant candidate witness", status=2)
+check(indirect.replace("+ 8u", "+ 9u"), [(7, "(p[1] & 7u) == 0")],
+      "Imported 1 witness candidate", status=1)
+
+# Pointer phis must use the incoming value for this arrival, rather than
+# the encoder binding from another visit or from after the loop.
+pointer_phi = indirect.replace("unsigned *p;\n", "").replace(
+    "void update(void)", "void update(unsigned *p)").replace(
+    "  p = cells;", "  unsigned *p = cells;").replace(
+    "    update();", "    update(p);\n    p = p == cells ? cells + 1 : cells;").replace(
+    "p[1]", "*p")
+# The pointee can change, so *p alone is not inductive: both cells need
+# their own preservation obligation before the selected cell can use it.
+check(pointer_phi, [(6, "(*p & 7u) == 0")],
+      "Imported 1 witness candidate", "Dropped loop invariant candidate witness", status=2)
+check(pointer_phi, [(6, "(*p & 7u) == 0"),
+                    (6, "((cells[0] | cells[1]) & 7u) == 0")],
+      "Imported 2 witness candidates", "Proved by k-induction")
+
+# A source pointer bound to a stack allocation denotes its address, not
+# the allocation's contents (the representation used by scalar candidates).
+stack_pointer = indirect.replace("unsigned cells[2];\nunsigned *p;\n", "").replace(
+    "void update(void)", "void update(unsigned *p)").replace(
+    "  p = cells;", "  unsigned cell = 0; unsigned *p = &cell;").replace(
+    "    update();", "    update(p);").replace("p[1]", "*p")
+stack_line = next(i for i, line in enumerate(stack_pointer.splitlines(), 1) if "  for" in line)
+check(stack_pointer, [(stack_line, "(*p & 7u) == 0")],
+      "Imported 1 witness candidate", "Proved by k-induction")

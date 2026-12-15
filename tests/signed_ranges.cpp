@@ -698,4 +698,76 @@ int main() {
     for (auto &[id, b] : expected)
       assert(memo.results.lookup(id) == b && fresh.results.lookup(id) == b);
   }
+  t.setReadRanges(true);
+  // Reads keep the hull of all possible stores and the base, including
+  // both sign halves. Path-local index bounds may exclude a bad store,
+  // but cannot become a global range for this read.
+  auto arrays = (*solver)->mkArraySort(word, word);
+  Term ri = t.symbol("read_index", word);
+  Term table = t.store(t.constArray(word, t.bv(-6, 32)), t.bv(1, 32), t.bv(6, 32));
+  Term value = t.select(table, ri);
+  assert(t.decide(t.smulo(value, t.bv(65025, 32)), {}) == 0);
+  table = t.store(table, t.bv(9, 32), t.bv(40000, 32));
+  value = t.select(table, ri);
+  auto first = [&](const Term &x) -> std::optional<Terms::Bounds> {
+    return x == ri ? std::optional<Terms::Bounds>({0, 5, 0, 5}) : std::nullopt;
+  };
+  Term overflow = t.smulo(value, t.bv(65025, 32));
+  assert(t.decide(overflow, {}) == -1);
+  assert(t.decide(overflow, first) == 0);
+  assert(t.decide(overflow, {}) == -1);
+  Term unknown = t.symbol("unknown_array", arrays);
+  Term partial = t.store(unknown, t.bv(1, 32), t.bv(6, 32));
+  assert(t.decide(t.smulo(t.select(partial, ri), t.bv(65025, 32)), {}) == -1);
+  Term choice = t.symbol("array_choice", (*solver)->mkBoolSort());
+  Term joined = t.ite(choice, table, partial);
+  assert(t.decide(t.smulo(t.select(joined, ri), t.bv(65025, 32)), first) == -1);
+  // A matching symbolic write hides an otherwise unknown base.
+  Term matched = t.store(unknown, ri, t.bv(6, 32));
+  assert(t.decide(t.smulo(t.select(matched, ri), t.bv(65025, 32)), {}) == 0);
+  // Include both array arms and every possibly aliasing symbolic write.
+  Term other = t.store(t.constArray(word, t.bv(7, 32)), t.bv(2, 32), t.bv(8, 32));
+  joined = t.ite(choice, table, other);
+  assert(t.decide(t.smulo(t.select(joined, ri), t.bv(65025, 32)), first) == 0);
+  Term writeIndex = t.symbol("write_index", word);
+  Term aliased = t.store(other, writeIndex, t.bv(40000, 32));
+  assert(t.decide(t.smulo(t.select(aliased, ri), t.bv(65025, 32)), first) == -1);
+  // Unsigned bounds use the same read values, with no signed reinterpretation.
+  auto r = t.range(t.select(other, ri));
+  assert(r && r->lo == 7 && r->hi == 8);
+
+  // Byte-array indices may contain a 32-bit object id above a 64-bit
+  // offset. Stride residues distinguish byte positions; matching low
+  // words alone must never hide an unknown array's other object.
+  auto wideIndex = (*solver)->mkBVSort(96);
+  auto wideArrays = (*solver)->mkArraySort(wideIndex, word);
+  Term offset = t.mul(t.zext(ri, 32), t.bv(4, 64));
+  Term wideTable = t.store(t.constArray(wideIndex, t.bv(0, 32)),
+                          t.bv(llvm::APInt(96, 1).shl(64)), t.bv(40000, 32));
+  Term wideRead = t.concat(t.bv(1, 32), t.add(offset, t.bv(1, 64)));
+  assert(t.decide(t.smulo(t.select(wideTable, wideRead), t.bv(65025, 32)), first) == 0);
+  Term wideUnknown = t.symbol("wide_unknown", wideArrays);
+  wideTable = t.store(wideUnknown, t.concat(t.bv(1, 32), t.bv(0, 64)), t.bv(6, 32));
+  wideRead = t.concat(t.bv(2, 32), t.bv(0, 64));
+  assert(t.decide(t.smulo(t.select(wideTable, wideRead), t.bv(65025, 32)), {}) == -1);
+
+  // A modular product's range must not discharge its overflow check.
+  // Multiplication by INT_MIN wraps into {0, INT_MIN}, but inputs other
+  // than zero and one can still overflow. Check the solver agrees.
+  Term minimum = t.bv(llvm::APInt::getSignedMinValue(32));
+  Term minOverflow = t.smulo(t.select(other, ri), minimum);
+  assert(t.decide(minOverflow, {}) == -1);
+  assert((*solver)->checkSatAssuming({t.solverTerm(minOverflow)}) == camada::CheckResult::SAT);
+  auto zeroOne = [&](const Term &x) -> std::optional<Terms::Bounds> {
+    return x == ri ? std::optional<Terms::Bounds>({0, 1, 0, 1}) : std::nullopt;
+  };
+  assert(t.decide(t.smulo(ri, minimum), zeroOne) == 0);
+  assert(t.decide(t.smulo(minimum, ri), zeroOne) == 0);
+
+  // Cached read hulls cannot change queries outside summary verification.
+  t.setReadRanges(false);
+  assert(!t.range(t.select(other, ri)));
+  t.setReadRanges(true);
+  assert(t.range(t.select(other, ri)));
+
 }

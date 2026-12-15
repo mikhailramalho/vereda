@@ -163,6 +163,7 @@ Term Encoder::assuming(Term e) {
     return e;
   bool same = assumedFacts.same(facts);
   if (!same) {
+    assumedOrders.reset();
     assumedCache.clear();
     assumedNodes.clear();
     assumedFacts = facts;
@@ -176,7 +177,18 @@ Term Encoder::assuming(Term e) {
   // to 3.3 GB by bound 25).
   auto truth = [&](const Term &x) {
     Term v = root(facts, x);
-    return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : decideFloat(x);
+    if (t.isTrue(v)) return 1;
+    if (t.isFalse(v)) return 0;
+    if (int d = decideFloat(x); d >= 0) return d;
+    if (!assumedOrders) {
+      assumedOrders.emplace();
+      facts.forEach([&](auto k, const Fact &f) {
+        if (k.second == 0 && (t.isTrue(f.equal) || t.isFalse(f.equal)))
+          t.addOrderFact(*assumedOrders, reinterpret_cast<const void *>(k.first),
+                         t.isTrue(f.equal));
+      });
+    }
+    return t.orderTruth(*assumedOrders, x);
   };
   // The ranges the last walk found under these facts hold here too: a
   // value built over many steps is then walked one step per query instead
