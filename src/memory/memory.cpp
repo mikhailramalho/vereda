@@ -4754,16 +4754,19 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   // for it. An object's own arrays may choose the shared ones on one side
   // of a join, which the first walk has seen already.
   llvm::DenseSet<const void *> shared;
-  std::function<void(const Term &, std::optional<uint64_t>, std::optional<uint64_t>, bool)> walk =
+  std::function<void(const Term &, std::optional<uint64_t>, std::optional<uint64_t>, bool, bool)> walk =
       [&](const Term &arrays, std::optional<uint64_t> source, std::optional<uint64_t> dest,
-          bool byOffset) {
+          bool byOffset, bool snapshot) {
         llvm::DenseSet<const void *> local, &seen = dest ? local : shared;
         llvm::DenseSet<const void *> replaced = overwritten(arrays);
         std::vector<Term> work{arrays};
         while (!work.empty()) {
           Term e = work.back(), a, i, v, c;
           work.pop_back();
-          if (!seen.insert(e.id()).second || (dest && source == dest && shared.count(e.id())))
+          // Exact shared scans exclude separate partitions. Their shared
+          // suffixes must still supply witnesses for the partition's array.
+          if (!seen.insert(e.id()).second ||
+              (!exact && dest && source == dest && shared.count(e.id())))
             continue;
           if (Term f = t.filledWith(e)) {
             if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv ||
@@ -4782,7 +4785,49 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
               k = Key{*dest, off->getZExtValue()};
             if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv && !replaced.count(e.id()) &&
                 !(k && st.known.find(*k))) {
-              if (byOffset) {
+              if (exact) {
+                // A pointer-bearing store supplies an index to inspect,
+                // but not its current value: a later store may replace it
+                // on just one arm of a join, or at a different, aliasing
+                // index. Read
+                // the current array at the witness instead. This keeps
+                // both branch guards and all symbolic alias equalities.
+                Term current = t.select(arrays, i);
+                auto at = [&](uint64_t o) {
+                  Term holds = byOffset ? t.boolean(true) : into(i, source.value_or(o), integers);
+                  // Known bytes supersede the arrays even when the store
+                  // index is symbolic. Separate partitions supersede the
+                  // shared array for their entire object.
+                  if (!source && st.separate.find({o, 0}))
+                    return;
+                  // A copy's source array is a snapshot, including for
+                  // memmove within one object. New cached source bytes do
+                  // not replace the bytes that the destination received.
+                  if (!snapshot)
+                    st.known.forEach([&](Key k, const State::Cell &) {
+                      if (k.first == source.value_or(o)) {
+                        Term index = byOffset ? t.bv(k.second, ptrBits) : ptr(k);
+                        holds = t.land(holds, t.lnot(t.eq(i, index)));
+                      }
+                    });
+                  bool read = false;
+                  auto xs = candidates(v, integers, &read);
+                  if (read)
+                    xs.insert(xs.end(), exposed.begin(), exposed.end());
+                  for (uint64_t x : xs)
+                    if (x && x < objects.size()) {
+                      uint64_t owner = fieldOwners.lookup(o);
+                      edge(owner ? owner : o, x, t.land(holds, into(current, x, integers)));
+                    }
+                };
+                if (dest) {
+                  if (byOffset || !source || llvm::is_contained(candidates(i), *source))
+                    at(*dest);
+                } else {
+                  for (uint64_t o : candidates(i))
+                    at(o);
+                }
+              } else if (byOffset) {
                 add(*dest, v);
               } else if (source && dest) {
                 std::vector<uint64_t> cs = candidates(i);
@@ -4810,17 +4855,17 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
               // to dest, which a later copy may have taken them into.
               else if (!source || !edge.toObject || *edge.toObject == *source)
                 walk(edge.array, edge.fromObject, dest ? dest : edge.toObject,
-                     edge.byOffset);
+                     edge.byOffset, true);
             }
           } else {
             throw Unsupported("memory whose provenance is not known");
           }
         }
       };
-  walk(st.prov, std::nullopt, std::nullopt, false);
+  walk(st.prov, std::nullopt, std::nullopt, false, false);
   st.separate.forEach([&](Key k, const State::Cell &c) {
     if (!shifts.count(k.first))
-      walk(c.prov, k.first, k.first, owned.count(k.first));
+      walk(c.prov, k.first, k.first, owned.count(k.first), false);
   });
   return to;
 }

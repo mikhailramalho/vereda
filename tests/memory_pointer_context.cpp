@@ -278,10 +278,15 @@ int main() {
     assert(reachSolver);
     Terms rt(**reachSolver);
     Term rg = rt.symbol("reach-choice", (*reachSolver)->mkBoolSort());
+    unsigned reachCheck = 0;
     auto sameReach = [&](Term actual, Term expected) {
+      ++reachCheck;
       assert((*reachSolver)->checkSatAssuming({}) == camada::CheckResult::SAT);
-      assert((*reachSolver)->checkSatAssuming({rt.solverTerm(rt.lnot(rt.eq(actual, expected)))}) ==
-             camada::CheckResult::UNSAT);
+      auto result = (*reachSolver)->checkSatAssuming(
+          {rt.solverTerm(rt.lnot(rt.eq(actual, expected)))});
+      if (result != camada::CheckResult::UNSAT)
+        std::fprintf(stderr, "reach check %u, bits %u\n", reachCheck, bits);
+      assert(result == camada::CheckResult::UNSAT);
     };
     Memory reach(rt, dl);
     auto rs = reach.initial();
@@ -311,6 +316,65 @@ int main() {
     sameReach(lost(), rt.lnot(rg));
     reach.store(rs, staticNext, reach.null(), ptr);
     sameReach(lost(), rt.boolean(true));
+
+    // Current-array witnesses retain a heap edge precisely until a scalar
+    // overwrite aliases its byte range on the taken arm. The symbolic
+    // indices are deliberately distinct terms, so syntactic store pruning
+    // cannot establish either implication of this equivalence.
+    Term slots = reach.allocate(rt.bv(4 * bits / 8, bits), bits / 8,
+                                rt.boolean(true), true, Memory::Kind::Static);
+    reach.set(rs, slots, rt.bv(0, 8), 4 * bits / 8);
+    Term firstIndex = rt.symbol("first-index", (*reachSolver)->mkBVSort(2));
+    Term nextIndex = rt.symbol("next-index", (*reachSolver)->mkBVSort(2));
+    auto indexed = [&](Term index) {
+      return reach.advance(slots, rt.mul(rt.zext(index, bits - 2), rt.bv(bits / 8, bits)));
+    };
+    reach.store(rs, indexed(firstIndex), heap, ptr);
+    // Publish this full-address partition to the shared arrays first.
+    // Repartitioning those same arrays preserves the bytes exactly.
+    uint64_t slotsId = rt.constant(reach.object(slots))->getZExtValue();
+    auto slotArrays = *rs.separate.find({slotsId, 0});
+    rs.data = slotArrays.data;
+    rs.prov = slotArrays.prov;
+    rs.separate.eraseObject(slotsId);
+    auto retained = rs;
+    // A separate partition may retain the shared provenance on one arm.
+    // Its shared suffix still supplies witnesses for the partition's final
+    // array, even though the shared scan excludes superseded partitions.
+    rs.separate.set({slotsId, 0}, {rs.data, rs.prov});
+    sameReach(lost(), rt.boolean(false));
+    rs = retained;
+    auto erased = rs;
+    reach.havoc(erased, slots, std::nullopt, false);
+    erased.separate.set({slotsId, 0}, {
+        rt.ite(rg, rs.data, erased.separate.find({slotsId, 0})->data),
+        rt.ite(rg, rs.prov, erased.separate.find({slotsId, 0})->prov)});
+    rs = erased;
+    sameReach(lost(), rt.lnot(rg));
+    rs = retained;
+    reach.store(rs, indexed(nextIndex), rt.bv(0, bits),
+                llvm::IntegerType::get(ctx, bits));
+    rs = reach.ite(rg, rs, retained);
+    sameReach(lost(), rt.land(rg, rt.eq(firstIndex, nextIndex)));
+    // Cached bytes are newer than symbolic stores in the arrays too.
+    reach.store(rs, slots, reach.null(), ptr);
+    sameReach(lost(), rt.lor(rt.eq(firstIndex, rt.bv(0, 2)),
+                            rt.land(rg, rt.eq(firstIndex, nextIndex))));
+    // A separate partition replaces every older shared-array store.
+    reach.havoc(rs, slots, std::nullopt, false);
+    sameReach(lost(), rt.boolean(true));
+
+    // A copy reads a snapshot. Later cached writes to the source range
+    // cannot erase the pointer bytes copied elsewhere in the same object.
+    Term copySpace = reach.allocate(rt.bv(256, bits), bits / 8,
+                                    rt.boolean(true), true, Memory::Kind::Static);
+    reach.set(rs, copySpace, rt.bv(0, 8), 256);
+    Term sourceSlot = reach.advance(copySpace,
+        rt.mul(rt.zext(firstIndex, bits - 2), rt.bv(bits / 8, bits)));
+    reach.store(rs, sourceSlot, heap, ptr);
+    reach.copy(rs, reach.advance(copySpace, rt.bv(128, bits)), copySpace, 64);
+    reach.set(rs, copySpace, rt.bv(0, 8), 64);
+    sameReach(lost(), rt.boolean(false));
 
     // A projected choice publishes only its possible private objects' rows,
     // leaving an unrelated materialized private address unpublished.
