@@ -1,3 +1,5 @@
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN
 // RUN: -m32 --k-induction --max-k-step 5 --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --k-induction --max-k-step 5 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$

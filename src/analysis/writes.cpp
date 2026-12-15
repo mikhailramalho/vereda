@@ -6,7 +6,6 @@
 
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/ScopeExit.h>
-#include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Analysis/CaptureTracking.h>
@@ -277,112 +276,6 @@ bool framePrivateLocal(const AllocaInst *a) {
   return !tracker.escaped;
 }
 
-bool printfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
-  auto *f = ir::calledFunction(c);
-  StringRef format;
-  if (!f || !f->isDeclaration() || f->getName() != "printf" ||
-      !c.getFunctionType()->isVarArg() || c.getFunctionType()->getNumParams() != 1 ||
-      c.arg_empty() || !getConstantStringInfo(c.getArgOperand(0), format) ||
-      format.contains('$'))
-    return false;
-  unsigned arg = 1;
-  // Match printed's argument consumption, including stars and glibc's %m.
-  for (size_t i = 0; i < format.size() && arg < c.arg_size(); ++i) {
-    if (format[i] != '%' || i + 1 == format.size() || format[++i] == '%')
-      continue;
-    for (; i < format.size() && StringRef("-+ #0'").contains(format[i]); ++i)
-      ;
-    if (i < format.size() && format[i] == '*') {
-      ++arg;
-      ++i;
-    }
-    for (; i < format.size() && isDigit(format[i]); ++i)
-      ;
-    if (i < format.size() && format[i] == '.') {
-      ++i;
-      if (i < format.size() && format[i] == '*') {
-        ++arg;
-        ++i;
-      } else {
-        for (; i < format.size() && isDigit(format[i]); ++i)
-          ;
-      }
-    }
-    for (; i < format.size() && StringRef("hljztLq").contains(format[i]); ++i)
-      ;
-    if (i == format.size() || arg >= c.arg_size())
-      break;
-    // An unrecognized directive could consume a different number of
-    // arguments and hide a later %n from printed's parser.
-    if (!StringRef("diouxXfFeEgGaAcspnmCS").contains(format[i]))
-      return false;
-    if (format[i] == 'm')
-      continue;
-    const Value *a = c.getArgOperand(arg++);
-    if (format[i] == 'n' && a->getType()->isPointerTy())
-      targets.push_back(a);
-  }
-  return true;
-}
-
-bool scanfWrites(const CallBase &c, SmallVectorImpl<const Value *> &targets,
-                 SmallVectorImpl<const Value *> &strings) {
-  auto *f = dyn_cast<Function>(c.getCalledOperand()->stripPointerCasts());
-  if (!f || !f->isDeclaration())
-    return false;
-  StringRef name = f->getName();
-  name.consume_front("__isoc99_");
-  name.consume_front("__isoc23_");
-  unsigned params = name == "scanf" ? 1 : name == "fscanf" || name == "sscanf" ? 2 : 0;
-  StringRef format;
-  if (!params || !c.getFunctionType()->isVarArg() ||
-      c.getFunctionType()->getNumParams() != params || c.arg_size() < params ||
-      !getConstantStringInfo(c.getArgOperand(params - 1), format) || format.contains('$'))
-    return false;
-  unsigned arg = params;
-  for (size_t i = 0; i < format.size(); ++i) {
-    if (format[i] != '%')
-      continue;
-    if (++i == format.size())
-      return false;
-    if (format[i] == '%')
-      continue;
-    bool suppressed = format[i] == '*';
-    i += suppressed;
-    for (; i < format.size() && isDigit(format[i]); ++i)
-      ;
-    for (; i < format.size() && StringRef("hljztLq").contains(format[i]); ++i)
-      ;
-    if (i == format.size() || !StringRef("diouxXnaAeEfFgGcCsS[").contains(format[i]))
-      return false;
-    char conv = format[i];
-    if (conv == '[') {
-      size_t start = i + 1;
-      if (start < format.size() && format[start] == '^')
-        ++start;
-      if (start < format.size() && format[start] == ']')
-        ++start;
-      i = format.find(']', start);
-      if (i == StringRef::npos)
-        return false;
-    }
-    if (suppressed)
-      continue;
-    if (arg == c.arg_size() || !c.getArgOperand(arg)->getType()->isPointerTy())
-      return false;
-    (conv == 's' || conv == 'S' || conv == '[' ? strings : targets)
-        .push_back(c.getArgOperand(arg++));
-  }
-  // Match the bodyless summary's writable fixed pointer arguments too.
-  for (unsigned i = 0; i < params; ++i) {
-    const Value *a = c.getArgOperand(i);
-    auto *g = dyn_cast<GlobalVariable>(a->stripPointerCasts());
-    if (a->getType()->isPointerTy() && !c.onlyReadsMemory(i) && !(g && g->isConstant()))
-      targets.push_back(a);
-  }
-  return true;
-}
-
 namespace {
 
 // The bodyless functions the walker models as writing no memory the loop
@@ -492,7 +385,6 @@ struct Writes {
   LoopWrites result;
   std::string extendedError;
   SmallVector<const AllocaInst *, 4> calleeLocals;
-  SmallVector<const Value *, 4> scanStrings;
   DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
   SmallVector<const CallBase *, 8> callSites;
   SmallSetVector<const Argument *, 4> formals;
@@ -687,14 +579,6 @@ struct Writes {
       return;
     }
     result.directStoresOnly = false;
-    if (printfWrites(c, targets)) {
-      result.printfEffects = true;
-      return;
-    }
-    if (scanfWrites(c, targets, scanStrings)) {
-      result.scanfEffects = true;
-      return;
-    }
     if (inductionExternal(c)) {
       result.externalEffects |= !c.onlyReadsMemory();
       if (!c.onlyReadsMemory())
@@ -1094,9 +978,8 @@ LoopWrites scan(const Loop &l) {
   for (const StoreInst *s : w.result.stores)
     w.result.mayStoreProvenance |=
         storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
-  if (w.result.asmEffects || w.result.printfEffects || w.result.scanfEffects ||
-      w.result.externalEffects || w.result.usesMappedRoots || !w.result.pointerRoots.empty() ||
-      !w.result.pointerSlots.empty()) {
+  if (w.result.asmEffects || w.result.externalEffects || w.result.usesMappedRoots ||
+      !w.result.pointerRoots.empty() || !w.result.pointerSlots.empty()) {
     if (!w.extendedError.empty())
       throw Unsupported(w.extendedError);
     w.rejectRecursion();
@@ -1110,16 +993,6 @@ LoopWrites scan(const Loop &l) {
       w.mapFormals();
       w.mapForeignRoots();
     }
-  }
-  // A string call does not add its own target to the write set. Require
-  // every possible object to be covered by an independent loop write.
-  for (const Value *p : w.scanStrings) {
-    SmallVector<const Value *, 4> objects;
-    getUnderlyingObjects(p, objects);
-    if (objects.empty() || llvm::any_of(objects, [&](const Value *o) {
-          return !w.result.objects.contains(o);
-        }))
-      throw Unsupported("a loop transition with a scanf string target not already havocked");
   }
   return std::move(w.result);
 }
@@ -1231,15 +1104,8 @@ HeaderWrites headerWrites(const Loop &loop) {
         // Bodyless model effects, such as formatted conversion stores,
         // need not be covered by the generic readonly call handling.
         writes.external = true;
-        unsigned params = c->getFunctionType()->getNumParams(), end = c->arg_size();
-        StringRef format;
-        bool fixed = params && params <= end && c->getFunctionType()->isVarArg() &&
-                     getConstantStringInfo(c->getArgOperand(params - 1), format) &&
-                     !format.contains('$');
         writes.implicitWrites = true;
-        if (fixed && (n.ends_with("scanf") || ir::printsFormat(n)))
-          end = params;
-        for (unsigned a = 0; a < end; ++a)
+        for (unsigned a = 0; a < c->arg_size(); ++a)
           if (pointer(a))
             writes.arguments.insert(getUnderlyingObject(c->getArgOperand(a)));
       }
