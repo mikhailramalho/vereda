@@ -26,6 +26,41 @@ int __vereda_c_locale(void);
 void __VERIFIER_assume(int);
 size_t __vereda_object_size(const void *p);
 
+// The complete format "%d" needs neither variadic storage nor an
+// escaping temporary. The IR stage selects this exact specialization so
+// induction can analyse its writes without the general formatter's frame.
+int __vereda_snprintf_d(char *s, size_t n, const char *f, int value) {
+  unsigned magnitude = value < 0 ? 0u - (unsigned)value : (unsigned)value;
+  size_t pos = 0;
+  if (value < 0) {
+    if (n && pos < n - 1)
+      s[pos] = '-';
+    ++pos;
+  }
+  // Every int has at most ten magnitude digits. Expand those positions
+  // explicitly so symbolic magnitudes do not consume a user loop bound.
+#define DIGIT(power)                                                                        \
+  if (magnitude >= (power) || (power) == 1u) {                                                \
+    if (n && pos < n - 1)                                                                   \
+      s[pos] = (char)('0' + magnitude / (power) % 10u);                                       \
+    ++pos;                                                                                 \
+  }
+  DIGIT(1000000000u)
+  DIGIT(100000000u)
+  DIGIT(10000000u)
+  DIGIT(1000000u)
+  DIGIT(100000u)
+  DIGIT(10000u)
+  DIGIT(1000u)
+  DIGIT(100u)
+  DIGIT(10u)
+  DIGIT(1u)
+#undef DIGIT
+  if (n)
+    s[pos < n - 1 ? pos : n - 1] = 0;
+  return (int)pos;
+}
+
 // Byte len of the text goes to s[len] if len < cap. These are macros so
 // that len stays a value, not memory.
 #define PUT(c)                                                                             \

@@ -141,8 +141,8 @@ inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
               "errx", "verr", "verrx", "setlocale", "fdopen", "openat", "openat64", "faccessat",
               "dlsym", "inet_pton", "regcomp", "posix_spawn", "posix_spawnp"},
              0b10)
-      .Cases({"sscanf", "fopen", "fopen64", "freopen", "freopen64", "popen", "rename", "link",
-              "symlink", "setenv", "fnmatch", "getaddrinfo", "tempnam"},
+      .Cases({"sscanf", "__vereda_sscanf_d", "fopen", "fopen64", "freopen", "freopen64", "popen",
+              "rename", "link", "symlink", "setenv", "fnmatch", "getaddrinfo", "tempnam"},
              0b11)
       .Case("strftime", 0b100)
       .Cases({"execl", "execlp", "execle"}, ~0u)

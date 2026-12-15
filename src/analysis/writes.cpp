@@ -397,6 +397,8 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "calloc" ||
          name == "free" || name.starts_with("__vereda_check_") ||
          name == "__vereda_uninitialised" || name == "__vereda_object_size" ||
+         name == "__vereda_c_locale" || name == "__vereda_scan_unsupported" ||
+         name == "__vereda_c_numeric_locale" ||
          name == "__vereda_library_held" ||
          // The walker turns this trap into a check, with no memory write.
          name == "llvm.ubsantrap" ||

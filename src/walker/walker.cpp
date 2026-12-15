@@ -6047,6 +6047,13 @@ private:
                         ir::location(c).display());
     if (name == "__vereda_input_unsupported")
       throw Unsupported("recv or recvfrom flags");
+    if (name == "__vereda_scan_unsupported") {
+      // A symbolic decimal parser can have an infeasible overflow arm,
+      // including in an inductive step. Refuse only a reachable arm.
+      if (unreachable(guard))
+        return t.boolean(false);
+      throw Unsupported("sscanf decimal result out of range");
+    }
     if (name == "__vereda_longjmp_unsupported")
       throw Unsupported("longjmp back past a value its setjmp needs in " +
                         llvm::demangle(c.getFunction()->getName().str()));
@@ -6362,9 +6369,11 @@ private:
                               c.getType()->getIntegerBitWidth(), false));
       return guard;
     }
-    if (name == "__vereda_c_locale") { // for buffered wide output conversions
+    if (name == "__vereda_c_locale" || name == "__vereda_c_numeric_locale") {
       unsigned bits = c.getType()->getIntegerBitWidth();
-      enc.bind(&c, t.ite(cLocale(*c.getModule(), st), t.bv(1, bits), t.bv(0, bits)));
+      StringRef category = name == "__vereda_c_locale" ? "__vereda_c_ctype"
+                                                       : "__vereda_c_numeric";
+      enc.bind(&c, t.ite(cLocale(*c.getModule(), st, category), t.bv(1, bits), t.bv(0, bits)));
       return guard;
     }
     if (name == "__vereda_uninitialised") // keeps LLVM from folding reads of the local

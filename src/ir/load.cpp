@@ -5439,6 +5439,41 @@ static void redirectIoctl(Module &m) {
     }
 }
 
+// Complete single decimal conversions have exact, nonvariadic models.
+// Keep other formats on their existing models, and preserve user bodies.
+static void redirectDecimalIO(Module &m) {
+  LLVMContext &ctx = m.getContext();
+  Type *i32 = Type::getInt32Ty(ctx), *ptr = PointerType::getUnqual(ctx);
+  Type *size = m.getDataLayout().getIntPtrType(ctx);
+  for (StringRef name : {"sscanf", "__isoc99_sscanf", "__isoc23_sscanf", "snprintf"}) {
+    Function *f = m.getFunction(name);
+    if (!f || !f->isDeclaration())
+      continue;
+    for (User *u : make_early_inc_range(f->users())) {
+      auto *c = dyn_cast<CallInst>(u);
+      StringRef format;
+      bool print = name == "snprintf";
+      unsigned fmt = print ? 2 : 1, value = fmt + 1;
+      if (!c || c->getCalledOperand() != f || c->getType() != i32 ||
+          c->arg_size() <= value || c->getArgOperand(0)->getType() != ptr ||
+          c->getArgOperand(value)->getType() != (print ? i32 : ptr) ||
+          (print && c->getArgOperand(1)->getType() != size) ||
+          !getConstantStringInfo(c->getArgOperand(fmt), format) || format != "%d")
+        continue;
+      IRBuilder<> b(c);
+      auto model = print ? m.getOrInsertFunction("__vereda_snprintf_d", i32, ptr, size, ptr, i32)
+                         : m.getOrInsertFunction("__vereda_sscanf_d", i32, ptr, ptr, ptr);
+      SmallVector<Value *, 4> args;
+      for (unsigned i = 0; i <= value; ++i)
+        args.push_back(c->getArgOperand(i));
+      CallInst *call = b.CreateCall(model, args);
+      call->setDebugLoc(c->getDebugLoc());
+      c->replaceAllUsesWith(call);
+      c->eraseFromParent();
+    }
+  }
+}
+
 // Without threads (the walker refuses pthread_create) a thread-local
 // variable's address is the variable's own (#760).
 static void dropThreadLocalAddresses(Module &m) {
@@ -6069,6 +6104,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     }
   }
   redirectIoctl(*module);
+  redirectDecimalIO(*module);
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck, entry))
     return std::move(e);
