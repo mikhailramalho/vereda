@@ -428,20 +428,62 @@ bool copiedInitialisation(const Value *root) {
 
 // A scalar type alone does not exclude provenance: an integer load or a
 // ptrtoint followed by arithmetic can carry an object ID into memory. Only
-// expressions built from literal/fresh scalars and SSA operations on them
-// supply a structural proof that stores cannot add edges to the external
+// expressions built from literal/fresh scalars and SSA operations on them,
+// or loads covered by a separate scalar-cell invariant, supply a structural
+// proof that stores cannot add edges to the external
 // closure. Callee formals require every actual in the complete loop call
 // graph; the loop owner's formals have no such proof.
 using Callers = DenseMap<const Function *, SmallVector<const CallBase *, 4>>;
-bool storedProvenance(const Value *root, const Function *owner, const Callers &callers) {
+
+enum class ScalarReturn { Fresh, Arguments, Memory, Unknown };
+
+// Match the return sources in Walk::call, memoryFunction and Encoder::intrinsic.
+// Memory effects are audited separately: a fresh result does not make a call
+// pure. In particular, readonly says nothing about the provenance of a result.
+ScalarReturn scalarReturn(const CallBase &c, const Function &f) {
+  StringRef name = f.getName();
+  if (f.isIntrinsic()) {
+    if (f.getIntrinsicID() == Intrinsic::objectsize ||
+        f.getIntrinsicID() == Intrinsic::is_constant)
+      return ScalarReturn::Fresh; // constants in the encoder
+    // Memory-free scalar intrinsics compute from their operands. Unsupported
+    // intrinsics still refuse in the walker; never treat one as fresh.
+    return c.doesNotAccessMemory() ? ScalarReturn::Arguments : ScalarReturn::Unknown;
+  }
+  if (ir::stringOperation(name) != ir::StringOperation::None ||
+      name == "__vereda_object_size" || name == "__vereda_c_locale")
+    return ScalarReturn::Memory;
+  if (name == "memcpy" || name == "memmove" || name == "memset")
+    return ScalarReturn::Arguments; // destination, including a mismatched scalar call
+  if (name.starts_with("__VERIFIER_nondet_") && name != "__VERIFIER_nondet_memory")
+    return ScalarReturn::Fresh;
+  // The remaining ordinary declarations use the body's final fresh binding,
+  // including formatted I/O (scan's count is fresh too). Special helpers and
+  // functions that do not bind a result must not borrow this classification.
+  if (inductionExternal(c) && !writesNothing(name, c.arg_size()) &&
+      !name.starts_with("__VERIFIER_") && !name.starts_with("__ubsan_"))
+    return ScalarReturn::Fresh;
+  return ScalarReturn::Unknown;
+}
+
+using ScalarCells = SmallPtrSet<const GlobalVariable *, 16>;
+bool storedProvenance(const Value *root, const Function *owner, const Callers &callers,
+                      const ScalarCells *cells = nullptr) {
   SmallVector<const Value *, 8> work{root};
   SmallPtrSet<const Value *, 16> seen;
   while (!work.empty()) {
     const Value *v = work.pop_back_val();
     if (!seen.insert(v).second || isa<BasicBlock, ConstantInt, ConstantFP>(v))
       continue;
-    if (v->getType()->isPointerTy() || isa<LoadInst>(v))
+    if (v->getType()->isPointerTy())
       return true;
+    if (auto *load = dyn_cast<LoadInst>(v)) {
+      auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+      if (cells && g && cells->contains(g) && load->isSimple() &&
+          load->getType() == g->getValueType())
+        continue;
+      return true;
+    }
     if (auto *a = dyn_cast<Argument>(v)) {
       auto found = callers.find(a->getParent());
       if (a->getParent() == owner || found == callers.end())
@@ -459,11 +501,18 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
       if (!f || !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
         return true;
       if (f->isDeclaration()) {
-        // These paths bind a fresh scalar, independently of the memory
-        // havoc. Other declarations may have special return models.
-        if (!f->getName().starts_with("__VERIFIER_nondet_") &&
-            !f->getName().starts_with("__vereda_unknown_target"))
+        switch (scalarReturn(*c, *f)) {
+        case ScalarReturn::Fresh:
+          break;
+        case ScalarReturn::Arguments:
+          for (const Value *a : c->args())
+            if (!isa<MetadataAsValue>(a))
+              work.push_back(a);
+          break;
+        case ScalarReturn::Memory:
+        case ScalarReturn::Unknown:
           return true;
+        }
         continue;
       }
       // Follow every return just like an SSA merge. This exact site must
@@ -485,6 +534,58 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
       return true;
   }
   return false;
+}
+
+// An inductive provenance invariant for private scalar cells. Opaque calls
+// cannot reach these addresses. Start with scalar initializers and remove any
+// cell whose stores can introduce provenance, until all remaining transfers
+// preserve the invariant together. Inspect the whole module, including stems
+// and every actual of a helper called both before and inside this loop.
+ScalarCells scalarCells(const Function *owner) {
+  const Module &m = *owner->getParent();
+  ScalarCells cells;
+  Callers callers;
+  for (const Function &f : m)
+    for (const Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&i)) {
+        // Assembly can name a global in its text without an LLVM use.
+        if (c->isInlineAsm())
+          return {};
+        if (auto *callee = ir::calledFunction(*c); callee && !callee->isDeclaration())
+          callers[callee].push_back(c);
+      }
+  for (const GlobalVariable &g : m.globals()) {
+    // Internal library state also has implicit writes in the walker.
+    if (g.getName().starts_with("__vereda_") || !g.hasLocalLinkage() || !g.hasInitializer() ||
+        !isa<ConstantInt, ConstantFP>(g.getInitializer()))
+      continue;
+    bool privateCell = all_of(g.users(), [&](const User *u) {
+      if (auto *load = dyn_cast<LoadInst>(u))
+        return load->isSimple() && load->getPointerOperand() == &g &&
+               load->getType() == g.getValueType();
+      if (auto *store = dyn_cast<StoreInst>(u))
+        return store->isSimple() && store->getPointerOperand() == &g &&
+               store->getValueOperand()->getType() == g.getValueType();
+      return false;
+    });
+    if (privateCell)
+      cells.insert(&g);
+  }
+  bool changed;
+  do {
+    SmallVector<const GlobalVariable *, 8> remove;
+    for (const GlobalVariable *g : cells)
+      for (const User *u : g->users())
+        if (auto *store = dyn_cast<StoreInst>(u);
+            store && storedProvenance(store->getValueOperand(), owner, callers, &cells)) {
+          remove.push_back(g);
+          break;
+        }
+    changed = !remove.empty();
+    for (const GlobalVariable *g : remove)
+      cells.erase(g);
+  } while (changed);
+  return cells;
 }
 
 struct Writes {
@@ -1177,7 +1278,6 @@ HeaderWrites headerWrites(const Loop &loop) {
   auto scan = [&](const Instruction &i) {
     if (auto *s = dyn_cast<StoreInst>(&i)) {
       stores.push_back(s);
-      writes.addsEdges |= !s->getValueOperand()->getType()->isIntegerTy();
     } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
       roots.push_back(r->getPointerOperand());
       writes.addsEdges = true;
@@ -1247,6 +1347,12 @@ HeaderWrites headerWrites(const Loop &loop) {
       writes.unknown = true;
   };
   scanHeader(loop, callers, scan);
+  // An integer can carry an object ID just as a pointer can. Only bound
+  // opaque-call provenance to the initial closure when every ordinary store
+  // has a provenance-free source, using the complete set of callee actuals.
+  auto cells = scalarCells(owner);
+  for (const StoreInst *s : stores)
+    writes.addsEdges |= storedProvenance(s->getValueOperand(), owner, callers, &cells);
 
   // Resolve both reads and writes through every call site. A second
   // offset for the same formal may be a recursive shift. In that case

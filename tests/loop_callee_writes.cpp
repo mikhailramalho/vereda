@@ -60,6 +60,25 @@ static void rejects(const std::string &defs, const std::string &body,
   assert(rejected);
 }
 
+static void scalarSource(const std::string &defs, const std::string &body, bool provenance) {
+  inspect(defs, body, [=](auto &w, auto &owner, auto &) {
+    assert(w.externalEffects && w.mayStoreProvenance == provenance);
+    DominatorTree dt(owner);
+    LoopInfo li(dt);
+    auto header = vereda::analysis::headerWrites(**li.begin());
+    assert(header.external && header.addsEdges == provenance);
+  });
+}
+
+static void headerEdges(const std::string &defs, const std::string &body, bool edges,
+                        const std::string &entry = "") {
+  inspect(defs, body, [=](auto &, auto &owner, auto &) {
+    DominatorTree dt(owner);
+    LoopInfo li(dt);
+    assert(vereda::analysis::headerWrites(**li.begin()).addsEdges == edges);
+  }, "ptr %p, ptr %q", entry);
+}
+
 static const std::string Step = R"(
 define void @step(ptr captures(none) %p) {
   store i32 1, ptr %p
@@ -160,13 +179,87 @@ int main() {
   }, "ptr %p", R"(
     %bits = ptrtoint ptr %p to i32
     %value = call i32 @identity(i32 %bits))");
-  // A scalar result from an ordinary call has not been proved provenance-free.
-  inspect(scalarForwarding + "\ndeclare i32 @ordinary()", R"(
+  // Ordinary bodyless calls bind fresh scalars, independently of their writes.
+  scalarSource(scalarForwarding + "\ndeclare i32 @ordinary()", R"(
     %value = call i32 @ordinary()
     call void @forward(i32 %value)
-    call void @external())", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.mayStoreProvenance);
-  });
+    call void @external())", false);
+  for (const char *name : {"printf", "scanf"}) {
+    scalarSource(scalarForwarding + "\ndeclare i32 @" + name + "(ptr, ...)",
+            "%value = call i32 (ptr, ...) @" + std::string(name) + R"((ptr null)
+    call void @forward(i32 %value)
+    call void @external())", false);
+  }
+  // A memory-free intrinsic is derived, so a pointer hidden in its scalar
+  // argument must survive both the intrinsic and the forwarding helper.
+  for (bool pointer : {false, true}) {
+    scalarSource(scalarForwarding + "\ndeclare i32 @llvm.bswap.i32(i32)",
+            std::string(pointer ? "%bits = ptrtoint ptr %p to i32\n" : "") +
+            "%value = call i32 @llvm.bswap.i32(i32 " + (pointer ? "%bits" : "7") + R"()
+    call void @forward(i32 %value)
+    call void @external())", pointer);
+  }
+  // Readonly memory and internal state queries are not fresh scalar sources.
+  for (const char *name : {"strlen", "__vereda_object_size"}) {
+    scalarSource(scalarForwarding + "\ndeclare i32 @" + name + "(ptr) memory(read)",
+            "%value = call i32 @" + std::string(name) + R"((ptr %p)
+    call void @forward(i32 %value)
+    call void @external())", true);
+  }
+  // Return classification does not remove the separate model-effect refusal.
+  rejects("declare i32 @__vereda_c_locale() memory(read)\ndeclare void @external()", R"(
+    %value = call i32 @__vereda_c_locale()
+    store i32 %value, ptr @g
+    call void @external())", "call to __vereda_c_locale");
+  const std::string cell = R"(
+    @cell = internal global i32 0
+    declare void @external()
+    define void @save(i32 %value) {
+      store i32 %value, ptr @cell
+      ret void
+    })";
+  // The stem and loop call the same helper. A loop-only actual set must not
+  // certify the cell when the stem put an encoded pointer into it.
+  for (bool pointer : {false, true})
+    headerEdges(cell, R"(
+      %old = load i32, ptr @cell
+      %value = add i32 %old, 1
+      call void @save(i32 %value)
+      call void @external())", pointer,
+      pointer ? "%bits = ptrtoint ptr %p to i32\ncall void @save(i32 %bits)"
+              : "call void @save(i32 0)");
+  // Passing a cell's address to an opaque call invalidates the invariant.
+  headerEdges(cell + "\ndeclare void @escape(ptr)", R"(
+      %old = load i32, ptr @cell
+      call void @save(i32 %old)
+      call void @escape(ptr @cell))", true);
+  headerEdges(cell, R"(
+      %old = load i32, ptr @cell
+      call void @save(i32 %old)
+      call void asm sideeffect "", ""()
+      call void @external())", true);
+  headerEdges(R"(
+      @__vereda_state = internal global i32 0
+      declare void @external())", R"(
+      %old = load i32, ptr @__vereda_state
+      store i32 %old, ptr @g
+      call void @external())", true);
+  // Removing an unsafe cell must also remove cells that depend on its loads.
+  headerEdges(cell + R"(
+    @other = internal global i32 0
+    define void @copy() {
+      %old = load i32, ptr @other
+      store i32 %old, ptr @cell
+      ret void
+    }
+    define void @poison(ptr %p) {
+      %bits = ptrtoint ptr %p to i32
+      store i32 %bits, ptr @other
+      ret void
+    })", R"(
+      %old = load i32, ptr @cell
+      store i32 %old, ptr @g
+      call void @external())", true);
   inspect(R"(
     declare float @__VERIFIER_nondet_float()
     declare void @external()
