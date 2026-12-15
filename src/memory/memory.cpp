@@ -672,7 +672,8 @@ Term Memory::fromAddress(Term a) {
   if (const APInt *c = t.constant(a); c && !c->isZero() && !t.constant(r)) {
     Term none = t.eq(object(r), t.bv(0, ObjBits));
     firstPageOf.try_emplace(r.id(), r, none);
-    constantOf.try_emplace(r.id(), r, none);
+    if (c->uge(FirstPage))
+      constantOf.try_emplace(r.id(), r, none);
   }
   return r;
 }
@@ -1097,7 +1098,7 @@ Term Memory::firstPage(Term root, bool constantOnly) {
       const APInt *off = t.constant(offset(p));
       if (program)
         memo[p.id()] = t.boolean(false);
-      else if (off && !off->isZero())
+      else if (off && !off->isZero() && (!constantOnly || off->uge(FirstPage)))
         memo[p.id()] = t.eq(obj, t.bv(0, ObjBits));
       else if (constantOnly)
         memo[p.id()] = t.boolean(false);
@@ -3143,12 +3144,11 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
     // ite(ok, p, null).
     Term obj = object(v);
     Term made = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(t.eq(offset(v), t.bv(0, ptrBits))));
-    // A constant address that names no object keeps that mark, on the
-    // paths where it is one: where an object may lie at that address, the
-    // mark is the condition that none does. One in the first page needs no
-    // mark, as a load finds it invalid from its bits, so a pointer that may
-    // be null, moved by a constant, is stored as an integer.
-    Term none = t.land(firstPage(v, true), t.uge(address(v), t.bv(FirstPage, ptrBits)));
+    // A constant address past the first page that names no object keeps
+    // that mark, on the paths where it is one: where an object may lie at
+    // that address, the mark is the condition that none does. One in the
+    // first page needs no mark, as a load finds it invalid from its bits.
+    Term none = firstPage(v, true);
     Term madeProv = t.ite(none, t.bv(NoObjectProvenance, ObjBits), t.bv(IntProvenance, ObjBits));
     noObjectStored |= !t.isFalse(t.land(made, none));
     storeBytes(st, p, address(v), t.ite(made, madeProv, obj));
@@ -3360,13 +3360,19 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // converted now, as a fresh conversion would be (#75).
       // The environment's bytes read as the integer they hold, so that a
       // union's two views agree: a small one is an invalid pointer.
-      Term env = t.eq(obj, t.bv(EnvProvenance, ObjBits)), a = bits;
-      Term noObject = t.eq(obj, t.bv(NoObjectProvenance, ObjBits));
+      // Only the provenances the bytes may hold are tested, so that a
+      // program that never writes one pays nothing for it.
+      auto is = [&](int64_t v) {
+        return mayBe(obj, v) ? t.eq(obj, t.bv(v, ObjBits)) : t.boolean(false);
+      };
+      Term env = is(EnvProvenance), a = bits;
+      Term noObject = is(NoObjectProvenance);
       Term isInt = t.lor(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), noObject),
-                         t.lor(t.eq(obj, t.bv(RuntimeProvenance, ObjBits)), tame));
-      Term r = t.isTrue(isInt)  ? fromAddress(a)
+                         t.lor(is(RuntimeProvenance), tame));
+      Term conv = t.isFalse(isInt) ? Term() : fromAddress(a);
+      Term r = t.isTrue(isInt)  ? conv
                : t.isFalse(isInt) ? ptr(obj, t.sub(bits, base(obj)))
-                                  : t.ite(isInt, fromAddress(a), ptr(obj, t.sub(bits, base(obj))));
+                                  : t.ite(isInt, conv, ptr(obj, t.sub(bits, base(obj))));
       // r == null() iff a == 0 and isInt, or bits == 0 and obj == 0: avoids
       // both fromAddress(a) and select(bases, obj), while still
       // distinguishing a wild out-of-bounds pointer (obj != 0, bits == 0)
@@ -3385,8 +3391,11 @@ Term Memory::load(State &st, Term p, Type *ty) {
             mayBe(obj, GarbageProvenance))
           low = t.land(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), tame),
                        t.ult(t.sub(bits, t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
-        if (!mayBe(obj, NoObjectProvenance))
-          noObject = t.boolean(false);
+        // A stored constant address that named no object names one now
+        // if an object allocated since covers it, as a fresh conversion of
+        // the address, unstored, would (#75).
+        if (!t.isFalse(noObject))
+          noObject = t.land(noObject, t.eq(object(conv), t.bv(0, ObjBits)));
         firstPageOf.try_emplace(r.id(), r, t.lor(low, noObject));
         constantOf.try_emplace(r.id(), r, noObject);
       }

@@ -775,10 +775,11 @@ private:
   // page, which they know: the environment's never is, nor a stored null.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> firstPageOf;
   // Where p is in object 0 at an offset in 1 .. FirstPage - 1, or at a
-  // constant nonzero one, through its choices; with constantOnly, only the
-  // latter.
+  // constant nonzero one, through its choices; with constantOnly, only a
+  // constant one past the first page.
   encode::Term firstPage(encode::Term p, bool constantOnly = false);
-  // A pointer a load made -> where it was stored at a constant address.
+  // A pointer a load or fromAddress made -> where it is a constant address
+  // past the first page that names no object.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> constantOf;
   // Whether a provenance term may be v, through choices, stores and fills.
   bool mayBe(encode::Term prov, int64_t v);
