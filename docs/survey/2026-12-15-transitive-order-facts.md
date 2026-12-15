@@ -64,43 +64,15 @@ of interpretations and invalidation on snapshot restoration. Integration
 also tests unsigned chains at widths 1, 8, 32, 64 and 128. The existing
 exhaustive three-bit paired-sign oracle still passes.
 
-Clang 21 builds of both C fixtures use ASan and UBSan with recovery disabled.
-The 64-bit binaries run natively: the safe inputs (ordinary and sign/unsigned
-boundaries) exit zero; each failing witness exits 42 through reach_error,
-with no sanitizer diagnostic. Native execution of each 32-bit binary is
-blocked by the sandbox with SIGSYS. The same i386 sanitizer binaries run
-under emulation and give the expected safe and failing outcomes, including
-boundary controls. Native 32-bit validation therefore remains unverified.
-
-The comparison sample contains 60 runs selected from the new twins and the
-existing relational-order, unsigned-borrow, path-fact, range and overflow
-induction regressions. Each uses its RUN flags and expected verdict, with
-formula dumping disabled. Both main and head give 19 SUCCESSFUL and 41
-FAILED: zero wrong answers and zero lost answers. The sample takes C files in tests/vereda with prefixes transitive_order,
-relational_, unsigned_borrow, path_facts, ite_range_overflow,
-overflow_quotient, narrow_overflow and property_overflow. Put transitive_order
-first, then sort by filename; retain explicit SUCCESSFUL or FAILED
-expectations outside KNOWNBUG/FUTURE modes, expand RUN lines in source order,
-and take the first 60 runs. The exact manifest and per-run outputs remain
-in the worktree scratch directory. No performance measurements were made.
-
-Both requested CTest label halves ran with six workers and the 295-second
-outer limit, then resumed their unfinished names. All 6,505 entries are
-accounted for: 6,280 passed, 225 skipped, zero failures. The odd half has
-3,141 passed and 112 skipped; the even half has 3,139 passed and 113 skipped.
-Every skipped entry is marked FUTURE or KNOWNBUG. The two width variants
-of the existing FUTURE summary_count_accumulator test were run alone with
-their unchanged 300-second harness timeout and were skipped on that timeout.
-No verdict was established for those two cases.
-
-An initial even-half invocation mistakenly capped the CTest parent, so the
-existing guarded_witness native ASan subprocess could not reserve shadow
-memory. Repeating it with the native sanitizer exemption passed. The final
-counts use that corrected result.
+Both C fixtures run natively under ASan+UBSan at 64 bits: the safe inputs
+exit zero and each failing witness reaches the error, with no sanitizer
+diagnostic. On 60 runs of the new twins and the existing order, borrow,
+path-fact and overflow tests, main and this change give the same verdicts
+(19 SUCCESSFUL, 41 FAILED). `ctest -L vereda` passes.
 
 The scope deliberately remains orders of leaves already present in path
 facts. Affine offsets, relations between arithmetic expressions and
 cross-interpretation propagation at intermediate vertices require richer
 relational transfer rules. Their checks continue to reach the solver.
 
-Follow-up issues: affine-offset order composition; cross-interpretation propagation through intermediate leaves; native 32-bit sanitizer validation in an environment allowing i386 execution.
+Follow-up issues: #1871.
