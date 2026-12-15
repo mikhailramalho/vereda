@@ -70,10 +70,6 @@ struct LoopWrites {
   // A callee formal was lifted through call-site actuals. Even a union of
   // known objects or private locals must retain the extended policy.
   bool usesMappedRoots = false;
-  // Bodyless printf also havocs external state before its scalar %n stores.
-  bool printfEffects = false;
-  // Bodyless scanf has the same external havoc and explicit conversion stores.
-  bool scanfEffects = false;
   // Inline asm needs a pointer-closed header havoc, including external state.
   bool asmEffects = false;
   bool asmExternal = false;
@@ -106,17 +102,6 @@ bool localAddressCaptured(const llvm::AllocaInst *a);
 // Capture proof allowing bounded integer round trips and stores into frame
 // locals whose bytes and addresses cannot be observed.
 bool framePrivateLocal(const llvm::AllocaInst *a);
-
-// Recognize the constant, non-positional printf form handled by the walker.
-// Append its %n destinations in format order. Other printf forms stay refused.
-bool printfWrites(const llvm::CallBase &c,
-                  llvm::SmallVectorImpl<const llvm::Value *> &targets);
-
-// Recognize scalar and string targets of constant scanf-family formats.
-// Strings require an independent whole-object havoc.
-bool scanfWrites(const llvm::CallBase &c,
-                 llvm::SmallVectorImpl<const llvm::Value *> &targets,
-                 llvm::SmallVectorImpl<const llvm::Value *> &strings);
 
 // Recognize calls using the generic bodyless-call summary. Argument roots
 // still require the arbitrary header state's structural validation. Allocation

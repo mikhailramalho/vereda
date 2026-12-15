@@ -3828,42 +3828,40 @@ private:
     if (!sum.element && !sum.fold)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
-    if (sum.boundedInner || !sum.nestedCallees.empty()) {
-      SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
-      for (Function *f : sum.nestedCallees)
-        for (Loop *inner : info(*f).li)
-          nested.push_back(inner);
-      while (!nested.empty()) {
-        Loop *sub = nested.pop_back_val();
-        auto *owner = sub->getHeader()->getParent();
-        auto &nestedInfo = info(*owner);
-        // Only a bound is needed here. boundedBackedges also estimates
-        // concrete unrolling work and rejects defined calls; the effect
-        // audit has already visited those callees and queued their loops.
-        // The frame probe below must still complete without a path cut.
-        auto *bound = dyn_cast<SCEVConstant>(
-            loopsFor(nestedInfo, *owner).scev().getConstantMaxBackedgeTakenCount(sub));
-        if (!bound || bound->getAPInt().ugt(UnrolledChecks))
-          return false;
-        uint64_t be = bound->getAPInt().getZExtValue();
-        // The iteration we summarise must reach its store: a cut inner loop
-        // would otherwise leave an unwritten array at the outer loop's exit.
-        std::optional<int> pragma;
-        if (opts.pragmaBounds) {
-          pragma = getOptionalIntLoopAttribute(sub, "llvm.loop.unroll.count");
-          if (!pragma && getBooleanLoopAttribute(sub, "llvm.loop.unroll.enable"))
-            pragma = 0;
-        }
-        auto set = opts.loopBounds.find(
-            {ir::functionAt(sub->getStartLoc(), owner->getName()).str(),
-             nestedInfo.loopNumber.lookup(sub)});
-        unsigned limit = pragma                         ? *pragma
-                         : set != opts.loopBounds.end() ? set->second
-                                                        : opts.unwind;
-        if (limit && be >= limit)
-          return false;
-        nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
+    SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
+    for (Function *f : sum.nestedCallees)
+      for (Loop *inner : info(*f).li)
+        nested.push_back(inner);
+    while (!nested.empty()) {
+      Loop *sub = nested.pop_back_val();
+      auto *owner = sub->getHeader()->getParent();
+      auto &nestedInfo = info(*owner);
+      // Only a bound is needed here. boundedBackedges also estimates
+      // concrete unrolling work and rejects defined calls; the effect
+      // audit has already visited those callees and queued their loops.
+      // The frame probe below must still complete without a path cut.
+      auto *bound = dyn_cast<SCEVConstant>(
+          loopsFor(nestedInfo, *owner).scev().getConstantMaxBackedgeTakenCount(sub));
+      if (!bound || bound->getAPInt().ugt(UnrolledChecks))
+        return false;
+      uint64_t be = bound->getAPInt().getZExtValue();
+      // The iteration we summarise must reach its store: a cut inner loop
+      // would otherwise leave an unwritten array at the outer loop's exit.
+      std::optional<int> pragma;
+      if (opts.pragmaBounds) {
+        pragma = getOptionalIntLoopAttribute(sub, "llvm.loop.unroll.count");
+        if (!pragma && getBooleanLoopAttribute(sub, "llvm.loop.unroll.enable"))
+          pragma = 0;
       }
+      auto set = opts.loopBounds.find(
+          {ir::functionAt(sub->getStartLoc(), owner->getName()).str(),
+           nestedInfo.loopNumber.lookup(sub)});
+      unsigned limit = pragma                         ? *pragma
+                       : set != opts.loopBounds.end() ? set->second
+                                                      : opts.unwind;
+      if (limit && be >= limit)
+        return false;
+      nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
     }
     bool readRanges = t.readRanges();
     if (sum.element)
@@ -4686,16 +4684,11 @@ private:
       throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
     // Opaque havoc initializes bytes. A conditional call or asm may leave
     // them uninitialized, so it cannot supply the pre-state's init flags.
-    if ((writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
-         writes.externalEffects) && opts.uninitCheck) {
-      StringRef effect = writes.asmEffects    ? "inline asm"
-                         : writes.scanfEffects ? "scanf"
-                         : writes.printfEffects ? "printf"
-                                                : "an external call";
+    if ((writes.asmEffects || writes.externalEffects) && opts.uninitCheck) {
+      StringRef effect = writes.asmEffects ? "inline asm" : "an external call";
       throw Unsupported("a loop transition with " + effect.str() + " under --ub-uninit-check");
     }
-    bool extended = memoryStep || writes.asmEffects || writes.printfEffects || writes.scanfEffects ||
-                    writes.externalEffects ||
+    bool extended = memoryStep || writes.asmEffects || writes.externalEffects ||
                     writes.usesMappedRoots || !writes.pointerRoots.empty() ||
                     !writes.pointerSlots.empty();
     if (extended && !writes.scalarOnly)
@@ -4808,8 +4801,7 @@ private:
         throw Unsupported("a loop transition with a varying or unbound pointer root");
       roots.push_back(enc.bound(v));
     }
-    if (writes.asmExternal || (writes.asmEffects && (writes.printfEffects || writes.scanfEffects ||
-                                                     writes.externalEffects))) {
+    if (writes.asmExternal || (writes.asmEffects && writes.externalEffects)) {
       roots.push_back(mem.outside());
       for (GlobalVariable *g : externs)
         roots.push_back(enc.value(g));
@@ -4992,15 +4984,14 @@ private:
       if (writes.asmExternal)
         localeUnknown = true;
     }
-    if (writes.printfEffects || writes.scanfEffects || writes.externalEffects) {
+    if (writes.externalEffects) {
       // Scalar loop stores cannot add pointer edges. The external call's
       // closure includes scalar argument roots and the pointers it can retain
       // across later iterations, just as in the actual bodyless-call summary.
       // No stdout object is synthesized: only declared external globals and
       // outside memory exist.
       SmallVector<Term, 8> external{mem.outside()};
-      if (writes.externalEffects)
-        external.append(roots.begin(), roots.end());
+      external.append(roots.begin(), roots.end());
       for (GlobalVariable *g : externs)
         external.push_back(enc.value(g));
       mem.havocCall(after, external, {}, true, true);
@@ -5008,8 +4999,7 @@ private:
         mem.havoc(after, enc.value(errnoObject));
       // An earlier generic call can have changed the locale before the
       // arbitrary header too, not just when this iteration reaches it.
-      if (writes.externalEffects)
-        localeUnknown = true;
+      localeUnknown = true;
     }
     // Check the actual memory effect too: field storage can make distinct
     // object IDs share a containing object. Equality of the complete loaded
@@ -5021,7 +5011,7 @@ private:
         throw Unsupported("a loop transition changing a loaded pointer's slot");
     }
     // The closure was read before havoc. In addition to planned stores,
-    // external/format calls and asm can change its links through outside
+    // external calls and asm can change its links through outside
     // memory, external globals, errno or asmObjects. Validate every complete
     // link pointer against the state after all those effects, too.
     for (const LoadedSlot &slot : linkSlots) {
