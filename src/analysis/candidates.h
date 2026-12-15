@@ -50,6 +50,7 @@ struct Candidate {
   // holds at the header), or an integer value the loop does not change: a
   // constant, an argument, or an instruction in a block that strictly
   // dominates header. The step ignores a candidate with any other value.
+  // Operand widths match the sum unless zeroExtendTerms is set.
   std::vector<std::pair<const llvm::Value *, llvm::APInt>> terms;
   llvm::SmallVector<llvm::ConstantRange, 1> allowed;
   // When present, take the unsigned remainder of the wrapping linear sum
@@ -82,8 +83,13 @@ struct Candidate {
   // if an alias changes the offset, the provenance may still be preserved.
   bool objectsOnly = false;
 
+  // Zero-extend each integer operand to the coefficient width before the
+  // wrapping sum. Ordinary candidates continue to require identical widths.
+  bool zeroExtendTerms = false;
+
   bool operator==(const Candidate &other) const {
     return header == other.header && witness == other.witness &&
+           zeroExtendTerms == other.zeroExtendTerms &&
            objectsOnly == other.objectsOnly &&
            pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
            prefixStore == other.prefixStore && terms == other.terms &&
@@ -159,7 +165,16 @@ struct Candidate {
 
 // Unsigned hulls of the base walk's header observations, in visit order.
 // These supply proposals only. Even a singleton needs both step obligations.
-using HeaderRanges = llvm::MapVector<const llvm::Value *, llvm::ConstantRange>;
+struct HeaderDifference {
+  const llvm::Value *left;
+  const llvm::Value *right;
+  llvm::SmallVector<llvm::ConstantRange, 2> allowed;
+};
+struct HeaderRanges : llvm::MapVector<const llvm::Value *, llvm::ConstantRange> {
+  // Keep separate arrival ranges: joining the initializer with a backedge
+  // can erase a useful disjunction. These remain unchecked proposals.
+  std::vector<HeaderDifference> differences;
+};
 using WitnessRanges = llvm::MapVector<const llvm::BasicBlock *, HeaderRanges>;
 
 // The marked module must outlive the candidates.

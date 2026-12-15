@@ -190,9 +190,11 @@ bool refutedByValues(const Candidate &c, const CandidateValues &values) {
       known = &constant->getValue();
     else if (auto it = values.find(value); it != values.end())
       known = &it->second;
-    if (!known || known->getBitWidth() != width || coefficient.getBitWidth() != width)
+    if (!known || coefficient.getBitWidth() != width ||
+        (known->getBitWidth() != width &&
+         (!c.zeroExtendTerms || known->getBitWidth() > width)))
       return false;
-    sum += coefficient * *known;
+    sum += coefficient * known->zextOrTrunc(width);
   }
   if (c.modulus) {
     if (c.modulus->getBitWidth() != width || c.modulus->isZero())
