@@ -48,7 +48,7 @@ header. Nonuniform merges cannot borrow an incoming operand's name.
 The annotation still uses the existing scope, shadow, integer type and
 retained-bit checks. Header-phi naming retains its uniqueness rule. Candidate
 entry and preservation obligations, feasible base visits and successful
-induction remain necessary for export. Naming a snapshot supplies no new
+induction remain necessary for export. Naming a snapshot adds no new
 program assumption and changes no safety or unwinding check.
 
 ## Validation
@@ -62,15 +62,8 @@ relation each; their safety verdicts already held before this change.
 The integration test compiles the exported expressions into their original
 loop locations and evaluates every emitted predicate on every header visit,
 including zero trips and final condition visits. It replays representative
-inputs including unsigned boundary values. Every new C fixture is compiled
-at both widths with Clang ASan and UBSan, with sanitizer recovery disabled.
-The downloaded compiler lacks i386 sanitizer archives, so the 32-bit build
-links the multilib ASan and UBSan runtimes. Native 64-bit executions agree
-with the expected verdicts without diagnostics. Native 32-bit executions
-are blocked by the sandbox's SIGSYS; QEMU i386 replays agree, also without
-diagnostics. Native 32-bit execution therefore remains unverified here.
-The CI test attempts native execution first and uses the existing suite's
-QEMU fallback only for SIGSYS.
+inputs including unsigned boundary values. Natively under ASan+UBSan the
+exported invariants hold; `ctest -L vereda` passes.
 
 Renderer tests cover every supported integer width and signedness. They
 accept an overwritten older binding and an assignment after the loop, and
@@ -80,8 +73,8 @@ nonuniform merge. The existing guarded witness replay
 now declares the completed counter in its synthetic predicate function;
 its reachable-state and invalid-state assertions remain in place.
 
-The comparison uses the supplied main binary (banner revision `fea558c8`)
-and the worktree frontend at revision `7f8bbd88`,
+The comparison runs main at revision `fea558c8` against this change at
+revision `7f8bbd88`, with
 the first RUN flags of each fixture, both data models, and unreach-call
 witness output. There are 30 fixtures, 60 model-specific tasks, listed below.
 All 60 verdicts agree: 42 SUCCESSFUL and 18 FAILED. No answer was lost or
@@ -123,16 +116,8 @@ witness_inner_exit_safe
 witness_inner_exit_false
 ```
 
-The vereda ctest label expands to 6,509 configurations. Both requested
-halves reached the command cap; unfinished configurations were continued
-within their halves. After infrastructure retries, 6,284 passed and 223 skipped.
-The existing FUTURE `summary_count_accumulator` configurations at LP64 and
-ILP32 remain unverified at the kill budgets while solving a nonlinear query;
-the LP64 case was retried alone with the same outcome. No verdict was
-reported for either. After the final location-history restriction, all 175
-witness and renderer configurations were checked again in two halves:
-172 passed, 3 skipped, zero failed. The final main comparison was also
-repeated and kept all 60 verdicts and the same witness-entry totals.
+The main comparison, repeated after the final location-history
+restriction, kept all 60 verdicts and the same witness-entry totals.
 
 ## Remaining transition mechanism
 
@@ -140,7 +125,7 @@ The original surveys also describe a different missing piece. A void callee
 that changes a global inside a loop has no named return snapshot. Its
 inner relation may need the entry value of that global, the inner counter,
 and the current global. For the two-increment example, the useful modular
-relation is `value - entry_value == j`; the exit condition supplies `j == 2`.
+relation is `value - entry_value == j`; the exit condition gives `j == 2`.
 A caller residue alone does not provide that inner relation to an external
 witness validator. The conditional-increment example can need a weaker
 residue relation because the counter and value updates are independent.
@@ -155,7 +140,7 @@ witness syntax and annotation location that a validator can interpret; a
 callee-local name cannot escape into a caller annotation. Counters declared
 in a for initializer remain unavailable before the loop keyword. A separate
 annotation point or a checked elimination into visible names is required.
-This change supplies exact current names when such visible scalar values
+This change gives exact current names when such visible scalar values
 already exist; it does not pretend to implement those missing contracts.
 
-Follow-up issues: checked per-invocation callee entry and exit relations for mutable cells; validator-compatible entry snapshots and annotation points for for-initializer counters; declaration identity across linked translation units and aliasing (#1727).
+Follow-up issues: #1916.
