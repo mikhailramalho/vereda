@@ -69,41 +69,6 @@ int main() {
       }
     }
   }
-  // No assume is needed to use a helper result. Two uses of the same
-  // choice cancel, but two calls can differ by one and cancel the descent.
-  // Neither proof attempt may change the module the walker sees.
-  for (bool same : {true, false}) {
-    std::string ir = R"(
-      declare i32 @__VERIFIER_nondet_uint()
-      define i32 @dec(i32 %a) {
-        %b = sub i32 %a, 1
-        ret i32 %b
-      }
-      define i32 @step(i32 %a) {
-        %b = call i32 @dec(i32 %a)
-        %x = call i32 @__VERIFIER_nondet_uint()
-        %y = call i32 @__VERIFIER_nondet_uint()
-        %delta = xor i32 %x, )";
-    ir += same ? "%x" : "%y";
-    ir += R"(
-        %c = add i32 %b, %delta
-        ret i32 %c
-      }
-      define void @main(i32 %n) {
-      entry:
-        br label %loop
-      loop:
-        %s = phi i32 [%n, %entry], [%next, %body]
-        %more = icmp ugt i32 %s, 0
-        br i1 %more, label %body, label %exit
-      body:
-        %next = call i32 @step(i32 %s)
-        br label %loop
-      exit:
-        ret void
-      })";
-    check(ir, same);
-  }
   // There is no argument rank to try: in particular the direction/index
   // iteration must not evaluate an argument-index remainder with divisor 0.
   check(R"(

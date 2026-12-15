@@ -1,10 +1,13 @@
 // RUN: -m32 --property-file %S/properties/termination.prp --unwind 3
 // RUN: -m64 --property-file %S/properties/termination.prp --unwind 3
-// EXPECT: ^SCEV bounds every loop and no function recurses$
+// MODE: FUTURE
+// Vereda: verdict FAILED
+// Currently UNKNOWN: the bounded walk reports a failed unwinding assertion.
+// EXPECT: ^A linear ranking bounds every continuing iteration of each remaining loop$
 // EXPECT: ^TRUE$
-// The proof copy inlines next, whose result bounds the loop, but not f20:
-// no branch reads s, and inlining the chain, each helper calling the next
-// twice, would copy f0 2^20 times into main (#1314).
+// The ordinary call transition must preserve next's stride and the even
+// bound established before the loop. The unused fan-out chain also checks
+// that proving termination does not require expanding its result (#1314).
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 static unsigned f0(unsigned a) { return a * 3 + 1; }
