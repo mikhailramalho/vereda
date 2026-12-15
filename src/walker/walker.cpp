@@ -2570,7 +2570,9 @@ private:
       // temporaries must never become independent scalar transition inputs.
       SmallVector<Term, 4> values;
       for (auto [copy, original] : c.witness->inputs)
-        values.push_back(input(original));
+        // A debug binding to an alloca is the source pointer's address.
+        // Scalar candidates use an alloca to mean its contents instead.
+        values.push_back(isa<AllocaInst>(original) ? enc.value(original) : input(original));
       auto mark = enc.markBindings();
       auto *outside = std::exchange(enc.outsideInputs, nullptr);
       auto undo = make_scope_exit([&] {
@@ -2579,9 +2581,33 @@ private:
       });
       for (auto [binding, value] : zip(c.witness->inputs, values))
         enc.bind(binding.first, value);
-      for (Instruction *i : c.witness->instructions)
-        enc.encode(*i);
-      return enc.value(c.witness->result);
+      for (auto [binding, global] : c.witness->addresses)
+        enc.bind(binding, mem.global(global));
+      memory::State snapshot = a.mem;
+      Term valid = t.boolean(true);
+      for (Instruction *i : c.witness->instructions) {
+        if (auto *load = dyn_cast<LoadInst>(i)) {
+          Term p = enc.value(load->getPointerOperand());
+          uint64_t n = mem.layout().getTypeStoreSize(load->getType()).getFixedValue();
+          // Invalid witness reads refute the candidate, independently of
+          // the property. They never prune a program path or add a program
+          // violation. Require positive evidence of tracked, live storage.
+          valid = t.land(valid, mem.readable(snapshot, p, n));
+          valid = t.land(valid, mem.aligned(p, load->getAlign().value()));
+          valid = t.land(valid, mem.isInitialised(snapshot, p, n));
+          if (t.isFalse(valid))
+            return valid;
+          try {
+            enc.bind(load, mem.load(snapshot, p, load->getType()));
+          } catch (const Unsupported &) {
+            // A detached expression that the memory representation cannot
+            // evaluate is unusable evidence, not a limitation of the program.
+            return t.boolean(false);
+          }
+        } else
+          enc.encode(*i);
+      }
+      return t.land(valid, enc.value(c.witness->result));
     }
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;

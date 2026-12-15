@@ -1221,6 +1221,24 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   return t.land(real, t.lnot(fits));
 }
 
+Term Memory::readable(const State &st, Term p, uint64_t n) {
+  if (ptrBits < 64 && n >= (uint64_t(1) << ptrBits))
+    return t.boolean(false);
+  Term known = t.boolean(false), len = t.bv(n, ptrBits);
+  for (uint64_t o : candidates(p, /*integers=*/false)) {
+    if (!o || o >= objects.size() || objects[o].unchecked ||
+        isa_and_nonnull<Function>(objects[o].constant))
+      continue;
+    const auto &obj = objects[o];
+    Term fits = t.land(t.ule(len, obj.size),
+                      t.ule(offset(p), t.sub(obj.size, len)));
+    Term here = t.land(t.eq(object(p), t.bv(o, ObjBits)), obj.exists);
+    known = t.lor(known, t.land(here, fits));
+  }
+  std::vector<uint64_t> locals;
+  return t.land(known, t.lnot(t.lor(freed(st, p), expired(st, p, locals))));
+}
+
 void Memory::setLibraryHeld(Term p) {
   for (uint64_t o : candidates(p))
     if (o < objects.size() && objects[o].kind == Kind::Heap)
