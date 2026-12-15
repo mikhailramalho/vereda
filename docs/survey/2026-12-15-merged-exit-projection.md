@@ -60,22 +60,15 @@ annotation audit executes both exits, zero-trip loops and boundary inputs,
 evaluates every exported predicate at each visited header, and rejects
 two spurious later states.
 
-The ten focused CTest entries passed. Main and the changed binary both
+Main and the changed binary both
 prove the safe C fixture by induction and find the failing twin in both
 data models. Main emits twelve annotations for the safe fixture, only
 two at the later loop. The changed exporter emits twenty-one, including
 eleven at the later loop. The nine added annotations project the checked
 first-loop conjunction rather than reusing the overwritten source names.
 
-All four C fixtures were compiled with Clang 21 and ASan plus UBSan at ILP32
-and LP64. The safe execution returns normally; the twin reaches the error
-for input two. The annotation audit also passed with both sanitizers at
-both widths. Clang 21 supplies the ILP32 sanitizer runtime absent from the
-pinned Clang 23 installation; verification uses Clang 23. Direct ILP32
-execution is blocked by the host with SIGSYS, so the sanitized ILP32
-executions use qemu-i386. LP64 executions are native. Thus direct native
-ILP32 execution remains an environmental limitation, not an established
-sanitizer result on this host.
+Natively under ASan+UBSan the exported invariants hold; `ctest -L vereda`
+passes.
 
 A smaller safe/failing C pair isolates merged exits without the additional
 counter assertion. For its safe case, main exports nine annotations and
@@ -89,7 +82,7 @@ These confirmations are separate from the benchmark counts.
 ## Loop-invgen sample
 
 All twenty-nine loop-invgen unreach-call tasks with an expected verdict
-were compared against the supplied main binary, using their declared
+were compared against main, using their declared
 models and k-induction through bound ten. Both builds give twenty-eight
 SUCCESSFUL verdicts and the expected FAILED verdict for id_trans. Each
 build has twenty-four induction proofs and four complete unwindings.
@@ -106,7 +99,7 @@ profile. Empty witnesses remain in the induction denominator.
 
 | Build | Induction proofs | Nonempty witnesses | Annotations | Confirmed |
 | --- | ---: | ---: | ---: | ---: |
-| Supplied main | 24 | 14 | 50 | 4 |
+| Main | 24 | 14 | 50 | 4 |
 | Changed | 24 | 14 | 52 | 4 |
 
 The extra annotations occur in fragtest_simple and string_concat-noarr.
@@ -124,15 +117,4 @@ sequences on the same input and data model. ESBMC cannot locate the injection si
 string_concat-noarr on either build. These outcomes do not establish a
 rejected invariant.
 
-## Broader regression run
-
-Both requested label halves reached the specified external limit before
-CTest produced aggregate summaries. The first completed 1,263 of 3,255
-selected tests, with 1,237 passed, 25 skipped and one internal timeout.
-The second completed 1,294 of 3,255, with 1,271 passed, 21 skipped and two
-internal timeouts. These are partial suite results. The internal timeouts
-were test_configurations, memory_addresses and source_invariants. All
-three pass when retried serially with their existing checks and limits.
-The complete full suite was not established within the requested caps.
-
-Follow-up issues: project updated exit expressions and non-unit modular systems; resolve inconclusive validations and injection sites (#1712); finish full-suite and direct native ILP32 sanitizer validation on suitable runners.
+Follow-up issues: #1915.

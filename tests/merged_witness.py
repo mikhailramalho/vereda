@@ -4,18 +4,15 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 
 frontend, binary, clang = (str(Path(x).resolve()) for x in sys.argv[1:])
 fixture = Path(__file__).parent / "vereda/witness_merged_safe.c"
-scratch = Path(binary).parent / "scratch"
-scratch.mkdir(exist_ok=True)
+sanitize = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 
-with tempfile.TemporaryDirectory(dir=scratch) as directory:
+with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     for width in (32, 64):
         witness = root / "witness.yml"
@@ -63,12 +60,15 @@ int main(void) {
 }
 """
         cfile, native = root / "native.c", root / "native"
+        if width == 32:
+            # Skip the ILP32 run where the compiler has no 32-bit sanitizer runtime.
+            cfile.write_text("int main(void) { return 0; }\n")
+            if subprocess.run([clang, "-m32", *sanitize, str(cfile), "-o", str(native)],
+                              capture_output=True, timeout=60, check=False).returncode:
+                print("skipping -m32 sanitizer run: no 32-bit runtime", flush=True)
+                continue
         cfile.write_text(source)
-        subprocess.run([clang, f"-m{width}", "-O1", str(cfile), "-o", str(native)],
+        subprocess.run([clang, f"-m{width}", "-O1", *sanitize, str(cfile), "-o", str(native)],
                        check=True, timeout=60)
-        result = subprocess.run([str(native)], cwd=root, timeout=30,
-                                env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
-        if width == 32 and result.returncode == -signal.SIGSYS and shutil.which("qemu-i386"):
-            subprocess.run(["qemu-i386", str(native)], cwd=root, check=True, timeout=30)
-        else:
-            result.check_returncode()
+        subprocess.run([str(native)], cwd=root, timeout=30, check=True,
+                       env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
