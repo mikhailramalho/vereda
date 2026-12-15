@@ -133,8 +133,7 @@ The long-based INT64_MIN fixture correctly becomes safe with 32-bit long, and
 Clang rejects the __int128 fixture for i386. These are width-specific fixture
 limitations; they do not establish an incorrect verifier answer.
 
-Individual before/after outcomes and remaining execution limitations are
-recorded in REPORT.md. The duplicate do twins were removed in favor of #1840's safe and
+The duplicate do twins were removed in favor of #1840's safe and
 failing fixtures; macro and unbraced do coverage remains in witness_input.py. Its relational
 do safe/failing cases also retain the removed twins' distinct relation between
 two changing locals.
