@@ -358,12 +358,6 @@ public:
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
-        // A static loop cannot be both a sequential transition and an
-        // inner unrolling in the same walk.
-        for (Loop *inner : inductionInnerLoops)
-          if (!inner->getParentLoop() &&
-              inductionContexts.contains({inner->getHeader()->getParent(), 0}))
-            throw Unsupported("k-induction with both outer and inner calls to a loop");
         auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
         inductionLoop = info(selected).li.getLoopFor(opts.inductionHeader);
         if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
@@ -2319,7 +2313,7 @@ private:
   // unrolling keeps its cuts in assumed iterations; a reachable cut may
   // request an arbitrary-iteration transition on a subsequent walk.
   void inductionInner(Loop *l) {
-    if (l == inductionLoop)
+    if (l == inductionLoop && !opts.inductionHeader)
       throw Unsupported("k-induction needs one outer loop, entered once");
     inductionInnerLoops.insert(l);
     for (Loop *inner : l->getSubLoops())
@@ -2333,7 +2327,7 @@ private:
                       DenseSet<const Function *> &done, unsigned body) {
     if (active.contains(&f))
       throw Unsupported("k-induction through recursion");
-    if (!inductionContexts.insert({&f, body}).second)
+    if (!inductionContexts.insert({&f, unsigned(body != 0)}).second)
       return;
     active.insert(&f);
     for (Loop *l : info(f).li) {
@@ -3200,6 +3194,19 @@ private:
     return nested;
   }
 
+  // LoopInfo describes a static header. Its role in this walk also depends
+  // on the active calls: the same header can be sequential here and nested
+  // at another invocation. A caller suspended at a loop-body call keeps that
+  // context until the callee returns, including through loop-free wrappers.
+  bool innerInvocation(const Loop *l) {
+    if (l->getParentLoop())
+      return true;
+    return llvm::any_of(callStack, [&](const Caller &caller) {
+      CallBase *call = caller.state.call;
+      return info(*call->getFunction()).li.getLoopFor(call->getParent()) != nullptr;
+    });
+  }
+
   bool stateless(Loop *l) {
     return l->getHeader()->phis().empty() && registerNest(l);
   }
@@ -3214,7 +3221,7 @@ private:
     }
     // Other invocations of the same IR loop are ordinary sequential loops.
     // Their exits feed the selected call, or end the path after its step.
-    if (opts.induction && l == inductionLoop &&
+    if (opts.induction && l == inductionLoop && !innerInvocation(l) &&
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
              [](const Caller &caller) { return caller.state.call; })))) {
@@ -3254,12 +3261,12 @@ private:
       innerTransition(frame, fi, l);
       return;
     }
-    if (opts.induction && inductionInnerLoops.contains(l) &&
+    if (opts.induction && innerInvocation(l) &&
         is_contained(opts.abstractInner, header)) {
       innerTransition(frame, fi, l);
       return;
     }
-    if (opts.inductionHeader && !inductionInnerLoops.contains(l)) {
+    if (opts.inductionHeader && !innerInvocation(l)) {
       if (checkingInduction) {
         frame.arrivals.erase(header);
       } else {
@@ -3279,7 +3286,7 @@ private:
     // Under termination such a path is the violation, so the loop unrolls
     // and the bound's unwinding check reports it.
     if (opts.property != Property::Termination &&
-        !(opts.induction && inductionInnerLoops.contains(l)) && endless(fi, l)) {
+        !(opts.induction && innerInvocation(l)) && endless(fi, l)) {
       frame.arrivals.erase(header);
       return;
     }
@@ -3297,7 +3304,7 @@ private:
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
     if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start)) {
+        !(opts.induction && innerInvocation(l)) && summarise(frame, fi, l, start)) {
       uncheckedCandidates(l);
       return;
     }
@@ -3339,7 +3346,7 @@ private:
         if (n->getAPInt().ule(SmallConstantLoop))
           knownBackedges = n->getAPInt().getZExtValue();
     uint64_t maxBackedges = 0;
-    bool inner = opts.induction && inductionInnerLoops.contains(l);
+    bool inner = opts.induction && innerInvocation(l);
     if (opts.maxBoundedUnroll && !start && (!opts.induction || inner)) {
       uint64_t work = 0;
       maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
@@ -5083,7 +5090,7 @@ private:
       cut.loopHeader = static_cast<const Loop *>(key)->getHeader();
     if (isLoop && opts.innerCuts) {
       auto *l = static_cast<const Loop *>(key);
-      if (inductionInnerLoops.contains(const_cast<Loop *>(l))) {
+      if (innerInvocation(l)) {
         std::pair<size_t, const BasicBlock *> cut{claims.lookup({key, nullptr}), l->getHeader()};
         if (!is_contained(*opts.innerCuts, cut))
           opts.innerCuts->push_back(cut);
@@ -5610,7 +5617,7 @@ private:
         if (f && f->isDeclaration() && f->getName().starts_with("__VERIFIER_nondet_") &&
             call->getParent() == bb && isa<ConstantInt>(cmp->getOperand(1))) {
           Loop *l = info(*bb->getParent()).li.getLoopFor(bb);
-          if (l && inductionInnerLoops.contains(l) && l->getHeader() == bb &&
+          if (l && innerInvocation(l) && l->getHeader() == bb &&
               l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1))) {
             *opts.partialInner = true;
             taken[l->contains(br->getSuccessor(0)) ? 0 : 1] = t.boolean(false);
@@ -8956,11 +8963,16 @@ bool InductionCalls::next(Path &path) const {
   return false;
 }
 
-InductionCalls::Path InductionCalls::firstRepeated(const BasicBlock &header) const {
+InductionCalls::Path InductionCalls::firstPath(const BasicBlock &header) const {
   Path path;
   extendPath(*this, header.getParent(), path);
-  if (llvm::none_of(path, [&](const CallBase *c) {
-        return incoming.at(ir::calledFunction(*c)).size() > 1;
+  // A sole direct use at every level establishes one invocation, so keep
+  // the retained single-invocation walk. Count all uses, including calls
+  // from loop bodies absent from incoming: a unique outside path need not
+  // be the only dynamic invocation. Non-call uses remain conservative.
+  if (llvm::all_of(path, [](const CallBase *c) {
+        const Function *f = ir::calledFunction(*c);
+        return f->hasOneUse() && isa<CallBase>(*f->user_begin());
       }))
     path.clear();
   return path;
@@ -8999,7 +9011,7 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry, InductionCalls
     for (Function *callee : reverse(callees))
       pending.push_back(callee);
   }
-  if (headers.size() == 1 && calls->firstRepeated(*headers.front()).empty())
+  if (headers.size() == 1 && calls->firstPath(*headers.front()).empty())
     headers.clear();
   return headers;
 }

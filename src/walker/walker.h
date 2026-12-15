@@ -160,7 +160,7 @@ struct Options {
   bool simplePath = false;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
-  // For a repeated header, select one invocation by its calls, innermost first.
+  // Select a sequential invocation by its calls, innermost first.
   std::vector<const llvm::CallBase *> inductionPath;
   // Inner loops whose reachable checked cut requested a transition instead.
   std::vector<const llvm::BasicBlock *> abstractInner;
@@ -197,8 +197,9 @@ struct Options {
 struct InductionCalls {
   using Path = std::vector<const llvm::CallBase *>;
   std::map<const llvm::Function *, Path> incoming;
-  // Empty for a unique invocation.
-  Path firstRepeated(const llvm::BasicBlock &header) const;
+  // Empty when every function on the path has just one direct use. Count
+  // loop-body and non-call uses too before treating an invocation as unique.
+  Path firstPath(const llvm::BasicBlock &header) const;
   bool next(Path &path) const;
 };
 
