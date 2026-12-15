@@ -1,0 +1,18 @@
+// RUN: -m32 --property-file %S/properties/valid-memsafety.prp
+// RUN: -m64 --property-file %S/properties/valid-memsafety.prp
+// EXPECT: ^TRUE$
+// A conditional no-object mark survives a store and a correlated load.
+#include <stdlib.h>
+extern int __VERIFIER_nondet_int(void);
+struct S { int *p; };
+struct S slot;
+int main(void) {
+  int value = 0;
+  struct S *s = &slot;
+  int take = __VERIFIER_nondet_int();
+  s->p = take ? (int *)0x2000 : &value;
+  int r = 0;
+  if (!take)
+    r = *s->p;
+  return r;
+}

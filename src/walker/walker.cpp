@@ -377,7 +377,7 @@ public:
         throw Unsupported("k-induction needs one unnested loop, entered once");
     }
     for (Argument &arg : f.args())
-      enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str()));
+      enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str(), true));
     Module &m = *f.getParent();
     mem.reuseFreed = m.getModuleFlag("vereda.address-compares");
     // A global only declared is defined outside the program, which knows
@@ -575,7 +575,7 @@ public:
       }
     Frame frame;
     frame.traceInvocation = trace.nextInvocation();
-    frame.arrivals[&header].push_back({guard, {}, mem.initial(), {}});
+    frame.arrivals[&header].push_back({guard, {}, mem.initial(false), {}});
     transitions = &out;
     stack.push_back(&f);
     transition(frame, fi, l);
@@ -902,11 +902,23 @@ private:
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
       return;
-    if (f.arg_size() >= 3 && f.getArg(2)->getType()->isPointerTy())
-      t.addConstraint(t.lnot(mem.equal(enc.value(f.getArg(2)), mem.null())));
     Term argc = enc.value(f.getArg(0));
     unsigned bits = mem.pointerBits(), w = argc.width();
     uint64_t bytes = f.getParent()->getDataLayout().getPointerSize();
+    // envp: an array of pointers the runtime wrote, null after the last
+    // (POSIX), each to a string outside the program.
+    if (f.arg_size() >= 3 && f.getArg(2)->getType()->isPointerTy() && !f.getArg(2)->use_empty()) {
+      Term n = t.symbol("envc", t.solver().mkBVSort(bits));
+      uint64_t cap = (uint64_t(1) << (bits - 2)) / bytes - 1;
+      t.addConstraint(t.ule(n, t.bv(cap, bits)));
+      Term size = t.mul(t.add(n, t.bv(1, bits)), t.bv(bytes, bits));
+      Term envp = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(2)),
+                               memory::Memory::Kind::Static);
+      mem.runtimePointers(st, envp, size);
+      mem.store(st, mem.advance(envp, t.mul(n, t.bv(bytes, bits))), mem.null(),
+                f.getArg(2)->getType());
+      enc.bind(f.getArg(2), envp);
+    }
     t.addConstraint(t.sle(t.bv(1, w), argc));
     if (f.getArg(1)->use_empty())
       return;
@@ -925,6 +937,7 @@ private:
     Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)),
                              memory::Memory::Kind::Static);
     enc.bind(f.getArg(1), argv);
+    mem.runtimePointers(st, argv, size);
     Type *ptrTy = f.getArg(1)->getType();
     // The null after the arguments, even past the modelled entries (#1689).
     // Stored first, so that the entries stored below at known offsets hide
@@ -945,12 +958,12 @@ private:
                 Type::getInt8Ty(ctx));
       // argv[0] is always an argument: argc is at least 1, so argv[1] is
       // one or the null after them, never an entry past the object (an
-      // unknown pointer the string reads of github_1533 searched).
-      Term index = t.bv(i, w), past = i == 1 ? mem.null() : mem.load(st, at, ptrTy);
-      mem.store(st, at,
-                i == 0 ? arg
-                       : t.ite(t.slt(index, argc), arg, t.ite(t.eq(index, argc), mem.null(), past)),
-                ptrTy);
+      // unknown pointer the string reads of github_1533 searched). An entry
+      // past the null keeps the environment's bytes (memory.h).
+      Term index = t.bv(i, w);
+      auto written = st;
+      mem.store(written, at, i == 0 ? arg : t.ite(t.slt(index, argc), arg, mem.null()), ptrTy);
+      st = i <= 1 ? written : mem.ite(t.sle(index, argc), written, st);
     }
   }
 
@@ -4755,7 +4768,7 @@ private:
       // Scalar stores cannot add pointer IDs. The new roots were proved
       // integer-only, while known roots retain the existing static proof.
       memory::State whole = after;
-      mem.havoc(whole, plan.pointer);
+      mem.havoc(whole, plan.pointer, std::nullopt, false);
       if (prefixes[index].empty()) {
         after = std::move(whole);
       } else {
@@ -4770,7 +4783,7 @@ private:
               bound = size->getZExtValue();
               fits = t.land(fits, t.ule(prefix.length, t.bv(*bound, mem.pointerBits())));
             }
-            mem.havoc(partial, prefix.pointer, prefix.length, bound);
+            mem.havoc(partial, prefix.pointer, prefix.length, bound, false);
           }
           after = mem.ite(fits, partial, whole);
         } catch (const Unsupported &) {
@@ -5796,7 +5809,7 @@ private:
           mem.havoc(st, enc.value(errnoObject));
       }
       if (!c.getType()->isVoidTy())
-        enc.bind(&c, enc.fresh(c.getType(), "asm@" + ir::location(c).str()));
+        enc.bind(&c, enc.fresh(c.getType(), "asm@" + ir::location(c).str(), true));
       return guard;
     }
     Function *callee = ir::calledFunction(c);
@@ -6093,7 +6106,7 @@ private:
                                   s.mkArraySort(s.mkBVSort(summary->index.width()),
                                                 enc.sort(c.getType()))),
                          summary->index)
-              : enc.fresh(c.getType(), nondet.tag);
+              : enc.fresh(c.getType(), nondet.tag, true);
       enc.bind(&c, v);
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without
@@ -6480,7 +6493,7 @@ private:
     if (print)
       printed(c, f, tag(), guard, st, *printInput);
     if (!c.getType()->isVoidTy())
-      enc.bind(&c, enc.fresh(c.getType(), tag()));
+      enc.bind(&c, enc.fresh(c.getType(), tag(), true));
     return guard;
   }
 

@@ -8,5 +8,6 @@ int main(int argc, char **argv, char **envp)
 }
 // Imported from ESBMC regression/esbmc/github_10382
 // RUN: --multi-property
-// EXPECT: ^\s*SUCCESS\s+\[main\.null-pointer-dereference\.1\]
+// EXPECT: ^\s*SUCCESS\s+\[main\.array-bounds-violated\.\d+\]\s+line\s+5\s
+// EXPECT: ^\s*SUCCESS\s+\[main\.array-bounds-violated\.\d+\]\s+line\s+6\s
 // EXPECT: ^VERIFICATION SUCCESSFUL$
