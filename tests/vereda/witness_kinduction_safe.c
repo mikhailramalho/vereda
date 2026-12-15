@@ -1,4 +1,6 @@
-// Preserve the source recurrence even when LLVM folds its parity check.
+// A k-induction proof under unreach-call writes a correctness witness: an
+// invariant_set with a separately checked parity invariant over the source
+// recurrence, kept even when LLVM folds its parity check.
 // RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --witness -
 // RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --witness -
 // EXPECT: Proved by k-induction

@@ -6070,7 +6070,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        const std::set<std::string> &uncheckedSanitizers,
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
-                                       WitnessBits *bits, bool witnessLocals) {
+                                       WitnessBits *bits, bool witnessLocals,
+                                       std::function<void(Module &)> beforeCombine) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
@@ -6178,8 +6179,11 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
-  // Keep this witness-only anchoring next to the pre-combine preparation
-  // (beforeCombine when #1862 lands), before the first InstCombine.
+  if (beforeCombine)
+    beforeCombine(*module);
+  // Keep this witness-only anchoring next to the pre-combine preparation,
+  // after beforeCombine has observed the unanchored IR, before the first
+  // InstCombine.
   auto witnessAnchors = bits ? keepWitnessState(*module) : SmallVector<WeakTrackingVH, 4>();
   if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)"))
     return std::move(e);

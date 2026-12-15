@@ -1825,6 +1825,7 @@ static int run(int argc, char **argv) {
   if (!vlaSizeCheck || property != Property::All)
     unchecked.insert("vla-bound");
   vereda::ir::WitnessBits witnessBits;
+  std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
@@ -1840,7 +1841,12 @@ static int run(int argc, char **argv) {
                        ubPointerCheck && ubPointerRelationCheck && property == Property::All,
                        multiProperty, property == Property::Termination, endOverflows,
                        kInduction && property == Property::UnreachCall && !witnessFile.empty()
-                           ? &witnessBits : nullptr, !invariantMarkers.empty());
+                           ? &witnessBits : nullptr, !invariantMarkers.empty(),
+                       [&](Module &m) {
+                         sourceCongruences.clear();
+                         if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
+                           sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
+                       });
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
@@ -2677,6 +2683,30 @@ static int run(int argc, char **argv) {
           collect(cs);
         for (const auto &derived : vereda::analysis::carriedInvariants(checked))
           emit(derived);
+        for (const auto &source : sourceCongruences) {
+          auto *header = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(source.header));
+          if (!header)
+            continue;
+          DominatorTree dt(*header->getParent());
+          LoopInfo loops(dt);
+          auto *loop = loops.getLoopFor(header);
+          if (!loop || loop->getHeader() != header || !loop->getStartLoc())
+            continue;
+          auto loc = vereda::ir::location(loop->getStartLoc(), header->getParent()->getName());
+          auto ordered = loops.getLoopsInPreorder();
+          bool unique = count_if(ordered, [&](Loop *other) {
+            auto point = other->getStartLoc();
+            if (!point || point.getInlinedAt())
+              return false;
+            auto candidate = vereda::ir::location(point, header->getParent()->getName());
+            return candidate.file == source.location.file &&
+                   candidate.line == source.location.line && candidate.col == source.location.col;
+          }) == 1;
+          if (loc.file == source.location.file && loc.line == source.location.line &&
+              loc.col == source.location.col && loc.function == source.location.function &&
+              !loop->getStartLoc().getInlinedAt() && unique && reached(header))
+            invariants.push_back({source.location, source.expression});
+        }
       }
       // Only the complete proof discharges every program property. The
       // table excludes internal hypotheses and open base unwinding cuts.
