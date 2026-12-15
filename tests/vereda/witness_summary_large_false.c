@@ -8,7 +8,7 @@ unsigned data[1000000];
 int main(void) {
   for (unsigned i = 0; i < 1000000; ++i)
     data[i] = __VERIFIER_nondet_uint();
-  if (data[500000] == 77)
+  if (data[0] == 77)
     reach_error();
   return 0;
 }

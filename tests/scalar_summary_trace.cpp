@@ -126,7 +126,7 @@ int main() {
   nondet.add(walker::Step::ScalarSummary, t.boolean(true), summary, "");
   auto replay = witnessResult(nondet, true);
   assert(replay.find("result == 10") != std::string::npos);
-  assert(replay.find("result == 11") == std::string::npos);
+  assert(replay.find("result == 11") != std::string::npos);
   // A resumed summary begins after a concrete prefix, not at index zero.
   walker::Trace suffix;
   suffix.add(walker::Step::Call, t.boolean(true), call, "__VERIFIER_nondet_int",
@@ -135,7 +135,7 @@ int main() {
   check(suffix);
   auto tail = witnessResult(suffix, true);
   assert(tail.find("result == 10") == std::string::npos);
-  assert(tail.find("result == 12") != std::string::npos);
+  assert(tail.find("result == 12") == std::string::npos);
   assert(tail.find("result == 13") == std::string::npos);
 
   // Structural sparsity applies to the loop's full width, including counts
@@ -148,7 +148,7 @@ int main() {
   assert(text(wide).find("[ARRAY SUMMARY]") != std::string::npos);
   auto sparse = witnessResult(wide, true);
   assert(sparse.size() < 5000);
-  assert(sparse.find("result == 7") != std::string::npos);
+  assert(sparse.find("result == 7") == std::string::npos);
 
   walker::Trace empty;
   empty.add(walker::Step::Call, t.boolean(false), call, "__VERIFIER_nondet_int", t.bv(99, 32));

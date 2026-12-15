@@ -1,11 +1,11 @@
-// Summary waypoints constrain the entry; the interior remains existential.
+// A witness request must retain the nondeterministic array summary.
 // RUN: --unwind 1 --property unreach-call --witness - -m32
 // RUN: --unwind 1 --property unreach-call --witness - -m64
 // EXPECT: ^\[INFO\] Summarised 1 array loop\(s\)$
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: unwinding assertion
 // EXPECT-NOT: no witness
-// EXPECT: value: "\\\\result == 11"
+// EXPECT: value: "\\\\result == 11"[\s\S]*value: "\\\\result == 22"[\s\S]*value: "\\\\result == 33"[\s\S]*value: "\\\\result == 44"
 extern long __VERIFIER_nondet_long(void);
 extern void reach_error(void);
 long a[4];

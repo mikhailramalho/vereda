@@ -424,10 +424,8 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   // The input file of each interned location, or null.
   DenseMap<uint32_t, const Source *> sourceByLoc;
   StringSet<> omitted;
-  // A follow waypoint constrains the next visit to its source site. After
-  // skipping a summary's interior, do not let a later occurrence at one of
-  // its sites bind an earlier skipped visit. A waypoint at a different site
-  // establishes that we have left the gap and releases those sites again.
+  // A later branch at a skipped site must not constrain an earlier visit.
+  // Calls are handled by replaying their full required prefix instead.
   StringSet<> skippedSites;
   auto site = [&](const walker::Step &step) {
     const auto &loc = trace.loc(step);
@@ -488,9 +486,9 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     if (!src->second || !stepLoc.line)
       return false;
     const Source &source = *src->second;
-    if (skippedSites.contains(site(step)))
-      return false;
     if (step.kind == walker::Step::Branch) {
+      if (skippedSites.contains(site(step)))
+        return false;
       auto [it, fresh] =
           keywordCache.try_emplace(KeywordKey{&source, stepLoc.line, stepLoc.col});
       if (fresh)
@@ -518,6 +516,13 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     }
     return false;
   };
+  // Freeze observations before substitutions introduce extra array reads.
+  std::map<size_t, std::vector<encode::Term>> reads;
+  for (const auto &summary : trace.summaryRanges())
+    for (size_t i = summary.begin; i < summary.end; ++i)
+      if (trace[i].kind == walker::Step::Call)
+        reads[i] = model.replayReads(trace[i].value, summary.index);
+
   size_t range = 0;
   for (size_t pos = 0; pos < trace.size() && !target && !unreplayedScalar;) {
     const auto &ranges = trace.summaryRanges();
@@ -529,40 +534,59 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     const APInt *entered = model.value(summary.guard);
     const APInt *count = entered && entered->isOne() ? model.value(summary.trips) : nullptr;
     if (count) {
-      // Follow waypoints consume the next matching source visit, rather
-      // than searching for a matching value. Only the entry iteration is a
-      // concrete prefix. Emitting a last-iteration return here would constrain
-      // the second iteration instead. Leave the interior existential, as the
-      // formula does, and retain its exit through the next distinct waypoint.
       APInt trips = *count;
       const APInt *lower = summary.lower ? model.value(summary.lower) : nullptr;
       APInt first = lower ? *lower : APInt(trips.getBitWidth(), 0);
-      if (first.ult(trips)) {
+      // A return waypoint binds the next call at its site. Replay the prefix
+      // through the last observed choice, including intervening calls. Reads
+      // outside this range cannot affect its summarized memory. Unobserved
+      // suffixes stay existential and cost no per-iteration work.
+      APInt end = first;
+      for (size_t i = summary.begin; i < summary.end; ++i) {
+        if (trace[i].kind == walker::Step::Call) {
+          for (auto read : reads[i]) {
+            const APInt *v = model.value(read);
+            if (!v) { end = trips; break; }
+            APInt at = v->zextOrTrunc(trips.getBitWidth());
+            if (at.uge(first) && at.ult(trips) && at.uge(end))
+              end = at + 1;
+          }
+          // Reusing a call site after the loop needs all preceding calls at
+          // that site, even when their return values are otherwise unused.
+          for (size_t j = summary.end; j < trace.size(); ++j) {
+            if (trace[j].kind == walker::Step::Check && trace[j].check == violated &&
+                model.reaches(trace[j].guard))
+              break;
+            if (trace[j].kind == walker::Step::Call && trace[j].loc == trace[i].loc &&
+                model.reaches(trace[j].guard))
+              end = trips;
+          }
+        }
+        if (trace[i].kind == walker::Step::Check && trace[i].check == violated &&
+            model.reaches(trace[i].guard)) {
+          const APInt *at = model.value(summary.index);
+          if (!at) end = trips;
+          else if (at->uge(first) && at->ult(trips) && at->uge(end)) end = *at + 1;
+        }
+      }
+      for (APInt iteration = first; iteration.ult(end) && !target && !unreplayedScalar;
+           ++iteration) {
         for (size_t i = summary.begin; i < summary.end; ++i) {
           walker::Step step = trace[i];
           if (step.kind == walker::Step::Assignment || step.kind == walker::Step::Assumption ||
               (step.kind == walker::Step::Check && step.check != violated))
             continue;
-          step.guard = model.atIteration(step.guard, summary.index, first);
+          step.guard = model.atIteration(step.guard, summary.index, iteration);
           if (step.value)
-            step.value = model.atIteration(step.value, summary.index, first);
+            step.value = model.atIteration(step.value, summary.index, iteration);
           if (visit(step))
             break;
         }
-        // The selected violation is an event, not a guessed concrete prefix.
-        // Its target can be reached after any number of omitted iterations.
-        if (!target && !unreplayedScalar)
-          for (size_t i = summary.begin; i < summary.end; ++i)
-            if (trace[i].kind == walker::Step::Check && trace[i].check == violated) {
-              visit(trace[i]);
-              if (target)
-                break;
-            }
-        if (!target)
-          for (size_t i = summary.begin; i < summary.end; ++i)
-            if (trace[i].kind == walker::Step::Call || trace[i].kind == walker::Step::Branch)
-              skippedSites.insert(site(trace[i]));
       }
+      if (end.ult(trips) && !target)
+        for (size_t i = summary.begin; i < summary.end; ++i)
+          if (trace[i].kind == walker::Step::Branch)
+            skippedSites.insert(site(trace[i]));
     } else if (!entered || !entered->isZero()) {
       for (size_t i = summary.begin; i < summary.end; ++i)
         if (trace[i].kind == walker::Step::Call || trace[i].kind == walker::Step::Branch)
