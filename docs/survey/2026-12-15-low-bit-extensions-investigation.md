@@ -101,4 +101,4 @@ timeout without a verdict. All twelve new runs gave the expected verdicts.
 Every new C file compiled with ASan+UBSan, and all six native 64-bit runs
 matched their safe/false expectations without sanitizer diagnostics.
 
-Follow-up issues: TBD-1893.
+Follow-up issues: #1899.
