@@ -221,9 +221,19 @@ First, Memory::store kept provenance -4 only where firstPage(v, true)
 folded to true. For an address past the first page that condition is
 "no object lies there", as one may, so the store fell back to -1. The
 store now writes `ite(none, -4, -1)` where it may be such an address,
-none being that condition and the address being past the first page; one
-in the first page keeps -1, as a load finds it invalid from its bits, so
-a pointer that may be null, moved by a constant, is stored as before.
+none being that condition. firstPage(p, true) and fromAddress's
+constant-only entry now cover addresses past the first page only: one in
+the first page needs no mark, as a load finds it invalid from its bits,
+so a pointer that may be null, moved by a field offset, is stored as -1
+as before and creates no -4 terms.
+
+A later review found the mark too strong: a constant address stored
+before a malloc that may place the block there, compared with the block
+and dereferenced only where equal, answered FALSE_DEREF (natively clean;
+main and the same program without the store say TRUE). The mark was
+decided at the store and the load trusted it. The load now also requires
+that its fresh conversion of the address names no object, as an unstored
+conversion is decided at the conversion (#75).
 
 Second, the walker binds a load's value as Encoder::assuming rewrites it
 under the path's facts, and the rewritten term had no entry in the
@@ -239,8 +249,12 @@ heap object, read on a nondet path or under `if (s->p)`),
 deref_stored_choice_{heap,stack,global}_{false,safe} (a choice of the
 constant and a local's address, the read correlated with it),
 deref_stored_copy_global_{false,safe} (memcpy to a global, then `g.p[1]`)
-and deref_stored_replaced_safe (overwritten by a valid pointer before the
-read). main answers TRUE on all of them. Built natively with clang
+deref_stored_malloc_match_{false,safe} (the malloc case above, the
+false one dereferencing without comparing) and deref_stored_replaced_safe
+(overwritten by a valid pointer before the read). The safe twins of the
+guard tests replace the constant by a valid pointer on the paths that
+read it, or read only where it is not the constant. main answers TRUE on
+all of them, wrongly for the false ones. Built natively with clang
 -fsanitize=address,undefined at -m64 and run with the nondet value 0 and
 1, every false test stops with a SEGV at its address and every safe one
 runs clean.
@@ -250,11 +264,29 @@ assume_constant_pointer_address_fail keep their new forms: their
 original forms still answer SUCCESSFUL with this change, as they depend
 on objects lying in the first page (see Tests above), not on the mark.
 
-memtrack_list_linked, three runs each, total time reported: 3.84 s on
-main and 3.76 s with the change at -m64, 1.32 s and 1.31 s at -m32. The
-Vereda suite (ctest -L vereda) passes in full with the change and on
-main, the 395 imported tests whose names mention deref, pointer,
-memsafety, null or inttoptr pass with both, and check-guard-mutation
+The load tested every new provenance (-3, -4, -5) wherever a pointer's
+provenance was not a constant, also in programs that never write them.
+It now tests only those Memory::mayBe finds possible. heap-data/hash_fun.i
+(-m64, valid-memsafety, no constant addresses) had four -4 tests and five
+-5 ones; its formula at --unwind 3 is now 42.9 KB (41.7 KB on main, 43.5
+KB before), the rest being the environment's -3. Its total time, three
+runs each: 3.96 s, against 4.12 s on main and 5.28 s before.
+
+memtrack_list_linked, three runs each, total time: 4.92 s with the
+change at -m64 against 3.82 s on main and 3.75 s before it, and 1.50 s
+against 1.34 s at -m32. Its formula at --unwind 3 is main's plus the
+first-page checks (38.6 against 37.9 KB; no -4 or -5 term is left), and
+the times are steady from run to run, so the difference is the solver's
+answer to the formula's shape: the version before tested -4 and -5 too
+and was faster on this task, but 30% slower on hash_fun. Keeping one of those
+tests or the other moved the two tasks between 4.4 and 5.4 s each, and
+none brought both back to main.
+
+The Vereda suite (ctest -L vereda) passes in full with the change (6500
+tests) and on main (6454), the 395 imported tests whose names mention
+deref, pointer, memsafety, null or inttoptr pass, and check-guard-mutation
 catches all 20 mutations.
 
-Follow-up issues: #1688 (integer provenance; the two NULL-pointer property ids), #629.
+Follow-up issues: #1688 (integer provenance; the two NULL-pointer property ids), #629,
+#1836 (constant addresses moved by arithmetic, copied byte by byte, or chosen
+as integers, which still lose the mark).
