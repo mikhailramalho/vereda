@@ -155,4 +155,4 @@ are 20 SUCCESSFUL/SUCCESSFUL, seven UNKNOWN/UNKNOWN and 30 cases with no
 verdict on either binary. There is no observed wrong or lost definitive
 answer.
 
-Follow-up issues: TBD-1887.
+Follow-up issues: #1898.
