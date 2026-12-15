@@ -3427,8 +3427,10 @@ Term Memory::load(State &st, Term p, Type *ty) {
         // Integer bytes include byte-wise copies of pointer representations.
         // Decode their address against the objects present now, just as an
         // inttoptr does. Environment and runtime bytes keep their open-world
-        // meaning; they can name memory outside the program.
-        if (mayBe(obj, IntProvenance))
+        // meaning; they can name memory outside the program. Only once an
+        // address that names no object exists: decoding every integer
+        // load made solving 6-10% slower on programs with none.
+        if (hasNoObjectAddresses && mayBe(obj, IntProvenance))
           noObject = t.lor(noObject, t.eq(obj, t.bv(IntProvenance, ObjBits)));
         if (!t.isFalse(noObject)) {
           noObject = t.land(noObject,
