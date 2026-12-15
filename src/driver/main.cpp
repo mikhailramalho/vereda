@@ -478,6 +478,8 @@ struct BMCState {
   std::unique_ptr<vereda::walker::Incremental> walk;
   std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
   bool partialInner = false;
+  std::vector<const BasicBlock *> abstractInner, candidateInner;
+  bool inductInner = false;
   std::vector<vereda::encode::Term> checkedLassoCandidates;
   bool checkedLassoIncomplete = false;
   bool checkedLassoRequested = false;
@@ -722,7 +724,7 @@ static bool strengthenStep(const StepInputs &inputs,
 // step is walked again at the same bound without it, until none fails.
 // During this invocation replacements and hypothesis refinements select each
 // inner header at most once. Other retries drop a candidate from a finite family.
-static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
+static Expected<bool> inductiveStepAttempt(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
                                     bool &unavailable, vereda::walker::Candidates &candidates,
                                     const vereda::walker::InductionCalls::Path &path,
                                     const BasicBlock *header, size_t loop, size_t invocation,
@@ -741,7 +743,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
   if (!hasSafetyStep())
     return false;
   ModuleSlotTracker candidateSlots(fn.getParent(), false);
-  std::vector<const BasicBlock *> abstractInner;
+  bool resumeInner = retained && retained->resumable();
+  std::vector<const BasicBlock *> abstractInner = resumeInner ? retained->abstractInner
+                                                        : std::vector<const BasicBlock *>{};
   struct RecordAbstracted {
     bool *out;
     const std::vector<const BasicBlock *> &abstractInner;
@@ -750,8 +754,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         *out = !abstractInner.empty();
     }
   } recordAbstracted{abstracted, abstractInner};
-  std::vector<const BasicBlock *> candidateInner;
-  bool inductInner = false;
+  std::vector<const BasicBlock *> candidateInner = resumeInner ? retained->candidateInner
+                                                         : std::vector<const BasicBlock *>{};
+  bool inductInner = resumeInner && retained->inductInner;
   bool tryPartial = !header && !dumpSMTOnly && !dumpSMTToo &&
                     property == Property::UnreachCall && !multiProperty;
   bool initialQuery = true;
@@ -796,7 +801,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
         state.terms.abstractProducts(prefixes);
       state.terms.abstractFloatingPoint();
-      if (state.resumable())
+      bool resumed = state.resumable();
+      if (resumed)
         info() << "Resuming inductive step at bound " << k << "\n";
       vereda::walker::Options opts;
       opts.unwind = k;
@@ -829,6 +835,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.abstractInner = abstractInner;
       opts.candidateInner = candidateInner;
       opts.inductInner = inductInner;
+      state.abstractInner = abstractInner;
+      state.candidateInner = candidateInner;
+      state.inductInner = inductInner;
       if (tryPartial && initialQuery)
         opts.partialInner = &state.partialInner;
       initialQuery = false;
@@ -1205,6 +1214,37 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     info() << "Inductive step unavailable: " << e.what() << "\n";
     return false;
   }
+}
+
+// Retained local depths are sound, but can be less precise than fresh
+// current-bound unrolling. Cover every inconclusive outcome, including an
+// unsupported walk or a deferred nonlinear query. Candidate rejections from
+// that older abstraction must not change the fresh proof's incoming family.
+static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
+                                    bool &unavailable, vereda::walker::Candidates &candidates,
+                                    const vereda::walker::InductionCalls::Path &path,
+                                    const BasicBlock *header, size_t loop, size_t invocation,
+                                    bool *abstracted = nullptr, bool linearOnly = false,
+                                    bool propertyFirst = false,
+                                    std::optional<StepInputs> *sample = nullptr) {
+  bool nested = retained && retained->resumable() && !retained->abstractInner.empty();
+  std::optional<vereda::walker::Candidates> incoming;
+  if (nested)
+    incoming = candidates;
+  bool wasUnavailable = unavailable;
+  auto attempt = [&] {
+    return inductiveStepAttempt(fn, k, retained, unavailable, candidates, path,
+                               header, loop, invocation, abstracted, linearOnly,
+                               propertyFirst, sample);
+  };
+  auto result = attempt();
+  if (!result || *result || !nested)
+    return result;
+  info() << "Rechecking nested obligations at the current bound\n";
+  candidates = std::move(*incoming);
+  unavailable = wasUnavailable;
+  retained.reset();
+  return attempt();
 }
 
 static void reportProperties(vereda::checks::Checks &checks,

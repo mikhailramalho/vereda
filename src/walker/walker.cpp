@@ -358,12 +358,6 @@ public:
       DenseSet<const Function *> active, done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
-        // A static loop cannot be both a sequential transition and an
-        // inner unrolling in the same walk.
-        for (Loop *inner : inductionInnerLoops)
-          if (!inner->getParentLoop() &&
-              inductionContexts.contains({inner->getHeader()->getParent(), 0}))
-            throw Unsupported("k-induction with both outer and inner calls to a loop");
         auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
         inductionLoop = info(selected).li.getLoopFor(opts.inductionHeader);
         if (!inductionLoop || inductionLoop->getHeader() != opts.inductionHeader)
@@ -623,6 +617,29 @@ public:
       t.rollbackConstraints(*saved.constraints);
       unsatGuards.clear();
     }
+    if (saved.candidates) {
+      // Unrelated candidate edits may deliberately keep this solver alive.
+      // Restore only prefix evidence, aligned by stable claim identity; never
+      // resurrect a proposal or overwrite the driver's rejection history.
+      auto &current = *opts.candidates;
+      auto &prefix = *saved.candidates;
+      current.checks.clear();
+      current.evidence.clear();
+      for (const auto &c : current.list) {
+        auto it = prefix.list.find(c.id);
+        current.checks.push_back(it == prefix.list.end() ? SIZE_MAX : it->second.first);
+        current.evidence.push_back(it == prefix.list.end() ? Candidates::Evidence{}
+                                                         : it->second.second);
+      }
+      current.innerChecks.clear();
+      for (const auto &c : current.innerBounds) {
+        auto it = prefix.inner.find(c.id);
+        current.innerChecks.push_back(it == prefix.inner.end() ? SIZE_MAX : it->second);
+      }
+      current.headers = std::move(prefix.headers);
+    }
+    if (opts.innerCuts)
+      *opts.innerCuts = std::move(saved.innerCuts);
     if (!saved.immediate && (saved.layout || mem.objectCount() > saved.memMark.objects)) {
       trace.truncateObjects(saved.memMark.objects, mem.objectCount());
       mem.rollbackObjects(saved.memMark);
@@ -671,10 +688,16 @@ public:
   }
 
 private:
-  bool canCheckpoint(Term guard) const {
-    // A larger induction bound also deepens every inner unrolling. Rebuild
-    // nested steps so no hypothesis or cut retains the old inner bound.
-    return incremental && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
+  bool canCheckpoint(Term guard, bool outer = false) const {
+    // A checked inner transition is a local proof for all finite runs at
+    // any depth. Keep its complete obligations in the outer prefix. Ordinary
+    // inner unrollings and refutation-only walks still require a rebuild.
+    bool nested = opts.induction && !inductionInnerLoops.empty();
+    bool complete = outer && !opts.partialInner &&
+        all_of(inductionInnerLoops, [&](Loop *l) {
+          return is_contained(opts.abstractInner, l->getHeader());
+        });
+    return incremental && (!nested || complete) && !summary &&
            !stopped && !truncatedInner && !t.isFalse(guard);
   }
 
@@ -708,6 +731,20 @@ private:
     cp.reachError = reachError;
     cp.site = site;
     cp.callers = callStack;
+    if (opts.induction && !inductionInnerLoops.empty() && opts.candidates) {
+      cp.candidates.emplace();
+      const auto &cs = *opts.candidates;
+      for (size_t i = 0; i < cs.list.size(); ++i)
+        cp.candidates->list.try_emplace(cs.list[i].id,
+            i < cs.checks.size() ? cs.checks[i] : SIZE_MAX,
+            i < cs.evidence.size() ? cs.evidence[i] : Candidates::Evidence{});
+      for (size_t i = 0; i < cs.innerBounds.size(); ++i)
+        cp.candidates->inner.try_emplace(cs.innerBounds[i].id,
+            i < cs.innerChecks.size() ? cs.innerChecks[i] : SIZE_MAX);
+      cp.candidates->headers = cs.headers;
+    }
+    if (opts.innerCuts)
+      cp.innerCuts = *opts.innerCuts;
     if (opts.induction && l == inductionLoop && l) {
       cp.constraints = t.markConstraints();
       cp.layout = mem.markLayout();
@@ -2319,8 +2356,6 @@ private:
   // unrolling keeps its cuts in assumed iterations; a reachable cut may
   // request an arbitrary-iteration transition on a subsequent walk.
   void inductionInner(Loop *l) {
-    if (l == inductionLoop)
-      throw Unsupported("k-induction needs one outer loop, entered once");
     inductionInnerLoops.insert(l);
     for (Loop *inner : l->getSubLoops())
       inductionInner(inner);
@@ -2422,17 +2457,21 @@ private:
     done.insert(&f);
   }
 
-  // Whether a run calls g at most once: one call path leads from the entry
-  // function to it. The call graph of the reachable functions is acyclic
+  // Whether g has at most one outer activation: one path outside loop bodies
+  // leads from the entry function to it. Inner activations are dispatched
+  // separately. The call graph of the reachable functions is acyclic
   // (inductionCalls refuses recursion) and has no indirect calls, and each of
   // them has a call path, so that holds when each function from g up has a
   // single call site among them.
-  static bool enteredOnce(const Function &entry, const Function *g,
-                          const DenseSet<const Function *> &reachable) {
+  bool enteredOnce(const Function &entry, const Function *g,
+                   const DenseSet<const Function *> &reachable) {
     while (g != &entry) {
       const Function *caller = nullptr;
       for (const User *u : g->users())
-        if (auto *c = dyn_cast<CallBase>(u); c && reachable.contains(c->getFunction())) {
+        if (auto *c = dyn_cast<CallBase>(u);
+            c && reachable.contains(c->getFunction()) &&
+            inductionContexts.contains({c->getFunction(), 0}) &&
+            !info(*const_cast<Function *>(c->getFunction())).li.getLoopFor(c->getParent())) {
           if (caller || c->getCalledOperand() != g)
             return false;
           caller = c->getFunction();
@@ -3035,7 +3074,7 @@ private:
       // a hypothesis at the next bound. The ordinary checkpoint machinery
       // restores its checks, bindings, memory and trace before that replay.
       if (!opts.inductionHeader && i == opts.induction &&
-          canCheckpoint(anyGuard(frame.arrivals[header])))
+          canCheckpoint(anyGuard(frame.arrivals[header]), true))
         checkpoint(frame, l, i);
       candidates(l, fi, frame.arrivals[header], i == 1, true);
       // A shortest path to an error cannot repeat a header state. Splice
@@ -3105,7 +3144,7 @@ private:
     for (unsigned i = start; i < opts.induction; ++i) {
       if (frame.arrivals[header].empty())
         break;
-      if (i + 1 == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
+      if (i + 1 == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header]), true))
         checkpoint(frame, l, i);
       size_t depth = callStack.size();
       region(frame, fi, l);
@@ -3204,6 +3243,20 @@ private:
     return l->getHeader()->phis().empty() && registerNest(l);
   }
 
+  // A top-level IR loop can be reached through both outer and inner calls.
+  // Classify this activation by its suspended callers, not by the union of
+  // contexts discovered by the call-graph audit.
+  bool innerActivation(Loop *l) {
+    if (!inductionInnerLoops.contains(l))
+      return false;
+    if (l->getParentLoop())
+      return true;
+    return any_of(callStack, [&](const Caller &caller) {
+      auto *c = caller.state.call;
+      return c && info(*c->getFunction()).li.getLoopFor(c->getParent());
+    });
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (opts.reachedHeaders && !start && !summary && !iterating) {
@@ -3214,7 +3267,7 @@ private:
     }
     // Other invocations of the same IR loop are ordinary sequential loops.
     // Their exits feed the selected call, or end the path after its step.
-    if (opts.induction && l == inductionLoop &&
+    if (opts.induction && !innerActivation(l) && l == inductionLoop &&
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
              [](const Caller &caller) { return caller.state.call; })))) {
@@ -3254,12 +3307,12 @@ private:
       innerTransition(frame, fi, l);
       return;
     }
-    if (opts.induction && inductionInnerLoops.contains(l) &&
+    if (opts.induction && innerActivation(l) &&
         is_contained(opts.abstractInner, header)) {
       innerTransition(frame, fi, l);
       return;
     }
-    if (opts.inductionHeader && !inductionInnerLoops.contains(l)) {
+    if (opts.inductionHeader && !innerActivation(l)) {
       if (checkingInduction) {
         frame.arrivals.erase(header);
       } else {
@@ -3279,7 +3332,7 @@ private:
     // Under termination such a path is the violation, so the loop unrolls
     // and the bound's unwinding check reports it.
     if (opts.property != Property::Termination &&
-        !(opts.induction && inductionInnerLoops.contains(l)) && endless(fi, l)) {
+        !(opts.induction && innerActivation(l)) && endless(fi, l)) {
       frame.arrivals.erase(header);
       return;
     }
@@ -3297,7 +3350,7 @@ private:
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
     if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && inductionInnerLoops.contains(l)) && summarise(frame, fi, l, start)) {
+        !(opts.induction && innerActivation(l)) && summarise(frame, fi, l, start)) {
       uncheckedCandidates(l);
       return;
     }
@@ -3339,7 +3392,7 @@ private:
         if (n->getAPInt().ule(SmallConstantLoop))
           knownBackedges = n->getAPInt().getZExtValue();
     uint64_t maxBackedges = 0;
-    bool inner = opts.induction && inductionInnerLoops.contains(l);
+    bool inner = opts.induction && innerActivation(l);
     if (opts.maxBoundedUnroll && !start && (!opts.induction || inner)) {
       uint64_t work = 0;
       maxBackedges = boundedBackedges(fi, l, opts.maxBoundedUnroll, work);
@@ -5083,7 +5136,7 @@ private:
       cut.loopHeader = static_cast<const Loop *>(key)->getHeader();
     if (isLoop && opts.innerCuts) {
       auto *l = static_cast<const Loop *>(key);
-      if (inductionInnerLoops.contains(const_cast<Loop *>(l))) {
+      if (innerActivation(const_cast<Loop *>(l))) {
         std::pair<size_t, const BasicBlock *> cut{claims.lookup({key, nullptr}), l->getHeader()};
         if (!is_contained(*opts.innerCuts, cut))
           opts.innerCuts->push_back(cut);
@@ -5610,7 +5663,7 @@ private:
         if (f && f->isDeclaration() && f->getName().starts_with("__VERIFIER_nondet_") &&
             call->getParent() == bb && isa<ConstantInt>(cmp->getOperand(1))) {
           Loop *l = info(*bb->getParent()).li.getLoopFor(bb);
-          if (l && inductionInnerLoops.contains(l) && l->getHeader() == bb &&
+          if (l && innerActivation(l) && l->getHeader() == bb &&
               l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1))) {
             *opts.partialInner = true;
             taken[l->contains(br->getSuccessor(0)) ? 0 : 1] = t.boolean(false);
@@ -8722,6 +8775,11 @@ private:
   unsigned foldBudget = opts.maxBoundedUnroll;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
+  struct CandidateCheckpoint {
+    DenseMap<uint64_t, std::pair<size_t, Candidates::Evidence>> list;
+    DenseMap<uint64_t, size_t> inner;
+    std::vector<const BasicBlock *> headers;
+  };
   struct Stopped {
     memory::Memory::LeakGraph exitGraph;
     DenseMap<unsigned, Term> leakGuards;
@@ -8742,6 +8800,8 @@ private:
     SmallVector<encode::Term, 16> violated;
     DenseMap<ClaimKey, unsigned> claims;
     DenseMap<CandidateClaimKey, unsigned> candidateClaims;
+    std::optional<CandidateCheckpoint> candidates;
+    std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
     DenseMap<const CallBase *, unsigned> recursionNumber;
     DenseMap<const Function *, unsigned> recursionsIn;
     SmallPtrSet<const Loop *, 8> summarised;
