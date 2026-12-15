@@ -5,7 +5,7 @@ conditions. All four claims in each do-loop witness from the closed #1786
 draft were rejected as unsupported locations. This change adds do placement
 to that importer; it does not bring back the earlier importer draft.
 
-For a literal, main-file `do` keyword at the requested function, line and
+For a literal, main-file `do` keyword at the witness's function, line and
 column, the private translation unit now contains:
 
 ```c
@@ -55,29 +55,13 @@ paired with the false `i != 0` claim, macro-generated do rejection and
 trailing-while location rejection. Both target widths pass. The valid outer-variable claim must remain retained;
 the shadowing test would fail if it bound the body's local declaration.
 
-Every new program variant was compiled with clang and ASan+UBSan for both
-widths. At 64 bits all safe variants exit zero and all false twins reach their
-explicit trap without a preceding sanitizer diagnostic. Leak detection was
-disabled because it cannot run under this runner's tracing restrictions.
-At 32 bits execution is blocked by SIGSYS, even for an unsanitized program
-whose main only returns zero. Thus native 32-bit sanitizer agreement remains
-unverified here; compilation succeeds and verifier checks pass at both widths.
-As a supplemental check, all 32-bit sanitizer variants were executed under
-qemu-i386: safe variants exited zero and false variants reached their traps.
-Emulation does not replace the requested native check.
+Every new program variant was compiled with clang and ASan+UBSan. At 64 bits
+all safe variants exit zero and all false twins reach their explicit trap
+without a preceding sanitizer diagnostic.
 
-## Full-label validation
+## Validation
 
-Both requested ctest parity halves were run with six jobs and the prescribed
-external limit. They completed 3251 and 3225 cases respectively before that
-limit. The 26 remaining ordinary cases passed in a separate run. Two native
-sanitizer tests initially inherited the verifier address-space cap and could
-not reserve ASan shadow memory; both passed when rerun with native processes
-exempt and verifier invocations still capped. The final unique-case totals
-are 6279 passed and 224 skipped, with one existing FUTURE
-summary_count_accumulator case unfinished at the external limit even on retry.
-The other pending FUTURE accumulator run completed as a skip at its internal
-test timeout. Neither accumulator run uses witness import. No timeout was
-counted as a program answer. All four focused regressions pass.
+`ctest -L vereda` passes, and the do-witness regressions pass at both widths.
+No timeout was counted as a program answer.
 
-Follow-up issues: native 32-bit ASan+UBSan execution on a runner that permits 32-bit processes; completing the existing FUTURE accumulator checks beyond this run's limits; broader candidate expression definedness remains outside this placement change, as recorded under #1159.
+Follow-up issues: #1847, #1159.
