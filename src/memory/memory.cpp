@@ -3579,6 +3579,74 @@ Term Memory::load(State &st, Term p, Type *ty) {
       }
     }
   }
+  // Keep integer cells whole when a bounded symbolic load reads a byte
+  // table. Independent byte hulls lose the correlation between the sign
+  // byte and the other bytes. Reassemble only offsets touching explicit
+  // bytes; every other offset has the repeated fill value. An unexplained
+  // base is admissible only when explicit bytes cover the entire domain.
+  if (t.readRanges() && ty->isIntegerTy() && n <= 8 && !key(p) && !nonPowerFields(p)) {
+    const APInt *owner = t.constant(object(p));
+    auto range = t.range(offset(p), known ? encode::Terms::Known(known)
+                                         : encode::Terms::Known{});
+    if (owner && range && range->hi <= mask - (n - 1)) {
+      uint64_t id = owner->getZExtValue();
+      const State::Cell *own = st.separate.find({id, 0});
+      bool byOffset = own && owned.count(id);
+      if (!shifts.lookup(id)) {
+        TableBytes data = tableBytes(own ? own->data : st.data);
+        uint64_t storage = byOffset ? 0 : id;
+        uint64_t stride = range->stride ? range->stride : 1;
+        SmallVector<uint64_t, 16> offsets;
+        auto touches = [&](uint64_t pos) {
+          for (unsigned b = 0; b < n; ++b) {
+            if (pos < b)
+              continue;
+            uint64_t off = pos - b;
+            if (off >= range->lo && off <= range->hi &&
+                (off - range->lo) % stride == 0)
+              offsets.push_back(off);
+          }
+        };
+        data.bytes.forObject(storage, [&](Key k, const State::Cell &) { touches(k.second); });
+        st.known.forObject(id, [&](Key k, const State::Cell &) { touches(k.second); });
+        llvm::sort(offsets);
+        offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+        if (data.fill || (!offsets.empty() && offsets.size() - 1 ==
+                                                (range->hi - range->lo) / stride)) {
+          auto assemble = [&](uint64_t off) -> Term {
+            Term bits;
+            for (unsigned b = 0; b < n; ++b) {
+              const State::Cell *cell = st.known.find({id, off + b});
+              if (!cell)
+                cell = data.bytes.find({storage, off + b});
+              Term byte = cell ? cell->data : data.fill;
+              if (!byte)
+                return {};
+              bits = b ? t.concat(byte, bits) : byte;
+            }
+            return bits;
+          };
+          Term result;
+          if (data.fill) {
+            result = data.fill;
+            for (unsigned b = 1; b < n; ++b)
+              result = t.concat(data.fill, result);
+          }
+          bool complete = true;
+          for (uint64_t off : offsets) {
+            Term value = assemble(off);
+            if (!value) {
+              complete = false;
+              break;
+            }
+            result = result ? t.ite(t.eq(offset(p), t.bv(off, ptrBits)), value, result) : value;
+          }
+          if (complete && result)
+            return finishLoad({}, result);
+        }
+      }
+    }
+  }
   // Recover a pointer table after its bytes moved to arrays. Collect only
   // explicit constant-index stores, newest first; unexplained arrays and
   // symbolic stores are barriers. A complete bounded domain is required,
