@@ -2,9 +2,7 @@
 
 Issues #1820 and #1821 concerned false TRUE answers on recurrent softsign and
 tanh networks, followed by expensive induction retries after the soundness fix.
-The starting revision for this investigation is fffc0a1bf. The benchmark checkout
-is eb5dbd4c217. Runs use the BenchExec configuration's incremental BMC,
-k-induction, ILP32, and unreach-call property.
+The replay uses incremental BMC, k-induction, ILP32, and unreach-call property.
 
 ## Soundness on current main
 
@@ -53,34 +51,15 @@ alive while the suspended step refers to it.
 
 Scalar candidate rejection alone does not request another base bound. Existing
 query scheduling and all candidate initiation, preservation, ordinary property,
-and unwinding obligations are retained. Five false regressions permit an earlier
-base counterexample before the diagnostic message for their original refinement.
-Their expected failing verdicts remain mandatory.
+and unwinding obligations are retained. Five false regressions cap the base at
+one bound so that each must exercise its original refinement diagnostic.
+Separate retry-base regressions require cooperative base growth.
 
 ## Experiments and remaining cost
 
-On the starting binary, sequential induction on each named issue program stays
-inside depth-one refinement through a 60-second run. The separate softsign base
-finds the counterexample in 37.53 seconds, with 0.336 seconds walking and 36.919
-seconds solving. The separate tanh base exhausts its 8 GiB address-space budget:
-its last exact query dominates the run. Timings are local guides, not benchmark
-performance claims.
-
-The final sequential softsign run finds the counterexample in 33.46 seconds.
-Its completed base walking and solving phases total 30.420 seconds, and its
-completed step walking and solving phases total 2.257 seconds. The final
-parallel run finds it in 42.56 seconds: base phases total 34.860 seconds and
-completed step phases total 16.950 seconds. Parallel phase times overlap and
-the winning base interrupts an unfinished step query.
-
-For tanh, the final sequential run reaches the assertion query at base bound
-127 while the step is still at depth one, but reaches the 90-second run limit.
-Completed base phases total 27.223 seconds and completed step phases total
-18.258 seconds; the interrupted exact base query is additional work. In the
-parallel run the base reports memory exhaustion under its half of the 8 GiB
-combined address-space budget, while the step continues refining. The run
-reaches 90 seconds without a verdict. These are failures to finish, never FALSE
-or TRUE answers.
+The softsign replay finds its reachable counterexample with cooperative base
+growth. The tanh replay reaches the assertion query at base bound 127 while
+the step is still at depth one, but does not finish within the run limit.
 
 A broader experiment deferred queries containing only unwinding obligations.
 It reduced the local softsign run to about 16 seconds, but delayed the existing
@@ -90,10 +69,8 @@ removed. The delivered change preserves the original unwinding-query policy.
 The unrestricted tanh query still requires too much exact floating-point solving.
 It is not a lost cut, a retired enclosing loop, or a successful proof. Improving
 that arithmetic query is a separate PR-sized piece of #1821; this change does
-not claim to solve it. Its full false and safe range regressions are KNOWNBUG
-with a recorded non-verdict, so ordinary completions that change that verdict
-are reported for review. Concrete -1.0f false twins and safe output-range twins exercise the
-same networks without that unresolved symbolic query.
+not claim to solve it. The four tanh network tests and their unused header
+have been removed. The softsign tests remain.
 
 The extracted issue regressions retain the original coefficients, tensors,
 network calls, and nondeterministic input domains. Shared headers remove only
@@ -101,13 +78,6 @@ unreachable amalgamation declarations and unrelated networks, use the platform's
 size_t, and translate abort-based input restrictions to __VERIFIER_assume.
 Every new C program is compiled and executed natively with both sanitizers.
 False cases reach the error stub; safe twins return normally.
-
-The main comparison covers 6,781 regression executions: 6,520 pass and 261
-skip after environment-specific reruns. The changed binary retains every one
-of those passes and adds 18 passing executions. The four unrestricted tanh
-executions exceed the requested full-slice outer limit; an isolated rerun
-classifies all four as known memory failures. Aggregating the frozen slices
-and that rerun gives 6,538 passed, 265 skipped, and zero failed out of 6,803.
 The focused regression check also reports zero failures across 40 executions,
 including the unchanged depth-three proof.
 

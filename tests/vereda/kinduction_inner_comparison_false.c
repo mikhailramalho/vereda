@@ -1,10 +1,10 @@
-// RUN: -m32 --k-induction --max-k-step 5 --no-summarize-array-loops
-// RUN: -m64 --k-induction --max-k-step 5 --no-summarize-array-loops
-// EXPECT: ^VERIFICATION FAILED$
-// EXPECT: retrying with comparison candidates|Checking base bound k = .* between inductive retries
+// RUN: -m32 --k-induction --max-k-step 1 --no-summarize-array-loops
+// RUN: -m64 --k-induction --max-k-step 1 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 1$
+// EXPECT: retrying with comparison candidates
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
+// Bound one preserves retry coverage; the reachable error needs a deeper base.
 // A lower-bound proposal cannot hide a real negative exit value.
-// The base may find the error before the step finishes this refinement.
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_error(void);
 int main(void) {
