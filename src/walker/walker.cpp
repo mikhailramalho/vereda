@@ -8329,7 +8329,6 @@ private:
   // the string may go on past the bytes searched, the walk is incomplete
   // (Options::incomplete): the run ends UNKNOWN unless a check fails.
   static constexpr uint64_t MaxStringRead = 4096, MaxSymbolicStringRead = 32;
-  static constexpr unsigned MaxStringChoices = 64;
   // Under --ub-uninit-check, the bytes a library call reads at p where
   // guard holds must be initialised, as a load's are (checkInitRead).
   // Returns when they are, so that the read stops on a path where not.
@@ -8345,30 +8344,65 @@ private:
   }
   void stringRead(const Instruction &c, Term guard, Term p, memory::State &st,
                   uint64_t limit = UINT64_MAX, bool first = false) {
-    unsigned leaves = MaxStringChoices;
     // This traversal only emits access, initialisation and incompleteness
     // checks; none affects a property that does not count memory accesses.
-    if (accessChecked() && limit)
-      stringRead(c, guard, p, st, limit, first, leaves);
+    if (!accessChecked() || !limit || t.isFalse(guard))
+      return;
+    // Collect the pointer choice DAG in postorder, then propagate guards
+    // from parents to children. A shared suffix is checked once under the
+    // union of all paths reaching it. There is no bound on the number of
+    // objects: stopping at a fixed leaf count made finite strings UNKNOWN.
+    // Choices of offsets in one object remain a single symbolic read.
+    struct Read {
+      Term pointer, condition, yes, no, guard;
+    };
+    DenseMap<const void *, unsigned> indices;
+    SmallVector<Read, 16> reads;
+    SmallVector<Term, 16> work{p};
+    while (!work.empty()) {
+      Term value = work.back(), condition, yes, no;
+      if (indices.contains(value.id())) {
+        work.pop_back();
+        continue;
+      }
+      bool choice = !t.constant(mem.object(value)) &&
+                    pointerChoice(value, condition, yes, no);
+      if (choice && !indices.contains(yes.id())) {
+        work.push_back(yes);
+        continue;
+      }
+      if (choice && !indices.contains(no.id())) {
+        work.push_back(no);
+        continue;
+      }
+      indices[value.id()] = reads.size();
+      reads.push_back({value, choice ? condition : Term(), yes, no, t.boolean(false)});
+      work.pop_back();
+    }
+    reads.back().guard = guard;
+    for (auto &read : reverse(reads)) {
+      if (t.isFalse(read.guard))
+        continue;
+      if (!read.condition) {
+        stringReadObject(c, read.guard, read.pointer, st, limit, first);
+        continue;
+      }
+      auto add = [&](Term child, Term path) {
+        Term &reached = reads[indices.lookup(child.id())].guard;
+        reached = t.lor(reached, t.land(read.guard, path));
+      };
+      add(read.yes, read.condition);
+      add(read.no, t.lnot(read.condition));
+    }
   }
-  void stringRead(const Instruction &c, Term guard, Term p, memory::State &st, uint64_t limit,
-                  bool first, unsigned &leaves) {
-    Term ok, x, y;
+  void stringReadObject(const Instruction &c, Term guard, Term p, memory::State &st,
+                        uint64_t limit, bool first) {
     if (t.isFalse(guard) || t.isTrue(mem.equal(p, mem.null())))
       return;
-    // A choice of offsets in one object is read as one symbolic offset:
-    // json-c's print of a pointer some loop moved made a leaf per step.
-    if (leaves > 1 && !t.constant(mem.object(p)) && pointerChoice(p, ok, x, y)) {
-      --leaves;
-      stringRead(c, t.land(guard, ok), x, st, limit, first, leaves);
-      stringRead(c, t.land(guard, t.lnot(ok)), y, st, limit, first, leaves);
-      return;
-    }
     Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
     const APInt *o = t.constant(off), *n = t.constant(size);
     bool exact = t.constant(obj) && o && n;
-    // An object not known, as of a pointer into one of more objects than
-    // MaxStringChoices, would cost a search through all of them. Whether
+    // An object not known would cost a search through all objects. Whether
     // the path reaches it only matters while the run is still complete:
     // json-c's prints, each of a choice of more pointers, made a query each.
     if (!t.constant(obj) && !incomplete() && unreachable(guard))
