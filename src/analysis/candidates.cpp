@@ -26,6 +26,25 @@ using namespace llvm;
 
 namespace vereda::analysis {
 
+// Only constant, in-object addresses have a meaning independent of the path
+// on which the descriptor load executes. Escapes and overlapping writes are
+// unrestricted: the consumer reads the ordinary byte-memory snapshot.
+const LoadInst *candidateCell(const Value *value) {
+  auto *load = dyn_cast<LoadInst>(value);
+  if (!load || !load->isSimple() || !load->getType()->isIntegerTy() ||
+      load->getPointerAddressSpace() || !isa<Constant>(load->getPointerOperand()))
+    return nullptr;
+  const DataLayout &dl = load->getModule()->getDataLayout();
+  int64_t offset = 0;
+  auto *global = dyn_cast<GlobalVariable>(
+      GetPointerBaseWithConstantOffset(load->getPointerOperand(), offset, dl));
+  if (!global || !global->hasInitializer() || offset < 0)
+    return nullptr;
+  uint64_t size = dl.getTypeAllocSize(global->getValueType()).getFixedValue();
+  uint64_t bytes = dl.getTypeStoreSize(load->getType()).getFixedValue();
+  return uint64_t(offset) <= size && bytes <= size - uint64_t(offset) ? load : nullptr;
+}
+
 // Match source declarations, not LLVM's numbering of temporaries. Only
 // consider bindings available at the header, before its first instruction.
 // A header phi supersedes any value recorded on the preheader path.
@@ -263,7 +282,8 @@ std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
 // Follow carried phis through nested exits. Resets on a nested loop's entry
 // do not identify its counter with the enclosing carried value. These links
 // select proposal operands only; they do not establish an equality.
-static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
+static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected,
+                                                 bool memoryCells = false) {
   Function &f = *const_cast<Function *>(selected.getParent());
   DominatorTree dt(f);
   LoopInfo li(dt);
@@ -309,6 +329,7 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
     }
     return back;
   };
+  std::map<std::tuple<const Value *, int64_t, Type *>, const Value *> cells;
   auto propose = [&](Value *left, Value *right, ICmpInst::Predicate predicate) {
     unsigned width = left->getType()->getIntegerBitWidth();
     Candidate c{&selected, {}, {}};
@@ -335,7 +356,25 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
             return self(self, op->getOperand(0), scale * factor);
           }
       }
-      if (auto *inst = dyn_cast<Instruction>(v)) {
+      if (memoryCells)
+        if (auto *load = candidateCell(v); load && selectedLoop->contains(load)) {
+          int64_t offset = 0;
+          const Value *base = GetPointerBaseWithConstantOffset(
+              load->getPointerOperand(), offset, f.getDataLayout());
+          auto *global = cast<GlobalVariable>(base);
+          if (!offset && global->getValueType() == load->getType())
+            v = global;
+          else {
+            auto [it, inserted] = cells.try_emplace(
+                std::make_tuple(base, offset, load->getType()), load);
+            v = it->second;
+          }
+        }
+      if (memoryCells && (isa<GlobalVariable>(v) ||
+                          (candidateCell(v) && selectedLoop->contains(cast<Instruction>(v))))) {
+        // Memory descriptors are available at every arrival, including before
+        // the source load and after writes through aliases or callees.
+      } else if (auto *inst = dyn_cast<Instruction>(v)) {
         bool available = (inst->getParent() == &selected && isa<PHINode>(inst)) ||
                          (inst->getParent() != &selected && dt.dominates(inst->getParent(), &selected));
         if (!available) {
@@ -356,11 +395,20 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
     if (!expand(expand, left, one) || !expand(expand, right, -one))
       return;
     llvm::erase_if(c.terms, [](const auto &term) { return term.second.isZero(); });
+    // This extension supplies relations between distinct operands. Unary
+    // comparison thresholds remain with the scalar producers.
+    if (memoryCells && c.terms.size() < 2)
+      return;
     if (!llvm::any_of(c.terms, [&](const auto &term) {
           auto *phi = dyn_cast<PHINode>(term.first);
-          return phi && phi->getParent() == &selected;
+          return (phi && phi->getParent() == &selected) ||
+                 (memoryCells && (isa<GlobalVariable>(term.first) || candidateCell(term.first)));
         }))
       return;
+    if (memoryCells)
+      for (const auto &[value, coefficient] : c.terms)
+        if (candidateCell(value) && selectedLoop->contains(cast<Instruction>(value)))
+          c.memoryTerms.push_back(value);
     c.allowed = {ConstantRange::makeExactICmpRegion(predicate, -offset)};
     if (llvm::none_of(out, [&](const Candidate &old) {
           return old.terms == c.terms && old.allowed == c.allowed;
@@ -408,7 +456,8 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
       }
     for (Instruction &inst : *block) {
       auto *cmp = dyn_cast<ICmpInst>(&inst);
-      if (!cmp || !cmp->isSigned())
+      if (!cmp || !cmp->getOperand(0)->getType()->isIntegerTy() ||
+          (!cmp->isSigned() && !(memoryCells && cmp->isEquality())))
         continue;
       propose(cmp->getOperand(0), cmp->getOperand(1), cmp->getPredicate());
       propose(cmp->getOperand(0), cmp->getOperand(1), ICmpInst::getInversePredicate(cmp->getPredicate()));
@@ -492,6 +541,26 @@ std::vector<Candidate> relationalCandidates(const BasicBlock &selected) {
       out.push_back(std::move(candidate));
   return out;
 }
+
+static std::string candidateKey(Candidate c, ModuleSlotTracker &slots) {
+  unsigned w = c.allowed.empty() ? 1 : c.allowed.front().getBitWidth();
+  if (!c.modulus &&
+      all_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() == w; })) {
+    APInt offset(w, 0);
+    erase_if(c.terms, [&](const auto &term) {
+      auto *constant = dyn_cast<ConstantInt>(term.first);
+      if (!constant || constant->getBitWidth() != w || term.second.getBitWidth() != w)
+        return false;
+      offset += term.second * constant->getValue();
+      return true;
+    });
+    for (ConstantRange &r : c.allowed)
+      r = r.subtract(offset);
+  }
+  stable_sort(c.terms, [](const auto &l, const auto &r) { return l.first < r.first; });
+  return c.describe(slots);
+}
+
 
 // A deliberately finite proposal family, not a relational abstract interpreter.
 // Direct stores in one function establish locality; constants written to or
@@ -685,6 +754,11 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
     DominatorTree dt(*f);
     LoopInfo li(dt);
     for (Loop *loop : li.getLoopsInPreorder()) {
+      // Explicit affine comparisons supply templates without needing unary
+      // bounds or a literal writer vocabulary. These remain checked claims.
+      if (!nestedHeaders.contains(loop->getHeader()))
+        for (auto &c : relationalAtHeader(*loop->getHeader(), true))
+          out.push_back(std::move(c));
       for (auto [a, b] : pairs)
         propose(loop->getHeader(), cells[a].global, cells[b].global, cells[a].constants);
       // Scalar replacement can turn private global cells into header phis.
@@ -1146,7 +1220,8 @@ static void stackCells(Loop &loop, DominatorTree &dt, std::vector<Candidate> &ou
 
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
                                            bool quotientProducts,
-                                           CandidateCallOptions calls) {
+                                           CandidateCallOptions calls,
+                                           ArrayRef<Candidate> existing) {
   std::vector<Candidate> out =
       additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry, calls);
   // Relational templates can require several refutation queries. Existing
@@ -1155,8 +1230,17 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
   if (additionalRecurrences) {
     bool forgotGlobals = false;
     auto scalar = intervalCandidates(entry, calls, &forgotGlobals);
+    // Compare normalized claims, including folded constant starts. Repeating
+    // an active equality with a different spelling must not invalidate a
+    // settled step or replace the original witness expression. A claim dropped
+    // in any step remains eligible for a retry with new supporting claims.
+    ModuleSlotTracker slots(entry.getParent(), false);
+    std::set<std::pair<const BasicBlock *, std::string>> ordinary;
+    for (const auto &c : existing)
+      ordinary.emplace(c.header, candidateKey(c, slots));
     for (auto &c : globalCellCandidates(entry, scalar))
-      out.push_back(std::move(c));
+      if (!ordinary.contains({c.header, candidateKey(c, slots)}))
+        out.push_back(std::move(c));
     // Optimistically preserving a cell through opaque calls gives a unary
     // proposal, not evidence that it correlates with every bounded cell.
     if (forgotGlobals) {
@@ -1250,26 +1334,8 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
   // values (exact under wrapping, but not under a remainder) and the terms
   // sorted. The first form proposed stays.
   ModuleSlotTracker slots(entry.getParent(), false);
-  auto normal = [&](Candidate c) {
-    unsigned w = c.allowed.empty() ? 1 : c.allowed.front().getBitWidth();
-    if (!c.modulus &&
-        all_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() == w; })) {
-      APInt offset(w, 0);
-      erase_if(c.terms, [&](const auto &term) {
-        auto *constant = dyn_cast<ConstantInt>(term.first);
-        if (!constant || constant->getBitWidth() != w || term.second.getBitWidth() != w)
-          return false;
-        offset += term.second * constant->getValue();
-        return true;
-      });
-      for (ConstantRange &r : c.allowed)
-        r = r.subtract(offset);
-    }
-    stable_sort(c.terms, [](const auto &l, const auto &r) { return l.first < r.first; });
-    return c.describe(slots);
-  };
   std::set<std::pair<const BasicBlock *, std::string>> unique;
-  erase_if(out, [&](const Candidate &c) { return !unique.emplace(c.header, normal(c)).second; });
+  erase_if(out, [&](const Candidate &c) { return !unique.emplace(c.header, candidateKey(c, slots)).second; });
   return out;
 }
 

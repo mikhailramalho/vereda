@@ -224,7 +224,7 @@ std::string number(const APInt &x, bool uns) {
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &c, StringRef declarations, const ir::WitnessBits *bits) {
-  if (!c.header || c.allowed.empty() || c.terms.empty() ||
+  if (!c.memoryTerms.empty() || !c.header || c.allowed.empty() || c.terms.empty() ||
       c.positiveProduct || c.prefixStore)
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();

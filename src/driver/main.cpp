@@ -703,7 +703,7 @@ static bool strengthenStep(const StepInputs &inputs,
                         (c.modulus || !coefficient.isAllOnes())))
             return false;
           found = true;
-        } else if (isa<GlobalVariable, AllocaInst>(v) ||
+        } else if (prior.cell(v) || isa<GlobalVariable, AllocaInst>(v) ||
                    (isa<PHINode>(v) && cast<PHINode>(v)->getParent() == c.header)) {
           return false;
         }
@@ -2392,7 +2392,13 @@ static int run(int argc, char **argv) {
           llvm::any_of(retired, [](bool done) { return !done; }) &&
           hasSafetyStep()) {
         additionalRecurrences = true;
-        auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        auto common = stepCandidates.front().list;
+        llvm::erase_if(common, [&](const auto &c) {
+          return llvm::any_of(stepCandidates, [&](const auto &step) {
+            return !llvm::is_contained(step.list, c);
+          });
+        });
+        auto extra = vereda::analysis::reachableCandidates(*fn, true, false, {}, common);
         // The reduced domain shares the ordinary prefix and transition
         // screens. A range proposed here is never an induction assumption
         // until its entry and preservation obligations have been added.

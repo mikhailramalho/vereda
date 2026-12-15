@@ -13,6 +13,7 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Value.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/Support/raw_ostream.h>
 #include <atomic>
@@ -25,6 +26,10 @@
 #include <vector>
 
 namespace vereda::analysis {
+
+// A load used as a fixed global-cell descriptor reads the arrival snapshot,
+// never the SSA result of executing that instruction.
+const llvm::LoadInst *candidateCell(const llvm::Value *value);
 
 inline uint64_t nextCandidateId() {
   static std::atomic<uint64_t> next{1};
@@ -47,7 +52,8 @@ struct WitnessExpression {
 struct Candidate {
   const llvm::BasicBlock *header;
   // A value is a phi of header, a scalar global or static alloca (what it
-  // holds at the header), or an integer value the loop does not change: a
+  // holds at the header), a fixed cell descriptor marked in memoryTerms,
+  // or an integer value the loop does not change: a
   // constant, an argument, or an instruction in a block that strictly
   // dominates header. The step ignores a candidate with any other value.
   std::vector<std::pair<const llvm::Value *, llvm::APInt>> terms;
@@ -82,8 +88,20 @@ struct Candidate {
   // if an alias changes the offset, the provenance may still be preserved.
   bool objectsOnly = false;
 
+  // Terms explicitly interpreted as fixed memory cells rather than SSA
+  // results. Other producers may use a dominating load as a fixed SSA input.
+  std::vector<const llvm::Value *> memoryTerms;
+
+  const llvm::LoadInst *cell(const llvm::Value *value) const {
+    for (const auto *term : memoryTerms)
+      if (term == value)
+        return candidateCell(value);
+    return nullptr;
+  }
+
   bool operator==(const Candidate &other) const {
     return header == other.header && witness == other.witness &&
+           memoryTerms == other.memoryTerms &&
            objectsOnly == other.objectsOnly &&
            pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
            prefixStore == other.prefixStore && terms == other.terms &&
@@ -144,7 +162,12 @@ struct Candidate {
         coefficient.print(os, true);
         os << "*";
       }
-      value->printAsOperand(os, false, slots);
+      if (auto *load = cell(value)) {
+        os << "cell(" << *load->getType() << ", ";
+        load->getPointerOperand()->printAsOperand(os, false, slots);
+        os << ")";
+      } else
+        value->printAsOperand(os, false, slots);
     }
     if (modulus) {
       os << " urem ";
@@ -187,10 +210,13 @@ struct CandidateCallOptions {
 // The walker separately audits whether their loop shape admits induction.
 // additionalRecurrences returns global-cell relations, further equalities and
 // recurrences for a retry after the ordinary candidates leave a step inconclusive.
+// existing contains claims still retained in every affected step. Equivalent
+// spellings of those claims need no additional obligation.
 std::vector<Candidate> reachableCandidates(llvm::Function &entry,
                                            bool additionalRecurrences = false,
                                            bool quotientProducts = false,
-                                           CandidateCallOptions calls = {});
+                                           CandidateCallOptions calls = {},
+                                           llvm::ArrayRef<Candidate> existing = {});
 
 // Comparison ranges at a selected inner header, including counters whose
 // conditional updates are not affine recurrences. Every proposal is checked.
