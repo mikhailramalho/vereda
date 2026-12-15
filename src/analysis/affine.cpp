@@ -1,7 +1,10 @@
 #include "analysis/affine.h"
+#include "analysis/integer_rows.h"
+#include "ir/callee.h"
 #include <algorithm>
 #include <deque>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
@@ -22,74 +25,7 @@ namespace {
 // This can miss congruences, but never treats the residue ring as a field.
 // Exact arithmetic below represents rational row spaces by primitive integer
 // rows. Division normalizes a row; it is never division in the residue ring.
-APInt compact(APInt x) {
-  return x.sextOrTrunc(std::max(2u, x.getSignificantBits()));
-}
-APInt negative(const APInt &x) { return compact(-x.sext(x.getBitWidth() + 1)); }
-APInt product(const APInt &a, const APInt &b) {
-  unsigned w = a.getBitWidth() + b.getBitWidth();
-  return compact(a.sext(w) * b.sext(w));
-}
-APInt sum(const APInt &a, const APInt &b) {
-  unsigned w = std::max(a.getBitWidth(), b.getBitWidth()) + 1;
-  return compact(a.sext(w) + b.sext(w));
-}
-void primitive(std::vector<APInt> &row) {
-  unsigned w = 2;
-  for (const APInt &x : row)
-    w = std::max(w, x.getBitWidth() + 1);
-  APInt gcd(w, 0);
-  for (const APInt &x : row)
-    gcd = APIntOps::GreatestCommonDivisor(gcd, x.sext(w).abs());
-  if (gcd.isZero())
-    return;
-  for (APInt &x : row)
-    x = compact(x.sext(w).sdiv(gcd));
-}
-std::vector<std::vector<APInt>> kernel(std::vector<std::vector<APInt>> rows,
-                                       unsigned columns) {
-  std::vector<unsigned> pivots;
-  for (unsigned col = 0; col < columns && pivots.size() < rows.size(); ++col) {
-    unsigned p = pivots.size(), r = p;
-    while (r < rows.size() && rows[r][col].isZero())
-      ++r;
-    if (r == rows.size())
-      continue;
-    std::swap(rows[p], rows[r]);
-    primitive(rows[p]);
-    for (r = p + 1; r < rows.size(); ++r) {
-      APInt factor = rows[r][col];
-      for (unsigned j = col; j < columns; ++j)
-        rows[r][j] = sum(product(rows[r][j], rows[p][col]),
-                         negative(product(rows[p][j], factor)));
-      primitive(rows[r]);
-    }
-    pivots.push_back(col);
-  }
-  std::vector<std::vector<APInt>> out;
-  for (unsigned free = 0; free < columns; ++free) {
-    if (llvm::is_contained(pivots, free))
-      continue;
-    std::vector<APInt> v(columns, APInt(2, 0));
-    v[free] = APInt(2, 1);
-    for (unsigned i = pivots.size(); i-- > 0;) {
-      unsigned p = pivots[i];
-      APInt right(2, 0);
-      for (unsigned j = p + 1; j < columns; ++j)
-        right = sum(right, product(rows[i][j], v[j]));
-      for (APInt &x : v)
-        x = product(x, rows[i][p]);
-      v[p] = negative(right);
-      primitive(v);
-    }
-    auto first = llvm::find_if(v, [](const APInt &x) { return !x.isZero(); });
-    if (first != v.end() && first->isNegative())
-      for (APInt &x : v)
-        x = negative(x);
-    out.push_back(std::move(v));
-  }
-  return out;
-}
+using namespace integer_rows;
 
 using Row = std::vector<APInt>;
 Row zero(unsigned n) { return Row(n, APInt(2, 0)); }
@@ -109,6 +45,16 @@ void eliminate(Row &a, const Row &b, unsigned p) {
 // Empty is bottom. Join is the exact rational affine hull, with no widening.
 struct Space {
   std::vector<Row> rows;
+  bool reduced = true;
+  void reduce() {
+    if (reduced)
+      return;
+    auto generators = std::move(rows);
+    rows.clear();
+    reduced = true;
+    for (auto &r : generators)
+      insert(std::move(r));
+  }
   bool insert(Row r) {
     for (const Row &b : rows)
       eliminate(r, b, pivot(b));
@@ -127,6 +73,7 @@ struct Space {
     return true;
   }
   bool join(const Space &other) {
+    reduce();
     bool changed = false;
     for (const Row &r : other.rows)
       changed |= insert(r);
@@ -136,18 +83,20 @@ struct Space {
 struct Hull {
   Loop &loop;
   unsigned width;
+  const DenseSet<const Value *> *needed;
   std::vector<const Value *> values;
   DenseMap<const Value *, unsigned> index;
   unsigned headerSize = 0;
   unsigned externalEnd = 0;
   void add(const Value *v) {
     if (!v->getType()->isIntegerTy(width) || isa<Constant>(v) ||
-        index.count(v))
+        (needed && !needed->contains(v)) || index.count(v))
       return;
     index[v] = values.size();
     values.push_back(v);
   }
-  Hull(Loop &l, unsigned w) : loop(l), width(w) {
+  Hull(Loop &l, unsigned w, const DenseSet<const Value *> *needed)
+      : loop(l), width(w), needed(needed) {
     for (auto &p : l.getHeader()->phis())
       add(&p);
     headerSize = values.size();
@@ -182,26 +131,38 @@ struct Hull {
   void assign(Space &s,
               const std::vector<std::pair<unsigned, std::optional<Row>>>
                   &updates) const {
-    Space next;
-    for (const Row &r : s.rows) {
-      Row image = r;
-      for (const auto &[i, e] : updates) {
-        image[i] = APInt(2, 0);
-        if (e)
-          for (unsigned j = 0; j < r.size(); ++j)
-            image[i] = sum(image[i], product((*e)[j], r[j]));
-      }
-      next.insert(std::move(image));
+    if (updates.empty() || s.rows.empty())
+      return;
+    // Evaluate sparse right sides against the old row before writing any
+    // coordinate. In particular, edge phis are simultaneous assignments.
+    std::vector<std::vector<std::pair<unsigned, APInt>>> expressions;
+    for (const auto &[i, e] : updates) {
+      auto &terms = expressions.emplace_back();
+      if (e)
+        for (unsigned j = 0; j < e->size(); ++j)
+          if (!(*e)[j].isZero())
+            terms.emplace_back(j, (*e)[j]);
     }
-    if (!s.rows.empty())
-      for (const auto &[i, e] : updates)
-        if (!e) {
-          Row direction = zero(values.size() + 1);
-          direction[i] = APInt(2, 1);
-          next.insert(std::move(direction));
-        }
-    s = std::move(next);
+    for (Row &r : s.rows) {
+      Row results = zero(updates.size());
+      for (unsigned u = 0; u < updates.size(); ++u)
+        for (const auto &[j, coefficient] : expressions[u])
+          if (!r[j].isZero())
+            results[u] = sum(results[u], product(coefficient, r[j]));
+      for (unsigned u = 0; u < updates.size(); ++u)
+        r[updates[u].first] = std::move(results[u]);
+    }
+    for (const auto &[i, e] : updates)
+      if (!e) {
+        Row direction = zero(values.size() + 1);
+        direction[i] = APInt(2, 1);
+        s.rows.push_back(std::move(direction));
+      }
+    // Linear images preserve spans, but may change pivots or collapse rows.
+    // Keep the generators through transfers; reduce only at a CFG join.
+    s.reduced = false;
   }
+
   std::optional<Row> arithmetic(const Instruction &i) const {
     auto *b = dyn_cast<BinaryOperator>(&i);
     if (!b)
@@ -252,14 +213,12 @@ struct Hull {
     assign(s, updates);
   }
   void projectHeader(Space &s) const {
-    Space next;
-    for (Row r : s.rows) {
+    for (Row &r : s.rows)
       for (unsigned j = externalEnd; j < values.size(); ++j)
         r[j] = APInt(2, 0);
-      next.insert(std::move(r));
-    }
-    s = std::move(next);
+    s.reduced = false;
   }
+
   std::vector<Candidate> run() const {
     BasicBlock *header = loop.getHeader();
     DenseMap<BasicBlock *, Space> states;
@@ -336,17 +295,18 @@ struct Hull {
     return out;
   }
 };
-void analyze(Function &f, std::vector<Candidate> &out) {
+void analyze(Function &f, std::vector<Candidate> &out,
+             const DenseSet<const Value *> *needed) {
   DominatorTree dt(f);
   LoopInfo li(dt);
   for (Loop *loop : li.getLoopsInPreorder()) {
     std::vector<unsigned> widths;
     for (auto &p : loop->getHeader()->phis())
-      if (p.getType()->isIntegerTy() &&
+      if (p.getType()->isIntegerTy() && (!needed || needed->contains(&p)) &&
           !llvm::is_contained(widths, p.getType()->getIntegerBitWidth()))
         widths.push_back(p.getType()->getIntegerBitWidth());
     for (unsigned w : widths) {
-      auto cs = Hull(*loop, w).run();
+      auto cs = Hull(*loop, w, needed).run();
       out.insert(out.end(), std::make_move_iterator(cs.begin()),
                  std::make_move_iterator(cs.end()));
     }
@@ -380,7 +340,8 @@ bool sameAffineEquality(const Candidate &a, const Candidate &b) {
   auto left = normalize(a), right = normalize(b);
   return left && right && *left == *right;
 }
-std::vector<Candidate> affineCandidates(const Function &entry) {
+std::vector<Candidate> affineCandidates(const Function &entry,
+                                         CandidateCallOptions calls) {
   std::vector<Candidate> out;
   SmallVector<const Function *> work{&entry}, seen;
   while (!work.empty()) {
@@ -388,13 +349,71 @@ std::vector<Candidate> affineCandidates(const Function &entry) {
     if (f->isDeclaration() || llvm::is_contained(seen, f))
       continue;
     seen.push_back(f);
-    analyze(*const_cast<Function *>(f), out);
     for (auto &b : *f)
       for (auto &i : b)
         if (auto *call = dyn_cast<CallBase>(&i))
-          if (auto *callee = call->getCalledFunction())
+          if (auto *callee = ir::calledFunction(*call))
             work.push_back(callee);
   }
+  DenseSet<const Value *> needed;
+  const DenseSet<const Value *> *selection = nullptr;
+  if (calls.unreachCall) {
+    DenseMap<const Function *, SmallVector<const CallBase *>> sites;
+    SmallVector<const Function *> targets;
+    for (auto *f : seen)
+      for (auto &b : *f)
+        for (auto &i : b)
+          if (auto *call = dyn_cast<CallBase>(&i))
+            if (auto *callee = ir::calledFunction(*call)) {
+              sites[callee].push_back(call);
+              if (callee->getName() == "reach_error")
+                targets.push_back(f);
+            }
+    DenseSet<const Function *> relevant;
+    while (!targets.empty()) {
+      auto *f = targets.pop_back_val();
+      if (relevant.insert(f).second)
+        for (auto *site : sites[f])
+          targets.push_back(site->getFunction());
+    }
+    // Match the octagon call relevance: private callee loops enter through
+    // actual data dependencies. Seed control predicates in property-reaching
+    // functions and writes that can communicate with a later property check.
+    // Keeping every such predicate/write is conservative; no path is pruned.
+    SmallVector<const Value *> todo;
+    if (!relevant.empty()) {
+      selection = &needed;
+      for (auto *f : seen)
+        for (auto &b : *f)
+          for (auto &i : b)
+            if ((relevant.contains(f) &&
+                 isa<CondBrInst, SwitchInst, IndirectBrInst>(i)) ||
+                isa<StoreInst>(i))
+              for (auto &v : i.operands())
+                todo.push_back(v);
+    }
+    while (!todo.empty()) {
+      auto *v = todo.pop_back_val();
+      if (!needed.insert(v).second)
+        continue;
+      if (auto *arg = dyn_cast<Argument>(v)) {
+        for (auto *site : sites[arg->getParent()])
+          if (auto *actual = ir::calledArgument(*site, *arg))
+            todo.push_back(actual);
+      } else if (auto *call = dyn_cast<CallBase>(v)) {
+        if (auto *callee = ir::calledFunction(*call))
+          for (auto &b : *callee)
+            if (auto *ret = dyn_cast<ReturnInst>(b.getTerminator());
+                ret && ret->getReturnValue())
+              todo.push_back(ret->getReturnValue());
+      } else if (auto *i = dyn_cast<Instruction>(v)) {
+        for (auto &operand : i->operands())
+          todo.push_back(operand);
+      }
+    }
+  }
+  for (auto *f : seen)
+    analyze(*const_cast<Function *>(f), out, selection);
   return out;
 }
 } // namespace vereda::analysis

@@ -2394,13 +2394,33 @@ static int run(int argc, char **argv) {
           hasSafetyStep()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        auto relevantHeader = [&](const auto &c) {
+          for (size_t j = 0; j < stepHeaders.size(); ++j)
+            if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&
+                (!solvedDepth[j] || stepHeaders[j] == c.header ||
+                 llvm::is_contained(stepCandidates[j].headers, c.header)))
+              return true;
+          return false;
+        };
         vereda::util::Stopwatch affineTime;
-        for (auto &c : vereda::analysis::affineCandidates(*fn)) {
+        size_t affineStart = extra.size();
+        for (auto &c : vereda::analysis::affineCandidates(
+                 *fn, {property == Property::UnreachCall, multiProperty})) {
+          if (!relevantHeader(c))
+            continue;
           auto equivalent = [&](const auto &known) {
             return vereda::analysis::sameAffineEquality(known, c);
           };
           if (!llvm::any_of(candidates.list, equivalent) && !llvm::any_of(extra, equivalent))
             extra.push_back(std::move(c));
+        }
+        if (depth == 1 && samples[blockedStep] && extra.size() > affineStart &&
+            !strengthenStep(*samples[blockedStep], candidates.list,
+                            ArrayRef(extra).take_front(affineStart),
+                            ArrayRef(extra).drop_front(affineStart))) {
+          info() << "Step model needs no additional affine equalities ("
+                 << extra.size() - affineStart << " skipped)\n";
+          extra.resize(affineStart);
         }
         info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
         // The reduced domain shares the ordinary prefix and transition
@@ -2413,13 +2433,7 @@ static int run(int argc, char **argv) {
         for (auto &c : projections) {
           // No additional claim on a settled suffix can strengthen
           // an earlier inconclusive step that never visits that header.
-          bool relevant = false;
-          for (size_t j = 0; j < stepHeaders.size(); ++j)
-            if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&
-                (!solvedDepth[j] || stepHeaders[j] == c.header ||
-                 llvm::is_contained(stepCandidates[j].headers, c.header)))
-              relevant = true;
-          if (!relevant)
+          if (!relevantHeader(c))
             continue;
           auto covers = [&](const auto &known) {
             // A newly queued equality can fail induction when its low bits

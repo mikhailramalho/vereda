@@ -9,8 +9,8 @@ constant-fill matcher alone would leave the same missing mechanism behind.
 
 ## Reproduction and existing mechanisms
 
-Measurements use main at 7f8bbd88a. The local
-draft branch work/1736 is revision 798b4894b. Its survey describes #1809's
+Measurements use main at 7f8bbd88a. The draft branch work/1736 is revision
+798b4894b. Its survey describes #1809's
 checked constant-fill reductions; its code and two regression controls were
 inspected without merging the branch. The branch contains other historical
 differences, so importing its complete files would revert unrelated work.
@@ -61,7 +61,7 @@ the exact APInt arithmetic helpers in path_equalities are a starting point,
 but division there is field elimination, not division modulo a bit width.
 Bottom denotes no states. Top has all coordinate directions. Join is the
 span of both direction bases and the difference between anchors. Equality
-extraction is the nullspace of the direction basis, with constants supplied
+extraction is the nullspace of the direction basis, with constants determined
 by the anchor. Never bound coefficients, rows, iterations or elapsed time.
 
 At each block, maintain a deterministic coordinate order for live integer
