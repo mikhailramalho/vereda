@@ -3696,9 +3696,15 @@ private:
         Loop *sub = nested.pop_back_val();
         auto *owner = sub->getHeader()->getParent();
         auto &nestedInfo = info(*owner);
-        uint64_t work = 0, be = boundedBackedges(nestedInfo, sub, UnrolledChecks, work);
-        if (!be)
+        // Only a bound is needed here. boundedBackedges also estimates
+        // concrete unrolling work and rejects defined calls; the effect
+        // audit has already visited those callees and queued their loops.
+        // The frame probe below must still complete without a path cut.
+        auto *bound = dyn_cast<SCEVConstant>(
+            loopsFor(nestedInfo, *owner).scev().getConstantMaxBackedgeTakenCount(sub));
+        if (!bound || bound->getAPInt().ugt(UnrolledChecks))
           return false;
+        uint64_t be = bound->getAPInt().getZExtValue();
         // The iteration we summarise must reach its store: a cut inner loop
         // would otherwise leave an unwritten array at the outer loop's exit.
         std::optional<int> pragma;
