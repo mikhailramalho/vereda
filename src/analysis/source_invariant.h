@@ -4,6 +4,7 @@
 #include "ir/debug.h"
 #include <optional>
 #include <llvm/IR/ValueHandle.h>
+#include <llvm/Support/JSON.h>
 
 namespace llvm { class Loop; class DominatorTree; }
 
@@ -18,10 +19,20 @@ struct CheckedSourceCongruence {
 };
 std::vector<CheckedSourceCongruence> checkedSourceCongruences(llvm::Module &module);
 
+// Parse once per export pass, retaining ownership for every candidate lookup.
+class WitnessDeclarations {
+  std::optional<llvm::json::Value> value;
+public:
+  WitnessDeclarations() = default;
+  explicit WitnessDeclarations(llvm::StringRef text);
+  const llvm::json::Array *records() const { return value ? value->getAsArray() : nullptr; }
+};
+
 // Integer predicates and exact pointer sets over named static objects.
 // No expression when debug information cannot name the header state exactly.
+// Optional Clang JSON evidence records CU paths, source names, linkage and types.
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
-    const Candidate &candidate, llvm::StringRef declarations = {},
+    const Candidate &candidate, const WitnessDeclarations &declarations = {},
     const ir::WitnessBits *bits = nullptr);
 
 HeaderRanges witnessInputs(llvm::Loop &loop, const llvm::DominatorTree &dt);

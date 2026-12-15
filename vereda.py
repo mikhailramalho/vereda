@@ -675,7 +675,7 @@ def ast_declarations(stream):
     raise ValueError("incomplete translation unit")
 
 
-def witness_declarations(cmd, path):
+def witness_declarations(cmd, path, source):
     """Release all AST storage before launching the verifier."""
     try:
         pid = os.fork()
@@ -684,18 +684,18 @@ def witness_declarations(cmd, path):
     if pid == 0:
         status = 1
         try:
-            if write_witness_declarations(cmd, path):
+            if write_witness_declarations(cmd, path, source):
                 status = 0
         finally:
             os._exit(status)
     return path if os.waitpid(pid, 0)[1] == 0 else None
 
 
-def write_witness_declarations(cmd, path):
+def write_witness_declarations(cmd, path, source):
     """File-scope objects declared before each function definition.
 
     Use the same Clang arguments, including the target, macros and includes.
-    Only a single C translation unit has an unambiguous mapping by name.
+    Preserve compilation-unit and linkage identity across llvm-link renaming.
     Omit potential local conflicts even when optimization erased their IR.
     """
     try:
@@ -708,11 +708,12 @@ def write_witness_declarations(cmd, path):
                 return
             macros = set(re.findall(rb"^#define ([a-zA-Z_][a-zA-Z_0-9]*)",
                                     preprocessed.stdout, re.MULTILINE))
-        objects = set()
+        objects = {}
+        functions = {}
+        records = []
         dump = cmd + ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
         with open(path, "w", encoding="ascii") as output, subprocess.Popen(
                 dump, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as clang:
-            output.write("\n")
             for node in ast_declarations(clang.stdout):
                 name = node.get("name", "")
                 if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
@@ -720,8 +721,13 @@ def write_witness_declarations(cmd, path):
                 if node.get("mangledName") != name:
                     continue
                 if node["kind"] == "VarDecl" and name.encode() not in macros:
-                    objects.add(name)
+                    ty = node.get("type", {})
+                    objects[name] = (node.get("storageClass") == "static" or
+                                     objects.get(name, (False, ""))[0],
+                                     ty.get("desugaredQualType", ty.get("qualType", "")))
                 elif node["kind"] == "FunctionDecl":
+                    functions[name] = (node.get("storageClass") == "static" or
+                                       functions.get(name, False))
                     pending = list(node.get("inner", []))
                     if not any(n["kind"] == "CompoundStmt" for n in pending):
                         continue
@@ -736,8 +742,12 @@ def write_witness_declarations(cmd, path):
                         pending.extend(child.get("inner", []))
                     if not has_loop:
                         continue
-                    for obj in sorted(objects - hidden):
-                        output.write(f"{name} {obj}\n")
+                    visible = {obj: dict(local=objects[obj][0], type=objects[obj][1])
+                               for obj in sorted(objects.keys() - hidden)}
+                    if visible:
+                        records.append(dict(unit=os.path.abspath(source), function=name,
+                                            function_local=functions[name], objects=visible))
+            json.dump(records, output, separators=(",", ":"))
         return clang.returncode == 0
     except (OSError, ValueError, KeyError, RecursionError, MemoryError):
         return False
@@ -750,12 +760,13 @@ def compile_and_link(args, flags, inputs, tmp, run):
     ext = ".ll" if args.keep_ir else ".bc"
     textual = ["-S"] if args.keep_ir else []
     irs = []
-    for source in inputs:
+    declarations = []
+    for index, source in enumerate(inputs):
         if not source.endswith(SOURCE_EXTS):
             irs.append(source)
             continue
         print(tag, "Compiling", source)
-        ir = os.path.join(tmp, os.path.basename(source) + ext)
+        ir = os.path.join(tmp, str(index) + "-" + os.path.basename(source) + ext)
         if source.endswith(".rs"):
             rustc = [args.rustc, "--edition=2024", "--crate-type=bin", "-C", "panic=abort",
                      "-C", "opt-level=0", "-C", "overflow-checks=on", "-g", source]
@@ -775,9 +786,16 @@ def compile_and_link(args, flags, inputs, tmp, run):
             cmd = clang_command(args, flags, mapping) + textual + [compiled, "-o", ir]
         if run(cmd) != 0:
             return None
-        if args.witness_names and len(inputs) == 1 and source.endswith((".c", ".i")):
-            args.declarations = witness_declarations(cmd[:-2], ir + ".decls")
+        if args.witness_names and source.endswith((".c", ".i")):
+            evidence = witness_declarations(cmd[:-2], ir + ".decls", source)
+            if evidence:
+                with open(evidence, encoding="ascii") as stream:
+                    declarations.extend(json.load(stream))
         irs.append(ir)
+    if declarations:
+        args.declarations = os.path.join(tmp, "linked.decls")
+        with open(args.declarations, "w", encoding="ascii") as stream:
+            json.dump(declarations, stream, separators=(",", ":"))
     if len(irs) == 1:
         return irs[0]
     print(tag, "Linking", len(irs), "modules")

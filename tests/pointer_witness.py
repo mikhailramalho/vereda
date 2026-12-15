@@ -14,7 +14,8 @@ parser.add_argument("frontend", type=Path)
 parser.add_argument("binary", type=Path)
 parser.add_argument("clang", type=Path)
 parser.add_argument("--native-clang", type=Path)
-parser.add_argument("--sanitize32", action="store_true")
+parser.add_argument("--sanitize32", action="store_true",
+                    help="require the 32-bit sanitizer runtime instead of skipping if absent")
 args = parser.parse_args()
 frontend, binary, clang = (str(p.resolve()) for p in
                            (args.frontend, args.binary, args.clang))
@@ -35,8 +36,9 @@ def verifier_limit():
 with tempfile.TemporaryDirectory(dir=scratch) as directory:
     root = Path(directory)
     for width in (32, 64):
-        for safe in (True, False):
-            fixture = fixtures / f"witness_pointer_set_{'safe' if safe else 'false'}.c"
+        for name in ("safe", "late_safe", "false"):
+            safe = name != "false"
+            fixture = fixtures / f"witness_pointer_set_{name}.c"
             witness = root / "witness.yml"
             result = run(["python3", frontend, "--bin", binary, "--clang", clang,
                           f"-m{width}", str(fixture.resolve()), "--k-induction",
@@ -79,16 +81,20 @@ void reach_error(void) { _Exit(77); }
 int main(void) {
 """ + driver + "\nreturn 0;\n}\n")
             native = root / "native"
-            # Some downloaded LLVM distributions ship only the host sanitizer
-            # runtime. The optional compiler lets local runs also sanitize ILP32.
-            flags = (["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
-                     if width == 64 or args.sanitize32 else [])
+            # Some LLVM distributions ship only the host sanitizer runtime.
+            flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
             compiled = run([native_clang, f"-m{width}", "-std=c11", "-O1", *flags,
                             str(source), "-o", str(native)])
+            if width == 32 and not args.sanitize32 and compiled.returncode and re.search(
+                    r"(?:cannot find|no such file or directory).*?(?:libclang_rt|libasan|libubsan)",
+                    compiled.stderr, re.IGNORECASE):
+                print(f"m32 {name}: verifier agrees; sanitizer runtime unavailable, "
+                      "skipping native sanitizer run")
+                continue
             assert compiled.returncode == 0, compiled.stdout + compiled.stderr
             env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0"}
             executed = run([str(native)], cwd=root, env=env)
             assert executed.returncode == (0 if safe else 77), executed.stdout + executed.stderr
             assert not executed.stderr, executed.stderr
-            print(f"m{width} {'safe' if safe else 'false'}: verifier and native agree"
+            print(f"m{width} {name}: verifier and native agree"
                   + (" (ASan+UBSan)" if flags else ""))
