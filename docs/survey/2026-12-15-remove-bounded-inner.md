@@ -15,7 +15,10 @@ obligations, row/column summaries, suffixes, and count-only outer loops:
 45 files, 70 configurations. The changed build passes all 67 active
 configurations; the three existing FUTURE configurations retain FAILED:
 `summary_count_nested`, `summary_count_outer`, and `summary_count_outer_fail`.
-No answer was lost and no test expectation or mode was changed.
+No answer was lost and no test expectation or mode was changed. The removal
+also lets outer loops whose inner loop stores nothing be summarised: a review
+with eleven safe/false twin pairs found four safe twins proved and three false
+twins refuted that main left UNKNOWN, at both widths, and no answer lost.
 
 The fixed SV-Benchmarks sample contains 40 tasks: ten each from
 array-multidimensional, array-examples, array-tiling, and loops. Selection

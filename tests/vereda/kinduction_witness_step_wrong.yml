@@ -6,7 +6,7 @@
         type: loop_invariant
         location:
           file_name: kinduction_witness_step_wrong.c
-          line: 12
+          line: 11
           column: 3
         value: 's == 0'
         format: c_expression

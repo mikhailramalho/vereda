@@ -1,9 +1,10 @@
 // Under --incremental-bmc, while every path runs a loop of known trip count
 // past the bound, the bounds below the one that unwinds it are skipped,
-// doubling the bound at most: 1, 2, 4, ..., 512, then 1001 (#175).
+// doubling the bound at most: 1, 2, 4, ..., 512 (#175). The finite tail
+// finishes at 512, strictly before the next scheduled bound.
 // RUN: --no-summarize-array-loops --incremental-bmc --unlimited-k-steps
 // EXPECT: Checking bound k = 512$
-// EXPECT: Checking bound k = 1001$
+// EXPECT-NOT: Checking bound k = 1001$
 // EXPECT-NOT: Checking bound k = 3$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern void __VERIFIER_assert(int);

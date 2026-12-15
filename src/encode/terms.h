@@ -305,6 +305,8 @@ public:
   bool isSub(const Ref &e, Ref &a, Ref &b) const;
   // e as select(a, i).
   bool selected(const Ref &e, Ref &a, Ref &i) const;
+  // Indices already read from an array, before witness replay creates reads.
+  std::vector<Ref> readIndices(const Ref &array) const;
   // e as store(a, i, v).
   bool stored(const Ref &e, Ref &a, Ref &i, Ref &v) const;
   // The value every index of e holds, if e is a constant array; else null.

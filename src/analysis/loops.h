@@ -40,6 +40,11 @@ struct Summary {
   bool proveFrame = false; // the access proof did not fold statically
   llvm::SmallVector<llvm::Function *, 2> nestedCallees;
   bool nondet = false; // the body calls a __VERIFIER_nondet_ function
+  // A modular read-only fold. Only the update and loop-exit values may
+  // observe the accumulator; its arbitrary representative is never checked.
+  llvm::PHINode *fold = nullptr;
+  llvm::Value *addend = nullptr;
+  bool subtract = false;
 };
 
 class Loops {
@@ -57,6 +62,7 @@ private:
   bool collect(llvm::Instruction &inst, unsigned depth, Body &body);
   const llvm::Value *base(const llvm::Value *pointer, const llvm::Loop *l);
 
+  llvm::DominatorTree &dt;
   llvm::TargetLibraryInfo tli;
   llvm::AssumptionCache ac;
   llvm::ScalarEvolution se;

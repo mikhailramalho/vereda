@@ -5,11 +5,22 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Path.h>
 #include <llvm/IR/Operator.h>
 
 using namespace llvm;
 
 namespace vereda::analysis {
+WitnessDeclarations::WitnessDeclarations(StringRef text) {
+  if (text.empty())
+    return;
+  auto parsed = json::parse(text);
+  if (parsed)
+    value = std::move(*parsed);
+  else
+    consumeError(parsed.takeError());
+}
+
 namespace {
 enum class NameUse { Integer, Pointer, Object };
 
@@ -18,6 +29,27 @@ struct Variable {
   bool isUnsigned;
   const DIVariable *declaration;
 };
+
+// LCSSA can leave the source variable's last debug assignment at the old
+// header. A phi whose incoming operands are all identical copies precisely
+// that SSA value, including on a loop's final condition visit.
+const Value *withoutCopies(const Value *value) {
+  SmallPtrSet<const Value *, 8> seen;
+  while (auto *phi = dyn_cast<PHINode>(value)) {
+    if (!seen.insert(value).second || !phi->getNumIncomingValues())
+      break;
+    const Value *incoming = phi->getIncomingValue(0);
+    // Undef can choose differently at each use; a debug kill is not an
+    // assignment of a stable snapshot. Poison is an UndefValue as well.
+    if (incoming == value || isa<UndefValue>(incoming) ||
+        any_of(phi->incoming_values(), [&](const Value *v) {
+          return v != incoming;
+        }))
+      break;
+    value = incoming;
+  }
+  return value;
+}
 
 bool identifier(StringRef name) {
   return !name.empty() && (isAlpha(name.front()) || name.front() == '_') &&
@@ -65,9 +97,67 @@ const GlobalVariable *stableCell(const LoadInst &load, const BasicBlock *header)
   return g;
 }
 
+// The source name and linkage identify a declaration within its original CU.
+// LLVM may rename internal symbols while linking; those names are not C names.
+std::string unitPath(const DICompileUnit *unit) {
+  if (!unit || !unit->getFile())
+    return {};
+  SmallString<256> path(unit->getFile()->getFilename());
+  if (!sys::path::is_absolute(path)) {
+    path = unit->getFile()->getDirectory();
+    sys::path::append(path, unit->getFile()->getFilename());
+  }
+  sys::path::remove_dots(path, true);
+  return path.str().str();
+}
+
+bool declaredGlobal(const Function &f, const GlobalVariable &g,
+                    const DIGlobalVariable &global,
+                    const WitnessDeclarations &declarations, NameUse use) {
+  auto *sp = f.getSubprogram();
+  if (!sp || !sp->getUnit() || !isa<DICompileUnit>(global.getScope()))
+    return false;
+  const auto *records = declarations.records();
+  if (!records)
+    return false;
+  for (const auto &record : *records) {
+    auto *r = record.getAsObject();
+    if (!r || r->getString("unit") != unitPath(sp->getUnit()) ||
+        r->getString("function") != sp->getName() ||
+        r->getBoolean("function_local") != f.hasLocalLinkage())
+      continue;
+    auto *objects = r->getObject("objects");
+    auto *object = objects ? objects->getObject(global.getName()) : nullptr;
+    if (!object || object->getBoolean("local") != g.hasLocalLinkage())
+      continue;
+    // Clang has checked compatible declarations for this binding. Pointer and
+    // object uses also admit arrays and derived types; checkedName validates
+    // their debug type and qualifications separately.
+    if (use == NameUse::Integer) {
+      auto *type = dyn_cast_or_null<DIBasicType>(ir::stripTypedefs(global.getType()));
+      auto sourceType = object->getString("type");
+      if (!type || !sourceType)
+        continue;
+      StringRef spelling = *sourceType;
+      spelling.consume_front("const ");
+      if (spelling != type->getName())
+        continue;
+    }
+    if (g.hasLocalLinkage()) {
+      if (global.getScope() != sp->getUnit())
+        continue;
+    } else if (g.getName() != global.getName()) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
                                     const DILocation *point, unsigned width,
-                                    NameUse use = NameUse::Integer) {
+                                    NameUse use = NameUse::Integer,
+                                    bool declarationIdentity = false) {
   if (!var || !identifier(var->getName()))
     return std::nullopt;
   if (isa<DILocalScope>(var->getScope()) && !contains(var->getScope(), point->getScope()))
@@ -103,12 +193,16 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
       if (auto *d = dyn_cast<DbgVariableRecord>(&rec); d && clashes(d->getVariable()))
         return std::nullopt;
   }
-  for (const GlobalVariable &global : f.getParent()->globals()) {
-    SmallVector<DIGlobalVariableExpression *, 2> debug;
-    global.getDebugInfo(debug);
-    for (const auto *d : debug)
-      if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
-        return std::nullopt;
+  // A proven file-scope binding distinguishes otherwise identical names in
+  // other CUs. Without that evidence keep the original ambiguity check.
+  if (!declarationIdentity) {
+    for (const GlobalVariable &global : f.getParent()->globals()) {
+      SmallVector<DIGlobalVariableExpression *, 2> debug;
+      global.getDebugInfo(debug);
+      for (const auto *d : debug)
+        if (d->getVariable() != var && d->getVariable()->getName() == var->getName())
+          return std::nullopt;
+    }
   }
   const DIType *qualified = var->getType();
   while (auto *derived = dyn_cast_or_null<DIDerivedType>(qualified)) {
@@ -143,7 +237,7 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
 std::optional<Variable> variable(const Value *value, const Candidate &c,
                                  const DILocation *point, unsigned width,
                                  const DominatorTree &dt,
-                                 StringRef declarations, NameUse use = NameUse::Integer) {
+                                 const WitnessDeclarations &declarations, NameUse use = NameUse::Integer) {
   const Function &f = *c.header->getParent();
   const DILocalVariable *var = nullptr;
   if (auto *g = dyn_cast<GlobalVariable>(value)) {
@@ -154,16 +248,16 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
     auto *global = debug[0]->getVariable();
     if (g->getName() != global->getName() && !g->hasLocalLinkage())
       return std::nullopt;
-    // Debug metadata records the definition. Earlier file-scope declarations
-    // in this translation unit come from Clang in declaration order.
-    if (global->getFile() != point->getFile() || !global->getLine() ||
-        global->getLine() >= point->getLine()) {
-      if (!isa<DICompileUnit>(global->getScope()) ||
-          g->getName() != global->getName() || !identifier(f.getName()) ||
-          !declarations.contains(("\n" + f.getName() + " " + g->getName() + "\n").str()))
-        return std::nullopt;
-    }
-    return checkedName(global, f, point, width, use);
+    bool declared = declaredGlobal(f, *g, *global, declarations, use);
+    // Without AST evidence retain the conservative definition-location rule.
+    // An internal definition in another CU never establishes source visibility.
+    auto *sp = f.getSubprogram();
+    if (!declared && (global->getFile() != point->getFile() || !global->getLine() ||
+        global->getLine() >= point->getLine() || !sp ||
+        (isa<DICompileUnit>(global->getScope()) && global->getScope() != sp->getUnit())))
+      return std::nullopt;
+    return checkedName(global, f, point, width, use, declared);
+
   } else {
     auto *phi = dyn_cast<PHINode>(value);
     bool headerPhi = phi && phi->getParent() == c.header;
@@ -179,18 +273,53 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
         return std::nullopt;
       }
     }
-    // A dominating SSA value may be an old source value. Ignore a debug
-    // alias if any assignment to that source variable names a different value.
+    // A dominating SSA value may be an old source value. On every path to
+    // the annotation, the last assignment must still name this exact value.
+    // Earlier assignments (including a callee's input or an inner counter's
+    // initial value) do not invalidate a subsequent, dominating assignment.
     auto unchanged = [&](const DILocalVariable *local) {
+      // Address and fragment locations can change through memory without
+      // another debug assignment. Keep the original refusal of mixed or
+      // compound location histories; reaching values alone cannot frame them.
       for (const Instruction &i : instructions(f))
         for (const DbgRecord &rec : i.getDbgRecordRange())
           if (auto *d = dyn_cast<DbgVariableRecord>(&rec);
               d && d->getVariable() == local &&
               (!d->isDbgValue() || d->hasArgList() ||
                d->getNumVariableLocationOps() != 1 ||
-               d->getExpression()->getNumElements() ||
-               d->getVariableLocationOp(0) != value))
+               d->getExpression()->getNumElements()))
             return false;
+      SmallVector<const BasicBlock *> work;
+      SmallPtrSet<const BasicBlock *, 16> seen;
+      append_range(work, predecessors(c.header));
+      while (!work.empty()) {
+        const BasicBlock *block = work.pop_back_val();
+        if (!seen.insert(block).second)
+          continue;
+        bool assigned = false;
+        for (const Instruction &i : reverse(*block)) {
+          for (const DbgRecord &rec : reverse(i.getDbgRecordRange())) {
+            auto *d = dyn_cast<DbgVariableRecord>(&rec);
+            if (!d || d->getVariable() != local)
+              continue;
+            if (!d->isDbgValue() || d->isKillLocation() || d->hasArgList() ||
+                d->getNumVariableLocationOps() != 1 ||
+                d->getExpression()->getNumElements() ||
+                withoutCopies(d->getVariableLocationOp(0)) != withoutCopies(value) ||
+                !d->getDebugLoc() || d->getDebugLoc().getInlinedAt())
+              return false;
+            assigned = true;
+            break;
+          }
+          if (assigned)
+            break;
+        }
+        if (!assigned) {
+          if (pred_empty(block))
+            return false;
+          append_range(work, predecessors(block));
+        }
+      }
       return true;
     };
     for (const Instruction &i : instructions(f)) {
@@ -201,13 +330,15 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
         continue;
       for (const DbgRecord &rec : i.getDbgRecordRange()) {
         auto *d = dyn_cast<DbgVariableRecord>(&rec);
-        if (!d || !d->isDbgValue() || d->hasArgList() ||
+        if (!d || !d->isDbgValue() || d->isKillLocation() || d->hasArgList() ||
             d->getNumVariableLocationOps() != 1 || d->getExpression()->getNumElements() ||
-            d->getVariableLocationOp(0) != value || !d->getDebugLoc() ||
+            (headerPhi ? d->getVariableLocationOp(0) != value
+                       : withoutCopies(d->getVariableLocationOp(0)) != withoutCopies(value)) ||
+            !d->getDebugLoc() ||
             d->getDebugLoc().getInlinedAt())
           continue;
         if (!headerPhi) {
-          // Multiple immutable aliases are interchangeable. Check each
+          // Multiple current aliases are interchangeable. Check each
           // independently so an out-of-scope copy cannot hide a valid one.
           if (unchanged(d->getVariable()))
             if (auto name = checkedName(d->getVariable(), f, point, width, use))
@@ -240,7 +371,7 @@ std::string number(const APInt &x, bool uns) {
 }
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
-    const Candidate &c, StringRef declarations, const ir::WitnessBits *bits) {
+    const Candidate &c, const WitnessDeclarations &declarations, const ir::WitnessBits *bits) {
   if (!c.header || c.positiveProduct || c.prefixStore || c.witness)
     return std::nullopt;
   Function &f = *const_cast<Function *>(c.header->getParent());
@@ -306,7 +437,8 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
       expression += (expression.empty() ? "" : " || ") +
                     ("(((void *)" + pointer->name + ") == " + target + ")");
     }
-    return std::pair{ir::location(point, f.getName()), expression};
+    auto *subprogram = point->getScope()->getSubprogram();
+    return std::pair{ir::location(point, subprogram->getName()), expression};
   }
   if (c.allowed.empty() || c.terms.empty())
     return std::nullopt;
@@ -420,7 +552,9 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
       return std::nullopt;
     expression = "!(" + *left + " <= " + *right + ") || (" + expression + ")";
   }
-  return std::pair{ir::location(point, f.getName()), expression};
+  // Linked internal functions may have LLVM suffixes absent from the C source.
+  auto *subprogram = point->getScope()->getSubprogram();
+  return std::pair{ir::location(point, subprogram->getName()), expression};
 }
 
 namespace {
@@ -430,6 +564,7 @@ namespace {
 using Sum = decltype(Candidate::terms);
 std::optional<Sum> solveFor(const Candidate &eq, const Value *x) {
   if (eq.modulus || eq.ifSignedLE || eq.positiveProduct || eq.prefixStore ||
+      eq.witness || eq.pointer ||
       eq.allowed.size() != 1 || !eq.allowed.front().isSingleElement())
     return std::nullopt;
   APInt rhs = eq.allowed.front().getLower();
@@ -473,67 +608,153 @@ bool substitute(Sum &terms, const Value *x, const Sum &replacement) {
   llvm::erase_if(terms, [](const auto &term) { return term.second.isZero(); });
   return true;
 }
+// Compare affine sums modulo their width, independent of term order and
+// of how literal constants were grouped. Keep the first edge's rendering.
+bool sameProjection(const Candidate &a, const Candidate &b) {
+  if (a.header != b.header || a.allowed != b.allowed ||
+      a.modulus != b.modulus || a.ifSignedLE != b.ifSignedLE)
+    return false;
+  unsigned width = a.allowed.front().getBitWidth();
+  APInt constant(width, 0);
+  Sum difference;
+  auto add = [&](const Sum &terms, bool negate) {
+    for (const auto &[value, coefficient] : terms) {
+      APInt scale = negate ? -coefficient : coefficient;
+      if (auto *literal = dyn_cast<ConstantInt>(value)) {
+        constant += scale * literal->getValue();
+        continue;
+      }
+      auto existing = llvm::find_if(difference, [value](const auto &t) {
+        return t.first == value;
+      });
+      if (existing == difference.end())
+        difference.emplace_back(value, scale);
+      else
+        existing->second += scale;
+    }
+  };
+  add(a.terms, false);
+  add(b.terms, true);
+  return constant.isZero() && llvm::all_of(difference, [](const auto &t) {
+    return t.second.isZero();
+  });
+}
 } // namespace
 
 std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
   std::vector<Candidate> result;
   for (const Candidate *link : checked) {
     for (const auto &[v, coefficient] : link->terms) {
-      // A single incoming LCSSA copy identifies the precise earlier
-      // header visit. The later equality recovers that snapshot in terms
-      // of current counters, even when its old C name has been overwritten.
+      // Each edge must identify a header snapshot whose checked facts hold
+      // on that edge. Header phis are unchanged within an iteration; updated
+      // body values and bypass edges are deliberately not snapshots.
       auto *copy = dyn_cast<PHINode>(v);
-      if (!copy || copy->getNumIncomingValues() != 1 ||
-          copy->getParent() == link->header)
-        continue;
-      auto *old = dyn_cast<PHINode>(copy->getIncomingValue(0));
-      if (!old || old->getParent() != copy->getIncomingBlock(0))
+      if (!copy || !copy->getNumIncomingValues() || copy->getParent() == link->header)
         continue;
       auto snapshot = solveFor(*link, copy);
       if (!snapshot)
         continue;
       DominatorTree dt(*const_cast<Function *>(link->header->getParent()));
       LoopInfo loops(dt);
-      auto *prior = loops.getLoopFor(old->getParent());
-      if (!prior || prior->getHeader() != old->getParent() ||
-          prior->contains(copy->getParent()) || prior->contains(link->header) ||
-          !dt.dominates(copy->getParent(), link->header))
+      if (!dt.dominates(copy->getParent(), link->header))
         continue;
-
-      for (const Candidate *fact : checked) {
-        if (fact->header != old->getParent() || fact->positiveProduct || fact->prefixStore ||
-            fact->allowed.empty() ||
-            fact->allowed.front().getBitWidth() != coefficient.getBitWidth() ||
-            llvm::any_of(fact->terms, [](const auto &t) {
-              return isa<GlobalVariable, AllocaInst>(t.first);
-            }))
-          continue;
-        auto carry = [&](Sum terms) {
-          if (!substitute(terms, old, *snapshot) || terms.empty())
-            return;
-          Candidate derived{link->header, std::move(terms), fact->allowed,
-                            fact->modulus, fact->ifSignedLE};
-          if (!llvm::is_contained(result, derived))
-            result.push_back(std::move(derived));
-        };
-        carry(fact->terms);
-        // A second counter may have no live debug name at the later
-        // header. Eliminate it using a checked equality at the first one.
-        for (const auto &[other, a] : fact->terms) {
-          auto *phi = dyn_cast<PHINode>(other);
-          if (!phi || phi == old || phi->getParent() != fact->header)
-            continue;
+      // LCSSA often inserts a copy on each exit before the merge. Walk
+      // those copy/merge phis too; every leaf must be a loop-header value.
+      std::vector<std::pair<const PHINode *, const BasicBlock *>> snapshots;
+      SmallPtrSet<const PHINode *, 16> active;
+      auto collect = [&](auto &&self, const PHINode *phi) -> bool {
+        if (!phi->getNumIncomingValues() || !active.insert(phi).second)
+          return false;
+        for (unsigned e = 0; e < phi->getNumIncomingValues(); ++e) {
+          auto *incoming = dyn_cast<PHINode>(phi->getIncomingValue(e));
+          if (!incoming)
+            return false;
+          auto *loop = loops.getLoopFor(incoming->getParent());
+          if (loop && loop->getHeader() == incoming->getParent())
+            snapshots.emplace_back(incoming, phi->getIncomingBlock(e));
+          else if (!self(self, incoming))
+            return false;
+        }
+        active.erase(phi);
+        return true;
+      };
+      if (!collect(collect, copy) || snapshots.empty())
+        continue;
+      std::vector<Candidate> common;
+      for (size_t edge = 0; edge < snapshots.size(); ++edge) {
+        std::vector<Candidate> projected;
+        auto [old, incomingBlock] = snapshots[edge];
+        auto *prior = loops.getLoopFor(old->getParent());
+        if (prior && prior->getHeader() == old->getParent() &&
+            dt.dominates(old->getParent(), incomingBlock) &&
+            !prior->contains(copy->getParent()) && !prior->contains(link->header)) {
+          std::vector<Candidate> equations;
           for (const Candidate *eq : checked) {
-            if (eq == fact || eq->header != fact->header)
+            if (eq->header != old->getParent() || eq->allowed.empty() ||
+                eq->allowed.front().getBitWidth() != coefficient.getBitWidth())
               continue;
-            if (auto replacement = solveFor(*eq, phi)) {
-              Sum terms = fact->terms;
-              substitute(terms, phi, *replacement);
-              carry(std::move(terms));
+            for (const auto &[value, a] : eq->terms)
+              if (auto *phi = dyn_cast<PHINode>(value);
+                  phi && phi != old && phi->getParent() == eq->header && solveFor(*eq, phi)) {
+                equations.push_back(*eq);
+                break;
+              }
+          }
+          std::vector<Candidate> facts;
+          for (const Candidate *fact : checked)
+            if (fact->header == old->getParent() && !fact->positiveProduct &&
+                !fact->prefixStore && !fact->witness && !fact->pointer && !fact->allowed.empty() &&
+                fact->allowed.front().getBitWidth() == coefficient.getBitWidth() &&
+                llvm::none_of(fact->terms, [](const auto &t) {
+                  return isa<GlobalVariable, AllocaInst>(t.first);
+                }))
+              facts.push_back(*fact);
+          auto carry = [&] {
+            for (const Candidate &fact : facts) {
+              Sum terms = fact.terms;
+              if (!substitute(terms, old, *snapshot) || terms.empty())
+                continue;
+              Candidate derived{link->header, std::move(terms), fact.allowed,
+                                fact.modulus, fact.ifSignedLE};
+              if (!llvm::is_contained(projected, derived))
+                projected.push_back(std::move(derived));
+            }
+          };
+          carry();
+          // Unit-pivot Gaussian elimination over Z/(2^width). Substitute
+          // into all remaining equations too, so a removed counter cannot
+          // reappear through a later pivot. No division by an even value.
+          for (const PHINode &phi : old->getParent()->phis()) {
+            if (&phi == old || phi.getType() != old->getType())
+              continue;
+            for (size_t i = 0; i < equations.size(); ++i) {
+              auto replacement = solveFor(equations[i], &phi);
+              if (!replacement)
+                continue;
+              equations.erase(equations.begin() + i);
+              for (Candidate &eq : equations)
+                substitute(eq.terms, &phi, *replacement);
+              for (Candidate &fact : facts)
+                substitute(fact.terms, &phi, *replacement);
+              carry();
+              break;
             }
           }
         }
+        if (edge == 0)
+          common = std::move(projected);
+        else
+          llvm::erase_if(common, [&](const Candidate &c) {
+            return llvm::none_of(projected, [&](const Candidate &p) {
+              return sameProjection(c, p);
+            });
+          });
+        if (common.empty())
+          break;
       }
+      for (Candidate &derived : common)
+        if (!llvm::is_contained(result, derived))
+          result.push_back(std::move(derived));
     }
   }
   return result;

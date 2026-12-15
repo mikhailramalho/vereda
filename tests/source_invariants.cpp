@@ -145,6 +145,11 @@ exit:
                                              ConstantPointerNull::get(PointerType::getUnqual(context))});
     auto source = sourceInvariant(c);
     assert(source);
+    // Pointer predicates use C function names after linking, just as integers do.
+    auto *function = module->getFunction("f");
+    function->setName("f.1");
+    assert(sourceInvariant(c)->first.function == "f");
+    function->setName("f");
     if (width == 64) {
       module->setDataLayout("e-p:64:64:64:32");
       auto indexed = sourceInvariant(c);
@@ -316,7 +321,7 @@ exit:
       unavailable.terms = {{module->getFunction("foreign")->getArg(0), APInt(width, 1)}};
       assert(!sourceInvariant(unavailable));
       // An argument without a current, plain debug value cannot be named.
-      // Nor can a source variable that later takes a different SSA value.
+      // Nor can a source variable overwritten before the annotation.
       for (const std::string &record : {
           std::string(),
           "  #dbg_value(i" + std::to_string(width) +
@@ -334,12 +339,144 @@ exit:
         missing.ifSignedLE = std::pair{zero, unavailableModule->getFunction("f")->getArg(1)};
         assert(!sourceInvariant(missing));
       }
+      // Reaching assignments, rather than the variable's entire history,
+      // determine its current name. Check entry paths and backedges
+      // independently, at every supported width and signedness.
+      for (unsigned scenario = 0; scenario != 9; ++scenario) {
+        auto ir = text;
+        std::string ty = "i" + std::to_string(width);
+        auto record = [&](StringRef operand) {
+          return "  #dbg_value(" + ty + " " + operand.str() +
+                 ", !13, !DIExpression(), !8)\n";
+        };
+        if (scenario == 0)
+          ir.insert(ir.find("  #dbg_value"), record("0"));
+        if (scenario == 1)
+          ir.insert(ir.rfind("  ret void\n}"), record("0"));
+        if (scenario == 2 || scenario == 3)
+          ir.insert(ir.rfind("  br label %head"),
+                    record(scenario == 2 ? "0" : "poison"));
+        if (scenario >= 4 && scenario <= 6) {
+          auto pos = ir.find("  br label %head");
+          ir.replace(pos, std::string("  br label %head").size(),
+                     "  br i1 %more, label %left, label %right\nleft:\n" +
+                     record("%n") + "  br label %head\nright:\n" +
+                     record(scenario == 4 ? "0" : "%n") + "  br label %head");
+          if (scenario == 6) {
+            auto begin = ir.find("  #dbg_value");
+            ir.erase(begin, ir.find('\n', begin) + 1 - begin);
+            // Neither branch's assignment dominates the header, so there
+            // is no eligible dominating debug alias despite agreeing paths.
+          }
+        }
+        if (scenario == 7)
+          ir.insert(ir.find("  #dbg_value"),
+                    "  %address = alloca " + ty + "\n"
+                    "  #dbg_declare(ptr %address, !13, !DIExpression(), !8)\n");
+        if (scenario == 8)
+          ir.insert(ir.find("  #dbg_value"),
+                    "  #dbg_value(" + ty + " %n, !13, "
+                    "!DIExpression(DW_OP_plus_uconst, 1), !8)\n");
+        auto m = parseAssemblyString(ir, diagnostic, context);
+        assert(m);
+        auto *f = m->getFunction("f");
+        auto *header = &*llvm::find_if(*f, [](const BasicBlock &b) {
+          return b.getName() == "head";
+        });
+        Candidate named{header, {{f->getArg(1), APInt(width, 1)}}, c.allowed};
+        assert(sourceInvariant(named).has_value() ==
+               (scenario == 0 || scenario == 1 || scenario == 5));
+      }
+      // Uniform exit phis preserve the last source binding. A merge of
+      // different values cannot borrow one incoming operand's name.
+      for (unsigned scenario = 0; scenario != 4; ++scenario) {
+        auto ir = text;
+        std::string left = scenario < 2 ? "%n" : scenario == 2 ? "poison" : "undef";
+        std::string right = scenario == 0 ? "%m" : left;
+        if (scenario >= 2) {
+          auto binding = ir.find(" %n, !13");
+          ir.replace(binding, 3, " " + left);
+        }
+        auto pos = ir.find("  br label %head");
+        ir.replace(pos, std::string("  br label %head").size(),
+                   "  br i1 %more, label %left, label %right\nleft:\n"
+                   "  br label %merge\nright:\n  br label %merge\nmerge:\n"
+                   "  %copy = phi i" + std::to_string(width) +
+                   " [ " + left + ", %left ], [ " + right +
+                   ", %right ]\n  br label %head");
+        auto m = parseAssemblyString(ir, diagnostic, context);
+        assert(m);
+        auto *f = m->getFunction("f");
+        auto *merge = &*llvm::find_if(*f, [](const BasicBlock &b) {
+          return b.getName() == "merge";
+        });
+        Candidate copy{merge->getSingleSuccessor(),
+                       {{&merge->front(), APInt(width, 1)}}, c.allowed};
+        assert(sourceInvariant(copy).has_value() == (scenario == 1));
+      }
+      // Evidence identifies the original CU and source names, including
+      // internal symbols renamed by llvm-link. Reject mismatched evidence.
+      {
+        auto late = text;
+        auto loc = late.find("line: 1, type: !4");
+        late.replace(loc, std::string("line: 1").size(), "line: 20");
+        auto linked = parseAssemblyString(late, diagnostic, context);
+        assert(linked);
+        auto *function = linked->getFunction("f");
+        function->setLinkage(GlobalValue::InternalLinkage);
+        function->setName("f.1");
+        auto *global = linked->getGlobalVariable("i", true);
+        global->setName("i.1");
+        Candidate renamed{&*std::next(function->begin()), {{global, APInt(width, 1)}}, c.allowed};
+        const std::string evidence = R"([{"unit":"/test.c","function":"f",
+          "function_local":true,"objects":{"i":{"local":true,"type":"integer"}}}])";
+        const WitnessDeclarations declarations(evidence);
+        assert(!sourceInvariant(renamed));
+        assert(sourceInvariant(renamed, declarations));
+        assert(sourceInvariant(renamed, declarations)->first.function == "f");
+        for (const std::string &field : {"/test.c", "function_local", "\"local\"", "integer"}) {
+          auto wrong = evidence;
+          wrong.replace(wrong.find(field), field.size(), field == "\"local\"" ? "\"wrong\"" : "wrong");
+          assert(!sourceInvariant(renamed, WitnessDeclarations(wrong)));
+        }
+        assert(!sourceInvariant(renamed, WitnessDeclarations("not JSON")));
+        // Even identical CU paths cannot make another TU's internal object
+        // the binding in this function. External linkage deliberately can.
+        auto foreignText = late;
+        auto units = foreignText.find("!llvm.dbg.cu = !{!2}");
+        foreignText.replace(units, std::string("!llvm.dbg.cu = !{!2}").size(),
+                            "!llvm.dbg.cu = !{!2, !15}");
+        auto scope = foreignText.find("name: \"i\", scope: !2");
+        foreignText.replace(scope, std::string("name: \"i\", scope: !2").size(),
+                            "name: \"i\", scope: !15");
+        foreignText += R"(
+!15 = distinct !DICompileUnit(language: DW_LANG_C11, file: !3, producer: "other", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+)";
+        auto foreignModule = parseAssemblyString(foreignText, diagnostic, context);
+        assert(foreignModule);
+        auto *foreignFunction = foreignModule->getFunction("f");
+        foreignFunction->setLinkage(GlobalValue::InternalLinkage);
+        auto *foreignGlobal = foreignModule->getGlobalVariable("i", true);
+        Candidate foreignCell{&*std::next(foreignFunction->begin()),
+                              {{foreignGlobal, APInt(width, 1)}}, c.allowed};
+        assert(!sourceInvariant(foreignCell, declarations));
+        foreignGlobal->setLinkage(GlobalValue::ExternalLinkage);
+        auto externalEvidence = evidence;
+        auto linkage = externalEvidence.find("\"local\":true");
+        externalEvidence.replace(linkage, std::string("\"local\":true").size(),
+                                 "\"local\":false");
+        assert(sourceInvariant(foreignCell, WitnessDeclarations(externalEvidence)));
+      }
       // A snapshot may be read as the cell only if every path to the
       // header preserves it, including the first entry and the backedge.
+      for (bool alias : {false, true})
       for (unsigned write : {0u, 1u, 2u}) {
         auto ir = text;
         std::string ty = "i" + std::to_string(width);
-        std::string store = "  store " + ty + " 1, ptr @i\n";
+        if (alias)
+          ir.insert(0, "@alias = internal alias " + ty + ", ptr @i\n");
+        std::string store = "  store " + ty + " 1, ptr " +
+                            (alias ? "@alias\n" : "@i\n");
         ir.insert(ir.find("  br label %head"), "  %snapshot = load " + ty +
                   ", ptr @i\n" + (write == 1 ? store : ""));
         if (write == 2)
