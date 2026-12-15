@@ -195,7 +195,6 @@ struct Options {
   // or zero if no later configured bound remains. A proven-finite tail may
   // finish in this step when its remaining header visits fit that window.
   std::function<unsigned(unsigned)> nextBound;
-
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of

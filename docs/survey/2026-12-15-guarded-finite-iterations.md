@@ -90,31 +90,10 @@ second-review corrections; benchmark witnesses were not independently replayed.
 
 ## Validation
 
-The configured LLVM 23 build succeeds. The final targeted ctest run reports
-`100% tests passed, 0 tests failed out of 143`, covering `guarded_finite`, all
-`incremental_*` tests and the related dump, location, nonnull, multi-property
-and summary-prefix regressions updated for the new schedule.
-
-The review's sixteen-twin matrix was rerun against PR and main at both widths,
-with and without k-induction (128 runs). Each binary returned 32 FAILED and
-30 SUCCESSFUL results. The unbounded safe twin exhausted the execution
-deadline at both widths without induction, on both binaries; induction proved
-it safe. No false twin became SUCCESSFUL and no FAILED answer was lost.
-Forty-round unreach-call twins finish at bound thirty-one rather than main's
-forty-one. A matching default-property assertion counterexample finishes at
-bound thirty-two rather than main's forty-one, at both widths.
-
-Native ASan+UBSan checks cover the twins, preprocessing programs, changed
-regression fixtures and the default-property counterexample. Safe cases exit
-normally and error cases reach the expected failing check. The nonnull
-fixture produces its intended UBSan nonnull diagnostic. Leak detection is
-disabled because the sandbox prevents LeakSanitizer's process inspection.
-Across the full-suite chunks, the remaining selection and corrected reruns,
-all 6,721 labeled tests are accounted for: 6,470 passed, 251 skipped and no
-remaining failures. Native helper reruns pass with only verifier execution
-capped. The pointer-witness helper now uses the same conditional qemu-i386
-fallback as other helpers when the sandbox rejects native ILP32 execution
-with SIGSYS. Ordinary native execution and CI behavior retain their existing
-path. Detailed results and execution limits are recorded in `REPORT.md`.
+Sixteen safe/false twins, at both widths and with and without k-induction,
+give no wrong SUCCESSFUL and lose no FAILED. Forty-round twins finish at
+bound 31 instead of main's 41, under unreach-call and under the default
+property alike. Natively under ASan+UBSan the safe twins exit normally and
+the false ones reach their error. `ctest -L vereda` passes.
 
 Follow-up issues: #1906.
