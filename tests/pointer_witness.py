@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Execute emitted pointer predicates at every header, including the exit visit."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import signal
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser()
+parser.add_argument("frontend", type=Path)
+parser.add_argument("binary", type=Path)
+parser.add_argument("clang", type=Path)
+parser.add_argument("--native-clang", type=Path)
+parser.add_argument("--sanitize32", action="store_true")
+args = parser.parse_args()
+frontend, binary, clang = (str(p.resolve()) for p in
+                           (args.frontend, args.binary, args.clang))
+native_clang = str((args.native_clang or args.clang).resolve())
+fixtures = Path(__file__).parent / "vereda"
+scratch = Path(binary).parent / "scratch"
+scratch.mkdir(exist_ok=True)
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, capture_output=True, text=True, timeout=45, **kwargs)
+
+
+def verifier_limit():
+    resource.setrlimit(resource.RLIMIT_AS, (8 * 1024**3, 8 * 1024**3))
+
+
+with tempfile.TemporaryDirectory(dir=scratch) as directory:
+    root = Path(directory)
+    for width in (32, 64):
+        for safe in (True, False):
+            fixture = fixtures / f"witness_pointer_set_{'safe' if safe else 'false'}.c"
+            witness = root / "witness.yml"
+            result = run(["python3", frontend, "--bin", binary, "--clang", clang,
+                          f"-m{width}", str(fixture.resolve()), "--k-induction",
+                          "--max-k-step", "4", "--property", "unreach-call",
+                          "--witness", str(witness)], cwd=root, preexec_fn=verifier_limit)
+            assert result.returncode == (0 if safe else 1), result.stdout + result.stderr
+            text = fixture.read_text()
+            if safe:
+                values = [json.loads(value) for value in re.findall(
+                    r"^        value: (.*)$", witness.read_text(), re.MULTILINE)]
+                assert len(values) == 2, witness.read_text()
+                assert all("4ULL" in value and "other" in value and
+                           "((void *)0)" in value for value in values), values
+                assert any("cursor" in value for value in values), values
+                assert any("slot" in value for value in values), values
+                # Every native iteration checks the actual exported expressions
+                # before evaluating the loop condition, even on a zero-trip exit.
+                condition = " && ".join(f"({value})" for value in values)
+                text = text.replace("while (__VERIFIER_nondet_uint()) {",
+                                    f"for (;;) {{ assert({condition});\n"
+                                    "if (!__VERIFIER_nondet_uint()) break;")
+                probe = ("int *cursor = &outside; slot = &other;\n"
+                         f"assert(!({condition}));\n"
+                         "cursor = array + 1; slot = &outside;\n"
+                         f"assert(!({condition}));\n")
+                driver = ("for (sequence = 0; sequence < 4096; ++sequence) {\n"
+                          "calls = 0; assert(checked_main() == 0); }\n" + probe)
+            else:
+                assert 'entry_type: "violation_sequence"' in witness.read_text()
+                # init, enter, choose the second branch, select outside, enter.
+                driver = "sequence = 26; calls = 0; checked_main(); return 1;\n"
+            text = text.replace("int main(void)", "int checked_main(void)")
+            source = root / "native.c"
+            source.write_text("#include <assert.h>\n#include <stdlib.h>\n" + text + """
+static unsigned sequence, calls;
+unsigned __VERIFIER_nondet_uint(void) {
+  return calls < 12 ? ((sequence >> calls++) & 1u) : 0;
+}
+void reach_error(void) { _Exit(77); }
+int main(void) {
+""" + driver + "\nreturn 0;\n}\n")
+            native = root / "native"
+            # Some downloaded LLVM distributions ship only the host sanitizer
+            # runtime. The optional compiler lets local runs also sanitize ILP32.
+            flags = (["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+                     if width == 64 or args.sanitize32 else [])
+            compiled = run([native_clang, f"-m{width}", "-std=c11", "-O1", *flags,
+                            str(source), "-o", str(native)])
+            assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+            env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0"}
+            executed = run([str(native)], cwd=root, env=env)
+            if (width == 32 and executed.returncode == -signal.SIGSYS and
+                    shutil.which("qemu-i386")):
+                print("m32: host rejected the syscall ABI; executing with qemu-i386")
+                executed = run(["qemu-i386", str(native)], cwd=root, env=env)
+            assert executed.returncode == (0 if safe else 77), executed.stdout + executed.stderr
+            assert not executed.stderr, executed.stderr
+            print(f"m{width} {'safe' if safe else 'false'}: verifier and native agree"
+                  + (" (ASan+UBSan)" if flags else ""))
