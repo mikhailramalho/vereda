@@ -250,6 +250,11 @@ if(TARGET libvereda)
   target_link_libraries(vereda-float-bounds PRIVATE libvereda)
   add_test(NAME vereda/float_bounds COMMAND vereda-float-bounds)
   set_tests_properties(vereda/float_bounds PROPERTIES LABELS vereda TIMEOUT 120)
+  add_test(NAME vereda/transitive_order
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/transitive_order.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+            "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/transitive_order PROPERTIES LABELS vereda TIMEOUT 200)
   add_executable(vereda-unsigned-borrow-facts unsigned_borrow_facts.cpp)
   target_link_libraries(vereda-unsigned-borrow-facts PRIVATE libvereda)
   add_test(NAME vereda/unsigned_borrow_facts COMMAND vereda-unsigned-borrow-facts)

@@ -339,6 +339,16 @@ public:
   using Known = llvm::function_ref<std::optional<Bounds>(const Ref &)>;
   // A path's Boolean value: 0 or 1 when known, -1 otherwise.
   using KnownBool = llvm::function_ref<int(const Ref &)>;
+  // Orders known on one path. Edges mean <=, with a strict bit for <.
+  // Signed and unsigned orders stay separate; equality contributes to both.
+  struct OrderRelations {
+    using Edges = llvm::DenseMap<const void *,
+                                llvm::SmallVector<std::pair<const void *, bool>, 2>>;
+    Edges unsignedEdges, signedEdges;
+  };
+  // Read a Boolean fact by its term id, as persistent fact maps key it.
+  void addOrderFact(OrderRelations &relations, const void *id, bool holds) const;
+  int orderTruth(const OrderRelations &relations, const Ref &condition) const;
   // The values a term of at most 64 bits may take: lo + stride * i for
   // i = 0, 1, ... up to hi, with no wrap past its width (a strided
   // interval, as in value-set analysis). Known for constants, symbols given

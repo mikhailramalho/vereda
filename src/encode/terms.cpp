@@ -3279,6 +3279,80 @@ int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known know
   return x && y ? settle(x->lo, x->hi, y->lo, y->hi) : -1;
 }
 
+void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) const {
+  auto it = nodes.find(id);
+  if (it == nodes.end())
+    return;
+  const Node &n = entries[it->second.idx].n;
+  if (!leaf(n.a) || !leaf(n.b) || !n.a.isBV() || !n.b.isBV() ||
+      n.a.width() != n.b.width())
+    return;
+  auto edge = [&](OrderRelations::Edges &edges, Ref a, Ref b, bool strict) {
+    edges[a.id()].emplace_back(b.id(), strict);
+  };
+  if (n.op == Op::Eq) {
+    if (holds)
+      for (auto *edges : {&relations.unsignedEdges, &relations.signedEdges}) {
+        edge(*edges, n.a, n.b, false);
+        edge(*edges, n.b, n.a, false);
+      }
+    return; // Disequality alone has no direction.
+  }
+  bool sign = n.op == Op::Slt || n.op == Op::Sle;
+  bool strict = n.op == Op::Ult || n.op == Op::Slt || n.op == Op::USubO;
+  if (!sign && n.op != Op::Ult && n.op != Op::Ule && n.op != Op::USubO)
+    return;
+  // !(a < b) means b <= a; !(a <= b) means b < a.
+  edge(sign ? relations.signedEdges : relations.unsignedEdges,
+       holds ? n.a : n.b, holds ? n.b : n.a, holds ? strict : !strict);
+}
+
+int Terms::orderTruth(const OrderRelations &relations, const Ref &condition) const {
+  const Node *n = node(condition);
+  if (!n || !leaf(n->a) || !leaf(n->b) || !n->a.isBV() || !n->b.isBV() ||
+      n->a.width() != n->b.width())
+    return -1;
+  // A strict edge anywhere makes a composed path strict. Revisit a node
+  // reached inclusively when a later path reaches it strictly.
+  auto reaches = [](const OrderRelations::Edges &edges, Ref a, Ref b, bool strict) {
+    llvm::SmallVector<std::pair<const void *, bool>, 16> work{{a.id(), false}};
+    llvm::DenseMap<const void *, unsigned> seen;
+    while (!work.empty()) {
+      auto [at, pathStrict] = work.pop_back_val();
+      unsigned bit = pathStrict ? 2 : 1;
+      if (seen[at] & bit)
+        continue;
+      seen[at] |= bit;
+      if (at == b.id() && (!strict || pathStrict))
+        return true;
+      auto it = edges.find(at);
+      if (it != edges.end())
+        for (auto [next, edgeStrict] : it->second)
+          work.emplace_back(next, pathStrict || edgeStrict);
+    }
+    return false;
+  };
+  if (n->op == Op::Eq) {
+    for (auto *edges : {&relations.unsignedEdges, &relations.signedEdges}) {
+      if (reaches(*edges, n->a, n->b, true) || reaches(*edges, n->b, n->a, true))
+        return 0;
+      if (reaches(*edges, n->a, n->b, false) && reaches(*edges, n->b, n->a, false))
+        return 1;
+    }
+    return -1;
+  }
+  bool sign = n->op == Op::Slt || n->op == Op::Sle;
+  bool strict = n->op == Op::Ult || n->op == Op::Slt || n->op == Op::USubO;
+  if (!sign && n->op != Op::Ult && n->op != Op::Ule && n->op != Op::USubO)
+    return -1;
+  const auto &edges = sign ? relations.signedEdges : relations.unsignedEdges;
+  if (reaches(edges, n->a, n->b, strict))
+    return 1;
+  if (reaches(edges, n->b, n->a, !strict))
+    return 0;
+  return -1;
+}
+
 int Terms::decide(const Ref &cmp, Known known, KnownBool truth) {
   clearScratch();
   return decided(cmp, known, truth);
