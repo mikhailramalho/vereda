@@ -278,8 +278,8 @@ def loop_invariants(path, source):
 
 
 def splice_loop_marker(text, tree, loc, value):
-    """Insert at the loop entry: its condition, or the body of a do-loop.
-    The comma lets a condition end anywhere, including in a macro."""
+    """Insert at a while/for condition, or before a do body. Each prefix
+    leaves the original statement and its closing delimiters intact."""
     lines = [0] + [m.end() for m in re.finditer(b"\n", text)]
     line, col = loc.get("line"), loc.get("column")
     if type(line) is not int or type(col) is not int or not 1 <= line <= len(lines):
@@ -288,6 +288,7 @@ def splice_loop_marker(text, tree, loc, value):
     if col <= 0 or offset >= (lines[line] if line < len(lines) else len(text)):
         raise ValueError("invalid column")
 
+    matches = []
     pending = [(tree, None)]
     while pending:
         node, function = pending.pop()
@@ -295,28 +296,17 @@ def splice_loop_marker(text, tree, loc, value):
         if kind == "FunctionDecl":
             function = node.get("name")
         pending.extend((child, function) for child in children)
-        if kind == "DoStmt" and children and loc.get("function", function) == function:
-            begin = node["range"]["begin"]
-            body = children[0].get("range", {})
-            first, last = body.get("begin", {}), body.get("end", {})
-            if all("offset" in p and "includedFrom" not in p for p in (begin, first, last)):
-                if offset == begin["offset"]:
-                    start = first["offset"]
-                    end = last["offset"] + last["tokLen"]
-                    # Clang excludes the trailing semicolon of an expression
-                    # statement. Follow enclosing statements to their last
-                    # body, which may instead end in a compound statement.
-                    terminal = children[0]
-                    while terminal.get("kind") in ("IfStmt", "WhileStmt", "ForStmt",
-                            "SwitchStmt", "LabelStmt", "CaseStmt", "DefaultStmt", "AttributedStmt"):
-                        terminal = terminal["inner"][-1]
-                    if terminal.get("kind") != "CompoundStmt" and text[end - 1:end] != b";":
-                        semi = re.match(rb"(?:\s|/\*.*?\*/|//[^\n]*(?:\n|$))*;", text[end:], re.S)
-                        if not semi:
-                            raise ValueError("unsupported do-loop body range")
-                        end += semi.end()
-                    return (text[:start] + f"{{ __vereda_marker(({value})); ".encode() +
-                            text[start:end] + b" }" + text[end:])
+        if kind == "DoStmt" and loc.get("function", function) == function:
+            begin = node.get("range", {}).get("begin", {})
+            # Only a literal main-file keyword has an unambiguous insertion
+            # point. In particular, never insert inside a macro spelling.
+            start = begin.get("offset")
+            if (start == offset and "includedFrom" not in begin and
+                    begin.get("tokLen") == 2 and text[start:start + 2] == b"do"):
+                # The always-true if visits the marker before the body,
+                # outside its declaration scope, including on first entry.
+                matches.append((start + 2, f" if ((__vereda_marker(({value})), 1)) "))
+            continue
         index = {"WhileStmt": 0, "ForStmt": 2}.get(kind)
         if index is None or index >= len(children) or loc.get("function", function) != function:
             continue
@@ -327,7 +317,10 @@ def splice_loop_marker(text, tree, loc, value):
             continue
         start = first["offset"]
         if offset in (begin["offset"], start):
-            return text[:start] + f"__vereda_marker(({value})), ".encode() + text[start:]
+            matches.append((start, f"__vereda_marker(({value})), "))
+    if len(matches) == 1:
+        start, prefix = matches[0]
+        return text[:start] + prefix.encode() + text[start:]
     raise ValueError("location is not a supported loop or condition")
 
 

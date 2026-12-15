@@ -76,8 +76,8 @@ static Bindings headerBindings(BasicBlock *header, DominatorTree &dt) {
   return result;
 }
 
-// The copy contains one marker. Only import a closed integer DAG. Neither
-// its control flow nor its memory operations are executed in the program.
+// The copy contains one marker. Import a closed scalar DAG. Its reads are
+// evaluated against loop-head snapshots, never executed in the program.
 std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
                              std::vector<Candidate> &out) {
   auto *marker = marked.getFunction("__vereda_marker");
@@ -118,17 +118,42 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
   SmallPtrSet<Value *, 16> seen;
   std::string reason = "unsupported integer expression";
   auto collect = [&](auto &self, Value *v) -> bool {
-    if (!v->getType()->isIntegerTy())
+    if (!v->getType()->isIntegerTy() && !v->getType()->isPointerTy())
       return false;
-    if (isa<ConstantInt>(v) || !seen.insert(v).second)
+    if (isa<ConstantInt, ConstantPointerNull>(v) || !seen.insert(v).second)
       return true;
+    if (auto *g = dyn_cast<GlobalVariable>(v)) {
+      auto *original = program.getNamedGlobal(g->getName());
+      if (!original || original->getValueType() != g->getValueType()) {
+        reason = "global address unavailable at original width: " + g->getName().str();
+        return false;
+      }
+      expr->addresses.emplace_back(g, original);
+      return true;
+    }
+    if (auto *ce = dyn_cast<ConstantExpr>(v)) {
+      if (ce->getOpcode() != Instruction::GetElementPtr)
+        return false;
+      for (Value *op : ce->operands())
+        if (!self(self, op))
+          return false;
+      return true;
+    }
     auto *i = dyn_cast<Instruction>(v);
     if (i && i->getParent() == call->getParent() && !isa<PHINode>(i)) {
       if (auto *load = dyn_cast<LoadInst>(i)) {
         auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
-        if (!g || !load->isSimple()) {
+        if (!load->isSimple()) {
           reason = "unsupported memory read";
           return false;
+        }
+        // A load from an array's first element also spells its address
+        // as the global itself; it is not a scalar-global binding.
+        if (!g || g->getValueType() != load->getType()) {
+          if (!self(self, load->getPointerOperand()))
+            return false;
+          expr->instructions.push_back(i);
+          return true;
         }
         Value *original = program.getNamedGlobal(g->getName());
         if (!original) {
@@ -146,7 +171,7 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
         expr->inputs.emplace_back(v, original);
         return true;
       }
-      if (!isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst>(i))
+      if (!isa<BinaryOperator, ICmpInst, SelectInst, ZExtInst, SExtInst, TruncInst, GetElementPtrInst>(i))
         return false;
       for (Value *op : i->operands())
         if (!self(self, op))
