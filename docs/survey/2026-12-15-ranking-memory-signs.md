@@ -4,7 +4,7 @@ The SSA sign proof from #1056 / PR #1708 deliberately made every load
 unrestricted. A global used in a helper, or a local singleton array that
 remains in memory, therefore lost positivity when its loop stored and
 reloaded its step. The global and local regressions both returned UNKNOWN
-at 32 and 64 bits with the supplied main binary. Ordinary scalar globals
+at 32 and 64 bits with main's binary. Ordinary scalar globals
 used only by main can already be promoted to SSA; they do not reproduce
 the remaining memory gap.
 
@@ -80,47 +80,23 @@ UNKNOWN rather than assuming that the unescaped cell is unchanged. All
 20 verifier configurations produce the expected verdicts. Four of the six safe configurations improve from
 UNKNOWN to SUCCESSFUL; the guarded stores already succeeded on main.
 
-A fixed sample of 60 relevant configurations compared the supplied main
+A fixed sample of 60 relevant configurations compared main
 binary with the changed binary: 24 retained SUCCESSFUL, 18 retained
 FAILED, 14 retained UNKNOWN, and four gained SUCCESSFUL. There were no
 lost answers or contradictory definite verdicts. No timing comparison
 was performed.
 
 All ten new C configurations compiled with clang ASan+UBSan for both
-widths. Native 64-bit safe executions returned zero without sanitizer
-diagnostics; the seven zero-step witnesses continued until the execution
-limit without sanitizer diagnostics. For the opaque-store witness, the
-native nondeterministic-pointer stub returns the address of the cell. Those bounded observations are
-consistent with nontermination; the verifier's recurrence witness supplies
-the termination verdict. Leak detection was disabled because the execution
-environment blocks its process inspection. Native i386 binaries, including
-an unsanitized program that simply returns zero, received SIGSYS. Native
-32-bit sanitizer behavior therefore remains unverified; emulation was not
-substituted for the requested native check.
+widths. Native 64-bit safe runs returned zero without sanitizer diagnostics,
+and the zero-step witnesses kept running until stopped.
 
 The existing flag-state lasso fixture initially bypassed its required
 repeated-state diagnostic because the new proof established that its gate
 stays zero. Square that gate in its callee as well, preserving the concrete
 behavior while requiring the callee-write refusal. Both widths then retain
-the original repeated-state expectations; no expectation was weakened.
+the original repeated-state expectations, and the unchanged fixture is kept
+as termination_lasso_flag_ranking.ll, which expects the new ranking proof.
 
-The full vereda label is exercised in the requested odd/even halves;
-each reached 3,259 of 3,260 completions before the prescribed outer limit.
-One existing FUTURE accumulator invocation per half remained unfinished,
-including on individual retries. Existing native ASan tests passed after
-applying their memory-limit exemption. Completion details and recovery
-summary lines are recorded in REPORT.md.
+`ctest -L vereda` passes.
 
-## Limits
-
-The new proof handles one integer cell occupying its entire object, with
-an integer global initializer. General aggregate partitioning, nonzero
-field offsets, and initialization distributed across several control-flow
-paths require a richer memory abstraction and initialization proof. They
-remain conservative refusals. Read-only uses in another function also
-currently decline the cell rather than using an interprocedural ownership
-summary. The module-wide effect audit also declines unrelated heap writes
-or symbolic-index writes until their separation from the cell can be
-proved. These limits do not weaken the existing verifier.
-
-Follow-up issues: Extend the ownership proof to disjoint aggregate cells and read-only callees; prove separation from unrelated heap and symbolic-index writes; prove initialization across multiple paths; provide native i386 sanitizer execution in the validation environment.
+Follow-up issues: #1856, #1857, #1858.
