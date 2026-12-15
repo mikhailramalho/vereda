@@ -2,6 +2,7 @@
 #pragma once
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Error.h>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -45,6 +46,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> loadMarkers(llvm::StringRef path,
 // and abort edges before any pass, for FALSE-only termination proofs.
 // With memtrack, a global pointer stays a global, which valid-memtrack counts
 // as keeping its object tracked at the end, where a local would not.
+// beforeCombine observes promoted IR before the first InstCombine. The
+// callback must not keep scalar Value pointers across the remaining passes.
 llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::LLVMContext &ctx,
                                                    llvm::StringRef models = "",
                                                    llvm::StringRef entry = "",
@@ -63,7 +66,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    bool recurrentStates = false,
                                                    bool endOverflows = false,
                                                    WitnessBits *bits = nullptr,
-                                                   bool witnessLocals = false);
+                                                   bool witnessLocals = false,
+                                                   std::function<void(llvm::Module &)> beforeCombine = {});
 
 // Give multiply entered outer loops separate headers per call path before
 // building either the base case or the inductive steps. Acyclic direct calls

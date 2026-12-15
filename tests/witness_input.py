@@ -117,6 +117,8 @@ int main(void) {
 }
 """
 check(globals_case, [(5, "x == (w & 1U)")], "Imported witness entry 1 claim 1")
+# Witness preparation now retains x's source stores even when its update is
+# the identity. Importing the false claim must still expose the counterexample.
 check(globals_case.replace("x ^= 1U", "x ^= 0U"), [(5, "x == (w & 1U)")],
       "Imported witness entry 1 claim 1", status=1)
 check(globals_case.replace("x ^= 1U", "x ^= 2U"), [(5, "x == (w & 1U)")],

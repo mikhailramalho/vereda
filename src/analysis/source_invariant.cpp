@@ -1,4 +1,5 @@
 #include "analysis/source_invariant.h"
+#include "analysis/recurrences.h"
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
@@ -574,6 +575,94 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
   return std::pair{ir::location(point, subprogram->getName()), expression};
 }
 
+std::vector<CheckedSourceCongruence> checkedSourceCongruences(Module &module) {
+  std::vector<CheckedSourceCongruence> result;
+  for (Function &f : module) {
+    if (f.isDeclaration())
+      continue;
+    DominatorTree dt(f);
+    LoopInfo loops(dt);
+    auto ordered = loops.getLoopsInPreorder();
+    for (Loop *loop : ordered) {
+      auto point = loop->getStartLoc();
+      if (!point || point.getInlinedAt())
+        continue;
+      // One source annotation must denote exactly one loop in this function.
+      if (count_if(ordered, [&](Loop *other) {
+            auto loc = other->getStartLoc();
+            return loc && loc->getFile() == point->getFile() &&
+                   loc.getLine() == point.getLine() && loc.getCol() == point.getCol();
+          }) != 1)
+        continue;
+      for (PHINode &phi : loop->getHeader()->phis()) {
+        auto *type = dyn_cast<IntegerType>(phi.getType());
+        if (!type)
+          continue;
+        unsigned width = type->getBitWidth();
+        if (width != 8 && width != 16 && width != 32 && width != 64)
+          continue;
+        unsigned low = width - 1;
+        SmallVector<APInt> entries;
+        bool valid = true, backedge = false;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+          Value *v = phi.getIncomingValue(i);
+          if (!loop->contains(phi.getIncomingBlock(i))) {
+            auto *constant = dyn_cast<ConstantInt>(v);
+            if (!constant) {
+              valid = false;
+              break;
+            }
+            entries.push_back(constant->getValue());
+            continue;
+          }
+          backedge = true;
+          if (v == &phi)
+            continue;
+          auto *update = dyn_cast<BinaryOperator>(v);
+          if (!update || (update->getOpcode() != Instruction::Add &&
+                          update->getOpcode() != Instruction::Sub)) {
+            valid = false;
+            break;
+          }
+          auto *stride = dyn_cast<ConstantInt>(update->getOperand(1));
+          Value *old = update->getOperand(0);
+          if (!stride && update->getOpcode() == Instruction::Add) {
+            stride = dyn_cast<ConstantInt>(old);
+            old = update->getOperand(1);
+          }
+          if (!stride || old != &phi) {
+            valid = false;
+            break;
+          }
+          low = std::min(low, stride->getValue().countr_zero());
+        }
+        if (!valid || !backedge || entries.empty())
+          continue;
+        for (const APInt &entry : entries)
+          low = std::min(low, (entry - entries.front()).countr_zero());
+        if (!low)
+          continue;
+        APInt modulus = APInt::getOneBitSet(width, low);
+        APInt residue = entries.front().urem(modulus);
+        if (any_of(entries, [&](const APInt &entry) { return entry.urem(modulus) != residue; }))
+          continue;
+        // This is an exact proof in Z/(2^width): every incoming entry has
+        // the residue, and every backedge adds or subtracts a multiple of
+        // the modulus. Negation preserves the number of low zero bits.
+        // Restrict source export to an exact unsigned debug binding.
+        Candidate c{loop->getHeader(), {{&phi, APInt(width, 1)}},
+                    {ConstantRange(residue)}, modulus};
+        auto name = variable(&phi, c, point.get(), width, dt, {});
+        if (!name || !name->isUnsigned)
+          continue;
+        if (auto source = sourceInvariant(c))
+          result.push_back({loop->getHeader(), source->first, source->second});
+      }
+    }
+  }
+  return result;
+}
+
 namespace {
 // Solve an unconditional equality for x in Z/(2^width). Only odd
 // coefficients are units. A checked range, implication or remainder
@@ -846,7 +935,7 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
   std::vector<Candidate> result;
   if (!loop || loop->getHeader() != &header)
     return result;
-  auto propose = [&](const Value *v, ConstantRange range, std::optional<APInt> mod = {}) {
+  auto proposeOne = [&](const Value *v, ConstantRange range, std::optional<APInt> mod) {
     if (!v || range.isFullSet() || range.isEmptySet())
       return;
     if (auto *load = dyn_cast<LoadInst>(v); load && load->isSimple() && !ranges.contains(v))
@@ -858,6 +947,27 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
     Candidate c{&header, {{v, APInt(w, 1)}}, {range}, mod};
     if (!is_contained(result, c))
       result.push_back(std::move(c));
+  };
+  auto propose = [&](const Value *v, ConstantRange range, std::optional<APInt> mod = {}) {
+    SmallVector<const Value *, 8> pending{v};
+    SmallPtrSet<const Value *, 8> seen;
+    while (!pending.empty()) {
+      const Value *value = pending.pop_back_val();
+      if (!value || !seen.insert(value).second)
+        continue;
+      proposeOne(value, range, mod);
+      // If next x is exactly the old y, preserving x's congruence also
+      // needs a claim about y. Follow the finite copy closure, including
+      // cycles. Every member is still only a checked proposal.
+      auto *phi = dyn_cast<PHINode>(value);
+      if (!mod || !phi || phi->getParent() != &header)
+        continue;
+      for (unsigned n = 0; n < phi->getNumIncomingValues(); ++n)
+        if (loop->contains(phi->getIncomingBlock(n)))
+          if (auto *copy = dyn_cast<PHINode>(phi->getIncomingValue(n));
+              copy && copy->getParent() == &header)
+            pending.push_back(copy);
+    }
   };
   auto remainder = [](const Value *v) -> std::optional<APInt> {
     auto *op = dyn_cast<BinaryOperator>(v);
@@ -917,6 +1027,16 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
     c.zeroExtendTerms = true;
     result.push_back(std::move(c));
   }
+  // The property expression may already be constant even though its source
+  // recurrence was retained. Reuse the recurrence producer's congruences;
+  // an observed interval cannot express parity. These are proposals for the
+  // same fresh initiation/preservation replay as the comparisons above.
+  for (auto &c : recurrenceCandidates(f, /*additional=*/true))
+    if (c.header == &header && c.modulus &&
+        llvm::all_of(c.terms, [&](const auto &term) {
+          return isa<ConstantInt>(term.first) || ranges.contains(term.first);
+        }) && !is_contained(result, c))
+      result.push_back(std::move(c));
   return result;
 }
 

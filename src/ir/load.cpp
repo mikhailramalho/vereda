@@ -5855,7 +5855,7 @@ static void markErrorLabels(Module &m, StringRef label) {
 // returns twice. The initial value is stored at the entry. Runs after
 // linkModels, so that a model using a global of the same name still shares it.
 // With memtrack, a pointer stays global (load.h).
-static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
+static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool witness) {
   Function *f = m.getFunction(entry);
   if (!f || f->isDeclaration() || !f->use_empty() || !m.getModuleInlineAsm().empty())
     return false;
@@ -5883,10 +5883,10 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
         llvm::all_of(g.users(), [&](User *u) { return plainUse(u, g); }))
       promoted.push_back(&g);
   }
-  // The global's debug variable becomes one of the entry function's, with a
-  // value record at each store, where the assignment is (mem2reg would put a
-  // declare's records at line 0, shown at the global's declaration). As for
-  // a global, the initial value gets none.
+  // The global's debug variable becomes one of the entry function's. A
+  // declaration lets mem2reg also name its header phis, including when
+  // incoming stores were sunk to the header. Explicit assignment records
+  // retain the source store locations instead of attributing them to line 0.
   DIBuilder dib(m);
   DISubprogram *sp = f->getSubprogram();
   IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
@@ -5901,6 +5901,9 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack) {
           dib.createAutoVariable(sp, v->getName(), v->getFile(), v->getLine(), v->getType());
       a->setMetadata("vereda.witness.global", MDNode::get(m.getContext(), local));
       DILocation *declared = DILocation::get(m.getContext(), v->getLine(), 0, sp);
+      if (witness)
+        dib.insertDeclare(a, local, dib.createExpression(),
+                          DILocation::get(m.getContext(), 0, 0, sp), b.GetInsertPoint());
       for (User *u : g->users())
         if (auto *s = dyn_cast<StoreInst>(u)) {
           const DILocation *at = s->getDebugLoc() ? s->getDebugLoc().get() : declared;
@@ -5941,6 +5944,95 @@ Expected<std::unique_ptr<Module>> loadMarkers(StringRef path, LLVMContext &ctx) 
   return module;
 }
 
+// Debug records are not uses: InstCombine can erase a named recurrence or
+// move a global's store out of its source loop before candidate discovery.
+// Keep real uses until the last combining pass. These declarations are fresh
+// (never input-supplied helpers), and every call is removed before analysis.
+// They carry no assumptions and do not contribute to a proof.
+static SmallVector<WeakTrackingVH, 4> keepWitnessState(Module &m) {
+  SmallVector<WeakTrackingVH, 4> anchors;
+  DenseMap<Type *, Function *> scalars;
+  DenseMap<Type *, Function *> memories;
+  auto scalar = [&](Type *ty) {
+    auto &f = scalars[ty];
+    if (!f) {
+      f = Function::Create(FunctionType::get(Type::getVoidTy(m.getContext()), {ty}, false),
+                           GlobalValue::ExternalLinkage, "__vereda_witness_scalar", m);
+      f->setMemoryEffects(MemoryEffects::inaccessibleMemOnly());
+      f->addFnAttr(Attribute::NoUnwind);
+      f->addFnAttr(Attribute::WillReturn);
+      anchors.push_back(f);
+    }
+    return f;
+  };
+  SmallVector<PHINode *, 16> phis;
+  SmallVector<StoreInst *, 16> stores;
+  SmallPtrSet<PHINode *, 16> seen;
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    DominatorTree dt(f);
+    LoopInfo loops(dt);
+    for (Instruction &i : instructions(f)) {
+      for (DbgRecord &rec : i.getDbgRecordRange()) {
+        auto *d = dyn_cast<DbgVariableRecord>(&rec);
+        if (!d || !d->isDbgValue() || d->hasArgList() ||
+            d->getNumVariableLocationOps() != 1 || d->getExpression()->getNumElements())
+          continue;
+        auto *phi = dyn_cast_or_null<PHINode>(d->getVariableLocationOp(0));
+        if (phi && phi->getFunction() == &f && phi->getType()->isIntegerTy())
+          if (auto *loop = loops.getLoopFor(phi->getParent());
+              loop && loop->getHeader() == phi->getParent() && seen.insert(phi).second)
+            phis.push_back(phi);
+      }
+      if (auto *s = dyn_cast<StoreInst>(&i); s && s->isSimple())
+        if (auto *g = dyn_cast<GlobalVariable>(s->getPointerOperand());
+            g && g->getValueType()->isIntegerTy()) {
+          SmallVector<DIGlobalVariableExpression *, 1> vars;
+          g->getDebugInfo(vars);
+          if (!vars.empty())
+            stores.push_back(s);
+        }
+    }
+  }
+  for (PHINode *phi : phis) {
+    IRBuilder<> b(&*phi->getParent()->getFirstInsertionPt());
+    b.CreateCall(scalar(phi->getType()), {phi});
+  }
+  for (StoreInst *s : stores) {
+    Type *pointerType = s->getPointerOperand()->getType();
+    Function *&memory = memories[pointerType];
+    if (!memory) {
+      memory = Function::Create(
+          FunctionType::get(Type::getVoidTy(m.getContext()), {pointerType}, false),
+          GlobalValue::ExternalLinkage, "__vereda_witness_memory", m);
+      // Observe this cell without exposing its address or writing source memory.
+      // The inaccessible effect prevents deletion of the otherwise unused call.
+      memory->setMemoryEffects(MemoryEffects::argMemOnly(ModRefInfo::Ref) |
+                               MemoryEffects::inaccessibleMemOnly(ModRefInfo::ModRef));
+      memory->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+      memory->addFnAttr(Attribute::NoUnwind);
+      memory->addFnAttr(Attribute::WillReturn);
+      anchors.push_back(memory);
+    }
+    IRBuilder<> b(s->getNextNode());
+    b.CreateCall(memory, {s->getPointerOperand()});
+  }
+  return anchors;
+}
+
+static void dropWitnessState(ArrayRef<WeakTrackingVH> anchors) {
+  for (Value *value : anchors) {
+    // A whole source function can become unreachable during preparation.
+    auto *f = dyn_cast_or_null<Function>(value);
+    if (!f)
+      continue;
+    for (User *u : make_early_inc_range(f->users()))
+      cast<CallInst>(u)->eraseFromParent();
+    f->eraseFromParent();
+  }
+}
+
 // BDCE can replace an operand by zero when none of its bits reach
 // an observable use. Debug uses do not count. Before that rewrite,
 // record how much of each local is safe to name in a C predicate.
@@ -5978,7 +6070,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        const std::set<std::string> &uncheckedSanitizers,
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
-                                       WitnessBits *bits, bool witnessLocals) {
+                                       WitnessBits *bits, bool witnessLocals,
+                                       std::function<void(Module &)> beforeCombine) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
@@ -6086,6 +6179,12 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
+  if (beforeCombine)
+    beforeCombine(*module);
+  // Keep this witness-only anchoring next to the pre-combine preparation,
+  // after beforeCombine has observed the unanchored IR, before the first
+  // InstCombine.
+  auto witnessAnchors = bits ? keepWitnessState(*module) : SmallVector<WeakTrackingVH, 4>();
   if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)"))
     return std::move(e);
   restoreMissingArguments(missingArguments);
@@ -6167,7 +6266,13 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck, entry))
     return std::move(e);
-  if (promoteEntryGlobals(*module, entry, memtrack)) {
+  // The models are now present, so entry-global promotion can audit every
+  // real use. Remove its temporary address observations, then anchor the new
+  // named phis before the late combining passes. No combining pass runs in
+  // the gap; mem2reg and loop shaping preserve the full scalar values.
+  dropWitnessState(witnessAnchors);
+  witnessAnchors.clear();
+  if (promoteEntryGlobals(*module, entry, memtrack, bits != nullptr)) {
     if (witnessLocals) {
       auto globals = keepWitnessLocals(*module, true);
       observations.append(globals.begin(), globals.end());
@@ -6175,6 +6280,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))
       return std::move(e);
   }
+  if (bits)
+    witnessAnchors = keepWitnessState(*module);
   // These intercepted helpers retain no pointer provenance or absolute
   // address. Annotate them before function-attrs so callers do not appear
   // to expose their objects. Non-capture implies no memory-purity claim:
@@ -6266,6 +6373,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   }
   restoreWitnessLocals(*module, observations);
   dropUnusedNondetLocals(nondetValues);
+  dropWitnessState(witnessAnchors);
   if (endOverflows)
     if (Function *f = module->getFunction(entry);
         f && f->hasFnAttribute("vereda.recurrent.registers") && !checkedCycleCandidate(*module))

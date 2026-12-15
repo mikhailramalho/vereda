@@ -1,6 +1,6 @@
-// x stays even, but a havocked odd x that reaches 101 satisfies the
-// inductive step at every k (the xor and odd multiplier are invertible), and the base case
-// never ends the loop: the run is UNKNOWN and writes no witness.
+// x stays even, but a havocked odd x gives a counterexample to the
+// inductive step at every k (the xor and odd multiplier are invertible).
+// The base case never closes the loop: the run is UNKNOWN and writes no witness.
 // RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --witness -
 // RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --witness -
 // EXPECT: Inductive step k = 4 inconclusive
