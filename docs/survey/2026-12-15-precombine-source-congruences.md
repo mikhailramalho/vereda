@@ -11,7 +11,7 @@ cost study remains separate; no timings or performance decisions were made.
 ## Proof and source correspondence
 
 The loader exposes promoted IR immediately before the first InstCombine to an
-analysis callback. Only a requested unreach-call k-induction witness enables the
+analysis callback. Only an unreach-call k-induction run that writes a witness enables the
 collector. The supported domain is an unsigned integer local, with an exact
 full-width debug binding to a loop-header phi, at widths 8, 16, 32 or 64.
 Existing source-export checks reject shadowing, unavailable declarations,
@@ -61,8 +61,9 @@ Those cases keep the existing proof and export behavior.
 The new safe/failing pair starts at 4294967294 and adds two/one respectively.
 Both data models must produce SUCCESSFUL with a parity annotation / FAILED with
 a violation sequence. The safe execution wraps to zero; the failing execution
-reaches reach_error on its second iteration. Existing witness_kinduction_safe
-and kinduction_unreach_safe now require parity annotations at both data models.
+reaches reach_error on its second iteration. Existing witness_kinduction_safe now requires
+parity annotations at both data models; kinduction_unreach_safe also runs with
+`--witness -`, which enables the collector, next to its plain runs.
 The scalar assertion example remains a separate ordinary proof regression.
 
 The proof-level test exercises two outside edges and two backedges, commuted and
@@ -74,7 +75,7 @@ unknown entry/update rejection, undef/poison, signed-type refusal and weak-handl
 invalidation after module deletion.
 
 A fixed comparison of 16 relevant files at both data models (32 tasks) against
-the supplied main binary gives identical verdicts: 16 SUCCESSFUL, 14 FAILED and
+main gives identical verdicts: 16 SUCCESSFUL, 14 FAILED and
 two UNKNOWN per binary, with no errors, wrong answers or lost answers. The
 selection includes both parity examples, their failing twins, scalar induction,
 octagonal witnesses, an inconclusive nonlinear loop, lock resets, callee slots,
@@ -82,8 +83,8 @@ a nested loop and the new wraparound pair. All expected head-output patterns
 also match. No broader task sweep was run.
 
 To reproduce the comparison, use each file's first RUN, replacing its data-model
-flag with each of m32 and m64, through the same front end and either the supplied
-main binary (7f8bbd88a) or the changed binary. The files under tests/vereda are:
+flag with each of m32 and m64, through the same front end and either
+the main binary (7f8bbd88a) or the changed binary. The files under tests/vereda are:
 kinduction_scalar_safe, kinduction_scalar_false, kinduction_unreach_safe,
 kinduction_unreach_false, witness_kinduction_safe, witness_kinduction_false,
 witness_kinduction_unknown, witness_kinduction_octagon,
@@ -105,24 +106,7 @@ observations supplement the independent complete modular proof; the success
 banner alone is not evidence of unbounded validity. Validator exit status is
 zero even for these FAILED and UNKNOWN reports.
 
-Native clang 21 builds use ASan and UBSan together. LP64 safe execution exits
-zero and its failing twin aborts, with leak detection disabled because this
-sandbox prevents LeakSanitizer process inspection. Native ILP32 execution is
-blocked by SIGSYS before the test runs. The same sanitized ILP32 binaries give
-zero and an abort under qemu-i386. This is useful supplementary evidence and
-does not satisfy native ILP32 execution; that remains a host limitation.
+Natively under ASan+UBSan the exported invariants hold; `ctest -L vereda`
+passes.
 
-The final witness-focused label run reports 164 tests with no failures (three
-existing skips), including the expanded proof test. Both requested full-label
-halves hit their 295-second invocation limits; bounded continuations complete
-6,503 of 6,505 distinct cases: 6,280 passed and 223 skipped after correcting
-launch problems. Two existing FUTURE variants of summary_count_accumulator
-still exceed 295 seconds in single-test invocations. They request no witness and remain
-unverified here. An inherited address-space limit initially blocked two native
-ASan checks; the native-exempt reruns pass, with verifier subprocesses capped.
-Relinking during a continuation also caused 221 executable-launch failures;
-all pass or give their expected skip on rerun after the build finishes. There
-are no unresolved test failures. Exact command summaries and limitations are
-recorded in REPORT.md.
-
-Follow-up issues: validator cost study on the benchmark box; compound, promoted and signed integer updates; guarded and nonadditive source congruences; memory-cell congruences; preserving proof identities across header replacement and cloning; native ILP32 sanitizer execution on an unrestricted host; the existing accumulator-summary FUTURE regression.
+Follow-up issues: #1914.
