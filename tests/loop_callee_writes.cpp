@@ -68,6 +68,102 @@ define void @step(ptr captures(none) %p) {
 )";
 
 int main() {
+  // A lowered pointer transfer stores an integer but can add a new edge.
+  // Safety header havoc must not reuse an external-call alphabet closed
+  // over only the entry memory in that case.
+  inspect(R"(
+    @bits = global i64 0
+    @source = global ptr @g
+    declare void @external()
+  )", R"(
+    %copied = load i64, ptr @source
+    store i64 %copied, ptr @bits
+    call void @external()
+  )", [](auto &w, auto &owner, auto &) {
+    assert(w.mayStoreProvenance);
+    DominatorTree dt(owner);
+    LoopInfo li(dt);
+    assert(vereda::analysis::headerWrites(**li.begin()).addsEdges);
+  });
+  // A private scalar recurrence retains a proof of integer-only tags.
+  // Initializers and every writer, even outside this loop, are audited.
+  for (bool poisoned : {false, true})
+    inspect(R"(
+      @scalar = internal global i64 0
+      declare void @external()
+    )" + std::string(poisoned ? R"(
+      define void @poison() {
+        %address = ptrtoint ptr @g to i64
+        store i64 %address, ptr @scalar
+        ret void
+      }
+    )" : ""), R"(
+      %old = load i64, ptr @scalar
+      %value = add i64 %old, 1
+      store i64 %value, ptr @scalar
+      call void @external()
+    )", [poisoned](auto &w, auto &owner, auto &) {
+      assert(w.mayStoreProvenance);
+      DominatorTree dt(owner);
+      LoopInfo li(dt);
+      assert(vereda::analysis::headerWrites(**li.begin()).addsEdges == poisoned);
+    });
+  // A loop's scalar actual must not hide a pointer-bearing prefix call
+  // when proving that a global cell has scalar tags for the whole run.
+  for (bool pointerPrefix : {false, true})
+    inspect(R"(
+      @cell = internal global i64 0
+      @output = global i64 0
+      declare void @external()
+      define internal i64 @record(i64 %value) {
+        store i64 %value, ptr @cell
+        ret i64 %value
+      }
+    )", R"(
+      %old = load i64, ptr @cell
+      %fresh = call i64 @record(i64 0)
+      %mixed = add i64 %old, %fresh
+      store i64 %mixed, ptr @output
+      call void @external()
+    )", [pointerPrefix](auto &, auto &owner, auto &) {
+      DominatorTree dt(owner);
+      LoopInfo li(dt);
+      assert(vereda::analysis::headerWrites(**li.begin()).addsEdges == pointerPrefix);
+    }, "ptr %p, ptr %q", pointerPrefix ? R"(
+      %prefix = ptrtoint ptr @g to i64
+      %initial = call i64 @record(i64 %prefix)
+    )" : "%initial = call i64 @record(i64 0)");
+  // The scalar proof closes mutually dependent cells without unfolding
+  // their recurrence, but an escaped address or pointer initializer fails.
+  for (bool escaped : {false, true})
+    inspect(R"(
+      @left = internal global i64 0
+      @right = internal global i64 0
+      declare void @external(ptr)
+    )", R"(
+      %left = load i64, ptr @left
+      %right = load i64, ptr @right
+      %sum = add i64 %left, %right
+      store i64 %sum, ptr @left
+      store i64 %left, ptr @right
+    )" + std::string(escaped ? "call void @external(ptr @left)" :
+                               "call void @external(ptr null)"),
+    [escaped](auto &, auto &owner, auto &) {
+      DominatorTree dt(owner);
+      LoopInfo li(dt);
+      assert(vereda::analysis::headerWrites(**li.begin()).addsEdges == escaped);
+    });
+  inspect(R"(
+    @address = internal global i64 ptrtoint (ptr @g to i64)
+    @output = global i64 0
+  )", R"(
+    %address = load i64, ptr @address
+    store i64 %address, ptr @output
+  )", [](auto &, auto &owner, auto &) {
+    DominatorTree dt(owner);
+    LoopInfo li(dt);
+    assert(vereda::analysis::headerWrites(**li.begin()).addsEdges);
+  });
   inspect("declare i32 @external()", "%ignored = call i32 @external()",
           [](auto &w, auto &, auto &) {
     assert(w.externalEffects && !w.directStoresOnly && w.objects.empty());

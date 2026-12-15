@@ -431,18 +431,73 @@ bool copiedInitialisation(const Value *root) {
 // expressions built from literal/fresh scalars and SSA operations on them
 // supply a structural proof that stores cannot add edges to the external
 // closure. Callee formals require every actual in the complete loop call
-// graph; the loop owner's formals have no such proof.
+// graph; the loop owner's formals have no such proof. Safety header
+// analysis can additionally certify closed, private scalar global cells
+// by checking their literal initializers and every writer in the module.
 using Callers = DenseMap<const Function *, SmallVector<const CallBase *, 4>>;
-bool storedProvenance(const Value *root, const Function *owner, const Callers &callers) {
-  SmallVector<const Value *, 8> work{root};
-  SmallPtrSet<const Value *, 16> seen;
+bool storedProvenance(const Value *root, const Function *owner, const Callers &callers,
+                      bool scalarGlobals = false) {
+  SmallVector<std::pair<const Value *, bool>, 8> work{{root, false}};
+  SmallPtrSet<const Value *, 16> seen[2];
+  SmallPtrSet<const GlobalVariable *, 8> globals;
   while (!work.empty()) {
-    const Value *v = work.pop_back_val();
-    if (!seen.insert(v).second || isa<BasicBlock, ConstantInt, ConstantFP>(v))
+    auto [v, global] = work.pop_back_val();
+    if (!seen[global].insert(v).second || isa<BasicBlock, ConstantInt, ConstantFP>(v))
       continue;
-    if (v->getType()->isPointerTy() || isa<LoadInst>(v))
+    if (v->getType()->isPointerTy())
       return true;
+    if (auto *load = dyn_cast<LoadInst>(v)) {
+      auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+      if (!scalarGlobals || !load->isSimple() || !g || !g->hasLocalLinkage() ||
+          !g->hasInitializer() || g->isExternallyInitialized() || g->isThreadLocal() ||
+          g->getValueType() != load->getType() ||
+          !(isa<ConstantInt, ConstantFP>(g->getInitializer())))
+        return true;
+      if (!globals.insert(g).second)
+        continue;
+      // A mutually dependent set of private scalar globals is inductive:
+      // literal initializers supply no IDs, and every possible writer must
+      // itself have a scalar certificate. No address use may escape this
+      // audit, including partial accesses and assembly naming a symbol.
+      if (!g->getParent()->getModuleInlineAsm().empty())
+        return true;
+      for (const Function &f : *g->getParent())
+        for (const Instruction &i : instructions(f))
+          if (auto *c = dyn_cast<CallBase>(&i); c && c->isInlineAsm())
+            return true;
+      for (const User *use : g->users()) {
+        if (auto *read = dyn_cast<LoadInst>(use);
+            read && read->isSimple() && read->getPointerOperand() == g &&
+            read->getType() == g->getValueType())
+          continue;
+        auto *store = dyn_cast<StoreInst>(use);
+        if (!store || !store->isSimple() || store->getPointerOperand() != g ||
+            store->getValueOperand()->getType() != g->getValueType())
+          return true;
+        work.push_back({store->getValueOperand(), true});
+      }
+      continue;
+    }
     if (auto *a = dyn_cast<Argument>(v)) {
+      if (global) {
+        // Cell invariants concern the entire execution, not just loop
+        // calls. A prefix or another caller may pass pointer provenance.
+        // Private functions with only direct uses have a complete module
+        // caller set; externally callable or captured formals do not.
+        const Function *f = a->getParent();
+        if (!f->hasLocalLinkage())
+          return true;
+        for (const Use &use : f->uses()) {
+          auto *call = dyn_cast<CallBase>(use.getUser());
+          if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f)
+            return true;
+          const Value *actual = ir::calledArgument(*call, *a);
+          if (!actual)
+            return true;
+          work.push_back({actual, true});
+        }
+        continue;
+      }
       auto found = callers.find(a->getParent());
       if (a->getParent() == owner || found == callers.end())
         return true;
@@ -450,7 +505,7 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
         const Value *actual = ir::calledArgument(*call, *a);
         if (!actual)
           return true;
-        work.push_back(actual);
+        work.push_back({actual, false});
       }
       continue;
     }
@@ -466,21 +521,22 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
           return true;
         continue;
       }
-      // Follow every return just like an SSA merge. This exact site must
-      // belong to the scanned graph. A preheader call to the same helper
-      // could otherwise borrow the loop's proof for its arguments.
+      // Follow every return just like an SSA merge. The loop certificate
+      // requires this exact site in its graph, so a preheader call cannot
+      // borrow the loop's argument proof. Cell invariants instead use the
+      // whole-module argument audit above.
       auto sites = callers.find(f);
-      if (sites == callers.end() || !is_contained(sites->second, c) ||
+      if ((!global && (sites == callers.end() || !is_contained(sites->second, c))) ||
           c->getType() != f->getReturnType())
         return true;
       for (const BasicBlock &bb : *f)
         if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
-          work.push_back(ret->getReturnValue());
+          work.push_back({ret->getReturnValue(), global});
       continue;
     }
     if (auto *i = dyn_cast<Instruction>(v)) {
       for (const Value *op : i->operands())
-        work.push_back(op);
+        work.push_back({op, global});
     } else
       return true;
   }
@@ -1247,6 +1303,11 @@ HeaderWrites headerWrites(const Loop &loop) {
       writes.unknown = true;
   };
   scanHeader(loop, callers, scan);
+  // Integer storage can carry pointer IDs, including lowered transfers.
+  // Only reuse a closed external-call alphabet when every stored value
+  // has a scalar provenance proof through the complete call-site graph.
+  for (const StoreInst *store : stores)
+    writes.addsEdges |= storedProvenance(store->getValueOperand(), owner, callers, true);
 
   // Resolve both reads and writes through every call site. A second
   // offset for the same formal may be a recursive shift. In that case
