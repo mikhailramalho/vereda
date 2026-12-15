@@ -94,6 +94,5 @@ Native execution uses the host directly.
 
 On an ldv-linux-3.4 input, grouping reduces declaration evidence from 27,714 to
 5,868 bytes while retaining all 84 visible bindings across four functions.
-Validation details and any unavailable checks are recorded in REPORT.md.
 
 Follow-up issues: #1907.
