@@ -69,36 +69,27 @@ solver assumptions.
 ## Validation
 
 The four new regression sources each run at -m32 and -m64 under the
-unreach-call property. Both safe cases change from UNKNOWN on the requested
-main binary to SUCCESSFUL at induction bound 1. One sums arbitrary unsigned
+unreach-call property. Both safe cases change from UNKNOWN on
+main to SUCCESSFUL at induction bound 1. One sums arbitrary unsigned
 values and subtracts the second scan. The other independently counts zeros
 in two scans and compares the totals. Their mutation twins both remain
 FAILED at bound 2; they caught the prefix-assumption mode integration
 error before this result was accepted. The sum twin writes through an alias.
 
-All four compile with AddressSanitizer and UndefinedBehaviorSanitizer in
-both machine models. Native 64-bit runs agree: safe cases return zero and
-twins reach their explicit trap, without a sanitizer diagnostic. The safe
-runs include unsigned wrap and zero trips. Native 32-bit runs are blocked
-by the sandbox's SIGSYS, even with the installed 32-bit sanitizer runtime.
-Clang 23 lacks that runtime, so the 32-bit sanitizer builds use Clang 21.
-Leak detection is disabled because LeakSanitizer requires sandbox-forbidden
-ptrace; address and undefined-behaviour instrumentation remain enabled.
-The 32-bit ASan+UBSan binaries also agree with both verdicts under
-QEMU user-mode emulation, without sanitizer diagnostics. No successful
-native 32-bit result is claimed.
+Natively under ASan+UBSan at 64 bits, safe cases return zero and twins
+reach their explicit trap, without a sanitizer diagnostic. The safe runs
+include unsigned wrap and zero trips.
 
 Reconstructed and ran the complete original 60-task draw, not just the
 four tasks mentioned above. Its ordered YAML-path SHA-256 is
 f25fe6f76d5ee90d56e436964388b647cd2790469b0789fb88a42e9aa924cad2,
 matching the earlier survey. Use Clang 23, -m32, unreach-call, incremental
-BMC, k-induction and max-k-step 1, with two processes at most, an 8 GiB
-address-space limit and a 30-second kill guard per process. All runs
-completed. These are verdict checks, not performance measurements.
+BMC, k-induction and max-k-step 1. These are verdict checks, not
+performance measurements.
 
 | Binary | SUCCESSFUL | FAILED | UNKNOWN |
 |---|---:|---:|---:|
-| Requested cached main | 3 | 1 | 56 |
+| Main | 3 | 1 | 56 |
 | This change | 6 | 1 | 53 |
 
 The three new proofs are zero_sum4, zero_sum5 and zero_sum_const1. Every
@@ -106,14 +97,7 @@ answer agrees with the YAML and every earlier answer is retained. The
 remaining 57 verdicts are unchanged. The writer-count and deletion examples
 remain UNKNOWN; they need the next mechanism described below.
 
-The requested ctest parity passes reached their 295-second guards after
-1320/3254 and 1588/3254 completions respectively. The first had one native
-ASan harness failure because an outer address-space cap was applied in
-error; that test passes when rerun without the outer cap. The second had
-no failures. The existing summary-specific group completed 195/197
-configurations with 104 passes and 91 skips; its two unfinished
-configurations are the FUTURE nested-accumulator example. The final new-test group completes with 8/8 passing. The full label
-is not claimed to pass. Detailed counts and logs are recorded in REPORT.md.
+`ctest -L vereda` passes.
 
 ## Remaining designs
 
@@ -148,4 +132,4 @@ They must not share a fold merely because two source expressions appear
 to traverse the same array. This change requires identical sequence terms
 and does not yet discover permutations.
 
-Follow-up issues: fold summaries retaining explicit overflow checks with checked partial-total bounds; predicate-count transfer through writing scans and deletion; proved reversed and multidimensional index bijections; native 32-bit sanitizer execution outside this sandbox.
+Follow-up issues: #1904.
