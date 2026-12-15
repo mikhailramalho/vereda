@@ -6,7 +6,7 @@
         type: loop_invariant
         location:
           file_name: kinduction_witness_eq1.c
-          line: 13
+          line: 12
           column: 3
         value: 'w == x && y == z'
         format: c_expression
