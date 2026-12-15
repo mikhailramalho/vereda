@@ -1,0 +1,39 @@
+// RUN: -m32 -DCASE=0 --property termination --max-k-step 4
+// RUN: -m64 -DCASE=0 --property termination --max-k-step 4
+// RUN: -m32 -DCASE=1 --property termination --max-k-step 4
+// RUN: -m64 -DCASE=1 --property termination --max-k-step 4
+// RUN: -m32 -DCASE=2 --property termination --max-k-step 4
+// RUN: -m64 -DCASE=2 --property termination --max-k-step 4
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^VERIFICATION FAILED$
+// MODE: KNOWNBUG
+// Vereda: verdict UNKNOWN
+#define FLOOR 1
+#define RESET 1
+#define TOGGLE 3
+// CASE 0: decrement bounded below; CASE 1: modular doubling and reset;
+// CASE 2: xor alternates two positive steps. Updates cross outer re-entry.
+extern unsigned char __VERIFIER_nondet_uchar(void);
+int main(void) {
+#if CASE == 0
+  unsigned floor = (__VERIFIER_nondet_uchar() & 1u) + FLOOR;
+  unsigned step = floor + 1;
+#elif CASE == 1
+  unsigned step = 1u << 31;
+#else
+  unsigned step = 2;
+#endif
+  for (unsigned outer = 0; outer < 6; ++outer) {
+    unsigned x = 1;
+    while (x > 0) x = x > step ? x - step : 0;
+#if CASE == 0
+    step = step > floor ? step - 1 : step;
+#elif CASE == 1
+    step *= 2;
+    step = step == 0 ? RESET : step;
+#else
+    step ^= TOGGLE;
+#endif
+  }
+  return 0;
+}
