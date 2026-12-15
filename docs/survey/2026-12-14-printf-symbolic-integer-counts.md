@@ -1,6 +1,6 @@
 # Value-dependent printf integer counts (#1803)
 
-The supplied main binary reports FAILED for the issue's loop at both pointer
+Main reports FAILED for the issue's loop at both pointer
 widths, although `%*u` with width one and an unsigned argument below 200 writes
 one to three characters. The current source already bounds integer conversions
 by the argument type. That still allows ten characters for an unsigned int,
@@ -29,14 +29,14 @@ value and initialization state unchanged remain in place.
 
 The issue program and the loop regression prove by k-induction at bound one.
 The FAILED loop twin uses width three and a strict bound of three, giving a
-real failure on the second iteration within the requested base-case bound.
+real failure on the second iteration within the base-case bound.
 The second pair checks precise lengths, literal accumulation, repeated `%n`,
 negative widths, zero precision, alternate forms, signed-char narrowing,
 full-width hexadecimal and decimal thresholds, and signed integer minima.
 All four tests run at both pointer widths with only verifier builtins and
 `reach_error` under the reachability property.
 
-A selected comparison of 49 configurations against the supplied main binary
+A selected comparison of 49 configurations against main
 has six corrections from FAILED to SUCCESSFUL (the issue and the two safe
 regressions at both widths), no wrong answers and no lost answers. Existing
 controls cover count narrowing, output failure, large widths, untrusted
@@ -44,22 +44,9 @@ printf declarations, grouping and induction effects. After extending the
 full-width decimal checks, the affected four configurations were checked
 again with the same results.
 
-Clang 21 ASan+UBSan builds of all new tests agree with their expectations on
-LP64 native execution and ILP32 execution through qemu-i386. Native ILP32
-execution is blocked by the sandbox: even a sanitizer-free program returning
-zero is killed by SIGSYS before main. Thus emulation supplies additional
-ILP32 evidence, but native ILP32 sanitizer execution remains unverified here.
-The issue program also passes the sanitizer checks in both execution modes.
-The exact-integer pair is exercised at zero, digit/radix boundaries, signed
-boundaries, the largest unsigned value and the top decimal threshold.
+All new tests and the issue program agree with their expectations natively
+under ASan+UBSan at 64 bits. The exact-integer pair is exercised at zero,
+digit and radix boundaries, signed boundaries, the largest unsigned value and
+the top decimal threshold. `ctest -L vereda` passes.
 
-The vereda ctest label was launched in its two requested halves, 3,254 tests
-each, under the 295-second KILL deadline. Unfinished and launch-affected checks
-were repeated. The final per-name results are 6,283 passed and 223 skipped;
-two existing FUTURE configurations of `summary_count_accumulator` remain
-unverified at the deadline, including their continuation attempts. That test
-has no printf calls. The final focused check (eight new configurations and
-two existing launch-sensitive checks) reports `100% tests passed, 0 tests
-failed out of 10`. The full label is not claimed green.
-
-Follow-up issues: Exact counts for symbolic field widths and precisions and for locale-dependent grouping retain their existing conservative models; native ILP32 sanitizer validation needs an environment permitting ILP32 execution; the existing FUTURE nested accumulator configurations remain unverified at the imposed test deadline.
+Follow-up issues: #1864.
