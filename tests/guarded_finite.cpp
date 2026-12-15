@@ -93,6 +93,13 @@ exit:
     ir.replace(test, ir.find('\n', test) - test,
                "%more = icmp ult i32 %i, %limit");
   }
+  if (allChecks) {
+    // Default-property assertions get the same finite continuation.
+    ir += "declare void @__VERIFIER_assert(i1)\n";
+    const std::string call = "call void @reach_error()";
+    for (size_t pos = 0; (pos = ir.find(call, pos)) != std::string::npos;)
+      ir.replace(pos, call.size(), "call void @__VERIFIER_assert(i1 false)");
+  }
   auto m = llvm::parseAssemblyString(ir, diag, ctx);
   assert(m);
   auto created = solver::create(camada::SolverKind::Bitwuzla, true);
@@ -142,12 +149,17 @@ exit:
   verify(assumedBound, true);
   if (hard)
     return;
-  // The remaining header visits fit the existing doubled window here.
-  unsigned bound = (rounds + 3) / 3;
+  // An absolute maximum at or beyond the next bound must cut: the final
+  // header test belongs strictly before that bound, including after resume.
+  unsigned boundary = rounds / 2;
+  assert(!walk.advance(boundary));
+  verify(assumedBound, true);
+  // The whole run, including its final header test, now fits.
+  unsigned bound = rounds / 2 + 1;
   assert(!walk.advance(bound));
-  verify(assumedBound || (!allChecks && !collecting),
-         innerCut || allChecks || collecting || assumedBound);
-  if (allChecks || collecting || assumedBound) {
+  verify(assumedBound || !collecting,
+         innerCut || collecting || assumedBound);
+  if (collecting || assumedBound) {
     assert(!walk.advance(rounds + 1));
     verify(true, false);
   }
@@ -165,8 +177,7 @@ int main() {
     }
     run(width, {.assumedBound = true});
   }
-  // Counts beyond the removed size and shared-iteration allowances. The
-  // latter also executes more callee instructions than the old work limit.
+  // Larger runs exercise the same scheduling rule with defined callees.
   run(64, {.rounds = 65});
   run(64, {.rounds = 1600});
 }

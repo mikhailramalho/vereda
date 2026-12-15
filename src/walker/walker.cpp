@@ -3390,8 +3390,8 @@ private:
     // Calls and nested cuts retain their ordinary checks and checkpoints.
     // Candidate-collecting base walks keep their bound aligned with induction.
     const SCEVConstant *finiteBackedges = nullptr;
-    if (incremental && opts.property == Property::UnreachCall && !opts.induction &&
-        !opts.candidates && !closed && !pragma && set == opts.loopBounds.end())
+    if (incremental && !opts.induction && !opts.candidates && !closed && !pragma &&
+        set == opts.loopBounds.end())
       finiteBackedges = dyn_cast<SCEVConstant>(
           loopsFor(fi, *header->getParent()).scev().getConstantMaxBackedgeTakenCount(l));
     unsigned finiteWindow = opts.nextBound ? opts.nextBound(unwind) : 0;
@@ -3465,7 +3465,7 @@ private:
         // next bound, not a separate loop-size or shared-work allowance.
         bool guarded = finiteBackedges && finiteWindow &&
                        finiteBackedges->getAPInt().uge(i) &&
-                       finiteBackedges->getAPInt().ult(uint64_t(i) + finiteWindow);
+                       finiteBackedges->getAPInt().ult(finiteWindow);
         if (unwind && i >= unwind && folded && !guarded)
           --foldBudget;
         if (unwind && i >= unwind && !folded && !guarded) {

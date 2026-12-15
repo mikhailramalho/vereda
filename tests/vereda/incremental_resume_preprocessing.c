@@ -1,6 +1,7 @@
-// A symbolic exit keeps the first bound cut. A later bound resumes the
-// prefix before comparing the sums. Constant-only checks must leave full
-// preprocessing for the symbolic program query
+// Bounds 1 and 3 cut the loops, whose unwinding assertions fold to true:
+// they ask the resumed solver nothing, so that its first query, at bound 7,
+// gets Bitwuzla's full preprocessing, which proves the sums equal in 0.1 s.
+// Asking it about the constant checks first took 40 s at bound 7
 // (reducercommutativity/sum05-2 in SV-COMP).
 // RUN: -m32 --incremental-bmc --property unreach-call
 // EXPECT: \[PROGRESS\] Resuming main
@@ -11,11 +12,10 @@ void reach_error(void);
 #define N 5
 int sum(int x[N]) {
   long long ret = 0;
-  // The symbolic exit prevents folding. The volatile cap prevents a proven
-  // small SCEV maximum, so this regression still exercises solver resume.
+  // A nondet n keeps the loop's exit test from folding (#1325); assuming
+  // n >= N after the loop keeps its trip count.
   int n = __VERIFIER_nondet_int();
-  volatile int limit = N;
-  for (int i = 0; i < limit && i < n; i++)
+  for (int i = 0; i < N && i < n; i++)
     ret = ret + x[i];
   __VERIFIER_assume(n >= N);
   return ret;

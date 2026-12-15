@@ -1,6 +1,8 @@
-// Exercise the resumed finite-loop sum query with --incremental-solver too.
-// Constant-only prefixes must leave preprocessing for the symbolic program
-// query (reducercommutativity/sum05-2 in SV-COMP; #380, #388).
+// Under --incremental-solver too, bounds 1 and 3 cut the loops, whose
+// unwinding assertions fold to true, and ask the one solver nothing, so that
+// its first query, at bound 7, gets Bitwuzla's full preprocessing. Asking it
+// about the constant checks first took 40 s at bound 7
+// (reducercommutativity/sum05-2 in SV-COMP; #380, #388).
 // RUN: -m32 --incremental-bmc --incremental-solver --property unreach-call
 // EXPECT: \[PROGRESS\] Resuming main
 // EXPECT: ^VERIFICATION SUCCESSFUL$
@@ -10,11 +12,10 @@ void reach_error(void);
 #define N 5
 int sum(int x[N]) {
   long long ret = 0;
-  // The symbolic exit prevents folding. The volatile cap prevents a proven
-  // small SCEV maximum, so this regression still exercises solver resume.
+  // A nondet n keeps the loop's exit test from folding (#1325); assuming
+  // n >= N after the loop keeps its trip count.
   int n = __VERIFIER_nondet_int();
-  volatile int limit = N;
-  for (int i = 0; i < limit && i < n; i++)
+  for (int i = 0; i < N && i < n; i++)
     ret = ret + x[i];
   __VERIFIER_assume(n >= N);
   return ret;

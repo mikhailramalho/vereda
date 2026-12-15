@@ -1,8 +1,8 @@
 // Ordinary guarded rounds keep symbolic claims and an aborting failure path.
 // RUN: --property-file %S/properties/unreach-call.prp --no-summarize-array-loops -m32
 // RUN: --property-file %S/properties/unreach-call.prp --no-summarize-array-loops -m64
-// EXPECT: Checking bound k = 7$
-// EXPECT-NOT: Checking bound k = 15$
+// EXPECT: Checking bound k = 15$
+// EXPECT-NOT: Checking bound k = 31$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assume(int);
