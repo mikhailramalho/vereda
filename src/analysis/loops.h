@@ -40,7 +40,6 @@ struct Summary {
   bool proveFrame = false; // the access proof did not fold statically
   llvm::SmallVector<llvm::Function *, 2> nestedCallees;
   bool nondet = false; // the body calls a __VERIFIER_nondet_ function
-  bool boundedInner = false; // the walker must fully unroll small inner loops
 };
 
 class Loops {

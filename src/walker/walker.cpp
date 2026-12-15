@@ -3687,42 +3687,40 @@ private:
     if (!sum.element)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
-    if (sum.boundedInner || !sum.nestedCallees.empty()) {
-      SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
-      for (Function *f : sum.nestedCallees)
-        for (Loop *inner : info(*f).li)
-          nested.push_back(inner);
-      while (!nested.empty()) {
-        Loop *sub = nested.pop_back_val();
-        auto *owner = sub->getHeader()->getParent();
-        auto &nestedInfo = info(*owner);
-        // Only a bound is needed here. boundedBackedges also estimates
-        // concrete unrolling work and rejects defined calls; the effect
-        // audit has already visited those callees and queued their loops.
-        // The frame probe below must still complete without a path cut.
-        auto *bound = dyn_cast<SCEVConstant>(
-            loopsFor(nestedInfo, *owner).scev().getConstantMaxBackedgeTakenCount(sub));
-        if (!bound || bound->getAPInt().ugt(UnrolledChecks))
-          return false;
-        uint64_t be = bound->getAPInt().getZExtValue();
-        // The iteration we summarise must reach its store: a cut inner loop
-        // would otherwise leave an unwritten array at the outer loop's exit.
-        std::optional<int> pragma;
-        if (opts.pragmaBounds) {
-          pragma = getOptionalIntLoopAttribute(sub, "llvm.loop.unroll.count");
-          if (!pragma && getBooleanLoopAttribute(sub, "llvm.loop.unroll.enable"))
-            pragma = 0;
-        }
-        auto set = opts.loopBounds.find(
-            {ir::functionAt(sub->getStartLoc(), owner->getName()).str(),
-             nestedInfo.loopNumber.lookup(sub)});
-        unsigned limit = pragma                         ? *pragma
-                         : set != opts.loopBounds.end() ? set->second
-                                                        : opts.unwind;
-        if (limit && be >= limit)
-          return false;
-        nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
+    SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
+    for (Function *f : sum.nestedCallees)
+      for (Loop *inner : info(*f).li)
+        nested.push_back(inner);
+    while (!nested.empty()) {
+      Loop *sub = nested.pop_back_val();
+      auto *owner = sub->getHeader()->getParent();
+      auto &nestedInfo = info(*owner);
+      // Only a bound is needed here. boundedBackedges also estimates
+      // concrete unrolling work and rejects defined calls; the effect
+      // audit has already visited those callees and queued their loops.
+      // The frame probe below must still complete without a path cut.
+      auto *bound = dyn_cast<SCEVConstant>(
+          loopsFor(nestedInfo, *owner).scev().getConstantMaxBackedgeTakenCount(sub));
+      if (!bound || bound->getAPInt().ugt(UnrolledChecks))
+        return false;
+      uint64_t be = bound->getAPInt().getZExtValue();
+      // The iteration we summarise must reach its store: a cut inner loop
+      // would otherwise leave an unwritten array at the outer loop's exit.
+      std::optional<int> pragma;
+      if (opts.pragmaBounds) {
+        pragma = getOptionalIntLoopAttribute(sub, "llvm.loop.unroll.count");
+        if (!pragma && getBooleanLoopAttribute(sub, "llvm.loop.unroll.enable"))
+          pragma = 0;
       }
+      auto set = opts.loopBounds.find(
+          {ir::functionAt(sub->getStartLoc(), owner->getName()).str(),
+           nestedInfo.loopNumber.lookup(sub)});
+      unsigned limit = pragma                         ? *pragma
+                       : set != opts.loopBounds.end() ? set->second
+                                                      : opts.unwind;
+      if (limit && be >= limit)
+        return false;
+      nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
     }
     bool readRanges = t.readRanges();
     if (sum.element)
