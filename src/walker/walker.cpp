@@ -3,6 +3,7 @@
 #include "util/assert.h"
 
 #include "analysis/loops.h"
+#include "concurrency/events.h"
 #include "analysis/source_invariant.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
@@ -24,6 +25,7 @@
 #include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/PostDominators.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
@@ -390,7 +392,7 @@ public:
     // A summary writes the whole array at once, which another thread could
     // see half written.
     const Function *create = m.getFunction("pthread_create");
-    threads = create && !create->use_empty();
+    threads = create && !create->use_empty() && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -437,12 +439,191 @@ public:
     for (const GlobalVariable &g : m.globals())
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
     mem.initialise(st, m, [this](const Constant *c) { return enc.value(c); });
+    if (threads) {
+      if (opts.property != Property::All && opts.property != Property::UnreachCall)
+        throw Unsupported("concurrency milestone supports assertion reachability only");
+      threadMain = &f;
+      threadInitial = st;
+    }
     mainArguments(f, st);
     errnoObject = m.getNamedGlobal("__vereda_errno");
     for (GlobalVariable &g : m.globals())
       if (g.isDeclaration() && !g.isConstant() && !g.getName().starts_with("__vereda_"))
         externs.push_back(&g);
     function(f, t.boolean(true), st);
+    if (threads)
+      finishThreads();
+  }
+
+  // Every instruction can be the last instruction of a finite safety prefix.
+  // Branch arrivals carry this guard, so stops never resume on a later path.
+  void threadInstruction(Instruction &i, Term &guard) {
+    if (info(*i.getFunction()).li.getLoopFor(i.getParent()))
+      throw Unsupported("loops in threaded programs");
+    if (isa<AtomicRMWInst, AtomicCmpXchgInst, FenceInst>(i) ||
+        (isa<LoadInst>(i) && cast<LoadInst>(i).isAtomic()) ||
+        (isa<StoreInst>(i) && cast<StoreInst>(i).isAtomic()))
+      throw Unsupported("LLVM atomics in threaded programs");
+    if (isa<PtrToIntInst, IntToPtrInst>(i))
+      throw Unsupported("address escapes in threaded program");
+    if (auto *a = dyn_cast<AllocaInst>(&i);
+        a && (!a->isStaticAlloca() || !a->getAllocatedType()->isSingleValueType()))
+      throw Unsupported("non-scalar local allocation in threaded program");
+    if (auto *ret = dyn_cast<ReturnInst>(&i); ret && ret->getReturnValue() &&
+        ret->getReturnValue()->getType()->isPointerTy()) {
+      Value *value = ret->getReturnValue();
+      auto *call = dyn_cast<CallBase>(value);
+      const Function *source = call ? ir::calledFunction(*call) : nullptr;
+      if (!isa<Constant, Argument>(value) &&
+          !(source && source->getName().starts_with("__VERIFIER_nondet_")))
+        throw Unsupported("escaping pointer return in threaded program");
+    }
+    guard = t.land(guard, enc.fresh(Type::getInt1Ty(i.getContext()), "sc_continue"));
+    trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
+    currentEvent = events.events.size();
+    events.events.push_back({concurrency::Event::Local, trace.thread,
+                             currentEvent, guard, trace.clock, {}, {}, 0, trace.size()});
+  }
+
+  void threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
+                    Term guard, memory::State &st) {
+    const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
+    if (!object || !offset || !offset->isZero())
+      throw Unsupported("non-scalar shared address in threaded program");
+    const GlobalVariable *global = nullptr;
+    for (const GlobalVariable &g : i.getModule()->globals())
+      if (mem.globalIfAny(&g) == p) {
+        global = &g;
+        break;
+      }
+    if (!global || !global->hasInitializer() || global->isExternallyInitialized() ||
+        global->isThreadLocal() || global->getValueType() != ty ||
+        (!ty->isIntegerTy() && !ty->isFloatingPointTy()))
+      throw Unsupported("shared memory needs initialized whole scalar globals");
+    auto &e = events.events[currentEvent];
+    e.kind = write ? concurrency::Event::Write : concurrency::Event::Read;
+    e.object = mem.object(p);
+    e.value = value;
+    e.width = value.width();
+    if (none_of(events.initial, [&](const auto &init) { return init.object == e.object; }))
+      events.initial.push_back({e.object, mem.load(threadInitial, p, ty), e.width});
+    (void)guard;
+    (void)st;
+  }
+
+  bool privateAddress(Term p) {
+    // Handle objects stay private to main. Every other non-global address
+    // must be a live automatic object belonging to this thread's own frame.
+    if (is_contained(threadHandles, p)) {
+      if (trace.thread)
+        throw Unsupported("worker accesses a pthread handle");
+      return true;
+    }
+    for (auto [owner, object] : threadLocals)
+      if (owner == trace.thread && object == mem.object(p))
+        return true;
+    return false;
+  }
+
+  bool prefixOpaque(Term p, uint64_t bytes = 0) {
+    return opts.sequentialThreadPrefix && any_of(prefixOpaqueObjects, [&](const auto &range) {
+      if (t.isFalse(t.eq(mem.object(p), mem.object(range.first)))) return false;
+      if (bytes) {
+        const APInt *left = t.constant(mem.offset(p));
+        const APInt *right = t.constant(mem.offset(range.first));
+        if (left && right) {
+          uint64_t l = left->getLimitedValue(), r = right->getLimitedValue();
+          return l <= r ? r - l < bytes : l - r < range.second;
+        }
+      }
+      return true;
+    });
+  }
+
+  Term threadCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (name == "pthread_create") {
+      if (stack.size() != 1 || stack.back() != threadMain || c.arg_size() != 4)
+        throw Unsupported("only unconditional creates in main are supported");
+      auto &fi = info(*threadMain);
+      PostDominatorTree post(*threadMain);
+      if (!post.dominates(c.getParent(), &threadMain->getEntryBlock()))
+        throw Unsupported("conditional pthread_create");
+      for (BasicBlock &bb : *threadMain)
+        if (isa<ReturnInst>(bb.getTerminator()) && !fi.dt.dominates(c.getParent(), &bb))
+          throw Unsupported("conditional pthread_create");
+      auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts());
+      if (!worker || worker->isDeclaration() || worker->arg_size() != 1 ||
+          !worker->getArg(0)->getType()->isPointerTy() ||
+          !worker->getReturnType()->isPointerTy() ||
+          worker->getName().starts_with("__VERIFIER_atomic_") ||
+          !isa<ConstantPointerNull>(c.getArgOperand(1)))
+        throw Unsupported("unresolved worker or pthread attributes");
+      // Arguments may name shared globals, but never another frame's stack.
+      Value *arg = c.getArgOperand(3)->stripPointerCasts();
+      if (!isa<ConstantPointerNull>(arg) && !isa<GlobalVariable>(arg))
+        throw Unsupported("escaping stack or dynamic worker argument");
+      Term handle = enc.value(c.getArgOperand(0));
+      const APInt *handleSize = t.constant(mem.size(mem.object(handle)));
+      if (!t.constant(mem.object(handle)) || !t.constant(mem.offset(handle)) ||
+          !t.constant(mem.offset(handle))->isZero() || !handleSize ||
+          *handleSize != mem.pointerBits() / 8 ||
+          is_contained(threadHandles, handle))
+        throw Unsupported("aliased pthread handles");
+      threadHandles.push_back(handle);
+      unsigned id = workers.size() + 1;
+      workers.push_back({worker, enc.value(c.getArgOperand(3)), guard, currentEvent});
+      events.events[currentEvent].kind = concurrency::Event::Create;
+      mem.store(st, handle, t.bv(id, mem.pointerBits()),
+                IntegerType::get(c.getContext(), mem.pointerBits()));
+      enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
+      return guard;
+    }
+    if (name == "pthread_join") {
+      if (trace.thread || stack.size() != 1 || c.getFunction() != threadMain ||
+          c.arg_size() != 2 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
+        throw Unsupported("only main joins without return values are supported");
+      const APInt *id = t.constant(enc.value(c.getArgOperand(0)));
+      if (!id || id->isZero() || id->ugt(workers.size()) || workers[id->getZExtValue()-1].join)
+        throw Unsupported("unresolved or repeated pthread_join");
+      auto &worker = workers[id->getZExtValue()-1];
+      for (BasicBlock &bb : *threadMain)
+        if (isa<ReturnInst>(bb.getTerminator()) &&
+            !info(*threadMain).dt.dominates(c.getParent(), &bb))
+          throw Unsupported("conditional or missing pthread_join");
+      worker.join = currentEvent;
+      events.events[currentEvent].kind = concurrency::Event::Join;
+      enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
+      return guard;
+    }
+    throw Unsupported("unsupported threaded call " + name.str());
+  }
+
+  void finishThreads() {
+    // Repeated entries share LLVM identities but not their symbolic bindings.
+    for (unsigned index = 0; index < workers.size(); ++index) {
+      auto worker = workers[index];
+      if (!worker.join)
+        throw Unsupported("missing pthread_join");
+      trace.thread = index + 1;
+      enc.facts = {};
+      auto mark = enc.markBindings();
+      enc.bind(worker.function->getArg(0), worker.argument);
+      size_t start = events.events.size();
+      Frame result = function(*worker.function, worker.guard, threadInitial);
+      if (start == events.events.size())
+        throw Unsupported("empty worker event structure");
+      events.edges.push_back({worker.create, start});
+      Term returned = t.boolean(false);
+      for (auto &arrival : result.returns)
+        returned = t.lor(returned, arrival.guard);
+      size_t end = events.events.size();
+      Term clock = enc.fresh(Type::getInt64Ty(worker.function->getContext()), "sc_end");
+      events.events.push_back({concurrency::Event::End, trace.thread, end,
+                               returned, clock});
+      events.edges.push_back({end, *worker.join});
+      enc.restoreBindings(mark);
+    }
+    concurrency::sequentiallyConsistent(t, events);
   }
 
   // The arrivals already captured their roots and graph predicates. Build
@@ -1752,6 +1933,8 @@ private:
   Frame function(Function &f, Term guard, const memory::State &st) {
     if (t.isFalse(guard))
       return Frame();
+    if (threads && is_contained(stack, &f))
+      throw Unsupported("recursion in threaded program");
     Frame frame;
     frame.traceInvocation = trace.nextInvocation();
     frame.arrivals[&f.getEntryBlock()].push_back({guard, {}, st, enc.facts});
@@ -3318,6 +3501,8 @@ private:
 
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
+    if (threads && !t.isFalse(anyGuard(frame.arrivals[header])))
+      throw Unsupported("loops in threaded programs");
     if (opts.reachedHeaders && !start && !summary && !iterating) {
       Term guard = anyGuard(frame.arrivals[header]);
       auto [it, inserted] = opts.reachedHeaders->try_emplace(header, guard);
@@ -5672,6 +5857,10 @@ private:
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
+      if (threads && !isa<PHINode>(inst)) {
+        threadInstruction(inst, guard);
+        mem.setContext(guard);
+      }
       for (const DbgRecord &rec : inst.getDbgRecordRange()) {
         if (trackExitRoots)
           updateNamedRoot(frame, rec, guard);
@@ -5986,6 +6175,8 @@ private:
     // check that the write, whose address and size the asm's text alone
     // gives, is inside a live object.
     if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
+      if (threads)
+        throw Unsupported("inline assembly in threaded program");
       SmallVector<Term, 8> written;
       bool other = false;
       unsigned arg = 0;
@@ -6054,6 +6245,83 @@ private:
                         " with a mismatched signature at " + ir::location(c).display());
     StringRef name = callee->getName();
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
+
+    auto cutThreadPrefix = [&](StringRef why) {
+      if (opts.incomplete) *opts.incomplete = why.str();
+      return t.boolean(false);
+    };
+    // Before spawn the ordinary sequential semantics is exact. Do not
+    // invent results for unsupported pthread operations (notably TLS).
+    if (opts.sequentialThreadPrefix && name.starts_with("pthread_")) {
+      bool init = name == "pthread_mutex_init" || name == "pthread_cond_init";
+      if (init && c.use_empty() && c.arg_size() == 2 &&
+          c.getArgOperand(0)->getType()->isPointerTy() &&
+          isa<ConstantPointerNull>(c.getArgOperand(1))) {
+        MDNode *extent = c.getMetadata("vereda.pthread-init-size");
+        auto *size = extent && extent->getNumOperands() == 1
+            ? mdconst::dyn_extract<ConstantInt>(extent->getOperand(0)) : nullptr;
+        if (!size) return cutThreadPrefix("unsupported pthread initialization storage");
+        uint64_t bytes = size->getZExtValue();
+        Term p = enc.value(c.getArgOperand(0));
+        if (!t.isTrue(enc.assuming(mem.readable(st, p, bytes))))
+          return cutThreadPrefix("pthread initialization needs live in-bounds storage");
+        for (auto [global, into] : mem.readOnly(p))
+          if (!t.isFalse(enc.assuming(into)))
+            return cutThreadPrefix("pthread initialization needs writable disjoint storage");
+        // Reinitializing overlapping storage is not a valid prefix step.
+        for (auto [previous, size] : prefixOpaqueObjects) {
+          if (t.isFalse(t.eq(mem.object(p), mem.object(previous)))) continue;
+          const APInt *left = t.constant(mem.offset(p));
+          const APInt *right = t.constant(mem.offset(previous));
+          if (!left || !right) return cutThreadPrefix("pthread initialization needs writable disjoint storage");
+          uint64_t l = left->getLimitedValue(), r = right->getLimitedValue();
+          if (l <= r ? r - l < bytes : l - r < size)
+            return cutThreadPrefix("pthread initialization needs writable disjoint storage");
+        }
+        // Initialization has no callback or effect on other user objects.
+        // Its opaque bytes may not subsequently supply a prefix read.
+        prefixOpaqueObjects.emplace_back(p, bytes);
+        return guard;
+      }
+      return cutThreadPrefix("execution beyond unsupported call " + name.str());
+    }
+
+    // Library summaries may read bytes without emitting LLVM loads.
+    if (opts.sequentialThreadPrefix && !prefixOpaqueObjects.empty())
+      for (Value *arg : c.args())
+        if (!name.starts_with("__vereda_check_") && arg->getType()->isPointerTy() &&
+            prefixOpaque(enc.value(arg)))
+          return cutThreadPrefix("opaque pthread storage passed to " + name.str());
+
+    if (name == "__vereda_unsupported_concurrency") {
+      if (threads)
+        throw Unsupported("excluded operation in threaded program at " + ir::location(c).display());
+      return guard;
+    }
+
+    if (threads) {
+      if (name.starts_with("pthread_"))
+        return threadCall(c, name, guard, st);
+      if (name.starts_with("__VERIFIER_atomic_") ||
+          name == "__VERIFIER_nondet_memory" ||
+          is_contained<StringRef>({"malloc", "calloc", "realloc", "free", "alloca",
+                                   "exit", "_Exit", "quick_exit"}, name))
+        throw Unsupported("unsupported threaded call " + name.str());
+      if (callee->isDeclaration() && !callee->isIntrinsic() &&
+          !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
+          !name.starts_with("__vereda_check_") &&
+          !is_contained<StringRef>({"reach_error", "__assert_fail", "__assert_rtn", "abort",
+                                    "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume"}, name))
+        throw Unsupported("unmodelled threaded call " + name.str());
+      if (!callee->isDeclaration() && is_contained(stack, callee))
+        throw Unsupported("recursion in threaded program");
+      if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
+          !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
+          name != "reach_error")
+        throw Unsupported("library model outside threaded scalar domain: " + name.str());
+      if (name.starts_with("llvm.mem") || name.starts_with("llvm.va"))
+        throw Unsupported("aggregate memory in threaded program");
+    }
 
     if (callee->isIntrinsic()) {
       // A constrained operation with dynamic rounding rounds as fesetround
@@ -8863,6 +9131,8 @@ private:
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
     Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
+    if (threads)
+      threadLocals.emplace_back(trace.thread, mem.object(p));
     mem.setRootType(p, a.getAllocatedType(),
                     ir::declaredVariable(a) ? ir::declaredVariable(a)->getType() : nullptr);
     if (!a.getAllocatedType()->isArrayTy() && !a.isArrayAllocation())
@@ -8970,10 +9240,42 @@ private:
         mem.setContext(guard);
       }
     };
+    Value *atomicPointer = nullptr;
+    if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst))
+      atomicPointer = rmw->getPointerOperand();
+    if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst))
+      atomicPointer = cx->getPointerOperand();
+    if (atomicPointer && prefixOpaque(enc.value(atomicPointer),
+        mem.layout().getTypeStoreSize(inst.getOperand(1)->getType()).getFixedValue())) {
+      guard = t.boolean(false);
+      return true;
+    }
     // Atomics: one thread, so each is a plain load and store and a fence
     // orders nothing.
     if (auto *l = dyn_cast<LoadInst>(&inst)) {
       Term p = enc.value(l->getPointerOperand());
+      if (prefixOpaque(p, mem.layout().getTypeStoreSize(l->getType()).getFixedValue())) {
+        guard = t.boolean(false);
+        return true;
+      }
+      if (threads && is_contained(threadHandles, p))
+        for (const User *use : l->users()) {
+          const auto *join = dyn_cast<CallBase>(use);
+          const Function *f = join ? ir::calledFunction(*join) : nullptr;
+          if (!f || f->getName() != "pthread_join" || join->arg_size() != 2 ||
+              join->getArgOperand(0) != l)
+            throw Unsupported("pthread handle used outside join");
+        }
+      if (threads && !privateAddress(p)) {
+        Type *ty = l->getType();
+        if (!ty->isIntegerTy() && !ty->isFloatingPointTy())
+          throw Unsupported("non-scalar shared read in threaded program");
+        Type *raw = IntegerType::get(inst.getContext(), ty->getPrimitiveSizeInBits());
+        Term bits = enc.toBits(enc.fresh(raw, "sc_read"), raw);
+        threadAccess(inst, p, ty, bits, false, guard, st);
+        enc.bind(l, enc.fromBits(bits, ty));
+        return true;
+      }
       if (accesses)
         accesses->push_back({guard, p, mem.layout().getTypeStoreSize(l->getType()), false});
       accessChecks(inst, guard, p, l->getType(), st);
@@ -8999,13 +9301,21 @@ private:
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Value *v = w->getValueOperand();
       Term p = enc.value(w->getPointerOperand());
+      if (threads && is_contained(threadHandles, p))
+        throw Unsupported("pthread handle overwritten");
+      bool shared = threads && !privateAddress(p);
+      if (threads && v->getType()->isPointerTy())
+        throw Unsupported("escaping pointer store in threaded program");
+      if (shared)
+        threadAccess(inst, p, v->getType(), enc.toBits(enc.value(v), v->getType()), true, guard, st);
       if (accesses)
         accesses->push_back({guard, p, mem.layout().getTypeStoreSize(v->getType()), true});
       else
         writes(*w, guard, p);
       accessChecks(inst, guard, p, v->getType(), st);
       Term bits = enc.toBits(enc.value(v), v->getType());
-      mem.store(st, p, bits, v->getType());
+      if (!shared)
+        mem.store(st, p, bits, v->getType());
       if (auto it = shadows.find(v); it != shadows.end())
         mem.setInitBytes(st, p, it->second);
       if (summary && !accesses) {
@@ -9855,6 +10165,20 @@ private:
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
+  SmallVector<std::pair<Term, uint64_t>, 4> prefixOpaqueObjects;
+  concurrency::Events events;
+  size_t currentEvent = 0;
+  Function *threadMain = nullptr;
+  memory::State threadInitial;
+  struct Worker {
+    Function *function;
+    Term argument, guard;
+    size_t create;
+    std::optional<size_t> join;
+  };
+  std::vector<Worker> workers;
+  SmallVector<Term, 4> threadHandles;
+  SmallVector<std::pair<unsigned, Term>, 4> threadLocals;
   bool trackExitRoots = false;
   Function *proofFunction = nullptr;
   FunctionInfo *proofInfo = nullptr;

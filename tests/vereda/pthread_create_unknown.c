@@ -1,7 +1,5 @@
-// EXPECT: ^VERIFICATION UNKNOWN: unsupported: call to pthread_create at
-// The thread function never ran, so its failed assertion was missed and the
-// program was proved (#112). Until threads are modelled, a reached
-// pthread_create gives UNKNOWN.
+// EXPECT: ^VERIFICATION FAILED$
+// A joined child assertion is now checked under the finite SC semantics.
 #include <assert.h>
 #include <pthread.h>
 void *f(void *a) {

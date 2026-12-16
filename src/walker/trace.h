@@ -48,6 +48,8 @@ struct Step {
   // A store into a local of constant size: that size in bytes, from which
   // the witness works out a VLA length the trace has no value for (#573).
   uint64_t size = 0;
+  unsigned thread = 0;
+  encode::Term clock;
 };
 
 // The source variable, global or function an object is, for naming a
@@ -93,6 +95,8 @@ public:
     steps.push_back({kind, isUnsigned, isFloat, isPointer, isArtificial, pointerLocal,
                      locId, textId, check, frame, guard, value, type, offset,
                      valueType, size});
+    steps.back().thread = thread;
+    steps.back().clock = clock;
   }
 
   void add(Step::Kind kind, encode::Term guard, const ir::SourceLoc &loc, llvm::StringRef text,
@@ -127,6 +131,8 @@ public:
   }
   // The width of a pointer's offset; its object id is the bits above.
   unsigned pointerBits = 64;
+  unsigned thread = 0;
+  encode::Term clock;
 
   const ir::SourceLoc &loc(const Step &s) const { return locs[s.loc]; }
   const std::string &text(const Step &s) const { return texts[s.text]; }

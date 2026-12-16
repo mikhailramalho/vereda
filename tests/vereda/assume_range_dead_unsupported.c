@@ -1,13 +1,7 @@
 // RUN: --unwind 2
-// EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  FAILED +\[main\.assertion\.1\]
-// The paths that go on past the first loop under --unwind 2 have argc 0 or
-// 1, so the second loop's test 1 < argc folds and its body, a call the
-// walker refuses (threads are not modelled), is never walked (#120); a walk
-// that reached it would end UNKNOWN instead of reporting the first loop's
-// unwinding assertion.
-// esbmc-unix2/23_picosat-846_01 has this shape, with option parsing in the
-// second loop.
+// EXPECT: ^VERIFICATION UNKNOWN: incomplete:
+// A sequential prefix may unwind before spawn, but cutting the bound is not
+// a program violation and cannot certify a threaded program as safe.
 extern void __VERIFIER_assume(int);
 extern int pthread_create(void *, const void *, void *(*)(void *), void *);
 void *run(void *p) { return p; }

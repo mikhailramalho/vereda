@@ -1,4 +1,5 @@
-; EXPECT: ^\[RESULTS\]\n\nVERIFICATION UNKNOWN: unsupported: call to pthread_create
+; EXPECT: ^\[RESULTS\]\n\nProperties: 0 checked, 0 passed, 0 failed, 0 not checked$
+; EXPECT: ^VERIFICATION UNKNOWN: incomplete:
 ; EXPECT-NOT: VERIFICATION SUCCESSFUL|\[COUNTEREXAMPLE\]
 declare i32 @pthread_create()
 define i32 @main() {

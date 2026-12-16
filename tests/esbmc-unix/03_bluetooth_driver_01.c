@@ -80,6 +80,3 @@ void main()
 }
 // Imported from ESBMC regression/esbmc-unix/03_bluetooth_driver_01
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

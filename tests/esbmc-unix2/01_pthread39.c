@@ -27,6 +27,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix2/01_pthread39
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// SC permits t1 to write 3 before t2 asserts that z is zero.

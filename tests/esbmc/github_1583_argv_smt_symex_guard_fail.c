@@ -18,5 +18,5 @@ int main(int argc, char *argv[])
 }
 // Imported from ESBMC regression/esbmc/github_1583_argv_smt_symex_guard_fail
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE
+// Vereda: verdict FAILED

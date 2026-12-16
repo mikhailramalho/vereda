@@ -177,7 +177,18 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   std::string textBuf;
   bool abstractSuffix = false;
   size_t summaryRange = 0, position = 0;
-  for (const walker::Step &step : trace) {
+  std::vector<const walker::Step *> ordered;
+  for (const auto &step : trace)
+    ordered.push_back(&step);
+  if (trace.clock)
+    std::stable_sort(ordered.begin(), ordered.end(), [&](const auto *a, const auto *b) {
+      const APInt *x = a->clock ? model.value(a->clock) : nullptr;
+      const APInt *y = b->clock ? model.value(b->clock) : nullptr;
+      return x && y ? x->ult(*y) : !x && y;
+    });
+  unsigned violationThread = 0;
+  for (const auto *entry : ordered) {
+    const walker::Step &step = *entry;
     const auto &ranges = trace.summaryRanges();
     if (summaryRange < ranges.size() && ranges[summaryRange].begin == position) {
       const auto &range = ranges[summaryRange++];
@@ -210,8 +221,10 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       continue;
     if (!model.reaches(step.guard))
       continue;
-    if (step.kind == walker::Step::Check)
+    if (step.kind == walker::Step::Check) {
+      violationThread = step.thread;
       break;
+    }
     // A known invocation either enters a callee or resumes a saved caller.
     // Steps without an invocation (such as memory stores) leave the stack alone.
     if (trace.heapAliases && step.frame) {
@@ -237,7 +250,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
         continue;
       os << "\nAssumption ";
       writeLoc(loc);
-      os << " thread 0\n  __VERIFIER_assume(" << expr << ");\n";
+      os << " thread " << step.thread << "\n  __VERIFIER_assume(" << expr << ");\n";
       continue;
     }
     StringRef text = trace.text(step);
@@ -403,7 +416,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
 
     os << "\nState " << ++n << " ";
     writeLoc(loc);
-    os << " thread 0\n  ";
+    os << " thread " << step.thread << "\n  ";
     switch (kind) {
     case LastValue::Unknown:
       os << text << " = ?";
@@ -447,6 +460,8 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   const checks::Check &c = checks[violated];
   os << "\nViolated property:\n  ";
   writeLoc(c.loc);
+  if (trace.clock)
+    os << " thread " << violationThread;
   os << "\n  " << c.comment << "\n";
   if (!c.expr.empty())
     os << "  " << c.expr << "\n";

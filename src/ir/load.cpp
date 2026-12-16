@@ -5465,9 +5465,11 @@ static void redirectIoctl(Module &m) {
     }
 }
 
-// Without threads (the walker refuses pthread_create) a thread-local
+// Without threads a thread-local
 // variable's address is the variable's own (#760).
 static void dropThreadLocalAddresses(Module &m) {
+  if (Function *create = m.getFunction("pthread_create"); create && !create->use_empty())
+    return;
   for (Function &f : m)
     if (f.getIntrinsicID() == Intrinsic::threadlocal_address)
       for (User *u : make_early_inc_range(f.users())) {
@@ -6101,6 +6103,72 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!parsed)
     return parsed.takeError();
   auto module = std::move(*parsed);
+  // Ordinary shared accesses belong to the SC dialect. Preserve observations
+  // across combining passes, which otherwise forward/coalesce adjacent reads
+  // and writes using single-thread C assumptions. Locals still use mem2reg.
+  if (Function *create = module->getFunction("pthread_create");
+      create && !create->use_empty()) {
+    // A pure unsupported operation (e.g. an unused pthread_self or relaxed
+    // atomic load) can disappear in InstCombine. Retain its execution point
+    // before optimization, so removing its result cannot turn UNKNOWN to TRUE.
+    SmallVector<Instruction *, 16> unsupported;
+    for (Function &f : *module) {
+      if (f.isDeclaration())
+        continue;
+      // Retain reached loops even if a later pass folds a constant trip count.
+      DominatorTree dt(f);
+      LoopInfo loops(dt);
+      SmallVector<Loop *, 8> pending(loops.begin(), loops.end());
+      while (!pending.empty()) {
+        Loop *loop = pending.pop_back_val();
+        unsupported.push_back(&*loop->getHeader()->getFirstNonPHIIt());
+        pending.append(loop->begin(), loop->end());
+      }
+      for (Instruction &i : instructions(f)) {
+        if (auto *l = dyn_cast<LoadInst>(&i);
+            l && !isa<AllocaInst>(getUnderlyingObject(l->getPointerOperand())))
+          l->setVolatile(true);
+        if (auto *s = dyn_cast<StoreInst>(&i);
+            s && !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
+          s->setVolatile(true);
+        bool atomic = isa<AtomicRMWInst, AtomicCmpXchgInst, FenceInst>(i) ||
+                      (isa<LoadInst>(i) && cast<LoadInst>(i).isAtomic()) ||
+                      (isa<StoreInst>(i) && cast<StoreInst>(i).isAtomic());
+        auto *call = dyn_cast<CallBase>(&i);
+        auto *callee = call ? dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts())
+                            : nullptr;
+        StringRef name = callee ? callee->getName() : StringRef();
+        // Preserve the declared pthread storage extent before InstCombine
+        // lowers field GEPs to byte offsets. Only this typed case can skip
+        // an unused default initialization in a pre-spawn query.
+        if (call && call->arg_size() == 2 &&
+            (name == "pthread_mutex_init" || name == "pthread_cond_init")) {
+          auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
+          StringRef expected = name == "pthread_mutex_init" ? "pthread_mutex_t" : "pthread_cond_t";
+          if (type && type->hasName() && type->getName().ends_with(expected)) {
+            uint64_t size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+            call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,
+                ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), size))));
+          }
+        }
+        if (atomic || (call && call->isInlineAsm()) ||
+            name.starts_with("llvm.mem") ||
+            (name.starts_with("pthread_") && name != "pthread_create" && name != "pthread_join") ||
+            name.starts_with("__VERIFIER_atomic_") ||
+            is_contained<StringRef>({"malloc", "calloc", "realloc", "free", "alloca",
+                                     "exit", "_Exit", "quick_exit", "__VERIFIER_nondet_memory",
+                                     "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
+                                     "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
+          unsupported.push_back(&i);
+      }
+    }
+    if (!unsupported.empty()) {
+      auto marker = module->getOrInsertFunction("__vereda_unsupported_concurrency",
+                                                Type::getVoidTy(ctx));
+      for (Instruction *i : unsupported)
+        CallInst::Create(marker, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
+    }
+  }
   for (Function &f : *module)
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);

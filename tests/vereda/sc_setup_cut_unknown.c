@@ -1,0 +1,20 @@
+// RUN: --property-file %S/properties/unreach-call.prp
+// EXPECT: ^VERIFICATION UNKNOWN
+// Discard the failed SC encoding's fresh read; a prefix cannot pass the spawn.
+#include <pthread.h>
+#include <stdlib.h>
+#include "../concurrency_native.h"
+int x;
+void *worker(void *a) {
+  void *p = malloc(4);
+  x = 1;
+  free(p);
+  return 0;
+}
+int main(void) {
+  pthread_t t;
+  pthread_create(&t, 0, worker, 0);
+  pthread_join(t, 0);
+  if (x != 1) reach_error();
+  return 0;
+}

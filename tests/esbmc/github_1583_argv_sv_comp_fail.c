@@ -19,5 +19,5 @@ int main(int argc, char *argv[])
 // Imported from ESBMC regression/esbmc/github_1583_argv_sv_comp_fail
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE
+// Vereda: verdict FAILED

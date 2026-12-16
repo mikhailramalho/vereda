@@ -22,4 +22,4 @@ int main(void)
 // EXPECT: ^Enabling --smt-during-symex to use features that involve encoding SMT during symex$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL
