@@ -818,6 +818,61 @@ public:
            (instruction && instruction->getMetadata("vereda.uninitialised"));
   }
 
+  // A join may write a result slot that the program never reads. Only
+  // discard its value when all aliases stay in private, write-only storage.
+  bool unusedThreadResult(Value *address) {
+    if (!isa<AllocaInst>(getUnderlyingObject(address))) return false;
+    SmallVector<const Value *, 8> pending{getUnderlyingObject(address)};
+    SmallPtrSet<const Value *, 16> seen;
+    while (!pending.empty()) {
+      const Value *value = pending.pop_back_val();
+      if (!seen.insert(value).second) continue;
+      for (const User *user : value->users()) {
+        if (isa<BitCastInst, GetElementPtrInst>(user)) {
+          pending.push_back(user);
+          continue;
+        }
+        if (const auto *store = dyn_cast<StoreInst>(user);
+            store && store->getPointerOperand() == value && store->getValueOperand() != value)
+          continue;
+        if (const auto *load = dyn_cast<LoadInst>(user); load && load->use_empty()) continue;
+        if (const auto *call = dyn_cast<CallBase>(user)) {
+          const Function *f = ir::calledFunction(*call);
+          if (f && (f->getIntrinsicID() == Intrinsic::lifetime_start ||
+                    f->getIntrinsicID() == Intrinsic::lifetime_end)) continue;
+          if (f && f->getName() == "pthread_join" && call->arg_size() == 2 &&
+              call->getArgOperand(1) == value && call->getArgOperand(0) != value) continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Preserve missing-result provenance through SSA copies and private reads.
+  // A merged undefined arm is conservatively unsupported when observed.
+  Term threadResultDefined(const Value *value) {
+    Term defined = t.boolean(true);
+    SmallVector<const Value *, 8> pending{value};
+    SmallPtrSet<const Value *, 16> seen;
+    while (!pending.empty()) {
+      const Value *v = pending.pop_back_val();
+      if (!seen.insert(v).second) continue;
+      if (threadUninitialized(v)) return t.boolean(false);
+      if (const auto *call = dyn_cast<CallBase>(v)) {
+        const Function *f = ir::calledFunction(*call);
+        if (f && f->getName().starts_with("__VERIFIER_nondet_uninitialised."))
+          return t.boolean(false);
+      } else if (const auto *load = dyn_cast<LoadInst>(v)) {
+        for (const auto &read : threadReadAdmission)
+          if (read.load == load) defined = t.land(defined, read.initialized);
+      } else if (const auto *i = dyn_cast<Instruction>(v)) {
+        for (const Value *operand : i->operands()) pending.push_back(operand);
+      }
+    }
+    return defined;
+  }
+
   Term threadResultAllowed(Instruction &i, Term value) {
     Term object = mem.object(value);
     Term allowed = t.eq(object, t.bv(0, object.width()));
@@ -887,11 +942,12 @@ public:
         throw Unsupported("invalid pthread_join signature");
       Term value = enc.value(c.getArgOperand(0));
       Term address = enc.value(c.getArgOperand(1));
-      bool observed = !t.isTrue(mem.equal(address, mem.null()));
+      bool hasResult = !t.isTrue(mem.equal(address, mem.null()));
+      bool observed = hasResult && !unusedThreadResult(c.getArgOperand(1));
       Term result = enc.fresh(c.getArgOperand(1)->getType(), "sc_result");
       joins.push_back({value, result, guard, threadAttempt, currentEvent, &c, observed});
       events.events[currentEvent].kind = concurrency::Event::Join;
-      if (observed) {
+      if (hasResult) {
         if (!privateAddress(address))
           throw Unsupported("join result needs private scalar storage");
         accessChecks(c, guard, address, c.getArgOperand(1)->getType(), st);
@@ -954,7 +1010,9 @@ public:
       auto mark = enc.markBindings();
       enc.bind(worker.function->getArg(0), worker.argument);
       size_t start = events.events.size();
+      undefinedThreadResult = t.boolean(false);
       Frame result = function(*worker.function, worker.guard, threadInitial);
+      workers[index].defined = t.lnot(undefinedThreadResult);
       if (start == events.events.size())
         throw Unsupported("empty worker event structure");
       events.edges.push_back({worker.create, start});
@@ -1069,9 +1127,10 @@ public:
                      t.ult(prior.clock, event.clock)))));
         }
         Term resultAllowed = join.observed
-            ? threadResultAllowed(*join.call, worker.result) : t.boolean(true);
+            ? t.land(worker.defined, threadResultAllowed(*join.call, worker.result))
+            : t.boolean(true);
         claim(checks::Property::Unwinding, ir::location(*join.call),
-              "observed thread result must not escape private storage", "", 0,
+              "observed thread result must be defined and not escape private storage", "", 0,
               t.land(join.attempt, t.land(selected,
                   t.land(end.guard, t.lnot(resultAllowed)))), {join.call, &worker});
         valid = t.lor(valid, t.land(selected, exists));
@@ -5981,6 +6040,7 @@ private:
     const Instruction *origin = isLoop
         ? static_cast<const Loop *>(key)->getHeader()->getTerminator()
         : static_cast<const Instruction *>(key);
+    cut.boundCut = true;
     cut.origin = origin->getMetadata("vereda.check.origin");
     if (isLoop)
       cut.loopHeader = static_cast<const Loop *>(key)->getHeader();
@@ -6576,6 +6636,8 @@ private:
       }
       if (threads && stack.size() == 1) {
         if (!trace.thread) processExits.push_back(currentEvent);
+        else if (v) undefinedThreadResult = t.lor(undefinedThreadResult,
+            t.land(guard, t.lnot(threadResultDefined(v))));
       }
       memory::State returned = st;
       // An automatic object ends with its invocation even when the IR has
@@ -10729,8 +10791,9 @@ private:
     size_t create;
     unsigned parent = 0;
     size_t end = 0;
-    Term result;
+    Term result, defined;
   };
+  Term undefinedThreadResult;
   std::vector<Worker> workers;
   struct Join {
     Term handle, result, guard, attempt;

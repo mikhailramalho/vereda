@@ -160,7 +160,13 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
     SmallVector<size_t, 1> indices;
   };
 
-  for (bool unwinding : {false, true}) {
+  // Check unsupported coverage before bound cuts: a larger bound cannot
+  // discharge it, even when another path also reaches a loop cut.
+  for (unsigned phase : {0u, 1u, 2u}) {
+    bool unwinding = phase != 0;
+    auto inPhase = [&](const checks::Check &c) {
+      return (c.isUnwinding() ? (c.boundCut ? 2u : 1u) : 0u) == phase;
+    };
     JointQuery joint;
     auto markFailure = [&](size_t idx) {
       v.status[idx] = Status::Fails;
@@ -169,7 +175,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       // As in sequential solving, omit constant-false checks after idx
       // in this phase. Earlier unchecked groups retain their status.
       for (size_t j = idx + 1; j < checks.size(); ++j)
-        if (checks[j].isUnwinding() == unwinding)
+        if (inPhase(checks[j]))
           v.status[j] = Status::NotChecked;
     };
     auto reportFirst = [&](size_t idx) {
@@ -185,7 +191,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
     DenseMap<const void *, size_t> byId;
     for (size_t i = 0; i < checks.size(); ++i) {
       const checks::Check &check = checks[i];
-      if (check.baseCandidate != SIZE_MAX || check.isUnwinding() != unwinding)
+      if (check.baseCandidate != SIZE_MAX || !inPhase(check))
         continue;
       if (t.isFalse(check.violated)) {
         v.status[i] = Status::Holds;
@@ -415,7 +421,13 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
     SmallVector<size_t, 1> indices;
   };
 
-  for (bool unwinding : {false, true}) {
+  // Check unsupported coverage before bound cuts: a larger bound cannot
+  // discharge it, even when another path also reaches a loop cut.
+  for (unsigned phase : {0u, 1u, 2u}) {
+    bool unwinding = phase != 0;
+    auto inPhase = [&](const checks::Check &c) {
+      return (c.isUnwinding() ? (c.boundCut ? 2u : 1u) : 0u) == phase;
+    };
     auto reportFirst = [&](size_t idx, bool callViolated) {
       Model model(t.solver(), t);
       if (callViolated) {
@@ -427,7 +439,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       v.kind = Verdict::Violated;
       v.check = &checks[idx];
       for (size_t j = idx + 1; j < checks.size(); ++j)
-        if (checks[j].isUnwinding() == unwinding)
+        if (inPhase(checks[j]))
           v.status[j] = Status::NotChecked;
       if (callViolated)
         violated(checks[idx], model);
@@ -435,7 +447,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
 
     std::vector<size_t> pending;
     for (size_t i = 0; i < checks.size(); ++i) {
-      if (checks[i].baseCandidate != SIZE_MAX || checks[i].isUnwinding() != unwinding)
+      if (checks[i].baseCandidate != SIZE_MAX || !inPhase(checks[i]))
         continue;
       if (t.isFalse(checks[i].violated)) {
         v.status[i] = Status::Holds;

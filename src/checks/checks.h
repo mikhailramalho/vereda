@@ -26,6 +26,8 @@ struct Check {
   // An unwinding assertion of a loop whose maximum trip count SCEV knows:
   // the smallest bound that unwinds it; 0 otherwise.
   unsigned unwindsAt = 0;
+  // Only loop and recursion cuts can be discharged by increasing the bound.
+  bool boundCut = false;
   const void *loopHeader = nullptr; // loop unwinding claims only
 
   // Copied loop cuts remain separate proof obligations but share a public id.

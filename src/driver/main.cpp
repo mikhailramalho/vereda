@@ -1467,10 +1467,14 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       // Without solving, incremental BMC goes on to the next bound until the
       // walk finishes every loop, which leaves no unwinding check open. It
       // skips only the bounds every open loop's known trip count rules out.
+      if (!incomplete.empty())
+        return finish(successful());
       unsigned least = 0;
       bool open = false;
       for (const vereda::checks::Check &c : checks)
         if (c.isUnwinding() && !terms.isFalse(c.violated)) {
+          if (!c.boundCut)
+            return finish(unknown(c.comment));
           least = open ? std::min(least, c.unwindsAt) : c.unwindsAt;
           open = true;
         }
@@ -1545,13 +1549,14 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // extend the walk instead of solving just to decide whether to extend it.
   // Only defer within the next doubled bound, and keep the last configured
   // bound: its query may prove the cut unreachable.
-  if (incrementalBMC && !hasNonConstAssert && hasNonConstUnwind && !multiProperty) {
+  if (incrementalBMC && incomplete.empty() && !hasNonConstAssert &&
+      hasNonConstUnwind && !multiProperty) {
     unsigned least = UINT_MAX;
     bool bounded = true;
     for (const vereda::checks::Check &c : checks) {
       if (!c.isUnwinding() || terms.isFalse(c.violated))
         continue;
-      if (c.unwindsAt <= bound) {
+      if (!c.boundCut || c.unwindsAt <= bound) {
         bounded = false;
         break;
       }
@@ -1697,7 +1702,21 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   bool bug = false;
   for (size_t i = 0; i < checks.size(); ++i)
     bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
-  if (incrementalBMC && verdict.check && !bug) {
+  // Admission failures describe unsupported executions, not missing loop
+  // iterations. Keep real counterexamples, but never deepen these failures.
+  if (!bug)
+    for (size_t i = 0; i < checks.size(); ++i)
+      if (verdict.status[i] == Status::Fails && checks[i].isUnwinding() &&
+          !checks[i].boundCut) {
+        workers.claim();
+        return finish(unknown(checks[i].comment));
+      }
+  if (!bug && !incomplete.empty()) {
+    workers.claim();
+    reportProperties(checks, verdict.status);
+    return finish(successful());
+  }
+  if (incrementalBMC && verdict.check && verdict.check->boundCut && !bug) {
     const auto &c = *verdict.check;
     info() << "Bound " << bound << " too small: " << c.comment
            << " function " << c.loc.function;

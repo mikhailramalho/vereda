@@ -2,7 +2,10 @@
 // RUN: -m32 --k-induction-parallel --max-k-step 8
 // RUN: -m64 --k-induction --max-k-step 8
 // RUN: -m64 --k-induction-parallel --max-k-step 8
-// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: ^VERIFICATION (FAILED|UNKNOWN: incomplete: a string read)
+// A defined counterexample can be found before the incomplete base by the
+// inductive search. Otherwise the base stops at its unsupported string read;
+// it must not deepen merely to reach the later assertion.
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
