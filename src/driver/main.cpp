@@ -1705,7 +1705,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       outs() << " line " << c.loc.line;
     outs() << "\n";
     outs().flush();
-    *unwindsAt = verdict.check->unwindsAt;
+    // Thread ledgers are rebuilt, so avoid rebuilding every intervening
+    // depth when the cut has no known finite trip count. Skipping bounds
+    // changes search order only; every visited bound retains all obligations.
+    *unwindsAt = threaded ? std::max(verdict.check->unwindsAt, nextDoublingBound(bound))
+                         : verdict.check->unwindsAt;
     if (checkedCandidate)
       requestChecked();
     // The solver holds the last phase's query; a resumed walk needs it without.

@@ -32,7 +32,9 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
     // events may tie; breaking such ties gives an SC linearization.
     for (size_t j = 0; j < i; ++j) {
       const auto &w = events[j];
-      if ((r.kind == Event::Write || w.kind == Event::Write) && compatible(r, w))
+      // Program order already strictly orders every same-thread pair.
+      if (r.thread != w.thread &&
+          (r.kind == Event::Write || w.kind == Event::Write) && compatible(r, w))
         require(t.land(r.guard, w.guard), t.lnot(t.eq(r.clock, w.clock)));
     }
     if (r.kind != Event::Read)

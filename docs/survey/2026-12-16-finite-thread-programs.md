@@ -4,7 +4,8 @@ The 2026-12-11 recommendation and the 2026-12-16 first-milestone survey
 were read before implementation. This implements the later-work item for
 finite thread programs; it retains the walker's guarded event collection and
 the per-read source-clock SC consumer. It adds no schedule, round, context,
-or fairness bound. Shared user data remains initialized whole scalar globals.
+or fairness bound. Shared user data consists of initialized scalar globals and resolved scalar
+cells of fixed global arrays.
 Locks, LLVM atomics, verifier atomic blocks, heap operations, escaped stack
 accesses, and race-freedom properties remain outside this change.
 
@@ -17,8 +18,9 @@ edge requires the creator's event before the child's first event. Creates in
 conditional and nested branches, helpers, workers, and bounded loops therefore
 use the same event mechanism. Each worker starts with the initial global-memory
 state; shared reads always use fresh SC observations, never the constructor's
-sequential memory contents. Worker arguments may forward null or resolved global
-addresses; resolved null default attributes and resolved start functions remain required.
+sequential memory contents. Worker arguments may carry computed integer values through pointers, null, or
+resolved global addresses; resolved null default attributes and resolved start
+functions remain required. Private storage cannot escape through arguments.
 
 Handles are opaque occurrence identities. Scalar handle slots may be reused,
 copied, aliased through private pointers, merged by phis, stored in scalar
@@ -33,7 +35,8 @@ sentinel, never a completed join. Private handle reads also carry initialization
 obligations with separate attempted/completed guards. LLVM's synthetic
 uninitialized definitions stay uninitialized in this metadata; a later create
 initializes the slot. This blocks an uninitialized slot from guessing another
-live occurrence's identity without rejecting a valid create. The scalar address domain still applies to handle storage.
+live occurrence's identity without rejecting a valid create. Fixed private handle arrays use the same per-cell provenance rules. Shared
+array accesses must resolve to whole declared scalar elements.
 
 Joins are collected in every thread and resolved after all workers have been
 collected. A completed join selects the identity read from its handle, requires
@@ -164,8 +167,7 @@ address-space cap, and one verifier at a time within the sample. Every paired
 verdict is unchanged: 58 UNKNOWN, one correct FALSE, one compile error, zero
 TRUE, zero timeouts, and zero wrong answers. The compile error remains
 atomic-qual-cast. The sole FALSE is the capacity-one barrier prefix with argc=1
-and nondeterministic top=1; a native sanitizer replay confirms it. Summed times
-are local guides, not a performance claim.
+and nondeterministic top=1; a native sanitizer replay confirms it.
 
 | Task | Expected | Main | Change |
 | --- | --- | --- | --- |
@@ -236,47 +238,26 @@ of their property. This change completes finite scalar thread-program
 semantics under the existing SC dialect, without claiming general pthread,
 weak-memory, heap-sharing, or unbounded-population verification.
 
-## Validation totals
+## Review rework
 
-The final affected selection passes all 89 tests, including the native driver.
-The imported regex passes all 386 entries after MODE/verdict-only updates.
-Complete owned-suite selections and cutoff continuations cover all
-7,016 expected names: 6,755 passed, 261 expected skips,
-zero missing cases, and zero unresolved failures.
+The review cases using three creates into a handle array now give TRUE for the
+fully joined safe program, FALSE when the third join is absent, and FALSE for
+the fully joined wrong sum. The recursive computed return observed through
+pthread_join now gives TRUE. These verdicts hold both by default and with
+--unwind 5. The unbounded nondeterministic worker keeps UNKNOWN with an explicit
+insufficient bound, and the default incremental run now reaches its configured
+cap and returns UNKNOWN. Thread-ledger rebuilding uses doubled depths rather
+than rebuilding every intermediate depth; program order also removes redundant
+same-thread clock-distinctness constraints. Neither change discharges a coverage
+obligation or introduces a schedule bound.
 
-handoff-odd:
-```text
-295-second controller cutoff after 3151 completed test entries.
-```
-
-handoff-even:
-```text
-295-second controller cutoff after 3507 completed test entries.
-```
-
-handoff-cont-even:
-```text
-100% tests passed, 0 tests failed out of 1
-Total Test time (real) =  19.20 sec
-```
-
-handoff-cont-odd-interrupted:
-```text
-100% tests passed, 0 tests failed out of 6
-Total Test time (real) =   3.95 sec
-```
-
-handoff-cont-odd-pending:
-```text
-100% tests passed, 0 tests failed out of 351
-Total Test time (real) =  35.42 sec
-```
-
-Native sanitizer runs are exempt from the verifier address-space cap. Earlier
-controller-wide capping caused ASan shadow-reservation failures in five existing
-wrapper replays; all passed with that exemption. Two temporary frontend-directory
-failures also passed in isolated retries. Final verifier launches use a local
-test-only adapter to apply prlimit to verifier children while preserving the
-native exemption; no CI harness dependency was added.
+The reasoning, added regression pairs, native replays, and refreshed validation
+are recorded in [the review rework survey](2026-12-16-finite-thread-program-rework.md).
+The imported concurrency selection has two additional improvements:
+array_loop_summary_threads changes from UNKNOWN to TRUE, and
+array_loop_summary_threads_fail from UNKNOWN to FALSE. Native sanitizer replays
+confirm both, including a pause between the two writes for the FALSE case.
+The prescribed 60-task sample remains unchanged: 58 UNKNOWN, one correct FALSE,
+one compile error, and no TRUE or timeout.
 
 Follow-up issues: none

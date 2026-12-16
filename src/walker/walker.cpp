@@ -466,11 +466,16 @@ public:
         if (const auto *global = dyn_cast<GlobalVariable>(getUnderlyingObject(operand));
             global && global->isThreadLocal())
           throw Unsupported("thread-local storage in threaded program");
-    if (isa<PtrToIntInst, IntToPtrInst>(i))
-      throw Unsupported("address escapes in threaded program");
     if (auto *a = dyn_cast<AllocaInst>(&i);
-        a && (!a->isStaticAlloca() || !a->getAllocatedType()->isSingleValueType()))
+        a && (!a->isStaticAlloca() || !threadLocalType(a->getAllocatedType())))
       throw Unsupported("non-scalar local allocation in threaded program");
+    if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+      Term allowed = threadResultAllowed(i, enc.value(cast->getPointerOperand()));
+      claim(checks::Property::Unwinding, ir::location(i),
+            "integer conversion must not expose private storage", "", 0,
+            t.land(guard, t.lnot(allowed)), {&i, nullptr});
+      guard = t.land(guard, allowed);
+    }
     threadAttempt = guard;
     guard = t.land(guard, enc.fresh(Type::getInt1Ty(i.getContext()), "sc_continue"));
     trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
@@ -479,24 +484,43 @@ public:
                              currentEvent, guard, trace.clock, {}, {}, 0, trace.size()});
   }
 
+  // Fixed private aggregates remain private; only resolved scalar cells may
+  // communicate. No aggregate access or symbolic shared index is admitted.
+  static bool threadLocalType(Type *ty) {
+    while (auto *array = dyn_cast<ArrayType>(ty)) ty = array->getElementType();
+    return ty->isSingleValueType();
+  }
+
+  static bool threadCell(Type *storage, Type *cell, uint64_t offset,
+                         const DataLayout &layout) {
+    while (auto *array = dyn_cast<ArrayType>(storage)) {
+      uint64_t stride = layout.getTypeAllocSize(array->getElementType());
+      if (!stride || offset / stride >= array->getNumElements()) return false;
+      offset %= stride;
+      storage = array->getElementType();
+    }
+    return !offset && storage == cell;
+  }
+
   void threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
                     Term guard, memory::State &st) {
     const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
-    if (!object || !offset || !offset->isZero())
+    if (!object || !offset)
       throw Unsupported("non-scalar shared address in threaded program");
     const GlobalVariable *global = nullptr;
     for (const GlobalVariable &g : i.getModule()->globals())
-      if (mem.globalIfAny(&g) == p) {
+      if (mem.globalIfAny(&g) && mem.object(mem.globalIfAny(&g)) == mem.object(p)) {
         global = &g;
         break;
       }
     if (!global || !global->hasInitializer() || global->isExternallyInitialized() ||
-        global->isThreadLocal() || global->getValueType() != ty ||
+        global->isThreadLocal() ||
+        !threadCell(global->getValueType(), ty, offset->getLimitedValue(), mem.layout()) ||
         (!ty->isIntegerTy() && !ty->isFloatingPointTy()))
-      throw Unsupported("shared memory needs initialized whole scalar globals");
+      throw Unsupported("shared memory needs initialized resolved scalar global cells");
     auto &e = events.events[currentEvent];
     e.kind = write ? concurrency::Event::Write : concurrency::Event::Read;
-    e.object = mem.object(p);
+    e.object = p;
     e.value = value;
     e.width = value.width();
     if (none_of(events.initial, [&](const auto &init) { return init.object == e.object; }))
@@ -555,17 +579,19 @@ public:
         throw Unsupported("unresolved worker or pthread attributes");
       // Forwarded arguments may name globals or null, never a creator's stack.
       Term argument = enc.value(c.getArgOperand(3));
-      const APInt *argumentObject = t.constant(mem.object(argument));
-      bool allowed = argumentObject && argumentObject->isZero();
-      for (const GlobalVariable &global : c.getModule()->globals())
-        if (!global.isThreadLocal()) allowed |= t.isTrue(t.eq(mem.object(argument), mem.object(mem.global(&global))));
-      if (!allowed)
-        throw Unsupported("escaping stack or dynamic worker argument");
+      Term allowed = threadResultAllowed(c, argument);
+      claim(checks::Property::Unwinding, ir::location(c),
+            "worker argument must not escape private storage", "", 0,
+            t.land(guard, t.lnot(allowed)), {&c, nullptr});
+      guard = t.land(guard, allowed);
+      events.events[currentEvent].guard = guard;
       Term handle = enc.value(c.getArgOperand(0));
       const APInt *handleSize = t.constant(mem.size(mem.object(handle)));
       if (!t.constant(mem.object(handle)) || !t.constant(mem.offset(handle)) ||
-          !t.constant(mem.offset(handle))->isZero() || !handleSize ||
-          *handleSize != mem.pointerBits() / 8)
+          !handleSize ||
+          t.constant(mem.offset(handle))->getLimitedValue() % (mem.pointerBits() / 8) ||
+          t.constant(mem.offset(handle))->getLimitedValue() > handleSize->getLimitedValue() ||
+          handleSize->getLimitedValue() - t.constant(mem.offset(handle))->getLimitedValue() < mem.pointerBits() / 8)
         throw Unsupported("aliased pthread handles");
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
@@ -718,6 +744,15 @@ public:
       if (!seen.contains(load)) continue;
       for (auto [store, destination] : threadStores)
         if (mem.object(destination) == mem.object(address)) {
+          const APInt *left = t.constant(mem.offset(destination));
+          const APInt *right = t.constant(mem.offset(address));
+          uint64_t stored = mem.layout().getTypeStoreSize(store->getValueOperand()->getType());
+          uint64_t loaded = mem.layout().getTypeStoreSize(load->getType());
+          if (left && right &&
+              (left->getLimitedValue() <= right->getLimitedValue()
+                   ? right->getLimitedValue() - left->getLimitedValue() >= stored
+                   : left->getLimitedValue() - right->getLimitedValue() >= loaded))
+            continue;
           if (destination != address ||
               mem.layout().getTypeStoreSize(store->getValueOperand()->getType()) !=
                   mem.layout().getTypeStoreSize(load->getType()))
@@ -732,8 +767,11 @@ public:
             throw Unsupported("pthread handle overwritten numerically");
         }
       for (const GlobalVariable &global : load->getModule()->globals())
-        if (mem.globalIfAny(&global) == address && global.hasInitializer() &&
-            !global.getInitializer()->isNullValue())
+        if (mem.globalIfAny(&global) &&
+            mem.object(mem.globalIfAny(&global)) == mem.object(address) &&
+            global.hasInitializer() &&
+            !t.isTrue(t.eq(mem.load(threadInitial, address, load->getType()),
+                           t.bv(0, load->getType()->getIntegerBitWidth()))))
           throw Unsupported("numeric pthread handle initializer");
     }
     for (const auto &read : threadReadAdmission) {
@@ -6492,7 +6530,8 @@ private:
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
           !is_contained<StringRef>({"reach_error", "__assert_fail", "__assert_rtn", "abort",
-                                    "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume"}, name))
+                                    "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume",
+                                    "__vereda_uninitialised"}, name))
         throw Unsupported("unmodelled threaded call " + name.str());
       if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&

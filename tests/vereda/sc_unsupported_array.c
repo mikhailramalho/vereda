@@ -1,6 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
-// Reached excluded construct: array. Native execution completes without an assertion violation.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Resolved fixed array cells are admitted. Native execution completes without an assertion violation.
 #include <pthread.h>
 #include "../concurrency_native.h"
 int x = 0;
