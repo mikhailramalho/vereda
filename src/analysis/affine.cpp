@@ -211,7 +211,7 @@ struct Hull {
   DenseMap<const Value *, unsigned> index;
   const DataLayout &dl;
   std::map<Address, unsigned> cells;
-  const Writers &writers;
+  Writers writers;
   bool entryFunction;
   unsigned phiEnd = 0;
   unsigned headerSize = 0;
@@ -264,6 +264,15 @@ struct Hull {
     for (auto &p : l.getHeader()->phis())
       if (!selection || selection->contains(&p))
         todo.push_back(&p);
+    Writers helpers = writers;
+    auto follow = [&](const CallBase &call) {
+      auto order = writerOrder(call);
+      if (!order.empty()) {
+        helpers.try_emplace(&call, std::move(order));
+        for (auto &arg : call.args())
+          todo.push_back(arg);
+      }
+    };
     if (!descriptors.empty()) {
       for (auto *load : descriptors)
         cells.try_emplace(address(load->getPointerOperand(), dl), ~0u);
@@ -273,9 +282,7 @@ struct Hull {
               cells.contains(address(store->getPointerOperand(), dl)))
             todo.push_back(store->getValueOperand());
           if (auto *call = dyn_cast<CallBase>(&i))
-            if (writers.contains(call))
-              for (auto &arg : call->args())
-                todo.push_back(arg);
+            follow(*call);
         }
     }
     while (!todo.empty()) {
@@ -289,6 +296,8 @@ struct Hull {
       if (auto *p = dyn_cast<PHINode>(i)) {
         for (const Value *incoming : p->incoming_values())
           todo.push_back(incoming);
+      } else if (auto *call = dyn_cast<CallBase>(i)) {
+        follow(*call);
       } else if (auto *s = dyn_cast<SelectInst>(i)) {
         todo.push_back(s->getTrueValue());
         todo.push_back(s->getFalseValue());
@@ -322,9 +331,8 @@ struct Hull {
         add(&i);
     // A callee reuses the same temporary coordinates on
     // each call. Bind its formals before evaluating the instructions.
-    if (cells.empty())
-      return;
-    for (const auto &[call, order] : writers) {
+    this->writers = std::move(helpers);
+    for (const auto &[call, order] : this->writers) {
       auto *f = order.front()->getParent();
       for (auto &arg : f->args()) {
         needed.insert(&arg);
@@ -495,21 +503,24 @@ struct Hull {
   }
 
   void transfer(Space &state, const Instruction &i, const CallBase *site = nullptr) const {
-    if (!cells.empty() && writesMemory(i)) {
-      auto *call = dyn_cast<CallBase>(&i);
-      auto writer = call && !site ? writers.find(call) : writers.end();
+    auto it = index.find(&i);
+    bool writes = !cells.empty() && writesMemory(i);
+    if (auto *call = dyn_cast<CallBase>(&i); call && !site &&
+        (writes || it != index.end())) {
+      auto writer = writers.find(call);
       if (writer != writers.end()) {
         const auto &order = writer->second;
         for (auto &arg : order.front()->getParent()->args())
-          if (auto it = index.find(&arg); it != index.end()) {
+          if (auto formal = index.find(&arg); formal != index.end()) {
             auto *actual = ir::calledArgument(*call, arg);
-            assign(state, {{it->second, actual ? expression(actual) : std::nullopt}});
+            assign(state, {{formal->second, actual ? expression(actual) : std::nullopt}});
           }
         replay(state, *call, order);
-      } else
-        write(state, i, site);
+        return;
+      }
     }
-    auto it = index.find(&i);
+    if (writes)
+      write(state, i, site);
     if (it == index.end())
       return;
     unsigned j = it->second;
@@ -532,11 +543,6 @@ struct Hull {
   // Every predecessor contributes before its successor runs. Apply phis
   // on each incoming edge and join the effects of all normal returns.
   void replay(Space &state, const CallBase &call, const WriterOrder &order) const {
-    if (order.size() == 1) {
-      for (auto &inst : *order.front())
-        transfer(state, inst, &call);
-      return;
-    }
     DenseMap<const BasicBlock *, Space> incoming;
     incoming[order.front()] = std::move(state);
     state = {};
@@ -545,8 +551,16 @@ struct Hull {
       for (auto &inst : *block)
         if (!isa<PHINode>(inst))
           transfer(out, inst, &call);
-      if (isa<ReturnInst>(block->getTerminator()))
+      if (auto *ret = dyn_cast<ReturnInst>(block->getTerminator())) {
+        // Bind the result before joining: it belongs to this return's state.
+        if (auto result = index.find(&call); result != index.end()) {
+          auto *value = ret->getReturnValue();
+          assign(out, {{result->second,
+                        value && value->getType() == call.getType()
+                            ? expression(value) : std::nullopt}});
+        }
         state.join(out);
+      }
       for (auto *dest : successors(block)) {
         Space edge = out;
         phis(edge, dest, block);
@@ -657,7 +671,7 @@ struct Hull {
       matrix.push_back(std::move(projected));
     }
     std::vector<Candidate> out;
-    for (const Row &e : kernel(std::move(matrix), externalEnd + 1)) {
+    for (const Row &e : kernel(matrix, externalEnd + 1)) {
       Candidate c{header, {}, {}};
       bool hasState = false;
       for (unsigned j = 0; j < externalEnd; ++j) {
