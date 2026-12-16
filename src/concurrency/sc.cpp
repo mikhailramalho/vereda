@@ -17,7 +17,7 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
     if (previous.size() <= e.thread)
       previous.resize(e.thread + 1);
     require(e.guard, t.ult(t.bv(0, 64), e.clock));
-    if (previous[e.thread])
+    if (previous[e.thread] && previous[e.thread] != e.clock)
       t.addConstraint(t.ult(previous[e.thread], e.clock));
     previous[e.thread] = e.clock;
   }
@@ -26,28 +26,38 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
   };
   for (size_t i = 0; i < events.size(); ++i) {
     const auto &r = events[i];
-    if (r.kind != Event::Read && r.kind != Event::Write)
+    if (r.kind != Event::Read && r.kind != Event::Write && r.kind != Event::RMW && r.kind != Event::AtomicGate)
       continue;
     // Same-object communication events need distinct positions. Independent
     // events may tie; breaking such ties gives an SC linearization.
     for (size_t j = 0; j < i; ++j) {
       const auto &w = events[j];
-      if ((r.kind == Event::Write || w.kind == Event::Write) && compatible(r, w))
+      if ((r.kind == Event::Write || r.kind == Event::RMW ||
+           w.kind == Event::Write || w.kind == Event::RMW) && compatible(r, w))
         require(t.land(r.guard, w.guard), t.lnot(t.eq(r.clock, w.clock)));
     }
-    if (r.kind != Event::Read)
+    if (r.kind == Event::Write)
       continue;
+    Term observed = r.kind == Event::RMW ? r.readValue : r.value;
+    // A scheduling gate only observes whether the verifier lock is free or
+    // owned by this thread. Avoid fresh data bits for that projection.
+    auto matches = [&](Term value) {
+      if (r.kind == Event::AtomicGate)
+        return t.lor(t.eq(value, t.bv(0, 64)),
+                     t.eq(t.extract(value, 63, 32), t.bv(r.thread + 1, 32)));
+      return t.eq(observed, value);
+    };
     Term source = t.symbol("sc_source_" + std::to_string(i), t.solver().mkBVSort(64));
     Term choices = t.boolean(false);
     for (const auto &init : ledger.initial)
       if (init.object == r.object && init.width == r.width)
         choices = t.lor(choices, t.land(t.eq(source, t.bv(0, 64)),
-                                       t.eq(r.value, init.value)));
+                                       matches(init.value)));
     for (const auto &w : events) {
-      if (w.kind != Event::Write || !compatible(r, w))
+      if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || !compatible(r, w))
         continue;
       choices = t.lor(choices, t.land(w.guard, t.land(t.eq(source, w.clock),
-                                                     t.eq(r.value, w.value))));
+                                                     matches(w.value))));
       // No intervening write: every write preceding r is no later than its
       // source. This avoids cubic read/source/other-write enumeration.
       require(t.land(r.guard, t.land(w.guard, t.ult(w.clock, r.clock))),

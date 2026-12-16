@@ -6108,10 +6108,51 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // and writes using single-thread C assumptions. Locals still use mem2reg.
   if (Function *create = module->getFunction("pthread_create");
       create && !create->use_empty()) {
+    // Preserve atomic function boundaries through inlining and optimization.
+    auto begin = module->getOrInsertFunction("__VERIFIER_atomic_begin", Type::getVoidTy(ctx));
+    auto end = module->getOrInsertFunction("__VERIFIER_atomic_end", Type::getVoidTy(ctx));
+    SmallVector<Instruction *, 16> unsupported;
+    // Marker names are builtins even when an input supplies empty native
+    // stubs or pure attributes. Optimizers must see opaque side effects.
+    for (StringRef name : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"}) {
+      Function *marker = module->getFunction(name);
+      if (!marker)
+        return createStringError(inconvertibleErrorCode(), "invalid verifier atomic marker declaration");
+      bool noReturn = marker->hasFnAttribute(Attribute::NoReturn) ||
+                      marker->hasFnAttribute(Attribute::ReturnsTwice);
+      for (User *user : marker->users())
+        if (auto *call = dyn_cast<CallBase>(user);
+            call && call->getFunction()->getName() != "__VERIFIER_atomic_begin" &&
+            call->getFunction()->getName() != "__VERIFIER_atomic_end") {
+          if (noReturn || call->hasFnAttr(Attribute::NoReturn) ||
+              call->hasFnAttr(Attribute::ReturnsTwice)) unsupported.push_back(call);
+          call->setAttributes(AttributeList());
+        }
+      marker->deleteBody();
+      marker->setAttributes(AttributeList());
+      marker->setMemoryEffects(MemoryEffects::unknown());
+    }
+    for (Function &f : *module) {
+      if (f.isDeclaration() || !f.getName().starts_with("__VERIFIER_atomic_") ||
+          f.getName() == "__VERIFIER_atomic_begin" || f.getName() == "__VERIFIER_atomic_end")
+        continue;
+      f.setMemoryEffects(MemoryEffects::unknown());
+      for (Attribute::AttrKind attr : {Attribute::NoSync, Attribute::Speculatable, Attribute::WillReturn})
+        f.removeFnAttr(attr);
+      for (User *user : f.users())
+        if (auto *call = dyn_cast<CallBase>(user)) {
+          call->setMemoryEffects(MemoryEffects::unknown());
+          for (Attribute::AttrKind attr : {Attribute::NoSync, Attribute::Speculatable, Attribute::WillReturn})
+            call->removeFnAttr(attr);
+        }
+      CallInst::Create(begin, "", f.getEntryBlock().getFirstInsertionPt());
+      for (BasicBlock &bb : f)
+        if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+          CallInst::Create(end, "", ret->getIterator());
+    }
     // A pure unsupported operation (e.g. an unused pthread_self or relaxed
     // atomic load) can disappear in InstCombine. Retain its execution point
     // before optimization, so removing its result cannot turn UNKNOWN to TRUE.
-    SmallVector<Instruction *, 16> unsupported;
     for (Function &f : *module) {
       if (f.isDeclaration())
         continue;
@@ -6131,9 +6172,20 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (auto *s = dyn_cast<StoreInst>(&i);
             s && !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
           s->setVolatile(true);
-        bool atomic = isa<AtomicRMWInst, AtomicCmpXchgInst, FenceInst>(i) ||
-                      (isa<LoadInst>(i) && cast<LoadInst>(i).isAtomic()) ||
-                      (isa<StoreInst>(i) && cast<StoreInst>(i).isAtomic());
+        bool atomic = isa<FenceInst>(i);
+        if (auto *a = dyn_cast<AtomicRMWInst>(&i))
+          atomic |= a->getOrdering() != AtomicOrdering::SequentiallyConsistent ||
+                    a->getSyncScopeID() != SyncScope::System;
+        if (auto *a = dyn_cast<AtomicCmpXchgInst>(&i))
+          atomic |= a->getSuccessOrdering() != AtomicOrdering::SequentiallyConsistent ||
+                    a->getFailureOrdering() != AtomicOrdering::SequentiallyConsistent ||
+                    a->getSyncScopeID() != SyncScope::System;
+        if (auto *a = dyn_cast<LoadInst>(&i); a && a->isAtomic())
+          atomic |= a->getOrdering() != AtomicOrdering::SequentiallyConsistent ||
+                    a->getSyncScopeID() != SyncScope::System;
+        if (auto *a = dyn_cast<StoreInst>(&i); a && a->isAtomic())
+          atomic |= a->getOrdering() != AtomicOrdering::SequentiallyConsistent ||
+                    a->getSyncScopeID() != SyncScope::System;
         auto *call = dyn_cast<CallBase>(&i);
         auto *callee = call ? dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts())
                             : nullptr;
@@ -6153,8 +6205,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         }
         if (atomic || (call && call->isInlineAsm()) ||
             name.starts_with("llvm.mem") ||
-            (name.starts_with("pthread_") && name != "pthread_create" && name != "pthread_join") ||
-            name.starts_with("__VERIFIER_atomic_") ||
+            (name.starts_with("pthread_") &&
+             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_mutex_init",
+                                      "pthread_mutex_lock", "pthread_mutex_unlock",
+                                      "pthread_mutex_trylock"}, name)) ||
             is_contained<StringRef>({"malloc", "calloc", "realloc", "free", "alloca",
                                      "exit", "_Exit", "quick_exit", "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
