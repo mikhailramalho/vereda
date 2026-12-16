@@ -29,22 +29,46 @@ using namespace integer_rows;
 
 using Row = std::vector<APInt>;
 Row zero(unsigned n) { return Row(n, APInt(2, 0)); }
-unsigned pivot(const Row &r) {
-  return llvm::find_if(r, [](const APInt &x) { return !x.isZero(); }) -
-         r.begin();
+using SparseRow = std::map<unsigned, APInt>;
+const APInt &rowValue(const SparseRow &r, unsigned j) {
+  static const APInt zero(2, 0);
+  auto it = r.find(j);
+  return it == r.end() ? zero : it->second;
 }
-void eliminate(Row &a, const Row &b, unsigned p) {
-  APInt k = a[p];
-  if (k.isZero())
+void setRowValue(SparseRow &r, unsigned j, APInt value) {
+  if (value.isZero())
+    r.erase(j);
+  else
+    r.insert_or_assign(j, std::move(value));
+}
+void normalize(SparseRow &r) {
+  Row coefficients;
+  coefficients.reserve(r.size());
+  for (const auto &[j, value] : r)
+    coefficients.push_back(value);
+  primitive(coefficients);
+  auto it = r.begin();
+  for (auto &value : coefficients)
+    (it++)->second = std::move(value);
+}
+unsigned pivot(const SparseRow &r) { return r.begin()->first; }
+void eliminate(SparseRow &a, const SparseRow &b, unsigned p) {
+  auto found = a.find(p);
+  if (found == a.end())
     return;
-  for (unsigned j = 0; j < a.size(); ++j)
-    a[j] = sum(product(a[j], b[p]), negative(product(b[j], k)));
-  primitive(a);
+  APInt k = found->second;
+  const APInt &scale = b.at(p);
+  if (!scale.isOne())
+    for (auto &[j, value] : a)
+      value = product(value, scale);
+  for (const auto &[j, value] : b)
+    setRowValue(a, j, sum(rowValue(a, j), negative(product(value, k))));
+  normalize(a);
 }
 // Homogeneous span: points have last coordinate one, directions zero.
 // Empty is bottom. Join is the exact rational affine hull, with no widening.
 struct Space {
-  std::vector<Row> rows;
+  std::vector<SparseRow> rows;
   bool reduced = true;
   void reduce() {
     if (reduced)
@@ -56,26 +80,33 @@ struct Space {
       insert(std::move(r));
   }
   bool insert(Row r) {
-    for (const Row &b : rows)
+    SparseRow sparse;
+    for (unsigned j = 0; j < r.size(); ++j)
+      if (!r[j].isZero())
+        sparse.emplace(j, std::move(r[j]));
+    return insert(std::move(sparse));
+  }
+  bool insert(SparseRow r) {
+    for (const SparseRow &b : rows)
       eliminate(r, b, pivot(b));
-    unsigned p = pivot(r);
-    if (p == r.size())
+    if (r.empty())
       return false;
-    primitive(r);
-    if (r[p].isNegative())
-      for (auto &x : r)
-        x = negative(x);
-    for (Row &b : rows)
+    unsigned p = pivot(r);
+    normalize(r);
+    if (r.begin()->second.isNegative())
+      for (auto &[j, value] : r)
+        value = negative(value);
+    for (SparseRow &b : rows)
       eliminate(b, r, p);
     rows.push_back(std::move(r));
     llvm::sort(rows,
-               [](const Row &a, const Row &b) { return pivot(a) < pivot(b); });
+               [](const SparseRow &a, const SparseRow &b) { return pivot(a) < pivot(b); });
     return true;
   }
   bool join(const Space &other) {
     reduce();
     bool changed = false;
-    for (const Row &r : other.rows)
+    for (const SparseRow &r : other.rows)
       changed |= insert(r);
     return changed;
   }
@@ -83,20 +114,77 @@ struct Space {
 struct Hull {
   Loop &loop;
   unsigned width;
-  const DenseSet<const Value *> *needed;
+  DenseSet<const Value *> needed;
+  mutable DenseMap<const Value *, std::optional<Row>> expressions;
   std::vector<const Value *> values;
   DenseMap<const Value *, unsigned> index;
   unsigned headerSize = 0;
   unsigned externalEnd = 0;
+  bool affineOperation(const BinaryOperator &b) const {
+    switch (b.getOpcode()) {
+    case Instruction::Add:
+    case Instruction::Sub:
+      return true;
+    case Instruction::Mul:
+      return isa<ConstantInt>(b.getOperand(0)) ||
+             isa<ConstantInt>(b.getOperand(1));
+    case Instruction::Shl:
+      if (auto *k = dyn_cast<ConstantInt>(b.getOperand(1)))
+        return k->getValue().ult(width);
+      return false;
+    default:
+      return false;
+    }
+  }
+  bool inlineArithmetic(const Value *v) const {
+    auto *b = dyn_cast<BinaryOperator>(v);
+    return b && loop.contains(b) && affineOperation(*b) &&
+           llvm::all_of(b->operands(), [&](const Value *operand) {
+             // An unmodeled constant makes the old transfer opaque. Keep
+             // its result coordinate so repeated uses still share it.
+             return operand->getType()->isIntegerTy(width) &&
+                    (isa<ConstantInt>(operand) ||
+                     (!isa<Constant>(operand) && needed.contains(operand)));
+           });
+  }
   void add(const Value *v) {
     if (!v->getType()->isIntegerTy(width) || isa<Constant>(v) ||
-        (needed && !needed->contains(v)) || index.count(v))
+        !needed.contains(v) || inlineArithmetic(v) || index.count(v))
       return;
     index[v] = values.size();
     values.push_back(v);
   }
-  Hull(Loop &l, unsigned w, const DenseSet<const Value *> *needed)
-      : loop(l), width(w), needed(needed) {
+  Hull(Loop &l, unsigned w, const DenseSet<const Value *> *selection)
+      : loop(l), width(w) {
+    // Only coordinates read by a retained transfer can affect the header
+    // projection. Unsupported instructions introduce independent directions;
+    // their operands do not participate in that transfer. In particular, do
+    // not retain an entire nonlinear circuit behind each forgotten result.
+    // Guards are ignored by this domain, including a select's condition.
+    SmallVector<const Value *> todo;
+    for (auto &p : l.getHeader()->phis())
+      if (!selection || selection->contains(&p))
+        todo.push_back(&p);
+    while (!todo.empty()) {
+      const Value *v = todo.pop_back_val();
+      if (!v->getType()->isIntegerTy(w) || isa<Constant>(v) ||
+          (selection && !selection->contains(v)) || !needed.insert(v).second)
+        continue;
+      auto *i = dyn_cast<Instruction>(v);
+      if (!i || !l.contains(i))
+        continue; // immutable parameters are independent coordinates
+      if (auto *p = dyn_cast<PHINode>(i)) {
+        for (const Value *incoming : p->incoming_values())
+          todo.push_back(incoming);
+      } else if (auto *s = dyn_cast<SelectInst>(i)) {
+        todo.push_back(s->getTrueValue());
+        todo.push_back(s->getFalseValue());
+      } else if (auto *b = dyn_cast<BinaryOperator>(i)) {
+        if (affineOperation(*b))
+          for (const Value *operand : b->operands())
+            todo.push_back(operand);
+      }
+    }
     for (auto &p : l.getHeader()->phis())
       add(&p);
     headerSize = values.size();
@@ -120,8 +208,19 @@ struct Hull {
       r.back() = compact(c->getValue().sext(width + 1));
     } else {
       auto it = index.find(v);
-      if (it == index.end())
+      if (it == index.end()) {
+        // Pure affine SSA expressions can be substituted at their uses.
+        // Stop at phis, selects and opaque results: these are the mutable
+        // coordinates, and phi edges still evaluate simultaneous updates.
+        if (needed.contains(v) && inlineArithmetic(v)) {
+          if (auto found = expressions.find(v); found != expressions.end())
+            return found->second;
+          auto expression = arithmetic(*cast<Instruction>(v));
+          expressions.try_emplace(v, expression);
+          return expression;
+        }
         return std::nullopt;
+      }
       r[it->second] = APInt(2, 1);
     }
     return r;
@@ -143,19 +242,18 @@ struct Hull {
           if (!(*e)[j].isZero())
             terms.emplace_back(j, (*e)[j]);
     }
-    for (Row &r : s.rows) {
+    for (SparseRow &r : s.rows) {
       Row results = zero(updates.size());
       for (unsigned u = 0; u < updates.size(); ++u)
         for (const auto &[j, coefficient] : expressions[u])
-          if (!r[j].isZero())
-            results[u] = sum(results[u], product(coefficient, r[j]));
+          if (const APInt &value = rowValue(r, j); !value.isZero())
+            results[u] = sum(results[u], product(coefficient, value));
       for (unsigned u = 0; u < updates.size(); ++u)
-        r[updates[u].first] = std::move(results[u]);
+        setRowValue(r, updates[u].first, std::move(results[u]));
     }
     for (const auto &[i, e] : updates)
       if (!e) {
-        Row direction = zero(values.size() + 1);
-        direction[i] = APInt(2, 1);
+        SparseRow direction{{i, APInt(2, 1)}};
         s.rows.push_back(std::move(direction));
       }
     // Linear images preserve spans, but may change pivots or collapse rows.
@@ -163,9 +261,38 @@ struct Hull {
     s.reduced = false;
   }
 
+  void selectImages(Space &s, unsigned coordinate, std::optional<Row> a,
+                    const std::optional<Row> &b) const {
+    if (!a || !b) {
+      assign(s, {{coordinate, std::nullopt}});
+      return;
+    }
+    // The two images change only this coordinate. If they differ anywhere
+    // on the source span, their difference supplies a free direction in it;
+    // otherwise the images coincide. This is the exact join, without a
+    // matrix copy and elimination for each select.
+    std::vector<std::pair<unsigned, APInt>> difference;
+    for (unsigned j = 0; j < a->size(); ++j) {
+      APInt d = sum((*a)[j], negative((*b)[j]));
+      if (!d.isZero())
+        difference.emplace_back(j, std::move(d));
+    }
+    for (const SparseRow &r : s.rows) {
+      APInt value(2, 0);
+      for (const auto &[j, coefficient] : difference)
+        if (const APInt &entry = rowValue(r, j); !entry.isZero())
+          value = sum(value, product(coefficient, entry));
+      if (!value.isZero()) {
+        assign(s, {{coordinate, std::nullopt}});
+        return;
+      }
+    }
+    assign(s, {{coordinate, std::move(a)}});
+  }
+
   std::optional<Row> arithmetic(const Instruction &i) const {
     auto *b = dyn_cast<BinaryOperator>(&i);
-    if (!b)
+    if (!b || !affineOperation(*b))
       return std::nullopt; // casts (including extensions) are forgotten
     auto a = expression(b->getOperand(0)), c = expression(b->getOperand(1));
     if (!a || !c)
@@ -213,9 +340,11 @@ struct Hull {
     assign(s, updates);
   }
   void projectHeader(Space &s) const {
-    for (Row &r : s.rows)
-      for (unsigned j = externalEnd; j < values.size(); ++j)
-        r[j] = APInt(2, 0);
+    for (SparseRow &r : s.rows) {
+      auto it = r.lower_bound(externalEnd);
+      while (it != r.end() && it->first < values.size())
+        it = r.erase(it);
+    }
     s.reduced = false;
   }
 
@@ -237,6 +366,14 @@ struct Hull {
         phis(edge, header, pred);
         states[header].join(edge);
       }
+    // Header states have zero body coordinates. Full rank in the remaining
+    // coordinates makes the header annihilator empty, and subsequent joins
+    // cannot recover an equality. There is no need to stabilize body states.
+    auto fullHeader = [&] {
+      return states[header].rows.size() == externalEnd + 1;
+    };
+    if (fullHeader())
+      return {};
     std::deque<BasicBlock *> work{header};
     // All merges are joins, so each strict change increases the dimension.
     // In particular header projection has at most phis+parameters+1 rows.
@@ -251,11 +388,8 @@ struct Hull {
         if (it == index.end())
           continue;
         if (auto *select = dyn_cast<SelectInst>(&i)) {
-          Space alternative = state;
-          assign(state, {{it->second, expression(select->getTrueValue())}});
-          assign(alternative,
-                 {{it->second, expression(select->getFalseValue())}});
-          state.join(alternative);
+          selectImages(state, it->second, expression(select->getTrueValue()),
+                       expression(select->getFalseValue()));
         } else
           assign(state, {{it->second, arithmetic(i)}});
       }
@@ -265,15 +399,22 @@ struct Hull {
           phis(edge, dest, block);
           if (dest == header)
             projectHeader(edge);
-          if (states[dest].join(edge) && !llvm::is_contained(work, dest))
+          bool changed = states[dest].join(edge);
+          if (dest == header && fullHeader())
+            return {};
+          if (changed && !llvm::is_contained(work, dest))
             work.push_back(dest);
         }
     }
     // Project away all body SSA values before extracting the annihilator.
     std::vector<Row> matrix;
-    for (const Row &r : states[header].rows) {
-      Row projected(r.begin(), r.begin() + externalEnd);
-      projected.push_back(r.back());
+    for (const SparseRow &r : states[header].rows) {
+      Row projected = zero(externalEnd + 1);
+      for (const auto &[j, value] : r)
+        if (j < externalEnd)
+          projected[j] = value;
+        else if (j == values.size())
+          projected.back() = value;
       matrix.push_back(std::move(projected));
     }
     std::vector<Candidate> out;
@@ -296,7 +437,7 @@ struct Hull {
   }
 };
 void analyze(Function &f, std::vector<Candidate> &out,
-             const DenseSet<const Value *> *needed) {
+             const DenseSet<const Value *> *needed, AffineStats *stats) {
   DominatorTree dt(f);
   LoopInfo li(dt);
   for (Loop *loop : li.getLoopsInPreorder()) {
@@ -306,7 +447,12 @@ void analyze(Function &f, std::vector<Candidate> &out,
           !llvm::is_contained(widths, p.getType()->getIntegerBitWidth()))
         widths.push_back(p.getType()->getIntegerBitWidth());
     for (unsigned w : widths) {
-      auto cs = Hull(*loop, w, needed).run();
+      Hull hull(*loop, w, needed);
+      if (stats) {
+        ++stats->hulls;
+        stats->coordinates += hull.values.size();
+      }
+      auto cs = hull.run();
       out.insert(out.end(), std::make_move_iterator(cs.begin()),
                  std::make_move_iterator(cs.end()));
     }
@@ -341,7 +487,7 @@ bool sameAffineEquality(const Candidate &a, const Candidate &b) {
   return left && right && *left == *right;
 }
 std::vector<Candidate> affineCandidates(const Function &entry,
-                                         CandidateCallOptions calls) {
+                                         CandidateCallOptions calls, AffineStats *stats) {
   std::vector<Candidate> out;
   SmallVector<const Function *> work{&entry}, seen;
   while (!work.empty()) {
@@ -413,7 +559,7 @@ std::vector<Candidate> affineCandidates(const Function &entry,
     }
   }
   for (auto *f : seen)
-    analyze(*const_cast<Function *>(f), out, selection);
+    analyze(*const_cast<Function *>(f), out, selection, stats);
   return out;
 }
 } // namespace vereda::analysis

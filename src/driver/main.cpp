@@ -2499,8 +2499,15 @@ static int run(int argc, char **argv) {
           return false;
         };
         vereda::util::Stopwatch affineTime;
-        for (auto &c : vereda::analysis::affineCandidates(
-                 *fn, {property == Property::UnreachCall, multiProperty})) {
+        info() << "Starting affine analysis\n";
+        outs().flush();
+        vereda::analysis::AffineStats affineStats;
+        auto affine = vereda::analysis::affineCandidates(
+            *fn, {property == Property::UnreachCall, multiProperty}, &affineStats);
+        info() << "Affine analysis coordinates: " << affineStats.coordinates
+               << " in " << affineStats.hulls << " hulls, " << affine.size()
+               << " equalities\n";
+        for (auto &c : affine) {
           if (!relevantHeader(c))
             continue;
           auto equivalent = [&](const auto &known) {
@@ -2514,6 +2521,7 @@ static int run(int argc, char **argv) {
         // them for the base and preservation checks rather than using that
         // single sample to discard the whole affine family.
         info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
+        outs().flush();
         // The reduced domain shares the ordinary prefix and transition
         // screens. A range proposed here is never an induction assumption
         // until its entry and preservation obligations have been added.
