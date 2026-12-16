@@ -1316,6 +1316,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
+  const Function *spawn = fn.getParent()->getFunction("pthread_create");
+  const bool threaded = spawn && !spawn->use_empty() && !sequentialThreadPrefix;
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -1335,7 +1337,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       return ErrorExit;
     }
     try {
-      state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit);
+      state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit || threaded);
       if (candidates) {
         state->baseCandidates.list = candidates->list;
         state->baseCandidates.properties = candidates->properties;
@@ -1465,10 +1467,14 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       // Without solving, incremental BMC goes on to the next bound until the
       // walk finishes every loop, which leaves no unwinding check open. It
       // skips only the bounds every open loop's known trip count rules out.
+      if (!incomplete.empty())
+        return finish(successful());
       unsigned least = 0;
       bool open = false;
       for (const vereda::checks::Check &c : checks)
         if (c.isUnwinding() && !terms.isFalse(c.violated)) {
+          if (!c.boundCut)
+            return finish(unknown(c.comment));
           least = open ? std::min(least, c.unwindsAt) : c.unwindsAt;
           open = true;
         }
@@ -1543,13 +1549,14 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // extend the walk instead of solving just to decide whether to extend it.
   // Only defer within the next doubled bound, and keep the last configured
   // bound: its query may prove the cut unreachable.
-  if (incrementalBMC && !hasNonConstAssert && hasNonConstUnwind && !multiProperty) {
+  if (incrementalBMC && incomplete.empty() && !hasNonConstAssert &&
+      hasNonConstUnwind && !multiProperty) {
     unsigned least = UINT_MAX;
     bool bounded = true;
     for (const vereda::checks::Check &c : checks) {
       if (!c.isUnwinding() || terms.isFalse(c.violated))
         continue;
-      if (c.unwindsAt <= bound) {
+      if (!c.boundCut || c.unwindsAt <= bound) {
         bounded = false;
         break;
       }
@@ -1592,7 +1599,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     size_t idx = &c - checks.data();
     // Under --incremental-bmc an unwound loop asks for a larger bound;
     // it is not a bug to show.
-    if (incrementalBMC && !isAssertion(c))
+    if ((incrementalBMC || threaded) && c.isUnwinding())
       return;
     workers.claim();
     solvingTime();
@@ -1695,7 +1702,21 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   bool bug = false;
   for (size_t i = 0; i < checks.size(); ++i)
     bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
-  if (incrementalBMC && verdict.check && !bug) {
+  // Admission failures describe unsupported executions, not missing loop
+  // iterations. Keep real counterexamples, but never deepen these failures.
+  if (!bug)
+    for (size_t i = 0; i < checks.size(); ++i)
+      if (verdict.status[i] == Status::Fails && checks[i].isUnwinding() &&
+          !checks[i].boundCut) {
+        workers.claim();
+        return finish(unknown(checks[i].comment));
+      }
+  if (!bug && !incomplete.empty()) {
+    workers.claim();
+    reportProperties(checks, verdict.status);
+    return finish(successful());
+  }
+  if (incrementalBMC && verdict.check && verdict.check->boundCut && !bug) {
     const auto &c = *verdict.check;
     info() << "Bound " << bound << " too small: " << c.comment
            << " function " << c.loc.function;
@@ -1703,7 +1724,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       outs() << " line " << c.loc.line;
     outs() << "\n";
     outs().flush();
-    *unwindsAt = verdict.check->unwindsAt;
+    // Thread ledgers are rebuilt, so avoid rebuilding every intervening
+    // depth when the cut has no known finite trip count. Skipping bounds
+    // changes search order only; every visited bound retains all obligations.
+    *unwindsAt = threaded ? std::max(verdict.check->unwindsAt, nextDoublingBound(bound))
+                         : verdict.check->unwindsAt;
     if (checkedCandidate)
       requestChecked();
     // The solver holds the last phase's query; a resumed walk needs it without.
@@ -1715,6 +1740,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
     return BoundTooSmall;
   }
+
+  // A threaded bound exit is a coverage obligation, never a counterexample.
+  // Explicit bounds must retain the same safety rule as incremental BMC.
+  if (!incrementalBMC && threaded && verdict.check && !bug)
+    return finish(unknown("incomplete finite thread-program coverage"));
 
   if (!incrementalBMC && verdict.check &&
       verdict.check->property != vereda::checks::Property::NonTermination &&

@@ -424,4 +424,25 @@ int main() {
     // 5 shares 4's violated term, so only 1 and 4 are queried.
     assert(Counting::calls == 2);
   }
+  // A loop cut must not hide unsupported coverage, regardless of insertion
+  // order or solver mode. A real counterexample still takes precedence.
+  for (bool incremental : {false, true})
+    for (bool bug : {false, true}) {
+      camada::SMTSolverRef s{new Counting()};
+      encode::Terms t{*s};
+      checks::Checks checks;
+      checks.push_back({checks::Property::Unwinding, {}, "loop cut", "", 0, t.boolean(true)});
+      checks.back().boundCut = true;
+      checks.push_back({checks::Property::Unwinding, {}, "unsupported coverage", "", 0,
+                        t.boolean(true)});
+      checks.push_back({checks::Property::Assertion, {}, "assertion", "", 1, t.boolean(bug)});
+      auto report = [](const checks::Check &, solver::Model &) {};
+      bool used = false;
+      Verdict v = incremental ? solver::decide(t, checks, false, true, report)
+                              : solver::decideNonIncremental(t, checks, false, true, report, used);
+      assert(v.kind == Verdict::Violated);
+      assert(v.check == &checks[bug ? 2 : 1]);
+      assert(v.status[0] == Status::NotChecked);
+    }
+
 }

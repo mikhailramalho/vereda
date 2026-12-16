@@ -30,6 +30,4 @@ int main(void)
 // Imported from ESBMC regression/esbmc-unix/github_9441_atomic_narrow_rmw
 // RUN: -m64 --ub-pointer-check=false --ub-div-by-zero-check=false --vla-size-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL

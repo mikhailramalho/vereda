@@ -1,6 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
-// A create in a one-iteration loop is excluded even if optimization folds it.
+// EXPECT: ^VERIFICATION SUCCESSFUL
+// A create in a one-iteration loop is finite, including when optimization folds it.
 #include <pthread.h>
 #include "../concurrency_native.h"
 void *worker(void *arg) { return 0; }

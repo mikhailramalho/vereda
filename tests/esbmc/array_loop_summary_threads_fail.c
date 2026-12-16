@@ -17,6 +17,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_threads_fail
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE
+// Vereda: verdict FAILED

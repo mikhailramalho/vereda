@@ -1,6 +1,6 @@
-// RUN: --property-file %S/properties/unreach-call.prp
+// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 4
 // EXPECT: ^VERIFICATION UNKNOWN
-// Reached excluded construct: loop. Native execution completes without an assertion violation.
+// An unbounded nondeterministic worker loop leaves a reachable coverage cut. Native replay terminates safely.
 #include <pthread.h>
 #include "../concurrency_native.h"
 int x = 0;

@@ -45,6 +45,4 @@ int main(void) {
 }
 // Imported from ESBMC regression/esbmc-unix/03_icse_02
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict FAILED
