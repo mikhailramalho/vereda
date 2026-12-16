@@ -1921,7 +1921,7 @@ static int run(int argc, char **argv) {
       (property == Property::All || property == Property::UnreachCall ||
        (property == Property::NoOverflow && hasOverflowChecks(**module))))
     if (Function *f = (*module)->getFunction(entry))
-      if (Error e = vereda::ir::separateInductionCalls(*f)) {
+      if (Error e = vereda::ir::separateInductionCalls(*f, property == Property::UnreachCall)) {
         errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
         return ErrorExit;
       }
