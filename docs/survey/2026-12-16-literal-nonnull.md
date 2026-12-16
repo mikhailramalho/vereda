@@ -13,3 +13,5 @@ On main at `cca6b3aed` the fclose and fputs pair reported four failures,
 and fprintf with two null arguments reported three. With the change each
 test reports two on both ILP32 and LP64 under `--multi-property`. All
 56 focused nonnull configurations passed.
+
+Follow-up issues: none
