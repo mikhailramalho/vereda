@@ -38,3 +38,5 @@ binary, alternating execution order, excluding construction.
 The signed-ranges unit test counts index queries for nested reads in
 both walks and for an unknown base. Existing checks cover transitions
 between path facts, global ranges, and disabled read abstraction.
+
+Follow-up issues: none
