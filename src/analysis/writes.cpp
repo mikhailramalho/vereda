@@ -276,8 +276,6 @@ bool framePrivateLocal(const AllocaInst *a) {
   return !tracker.escaped;
 }
 
-namespace {
-
 // The bodyless functions the walker models as writing no memory the loop
 // had before: checks, assumptions, nondet values, allocation, and the
 // intrinsics it ignores.
@@ -304,6 +302,8 @@ bool writesNothing(StringRef name, unsigned args) {
          name.starts_with("llvm.stacksave") ||
          name.starts_with("llvm.stackrestore");
 }
+
+namespace {
 
 bool copiedInitialisation(const Value *root) {
   SmallVector<const Value *, 8> work{root};

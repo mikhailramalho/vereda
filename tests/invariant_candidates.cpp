@@ -921,6 +921,70 @@ head:
   assert(addressEqual[0].terms[0].second[0]);
 }
 
+// Ten independently addressed cells in one writer. No comparison or
+// header phi supplies a template. Each second load sees the first store.
+static void affineCells() {
+  std::string ir = R"(
+@a = global [10 x i32] zeroinitializer
+declare void @opaque()
+define void @main(ptr %p) {
+entry:
+  br label %head
+head:
+)";
+  for (unsigned i = 0; i < 10; ++i) {
+    auto n = std::to_string(i);
+    auto ptr = "ptr getelementptr ([10 x i32], ptr @a, i64 0, i64 " + n + ")";
+    ir += "%x" + n + " = load i32, " + ptr + "\n";
+    ir += "%y" + n + " = add i32 %x" + n + ", 1\n";
+    ir += "store i32 %y" + n + ", " + ptr + "\n";
+    if (i == 9) {
+      ir += "%again = load i32, " + ptr + "\n";
+      ir += "%twice = add i32 %again, 1\n";
+      ir += "store i32 %twice, " + ptr + "\n";
+    }
+  }
+  auto proposals = [&](std::string extra) {
+    auto m = parse(ir + extra + "\nbr label %head\n}\n");
+    auto cs = affineCandidates(*m->getFunction("main"));
+    for (const auto &c : cs) {
+      assert(c.memoryTerms.size() == 2);
+      assert(c.terms.size() == 2);
+      assert(c.allowed.front() == ConstantRange(APInt(32, 0)));
+      auto ssa = c;
+      ssa.memoryTerms.clear();
+      assert(!sameAffineEquality(c, ssa));
+      assert(!sourceInvariant(c));
+      APInt total(32, 0);
+      for (const auto &[v, k] : c.terms) {
+        assert(c.cell(v));
+        total += v->getName() == "x9" ? k * 2 : k;
+      }
+      assert(total.isZero());
+    }
+    return cs.size();
+  };
+  assert(proposals("") == 9);
+  assert(proposals("store i8 0, ptr @a") == 8);
+  assert(proposals("store i32 0, ptr %p") == 0);
+  assert(proposals("call void @opaque()") == 0);
+
+  auto invalid = parse(R"(
+@pair = global [2 x i32] zeroinitializer
+define void @main(ptr %ptr) {
+  %dynamic = load i32, ptr %ptr
+  %outside = load i32, ptr getelementptr (i8, ptr @pair, i64 8)
+  %wide = load i64, ptr getelementptr (i8, ptr @pair, i64 4)
+  %neg = load i32, ptr getelementptr (i8, ptr @pair, i64 -1)
+  %vol = load volatile i32, ptr @pair
+  %atomic = load atomic i32, ptr @pair monotonic, align 4
+  ret void
+}
+)");
+  for (auto &i : invalid->getFunction("main")->front())
+    assert(!candidateCell(&i));
+}
+
 static void affineSelectImages() {
   for (unsigned offset : {1u, 2u}) {
     auto m = parse(R"(
@@ -957,6 +1021,7 @@ head:
 int main() {
   octagons();
   affineHulls();
+  affineCells();
   affineForgottenOperands();
   affineSelectImages();
   affineParametersAndCalls();

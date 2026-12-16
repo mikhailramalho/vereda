@@ -373,7 +373,7 @@ std::string number(const APInt &x, bool uns) {
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &c, const WitnessDeclarations &declarations, const ir::WitnessBits *bits) {
-  if (!c.header || c.positiveProduct || c.prefixStore || c.witness)
+  if (!c.memoryTerms.empty() || !c.header || c.positiveProduct || c.prefixStore || c.witness)
     return std::nullopt;
   Function &f = *const_cast<Function *>(c.header->getParent());
   DominatorTree dt(f);
