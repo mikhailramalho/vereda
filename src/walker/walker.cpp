@@ -4533,7 +4533,7 @@ private:
   // value the summary needs has no term here: l is then unrolled.
   // Iterations up to which a loop with no store is unrolled when its count
   // is a constant.
-  static constexpr uint64_t UnrolledChecks = 256;
+  static constexpr uint64_t UnrolledChecks = analysis::Summary::UnrolledChecks;
 
   // A symbolic finite modular fold of a deterministic sequence. Equal
   // DAGs at the same arbitrary index describe equal sequences. The fresh
@@ -4656,7 +4656,9 @@ private:
       unsigned limit = pragma                         ? *pragma
                        : set != opts.loopBounds.end() ? set->second
                                                       : opts.unwind;
-      if (limit && be >= limit)
+      // Exact composition consumes the entire nested transition. There
+      // is no representative iteration to cut at the unwind limit.
+      if (limit && be >= limit && sum.finalValues.empty())
         return false;
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
     }
@@ -4715,6 +4717,8 @@ private:
       folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
     }
     auto at = [&](Value *v, const Term &n) {
+      if (const SCEV *final = sum.finalValues.lookup(v))
+        return evaluate(frame, fi, final, l, {});
       if (v == sum.fold)
         return n == trips ? folded : t.bv(0, folded.width());
       return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n)
