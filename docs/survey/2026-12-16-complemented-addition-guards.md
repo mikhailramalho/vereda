@@ -27,3 +27,5 @@ The unit test checks all 64 assignments to two three-bit operands for
 every satisfiable pair of complemented unsigned comparisons, including
 repeated predicates and both polarities. The encoder tests widths 1, 8,
 32, 64 and 128, unrelated operands, signed guards and snapshot restoration.
+
+Follow-up issues: none
