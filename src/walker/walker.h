@@ -195,6 +195,8 @@ struct Options {
   // or zero if no later configured bound remains. A proven-finite tail may
   // finish in this step when its remaining header visits fit that window.
   std::function<unsigned(unsigned)> nextBound;
+  // Explore only executions before their first spawn; never certify safety.
+  bool sequentialThreadPrefix = false;
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of

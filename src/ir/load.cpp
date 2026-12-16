@@ -6138,6 +6138,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         auto *callee = call ? dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts())
                             : nullptr;
         StringRef name = callee ? callee->getName() : StringRef();
+        // Preserve the declared pthread storage extent before InstCombine
+        // lowers field GEPs to byte offsets. Only this typed case can skip
+        // an unused default initialization in a pre-spawn query.
+        if (call && call->arg_size() == 2 &&
+            (name == "pthread_mutex_init" || name == "pthread_cond_init")) {
+          auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
+          StringRef expected = name == "pthread_mutex_init" ? "pthread_mutex_t" : "pthread_cond_t";
+          if (type && type->hasName() && type->getName().ends_with(expected)) {
+            uint64_t size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+            call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,
+                ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), size))));
+          }
+        }
         if (atomic || (call && call->isInlineAsm()) ||
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") && name != "pthread_create" && name != "pthread_join") ||

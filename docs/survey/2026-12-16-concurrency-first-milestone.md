@@ -126,9 +126,10 @@ not proofs. The complete verdict-change list is:
 | esbmc-unix/02_race01 | UNKNOWN | TRUE | No assertions; every finite SC prefix is safe. Races are not the checked reachability property. |
 | esbmc-unix2/01_pthread39 | UNKNOWN | FALSE | Writer may run before reader asserts zero; confirmed by a forced native schedule. |
 
-No new wrong TRUE was found. Both tests were promoted from FUTURE and their callbacks now explicitly return
-null, fixing the missing non-void returns before native validation. The existing
-joined-child assertion test now returns FALSE and was confirmed natively.
+No new wrong TRUE was found. Both tests were promoted from FUTURE. Forced
+native schedules confirm their reachability outcomes; their imported callback
+bodies remain unchanged. The existing joined-child assertion test now returns
+FALSE and was confirmed natively.
 `assume_range_dead_unsupported` now correctly gives UNKNOWN for reached loops in
 a threaded input; `output_unknown` retains UNKNOWN with an updated diagnostic
 expectation.
@@ -261,5 +262,66 @@ Validation is for the finite SC dialect and text counterexamples. Exported
 SV-COMP violation witnesses have not been independently validated. Programs
 outside admission retain UNKNOWN; there is no claim of general pthread, weak
 memory, race-freedom or unbounded safety support.
+
+## CI rework decisions
+
+Thread admission must not discard an executable violation in sequential setup.
+If the finite SC construction refuses a program, an independent sequential
+prefix query now starts with a fresh solver. It cuts every path at its first
+spawn or unsupported pthread operation. Checks on paths without any spawn
+remain eligible. The fallback can find violations but never certify safety;
+explicit unwinding cuts cannot become FALSE. No constraint, deferred shared
+read, or worker result from the refused SC construction survives the restart.
+
+Unused default mutex/condition initialization may precede such a prefix. It
+requires known writable, live, suitably typed storage and no overlapping
+reinitialization. Initialized storage remains opaque: subsequent observations,
+including library reads and atomic reads, cut the path. Unsupported TLS calls
+also cut before inventing a return value. This matters because an arbitrary
+`pthread_key_create` result could manufacture a failing assertion even in a
+safe program. General pthread lifecycle and synchronization support is still
+outside this milestone.
+
+The CI decisions are:
+
+| Test | Main | Submitted SC change | Reworked change | Decision |
+| --- | --- | --- | --- | --- |
+| esbmc/github_1583_argv_smt_symex_guard | UNKNOWN | TRUE | TRUE | CORE: the empty worker cannot change zero-initialized n. |
+| esbmc/github_1583_argv_smt_symex_guard_fail | UNKNOWN | FALSE | FALSE | CORE: n remains zero, violating n == 1. |
+| esbmc/github_1583_argv_sv_comp_fail | UNKNOWN | FALSE | FALSE | CORE: same joined empty worker violation. |
+| esbmc/github_6413-dominance | UNKNOWN | FALSE | FALSE | CORE: the writer can precede main's assertion. |
+| esbmc/github_8220_deep_switch_fail | UNKNOWN | FALSE | FALSE | CORE: alternate the two workers' reads and writes until s == 9. |
+| esbmc-parallel-solving/05_pfscan-1.0_01 | FALSE | UNKNOWN | FALSE | Restore pre-spawn null argv access; retain KNOWNBUG because the imported output regex is still unmet. |
+| esbmc-unix/05_pfscan-1.0_01 | FALSE | UNKNOWN | FALSE | Same program and decision. |
+| esbmc-unix/00_bbuf_01 | FALSE | UNKNOWN | FALSE | Restore the unconditional assertion after sequential buffer initialization. |
+| esbmc-unix/04_bzip2smp_01 | FALSE | UNKNOWN | FALSE | Restore the first option-loop assertion with argc > 1. |
+| esbmc-unix/github_6831_hashing_sound | UNKNOWN | FALSE | FALSE | Re-mark FUTURE: two ordinary increments per worker can lose updates. Imported TRUE is incorrect. |
+| esbmc-unix/github_6831_smt_during_symex_implied | UNKNOWN | TRUE | TRUE | Re-mark FUTURE: join guarantees x == 1, but the ESBMC diagnostic expectation is unmet. |
+| esbmc-unix/github_6831_stats | UNKNOWN | FALSE | FALSE | Re-mark FUTURE: lost updates; imported TRUE is incorrect and schedule statistics are absent. |
+| esbmc-unix/github_6831_stats_fail | UNKNOWN | FALSE | FALSE | Re-mark FUTURE: writer-before-checker violates the assertion, but schedule statistics are absent. |
+
+Only MODE and recorded verdict lines change in imported tests. The broader
+concurrency selection additionally recovers two pre-spawn violations:
+`esbmc-unix/00_race07` accepts a zero VLA bound, and
+`esbmc-unix2/01_pthread42` passes an uninitialized handle value as the output
+pointer to create. Both are promoted after sanitizer confirmation. In the
+latter replay, zero initialization selects the erroneous null pointer value.
+TLS cases `01_pthread52`, `01_pthread53`, and `01_pthread58` remain UNKNOWN;
+the prefix query cannot infer a failure from an unsupported API's return.
+
+Native address/undefined-sanitizer replays confirm the simple cases, the
+alternating deep-switch schedule, and the lost-update schedule. The lost-update
+replay instruments the original program's LLVM loads/stores with mutex-protected
+scheduling hooks: both workers read each old value before either writes the
+next value. This exposes SC lost updates without introducing a native C race.
+Bbuf and bzip2smp fail before any spawn. Pfscan's preprocessed legacy ABI cannot
+be replayed with the available native sanitizer runtime; its violation follows
+directly from a missing search argument (for example an option-only argument
+list), which leaves argv[i] null at strlen before any create.
+
+Five new cases cover heap/aggregate/loop setup before a violation, a violating
+branch with no spawn, isolation from a failed SC encoding, unsupported TLS
+results, and opaque initialized lock storage. All have native sanitizer
+replays. No unsupported case is promoted to TRUE by the fallback.
 
 Follow-up issues: none (the next step, finite thread-program semantics, stays under #49).

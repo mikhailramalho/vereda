@@ -1,11 +1,7 @@
 // RUN: --unwind 2
-// EXPECT: ^VERIFICATION UNKNOWN: unsupported: loops in threaded programs
-// This used to report the first loop's unwinding assertion under --unwind 2
-// before reaching the create in the second loop (#120). The finite SC
-// milestone excludes threaded programs with reached loops, including loops
-// before the first create. Per-thread unwinding belongs to the next milestone.
-// esbmc-unix2/23_picosat-846_01 has this shape, with option parsing in the
-// second loop.
+// EXPECT: ^VERIFICATION UNKNOWN: incomplete:
+// A sequential prefix may unwind before spawn, but cutting the bound is not
+// a program violation and cannot certify a threaded program as safe.
 extern void __VERIFIER_assume(int);
 extern int pthread_create(void *, const void *, void *(*)(void *), void *);
 void *run(void *p) { return p; }

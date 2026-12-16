@@ -23,4 +23,4 @@ int main(void)
 // Imported from ESBMC regression/esbmc-unix/github_6831_hashing_sound
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN
+// Vereda: verdict FAILED

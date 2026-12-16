@@ -392,7 +392,7 @@ public:
     // A summary writes the whole array at once, which another thread could
     // see half written.
     const Function *create = m.getFunction("pthread_create");
-    threads = create && !create->use_empty();
+    threads = create && !create->use_empty() && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -523,6 +523,21 @@ public:
       if (owner == trace.thread && object == mem.object(p))
         return true;
     return false;
+  }
+
+  bool prefixOpaque(Term p, uint64_t bytes = 0) {
+    return opts.sequentialThreadPrefix && any_of(prefixOpaqueObjects, [&](const auto &range) {
+      if (t.isFalse(t.eq(mem.object(p), mem.object(range.first)))) return false;
+      if (bytes) {
+        const APInt *left = t.constant(mem.offset(p));
+        const APInt *right = t.constant(mem.offset(range.first));
+        if (left && right) {
+          uint64_t l = left->getLimitedValue(), r = right->getLimitedValue();
+          return l <= r ? r - l < bytes : l - r < range.second;
+        }
+      }
+      return true;
+    });
   }
 
   Term threadCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
@@ -6231,6 +6246,53 @@ private:
     StringRef name = callee->getName();
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
 
+    auto cutThreadPrefix = [&](StringRef why) {
+      if (opts.incomplete) *opts.incomplete = why.str();
+      return t.boolean(false);
+    };
+    // Before spawn the ordinary sequential semantics is exact. Do not
+    // invent results for unsupported pthread operations (notably TLS).
+    if (opts.sequentialThreadPrefix && name.starts_with("pthread_")) {
+      bool init = name == "pthread_mutex_init" || name == "pthread_cond_init";
+      if (init && c.use_empty() && c.arg_size() == 2 &&
+          c.getArgOperand(0)->getType()->isPointerTy() &&
+          isa<ConstantPointerNull>(c.getArgOperand(1))) {
+        MDNode *extent = c.getMetadata("vereda.pthread-init-size");
+        auto *size = extent && extent->getNumOperands() == 1
+            ? mdconst::dyn_extract<ConstantInt>(extent->getOperand(0)) : nullptr;
+        if (!size) return cutThreadPrefix("unsupported pthread initialization storage");
+        uint64_t bytes = size->getZExtValue();
+        Term p = enc.value(c.getArgOperand(0));
+        if (!t.isTrue(enc.assuming(mem.readable(st, p, bytes))))
+          return cutThreadPrefix("pthread initialization needs live in-bounds storage");
+        for (auto [global, into] : mem.readOnly(p))
+          if (!t.isFalse(enc.assuming(into)))
+            return cutThreadPrefix("pthread initialization needs writable disjoint storage");
+        // Reinitializing overlapping storage is not a valid prefix step.
+        for (auto [previous, size] : prefixOpaqueObjects) {
+          if (t.isFalse(t.eq(mem.object(p), mem.object(previous)))) continue;
+          const APInt *left = t.constant(mem.offset(p));
+          const APInt *right = t.constant(mem.offset(previous));
+          if (!left || !right) return cutThreadPrefix("pthread initialization needs writable disjoint storage");
+          uint64_t l = left->getLimitedValue(), r = right->getLimitedValue();
+          if (l <= r ? r - l < bytes : l - r < size)
+            return cutThreadPrefix("pthread initialization needs writable disjoint storage");
+        }
+        // Initialization has no callback or effect on other user objects.
+        // Its opaque bytes may not subsequently supply a prefix read.
+        prefixOpaqueObjects.emplace_back(p, bytes);
+        return guard;
+      }
+      return cutThreadPrefix("execution beyond unsupported call " + name.str());
+    }
+
+    // Library summaries may read bytes without emitting LLVM loads.
+    if (opts.sequentialThreadPrefix && !prefixOpaqueObjects.empty())
+      for (Value *arg : c.args())
+        if (!name.starts_with("__vereda_check_") && arg->getType()->isPointerTy() &&
+            prefixOpaque(enc.value(arg)))
+          return cutThreadPrefix("opaque pthread storage passed to " + name.str());
+
     if (name == "__vereda_unsupported_concurrency") {
       if (threads)
         throw Unsupported("excluded operation in threaded program at " + ir::location(c).display());
@@ -9178,10 +9240,24 @@ private:
         mem.setContext(guard);
       }
     };
+    Value *atomicPointer = nullptr;
+    if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst))
+      atomicPointer = rmw->getPointerOperand();
+    if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst))
+      atomicPointer = cx->getPointerOperand();
+    if (atomicPointer && prefixOpaque(enc.value(atomicPointer),
+        mem.layout().getTypeStoreSize(inst.getOperand(1)->getType()).getFixedValue())) {
+      guard = t.boolean(false);
+      return true;
+    }
     // Atomics: one thread, so each is a plain load and store and a fence
     // orders nothing.
     if (auto *l = dyn_cast<LoadInst>(&inst)) {
       Term p = enc.value(l->getPointerOperand());
+      if (prefixOpaque(p, mem.layout().getTypeStoreSize(l->getType()).getFixedValue())) {
+        guard = t.boolean(false);
+        return true;
+      }
       if (threads && is_contained(threadHandles, p))
         for (const User *use : l->users()) {
           const auto *join = dyn_cast<CallBase>(use);
@@ -10089,6 +10165,7 @@ private:
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
+  SmallVector<std::pair<Term, uint64_t>, 4> prefixOpaqueObjects;
   concurrency::Events events;
   size_t currentEvent = 0;
   Function *threadMain = nullptr;

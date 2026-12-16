@@ -1315,7 +1315,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                const vereda::walker::Candidates *candidates = nullptr,
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
-               bool *finiteBase = nullptr) {
+               bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -1401,6 +1401,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (kInduction && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
+    walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
+    // A cut is not a program violation. Incremental BMC still uses unwinding
+    // checks to request another bound; explicit bounded prefix walks assume it.
+    if (sequentialThreadPrefix && !incrementalBMC)
+      walkOpts.unwindingAssertions = false;
     if (retained && walkOpts.reachedHeaders)
       walkOpts.witnessRanges = &state->witnessRanges;
     if (retained && !state->walk)
@@ -1411,9 +1416,23 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     symbols = enc.symbolCount();
     if (e) {
       walked();
+      const Function *create = fn.getParent()->getFunction("pthread_create");
+      if (!sequentialThreadPrefix && create && !create->use_empty() &&
+          property != Property::Termination) {
+        info() << "Thread encoding unavailable: " << toString(std::move(e))
+               << "; checking sequential prefixes before spawn\n";
+        // A failed SC construction may contain unconstrained shared reads.
+        // Discard it completely before querying the independent prefix walk.
+        state.reset();
+        incomplete.clear();
+        return bmc(fn, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
+                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase, true);
+      }
       return finish(unknown(toString(std::move(e))));
     }
   }
+  if (sequentialThreadPrefix && incomplete.empty())
+    incomplete = "thread program outside the supported finite SC class";
   state->observeOutputs();
   if (!state->resumable()) {
     state->walk.reset();
