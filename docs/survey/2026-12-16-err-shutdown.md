@@ -10,3 +10,5 @@ LLVM can rename that declaration on collision. A function attribute records
 which diagnostic supplies its format and string semantics. The loader strips
 that attribute from input before lowering. The ordinary exit path then runs
 handlers and destructors, including for calls resolved through pointers.
+
+Follow-up issues: none
