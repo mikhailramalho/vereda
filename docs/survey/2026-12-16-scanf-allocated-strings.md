@@ -24,6 +24,6 @@ empty input and the strings `ab`, `abcba`, `abcx` and `abcba1test`.
 A separate probe with non-null initial slots distinguishes a conversion
 skipped after an earlier failure from one that itself fails. Local glibc
 can clear the latter slot. The model retains the unchanged-on-failure
-policy requested in #1532.
+policy in #1532.
 
 Follow-up issues: #1958 (glibc failure behavior).
