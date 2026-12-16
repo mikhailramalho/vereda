@@ -1824,6 +1824,35 @@ static void checkNonnull(IRBuilder<> &b, Value *arg) {
   b.CreateCall(check, {arg});
 }
 
+// Clang folds a literal null argument's check to a constant branch.
+// Its diagnostic descriptor still identifies the one-based argument.
+// Drop the handler only when the continuation checks that same slot
+// unconditionally. Other arguments can be the very same null constant.
+static bool redundantLiteralNonnull(const CallInst &handler) {
+  const BasicBlock *block = handler.getParent();
+  const BasicBlock *pred = block->getSinglePredecessor();
+  auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
+  auto *cond = br ? dyn_cast<ConstantInt>(br->getCondition()) : nullptr;
+  if (!cond || !cond->isZero() || br->getSuccessor(1) != block ||
+      br->getSuccessor(0) != block->getSingleSuccessor() || handler.arg_empty())
+    return false;
+  auto *call = dyn_cast<CallInst>(&*br->getSuccessor(0)->getFirstNonPHIIt());
+  auto *callee = call ? calledFunction(*call) : nullptr;
+  if (!callee || !callee->isDeclaration() || callee->isIntrinsic() ||
+      call->getDebugLoc() != handler.getDebugLoc())
+    return false;
+  auto *data = dyn_cast<GlobalVariable>(handler.getArgOperand(0));
+  auto *desc = data && data->hasInitializer()
+                   ? dyn_cast<ConstantStruct>(data->getInitializer()) : nullptr;
+  auto *index = desc && desc->getNumOperands() == 3
+                    ? dyn_cast<ConstantInt>(desc->getOperand(2)) : nullptr;
+  if (!index || index->isZero() || index->getValue().ugt(call->arg_size()))
+    return false;
+  unsigned n = index->getZExtValue() - 1;
+  return isa<ConstantPointerNull>(call->getArgOperand(n)) &&
+         (contracted(callee->getName(), n) || call->paramHasAttr(n, Attribute::NonNull));
+}
+
 // Clang's nonnull-attribute checks retain source declaration contracts that
 // are not represented by LLVM parameter attributes. Raw IR may instead carry
 // nonnull on a declaration or call. Preserve those contracts before stripping
@@ -1858,7 +1887,7 @@ static void checkNonnullArguments(Module &m, bool enabled) {
       if (!c)
         continue;
       if (callee && callee->getName() == "__ubsan_handle_nonnull_arg") {
-        if (!enabled || guardsMemoryOperation(*c))
+        if (!enabled || guardsMemoryOperation(*c) || redundantLiteralNonnull(*c))
           c->eraseFromParent();
         else
           // Only the failing branch and its source location are needed. Drop
