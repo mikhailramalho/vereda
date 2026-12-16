@@ -1,7 +1,6 @@
 // RUN: -m64
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: FAILED.*array-bounds-violated
-// MODE: KNOWNBUG
+// EXPECT: FAILED.*array-bounds-violated.*constant index outside array bounds
 // A constant index into a global wraps (C17 6.5.6p8), but clang folds the
 // subscript into getelementptr inbounds nuw (i8, ptr @g, i64 4), the IR of
 // g[1], before Vereda sees it (docs/survey/2026-12-11-constant-index-wrap.md).
