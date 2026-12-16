@@ -8895,6 +8895,29 @@ private:
       else if (cv.conv == 'c')
         n = (cv.width ? cv.width : 1) * wide;
       Term p = enc.value(a);
+      if (l == "m" && (cv.conv == 's' || cv.conv == '[')) {
+        // A successful POSIX %ms or %m[ assigns a fresh heap string.
+        // Include its terminator in the size so a wrapped extent cannot
+        // pass the lower bound. Failed conversions leave the slot alone.
+        unsigned w = mem.pointerBits();
+        Term size = enc.fresh(IntegerType::get(c.getContext(), w), tag + "_size");
+        Term bytes = t.sub(size, t.bv(1, w));
+        Term range = t.land(t.ugt(size, t.bv(1, w)), mem.fits(size));
+        if (cv.width && (w == 64 || cv.width < UINT32_MAX))
+          range = t.land(range, t.ule(bytes, t.bv(cv.width, w)));
+        guard = t.land(guard, t.implies(done, range));
+        Term touched = t.land(guard, done);
+        storeChecks(c, touched, p, ptr, st);
+        memory::State written = st;
+        size_t first = mem.objectCount();
+        Term buffer = mem.allocate(size, 16, touched, true, memory::Memory::Kind::Heap, &written);
+        trace.heapObjects(first, mem.objectCount());
+        mem.havoc(written, buffer);
+        mem.store(written, mem.advance(buffer, bytes), t.bv(0, 8), Type::getInt8Ty(c.getContext()));
+        mem.store(written, p, buffer, PointerType::getUnqual(c.getContext()));
+        st = mem.ite(done, written, st);
+        continue;
+      }
       if (!cv.alloc && (cv.conv == 's' || cv.conv == '[') && cv.width) {
         // A successful string conversion assigns a nonempty prefix and a
         // terminator, leaving the rest of the destination unchanged (C17
