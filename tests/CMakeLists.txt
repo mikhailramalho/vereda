@@ -116,6 +116,8 @@ if(TARGET libvereda)
   set_tests_properties(vereda/model_dead_reads PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/test_configurations COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_configurations.py")
   set_tests_properties(vereda/test_configurations PROPERTIES LABELS vereda TIMEOUT 30)
+  add_test(NAME vereda/ci_regression COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/ci_regression.py")
+  set_tests_properties(vereda/ci_regression PROPERTIES LABELS vereda TIMEOUT 60)
 
   add_executable(vereda-summary-frame-admission summary_frame_admission.cpp)
   target_link_libraries(vereda-summary-frame-admission PRIVATE libvereda)

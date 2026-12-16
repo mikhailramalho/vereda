@@ -116,8 +116,12 @@ def record(test, wall, out, verdict=None, index=1):
     if not stats:
         return
     stem = os.path.dirname(test) if os.path.basename(test) == "main.c" else test
-    name = (os.path.basename(os.path.dirname(stem)) + "/"
-            + os.path.splitext(os.path.basename(stem))[0])
+    basename = os.path.basename(stem)
+    # Directory names may contain dots too; only source files have an
+    # extension to strip. Match CMake's multi-file fixture names exactly.
+    if os.path.basename(test) != "main.c":
+        basename = os.path.splitext(basename)[0]
+    name = os.path.basename(os.path.dirname(stem)) + "/" + basename
     name = run_name(name, index)
     if verdict is None:
         values = verdicts(out)
