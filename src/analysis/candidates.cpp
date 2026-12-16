@@ -259,6 +259,20 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
   return {};
 }
 
+// A same-width difference loses unsigned order across the sign bit.
+// Widen before subtracting so the sign of right - left is exact. Use a
+// standard width when possible so the source witness can express the sum.
+Candidate unsignedLE(const BasicBlock *header, const Value *left, const Value *right,
+                     const APInt &gap) {
+  unsigned bits = left->getType()->getIntegerBitWidth();
+  unsigned w = bits < 16 ? 16 : bits < 32 ? 32 : bits < 64 ? 64 : bits + 1;
+  APInt one(w, 1);
+  Candidate c{header, {{right, one}, {left, -one}},
+              {ConstantRange(gap.zext(w), APInt::getSignedMinValue(w))}};
+  c.zeroExtendTerms = true;
+  return c;
+}
+
 bool refutedByValues(const Candidate &c, const CandidateValues &values) {
   if (c.allowed.empty() || c.ifSignedLE)
     return false;
@@ -1017,20 +1031,10 @@ static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candida
     if (!index || index->getParent() != header || !loop.isLoopInvariant(limit) ||
         !tested->getType()->isIntegerTy() || tested->getType()->isIntegerTy(1))
       continue;
-    unsigned bits = tested->getType()->getIntegerBitWidth();
-    unsigned w = bits < 16 ? 16 : bits < 32 ? 32 : bits < 64 ? 64 : bits + 1;
-    APInt one(w, 1), zero(w, 0);
-    auto propose = [&](Value *left, Value *right, const APInt &gap) {
-      // Zero-extend before subtraction to preserve unsigned order.
-      Candidate c{header, {{right, one}, {left, -one}},
-                  {ConstantRange(gap, APInt::getSignedMinValue(w))}};
-      c.zeroExtendTerms = true;
-      out.push_back(std::move(c));
-    };
     if (block != header) {
       if ((pred == ICmpInst::ICMP_ULT || pred == ICmpInst::ICMP_UGE) &&
           countsBits(*index, loop))
-        propose(index, limit, zero);
+        out.push_back(unsignedLE(header, index, limit));
       continue;
     }
     if (!loop.contains(br->getSuccessor(0)))
@@ -1041,7 +1045,7 @@ static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candida
     auto step = constantStep(*index, loop);
     if (!step || !step->isOne())
       continue;
-    propose(index, limit, zero);
+    out.push_back(unsignedLE(header, index, limit));
     if (!start)
       continue;
     for (PHINode &sum : header->phis()) {
@@ -1050,10 +1054,10 @@ static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candida
       auto *initial = dyn_cast<ConstantInt>(sum.getIncomingValueForBlock(entry));
       if (!initial || initial->getValue().ugt(start->getValue()) || !countsBits(sum, loop))
         continue;
-      propose(&sum, index, (start->getValue() - initial->getValue()).zext(w));
+      out.push_back(unsignedLE(header, &sum, index, start->getValue() - initial->getValue()));
       // If the loop can be skipped with index > limit, the bound on
       // the index fails on entry. The sum may still be within the limit.
-      propose(&sum, limit, zero);
+      out.push_back(unsignedLE(header, &sum, limit));
     }
   }
 }

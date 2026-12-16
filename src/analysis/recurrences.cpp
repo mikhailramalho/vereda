@@ -376,19 +376,6 @@ static bool addsBit(Value *next, PHINode &phi, ScalarEvolution &se) {
          se.getUnsignedRangeMax(se.getSCEV(delta)).isOne();
 }
 
-// A same-width difference loses unsigned order across the sign bit.
-// Widen before subtracting so the sign of right - left is exact. Use a
-// standard width when possible so the source witness can express the sum.
-static Candidate unsignedLE(BasicBlock *header, Value *left, Value *right) {
-  unsigned bits = left->getType()->getIntegerBitWidth();
-  unsigned w = bits < 16 ? 16 : bits < 32 ? 32 : bits < 64 ? 64 : bits + 1;
-  APInt one(w, 1);
-  Candidate c{header, {{right, one}, {left, -one}},
-              {ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w))}};
-  c.zeroExtendTerms = true;
-  return c;
-}
-
 // Remainders are checked claims, including for unsigned updates that can wrap.
 // Signed source values use the same integer IR types. Their unsigned view can
 // lose a congruence at zero or on wrapping; the preservation check must reject
