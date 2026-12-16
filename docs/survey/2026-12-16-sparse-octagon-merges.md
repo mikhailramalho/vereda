@@ -41,3 +41,5 @@ checks a nonzero difference across reversed phi order. With that test
 included, the unit executable took 5.896 s with the original octagon
 implementation and 0.588 s with sparse merges. The Vereda CTest label
 had 6,763 passes, 261 skips and zero failures.
+
+Follow-up issues: none
