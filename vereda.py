@@ -698,6 +698,8 @@ def write_witness_declarations(cmd, path, source):
     Preserve compilation-unit and linkage identity across llvm-link renaming.
     Omit potential local conflicts even when optimization erased their IR.
     """
+    # Use syntax-only commands independently of the compilation output format.
+    cmd = [arg for arg in cmd if arg not in ("-c", "-S", "-emit-llvm")]
     try:
         # A declaration alone cannot make an object-like macro safe to
         # spell. Clang's -dD emits definitions even when later undefined.
@@ -753,70 +755,6 @@ def write_witness_declarations(cmd, path, source):
         return False
 
 
-def nonnull_contracts(cmd, source):
-    """Clang 23's text AST has resolved nonnull indices. JSON omits them."""
-    syntax = [a for a in cmd if a not in ("-S", "-emit-llvm")]
-    dump = syntax + ["-fsyntax-only", "-Xclang", "-ast-dump", source]
-    with subprocess.Popen(dump, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as clang:
-        name = None
-        for line in clang.stdout:
-            node = line.lstrip(b" |\x60-")
-            depth = len(line) - len(node)
-            if name and depth <= parent:
-                if indices:
-                    yield name, count, indices
-                name = None
-            if node.startswith(b"FunctionDecl "):
-                match = re.search(rb" (\w+) '", node)
-                if match:
-                    name = match[1]
-                    parent = depth
-                    count = 0
-                    indices = set()
-            elif name and depth == parent + 2 and node.startswith(b"ParmVarDecl "):
-                count += 1
-            elif name and depth == parent + 2 and node.startswith(b"AsmLabelAttr "):
-                name = node.split(b'"')[1]
-            elif name and node.startswith(b"NonNullAttr "):
-                if depth == parent + 4:  # attribute on the parameter itself
-                    indices.add(count)
-                elif depth == parent + 2:
-                    args = node.rsplit(b">", 1)[-1].split()
-                    # Zero means every pointer parameter.
-                    indices.update([int(x) for x in args if x.isdigit()] or [0])
-        if name and indices:
-            yield name, count, indices
-        if clang.wait():
-            fail("vereda.py: cannot read nonnull attributes")
-
-
-def indirect_call(ir):
-    with open(ir, "rb") as stream:
-        return bool(re.search(rb"\bcall\b[^\n]* %[\w.$-]+\(", stream.read()))
-
-
-def preserve_nonnull(cmd, source, ir):
-    """Carry contracts with the module so llvm-link can rename local targets."""
-    with open(ir, "rb") as stream:
-        text = stream.read()
-    targets = set(re.findall(rb"^(?:declare|define) .*?@(\w+)\(", text, re.M))
-    contracts = {(name, count, tuple(sorted(indices)))
-                 for name, count, indices in nonnull_contracts(cmd, source)
-                 if name in targets}
-    if not contracts:
-        return
-    first = 1 + max(map(int, re.findall(rb"^!(\d+) =", text, re.M)), default=-1)
-    nodes = []
-    with open(ir, "ab") as stream:
-        for name, count, indices in sorted(contracts):
-            ref = b"!%d" % (first + len(nodes))
-            nodes.append(ref)
-            fields = [b"ptr @" + name, b"i32 %d" % count]
-            fields.extend(b"i32 %d" % n for n in indices)
-            stream.write(ref + b" = !{" + b", ".join(fields) + b"}\n")
-        stream.write(b"!vereda.nonnull = !{" + b", ".join(nodes) + b"}\n")
-
-
 def compile_and_link(args, flags, inputs, tmp, run):
     """Compiles C with clang and Rust with rustc, and links several modules with
     llvm-link. Returns the IR file to verify, or None on failure."""
@@ -825,16 +763,12 @@ def compile_and_link(args, flags, inputs, tmp, run):
     textual = ["-S"] if args.keep_ir else []
     irs = []
     declarations = []
-    sources = []
     for index, source in enumerate(inputs):
         if not source.endswith(SOURCE_EXTS):
             irs.append(source)
             continue
         print(tag, "Compiling", source)
         ir = os.path.join(tmp, str(index) + "-" + os.path.basename(source) + ext)
-        contracts = source.endswith((".c", ".i")) and "-fsanitize=nonnull-attribute" in flags
-        if contracts:
-            ir = os.path.splitext(ir)[0] + ".ll"
         if source.endswith(".rs"):
             rustc = [args.rustc, "--edition=2024", "--crate-type=bin", "-C", "panic=abort",
                      "-C", "opt-level=0", "-C", "overflow-checks=on", "-g", source]
@@ -852,24 +786,15 @@ def compile_and_link(args, flags, inputs, tmp, run):
         else:
             compiled, mapping = physical_lines(source, tmp)
             clang = clang_command(args, flags, mapping)
-            if contracts:
-                clang[clang.index("-c")] = "-S"
-            cmd = clang + ([] if contracts else textual) + [compiled, "-o", ir]
+            cmd = clang + textual + [compiled, "-o", ir]
         if run(cmd) != 0:
             return None
-        if contracts:
-            sources.append((clang, compiled, ir))
         if args.witness_names and source.endswith((".c", ".i")):
             evidence = witness_declarations(cmd[:-2], ir + ".decls", source)
             if evidence:
                 with open(evidence, encoding="ascii") as stream:
                     declarations.extend(json.load(stream))
         irs.append(ir)
-    # Only request a second Clang pass when an indirect call can consume
-    # a contract. A different translation unit can supply the target.
-    if sources and any(not ir.endswith(".ll") or indirect_call(ir) for ir in irs):
-        for clang, source, ir in sources:
-            preserve_nonnull(clang, source, ir)
     if declarations:
         args.declarations = os.path.join(tmp, "linked.decls")
         with open(args.declarations, "w", encoding="ascii") as stream:

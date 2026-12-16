@@ -4,6 +4,7 @@
 // EXPECT: null pointer passed as argument
 // EXPECT: ^Properties: 1 checked, 0 passed, 1 failed, 0 not checked$
 void use(int *p) __attribute__((nonnull));
+void use(int *p) {}
 int main(void) {
   void (*fp)(int *) = use;
   fp((int *)0);

@@ -1,43 +1,38 @@
-# Source nonnull contracts on indirect calls (#1597)
+# Loader-side source nonnull contracts (#1597)
 
-Clang 23.1.6 emits a recovering handler for a direct call and no handler
-for the equivalent indirect call. The declaration of `use` in #1597 has
-only `noundef` on the pointer with or without the sanitizer. The issue
-example gives SUCCESSFUL and zero properties at `cca6b3aed`.
+Snapshot defined functions' pointer contracts immediately after parsing the input
+module, before any loader transformation, using the existing `vereda.nonnull`
+parameter mark. `readModule` only parses IR. The C front end uses
+`-Xclang -disable-llvm-passes`, so FunctionAttrs and other LLVM inference passes
+cannot have added attributes before this snapshot. Later inferred attributes do
+not become source contracts.
 
-## Carry the contract to the target
+Clang retains definition contracts, including inherited function attributes,
+indexed parameters and parameter attributes. LLVM's `hasNonNullAttr` also accepts
+nonzero dereferenceability in address space zero. The static-array probe emits
+`dereferenceable(4)`: C17 6.7.6.3p7 requires an argument to provide access to the
+first element of an array of at least the specified size, so null violates that
+contract. Hidden structure-return and by-value ABI pointers are excluded.
 
-For C pointer checking, request textual LLVM IR. When the input contains
-an indirect call, obtain Clang's resolved attributes from the text AST.
-Clang 23's JSON AST omits the parameter indices. The text dump includes
-indices after macro expansion and on inherited attributes. A parameter
-attribute names just that parameter. A bare function attribute means
-every pointer parameter. With multiple inputs any translation unit can
-supply the target, including a module with only direct calls.
+The existing indirect-call lowering checks each selected target's mark in its
+own dispatch branch, before constructing the direct call. It also handles calls
+made direct by mem2reg. Direct source calls keep Clang's sanitizer handlers;
+declaration-only library targets keep the loader's existing contract table.
+No extra Clang invocation, AST contract dump, named metadata writer, plugin or
+forced textual IR is needed. Linked local functions retain their own attributes.
+Witness declaration AST commands now discard compilation-mode flags so they
+work independently of bitcode versus textual output.
 
-The temporary module records a reference to the function, the source
-arity and the indices in named metadata. Linking therefore keeps two
-internal functions named `use` separate. At load time skip the hidden
-structure return argument and exclude by-value aggregate pointers.
-Skip a mapping when the arity still differs (#1952). Consume the records
-before optimization and let the existing indirect-call lowering check
-each selected target at the call location. Direct source calls keep
-Clang's instrumentation. The zero-length memory exceptions follow the
-same policy as the direct handlers.
+The original bodyless `use` tests had no library contract-table entry. They now
+provide definitions, including the aggregate-return case, preserving their
+expected violations without relying on undefined external functions. The other
+PR tests and their safe and disabled twins remain intact.
 
-## Checks
+The build and all 67 nonnull/pointer-check tests pass. The four failing PR
+examples are SUCCESSFUL on main and FAILED with this change; safe and disabled
+twins remain SUCCESSFUL. Native ASan/UBSan builds run, but these sanitizers do not
+instrument indirect nonnull contracts, so their zero exits cannot independently
+validate the expected undefined behavior. Full-suite results are recorded in the
+review report.
 
-The bodyless target and the macro-declared definition each produce one
-failed argument property on ILP32 and LP64. A conditional target can
-accept null on its uncontracted arm. The linked test passes null to two
-same-named local functions and reports only the contracted one. Disabled
-and filtered checks still give SUCCESSFUL.
-
-For an initial timing check I alternated old and new front ends with
-their respective Release binaries, 14 runs each at unwind three while
-other builds ran on separate CPUs. Median wall times in milliseconds
-were 175.3 to 179.0 for `nonnull_location_false.c`, 149.6 to 151.9 for
-`loop_nested.c`, and 143.8 to 163.3 for the issue example. Only the
-last of these invokes the extra AST pass.
-
-Follow-up issues: #1952 (ABI-split aggregates).
+Follow-up issues: #1952

@@ -1751,36 +1751,18 @@ static bool guardsMemoryOperation(const CallInst &handler) {
   return found;
 }
 
-// Direct calls retain Clang's handler. For indirect calls, mark source
-// contracts on both definitions and declarations. Skip indices when ABI
-// lowering changed the parameter count.
+// Snapshot front-end contracts before any loader transformation can infer
+// nonnull. Definitions retain Clang's source attributes, including C static
+// array parameters; declaration-only library contracts are handled below.
 static void sourceNonnull(Module &m, bool enabled) {
-  auto *md = m.getNamedMetadata("vereda.nonnull");
-  if (!md)
+  if (!enabled)
     return;
-  if (enabled)
-    for (MDNode *record : md->operands()) {
-      if (record->getNumOperands() < 3)
-        continue;
-      auto *target = dyn_cast_or_null<ValueAsMetadata>(record->getOperand(0));
-      auto *f = target ? dyn_cast<Function>(target->getValue()) : nullptr;
-      auto *count = mdconst::dyn_extract_or_null<ConstantInt>(record->getOperand(1));
-      if (!f || !count || f->isIntrinsic() || lengthCheckedMemory(*f, f->arg_size()))
-        continue;
-      SmallVector<Argument *> params;
-      for (Argument &arg : f->args())
-        if (!arg.hasStructRetAttr())
-          params.push_back(&arg);
-      if (count->getValue() != params.size())
-        continue;
-      for (unsigned i = 2; i < record->getNumOperands(); ++i)
-        if (auto *index = mdconst::dyn_extract_or_null<ConstantInt>(record->getOperand(i)))
-          for (auto [n, arg] : enumerate(params))
-            if (arg->getType()->isPointerTy() && !arg->hasByValAttr() &&
-                (index->isZero() || index->getValue() == n + 1))
-              arg->addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
-    }
-  md->eraseFromParent();
+  for (Function &f : m)
+    if (!f.isDeclaration() && !f.isIntrinsic())
+      for (Argument &arg : f.args())
+        if (arg.getType()->isPointerTy() && arg.hasNonNullAttr() &&
+            !arg.hasByValAttr() && !arg.hasStructRetAttr())
+          arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
 }
 
 // The stream argument of the C library calls that dereference it, as glibc's
@@ -1867,7 +1849,7 @@ static void checkNonnull(IRBuilder<> &b, Value *arg) {
 // The stream and format of a stdio call (contracted) are checked whatever
 // the declaration says. An indirect call's target is known only after mem2reg,
 // which may make the call direct, or once lowerCalls has. Until then the
-// call is marked vereda.indirect and the declaration's contract stays a
+// call is marked vereda.indirect and the target's contract stays a
 // vereda.nonnull mark on its parameter, which lowerCalls checks for each of
 // the call's targets (#1536) unless the call's own nonnull was checked here.
 static void checkNonnullArguments(Module &m, bool enabled) {
@@ -6139,6 +6121,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!parsed)
     return parsed.takeError();
   auto module = std::move(*parsed);
+  sourceNonnull(*module, derefCheck);
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
   // and writes using single-thread C assumptions. Locals still use mem2reg.
@@ -6287,7 +6270,6 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       }
     }
   pruneUnreachable(*module, entry);
-  sourceNonnull(*module, derefCheck);
   checkNonnullArguments(*module, derefCheck);
   if (derefCheck && compiledByClang(*module))
     checkIndexWraps(*module);
