@@ -7,6 +7,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -241,7 +242,14 @@ struct Hull {
     for (auto &p : l.getHeader()->phis())
       if (!selection || selection->contains(&p))
         todo.push_back(&p);
-    SmallVector<const Function *> callees;
+    SmallSetVector<const Function *, 4> callees;
+    auto follow = [&](const CallBase &call) {
+      if (auto *f = straightLine(call)) {
+        callees.insert(f);
+        for (auto &arg : call.args())
+          todo.push_back(arg);
+      }
+    };
     if (!descriptors.empty()) {
       for (auto *load : descriptors)
         cells.try_emplace(address(load->getPointerOperand(), dl), ~0u);
@@ -251,11 +259,7 @@ struct Hull {
               cells.contains(address(store->getPointerOperand(), dl)))
             todo.push_back(store->getValueOperand());
           if (auto *call = dyn_cast<CallBase>(&i))
-            if (auto *f = straightLine(*call)) {
-              callees.push_back(f);
-              for (auto &arg : call->args())
-                todo.push_back(arg);
-            }
+            follow(*call);
         }
     }
     while (!todo.empty()) {
@@ -269,6 +273,8 @@ struct Hull {
       if (auto *p = dyn_cast<PHINode>(i)) {
         for (const Value *incoming : p->incoming_values())
           todo.push_back(incoming);
+      } else if (auto *call = dyn_cast<CallBase>(i)) {
+        follow(*call);
       } else if (auto *s = dyn_cast<SelectInst>(i)) {
         todo.push_back(s->getTrueValue());
         todo.push_back(s->getFalseValue());
@@ -471,21 +477,29 @@ struct Hull {
   }
 
   void transfer(Space &state, const Instruction &i, const CallBase *site = nullptr) const {
-    if (!cells.empty() && writesMemory(i)) {
-      auto *call = dyn_cast<CallBase>(&i);
-      auto *f = call && !site ? straightLine(*call) : nullptr;
-      if (f) {
+    auto it = index.find(&i);
+    bool writes = !cells.empty() && writesMemory(i);
+    // Evaluate a straight-line call once for both its memory effects and
+    // its result. Copy the return before another call reuses its temporaries.
+    if (auto *call = dyn_cast<CallBase>(&i); call && !site && (writes || it != index.end())) {
+      if (auto *f = straightLine(*call)) {
         for (auto &arg : f->args())
-          if (auto it = index.find(&arg); it != index.end()) {
+          if (auto formal = index.find(&arg); formal != index.end()) {
             auto *actual = ir::calledArgument(*call, arg);
-            assign(state, {{it->second, actual ? expression(actual) : std::nullopt}});
+            assign(state, {{formal->second, actual ? expression(actual) : std::nullopt}});
           }
         for (auto &inst : f->front())
           transfer(state, inst, call);
-      } else
-        write(state, i, site);
+        if (it != index.end()) {
+          auto *value = cast<ReturnInst>(f->front().getTerminator())->getReturnValue();
+          bool matches = value && value->getType() == i.getType();
+          assign(state, {{it->second, matches ? expression(value) : std::nullopt}});
+        }
+        return;
+      }
     }
-    auto it = index.find(&i);
+    if (writes)
+      write(state, i, site);
     if (it == index.end())
       return;
     unsigned j = it->second;
@@ -607,7 +621,7 @@ struct Hull {
       matrix.push_back(std::move(projected));
     }
     std::vector<Candidate> out;
-    for (const Row &e : kernel(std::move(matrix), externalEnd + 1)) {
+    for (const Row &e : kernel(matrix, externalEnd + 1)) {
       Candidate c{header, {}, {}};
       bool hasState = false;
       for (unsigned j = 0; j < externalEnd; ++j) {
