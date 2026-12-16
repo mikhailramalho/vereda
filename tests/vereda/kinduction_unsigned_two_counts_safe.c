@@ -1,5 +1,5 @@
 // RUN: --k-induction --max-k-step 16
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Two unsigned counters, one stepping by at most the other's step; needs s <= t.
 #include <assert.h>

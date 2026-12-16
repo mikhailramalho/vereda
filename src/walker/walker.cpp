@@ -344,6 +344,7 @@ struct VarArgs {
 
 // What enter() restores when a callee returns, including recursive bindings.
 struct CallState {
+  Term *cacheSlot = nullptr;
   CallBase *call = nullptr;
   memory::State mem;
   encode::Encoder::Facts facts;
@@ -483,7 +484,8 @@ public:
             global && global->isThreadLocal())
           throw Unsupported("thread-local storage in threaded program");
     if (auto *a = dyn_cast<AllocaInst>(&i);
-        a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !mutexType(a->getAllocatedType()))))
+        a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !syncStorageType(a->getAllocatedType()) &&
+          !namedSyncType(a->getAllocatedType(), "timespec"))))
       throw Unsupported("non-scalar local allocation in threaded program");
     if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
       Term allowed = threadResultAllowed(i, enc.value(cast->getPointerOperand()));
@@ -546,9 +548,20 @@ public:
     return true;
   }
 
-  static bool mutexType(Type *ty) {
+  static bool mutexType(Type *ty) { return namedSyncType(ty, "pthread_mutex_t"); }
+
+  static bool syncStorageType(Type *ty) {
     auto *type = dyn_cast<StructType>(ty);
-    return type && type->hasName() && type->getName().ends_with("pthread_mutex_t");
+    return type && type->hasName() &&
+        (type->getName().ends_with("pthread_mutex_t") ||
+         type->getName().ends_with("pthread_cond_t") ||
+         type->getName().ends_with("pthread_barrier_t") ||
+         type->getName().ends_with("sem_t"));
+  }
+
+  static bool namedSyncType(Type *ty, StringRef suffix) {
+    auto *type = dyn_cast<StructType>(ty);
+    return type && type->hasName() && type->getName().ends_with(suffix);
   }
 
   bool threadProves(Term guard, Term condition) {
@@ -725,6 +738,201 @@ public:
     return t.land(guard, valid);
   }
 
+  // Opaque POSIX objects use the same SC state namespace as mutexes.
+  // Invalid uses are admission obligations, never assumptions of validity.
+  Term otherSyncCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy() ||
+        !c.getType()->isIntegerTy(32))
+      throw Unsupported("invalid synchronization signature");
+    if (name == "__vereda_sync_cond_timeout") {
+      Term p = enc.value(c.getArgOperand(0));
+      Type *storage = nullptr;
+      bool readable = privateAddress(p);
+      for (const GlobalVariable &g : c.getModule()->globals())
+        if (mem.globalIfAny(&g) == p && g.isConstant()) {
+          storage = g.getValueType(); readable = true;
+        }
+      if (!storage)
+        for (const Function &f : *c.getModule())
+          for (const Instruction &i : instructions(f))
+            if (auto *a = dyn_cast<AllocaInst>(&i); a && enc.bound(a) == p)
+              storage = a->getAllocatedType();
+      auto *type = dyn_cast_or_null<StructType>(storage);
+      if (!readable || !type || !namedSyncType(type, "timespec") ||
+          type->getNumElements() != 2 || !type->getElementType(1)->isIntegerTy() ||
+          !threadProves(guard, mem.readable(st, p, mem.layout().getTypeAllocSize(type).getFixedValue())))
+        throw Unsupported("condition deadline needs live private or immutable timespec storage");
+      uint64_t offset = mem.layout().getStructLayout(type)->getElementOffset(1);
+      Term ns = mem.load(st, mem.advance(p, t.bv(offset, mem.pointerBits())), type->getElementType(1));
+      if (!threadProves(guard, t.ult(ns, t.bv(1000000000, ns.width()))))
+        throw Unsupported("condition deadline needs valid nanoseconds");
+      enc.bind(&c, t.bv(0, 32));
+      return guard;
+    }
+    bool sem = name.starts_with("sem_");
+    bool cond = name.contains("cond");
+    bool once = name.contains("once");
+    bool barrier = name.contains("barrier");
+    bool init = name.ends_with("_init");
+    bool resume = name == "__vereda_sync_barrier_resume";
+    bool condStart = name == "__vereda_sync_cond_check";
+    bool condResume = name == "__vereda_sync_cond_resume";
+    if (!sem && !cond && !once && !barrier)
+      throw Unsupported("unsupported synchronization operation");
+    if (!is_contained<StringRef>({"sem_init", "sem_wait", "sem_trywait", "sem_post",
+        "pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast",
+        "__vereda_sync_cond_check", "__vereda_sync_cond_resume", "__vereda_sync_once_enter", "__vereda_sync_once_done",
+        "__vereda_sync_barrier_init", "__vereda_sync_barrier_arrive",
+        "__vereda_sync_barrier_resume"}, name))
+      throw Unsupported("unsupported synchronization operation " + name.str());
+    unsigned args = init ? (cond ? 2 : 3) : (resume || condStart || condResume) ? 2 : 1;
+    if (c.arg_size() != args ||
+        (condStart && !c.getArgOperand(1)->getType()->isPointerTy()) ||
+        (init && !sem && !threadProves(guard, mem.equal(enc.value(c.getArgOperand(1)), mem.null()))) ||
+        (init && sem && !threadProves(guard, t.eq(enc.value(c.getArgOperand(1)), t.bv(0, 32)))))
+      throw Unsupported("synchronization attributes or signature");
+    Term p = enc.value(c.getArgOperand(0));
+    const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
+    if (!object || !offset || !offset->isZero())
+      throw Unsupported("synchronization needs resolved whole-object storage");
+    const GlobalVariable *global = nullptr;
+    for (const GlobalVariable &g : c.getModule()->globals())
+      if (mem.globalIfAny(&g) == p) global = &g;
+    const AllocaInst *local = nullptr;
+    if (!global)
+      for (const Function &f : *c.getModule())
+        for (const Instruction &i : instructions(f))
+          if (auto *a = dyn_cast<AllocaInst>(&i); a && enc.bound(a) == p) local = a;
+    auto found = llvm::find_if(syncObjects, [&](const auto &o) { return o.object == mem.object(p); });
+    StringRef family = sem ? "sem_t" : cond ? "pthread_cond_t" : once ? "once" : "pthread_barrier_t";
+    if (found == syncObjects.end()) {
+      Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
+      if (!type || (once ? !type->isIntegerTy(32) : !namedSyncType(type, family)) ||
+          (global && (!global->hasInitializer() || !global->getInitializer()->isNullValue() ||
+                      global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized())) ||
+          (!global && (!privateAddress(p) || (!init && !once))))
+        throw Unsupported("synchronization storage outside initialized scalar domain");
+      uint64_t bytes = mem.layout().getTypeAllocSize(type).getFixedValue();
+      if (!threadProves(guard, mem.readable(st, p, bytes)))
+        throw Unsupported("synchronization storage is not live");
+      if (once && local && !threadProves(guard, t.eq(mem.load(st, p, type), t.bv(0, 32))))
+        throw Unsupported("once control needs PTHREAD_ONCE_INIT");
+      for (const auto &event : events.events)
+        if (event.object == p)
+          throw Unsupported("raw synchronization storage access before first operation");
+      Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
+      syncObjects.push_back({mem.object(p), identity, family.str(), 0, bytes});
+      found = std::prev(syncObjects.end());
+    }
+    if (found->family != family)
+      throw Unsupported("overlapping synchronization object types");
+    Term identity = found->identity;
+    if (!threadProves(guard, mem.readable(st, p, found->bytes)))
+      throw Unsupported("synchronization storage is no longer live");
+    if (condResume) {
+      const APInt *ticket = t.constant(enc.value(c.getArgOperand(1)));
+      if (!ticket || ticket->getLimitedValue() >= condWaits.size())
+        throw Unsupported("invalid condition wait occurrence");
+      auto &wait = condWaits[ticket->getLimitedValue()];
+      if (wait.identity != identity || wait.thread != trace.thread)
+        throw Unsupported("invalid condition wait completion");
+      wait.end = trace.clock; wait.completed = guard;
+      enc.bind(&c, t.bv(0, 32));
+      return guard;
+    }
+    if (barrier && init) {
+      const APInt *count = t.constant(enc.value(c.getArgOperand(2)));
+      if (!count || count->isZero() || count->getLimitedValue() > INT32_MAX)
+        throw Unsupported("barrier needs a positive concrete count");
+      if (found->count && found->count != count->getZExtValue())
+        throw Unsupported("barrier count changes");
+      found->count = count->getZExtValue();
+    }
+    if (barrier && !found->count)
+      throw Unsupported("barrier needs initialization before construction of waits");
+    if (resume) {
+      Term ticket = enc.value(c.getArgOperand(1));
+      Term complete = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_barrier_complete");
+      Term choice = enc.fresh(Type::getInt32Ty(c.getContext()), "sc_barrier_serial");
+      barrierResumes.push_back({identity, ticket, t.land(guard, complete), trace.clock, choice, found->count});
+      threadRequire(t.land(guard, complete), t.ult(choice, t.bv(found->count, 32)));
+      Term serial = t.eq(t.urem(ticket, t.bv(found->count, 32)), choice);
+      enc.bind(&c, t.ite(serial, t.bv(uint32_t(-1), 32), t.bv(0, 32)));
+      return t.land(guard, complete);
+    }
+    size_t index = syncRead(identity, t.bv((cond || once) ? 0 : uint64_t(-1), 64), guard, trace.clock);
+    auto &e = events.events[index];
+    Term old = e.value, valid = t.boolean(true), result = t.bv(0, 32);
+    if (init) {
+      e.kind = concurrency::Event::Write;
+      e.value = sem ? t.zext(enc.value(c.getArgOperand(2)), 32) : t.bv(0, 64);
+      if (sem) valid = t.ule(e.value, t.bv(INT32_MAX, 64));
+    } else if (cond) {
+      if (condStart) {
+        // Repeated spurious returns have no finite unwinding certificate.
+        // Record enclosing loops through helpers as well as direct calls.
+        // A known finite maximum still uses ordinary bound growth.
+        auto recordLoops = [&](const Instruction *site) {
+          auto &fi = info(*const_cast<Function *>(site->getFunction()));
+          for (Loop *l = fi.li.getLoopFor(site->getParent()); l; l = l->getParentLoop())
+            if (!isa<SCEVConstant>(loopsFor(fi, *l->getHeader()->getParent())
+                                      .scev().getConstantMaxBackedgeTakenCount(l)))
+              conditionWaitLoops.insert(l);
+        };
+        recordLoops(&c);
+        for (const Caller &caller : callStack)
+          recordLoops(caller.state.call);
+        Term mutex = enc.value(c.getArgOperand(1));
+        result = t.bv(condWaits.size(), 32);
+        condWaits.push_back({identity, mutex, guard, trace.clock, {}, t.boolean(false), trace.thread});
+      }
+      // Signal/broadcast and a spurious wakeup have the same finite-prefix
+      // reachability effects. Waiting still releases and reacquires the mutex.
+    } else if (once) {
+      e.kind = concurrency::Event::RMW;
+      e.readValue = old;
+      if (name.ends_with("_enter")) {
+        valid = t.lnot(t.eq(old, t.bv(1, 64)));
+        e.guard = t.land(guard, valid);
+        e.value = t.ite(t.eq(old, t.bv(0, 64)), t.bv(1, 64), old);
+        result = t.ite(t.eq(old, t.bv(0, 64)), t.bv(1, 32), t.bv(0, 32));
+      } else {
+        e.value = t.bv(2, 64);
+      }
+    } else {
+      valid = t.lnot(t.eq(old, t.bv(uint64_t(-1), 64)));
+      synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
+      e.kind = concurrency::Event::RMW;
+      e.readValue = old;
+      if (barrier) {
+        synchronizationInvalid.push_back(t.land(guard, t.ule(t.bv(UINT32_MAX, 64), old)));
+        e.value = t.add(old, t.bv(1, 64));
+        result = t.extract(old, 31, 0);
+        barrierArrivals.push_back(index);
+      } else if (name == "sem_post") {
+        synchronizationInvalid.push_back(t.land(guard, t.eq(old, t.bv(INT32_MAX, 64))));
+        e.value = t.add(old, t.bv(1, 64));
+      } else {
+        Term available = t.ult(t.bv(0, 64), old);
+        e.value = t.ite(available, t.sub(old, t.bv(1, 64)), old);
+        if (name == "sem_wait") {
+          valid = t.land(valid, available);
+          // Observe even a blocked attempt for initialization admission.
+          // Only the successful decrement is an indivisible transition.
+          auto completing = e;
+          completing.guard = t.land(guard, valid);
+          e.kind = concurrency::Event::Read;
+          e.value = old;
+          events.events.push_back(completing);
+        } else result = t.ite(available, t.bv(0, 32), t.bv(uint32_t(-1), 32));
+      }
+    }
+    if (init) synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
+    syncUses.push_back({index, init});
+    enc.bind(&c, result);
+    return t.land(guard, valid);
+  }
+
   // Fixed private aggregates remain private; only resolved scalar cells may
   // communicate. No aggregate access or symbolic shared index is admitted.
   static bool threadLocalType(Type *ty) {
@@ -788,8 +996,16 @@ public:
 
   bool mutexStorage(Value *pointer, Term p) {
     Value *base = getUnderlyingObject(pointer);
-    if (auto *g = dyn_cast<GlobalVariable>(base); g && mutexType(g->getValueType())) return true;
-    if (auto *a = dyn_cast<AllocaInst>(base); a && mutexType(a->getAllocatedType())) return true;
+    if (auto *g = dyn_cast<GlobalVariable>(base); g && syncStorageType(g->getValueType())) return true;
+    if (auto *a = dyn_cast<AllocaInst>(base); a && syncStorageType(a->getAllocatedType())) return true;
+    if (any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); })) return true;
+    if (auto *g = dyn_cast<GlobalVariable>(base))
+      for (const Function &fn : *g->getParent())
+        for (const Instruction &i : instructions(fn))
+          if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size())
+            if (auto *target = ir::calledFunction(*call); target &&
+                (target->getName() == "pthread_once" || target->getName().starts_with("sem_")) &&
+                getUnderlyingObject(call->getArgOperand(0)) == base) return true;
     return any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); });
   }
 
@@ -886,6 +1102,11 @@ public:
   }
 
   Term threadCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (name == "pthread_exit")
+      for (const Caller &caller : callStack)
+        if (const Function *f = ir::calledFunction(*caller.state.call);
+            f && f->getName() == "pthread_once")
+          throw Unsupported("pthread_exit from a once initializer requires control reset");
     if (is_contained<StringRef>({"pthread_mutex_init", "pthread_mutex_lock",
                                  "pthread_mutex_unlock", "pthread_mutex_trylock"}, name))
       return mutexCall(c, name, guard, st);
@@ -1158,7 +1379,46 @@ public:
       }
     if (events.events.size() >= UINT32_MAX)
       throw Unsupported("atomic occurrence token capacity");
+    for (const auto &a : condWaits)
+      for (const auto &b : condWaits) {
+        if (&a == &b || a.identity != b.identity || mem.equal(a.mutex, b.mutex) == t.boolean(true)) continue;
+        Term aBeforeEndB = b.end ? t.lor(t.lnot(b.completed), t.ult(a.start, b.end)) : t.boolean(true);
+        Term bBeforeEndA = a.end ? t.lor(t.lnot(a.completed), t.ult(b.start, a.end)) : t.boolean(true);
+        synchronizationInvalid.push_back(t.land(a.guard, t.land(b.guard,
+            t.land(t.lnot(mem.equal(a.mutex, b.mutex)), t.land(aBeforeEndB, bBeforeEndA)))));
+      }
+    for (const auto &resume : barrierResumes) {
+      Term complete = t.boolean(false);
+      for (size_t index : barrierArrivals) {
+        const auto &arrival = events.events[index];
+        if (arrival.object != resume.identity) continue;
+        Term last = t.eq(t.urem(t.extract(arrival.readValue, 31, 0), t.bv(resume.count, 32)),
+                         t.bv(resume.count - 1, 32));
+        Term group = t.eq(t.udiv(resume.ticket, t.bv(resume.count, 32)),
+                         t.udiv(t.extract(arrival.readValue, 31, 0), t.bv(resume.count, 32)));
+        complete = t.lor(complete, t.land(arrival.guard,
+            t.land(last, t.land(group, t.ult(arrival.clock, resume.clock)))));
+      }
+      threadRequire(resume.guard, complete);
+      for (const auto &other : barrierResumes)
+        if (other.identity == resume.identity) {
+          Term same = t.eq(t.udiv(resume.ticket, t.bv(resume.count, 32)),
+                           t.udiv(other.ticket, t.bv(resume.count, 32)));
+          threadRequire(t.land(resume.guard, t.land(other.guard, same)),
+                        t.eq(resume.choice, other.choice));
+        }
+    }
     concurrency::sequentiallyConsistent(t, events);
+    for (auto [index, init] : syncUses) {
+      if (!init) continue;
+      const auto &e = events.events[index];
+      for (auto [other, unused] : syncUses) {
+        const auto &before = events.events[other];
+        if (other != index && before.object == e.object)
+          synchronizationInvalid.push_back(t.land(e.guard, t.land(before.guard,
+                                                    t.ult(before.clock, e.clock))));
+      }
+    }
     for (auto [index, init] : mutexUses) {
       if (!init) continue;
       const auto &e = events.events[index];
@@ -1201,7 +1461,9 @@ public:
   bool resumable() const { return stopped.has_value(); }
 
   // Walk the loop headed by header as Transitions into out (walker.h).
-  void iterate(const BasicBlock &header, std::vector<Transition> &out) {
+  void iterate(const BasicBlock &header, std::vector<Transition> &out, ArrayRef<Function *> pure) {
+    for (Function *f : pure)
+      callResults.try_emplace(f);
     iterated = &header;
     transitions = &out;
   }
@@ -3275,6 +3537,11 @@ private:
     for (const auto &[v, coefficient] : c.terms) {
       if (coefficient.getBitWidth() != w)
         return false;
+      if (auto *cell = c.cell(v)) {
+        if (!fits(cell->getType()))
+          return false;
+        continue;
+      }
       if (auto *g = dyn_cast<GlobalVariable>(v)) {
         if (!fits(g->getValueType()))
           return false;
@@ -3324,6 +3591,9 @@ private:
           ++p;
         }
         x = a.phiValues[p];
+      } else if (auto *cell = c.cell(v)) {
+        memory::State st = a.mem;
+        x = mem.load(st, enc.value(cell->getPointerOperand()), cell->getType());
       } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
         memory::State st = a.mem;
         x = mem.load(st, mem.global(g), g->getValueType());
@@ -3539,6 +3809,9 @@ private:
                 ++p;
               }
               x = a.phiValues[p];
+            } else if (auto *cell = c.cell(value)) {
+              memory::State st = a.mem;
+              x = mem.load(st, enc.value(cell->getPointerOperand()), cell->getType());
             } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
               memory::State st = a.mem;
               x = mem.load(st, mem.global(g), g->getValueType());
@@ -4300,7 +4573,8 @@ private:
                        finiteBackedges->getAPInt().ult(finiteWindow);
         if (unwind && i >= unwind && folded && !guarded)
           --foldBudget;
-        if (unwind && i >= unwind && !folded && !guarded) {
+        if ((unwind && i >= unwind && !folded && !guarded) ||
+            (!unwind && conditionWaitLoops.contains(l))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
             return;
@@ -4522,7 +4796,7 @@ private:
   // value the summary needs has no term here: l is then unrolled.
   // Iterations up to which a loop with no store is unrolled when its count
   // is a constant.
-  static constexpr uint64_t UnrolledChecks = 256;
+  static constexpr uint64_t UnrolledChecks = analysis::Summary::UnrolledChecks;
 
   // A symbolic finite modular fold of a deterministic sequence. Equal
   // DAGs at the same arbitrary index describe equal sequences. The fresh
@@ -4645,7 +4919,9 @@ private:
       unsigned limit = pragma                         ? *pragma
                        : set != opts.loopBounds.end() ? set->second
                                                       : opts.unwind;
-      if (limit && be >= limit)
+      // Exact composition consumes the entire nested transition. There
+      // is no representative iteration to cut at the unwind limit.
+      if (limit && be >= limit && sum.finalValues.empty())
         return false;
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
     }
@@ -4704,6 +4980,8 @@ private:
       folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
     }
     auto at = [&](Value *v, const Term &n) {
+      if (const SCEV *final = sum.finalValues.lookup(v))
+        return evaluate(frame, fi, final, l, {});
       if (v == sum.fold)
         return n == trips ? folded : t.bv(0, folded.width());
       return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n)
@@ -5050,13 +5328,60 @@ private:
     return mem.ptr(mem.object(fixed), off);
   }
 
-  // Shared by the safety step, ranking and candidate transitions.
+  struct Prefix {
+    Term pointer, length, fits;
+  };
+  struct HeaderRefinements {
+    DenseMap<const Value *, SmallVector<Prefix, 2>> prefixes;
+    DenseMap<const PHINode *, Term> phis;
+  };
+
+  // A complete affine certificate replaces whole-object havoc only on
+  // paths where every earlier store fits without wrapping.
+  void havocPrefixes(memory::State &st, Term root, ArrayRef<Prefix> prefixes, Type *flag) {
+    auto partial = st;
+    std::vector<Term> init;
+    if (opts.uninitCheck) {
+      const APInt *size = t.constant(mem.size(mem.object(root)));
+      if (!size || size->ugt(memory::Memory::MaxBytes))
+        throw Unsupported("a loop transition over a large object under --ub-uninit-check");
+      init = mem.initBytes(partial, root, size->getZExtValue());
+    }
+    mem.havocHeader(st, {root}, false, 0, false);
+    Term fits = t.boolean(true);
+    try {
+      for (const Prefix &prefix : prefixes) {
+        fits = t.land(fits, prefix.fits);
+        const APInt *size = t.constant(mem.size(mem.object(prefix.pointer)));
+        std::optional<uint64_t> bound;
+        if (size && size->getActiveBits() <= 64) {
+          bound = size->getZExtValue();
+          fits = t.land(fits, t.ule(prefix.length, t.bv(*bound, mem.pointerBits())));
+        }
+        mem.havoc(partial, prefix.pointer, prefix.length, bound, false);
+      }
+      if (!init.empty()) {
+        for (Term &b : init)
+          b = t.lor(b, enc.fresh(flag, "pre.init"));
+        mem.setInitBytes(partial, root, init);
+      }
+      st = mem.ite(fits, partial, st);
+    } catch (const Unsupported &) {
+      // Keep the whole-object state.
+    }
+  }
+
   // Preserve the prefix's SSA bindings and memory outside the complete
   // may-write set. Speculate on fixed slots only if the memory stage
   // validates disjointness from the complete union before any havoc.
-  SmallVector<Term, 2> headerState(FunctionInfo &fi, Loop *l, memory::State &st) {
+  SmallVector<Term, 2> headerState(FunctionInfo &fi, Loop *l, memory::State &st,
+                                   const HeaderRefinements *facts = nullptr) {
+    // Self-copies preserve memory only when no other thread can intervene.
+    if (threads)
+      throw Unsupported("an arbitrary loop header with threads");
     auto writes = analysis::headerWrites(*l);
     SmallVector<Term, 8> roots;
+    SmallVector<std::pair<Term, ArrayRef<Prefix>>, 2> narrowed;
     for (const Value *root : writes.roots) {
       if (auto *i = dyn_cast<Instruction>(root);
           i && (!current(fi.li, i, l) || !fi.dt.dominates(i, l->getHeader()))) {
@@ -5068,6 +5393,11 @@ private:
         writes.unknown = true;
         break;
       }
+      if (facts && writes.slots.empty())
+        if (auto it = facts->prefixes.find(root); it != facts->prefixes.end()) {
+          narrowed.emplace_back(p, it->second);
+          continue;
+        }
       roots.push_back(p);
     }
     auto binding = [&](const Value *base) -> Term {
@@ -5168,9 +5498,17 @@ private:
                     writes.sites.size(), writes.releases, slots, ranges, stores);
     if (!closure.empty() && !opts.uninitCheck)
       mem.havocLoopCall(st, closure);
+    if (!writes.unknown && !opaque)
+      for (auto [root, prefixes] : narrowed)
+        havocPrefixes(st, root, prefixes, Type::getInt1Ty(l->getHeader()->getContext()));
     localeUnknown |= writes.changesLocale;
     SmallVector<Term, 2> pre;
     for (PHINode &phi : l->getHeader()->phis()) {
+      if (facts)
+        if (auto it = facts->phis.find(&phi); it != facts->phis.end()) {
+          pre.push_back(it->second);
+          continue;
+        }
       Type *ty = phi.getType();
       if (!containsPointer(ty))
         pre.push_back(enc.fresh(ty, "pre." + phi.getName().str()));
@@ -5182,22 +5520,16 @@ private:
     return pre;
   }
 
-  // A bounded termination tail can additionally use SCEV prefixes or an
-  // acyclic link rank. This is separate from the arbitrary transition used
-  // by ranking and candidate screening, which uses headerState.
-  // Cover every header state from iteration first onward. Written objects
-  // and phis are fresh unless an affine recurrence proves a prefix containing
-  // every earlier write. Bytes outside those prefixes keep their entry values.
-  // Throws Unsupported when the existing whole-object policy cannot apply.
-  SmallVector<Term, 2> boundedRemainder(Frame &frame, FunctionInfo &fi, Loop *l, memory::State &st,
-                                     Term &guard, const encode::Encoder::Facts &facts,
-                                     unsigned first, bool requireLinkRank) {
+  // Certify complete pointer choices from the cut before header havoc.
+  // A link rank also requires every back edge to advance toward null.
+  SmallVector<Term, 2> boundedRemainder(Frame &frame, FunctionInfo &fi, Loop *l,
+                                       memory::State &st, Term &guard, unsigned first,
+                                       bool requireLinkRank) {
     BasicBlock *header = l->getHeader();
-    if (opts.induction)
+    if (opts.induction && !requireLinkRank)
       return headerState(fi, l, st);
-    DenseMap<const PHINode *, SmallVector<Term, 4>> pointerObjects;
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
-    DenseSet<const void *> pointerReadObjects;
+    bool pointerPhi = false;
     struct LoadedSlot {
       Term pointer, value;
       Type *type;
@@ -5374,7 +5706,6 @@ private:
                 (start + APInt(bits + 1, bits / 8)).ugt(size->zextOrTrunc(bits + 1)))
               throw Unsupported("a loop pointer recurrence reading outside a known object");
             Term slot = mem.ptr(mem.object(p), t.bv(start.trunc(bits)));
-            pointerReadObjects.insert(mem.object(p).id());
             memory::State copy = st;
             Term value = mem.load(copy, slot, phi.getType());
             linkSlots.push_back({slot, value, phi.getType()});
@@ -5388,12 +5719,11 @@ private:
         symbolicPointerObject = true;
         symbolicRootsAreArguments = false;
       }
-      auto &pointers = pointerObjects[&phi];
+      pointerPhi = true;
       for (const Value *o : objects) {
         Term p = isa<Instruction, Argument>(o) ? enc.bound(o) : enc.value(o);
         if (!p)
           throw Unsupported("a loop transition with an unbound pointer phi object");
-        pointers.push_back(mem.object(p));
         SmallVector<const Value *, 4> underlying;
         getUnderlyingObjects(o, underlying, nullptr, 0);
         symbolicPointerObject |= underlying.empty();
@@ -5410,7 +5740,7 @@ private:
     }
     if (requireLinkRank && !ranked)
       throw Unsupported("no acyclic link rank");
-    if (!pointerObjects.empty()) {
+    if (pointerPhi) {
       // Keep each root object alive throughout the loop. Refuse lifetime
       // changes, including those hidden in direct callees.
       SmallVector<const BasicBlock *, 16> blocks(l->block_begin(), l->block_end());
@@ -5453,203 +5783,19 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
-    // Integer havoc cannot reproduce a pointer copied through integer storage
-    // or an untouched byte with garbage provenance. For memory properties
-    // validate even direct destinations with the scalar-object audit below.
-    bool memoryStep = opts.induction && (opts.property == Property::ValidMemSafety ||
-                                         opts.property == Property::ValidMemCleanup ||
-                                         opts.property == Property::ValidFree ||
-                                         opts.memoryLeakCheck);
-    if (memoryStep && writes.mayStoreProvenance)
-      throw Unsupported("a memory induction step storing possible pointer provenance");
-    if (writes.externalEffects && writes.mayStoreProvenance)
-      throw Unsupported("a loop transition storing possible pointer provenance with an external call");
-    // The known-object havoc retains initialised-byte flags. Do not admit
-    // a new pointer-phi transition that may reset them by copying bytes.
-    if (!pointerObjects.empty() && opts.uninitCheck && writes.mayCopyInitialisation)
-      throw Unsupported("a loop transition with a pointer phi copying uninitialised bytes");
-    // Opaque havoc initializes bytes. A conditional call or asm may leave
-    // them uninitialized, so it cannot supply the pre-state's init flags.
-    if ((writes.asmEffects || writes.externalEffects) && opts.uninitCheck) {
-      StringRef effect = writes.asmEffects ? "inline asm" : "an external call";
-      throw Unsupported("a loop transition with " + effect.str() + " under --ub-uninit-check");
-    }
-    bool extended = memoryStep || writes.asmEffects || writes.externalEffects ||
-                    writes.usesMappedRoots || !writes.pointerRoots.empty() ||
-                    !writes.pointerSlots.empty();
-    if (extended && !writes.scalarOnly)
-      throw Unsupported("a loop transition copying or storing pointers through an unplaced root");
-    if (extended && opts.uninitCheck && writes.mayCopyInitialisation)
-      throw Unsupported("a loop transition that may copy uninitialised bytes");
-
-    struct Plan {
-      Term pointer;
-      std::vector<Term> init;
-    };
-    SmallVector<Plan, 8> plans;
-    DenseSet<const void *> planned;
-    auto add = [&](Term p, std::vector<Term> init) {
-      if (planned.insert(mem.object(p).id()).second)
-        plans.push_back({p, std::move(init)});
-    };
-    SmallVector<Term, 8> roots;
-    // The arrivals' common facts settle allocation choices, including those
-    // nested in an invariant pointer slot's value. These facts concern terms
-    // fixed before the loop, not its fresh phis or havocked bytes. A null
-    // write is not checked under no-overflow, so only a proved condition may
-    // exclude the null arm; the base case cannot justify discarding it.
-    auto invariantCondition = [&](const Term &c) {
-      auto saved = std::exchange(enc.facts, facts);
-      Term v = enc.assuming(c);
-      enc.facts = std::move(saved);
-      return t.isTrue(v) ? 1 : t.isFalse(v) ? 0 : -1;
-    };
-    SmallVector<LoadedSlot, 4> loadedSlots;
-    // Validate every known object and snapshot init on a copy. An error in
-    // a later root must not leave the earlier objects partially havocked.
-    for (const Value *o : writes.objects) {
-      auto *a = dyn_cast<AllocaInst>(o);
-      if (a && !current(fi.li, a, l))
+    // Escaping storage still needs the concrete unwinding check. A fixed
+    // pointer assignment to an unexposed slot can use shared header havoc.
+    for (const Value *object : writes.objects) {
+      if (auto *a = dyn_cast<AllocaInst>(object); a && !current(fi.li, a, l))
         throw Unsupported("a loop transition writing an alloca made in another loop");
-      if (!extended && !holdsNoPointers(o))
-        throw Unsupported("a loop transition writing an object that may hold pointers");
-      Term p = a ? enc.bound(a) : enc.value(o);
-      if (!p)
-        throw Unsupported("a loop transition writing an unbound object");
-      if (extended) {
-        roots.push_back(p);
-        continue;
-      }
-      std::vector<Term> init;
-      if (opts.uninitCheck) {
-        const APInt *size = t.constant(mem.size(mem.object(p)));
-        if (!size || size->ugt(memory::Memory::MaxBytes))
-          throw Unsupported("a loop transition over a large object under --ub-uninit-check");
-        memory::State copy = st;
-        init = mem.initBytes(copy, p, size->getZExtValue());
-      }
-      add(p, std::move(init));
+      if (exposed(object))
+        throw Unsupported("a loop transition writing an exposed object");
     }
-    for (const auto &slot : writes.pointerSlots) {
-      if (slot.load->getFunction() == header->getParent() && !l->contains(slot.load))
-        throw Unsupported("a loop transition reloading a pointer saved before the loop");
-      auto *a = dyn_cast<AllocaInst>(slot.object);
-      if (a && !current(fi.li, a, l))
-        throw Unsupported("a loop transition loading a slot made in another loop");
-      Term p = a ? enc.bound(a) : enc.value(slot.object);
-      if (!p)
-        throw Unsupported("a loop transition loading an unbound pointer slot");
-      p = mem.advance(p, t.bv(slot.offset, mem.pointerBits()));
-      memory::State copy = st;
-      Term value = mem.load(copy, p, slot.load->getType());
-      loadedSlots.push_back({p, value, slot.load->getType()});
-      roots.push_back(value);
-    }
-    for (const Value *v : writes.pointerRoots) {
-      bool invariant = false;
-      // A load before the loop keeps its bound SSA value, even if its slot
-      // changed between that load and the header. A load in the loop, or
-      // in a callee (from a global slot only, see
-      // analysis/writes.cpp), can still read an invariant pointer slot. Read
-      // it on a copy, then prove below that the complete havoc plan keeps
-      // its pointer value unchanged. Do not bind the speculative value in the
-      // encoder: the real iteration must still perform its load and checks.
-      if (auto *load = dyn_cast<LoadInst>(v);
-          load && (l->contains(load) || load->getFunction() != header->getParent()) &&
-          load->getType()->isPointerTy() &&
-          load->isSimple() && load->getType()->getPointerAddressSpace() == 0 &&
-          load->getPointerAddressSpace() == 0) {
-        const Value *slot = load->getPointerOperand();
-        bool available = isa<GlobalVariable>(slot);
-        if (auto *i = dyn_cast<Instruction>(slot))
-          available = i->getFunction() == header->getParent() && !l->contains(i) &&
-                      fi.dt.dominates(i, header) && current(fi.li, i, l) && enc.bound(i);
-        if (auto *a = dyn_cast<Argument>(slot))
-          available = a->getParent() == header->getParent() && enc.bound(a);
-        if (!available)
-          throw Unsupported("a loop transition loading a pointer from a varying slot");
-        Term p = enc.value(slot);
-        const APInt *id = t.constant(mem.object(p));
-        if (!id || id->isZero())
-          throw Unsupported("a loop transition loading a pointer from an unplaced slot");
-        memory::State copy = st;
-        Term value = mem.load(copy, p, load->getType());
-        loadedSlots.push_back({p, value, load->getType()});
-        roots.push_back(value);
-        continue;
-      }
-      if (auto *a = dyn_cast<Argument>(v))
-        invariant = a->getParent() == header->getParent();
-      else if (auto *i = dyn_cast<Instruction>(v))
-        invariant = isa<LoadInst, CallBase>(i) && i->getFunction() == header->getParent() &&
-                    !l->contains(i) && fi.dt.dominates(i, header) && current(fi.li, i, l);
-      if (!invariant || !enc.bound(v))
-        throw Unsupported("a loop transition with a varying or unbound pointer root");
-      roots.push_back(enc.bound(v));
-    }
-    if (writes.asmExternal || (writes.asmEffects && writes.externalEffects)) {
-      roots.push_back(mem.outside());
-      for (GlobalVariable *g : externs)
-        roots.push_back(enc.value(g));
-      if (errnoObject)
-        roots.push_back(enc.value(errnoObject));
-    }
-    // Build the complete pointer closure before changing any bytes. Scalar
-    // stores cannot add edges, and asm havoc can only redistribute IDs in
-    // this set, so the same set covers every later header state.
-    SmallVector<Term, 8> asmObjects;
-    if (writes.asmEffects)
-      asmObjects = mem.loopCallObjects(st, roots);
-    if (!roots.empty() && !writes.asmEffects) {
-      auto objects = mem.loopScalarObjects(st, roots, guard, invariantCondition);
-      for (auto &object : objects) {
-        if (object.garbage)
-          throw Unsupported("a loop transition writing an object with garbage provenance");
-        add(object.pointer, std::move(object.initialised));
-      }
-    }
-    for (const LoadedSlot &slot : loadedSlots)
-      if (planned.contains(mem.object(slot.pointer).id()))
-        throw Unsupported("a loop transition writing a loaded pointer's slot");
-    for (const void *object : pointerReadObjects)
-      if (planned.contains(object))
-        throw Unsupported("a loop pointer recurrence writing its link object");
-    SmallVector<Term, 2> pre;
-    for (PHINode &phi : header->phis()) {
-      if (auto values = pointerValues.find(&phi); values != pointerValues.end()) {
-        Term p = values->second.front();
-        for (unsigned i = 1; i < values->second.size(); ++i)
-          p = t.ite(enc.fresh(Type::getInt1Ty(header->getContext()), "pre.pointer"),
-                    values->second[i], p);
-        pre.push_back(p);
-        continue;
-      }
-      auto found = pointerObjects.find(&phi);
-      if (found == pointerObjects.end()) {
-        pre.push_back(enc.fresh(phi.getType(), "pre." + phi.getName().str()));
-        continue;
-      }
-      const auto &objects = found->second;
-      Term object = objects.front();
-      for (unsigned i = 1; i < objects.size(); ++i)
-        object = t.ite(enc.fresh(Type::getInt1Ty(header->getContext()), "pre.object"),
-                       objects[i], object);
-      // All offsets, including one-past and out-of-bounds, belong to the
-      // overapproximation. The iteration keeps its existing access-check
-      // policy; the pre-state must not prune exits that do not dereference.
-      Term offset = enc.fresh(IntegerType::get(header->getContext(), mem.pointerBits()),
-                              "pre." + phi.getName().str() + ".offset");
-      pre.push_back(mem.ptr(object, offset));
-    }
-
+    HeaderRefinements facts;
     // A finite SCEV bound supplies one common iteration number. Its affine
     // recurrences are modular; no nsw or pointer no-wrap flag is assumed.
     // Prefixes are used only when widened arithmetic proves that every earlier
     // address precedes this iteration's address without wrapping.
-    struct Prefix {
-      Term pointer, length, fits;
-    };
-    SmallVector<SmallVector<Prefix, 2>, 8> prefixes(plans.size());
     Term k, limit;
     ScalarEvolution &se = loopsFor(fi, *header->getParent()).scev();
     Function &owner = *header->getParent();
@@ -5657,7 +5803,9 @@ private:
     bool assumes = assume && llvm::any_of(assume->users(), [&](User *u) {
       return cast<Instruction>(u)->getFunction() == &owner;
     });
-    if (!extended && writes.directStoresOnly && !assumes) {
+    if (writes.directStoresOnly && !writes.stores.empty() && !assumes &&
+        !writes.usesMappedRoots && writes.pointerRoots.empty() &&
+        writes.pointerSlots.empty() && !writes.asmEffects && !writes.externalEffects) {
       // Inputs are local to this loop, including LCSSA values from earlier
       // loops. Do not reuse a previous summary's evaluation substitutions.
       inputs.clear();
@@ -5674,7 +5822,10 @@ private:
         limit = evaluate(frame, fi, max, l, {});
       if (limit) {
         k = enc.fresh(Type::getInt64Ty(header->getContext()), "pre.iteration");
-        for (unsigned p = 0; p < plans.size(); ++p) {
+        for (const Value *object : writes.objects) {
+          if (!holdsNoPointers(object))
+            continue;
+          SmallVector<Prefix, 2> ranges;
           bool complete = true;
           for (const StoreInst *store : writes.stores) {
             const Value *root = getUnderlyingObject(store->getPointerOperand());
@@ -5682,11 +5833,9 @@ private:
               complete = false;
               break;
             }
-            Term rootPointer = isa<AllocaInst>(root) ? enc.bound(root) : enc.value(root);
-            // Distinct allocations/globals, including body-local allocas,
-            // cannot alias this plan's object.
-            if (!rootPointer || mem.object(rootPointer) != mem.object(plans[p].pointer))
+            if (root != object)
               continue;
+            Term rootPointer = isa<AllocaInst>(root) ? enc.bound(root) : enc.value(root);
             auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(
                 const_cast<Value *>(store->getPointerOperand())));
             auto *step = ar && ar->isAffine()
@@ -5700,7 +5849,7 @@ private:
               break;
             }
             Term start = evaluate(frame, fi, ar->getStart(), l, {});
-            if (!start || mem.object(start) != mem.object(plans[p].pointer)) {
+            if (!start || !rootPointer || mem.object(start) != mem.object(rootPointer)) {
               complete = false;
               break;
             }
@@ -5708,98 +5857,35 @@ private:
             Term length = t.mul(t.zext(k, 64), t.bv(step->getAPInt().getZExtValue(), 128));
             Term end = t.add(enc.resize(mem.offset(start), 128, false), length);
             Term fits = t.ule(end, t.bv(APInt::getLowBitsSet(128, bits)));
-            prefixes[p].push_back({start, enc.resize(length, bits, false), fits});
+            ranges.push_back({start, enc.resize(length, bits, false), fits});
           }
-          if (!complete)
-            prefixes[p].clear();
+          if (complete && !ranges.empty())
+            facts.prefixes.try_emplace(object, std::move(ranges));
         }
       }
     }
-    bool narrowed = llvm::any_of(prefixes, [](const auto &p) { return !p.empty(); });
-    if (narrowed) {
+    for (PHINode &phi : header->phis()) {
+      if (auto it = pointerValues.find(&phi); it != pointerValues.end()) {
+        Term p = it->second.front();
+        for (Term value : ArrayRef<Term>(it->second).drop_front())
+          p = t.ite(enc.fresh(Type::getInt1Ty(header->getContext()), "pre.pointer"), value, p);
+        facts.phis[&phi] = p;
+      }
+    }
+    if (!facts.prefixes.empty()) {
       // st may already contain first iterations' writes. An earlier k could
       // mistake those writes for values at an unreached index.
       guard = t.land(guard, t.land(t.ule(t.bv(first, 64), k),
                                   t.ule(k, enc.resize(limit, 64, false))));
-      unsigned p = 0;
-      for (PHINode &phi : header->phis()) {
+      for (PHINode &phi : header->phis())
         if (phi.getType()->isIntegerTy() && phi.getType()->getIntegerBitWidth() <= 64)
           if (Term value = evaluate(frame, fi, se.getSCEV(&phi), l, k))
-            pre[p] = value;
-        ++p;
-      }
+            facts.phis[&phi] = value;
     }
     memory::State after = st;
-    unsigned index = 0;
-    for (Plan &plan : plans) {
-      // Scalar stores cannot add pointer IDs. The new roots were proved
-      // integer-only, while known roots retain the existing static proof.
-      memory::State whole = after;
-      mem.havoc(whole, plan.pointer, std::nullopt, false);
-      if (prefixes[index].empty()) {
-        after = std::move(whole);
-      } else {
-        Term fits = t.boolean(true);
-        memory::State partial = after;
-        try {
-          for (const Prefix &prefix : prefixes[index]) {
-            fits = t.land(fits, prefix.fits);
-            const APInt *size = t.constant(mem.size(mem.object(prefix.pointer)));
-            std::optional<uint64_t> bound;
-            if (size && size->getActiveBits() <= 64) {
-              bound = size->getZExtValue();
-              fits = t.land(fits, t.ule(prefix.length, t.bv(*bound, mem.pointerBits())));
-            }
-            mem.havoc(partial, prefix.pointer, prefix.length, bound, false);
-          }
-          after = mem.ite(fits, partial, whole);
-        } catch (const Unsupported &) {
-          after = std::move(whole);
-        }
-      }
-      ++index;
-      if (!plan.init.empty()) {
-        Type *flag = Type::getInt1Ty(header->getContext());
-        for (Term &b : plan.init)
-          b = t.lor(b, enc.fresh(flag, "pre.init"));
-        mem.setInitBytes(after, plan.pointer, plan.init);
-      }
-    }
-    if (writes.asmEffects) {
-      mem.havocLoopCall(after, asmObjects);
-      if (writes.asmExternal)
-        localeUnknown = true;
-    }
-    if (writes.externalEffects) {
-      // Scalar loop stores cannot add pointer edges. The external call's
-      // closure includes scalar argument roots and the pointers it can retain
-      // across later iterations, just as in the actual bodyless-call summary.
-      // No stdout object is synthesized: only declared external globals and
-      // outside memory exist.
-      SmallVector<Term, 8> external{mem.outside()};
-      external.append(roots.begin(), roots.end());
-      for (GlobalVariable *g : externs)
-        external.push_back(enc.value(g));
-      mem.havocCall(after, external, {}, true, true);
-      if (errnoObject)
-        mem.havoc(after, enc.value(errnoObject));
-      // An earlier generic call can have changed the locale before the
-      // arbitrary header too, not just when this iteration reaches it.
-      localeUnknown = true;
-    }
-    // Check the actual memory effect too: field storage can make distinct
-    // object IDs share a containing object. Equality of the complete loaded
-    // pointer includes its provenance. A failed proof leaves st untouched.
-    for (const LoadedSlot &slot : loadedSlots) {
-      memory::State copy = after;
-      Term unchanged = t.eq(slot.value, mem.load(copy, slot.pointer, slot.type));
-      if (!t.isTrue(unchanged) && !t.entails(guard, unchanged))
-        throw Unsupported("a loop transition changing a loaded pointer's slot");
-    }
-    // The closure was read before havoc. In addition to planned stores,
-    // external calls and asm can change its links through outside
-    // memory, external globals, errno or asmObjects. Validate every complete
-    // link pointer against the state after all those effects, too.
+    auto pre = headerState(fi, l, after, &facts);
+    // Validate complete link pointers against all shared header effects,
+    // including field aliases and calls, before using the certificate.
     for (const LoadedSlot &slot : linkSlots) {
       memory::State copy = after;
       if ((nullableLinks || requireLinkRank) &&
@@ -5860,7 +5946,7 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre;
     try {
-      pre = boundedRemainder(frame, fi, l, st, guard, common(arrivals), i, requireLinkRank);
+      pre = boundedRemainder(frame, fi, l, st, guard, i, requireLinkRank);
     } catch (const Unsupported &) {
       known->second = false;
       return false;
@@ -6044,6 +6130,13 @@ private:
         ? static_cast<const Loop *>(key)->getHeader()->getTerminator()
         : static_cast<const Instruction *>(key);
     cut.boundCut = true;
+    if (isLoop && conditionWaitLoops.contains(static_cast<const Loop *>(key))) {
+      // Keep the reachable cut as an obligation, without claiming that an
+      // arbitrary number of spurious wakeups can be covered by a larger k.
+      // The solver checks program violations first, then this coverage obligation.
+      cut.boundCut = false;
+      cut.comment = "unbounded condition-wait loop: spurious wakeups require a loop invariant";
+    }
     cut.origin = origin->getMetadata("vereda.check.origin");
     if (isLoop)
       cut.loopHeader = static_cast<const Loop *>(key)->getHeader();
@@ -6811,7 +6904,7 @@ private:
          })))
       throw Unsupported("call to " + llvm::demangle(callee->getName().str()) +
                         " with a mismatched signature at " + ir::location(c).display());
-    StringRef name = callee->getName();
+    StringRef name = ir::libraryName(*callee);
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
 
     auto cutThreadPrefix = [&](StringRef why) {
@@ -6820,6 +6913,8 @@ private:
     };
     // Before spawn the ordinary sequential semantics is exact. Do not
     // invent results for unsupported pthread operations (notably TLS).
+    if (opts.sequentialThreadPrefix && name.starts_with("sem_"))
+      return cutThreadPrefix("execution beyond unsupported call " + name.str());
     if (opts.sequentialThreadPrefix && name.starts_with("pthread_")) {
       bool init = name == "pthread_mutex_init" || name == "pthread_cond_init";
       if (init && c.use_empty() && c.arg_size() == 2 &&
@@ -6870,6 +6965,10 @@ private:
       return guard;
     }
 
+    if (name == "__vereda_threaded") {
+      enc.bind(&c, t.bv(threads ? 1 : 0, 32));
+      return guard;
+    }
     if (threads) {
       if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
         processExits.push_back(currentEvent);
@@ -6879,10 +6978,16 @@ private:
           c.getArgOperand(0)->getType()->isPointerTy()) {
         Term p = enc.value(c.getArgOperand(0));
         if (privateAddress(p) && mutexStorage(c.getArgOperand(0), p) &&
-            none_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }))
+            none_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }) &&
+            none_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); }))
           return guard;
       }
-      if (name.starts_with("pthread_"))
+      if (name.starts_with("__vereda_sync_") || name.starts_with("sem_") ||
+          is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast"}, name))
+        return otherSyncCall(c, name, guard, st);
+      bool syncModel = is_contained<StringRef>({"pthread_once", "pthread_cond_wait",
+          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait"}, name);
+      if (name.starts_with("pthread_") && !syncModel)
         return threadCall(c, name, guard, st);
       if (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") {
         if (c.arg_size() != 0 || !c.getType()->isVoidTy())
@@ -6903,7 +7008,7 @@ private:
         throw Unsupported("unmodelled threaded call " + name.str());
       if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
-          name != "reach_error")
+          name != "reach_error" && !syncModel)
         throw Unsupported("library model outside threaded scalar domain: " + name.str());
       if (name.starts_with("llvm.mem") || name.starts_with("llvm.va"))
         throw Unsupported("aggregate memory in threaded program");
@@ -8598,18 +8703,21 @@ private:
         }
       }
     }
-    auto input = stringBytes(c.getContext(), source, st, UINT64_MAX,
-                             MaxStringRead);
+    // Narrow fields scan the input once per conversion. Integer parsing
+    // repeatedly selects bytes at a symbolic cursor, so keep its smaller
+    // domain when any digit may be symbolic.
+    bool strings = any_of(items, [](const Conversion &cv) {
+      return cv.conv == 's' || cv.conv == '[';
+    }) && all_of(items, [](const Conversion &cv) {
+      return StringRef("cs[n").contains(cv.conv);
+    });
+    auto input = stringBytes(c.getContext(), source, st,
+                             strings ? MaxStringRead : UINT64_MAX,
+                             strings ? UINT64_MAX : MaxStringRead);
     // The byte at the object boundary is not an implicit end of input.
-    // Without a known terminator retain the opaque scanner, rather than
-    // inventing EOF or expanding a parser over arbitrary runtime strings.
     if (!input || !input->terminated)
       return std::nullopt;
-    // Selecting a byte at a symbolic cursor makes this parser quadratic in
-    // symbolic input bytes. Keep the existing symbolic string-read domain;
-    // larger inputs retain scan's conversion-sized havoc. Concrete strings
-    // still fold their cursors and can use the full string-read domain.
-    if (input->bytes.size() > MaxSymbolicStringRead &&
+    if (!strings && input->bytes.size() > MaxSymbolicStringRead &&
         any_of(input->bytes, [&](Term b) { return !t.constant(b); }))
       return std::nullopt;
     for (Term &b : input->bytes)
@@ -8632,9 +8740,10 @@ private:
                    t.land(t.uge(ch, t.bv(9, 8)), t.ule(ch, t.bv(13, 8))));
     };
     auto skipSpace = [&] {
-      for (size_t j = 0; j < input->bytes.size(); ++j)
-        pos =
-            t.ite(t.land(active, space(byte(pos))), t.add(pos, number(1)), pos);
+      for (auto [j, ch] : enumerate(input->bytes)) {
+        Term here = t.land(active, t.eq(pos, number(j)));
+        pos = t.ite(t.land(here, space(ch)), number(j + 1), pos);
+      }
     };
     auto stop = [&](Term ok, Term empty) {
       eof = t.lor(eof, t.land(active, t.land(t.lnot(ok), empty)));
@@ -8695,10 +8804,12 @@ private:
         Term p = a && a->getType()->isPointerTy() ? enc.value(a) : Term{};
         if (cv == 's')
           skipSpace();
-        Term empty = is(byte(pos), 0), count = number(0), reading = active;
+        // Test each source byte at its fixed offset. Start at the shared
+        // cursor and stop permanently at the first mismatch or field limit.
+        Term start = pos, empty = is(byte(pos), 0), reading = t.boolean(false);
         uint64_t field = cv == 'c' && !width ? 1 : width;
-        for (size_t j = 0; j < input->bytes.size(); ++j) {
-          Term ch = byte(pos), match = t.lnot(is(ch, 0));
+        for (auto [j, ch] : enumerate(input->bytes)) {
+          Term match = t.lnot(is(ch, 0));
           if (cv == 's')
             match = t.land(match, t.lnot(space(ch)));
           if (cv == '[') {
@@ -8715,28 +8826,30 @@ private:
             }
             match = t.land(match, inverted ? t.lnot(member) : member);
           }
-          if (field)
-            match = t.land(
-                match, t.ult(enc.resize(count, 64, false), t.bv(field, 64)));
-          reading = t.land(reading, match);
-          if (t.isFalse(reading))
-            break;
-          if (p) {
-            Term at = mem.advance(p, count), touched = t.land(guard, reading);
-            storeChecks(c, touched, at, 1, st);
-            memory::State written = st;
-            mem.store(written, at, ch, Type::getInt8Ty(c.getContext()));
-            st = mem.ite(touched, written, st);
-          }
-          count = t.ite(reading, t.add(count, number(1)), count);
-          pos = t.ite(reading, t.add(pos, number(1)), pos);
+          if (field && field < input->bytes.size())
+            match = t.land(match, t.ult(t.sub(number(j), start), number(field)));
+          Term here = t.land(active, t.eq(start, number(j)));
+          reading = t.land(t.lor(reading, here), match);
+          pos = t.ite(reading, number(j + 1), pos);
         }
+        Term count = t.sub(pos, start);
         stop(t.lnot(t.eq(count, number(0))), empty);
-        if (p && cv != 'c') {
-          Term at = mem.advance(p, count), touched = t.land(guard, active);
-          storeChecks(c, touched, at, 1, st);
+        if (p && !t.isFalse(active)) {
+          Term touched = t.land(guard, active);
+          Term bytes = cv == 'c' ? count : t.add(count, number(1));
+          storeChecks(c, touched, p, 1, st);
+          lengthCheck(c, touched, bytes, {p},
+                      "dereference failure: array bounds violated by scanf length",
+                      checks::Property::ArrayBounds);
           memory::State written = st;
-          mem.store(written, at, t.bv(0, 8), Type::getInt8Ty(c.getContext()));
+          Term from = mem.advance(source, start);
+          if (auto *n = t.constant(count))
+            mem.copy(written, p, from, n->getZExtValue());
+          else
+            mem.copy(written, p, from, count, input->bytes.size());
+          if (cv != 'c')
+            mem.store(written, mem.advance(p, count), t.bv(0, 8),
+                      Type::getInt8Ty(c.getContext()));
           st = mem.ite(touched, written, st);
         }
         if (!suppressed)
@@ -8873,6 +8986,29 @@ private:
       else if (cv.conv == 'c')
         n = (cv.width ? cv.width : 1) * wide;
       Term p = enc.value(a);
+      if (l == "m" && (cv.conv == 's' || cv.conv == '[')) {
+        // A successful POSIX %ms or %m[ assigns a fresh heap string.
+        // Include its terminator in the size so a wrapped extent cannot
+        // pass the lower bound. Failed conversions leave the slot alone.
+        unsigned w = mem.pointerBits();
+        Term size = enc.fresh(IntegerType::get(c.getContext(), w), tag + "_size");
+        Term bytes = t.sub(size, t.bv(1, w));
+        Term range = t.land(t.ugt(size, t.bv(1, w)), mem.fits(size));
+        if (cv.width && (w == 64 || cv.width < UINT32_MAX))
+          range = t.land(range, t.ule(bytes, t.bv(cv.width, w)));
+        guard = t.land(guard, t.implies(done, range));
+        Term touched = t.land(guard, done);
+        storeChecks(c, touched, p, ptr, st);
+        memory::State written = st;
+        size_t first = mem.objectCount();
+        Term buffer = mem.allocate(size, 16, touched, true, memory::Memory::Kind::Heap, &written);
+        trace.heapObjects(first, mem.objectCount());
+        mem.havoc(written, buffer);
+        mem.store(written, mem.advance(buffer, bytes), t.bv(0, 8), Type::getInt8Ty(c.getContext()));
+        mem.store(written, p, buffer, PointerType::getUnqual(c.getContext()));
+        st = mem.ite(done, written, st);
+        continue;
+      }
       if (!cv.alloc && (cv.conv == 's' || cv.conv == '[') && cv.width) {
         // A successful string conversion assigns a nonempty prefix and a
         // terminator, leaving the rest of the destination unchanged (C17
@@ -8900,6 +9036,11 @@ private:
       // A string of no width, or an unknown conversion, writes at least a
       // byte, the string's null.
       storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
+      // If the exact parser declined this input, a one-byte store
+      // cannot establish that an unbounded field and its zero fit.
+      if (!n && (cv.conv == 's' || cv.conv == '[') && l.empty() &&
+          name.ends_with("sscanf") && !t.isFalse(t.land(guard, done)))
+        unchecked("unresolved sscanf field length at " + ir::location(c).display());
       if (!n && (cv.conv == 's' || cv.conv == '[') && unlimited) {
         // From a stream it takes as many characters as the input has, so
         // some input overflows any object, as ESBMC's unlimited scanf
@@ -8955,13 +9096,26 @@ private:
     unsigned matched = std::min<unsigned>(c.arg_size(), callee.arg_size());
     for (unsigned i = 0; i < matched; ++i)
       actuals.push_back(enc.value(c.getArgOperand(i)));
-    // A recursive call rebinds the caller's own values; keep them.
     CallState context;
+    // A cache belongs to this transition only. Include the guard since
+    // terms can simplify under facts from the path to the call.
+    if (auto it = callResults.find(&callee); it != callResults.end()) {
+      std::vector<const void *> key{guard.id()};
+      for (Term value : actuals)
+        key.push_back(value.id());
+      Term &result = it->second[std::move(key)];
+      if (result) {
+        enc.bind(&c, result);
+        return guard;
+      }
+      context.cacheSlot = &result;
+    }
     context.call = &c;
     context.reachError = reachError;
     context.site = site;
     if (c.getDebugLoc())
       site = &c;
+    // A recursive call rebinds the caller's own values; keep them.
     if (depth > 0) {
       context.bindingsMark = enc.markBindings();
       if (opts.uninitCheck) {
@@ -9054,6 +9208,8 @@ private:
         result = t.choose(valArms);
       st = mem.merge(memArms);
     }
+    if (context.cacheSlot)
+      *context.cacheSlot = result;
     if (context.bindingsMark)
       enc.restoreBindings(*context.bindingsMark);
     for (const auto &[v, shadow] : context.shadows)
@@ -9889,7 +10045,8 @@ private:
       if (threads && mutexStorage(w->getPointerOperand(), p)) {
         // Local storage initialization, including the IR preparer's nondet
         // leaf stores, precedes dynamic init and supplies no mutex state.
-        bool initialized = any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); });
+        bool initialized = any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }) ||
+            any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); });
         uint64_t bytes = mem.layout().getTypeStoreSize(v->getType()).getFixedValue();
         if (initialized || !privateAddress(p) ||
             !threadProves(guard, mem.readable(st, p, bytes)))
@@ -9907,13 +10064,16 @@ private:
         writes(*w, guard, p);
       accessChecks(inst, guard, p, v->getType(), st);
       Term bits = enc.toBits(enc.value(v), v->getType());
-      if (!shared)
+      // Keep access checks and events, but leave the byte and its pointer
+      // provenance intact, including when summarising the loop.
+      bool unchanged = !threads && analysis::selfByteCopy(*w);
+      if (!shared && !unchanged)
         mem.store(st, p, bits, v->getType());
       if (threads && !shared && threadUninitialized(v))
         mem.markUninitialised(st, p);
       if (auto it = shadows.find(v); it != shadows.end())
         mem.setInitBytes(st, p, it->second);
-      if (summary && !accesses) {
+      if (summary && !accesses && !unchanged) {
         // All stores target the same cell. On each path the last store
         // wins. If none ran, the lambda keeps the original element.
         auto &[written, value] = summary->stored;
@@ -10784,6 +10944,15 @@ private:
   struct MutexCertificate { unsigned thread; Term identity, held, initialized; };
   std::vector<MutexCertificate> mutexCertificates;
   std::vector<std::pair<size_t, bool>> mutexUses;
+  struct SyncObject { Term object, identity; std::string family; uint64_t count, bytes; };
+  std::vector<SyncObject> syncObjects;
+  std::vector<std::pair<size_t, bool>> syncUses;
+  struct CondWait { Term identity, mutex, guard, start, end, completed; unsigned thread; };
+  std::vector<CondWait> condWaits;
+  DenseSet<const Loop *> conditionWaitLoops;
+  std::vector<size_t> barrierArrivals;
+  struct BarrierResume { Term identity, ticket, guard, clock, choice; uint64_t count; };
+  std::vector<BarrierResume> barrierResumes;
   std::vector<Term> synchronizationInvalid;
   Function *threadMain = nullptr;
   Term threadAttempt;
@@ -10878,6 +11047,7 @@ private:
   SmallPtrSet<const Loop *, 8> summarised;
   // The loop walked as transitions (iterate()), and the one being walked.
   const BasicBlock *iterated = nullptr;
+  DenseMap<Function *, std::map<std::vector<const void *>, Term>> callResults;
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
   Loop *rankingLoop = nullptr;
@@ -11093,12 +11263,13 @@ Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
 
 Error transitions(Function &entry, const BasicBlock &header, const Options &opts,
                   encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks, Trace &trace,
-                  std::vector<Transition> &out, TransitionAnalysis *analysis) {
+                  std::vector<Transition> &out, TransitionAnalysis *analysis,
+                  ArrayRef<Function *> pure) {
   try {
     Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
     if (analysis)
       w.useProofAnalysis(analysis->function, analysis->info);
-    w.iterate(header, out);
+    w.iterate(header, out, pure);
     w.entry(entry);
     w.finishLeaks();
   } catch (const Unsupported &e) {

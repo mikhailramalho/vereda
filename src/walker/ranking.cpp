@@ -424,8 +424,20 @@ static Value *addressBase(Value *v) {
   return v;
 }
 
+// Only the external abort ends a path. A definition with the same name
+// must return through the ordinary call machinery.
+static bool finiteAbort(Instruction *i) {
+  auto *c = dyn_cast_or_null<CallInst>(i);
+  Function *f = c ? c->getCalledFunction() : nullptr;
+  return f && f->isDeclaration() && f->getName() == "abort" &&
+         c->arg_empty() && c->getType()->isVoidTy() && !f->isVarArg() &&
+         !c->hasOperandBundles() && c->getCallingConv() == CallingConv::C &&
+         f->getCallingConv() == CallingConv::C;
+}
+
 static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
-                          function_ref<bool(Instruction &)> total) {
+                          function_ref<bool(Instruction &)> total,
+                          SmallVectorImpl<Function *> *prefixHelpers = nullptr) {
   // Additional state is read through the ordinary byte memory, including
   // writes through different aliases and calls. Only admit fixed object
   // roots, scalar accesses and fully inspected, nonrecursive callees.
@@ -434,6 +446,18 @@ static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
   auto supported = [&](Instruction &i) {
     if (total(i))
       return true;
+    // The entry walk starts with fresh memory. Only admit integer helpers
+    // here, including paths that end at an actual declaration of abort.
+    if (prefixHelpers) {
+      if (isa<UnreachableInst>(i))
+        return finiteAbort(i.getPrevNode());
+      if (finiteAbort(&i))
+        return true;
+      auto *call = dyn_cast<CallInst>(&i);
+      if (!call || !call->getCalledFunction() ||
+          any_of(call->args(), [](Value *v) { return !v->getType()->isIntegerTy(); }))
+        return false;
+    }
     // A pointer argument cannot alias a fresh alloca in this activation.
     // For any other opaque base require a single address space. Decline
     // comparisons or calls that could observe the identity of the root.
@@ -489,7 +513,8 @@ static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
     return isa<PHINode, SelectInst, GetElementPtrInst>(i) && i.getType()->isPointerTy() &&
            !i.getType()->getPointerAddressSpace();
   };
-  if (!all_of(loop.blocks(), [&](BasicBlock *b) { return all_of(*b, supported); }))
+  if (prefixHelpers ? !all_of(instructions(entry), supported)
+                    : !all_of(loop.blocks(), [&](BasicBlock *b) { return all_of(*b, supported); }))
     return false;
   // Prover audits all reachable calls for recursion. Also require the
   // local call graph to be acyclic for standalone ranking clients.
@@ -509,15 +534,71 @@ static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
   for (Function *f : helpers)
     if (!degree.lookup(f))
       ready.push_back(f);
+  SmallVector<Function *> order;
   while (!ready.empty()) {
     Function *f = ready.pop_back_val();
+    if (prefixHelpers)
+      order.push_back(f);
     visited.erase(f);
     for (Instruction &inst : instructions(f))
       if (auto *call = dyn_cast<CallInst>(&inst); call && visited.contains(call->getCalledFunction()))
         if (!--degree[call->getCalledFunction()])
           ready.push_back(call->getCalledFunction());
   }
-  return visited.empty();
+  if (!prefixHelpers || !visited.empty())
+    return visited.empty();
+  // The prefix audit excludes memory and undefined inputs. In reverse
+  // call order mark straight-line computations whose callees are also
+  // deterministic. A nondet, assumption or abort excludes every caller.
+  SmallPtrSet<Function *, 8> pure;
+  for (Function *f : reverse(order)) {
+    if (f->size() != 1 || !f->getReturnType()->isIntegerTy() ||
+        !isa<ReturnInst>(f->front().getTerminator()))
+      continue;
+    if (all_of(f->front(), [&](Instruction &i) {
+          auto *c = dyn_cast<CallInst>(&i);
+          return !c || pure.contains(c->getCalledFunction());
+        })) {
+      pure.insert(f);
+      prefixHelpers->push_back(f);
+    }
+  }
+  return true;
+}
+
+// If post = pre + step and 2^k divides step, the counter retains its
+// initial low k bits even across wrap or an update returned by a call.
+// The unsigned modular distance to a stable limit is a finite rank if
+// every continuing edge in this residue class strictly decreases it.
+static bool strideRank(Loop &loop, PHINode &phi, encode::Term x, encode::Term y,
+                       encode::Term next, encode::Encoder &enc, RankQuery query) {
+  auto &t = enc.terms();
+  encode::Term a, b;
+  if (!x.isBV() || x.width() <= 1 || !t.isAdd(y, a, b))
+    return false;
+  if (b == x)
+    std::swap(a, b);
+  auto *step = a == x ? t.constant(b) : nullptr;
+  if (!step || step->isZero() || (*step)[0])
+    return false;
+  auto *preheader = loop.getLoopPreheader();
+  auto *branch = dyn_cast<CondBrInst>(loop.getHeader()->getTerminator());
+  auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+  if (!preheader || !cmp || !cmp->isEquality())
+    return false;
+  auto *start = dyn_cast<ConstantInt>(phi.getIncomingValueForBlock(preheader));
+  Value *limit = cmp->getOperand(0) == &phi ? cmp->getOperand(1) :
+                 cmp->getOperand(1) == &phi ? cmp->getOperand(0) : nullptr;
+  if (!start || !limit || !loop.isLoopInvariant(limit))
+    return false;
+  auto bound = isa<ConstantInt>(limit) ? enc.value(limit) : enc.bound(limit);
+  if (!bound)
+    return false;
+  unsigned low = step->countr_zero();
+  auto residue = t.eq(t.extract(x, low - 1, 0), t.bv(start->getValue().trunc(low)));
+  auto decreases = t.ult(t.sub(bound, y), t.sub(bound, x));
+  std::vector<APInt> unused;
+  return query(t.land(t.land(next, residue), t.lnot(decreases)), {}, unused);
 }
 } // namespace
 
@@ -598,8 +679,6 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
           byteBase = v;
         }
   }
-  if (!supportedBody(target, entry, byteBase, total))
-    return false;
   // Standalone clients may omit a context. The termination prover supplies
   // its own analyses and retains the walk metadata across every loop.
   std::unique_ptr<DominatorTree> ownedDT;
@@ -627,18 +706,21 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   opts.unwind = 1;
   opts.showIterations = false;
   opts.summarise = false;
-  // When this is the function's only loop and the whole function is total
-  // integer code, every entry starts from arbitrary arguments, so the facts
-  // its prefix establishes hold on each entry and may support the rank.
+  // With a single loop and audited integer calls, walk from arbitrary
+  // arguments. The ordinary call and return guards keep only prefix paths
+  // that reach the loop. The scalar fallback cannot import callee facts.
   if (!analysis->totalFunction)
     analysis->totalFunction = all_of(instructions(entry), total);
   bool totalFunction = *analysis->totalFunction;
+  SmallVector<Function *> pure;
   bool prefix = loop->isInnermost() && li.getTopLevelLoops().size() == 1 &&
-                li.getTopLevelLoops().front()->getHeader() == loop->getHeader() && totalFunction &&
-                !byteBase;
+                li.getTopLevelLoops().front()->getHeader() == loop->getHeader() && !byteBase &&
+                (totalFunction || supportedBody(target, entry, nullptr, total, &pure));
+  if (!prefix && !supportedBody(target, entry, byteBase, total))
+    return false;
   bool entryGuards = !loop->getParentLoop() && totalFunction;
   if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace,
-                                    relations, analysis->transition.get())
+                                    relations, analysis->transition.get(), pure)
                        : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace,
                                               relations, entryGuards, analysis->transition.get(),
                                               byteBase)) {
@@ -664,6 +746,8 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   unsigned index = 0;
   for (PHINode &phi : loop->getHeader()->phis()) {
     auto x = tr.pre[index], y = tr.post[index];
+    if (prefix && strideRank(*loop, phi, x, y, tr.next, enc, unsatisfiable))
+      return true;
     if (phi.getType()->isPointerTy()) {
       auto distance = [&](encode::Term p) {
         return t.sub(t.zext(mem.size(mem.object(p)), 1), t.zext(mem.offset(p), 1));

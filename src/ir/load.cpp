@@ -1,4 +1,5 @@
 #include "ir/load.h"
+#include "ir/low_bits.h"
 #include "ir/callee.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -8,6 +9,7 @@
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
+#include <llvm/ADT/Hashing.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
@@ -1697,6 +1699,12 @@ static const Value *nonnullHandlerArgument(const CallInst &handler) {
                                                         : nullptr;
 }
 
+static bool lengthCheckedMemory(const Function &f, unsigned arity) {
+  return f.isDeclaration() && arity == 3 &&
+         is_contained<StringRef>({"memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr"},
+                                 f.getName());
+}
+
 static bool guardsMemoryOperation(const CallInst &handler) {
   const Value *arg = nonnullHandlerArgument(handler);
   if (!arg)
@@ -1728,10 +1736,8 @@ static bool guardsMemoryOperation(const CallInst &handler) {
           none_of(c->args(), [&](const Use &use) { return use.get() == arg; }))
         return false;
       bool memory = isa<MemIntrinsic>(c);
-      if (f && f->isDeclaration() && c->arg_size() == 3)
-        memory |= is_contained<StringRef>(
-            {"memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr"},
-            f->getName());
+      if (f)
+        memory |= lengthCheckedMemory(*f, c->arg_size());
       if (!memory)
         return false;
       found = callFound = true;
@@ -1745,6 +1751,20 @@ static bool guardsMemoryOperation(const CallInst &handler) {
       todo.push_back(next);
   }
   return found;
+}
+
+// Snapshot front-end contracts before any loader transformation can infer
+// nonnull. Definitions retain Clang's source attributes, including C static
+// array parameters; declaration-only library contracts are handled below.
+static void sourceNonnull(Module &m, bool enabled) {
+  if (!enabled)
+    return;
+  for (Function &f : m)
+    if (!f.isDeclaration() && !f.isIntrinsic())
+      for (Argument &arg : f.args())
+        if (arg.getType()->isPointerTy() && arg.hasNonNullAttr() &&
+            !arg.hasByValAttr() && !arg.hasStructRetAttr())
+          arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
 }
 
 // The stream argument of the C library calls that dereference it, as glibc's
@@ -1824,6 +1844,35 @@ static void checkNonnull(IRBuilder<> &b, Value *arg) {
   b.CreateCall(check, {arg});
 }
 
+// Clang folds a literal null argument's check to a constant branch.
+// Its diagnostic descriptor still identifies the one-based argument.
+// Drop the handler only when the continuation checks that same slot
+// unconditionally. Other arguments can be the very same null constant.
+static bool redundantLiteralNonnull(const CallInst &handler) {
+  const BasicBlock *block = handler.getParent();
+  const BasicBlock *pred = block->getSinglePredecessor();
+  auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
+  auto *cond = br ? dyn_cast<ConstantInt>(br->getCondition()) : nullptr;
+  if (!cond || !cond->isZero() || br->getSuccessor(1) != block ||
+      br->getSuccessor(0) != block->getSingleSuccessor() || handler.arg_empty())
+    return false;
+  auto *call = dyn_cast<CallInst>(&*br->getSuccessor(0)->getFirstNonPHIIt());
+  auto *callee = call ? calledFunction(*call) : nullptr;
+  if (!callee || !callee->isDeclaration() || callee->isIntrinsic() ||
+      call->getDebugLoc() != handler.getDebugLoc())
+    return false;
+  auto *data = dyn_cast<GlobalVariable>(handler.getArgOperand(0));
+  auto *desc = data && data->hasInitializer()
+                   ? dyn_cast<ConstantStruct>(data->getInitializer()) : nullptr;
+  auto *index = desc && desc->getNumOperands() == 3
+                    ? dyn_cast<ConstantInt>(desc->getOperand(2)) : nullptr;
+  if (!index || index->isZero() || index->getValue().ugt(call->arg_size()))
+    return false;
+  unsigned n = index->getZExtValue() - 1;
+  return isa<ConstantPointerNull>(call->getArgOperand(n)) &&
+         (contracted(callee->getName(), n) || call->paramHasAttr(n, Attribute::NonNull));
+}
+
 // Clang's nonnull-attribute checks retain source declaration contracts that
 // are not represented by LLVM parameter attributes. Raw IR may instead carry
 // nonnull on a declaration or call. Preserve those contracts before stripping
@@ -1831,7 +1880,7 @@ static void checkNonnull(IRBuilder<> &b, Value *arg) {
 // The stream and format of a stdio call (contracted) are checked whatever
 // the declaration says. An indirect call's target is known only after mem2reg,
 // which may make the call direct, or once lowerCalls has. Until then the
-// call is marked vereda.indirect and the declaration's contract stays a
+// call is marked vereda.indirect and the target's contract stays a
 // vereda.nonnull mark on its parameter, which lowerCalls checks for each of
 // the call's targets (#1536) unless the call's own nonnull was checked here.
 static void checkNonnullArguments(Module &m, bool enabled) {
@@ -1858,7 +1907,7 @@ static void checkNonnullArguments(Module &m, bool enabled) {
       if (!c)
         continue;
       if (callee && callee->getName() == "__ubsan_handle_nonnull_arg") {
-        if (!enabled || guardsMemoryOperation(*c))
+        if (!enabled || guardsMemoryOperation(*c) || redundantLiteralNonnull(*c))
           c->eraseFromParent();
         else
           // Only the failing branch and its source location are needed. Drop
@@ -4852,10 +4901,67 @@ static Error runPipeline(Module &m, StringRef pipeline) {
   return Error::success();
 }
 
+// A register-only function has the same failure, divergence and return
+// value on identical inputs. Establish this bottom up, including every
+// callee. Vereda binds formals and instructions once per execution, but
+// undef (also inside a constant expression) gets a fresh value per use.
+static bool integerInput(const Value *v) {
+  return v->getType()->isIntegerTy() && (!isa<Constant>(v) || isa<ConstantInt>(v));
+}
+
+static bool repeatableCall(const CallInst &call) {
+  const Function *g = call.getCalledFunction();
+  return g && call.getFunctionType() == g->getFunctionType() &&
+         !call.hasOperandBundles() && !call.isConvergent() && !call.isMustTailCall() &&
+         !call.hasFnAttr(Attribute::ReturnsTwice) && all_of(call.args(), integerInput);
+}
+
+static void shareIntegerCalls(ArrayRef<Function *> order) {
+  SmallPtrSet<Function *, 16> repeatable;
+  for (Function *f : order) {
+    // A returning call dominates its later copies in the block. A failure
+    // or infinite execution of the first never reaches those copies.
+    for (BasicBlock &bb : *f) {
+      DenseMap<size_t, SmallVector<CallInst *, 1>> seen;
+      for (Instruction &i : make_early_inc_range(bb)) {
+        auto *c = dyn_cast<CallInst>(&i);
+        if (!c || !repeatable.contains(c->getCalledFunction()) || !repeatableCall(*c))
+          continue;
+        auto &sites = seen[hash_combine_range(c->value_op_begin(), c->value_op_end())];
+        auto same = find_if(sites, [&](CallInst *a) { return a->isIdenticalTo(c); });
+        if (same == sites.end()) {
+          sites.push_back(c);
+          continue;
+        }
+        if (!c->getType()->isVoidTy())
+          c->replaceAllUsesWith(*same);
+        c->eraseFromParent();
+      }
+    }
+    if (!f->hasLocalLinkage() || f->isVarArg() || f->getName().starts_with("__") ||
+        (!f->getReturnType()->isVoidTy() && !f->getReturnType()->isIntegerTy()) ||
+        !all_of(f->args(), [](Argument &a) { return integerInput(&a); }))
+      continue;
+    if (all_of(instructions(f), [&](Instruction &i) {
+          if (auto *c = dyn_cast<CallInst>(&i))
+            return repeatableCall(*c) && (repeatable.contains(c->getCalledFunction()) ||
+                   c->getCalledFunction()->getName() == "reach_error");
+          if (!isa<BinaryOperator, ICmpInst, PHINode, SelectInst, TruncInst, ZExtInst,
+                   SExtInst, CondBrInst, UncondBrInst, SwitchInst, ReturnInst,
+                   UnreachableInst>(i))
+            return false;
+          return all_of(i.operands(), [](Value *v) {
+            return isa<BasicBlock>(v) || integerInput(v);
+          });
+        }))
+      repeatable.insert(f);
+  }
+}
+
 // The step's arbitrary header covers iterations within one invocation: its
 // invariant inputs and object roots still belong to that invocation. Expand
 // repeated call paths instead of sharing that state or its candidate evidence.
-Error separateInductionCalls(Function &entry) {
+Error separateInductionCalls(Function &entry, bool unreachCall) {
   SmallPtrSet<Function *, 16> active, done;
   SmallVector<Function *, 16> order;
   DenseMap<Function *, SmallVector<CallBase *, 4>> calls;
@@ -4999,6 +5105,8 @@ Error separateInductionCalls(Function &entry) {
           i->setMetadata("vereda.check.origin", nullptr);
       }
     }
+  if (unreachCall)
+    shareIntegerCalls(order);
   if (!changed)
     return Error::success();
   // Restore the shape expected by LoopInfo, candidates and the walker;
@@ -5227,23 +5335,13 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
 
 // The err family prints as warn does, then performs normal exit. Expose that
 // exit before installing runtime shutdown, including calls through pointers.
-static void lowerErrorExits(Module &m, StringSet<> &unchanged) {
+static void lowerErrorExits(Module &m) {
   for (auto names : {std::pair{"err", "warn"}, {"errx", "warnx"},
                      {"verr", "vwarn"}, {"verrx", "vwarnx"}}) {
     Function *f = m.getFunction(names.first);
     if (!f || !f->isDeclaration() || f->arg_empty() ||
         !f->getArg(0)->getType()->isIntegerTy(32))
       continue;
-    // libc's err implementation does not call an interposed warn body.
-    // Preserve the original err call when its diagnostic counterpart is
-    // program-defined, rather than changing behavior or rejecting it.
-    if (unchanged.contains(names.first))
-      continue;
-    if (Function *warn = m.getFunction(names.second); warn && !warn->isDeclaration()) {
-      // Pruning may remove the unused diagnostic before the second lowering.
-      unchanged.insert(names.first);
-      continue;
-    }
     FunctionCallee terminate = m.getOrInsertFunction("exit", Type::getVoidTy(m.getContext()),
                                                     Type::getInt32Ty(m.getContext()));
     if (Function *adapter = m.getFunction("__vereda_global_exit"))
@@ -5252,16 +5350,23 @@ static void lowerErrorExits(Module &m, StringSet<> &unchanged) {
     for (User *u : f->users())
       if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == f)
         calls.push_back(c);
+    if (calls.empty())
+      continue;
+
+    // libc does not call a program-defined warn. Give its diagnostic a
+    // fresh declaration even if the public name is an alias or gets
+    // pruned between the two rounds of lowering.
+    auto *type = FunctionType::get(Type::getVoidTy(m.getContext()),
+                                   f->getFunctionType()->params().drop_front(), f->isVarArg());
+    Function *diagnostic = Function::Create(type, Function::ExternalLinkage,
+                                             Twine("__vereda_") + names.second, m);
+    diagnostic->addFnAttr("vereda.diagnostic", names.second);
     for (CallInst *c : calls) {
       IRBuilder<> b(c);
       SmallVector<Value *, 4> args;
-      SmallVector<Type *, 3> params;
       for (unsigned i = 1; i < c->arg_size(); ++i)
         args.push_back(c->getArgOperand(i));
-      for (unsigned i = 1; i < f->arg_size(); ++i)
-        params.push_back(f->getArg(i)->getType());
-      b.CreateCall(m.getOrInsertFunction(names.second,
-          FunctionType::get(b.getVoidTy(), params, f->isVarArg())), args);
+      b.CreateCall(diagnostic, args);
       b.CreateCall(terminate, {c->getArgOperand(0)});
       c->eraseFromParent();
     }
@@ -6103,6 +6208,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!parsed)
     return parsed.takeError();
   auto module = std::move(*parsed);
+  sourceNonnull(*module, derefCheck);
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
   // and writes using single-thread C assumptions. Locals still use mem2reg.
@@ -6199,7 +6305,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             (name.starts_with("pthread_") &&
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
                                       "pthread_mutex_init", "pthread_mutex_lock",
-                                      "pthread_mutex_unlock", "pthread_mutex_trylock"}, name)) ||
+                                      "pthread_mutex_unlock", "pthread_mutex_trylock",
+                                      "pthread_cond_init", "pthread_cond_wait", "pthread_cond_timedwait",
+                                      "pthread_cond_signal", "pthread_cond_broadcast",
+                                      "pthread_barrier_init", "pthread_barrier_wait", "pthread_once"}, name)) ||
             is_contained<StringRef>({"malloc", "calloc", "realloc", "free", "alloca",
                                      "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
@@ -6223,8 +6332,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
 
-  StringSet<> unchangedErrorExits;
-  lowerErrorExits(*module, unchangedErrorExits);
+  for (Function &f : *module)
+    f.removeFnAttr("vereda.diagnostic");
+  lowerErrorExits(*module);
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
 
   if (endOverflows)
@@ -6388,7 +6498,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   stripUBAssumptions(*module);
   dropUninitialisedRecords(*module);
-  lowerErrorExits(*module, unchangedErrorExits);
+  lowerErrorExits(*module);
   runAtexitHandlers(*module, entry);
   if (Function *dtors = module->getFunction("__vereda_global_dtors")) {
     SmallVector<CallInst *, 4> calls;
@@ -6449,7 +6559,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &af : *module) {
     if (!af.isDeclaration())
       continue;
-    StringRef name = af.getName(), f;
+    StringRef name = libraryName(af), f;
     unsigned params = af.getFunctionType()->getNumParams();
     bool print = af.isVarArg() && params && printsFormat(name);
     for (User *u : af.users()) {
@@ -6572,6 +6682,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   restoreWitnessLocals(*module, observations);
   dropUnusedNondetLocals(nondetValues);
   dropWitnessState(witnessAnchors);
+  for (Function &f : *module)
+    inferDisjoint(f);
   if (endOverflows)
     if (Function *f = module->getFunction(entry);
         f && f->hasFnAttribute("vereda.recurrent.registers") && !checkedCycleCandidate(*module))

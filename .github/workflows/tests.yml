@@ -109,12 +109,14 @@ jobs:
           if-no-files-found: error
       # Preserve the existing bench binary artifact contract.
       - name: Pack the binary
+        if: ${{ always() && hashFiles('build/vereda') != '' }}
         run: |
           mkdir tool
           strip -o tool/vereda build/vereda
           cp build/models-32.bc build/models-64.bc tool/
           tar -cf vereda.tar tool
       - uses: actions/upload-artifact@v4
+        if: ${{ always() && hashFiles('vereda.tar') != '' }}
         with:
           name: vereda
           path: vereda.tar
@@ -204,16 +206,23 @@ jobs:
           test "$SHARDS" = success
           test "$GUARDS" = success
       - uses: actions/checkout@v4
+        if: always()
       - uses: actions/download-artifact@v4
+        if: always()
         with:
           name: regression-plan
       - uses: actions/download-artifact@v4
+        if: always()
         with:
           pattern: regression-shard-*
           path: shard-results
       - name: Audit coverage and merge statistics
-        run: python3 contrib/ci/regression.py merge
+        run: python3 contrib/ci/regression.py merge --output audited-stats
+      - name: Collect available statistics for bench
+        if: ${{ always() && hashFiles('shard-results/*/stats/*.json') != '' }}
+        run: python3 contrib/ci/regression.py collect
       - uses: actions/upload-artifact@v4
+        if: ${{ always() && hashFiles('regress-stats/*.json') != '' }}
         with:
           name: regress-stats
           path: regress-stats/
@@ -303,14 +312,15 @@ jobs:
       # From the Tests run of the base commit's push to main, waiting up to 40
       # minutes for it if it is still running. A commit without a run is
       # skipped only if it touched docs alone (Tests skips those, and the
-      # binary is the same); a code commit without numbers, or a run that
-      # failed before uploading them, whose numbers expired or that did not
-      # finish in time, leaves found unset.
+      # binary is the same). Runs without numbers are skipped within the
+      # same history limit; older numbers only guide candidate selection.
+      # Only the base or its docs-only ancestors may supply the binary.
       - name: Get the base's numbers from main
         id: base-stats
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          same_code=true
           for c in $(git -C base rev-list --first-parent -n 50 HEAD); do
             id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow tests.yml --commit "$c" \
                    --event push --json databaseId -q '.[0].databaseId')
@@ -326,21 +336,24 @@ jobs:
               continue
             fi
             timeout 40m gh run watch "$id" -R "$GITHUB_REPOSITORY" --interval 60 > /dev/null || true
-            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n regress-stats -D base-stats; then
+            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n regress-stats -D base-stats &&
+               compgen -G "base-stats/*.json" > /dev/null; then
               echo "base numbers from $c, run $id: $(ls base-stats | wc -l) tests"
               echo "found=true" >> "$GITHUB_OUTPUT"
               # Its binary too, which a run from before it was packed lacks.
-              if gh run download "$id" -R "$GITHUB_REPOSITORY" -n vereda -D base-tool; then
+              if [ "$same_code" = true ] &&
+                 gh run download "$id" -R "$GITHUB_REPOSITORY" -n vereda -D base-tool; then
                 mkdir -p base/build
                 tar -xf base-tool/vereda.tar -C base-tool
                 cp base-tool/tool/* head/build/clang-path.txt head/build/rustc-path.txt base/build/
                 echo "tool=true" >> "$GITHUB_OUTPUT"
               fi
+              break
             else
+              same_code=false
               rm -rf base-stats
-              echo "run $id of $c has no numbers"
+              echo "run $id of $c has no numbers; trying its first parent"
             fi
-            break
           done
 
       # Without main's binary: base built as tests.yml builds it, with
