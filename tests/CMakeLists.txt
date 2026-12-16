@@ -10,6 +10,10 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_executable(vereda-sc-clock-ranks sc_clock_ranks.cpp)
+  target_link_libraries(vereda-sc-clock-ranks PRIVATE libvereda)
+  add_test(NAME vereda/sc_clock_ranks COMMAND vereda-sc-clock-ranks)
+  set_tests_properties(vereda/sc_clock_ranks PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/sc_native COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/sc_native.py"
     "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/sc_native PROPERTIES LABELS vereda TIMEOUT 240)
