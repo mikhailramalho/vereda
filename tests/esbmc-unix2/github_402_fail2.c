@@ -25,5 +25,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix2/github_402_fail2
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict FAILED

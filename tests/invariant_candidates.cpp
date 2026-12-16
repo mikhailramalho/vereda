@@ -779,9 +779,124 @@ head:
   }
 }
 
+static void affineForgottenOperands() {
+  // Every nonlinear result is a free direction in this domain. Its operand
+  // cone cannot affect either that direction or the independent y == 2*x
+  // relation. Check the retained coordinates, rather than a wall-time limit.
+  std::string ir = R"(
+define void @main() {
+entry:
+  br label %head
+head:
+  %x = phi i32 [0, %entry], [%nx, %head]
+  %y = phi i32 [0, %entry], [%ny, %head]
+  %noise = phi i32 [0, %entry], [%next_noise, %head]
+  %nx = add i32 %x, 1
+  %ny = add i32 %y, 2
+)";
+  std::string previous = "%noise";
+  for (unsigned i = 0; i < 64; ++i) {
+    std::string value = "%v" + std::to_string(i);
+    ir += "  " + value + " = xor i32 " + previous + ", %x\n";
+    previous = value;
+  }
+  ir += "  %next_noise = xor i32 " + previous + ", %y\n";
+  ir += "  br label %head\n}\n";
+  auto m = parse(ir);
+  AffineStats stats;
+  auto cs = affineCandidates(*m->getFunction("main"), {}, &stats);
+  assert(stats.hulls == 1 && stats.coordinates == 4);
+  assert(cs.size() == 1 && cs[0].terms.size() == 2);
+  assert(cs[0].allowed[0] == ConstantRange(APInt(32, 0)));
+  APInt x(32, 0), y(32, 0);
+  for (const auto &[v, k] : cs[0].terms) {
+    assert(v->getName() == "x" || v->getName() == "y");
+    (v->getName() == "x" ? x : y) = k;
+  }
+  assert((x + 2 * y).isZero() && y[0]);
+
+  // A shared forgotten result is still one coordinate. Forgetting each use
+  // separately would lose the equality between these two header phis.
+  auto shared = parse(R"(
+define void @main() {
+entry:
+  br label %head
+head:
+  %a = phi i32 [0, %entry], [%opaque, %head]
+  %b = phi i32 [0, %entry], [%opaque, %head]
+  %opaque = mul i32 %a, %b
+  br label %head
+}
+)");
+  AffineStats sharedStats;
+  auto equal = affineCandidates(*shared->getFunction("main"), {}, &sharedStats);
+  assert(sharedStats.coordinates == 3);
+  assert(equal.size() == 1 && equal[0].terms.size() == 2);
+  assert(equal[0].allowed[0] == ConstantRange(APInt(32, 0)));
+  assert((equal[0].terms[0].second + equal[0].terms[1].second).isZero());
+  assert(equal[0].terms[0].second[0]);
+
+  // A supported opcode with an unmodeled operand is also one opaque result,
+  // not a fresh unknown at each use of an unsuccessfully inlined expression.
+  auto address = parse(R"(
+@address = global i8 0
+define void @main() {
+entry:
+  br label %head
+head:
+  %a = phi i64 [0, %entry], [%opaque, %head]
+  %b = phi i64 [0, %entry], [%opaque, %head]
+  %opaque = add i64 ptrtoint (ptr @address to i64), 1
+  br label %head
+}
+)");
+  AffineStats addressStats;
+  auto addressEqual = affineCandidates(*address->getFunction("main"), {}, &addressStats);
+  assert(addressStats.coordinates == 3);
+  assert(addressEqual.size() == 1 && addressEqual[0].terms.size() == 2);
+  assert(addressEqual[0].allowed[0] == ConstantRange(APInt(64, 0)));
+  assert((addressEqual[0].terms[0].second + addressEqual[0].terms[1].second).isZero());
+  assert(addressEqual[0].terms[0].second[0]);
+}
+
+static void affineSelectImages() {
+  for (unsigned offset : {1u, 2u}) {
+    auto m = parse(R"(
+define void @main() {
+entry:
+  br label %head
+head:
+  %x = phi i32 [0, %entry], [%nx, %head]
+  %y = phi i32 [0, %entry], [%ny, %head]
+  %random = call i32 @__VERIFIER_nondet_uint()
+  %choose = icmp ne i32 %random, 0
+  %tx = add i32 %x, 1
+  %ty = add i32 %y, )" + std::to_string(offset) + R"(
+  %nx = select i1 %choose, i32 %tx, i32 %ty
+  %ny = add i32 %y, 1
+  br label %head
+}
+)");
+    auto cs = affineCandidates(*m->getFunction("main"));
+    if (offset == 2) {
+      // A nonzero image difference supplies an independent x direction.
+      assert(cs.empty());
+    } else {
+      // The arms differ syntactically, but coincide under x == y. A select
+      // must retain that equality rather than always forgetting its result.
+      assert(cs.size() == 1 && cs[0].terms.size() == 2);
+      assert(cs[0].allowed[0] == ConstantRange(APInt(32, 0)));
+      assert((cs[0].terms[0].second + cs[0].terms[1].second).isZero());
+      assert(cs[0].terms[0].second[0]);
+    }
+  }
+}
+
 int main() {
   octagons();
   affineHulls();
+  affineForgottenOperands();
+  affineSelectImages();
   affineParametersAndCalls();
   affineRelationLattice();
   affinePropertyRelevance();

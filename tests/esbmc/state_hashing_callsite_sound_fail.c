@@ -35,6 +35,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/state_hashing_callsite_sound_fail
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict UNKNOWN
+// Vereda: verdict FAILED
