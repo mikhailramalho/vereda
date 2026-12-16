@@ -6822,7 +6822,7 @@ private:
          })))
       throw Unsupported("call to " + llvm::demangle(callee->getName().str()) +
                         " with a mismatched signature at " + ir::location(c).display());
-    StringRef name = callee->getName();
+    StringRef name = ir::libraryName(*callee);
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
 
     auto cutThreadPrefix = [&](StringRef why) {
