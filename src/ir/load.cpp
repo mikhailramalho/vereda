@@ -1,4 +1,5 @@
 #include "ir/load.h"
+#include "ir/low_bits.h"
 #include "ir/callee.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -6599,6 +6600,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   restoreWitnessLocals(*module, observations);
   dropUnusedNondetLocals(nondetValues);
   dropWitnessState(witnessAnchors);
+  for (Function &f : *module)
+    inferDisjoint(f);
   if (endOverflows)
     if (Function *f = module->getFunction(entry);
         f && f->hasFnAttribute("vereda.recurrent.registers") && !checkedCycleCandidate(*module))
