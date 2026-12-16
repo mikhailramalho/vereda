@@ -727,7 +727,7 @@ static bool strengthenStep(const StepInputs &inputs,
                         (c.modulus || !coefficient.isAllOnes())))
             return false;
           found = true;
-        } else if (isa<GlobalVariable, AllocaInst>(v) ||
+        } else if (prior.cell(v) || isa<GlobalVariable, AllocaInst>(v) ||
                    (isa<PHINode>(v) && cast<PHINode>(v)->getParent() == c.header)) {
           return false;
         }

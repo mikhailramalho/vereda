@@ -18,3 +18,5 @@ The fixed-count and symbolic-count twins that clear the link give
 FALSE_MEMTRACK on both widths. The whole-pointer memcpy control keeps
 the object reachable. The out-of-bounds self-copy still gives FALSE_DEREF.
 The focused rerun had 334 passes, two skips and zero failures.
+
+Follow-up issues: none

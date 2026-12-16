@@ -3275,6 +3275,11 @@ private:
     for (const auto &[v, coefficient] : c.terms) {
       if (coefficient.getBitWidth() != w)
         return false;
+      if (auto *cell = c.cell(v)) {
+        if (!fits(cell->getType()))
+          return false;
+        continue;
+      }
       if (auto *g = dyn_cast<GlobalVariable>(v)) {
         if (!fits(g->getValueType()))
           return false;
@@ -3324,6 +3329,9 @@ private:
           ++p;
         }
         x = a.phiValues[p];
+      } else if (auto *cell = c.cell(v)) {
+        memory::State st = a.mem;
+        x = mem.load(st, enc.value(cell->getPointerOperand()), cell->getType());
       } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
         memory::State st = a.mem;
         x = mem.load(st, mem.global(g), g->getValueType());
@@ -3539,6 +3547,9 @@ private:
                 ++p;
               }
               x = a.phiValues[p];
+            } else if (auto *cell = c.cell(value)) {
+              memory::State st = a.mem;
+              x = mem.load(st, enc.value(cell->getPointerOperand()), cell->getType());
             } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
               memory::State st = a.mem;
               x = mem.load(st, mem.global(g), g->getValueType());
@@ -5055,6 +5066,9 @@ private:
   // may-write set. Speculate on fixed slots only if the memory stage
   // validates disjointness from the complete union before any havoc.
   SmallVector<Term, 2> headerState(FunctionInfo &fi, Loop *l, memory::State &st) {
+    // Self-copies preserve memory only when no other thread can intervene.
+    if (threads)
+      throw Unsupported("an arbitrary loop header with threads");
     auto writes = analysis::headerWrites(*l);
     SmallVector<Term, 8> roots;
     for (const Value *root : writes.roots) {

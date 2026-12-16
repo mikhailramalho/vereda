@@ -367,13 +367,15 @@ static bool proposeRemainders(std::vector<Candidate> &out, Loop &loop, Value *va
   return !moduli.empty();
 }
 
-// When the increment is an expression such as i & 1, there may be
-// no merge of constants for offsets() to enumerate.
-static bool addsBit(Value *next, PHINode &phi, ScalarEvolution &se) {
+// For an update such as sum + (i & mask), offsets() has no merge of
+// constants to enumerate. The unsigned maximum suggests a scale for a
+// checked bound. Zero denotes no useful positive increment.
+static APInt incrementBound(Value *next, PHINode &phi, ScalarEvolution &se) {
   using namespace PatternMatch;
   Value *delta;
-  return match(next, m_c_Add(m_Specific(&phi), m_Value(delta))) &&
-         se.getUnsignedRangeMax(se.getSCEV(delta)).isOne();
+  if (match(next, m_c_Add(m_Specific(&phi), m_Value(delta))) && !isa<Constant>(delta))
+    return se.getUnsignedRangeMax(se.getSCEV(delta));
+  return APInt(phi.getType()->getIntegerBitWidth(), 0);
 }
 
 // Remainders are checked claims, including for unsigned updates that can wrap.
@@ -402,7 +404,8 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
         SmallPtrSet<Value *, 16> active;
         size_t before = deltas.size();
         if (!offsets(v, phi, loop, APInt(w, 0), active, deltas)) {
-          if (!unitLoop || phi.getType() != counter->phi->getType() || !addsBit(v, phi, se)) {
+          if (!unitLoop || phi.getType() != counter->phi->getType() ||
+              !incrementBound(v, phi, se).isOne()) {
             valid = false;
             break;
           }
@@ -456,6 +459,93 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
   }
 }
 
+// Recognize a unit counter tested either at the header or after its
+// update. For a countdown, the incoming counter supplies the total budget.
+static void countBounds(std::vector<Candidate> &out, Loop &loop, ScalarEvolution &se) {
+  using namespace PatternMatch;
+  BasicBlock *header = loop.getHeader(), *entry = loop.getLoopPreheader();
+  BasicBlock *exit = loop.getExitingBlock(), *latch = loop.getLoopLatch();
+  if (!entry || !latch || !exit || (exit != header && exit != latch))
+    return;
+  auto *branch = dyn_cast<CondBrInst>(exit->getTerminator());
+  auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+  if (!cmp)
+    return;
+  auto pred = loop.contains(branch->getSuccessor(0)) ? cmp->getPredicate()
+                                                     : cmp->getInversePredicate();
+  Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
+  if (loop.isLoopInvariant(tested)) {
+    std::swap(tested, limit);
+    pred = ICmpInst::getSwappedPredicate(pred);
+  }
+  if (!loop.isLoopInvariant(limit) || !tested->getType()->isIntegerTy() ||
+      !isa<Argument, Instruction, ConstantInt>(limit))
+    return;
+  PHINode *index = nullptr;
+  for (PHINode &p : header->phis())
+    if (&p == tested || (exit == latch && p.getIncomingValueForBlock(latch) == tested)) {
+      index = &p;
+      break;
+    }
+  if (!index || index->getType()->isIntegerTy(1))
+    return;
+  auto step = constantStep(*index, loop);
+  if (!step || (!step->isOne() && !step->isAllOnes()))
+    return;
+  bool down = step->isAllOnes(), post = index != tested;
+  Value *start = index->getIncomingValueForBlock(entry);
+  if (down) {
+    if (post || !match(limit, m_Zero()) || !isa<Argument, Instruction, ConstantInt>(start) ||
+        (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_SGT &&
+         pred != ICmpInst::ICMP_UGT))
+      return;
+  } else if (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_SLT &&
+             pred != ICmpInst::ICMP_ULT)
+    return;
+
+  bool proposedLimit = false;
+  for (PHINode &sum : header->phis()) {
+    if (&sum == index || sum.getType() != index->getType() ||
+        !match(sum.getIncomingValueForBlock(entry), m_Zero()))
+      continue;
+    APInt scale = incrementBound(sum.getIncomingValueForBlock(latch), sum, se);
+    if (scale.isZero() || scale.isAllOnes())
+      continue;
+    // remainderCandidates already covers a bit count under i <u n from zero.
+    if (!down && !post && pred == ICmpInst::ICMP_ULT && scale.isOne() && match(start, m_Zero()))
+      continue;
+    if (!down && !proposedLimit) {
+      auto c = unsignedLE(header, index, limit);
+      // A bottom test compares the updated counter. The strict bound
+      // must also hold before the first iteration, even if n can be zero.
+      if (post) {
+        unsigned w = c.allowed.front().getBitWidth();
+        c.allowed.front() = ConstantRange(APInt(w, 1), APInt::getSignedMinValue(w));
+      }
+      out.push_back(std::move(c));
+      proposedLimit = true;
+    }
+    // For an increasing index, s <= i suffices even when i starts at
+    // an outer counter. Dropping the start avoids a third symbolic term.
+    if (!down && scale.isOne()) {
+      out.push_back(unsignedLE(header, &sum, index));
+      continue;
+    }
+    // Propose sum <= scale * i or sum <= scale * (start - i).
+    // Even when start < i, scale * i + sum fits in bits + activeBits
+    // unsigned bits. Reserve a sign bit and use a standard witness width
+    // when possible. This leaves the actual program products unchanged.
+    unsigned w = std::max(64u, scale.getBitWidth() + scale.getActiveBits() + 1);
+    APInt factor = scale.zext(w);
+    Candidate c{header, {{down ? start : index, factor}, {&sum, APInt::getAllOnes(w)}},
+                {ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w))}};
+    if (down)
+      c.terms.emplace_back(index, -factor);
+    c.zeroExtendTerms = true;
+    out.push_back(std::move(c));
+  }
+}
+
 static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
                               ScalarEvolution &se, bool guardEntry);
 
@@ -497,9 +587,10 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   ScalarEvolution se(f, tli, ac, dt, li);
   std::vector<Candidate> out;
   for (Loop *l : li.getLoopsInPreorder()) {
-    if (additional)
+    if (additional) {
       remainderCandidates(out, *l, se);
-    else
+      countBounds(out, *l, se);
+    } else
       globalResidues(*l, out);
     struct Recurrence {
       Value *value;
