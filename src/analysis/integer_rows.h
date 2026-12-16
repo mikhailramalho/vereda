@@ -32,12 +32,17 @@ inline void primitive(std::vector<APInt> &row) {
   for (const APInt &x : row)
     w = std::max(w, x.getBitWidth() + 1);
   APInt gcd(w, 0);
-  for (const APInt &x : row)
+  for (const APInt &x : row) {
+    if (x.isZero())
+      continue;
     gcd = llvm::APIntOps::GreatestCommonDivisor(gcd, x.sext(w).abs());
+    if (gcd.isOne())
+      break;
+  }
   if (gcd.isZero())
     return;
   for (APInt &x : row)
-    x = compact(x.sext(w).sdiv(gcd));
+    x = gcd.isOne() ? compact(x) : compact(x.sext(w).sdiv(gcd));
 }
 
 // Restrict Z^columns by each equation in turn. Euclidean column operations
