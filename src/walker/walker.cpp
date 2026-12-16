@@ -483,7 +483,8 @@ public:
             global && global->isThreadLocal())
           throw Unsupported("thread-local storage in threaded program");
     if (auto *a = dyn_cast<AllocaInst>(&i);
-        a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !mutexType(a->getAllocatedType()))))
+        a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !syncStorageType(a->getAllocatedType()) &&
+          !namedSyncType(a->getAllocatedType(), "timespec"))))
       throw Unsupported("non-scalar local allocation in threaded program");
     if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
       Term allowed = threadResultAllowed(i, enc.value(cast->getPointerOperand()));
@@ -546,9 +547,20 @@ public:
     return true;
   }
 
-  static bool mutexType(Type *ty) {
+  static bool mutexType(Type *ty) { return namedSyncType(ty, "pthread_mutex_t"); }
+
+  static bool syncStorageType(Type *ty) {
     auto *type = dyn_cast<StructType>(ty);
-    return type && type->hasName() && type->getName().ends_with("pthread_mutex_t");
+    return type && type->hasName() &&
+        (type->getName().ends_with("pthread_mutex_t") ||
+         type->getName().ends_with("pthread_cond_t") ||
+         type->getName().ends_with("pthread_barrier_t") ||
+         type->getName().ends_with("sem_t"));
+  }
+
+  static bool namedSyncType(Type *ty, StringRef suffix) {
+    auto *type = dyn_cast<StructType>(ty);
+    return type && type->hasName() && type->getName().ends_with(suffix);
   }
 
   bool threadProves(Term guard, Term condition) {
@@ -722,6 +734,188 @@ public:
     return t.land(guard, valid);
   }
 
+  // Opaque POSIX objects use the same SC state namespace as mutexes.
+  // Invalid uses are admission obligations, never assumptions of validity.
+  Term otherSyncCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy() ||
+        !c.getType()->isIntegerTy(32))
+      throw Unsupported("invalid synchronization signature");
+    if (name == "__vereda_sync_cond_timeout") {
+      Term p = enc.value(c.getArgOperand(0));
+      Type *storage = nullptr;
+      bool readable = privateAddress(p);
+      for (const GlobalVariable &g : c.getModule()->globals())
+        if (mem.globalIfAny(&g) == p && g.isConstant()) {
+          storage = g.getValueType(); readable = true;
+        }
+      if (!storage)
+        for (const Function &f : *c.getModule())
+          for (const Instruction &i : instructions(f))
+            if (auto *a = dyn_cast<AllocaInst>(&i); a && enc.bound(a) == p)
+              storage = a->getAllocatedType();
+      auto *type = dyn_cast_or_null<StructType>(storage);
+      if (!readable || !type || !namedSyncType(type, "timespec") ||
+          type->getNumElements() != 2 || !type->getElementType(1)->isIntegerTy() ||
+          !threadProves(guard, mem.readable(st, p, mem.layout().getTypeAllocSize(type).getFixedValue())))
+        throw Unsupported("condition deadline needs live private or immutable timespec storage");
+      uint64_t offset = mem.layout().getStructLayout(type)->getElementOffset(1);
+      Term ns = mem.load(st, mem.advance(p, t.bv(offset, mem.pointerBits())), type->getElementType(1));
+      if (!threadProves(guard, t.ult(ns, t.bv(1000000000, ns.width()))))
+        throw Unsupported("condition deadline needs valid nanoseconds");
+      enc.bind(&c, t.bv(0, 32));
+      return guard;
+    }
+    bool sem = name.starts_with("sem_");
+    bool cond = name.contains("cond");
+    bool once = name.contains("once");
+    bool barrier = name.contains("barrier");
+    bool init = name.ends_with("_init");
+    bool resume = name == "__vereda_sync_barrier_resume";
+    bool condStart = name == "__vereda_sync_cond_check";
+    bool condResume = name == "__vereda_sync_cond_resume";
+    if (!sem && !cond && !once && !barrier)
+      throw Unsupported("unsupported synchronization operation");
+    if (!is_contained<StringRef>({"sem_init", "sem_wait", "sem_trywait", "sem_post",
+        "pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast",
+        "__vereda_sync_cond_check", "__vereda_sync_cond_resume", "__vereda_sync_once_enter", "__vereda_sync_once_done",
+        "__vereda_sync_barrier_init", "__vereda_sync_barrier_arrive",
+        "__vereda_sync_barrier_resume"}, name))
+      throw Unsupported("unsupported synchronization operation " + name.str());
+    unsigned args = init ? (cond ? 2 : 3) : (resume || condStart || condResume) ? 2 : 1;
+    if (c.arg_size() != args ||
+        (condStart && !c.getArgOperand(1)->getType()->isPointerTy()) ||
+        (init && !sem && !threadProves(guard, mem.equal(enc.value(c.getArgOperand(1)), mem.null()))) ||
+        (init && sem && !threadProves(guard, t.eq(enc.value(c.getArgOperand(1)), t.bv(0, 32)))))
+      throw Unsupported("synchronization attributes or signature");
+    Term p = enc.value(c.getArgOperand(0));
+    const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
+    if (!object || !offset || !offset->isZero())
+      throw Unsupported("synchronization needs resolved whole-object storage");
+    const GlobalVariable *global = nullptr;
+    for (const GlobalVariable &g : c.getModule()->globals())
+      if (mem.globalIfAny(&g) == p) global = &g;
+    const AllocaInst *local = nullptr;
+    if (!global)
+      for (const Function &f : *c.getModule())
+        for (const Instruction &i : instructions(f))
+          if (auto *a = dyn_cast<AllocaInst>(&i); a && enc.bound(a) == p) local = a;
+    auto found = llvm::find_if(syncObjects, [&](const auto &o) { return o.object == mem.object(p); });
+    StringRef family = sem ? "sem_t" : cond ? "pthread_cond_t" : once ? "once" : "pthread_barrier_t";
+    if (found == syncObjects.end()) {
+      Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
+      if (!type || (once ? !type->isIntegerTy(32) : !namedSyncType(type, family)) ||
+          (global && (!global->hasInitializer() || !global->getInitializer()->isNullValue() ||
+                      global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized())) ||
+          (!global && (!privateAddress(p) || (!init && !once))))
+        throw Unsupported("synchronization storage outside initialized scalar domain");
+      uint64_t bytes = mem.layout().getTypeAllocSize(type).getFixedValue();
+      if (!threadProves(guard, mem.readable(st, p, bytes)))
+        throw Unsupported("synchronization storage is not live");
+      if (once && local && !threadProves(guard, t.eq(mem.load(st, p, type), t.bv(0, 32))))
+        throw Unsupported("once control needs PTHREAD_ONCE_INIT");
+      for (const auto &event : events.events)
+        if (event.object == p)
+          throw Unsupported("raw synchronization storage access before first operation");
+      Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
+      syncObjects.push_back({mem.object(p), identity, family.str(), 0, bytes});
+      found = std::prev(syncObjects.end());
+    }
+    if (found->family != family)
+      throw Unsupported("overlapping synchronization object types");
+    Term identity = found->identity;
+    if (!threadProves(guard, mem.readable(st, p, found->bytes)))
+      throw Unsupported("synchronization storage is no longer live");
+    if (condResume) {
+      const APInt *ticket = t.constant(enc.value(c.getArgOperand(1)));
+      if (!ticket || ticket->getLimitedValue() >= condWaits.size())
+        throw Unsupported("invalid condition wait occurrence");
+      auto &wait = condWaits[ticket->getLimitedValue()];
+      if (wait.identity != identity || wait.thread != trace.thread)
+        throw Unsupported("invalid condition wait completion");
+      wait.end = trace.clock; wait.completed = guard;
+      enc.bind(&c, t.bv(0, 32));
+      return guard;
+    }
+    if (barrier && init) {
+      const APInt *count = t.constant(enc.value(c.getArgOperand(2)));
+      if (!count || count->isZero() || count->getLimitedValue() > INT32_MAX)
+        throw Unsupported("barrier needs a positive concrete count");
+      if (found->count && found->count != count->getZExtValue())
+        throw Unsupported("barrier count changes");
+      found->count = count->getZExtValue();
+    }
+    if (barrier && !found->count)
+      throw Unsupported("barrier needs initialization before construction of waits");
+    if (resume) {
+      Term ticket = enc.value(c.getArgOperand(1));
+      Term complete = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_barrier_complete");
+      Term choice = enc.fresh(Type::getInt32Ty(c.getContext()), "sc_barrier_serial");
+      barrierResumes.push_back({identity, ticket, t.land(guard, complete), trace.clock, choice, found->count});
+      threadRequire(t.land(guard, complete), t.ult(choice, t.bv(found->count, 32)));
+      Term serial = t.eq(t.urem(ticket, t.bv(found->count, 32)), choice);
+      enc.bind(&c, t.ite(serial, t.bv(uint32_t(-1), 32), t.bv(0, 32)));
+      return t.land(guard, complete);
+    }
+    size_t index = syncRead(identity, t.bv((cond || once) ? 0 : uint64_t(-1), 64), guard, trace.clock);
+    auto &e = events.events[index];
+    Term old = e.value, valid = t.boolean(true), result = t.bv(0, 32);
+    if (init) {
+      e.kind = concurrency::Event::Write;
+      e.value = sem ? t.zext(enc.value(c.getArgOperand(2)), 32) : t.bv(0, 64);
+      if (sem) valid = t.ule(e.value, t.bv(INT32_MAX, 64));
+    } else if (cond) {
+      if (condStart) {
+        Term mutex = enc.value(c.getArgOperand(1));
+        result = t.bv(condWaits.size(), 32);
+        condWaits.push_back({identity, mutex, guard, trace.clock, {}, t.boolean(false), trace.thread});
+      }
+      // Signal/broadcast and a spurious wakeup have the same finite-prefix
+      // reachability effects. Waiting still releases and reacquires the mutex.
+    } else if (once) {
+      e.kind = concurrency::Event::RMW;
+      e.readValue = old;
+      if (name.ends_with("_enter")) {
+        valid = t.lnot(t.eq(old, t.bv(1, 64)));
+        e.guard = t.land(guard, valid);
+        e.value = t.ite(t.eq(old, t.bv(0, 64)), t.bv(1, 64), old);
+        result = t.ite(t.eq(old, t.bv(0, 64)), t.bv(1, 32), t.bv(0, 32));
+      } else {
+        e.value = t.bv(2, 64);
+      }
+    } else {
+      valid = t.lnot(t.eq(old, t.bv(uint64_t(-1), 64)));
+      synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
+      e.kind = concurrency::Event::RMW;
+      e.readValue = old;
+      if (barrier) {
+        synchronizationInvalid.push_back(t.land(guard, t.ule(t.bv(UINT32_MAX, 64), old)));
+        e.value = t.add(old, t.bv(1, 64));
+        result = t.extract(old, 31, 0);
+        barrierArrivals.push_back(index);
+      } else if (name == "sem_post") {
+        synchronizationInvalid.push_back(t.land(guard, t.eq(old, t.bv(INT32_MAX, 64))));
+        e.value = t.add(old, t.bv(1, 64));
+      } else {
+        Term available = t.ult(t.bv(0, 64), old);
+        e.value = t.ite(available, t.sub(old, t.bv(1, 64)), old);
+        if (name == "sem_wait") {
+          valid = t.land(valid, available);
+          // Observe even a blocked attempt for initialization admission.
+          // Only the successful decrement is an indivisible transition.
+          auto completing = e;
+          completing.guard = t.land(guard, valid);
+          e.kind = concurrency::Event::Read;
+          e.value = old;
+          events.events.push_back(completing);
+        } else result = t.ite(available, t.bv(0, 32), t.bv(uint32_t(-1), 32));
+      }
+    }
+    if (init) synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
+    syncUses.push_back({index, init});
+    enc.bind(&c, result);
+    return t.land(guard, valid);
+  }
+
   // Fixed private aggregates remain private; only resolved scalar cells may
   // communicate. No aggregate access or symbolic shared index is admitted.
   static bool threadLocalType(Type *ty) {
@@ -785,8 +979,16 @@ public:
 
   bool mutexStorage(Value *pointer, Term p) {
     Value *base = getUnderlyingObject(pointer);
-    if (auto *g = dyn_cast<GlobalVariable>(base); g && mutexType(g->getValueType())) return true;
-    if (auto *a = dyn_cast<AllocaInst>(base); a && mutexType(a->getAllocatedType())) return true;
+    if (auto *g = dyn_cast<GlobalVariable>(base); g && syncStorageType(g->getValueType())) return true;
+    if (auto *a = dyn_cast<AllocaInst>(base); a && syncStorageType(a->getAllocatedType())) return true;
+    if (any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); })) return true;
+    if (auto *g = dyn_cast<GlobalVariable>(base))
+      for (const Function &fn : *g->getParent())
+        for (const Instruction &i : instructions(fn))
+          if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size())
+            if (auto *target = ir::calledFunction(*call); target &&
+                (target->getName() == "pthread_once" || target->getName().starts_with("sem_")) &&
+                getUnderlyingObject(call->getArgOperand(0)) == base) return true;
     return any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); });
   }
 
@@ -883,6 +1085,11 @@ public:
   }
 
   Term threadCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (name == "pthread_exit")
+      for (const Caller &caller : callStack)
+        if (const Function *f = ir::calledFunction(*caller.state.call);
+            f && f->getName() == "pthread_once")
+          throw Unsupported("pthread_exit from a once initializer requires control reset");
     if (is_contained<StringRef>({"pthread_mutex_init", "pthread_mutex_lock",
                                  "pthread_mutex_unlock", "pthread_mutex_trylock"}, name))
       return mutexCall(c, name, guard, st);
@@ -1155,7 +1362,46 @@ public:
       }
     if (events.events.size() >= UINT32_MAX)
       throw Unsupported("atomic occurrence token capacity");
+    for (const auto &a : condWaits)
+      for (const auto &b : condWaits) {
+        if (&a == &b || a.identity != b.identity || mem.equal(a.mutex, b.mutex) == t.boolean(true)) continue;
+        Term aBeforeEndB = b.end ? t.lor(t.lnot(b.completed), t.ult(a.start, b.end)) : t.boolean(true);
+        Term bBeforeEndA = a.end ? t.lor(t.lnot(a.completed), t.ult(b.start, a.end)) : t.boolean(true);
+        synchronizationInvalid.push_back(t.land(a.guard, t.land(b.guard,
+            t.land(t.lnot(mem.equal(a.mutex, b.mutex)), t.land(aBeforeEndB, bBeforeEndA)))));
+      }
+    for (const auto &resume : barrierResumes) {
+      Term complete = t.boolean(false);
+      for (size_t index : barrierArrivals) {
+        const auto &arrival = events.events[index];
+        if (arrival.object != resume.identity) continue;
+        Term last = t.eq(t.urem(t.extract(arrival.readValue, 31, 0), t.bv(resume.count, 32)),
+                         t.bv(resume.count - 1, 32));
+        Term group = t.eq(t.udiv(resume.ticket, t.bv(resume.count, 32)),
+                         t.udiv(t.extract(arrival.readValue, 31, 0), t.bv(resume.count, 32)));
+        complete = t.lor(complete, t.land(arrival.guard,
+            t.land(last, t.land(group, t.ult(arrival.clock, resume.clock)))));
+      }
+      threadRequire(resume.guard, complete);
+      for (const auto &other : barrierResumes)
+        if (other.identity == resume.identity) {
+          Term same = t.eq(t.udiv(resume.ticket, t.bv(resume.count, 32)),
+                           t.udiv(other.ticket, t.bv(resume.count, 32)));
+          threadRequire(t.land(resume.guard, t.land(other.guard, same)),
+                        t.eq(resume.choice, other.choice));
+        }
+    }
     concurrency::sequentiallyConsistent(t, events);
+    for (auto [index, init] : syncUses) {
+      if (!init) continue;
+      const auto &e = events.events[index];
+      for (auto [other, unused] : syncUses) {
+        const auto &before = events.events[other];
+        if (other != index && before.object == e.object)
+          synchronizationInvalid.push_back(t.land(e.guard, t.land(before.guard,
+                                                    t.ult(before.clock, e.clock))));
+      }
+    }
     for (auto [index, init] : mutexUses) {
       if (!init) continue;
       const auto &e = events.events[index];
@@ -6817,6 +7063,8 @@ private:
     };
     // Before spawn the ordinary sequential semantics is exact. Do not
     // invent results for unsupported pthread operations (notably TLS).
+    if (opts.sequentialThreadPrefix && name.starts_with("sem_"))
+      return cutThreadPrefix("execution beyond unsupported call " + name.str());
     if (opts.sequentialThreadPrefix && name.starts_with("pthread_")) {
       bool init = name == "pthread_mutex_init" || name == "pthread_cond_init";
       if (init && c.use_empty() && c.arg_size() == 2 &&
@@ -6867,6 +7115,10 @@ private:
       return guard;
     }
 
+    if (name == "__vereda_threaded") {
+      enc.bind(&c, t.bv(threads ? 1 : 0, 32));
+      return guard;
+    }
     if (threads) {
       if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
         processExits.push_back(currentEvent);
@@ -6876,10 +7128,16 @@ private:
           c.getArgOperand(0)->getType()->isPointerTy()) {
         Term p = enc.value(c.getArgOperand(0));
         if (privateAddress(p) && mutexStorage(c.getArgOperand(0), p) &&
-            none_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }))
+            none_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }) &&
+            none_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); }))
           return guard;
       }
-      if (name.starts_with("pthread_"))
+      if (name.starts_with("__vereda_sync_") || name.starts_with("sem_") ||
+          is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast"}, name))
+        return otherSyncCall(c, name, guard, st);
+      bool syncModel = is_contained<StringRef>({"pthread_once", "pthread_cond_wait",
+          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait"}, name);
+      if (name.starts_with("pthread_") && !syncModel)
         return threadCall(c, name, guard, st);
       if (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") {
         if (c.arg_size() != 0 || !c.getType()->isVoidTy())
@@ -6900,7 +7158,7 @@ private:
         throw Unsupported("unmodelled threaded call " + name.str());
       if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
-          name != "reach_error")
+          name != "reach_error" && !syncModel)
         throw Unsupported("library model outside threaded scalar domain: " + name.str());
       if (name.starts_with("llvm.mem") || name.starts_with("llvm.va"))
         throw Unsupported("aggregate memory in threaded program");
@@ -9886,7 +10144,8 @@ private:
       if (threads && mutexStorage(w->getPointerOperand(), p)) {
         // Local storage initialization, including the IR preparer's nondet
         // leaf stores, precedes dynamic init and supplies no mutex state.
-        bool initialized = any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); });
+        bool initialized = any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }) ||
+            any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); });
         uint64_t bytes = mem.layout().getTypeStoreSize(v->getType()).getFixedValue();
         if (initialized || !privateAddress(p) ||
             !threadProves(guard, mem.readable(st, p, bytes)))
@@ -10781,6 +11040,14 @@ private:
   struct MutexCertificate { unsigned thread; Term identity, held, initialized; };
   std::vector<MutexCertificate> mutexCertificates;
   std::vector<std::pair<size_t, bool>> mutexUses;
+  struct SyncObject { Term object, identity; std::string family; uint64_t count, bytes; };
+  std::vector<SyncObject> syncObjects;
+  std::vector<std::pair<size_t, bool>> syncUses;
+  struct CondWait { Term identity, mutex, guard, start, end, completed; unsigned thread; };
+  std::vector<CondWait> condWaits;
+  std::vector<size_t> barrierArrivals;
+  struct BarrierResume { Term identity, ticket, guard, clock, choice; uint64_t count; };
+  std::vector<BarrierResume> barrierResumes;
   std::vector<Term> synchronizationInvalid;
   Function *threadMain = nullptr;
   Term threadAttempt;
