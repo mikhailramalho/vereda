@@ -294,10 +294,34 @@ def merge(args):
     print(f"Merged {len(records)} unchanged REGRESS_STATS records")
 
 
+def collect(args):
+    """Publish available measurements independently of the required audit."""
+    plan = read(args.plan)
+    validate(plan)
+    names = {t["name"] for t in plan["tests"]}
+    records, filenames = {}, set()
+    for path in sorted(args.results.glob("*/stats/*.json")):
+        data = read(path)
+        if not {"test", "wall", "walk", "solve", "peak", "verdict"} <= data.keys():
+            raise ValueError("incomplete REGRESS_STATS record")
+        if data["test"] not in names:
+            raise ValueError("stats outside inventory")
+        if data["test"] in records or path.name in filenames:
+            raise ValueError("duplicate stats")
+        records[data["test"]] = (path.name, data)
+        filenames.add(path.name)
+    if not records:
+        raise ValueError("no shard statistics")
+    args.output.mkdir(parents=True, exist_ok=False)
+    for name, data in records.values():
+        write(args.output / name, data)
+    print(f"Collected {len(records)} available REGRESS_STATS records")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, function in (("pack", pack), ("restore", restore), ("run", execute), ("merge", merge)):
+    for name, function in (("pack", pack), ("restore", restore), ("run", execute), ("merge", merge), ("collect", collect)):
         p = sub.add_parser(name)
         p.set_defaults(function=function)
         p.add_argument("--plan", type=Path, default=Path("regression-plan.json"))
@@ -312,7 +336,7 @@ def main():
         if name == "run":
             p.add_argument("--index", type=int, required=True)
             p.add_argument("--output", type=Path, default=Path("shard-result"))
-        if name == "merge":
+        if name in ("merge", "collect"):
             p.add_argument("--results", type=Path, default=Path("shard-results"))
             p.add_argument("--output", type=Path, default=Path("regress-stats"))
     args = parser.parse_args()
