@@ -7,6 +7,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -134,11 +135,27 @@ Address address(const Value *ptr, const DataLayout &dl, const CallBase *site = n
   return {base, offset};
 }
 
-const Function *straightLine(const CallBase &call) {
+using WriterOrder = SmallVector<const BasicBlock *>;
+using Writers = MapVector<const CallBase *, WriterOrder>;
+
+// Reverse postorder is topological unless an edge goes back to a visited
+// block. Keep the ordinary unknown-write transfer for cyclic helpers.
+WriterOrder writerOrder(const CallBase &call) {
   auto *f = ir::calledFunction(call);
-  return f && f != call.getFunction() && f->size() == 1 &&
-                 isa<ReturnInst>(f->front().getTerminator())
-             ? f : nullptr;
+  if (!f || f == call.getFunction() || f->isDeclaration())
+    return {};
+  WriterOrder order;
+  DenseSet<const BasicBlock *> seen;
+  for (auto *block : ReversePostOrderTraversal<const Function *>(f)) {
+    seen.insert(block);
+    if (succ_empty(block) && !isa<ReturnInst>(block->getTerminator()))
+      return {};
+    for (auto *dest : successors(block))
+      if (seen.contains(dest))
+        return {};
+    order.push_back(block);
+  }
+  return order;
 }
 
 bool writesMemory(const Instruction &i) {
@@ -152,7 +169,7 @@ bool writesMemory(const Instruction &i) {
 // Include exit loads so a helper that updates both fields needs no reads
 // in the caller's loop. Only allocate columns for cells we can update.
 MapVector<unsigned, SmallVector<const LoadInst *>>
-loopCells(Loop &loop, const DenseSet<const Value *> *needed) {
+loopCells(Loop &loop, const DenseSet<const Value *> *needed, Writers &writers) {
   const auto &dl = loop.getHeader()->getModule()->getDataLayout();
   std::set<Address> stored;
   auto collect = [&](const Instruction &i, const CallBase *site) {
@@ -163,10 +180,13 @@ loopCells(Loop &loop, const DenseSet<const Value *> *needed) {
   for (auto *block : loop.blocks())
     for (auto &i : *block) {
       collect(i, nullptr);
-      if (auto *call = dyn_cast<CallBase>(&i))
-        if (auto *f = straightLine(*call))
-          for (auto &inst : f->front())
-            collect(inst, call);
+      if (auto *call = dyn_cast<CallBase>(&i); call && writesMemory(i))
+        if (auto order = writerOrder(*call); !order.empty()) {
+          for (auto *b : order)
+            for (auto &inst : *b)
+              collect(inst, call);
+          writers.try_emplace(call, std::move(order));
+        }
     }
   MapVector<unsigned, SmallVector<const LoadInst *>> descriptors;
   if (stored.empty())
@@ -191,6 +211,7 @@ struct Hull {
   DenseMap<const Value *, unsigned> index;
   const DataLayout &dl;
   std::map<Address, unsigned> cells;
+  const Writers &writers;
   bool entryFunction;
   unsigned phiEnd = 0;
   unsigned headerSize = 0;
@@ -230,8 +251,10 @@ struct Hull {
     values.push_back(v);
   }
   Hull(Loop &l, unsigned w, const DenseSet<const Value *> *selection,
-       ArrayRef<const LoadInst *> descriptors, bool entry)
-      : loop(l), width(w), dl(l.getHeader()->getModule()->getDataLayout()), entryFunction(entry) {
+       ArrayRef<const LoadInst *> descriptors, const Writers &writers,
+       bool entry)
+      : loop(l), width(w), dl(l.getHeader()->getModule()->getDataLayout()),
+        writers(writers), entryFunction(entry) {
     // Only coordinates read by a retained transfer can affect the header
     // projection. Unsupported instructions introduce independent directions;
     // their operands do not participate in that transfer. In particular, do
@@ -241,7 +264,6 @@ struct Hull {
     for (auto &p : l.getHeader()->phis())
       if (!selection || selection->contains(&p))
         todo.push_back(&p);
-    SmallVector<const Function *> callees;
     if (!descriptors.empty()) {
       for (auto *load : descriptors)
         cells.try_emplace(address(load->getPointerOperand(), dl), ~0u);
@@ -251,11 +273,9 @@ struct Hull {
               cells.contains(address(store->getPointerOperand(), dl)))
             todo.push_back(store->getValueOperand());
           if (auto *call = dyn_cast<CallBase>(&i))
-            if (auto *f = straightLine(*call)) {
-              callees.push_back(f);
+            if (writers.contains(call))
               for (auto &arg : call->args())
                 todo.push_back(arg);
-            }
         }
     }
     while (!todo.empty()) {
@@ -300,17 +320,21 @@ struct Hull {
     for (auto *b : l.blocks())
       for (auto &i : *b)
         add(&i);
-    // A straight-line callee reuses the same temporary coordinates on
+    // A callee reuses the same temporary coordinates on
     // each call. Bind its formals before evaluating the instructions.
-    for (auto *f : callees) {
+    if (cells.empty())
+      return;
+    for (const auto &[call, order] : writers) {
+      auto *f = order.front()->getParent();
       for (auto &arg : f->args()) {
         needed.insert(&arg);
         add(&arg);
       }
-      for (auto &i : f->front()) {
-        needed.insert(&i);
-        add(&i);
-      }
+      for (auto *block : order)
+        for (auto &i : *block) {
+          needed.insert(&i);
+          add(&i);
+        }
     }
   }
   std::optional<Row> expression(const Value *v) const {
@@ -473,15 +497,15 @@ struct Hull {
   void transfer(Space &state, const Instruction &i, const CallBase *site = nullptr) const {
     if (!cells.empty() && writesMemory(i)) {
       auto *call = dyn_cast<CallBase>(&i);
-      auto *f = call && !site ? straightLine(*call) : nullptr;
-      if (f) {
-        for (auto &arg : f->args())
+      auto writer = call && !site ? writers.find(call) : writers.end();
+      if (writer != writers.end()) {
+        const auto &order = writer->second;
+        for (auto &arg : order.front()->getParent()->args())
           if (auto it = index.find(&arg); it != index.end()) {
             auto *actual = ir::calledArgument(*call, arg);
             assign(state, {{it->second, actual ? expression(actual) : std::nullopt}});
           }
-        for (auto &inst : f->front())
-          transfer(state, inst, call);
+        replay(state, *call, order);
       } else
         write(state, i, site);
     }
@@ -503,6 +527,32 @@ struct Hull {
                    expression(select->getFalseValue()));
     else
       assign(state, {{j, arithmetic(i)}});
+  }
+
+  // Every predecessor contributes before its successor runs. Apply phis
+  // on each incoming edge and join the effects of all normal returns.
+  void replay(Space &state, const CallBase &call, const WriterOrder &order) const {
+    if (order.size() == 1) {
+      for (auto &inst : *order.front())
+        transfer(state, inst, &call);
+      return;
+    }
+    DenseMap<const BasicBlock *, Space> incoming;
+    incoming[order.front()] = std::move(state);
+    state = {};
+    for (auto *block : order) {
+      Space out = std::move(incoming[block]);
+      for (auto &inst : *block)
+        if (!isa<PHINode>(inst))
+          transfer(out, inst, &call);
+      if (isa<ReturnInst>(block->getTerminator()))
+        state.join(out);
+      for (auto *dest : successors(block)) {
+        Space edge = out;
+        phis(edge, dest, block);
+        incoming[dest].join(edge);
+      }
+    }
   }
 
   // Only the entry function starts from the module initializers. On
@@ -528,7 +578,7 @@ struct Hull {
         write(state, i, nullptr);
   }
 
-  void phis(Space &s, BasicBlock *dest, BasicBlock *pred) const {
+  void phis(Space &s, const BasicBlock *dest, const BasicBlock *pred) const {
     std::vector<std::pair<unsigned, std::optional<Row>>> updates;
     for (auto &p : dest->phis())
       if (auto it = index.find(&p); it != index.end())
@@ -637,12 +687,13 @@ void analyze(Function &f, bool entry, std::vector<Candidate> &out,
       if (p.getType()->isIntegerTy() && (!needed || needed->contains(&p)) &&
           !llvm::is_contained(widths, p.getType()->getIntegerBitWidth()))
         widths.push_back(p.getType()->getIntegerBitWidth());
-    auto descriptors = loopCells(*loop, needed);
+    Writers writers;
+    auto descriptors = loopCells(*loop, needed, writers);
     for (auto &[w, loads] : descriptors)
       if (!llvm::is_contained(widths, w))
         widths.push_back(w);
     for (unsigned w : widths) {
-      Hull hull(*loop, w, needed, descriptors[w], entry);
+      Hull hull(*loop, w, needed, descriptors[w], writers, entry);
       if (stats) {
         ++stats->hulls;
         stats->coordinates += hull.values.size();
