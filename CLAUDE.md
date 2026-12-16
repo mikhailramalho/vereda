@@ -86,8 +86,13 @@ output included (a loop unrolled under `--no-incremental-bmc` without `--unwind`
 a line per iteration); one stopped there counts as timed out.
 Every test also runs under a memory limit (`REGRESS_MEMORY_LIMIT`, 4096 MB of address
 space); going past it fails the test, except a KNOWNBUG one, and `--mark` leaves its mode
-alone. CI runs 4 tests at a time, one per core of its 16 GB runner, longest first by
-the times of main's last run.
+alone. CI builds once, then runs the complete CTest inventory on four balanced
+shards, each with four workers and the same timeout and memory limits. Main's
+per-test stats guide longest-first placement; missing stats use a deterministic
+complete partition. The required `regression` aggregate checks every shard and
+the separate guard-mutation job, audits executed/skipped counts, rejects skipped
+CORE tests, and merges the stats for bench. Ordinary and mutation builds use
+persistent compiler caches.
 When adding a flag that has an ESBMC equivalent, add it to the tables in that script.
 
 With `REGRESS_STATS=<dir>` set, `tests/run.py` records each test's wall, walk and

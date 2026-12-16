@@ -1,11 +1,7 @@
 name: Tests
 
-# Changes only to docs/ or Markdown files run no tests, and neither does a
-# push to a pull request that, since the last head whose regression passed,
-# changes only those. regression is a
-# required check for landing a pull request, so on pull requests the
-# workflow always starts and the job is skipped instead: a skipped job counts
-# as passed, a workflow that never ran leaves the check pending.
+# Docs-only pushes to main need no new numbers. Every open pull request runs
+# the complete inventory and guard mutations; regression is the required gate.
 on:
   push:
     branches: [main]
@@ -27,156 +23,202 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
+# Change this one constant to resize the complete regression matrix.
+env:
+  REGRESSION_SHARDS: 4
+  CI_BUILD_OPTIONS: >-
+    -DDOWNLOAD_DEPENDENCIES=ON
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: 500M
+
 jobs:
-  changes:
+  prepare:
     if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     outputs:
-      code: ${{ steps.files.outputs.code }}
-      guards: ${{ steps.files.outputs.guards }}
+      shards: ${{ steps.matrix.outputs.shards }}
     steps:
-      - id: files
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          ACTION: ${{ github.event.action }}
-          BRANCH: ${{ github.event.pull_request.head.ref }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        # Only a file list read in full can say false: the files API lists up
-        # to 3000 (a diff, at most 300), and any failure leaves code true, so
-        # regression runs and this job still passes.
+      - id: matrix
         run: |
-          code=true
-          guards=true
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
-                      --jq '.[].filename') || files=
-            # 3000 files may be a list cut short, so it proves nothing.
-            if [ -n "$files" ] && [ "$(wc -l <<< "$files")" -lt 3000 ] &&
-               ! grep -qvE '^docs/|\.md$' <<< "$files"; then
-              code=false
-            fi
-            if [ -n "$files" ] && [ "$(wc -l <<< "$files")" -lt 3000 ] &&
-               ! grep -qE '^(src/(walker|analysis|driver)/|tests/(vereda/kinduction_|guard_mutation|check_guard_mutation|run.py|CMakeLists.txt)|[.]github/workflows/tests.yml)' <<< "$files"; then
-              guards=false
-            fi
-          fi
-          # A push after a passing run tests nothing new when everything since
-          # that run's head is docs: its regression result still holds. The
-          # compare API lists at most 300 files, so 300 proves nothing.
-          if [ "$code" = true ] && [ "$ACTION" = synchronize ]; then
-            passed=
-            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=pull_request&branch=$BRANCH&per_page=30" \
-                           --jq ".workflow_runs[] | select(.head_sha != \"$HEAD\") | \"\(.id):\(.head_sha)\""); do
-              if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${run%%:*}/jobs" \
-                        --jq '.jobs[] | select(.name == "regression") | .conclusion')" = success ]; then
-                passed=${run#*:}
-                break
-              fi
-            done
-            if [ -n "$passed" ] &&
-               since=$(gh api "repos/$GITHUB_REPOSITORY/compare/$passed...$HEAD" \
-                         --jq 'select(.status == "ahead") | .files[].filename') &&
-               [ -n "$since" ] && [ "$(wc -l <<< "$since")" -lt 300 ] &&
-               ! grep -qvE '^docs/|\.md$' <<< "$since"; then
-              echo "Only docs changed since $passed, whose regression passed"
-              code=false
-            fi
-          fi
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "guards=$guards" >> "$GITHUB_OUTPUT"
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json, os
+          count = int(os.environ["REGRESSION_SHARDS"])
+          assert count > 0
+          print("shards=" + json.dumps(list(range(count))))
+          PYTHON
 
-  regression:
-    needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.code != 'false' }}
+  build:
+    needs: prepare
+    if: ${{ !cancelled() && github.event.action != 'closed' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      # LLVM 23 from apt.llvm.org (the image has 16 to 18). Configure finds it
-      # in /usr/lib/llvm-23 and downloads only camada; its libraries are
-      # plain objects, so links need no ThinLTO step.
-      # The step has hung for hours (twice on 2026-11-24); fail it instead.
       - name: Install packages
         timeout-minutes: 20
-        run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
-          # The runner image's Microsoft repository has failed with 403 Forbidden;
-          # nothing here comes from it.
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          sudo apt-get update
-          sudo apt-get install -y ninja-build python3-yaml zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib clang-23 lld-23 llvm-23-dev libpolly-23-dev
-
+        run: bash contrib/ci/install.sh build
+      - id: cache-key
+        run: python3 contrib/ci/cache-key.py
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-build-${{ steps.cache-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-build-${{ steps.cache-key.outputs.key }}-
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
-
+        run: cmake -S . -B build -G Ninja $CI_BUILD_OPTIONS
       - name: Build
         run: ninja -C build
+      - name: Compiler cache statistics
+        run: ccache --show-stats
 
-      - name: Check k-induction guard mutations
-        if: needs.changes.outputs.guards != 'false'
-        run: cmake --build build --target check-guard-mutation
-
+      # Scheduling advice only. Inaccessible/expired stats use deterministic
+      # complete fallback placement; no historical data controls inclusion.
+      - name: Get main's scheduling costs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow tests.yml --branch main --event push \
+                 --status success --limit 1 --json databaseId -q '.[0].databaseId') || id=
+          if [ -n "$id" ]; then
+            gh run download "$id" -R "$GITHUB_REPOSITORY" -n regress-stats -D main-stats || rm -rf main-stats
+          fi
+      - name: Pack complete regression build and balanced manifests
+        run: |
+          python3 contrib/ci/regression.py pack --count "$REGRESSION_SHARDS" --sha "$GITHUB_SHA"
+          /usr/lib/llvm-23/bin/clang --version > build-provenance.txt
+          /usr/lib/llvm-23/bin/llvm-config --version >> build-provenance.txt
+          cat cmake/Dependencies.cmake >> build-provenance.txt
+          echo "$GITHUB_SHA $CI_BUILD_OPTIONS" >> build-provenance.txt
+          sha256sum regression-build.tar.zst >> build-provenance.txt
       - uses: actions/upload-artifact@v4
-        if: failure() && needs.changes.outputs.guards != 'false'
         with:
-          name: guard-mutation
+          name: regression-build
+          compression-level: 0
+          path: regression-build.tar.zst
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regression-plan
           path: |
-            build/scratch/guard-mutation/*.log
-            build/scratch/guard-mutation/results.json
-
-      # The binary and the models it finds next to it, so that bench builds
-      # neither head (this run's, on a pull request) nor base (the run of the
-      # base commit's push to main).
+            regression-plan.json
+            build-provenance.txt
+          retention-days: 7
+          if-no-files-found: error
+      # Preserve the existing bench binary artifact contract.
       - name: Pack the binary
         run: |
           mkdir tool
           strip -o tool/vereda build/vereda
           cp build/models-32.bc build/models-64.bc tool/
           tar -cf vereda.tar tool
-
       - uses: actions/upload-artifact@v4
         with:
           name: vereda
           path: vereda.tar
           retention-days: 30
 
-      # ctest runs the tests that took longest last time first, from the
-      # cost file it keeps in the build directory, so the slowest ones do not
-      # all end up at the end. Main's runs save it; every run restores the
-      # newest one it can see.
-      - name: Restore the tests' last times
-        uses: actions/cache/restore@v4
+  regression-shard:
+    needs: [prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime and frontend packages
+        timeout-minutes: 20
+        run: bash contrib/ci/install.sh runtime
+      - uses: actions/download-artifact@v4
         with:
-          path: build/Testing/Temporary/CTestCostData.txt
-          key: ctest-cost-${{ github.run_id }}
-          restore-keys: ctest-cost-
-
-      - name: Test
-        # Four at a time, one per core. Each test may use up to
-        # REGRESS_MEMORY_LIMIT (4 GB of address space), but the largest peak
-        # so far is under 2 GB of the runner's 16 GB. Each test's time and
-        # memory go to REGRESS_STATS, which bench compares with the base's.
+          name: regression-build
+      - uses: actions/download-artifact@v4
+        with:
+          name: regression-plan
+      - name: Verify and restore the full registration and outputs
+        run: python3 contrib/ci/regression.py restore --sha "$GITHUB_SHA"
+      - name: Test complete shard at four workers
         env:
-          REGRESS_STATS: ${{ github.workspace }}/regress-stats
-        run: ctest --test-dir build -j4 --output-on-failure
-
-      - name: Save the tests' times
-        if: always() && github.event_name == 'push'
-        uses: actions/cache/save@v4
-        with:
-          path: build/Testing/Temporary/CTestCostData.txt
-          key: ctest-cost-${{ github.run_id }}
-
-      - name: Upload the tests' time and memory
+          REGRESS_STATS: ${{ github.workspace }}/shard-result/stats
+        run: python3 contrib/ci/regression.py run --index "${{ matrix.shard }}"
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
+        with:
+          name: regression-shard-${{ matrix.shard }}
+          path: shard-result/
+          retention-days: 7
+          if-no-files-found: error
+
+  guard-mutations:
+    needs: [prepare, build]
+    # After the ordinary build, this starts alongside the shards, on its own
+    # runner. Every successful build requires this gate.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install packages
+        timeout-minutes: 20
+        run: bash contrib/ci/install.sh build
+      - id: cache-key
+        run: python3 contrib/ci/cache-key.py
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-guards-${{ steps.cache-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-guards-${{ steps.cache-key.outputs.key }}-
+      - name: Configure guard dependencies
+        run: cmake -S . -B build -G Ninja $CI_BUILD_OPTIONS
+      - name: Check k-induction guard mutations
+        run: cmake --build build --target check-guard-mutation
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: guard-mutation
+          path: |
+            build/scratch/guard-mutation/*.log
+            build/scratch/guard-mutation/results.json
+
+  # Keep the branch protection check name. A missing/cancelled/failed matrix
+  # member or required guard job must never become a successful gate.
+  regression:
+    needs: [prepare, build, regression-shard, guard-mutations]
+    if: ${{ always() && github.event.action != 'closed' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all upstream gates
+        env:
+          PREPARE: ${{ needs.prepare.result }}
+          BUILD: ${{ needs.build.result }}
+          SHARDS: ${{ needs.regression-shard.result }}
+          GUARDS: ${{ needs.guard-mutations.result }}
+        run: |
+          test "$PREPARE" = success
+          test "$BUILD" = success
+          test "$SHARDS" = success
+          test "$GUARDS" = success
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: regression-plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: regression-shard-*
+          path: shard-results
+      - name: Audit coverage and merge statistics
+        run: python3 contrib/ci/regression.py merge
+      - uses: actions/upload-artifact@v4
         with:
           name: regress-stats
           path: regress-stats/
           retention-days: 30
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   # Catches performance changes across the whole suite. It takes the head's
   # numbers from regression above (each test's time and memory), then the

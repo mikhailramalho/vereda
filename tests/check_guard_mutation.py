@@ -128,7 +128,9 @@ def main():
         configure.append("-DLLVM_DIR=" + args.llvm_dir)
     if shutil.which("ccache"):
         configure += ["-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"]
-    os.environ["CCACHE_DIR"] = str(work / "ccache")
+    # CI supplies a persistent cache; local runs retain their private cache.
+    os.environ.setdefault("CCACHE_DIR", str(work / "ccache"))
+    os.environ["CCACHE_BASEDIR"] = str(tree)
     os.environ["CCACHE_TEMPDIR"] = str(temporary)
     try:
         if run(configure, "configure.log"):
