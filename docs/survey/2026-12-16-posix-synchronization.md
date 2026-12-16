@@ -55,8 +55,47 @@ nanoseconds. They return zero or ETIMEDOUT after reacquiring. Arbitrary elapsed
 time between events permits either outcome; there is no modeled wall clock.
 Invalid or unsupported deadline storage remains UNKNOWN. General aggregate
 initialization is still outside the threaded memory domain; the private deadline
-regressions initialize its scalar members directly. A predicate loop that can
-keep waking spuriously still needs the existing unwinding coverage obligation.
+regressions initialize its scalar members directly.
+
+### Review rework: unbounded predicate loops
+
+The review's data predicate, single predicate and two-waiter broadcast loops
+all leave a reachable backedge at every finite bound. A waiter may repeatedly
+release and reacquire the mutex before the producer is scheduled, observing the
+unchanged predicate each time. Signalling does not rule out these spurious
+returns. Consequently a larger finite ledger cannot discharge coverage; neither
+a signal token nor assuming eventual progress is a sound safety proof.
+
+Wait construction now records enclosing loops, including callers through helper
+functions. Loops with a SCEV constant maximum retain ordinary finite unwinding.
+An open cut of any other loop containing a wait carries an explicit condition
+coverage obligation. At each bound the regular solver first checks the program's
+own properties with the cut in place. A satisfiable violation returns FAILED:
+the cut omits later iterations and cannot invent a bounded execution. Only
+after finding no violation does the solver query coverage against the complete
+SC constraints. A reachable wait cut returns UNKNOWN with the reason
+`unbounded condition-wait loop: spurious wakeups require a loop invariant`.
+An unreachable cut permits ordinary verification. This order applies to explicit
+bounds, default incremental BMC and nonincremental unrolling; the latter exposes
+the obligation at the next backedge. Ordinary loop and recursion cuts retain
+their bound-cut classification and continue to deepen.
+
+The second review rework removes the earlier admission-first driver query,
+which had hidden real counterexamples in the data and broadcast false twins.
+All three false twins must return FAILED at bound one, while the three safe
+programs retain explicit UNKNOWN without deepening. Finite timed-wait loops and
+unreachable helper wait loops remain provable. There is no new bound, retry
+count, fairness assumption or time-dependent switch. No spurious execution is
+removed from a safety proof. Measurements for this correction are recorded in
+`2026-12-16-wait-cut-counterexamples.md`.
+
+The six reviewer programs are regression inputs, with sanitizer-native rendezvous
+for the false cases instead of sleeps. A native expired timed wait replays the
+allowed unprompted return; a held writer exposes the unpublished data; a barrier
+between reads and writes forces the broadcast lost update. The five vacuous false
+regressions now depend on actual semaphore return/count transitions, publication
+after a posted semaphore or completed barrier, ETIMEDOUT, and an unchanged
+predicate after an unprompted wait return. None uses an unconditional error.
 
 ## Semaphores
 
@@ -108,17 +147,17 @@ The corresponding regression must remain UNKNOWN.
 
 ## Measurements and native confirmation
 
-Thirty-three regressions cover successful and blocked waits, trywait, dynamic and
+The original thirty-three regressions cover successful and blocked waits, trywait, dynamic and
 private storage, mutex release/reacquisition, broadcast, timed and spurious
 returns, reusable barriers, arbitrary unique serial returns, competing once
-callers and invalid-use admission. The native harness compiles all 187 SC C
+callers and invalid-use admission. Before this rework, the native harness compiled all 187 SC C
 sources with ASan and UBSan. Safe cases exit normally and false cases reach the
 error hook. Unknown cases execute a valid native branch. The spurious replay
 uses a native timed release/reacquisition to force an allowed unprompted wakeup;
 the once replay completes real workers in a fixed order. POSIX handshakes force
 the other relevant schedules without native data races.
 
-The imported 386-test selection is measured with both binaries, with 60 seconds
+The original imported 386-test selection was measured with both binaries, with 60 seconds
 and at most 8 GiB per verifier, using the exact registered test commands.
 Only two verification verdicts change: pthread_once and
 barrier_deadlock_no_check change from UNKNOWN to TRUE. Both are promoted to CORE.
@@ -128,8 +167,9 @@ main has 41 TRUEs and 88 UNKNOWNs, and the change has 43 TRUEs and 86 UNKNOWNs.
 Both retain 212 runner entries without a verdict and one timeout. Such entries
 are not proofs.
 
-All 39 active unreach-call tasks in the pthread directories that actually call
-these APIs are measured, excluding declaration-only matches and pthread-wmm.
+The original study also measured all 39 active unreach-call tasks in the pthread
+directories that actually call these APIs, excluding declaration-only matches
+and pthread-wmm.
 Their declared ILP32/LP64 data models are honored. Main gives 9 TRUE, 6 FALSE and
 24 UNKNOWN. The change gives 16 TRUE, 10 FALSE, 9 UNKNOWN and 4 timeouts.
 There are no wrong answers. Seven new TRUEs are barrier coverage/blocking cases.
@@ -138,8 +178,13 @@ and two-waiters. The native harness also compiles these exact benchmark sources
 with sanitizers, chooses top=1, and uses their real barriers to force every
 participant through to the error hook. All four replay successfully.
 
-Local timings are guides only. Exported witnesses
-were not independently validated. Races, deadlock reporting, general shared
-arrays/heap and unsupported pthread facilities are not certified by this change.
+A review found two problems: the usual `while (!ready) pthread_cond_wait(...)`
+loop deepened without end on safe programs, and five false tests failed
+unconditionally. The false tests now assert real conditions. A reachable wait
+loop now ends at the first bound: Vereda first checks for violations, so real
+counterexamples are kept, then answers UNKNOWN when only the wait-loop cut
+remains (see 2026-12-16-wait-cut-counterexamples.md). Native replay agrees with
+every SC source, the imported concurrency tests keep their results, and the full
+suite passes.
 
 Follow-up issues: none

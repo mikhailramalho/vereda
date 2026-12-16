@@ -865,6 +865,19 @@ public:
       if (sem) valid = t.ule(e.value, t.bv(INT32_MAX, 64));
     } else if (cond) {
       if (condStart) {
+        // Repeated spurious returns have no finite unwinding certificate.
+        // Record enclosing loops through helpers as well as direct calls.
+        // A known finite maximum still uses ordinary bound growth.
+        auto recordLoops = [&](const Instruction *site) {
+          auto &fi = info(*const_cast<Function *>(site->getFunction()));
+          for (Loop *l = fi.li.getLoopFor(site->getParent()); l; l = l->getParentLoop())
+            if (!isa<SCEVConstant>(loopsFor(fi, *l->getHeader()->getParent())
+                                      .scev().getConstantMaxBackedgeTakenCount(l)))
+              conditionWaitLoops.insert(l);
+        };
+        recordLoops(&c);
+        for (const Caller &caller : callStack)
+          recordLoops(caller.state.call);
         Term mutex = enc.value(c.getArgOperand(1));
         result = t.bv(condWaits.size(), 32);
         condWaits.push_back({identity, mutex, guard, trace.clock, {}, t.boolean(false), trace.thread});
@@ -4543,7 +4556,8 @@ private:
                        finiteBackedges->getAPInt().ult(finiteWindow);
         if (unwind && i >= unwind && folded && !guarded)
           --foldBudget;
-        if (unwind && i >= unwind && !folded && !guarded) {
+        if ((unwind && i >= unwind && !folded && !guarded) ||
+            (!unwind && conditionWaitLoops.contains(l))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
             return;
@@ -6287,6 +6301,13 @@ private:
         ? static_cast<const Loop *>(key)->getHeader()->getTerminator()
         : static_cast<const Instruction *>(key);
     cut.boundCut = true;
+    if (isLoop && conditionWaitLoops.contains(static_cast<const Loop *>(key))) {
+      // Keep the reachable cut as an obligation, without claiming that an
+      // arbitrary number of spurious wakeups can be covered by a larger k.
+      // The solver checks program violations first, then this coverage obligation.
+      cut.boundCut = false;
+      cut.comment = "unbounded condition-wait loop: spurious wakeups require a loop invariant";
+    }
     cut.origin = origin->getMetadata("vereda.check.origin");
     if (isLoop)
       cut.loopHeader = static_cast<const Loop *>(key)->getHeader();
@@ -11045,6 +11066,7 @@ private:
   std::vector<std::pair<size_t, bool>> syncUses;
   struct CondWait { Term identity, mutex, guard, start, end, completed; unsigned thread; };
   std::vector<CondWait> condWaits;
+  DenseSet<const Loop *> conditionWaitLoops;
   std::vector<size_t> barrierArrivals;
   struct BarrierResume { Term identity, ticket, guard, clock, choice; uint64_t count; };
   std::vector<BarrierResume> barrierResumes;

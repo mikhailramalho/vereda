@@ -10,5 +10,6 @@ static void reach_error(void) { _Exit(42); }
 extern void reach_error(void);
 #endif
 sem_t s; int x;
-void *worker(void *p) { sem_wait(&s); reach_error(); return 0; }
-int main(void) { pthread_t t; sem_init(&s,0,0); pthread_create(&t,0,worker,0); if (1) reach_error(); }
+void *worker(void *p) { sem_wait(&s); x=1; return 0; }
+int main(void) { pthread_t t; sem_init(&s,0,0); pthread_create(&t,0,worker,0);
+  sem_post(&s); pthread_join(t,0); if (x==1) reach_error(); }
