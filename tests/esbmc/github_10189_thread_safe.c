@@ -26,4 +26,4 @@ int main()
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: unmet EXPECT: ^Checking forward condition, k =
 // MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict SUCCESSFUL

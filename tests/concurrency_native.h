@@ -23,22 +23,23 @@ static _Thread_local struct native_start *native_current;
 static void native_assume_stop(void) {
   struct native_start *s = native_current;
   if (!s) _Exit(0);
+  pthread_exit(0);
+}
+static void native_complete(void *arg) {
+  struct native_start *s = arg;
   native_current = 0;
   pthread_mutex_lock(&s->mutex);
   s->done = 1;
   pthread_cond_signal(&s->cond);
   pthread_mutex_unlock(&s->mutex);
-  pthread_exit(0);
 }
 static void *native_worker(void *arg) {
   struct native_start *s = arg;
   native_current = s;
-  void *result = s->fn(s->arg);
-  native_current = 0;
-  pthread_mutex_lock(&s->mutex);
-  s->done = 1;
-  pthread_cond_signal(&s->cond);
-  pthread_mutex_unlock(&s->mutex);
+  void *result;
+  pthread_cleanup_push(native_complete, s);
+  result = s->fn(s->arg);
+  pthread_cleanup_pop(1);
   return result;
 }
 static int native_create(pthread_t *t, const pthread_attr_t *attr,

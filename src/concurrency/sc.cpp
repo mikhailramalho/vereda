@@ -10,7 +10,7 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
     require(b.guard, a.guard);
     require(b.guard, t.ult(a.clock, b.clock));
   }
-  // Construction order is topological within each loop-free thread, including
+  // Construction order is topological within each finite unwound thread, including
   // calls. Disabled events can always be placed between their neighbours.
   std::vector<Term> previous;
   for (const auto &e : events) {

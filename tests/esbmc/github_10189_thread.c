@@ -22,5 +22,5 @@ int main()
 // RUN: --k-induction
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE
+// Vereda: verdict FAILED

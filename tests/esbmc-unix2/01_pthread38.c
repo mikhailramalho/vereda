@@ -21,5 +21,5 @@ int main(void) {
 // Imported from ESBMC regression/esbmc-unix2/01_pthread38
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE
+// Vereda: verdict FAILED

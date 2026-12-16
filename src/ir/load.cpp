@@ -6115,15 +6115,6 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     for (Function &f : *module) {
       if (f.isDeclaration())
         continue;
-      // Retain reached loops even if a later pass folds a constant trip count.
-      DominatorTree dt(f);
-      LoopInfo loops(dt);
-      SmallVector<Loop *, 8> pending(loops.begin(), loops.end());
-      while (!pending.empty()) {
-        Loop *loop = pending.pop_back_val();
-        unsupported.push_back(&*loop->getHeader()->getFirstNonPHIIt());
-        pending.append(loop->begin(), loop->end());
-      }
       for (Instruction &i : instructions(f)) {
         if (auto *l = dyn_cast<LoadInst>(&i);
             l && !isa<AllocaInst>(getUnderlyingObject(l->getPointerOperand())))
@@ -6153,10 +6144,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         }
         if (atomic || (call && call->isInlineAsm()) ||
             name.starts_with("llvm.mem") ||
-            (name.starts_with("pthread_") && name != "pthread_create" && name != "pthread_join") ||
+            (name.starts_with("pthread_") && name != "pthread_create" && name != "pthread_join" && name != "pthread_exit") ||
             name.starts_with("__VERIFIER_atomic_") ||
             is_contained<StringRef>({"malloc", "calloc", "realloc", "free", "alloca",
-                                     "exit", "_Exit", "quick_exit", "__VERIFIER_nondet_memory",
+                                     "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
                                      "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
           unsupported.push_back(&i);

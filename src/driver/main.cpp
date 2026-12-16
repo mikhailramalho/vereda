@@ -1316,6 +1316,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
+  const Function *spawn = fn.getParent()->getFunction("pthread_create");
+  const bool threaded = spawn && !spawn->use_empty() && !sequentialThreadPrefix;
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -1335,7 +1337,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       return ErrorExit;
     }
     try {
-      state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit);
+      state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit || threaded);
       if (candidates) {
         state->baseCandidates.list = candidates->list;
         state->baseCandidates.properties = candidates->properties;
@@ -1592,7 +1594,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     size_t idx = &c - checks.data();
     // Under --incremental-bmc an unwound loop asks for a larger bound;
     // it is not a bug to show.
-    if (incrementalBMC && !isAssertion(c))
+    if ((incrementalBMC || threaded) && c.isUnwinding())
       return;
     workers.claim();
     solvingTime();
@@ -1715,6 +1717,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
     return BoundTooSmall;
   }
+
+  // A threaded bound exit is a coverage obligation, never a counterexample.
+  // Explicit bounds must retain the same safety rule as incremental BMC.
+  if (!incrementalBMC && threaded && verdict.check && !bug)
+    return finish(unknown("incomplete finite thread-program coverage"));
 
   if (!incrementalBMC && verdict.check &&
       verdict.check->property != vereda::checks::Property::NonTermination &&
