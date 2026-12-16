@@ -52,3 +52,5 @@ as do the extension and odd-cycle pairs from #1893. A direct test checks
 both header phis, shared uses, cast widths and refused producers. A
 separate 257-step cycle checks simultaneous composition with wrapping
 32-bit arithmetic and no inner loop.
+
+Follow-up issues: none
