@@ -8,6 +8,7 @@
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
+#include <llvm/ADT/Hashing.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
@@ -4852,10 +4853,67 @@ static Error runPipeline(Module &m, StringRef pipeline) {
   return Error::success();
 }
 
+// A register-only function has the same failure, divergence and return
+// value on identical inputs. Establish this bottom up, including every
+// callee. Vereda binds formals and instructions once per execution, but
+// undef (also inside a constant expression) gets a fresh value per use.
+static bool integerInput(const Value *v) {
+  return v->getType()->isIntegerTy() && (!isa<Constant>(v) || isa<ConstantInt>(v));
+}
+
+static bool repeatableCall(const CallInst &call) {
+  const Function *g = call.getCalledFunction();
+  return g && call.getFunctionType() == g->getFunctionType() &&
+         !call.hasOperandBundles() && !call.isConvergent() && !call.isMustTailCall() &&
+         !call.hasFnAttr(Attribute::ReturnsTwice) && all_of(call.args(), integerInput);
+}
+
+static void shareIntegerCalls(ArrayRef<Function *> order) {
+  SmallPtrSet<Function *, 16> repeatable;
+  for (Function *f : order) {
+    // A returning call dominates its later copies in the block. A failure
+    // or infinite execution of the first never reaches those copies.
+    for (BasicBlock &bb : *f) {
+      DenseMap<size_t, SmallVector<CallInst *, 1>> seen;
+      for (Instruction &i : make_early_inc_range(bb)) {
+        auto *c = dyn_cast<CallInst>(&i);
+        if (!c || !repeatable.contains(c->getCalledFunction()) || !repeatableCall(*c))
+          continue;
+        auto &sites = seen[hash_combine_range(c->value_op_begin(), c->value_op_end())];
+        auto same = find_if(sites, [&](CallInst *a) { return a->isIdenticalTo(c); });
+        if (same == sites.end()) {
+          sites.push_back(c);
+          continue;
+        }
+        if (!c->getType()->isVoidTy())
+          c->replaceAllUsesWith(*same);
+        c->eraseFromParent();
+      }
+    }
+    if (!f->hasLocalLinkage() || f->isVarArg() || f->getName().starts_with("__") ||
+        (!f->getReturnType()->isVoidTy() && !f->getReturnType()->isIntegerTy()) ||
+        !all_of(f->args(), [](Argument &a) { return integerInput(&a); }))
+      continue;
+    if (all_of(instructions(f), [&](Instruction &i) {
+          if (auto *c = dyn_cast<CallInst>(&i))
+            return repeatableCall(*c) && (repeatable.contains(c->getCalledFunction()) ||
+                   c->getCalledFunction()->getName() == "reach_error");
+          if (!isa<BinaryOperator, ICmpInst, PHINode, SelectInst, TruncInst, ZExtInst,
+                   SExtInst, CondBrInst, UncondBrInst, SwitchInst, ReturnInst,
+                   UnreachableInst>(i))
+            return false;
+          return all_of(i.operands(), [](Value *v) {
+            return isa<BasicBlock>(v) || integerInput(v);
+          });
+        }))
+      repeatable.insert(f);
+  }
+}
+
 // The step's arbitrary header covers iterations within one invocation: its
 // invariant inputs and object roots still belong to that invocation. Expand
 // repeated call paths instead of sharing that state or its candidate evidence.
-Error separateInductionCalls(Function &entry) {
+Error separateInductionCalls(Function &entry, bool unreachCall) {
   SmallPtrSet<Function *, 16> active, done;
   SmallVector<Function *, 16> order;
   DenseMap<Function *, SmallVector<CallBase *, 4>> calls;
@@ -4999,6 +5057,8 @@ Error separateInductionCalls(Function &entry) {
           i->setMetadata("vereda.check.origin", nullptr);
       }
     }
+  if (unreachCall)
+    shareIntegerCalls(order);
   if (!changed)
     return Error::success();
   // Restore the shape expected by LoopInfo, candidates and the walker;
