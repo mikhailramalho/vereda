@@ -55,3 +55,5 @@ return to CORE. A stride-four example starts at five and can wrap
 before reaching one. Three controls admit a bound of three through
 independent choices, an early return or a parity-only constraint.
 None may prove termination because the counter remains one modulo four.
+
+Follow-up issues: none
