@@ -1697,6 +1697,12 @@ static const Value *nonnullHandlerArgument(const CallInst &handler) {
                                                         : nullptr;
 }
 
+static bool lengthCheckedMemory(const Function &f, unsigned arity) {
+  return f.isDeclaration() && arity == 3 &&
+         is_contained<StringRef>({"memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr"},
+                                 f.getName());
+}
+
 static bool guardsMemoryOperation(const CallInst &handler) {
   const Value *arg = nonnullHandlerArgument(handler);
   if (!arg)
@@ -1728,10 +1734,8 @@ static bool guardsMemoryOperation(const CallInst &handler) {
           none_of(c->args(), [&](const Use &use) { return use.get() == arg; }))
         return false;
       bool memory = isa<MemIntrinsic>(c);
-      if (f && f->isDeclaration() && c->arg_size() == 3)
-        memory |= is_contained<StringRef>(
-            {"memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr"},
-            f->getName());
+      if (f)
+        memory |= lengthCheckedMemory(*f, c->arg_size());
       if (!memory)
         return false;
       found = callFound = true;
@@ -1745,6 +1749,38 @@ static bool guardsMemoryOperation(const CallInst &handler) {
       todo.push_back(next);
   }
   return found;
+}
+
+// Direct calls retain Clang's handler. For indirect calls, mark source
+// contracts on both definitions and declarations. Skip indices when ABI
+// lowering changed the parameter count.
+static void sourceNonnull(Module &m, bool enabled) {
+  auto *md = m.getNamedMetadata("vereda.nonnull");
+  if (!md)
+    return;
+  if (enabled)
+    for (MDNode *record : md->operands()) {
+      if (record->getNumOperands() < 3)
+        continue;
+      auto *target = dyn_cast_or_null<ValueAsMetadata>(record->getOperand(0));
+      auto *f = target ? dyn_cast<Function>(target->getValue()) : nullptr;
+      auto *count = mdconst::dyn_extract_or_null<ConstantInt>(record->getOperand(1));
+      if (!f || !count || f->isIntrinsic() || lengthCheckedMemory(*f, f->arg_size()))
+        continue;
+      SmallVector<Argument *> params;
+      for (Argument &arg : f->args())
+        if (!arg.hasStructRetAttr())
+          params.push_back(&arg);
+      if (count->getValue() != params.size())
+        continue;
+      for (unsigned i = 2; i < record->getNumOperands(); ++i)
+        if (auto *index = mdconst::dyn_extract_or_null<ConstantInt>(record->getOperand(i)))
+          for (auto [n, arg] : enumerate(params))
+            if (arg->getType()->isPointerTy() && !arg->hasByValAttr() &&
+                (index->isZero() || index->getValue() == n + 1))
+              arg->addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
+    }
+  md->eraseFromParent();
 }
 
 // The stream argument of the C library calls that dereference it, as glibc's
@@ -6251,6 +6287,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       }
     }
   pruneUnreachable(*module, entry);
+  sourceNonnull(*module, derefCheck);
   checkNonnullArguments(*module, derefCheck);
   if (derefCheck && compiledByClang(*module))
     checkIndexWraps(*module);
