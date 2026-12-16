@@ -9922,13 +9922,16 @@ private:
         writes(*w, guard, p);
       accessChecks(inst, guard, p, v->getType(), st);
       Term bits = enc.toBits(enc.value(v), v->getType());
-      if (!shared)
+      // Keep access checks and events, but leave the byte and its pointer
+      // provenance intact, including when summarising the loop.
+      bool unchanged = !threads && analysis::selfByteCopy(*w);
+      if (!shared && !unchanged)
         mem.store(st, p, bits, v->getType());
       if (threads && !shared && threadUninitialized(v))
         mem.markUninitialised(st, p);
       if (auto it = shadows.find(v); it != shadows.end())
         mem.setInitBytes(st, p, it->second);
-      if (summary && !accesses) {
+      if (summary && !accesses && !unchanged) {
         // All stores target the same cell. On each path the last store
         // wins. If none ran, the lambda keeps the original element.
         auto &[written, value] = summary->stored;
