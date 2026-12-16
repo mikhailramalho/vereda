@@ -29,6 +29,8 @@ struct Counted {
 };
 
 struct Summary {
+  // The walker unrolls small scalar loops at constant indices.
+  static constexpr uint64_t UnrolledChecks = 256;
   const llvm::SCEV *trips; // iterations of the body: the header's exit count
   llvm::BasicBlock *exit;  // where the header leaves the loop
   // All writes must use this integer type. An affine address gives a
@@ -45,6 +47,8 @@ struct Summary {
   llvm::PHINode *fold = nullptr;
   llvm::Value *addend = nullptr;
   bool subtract = false;
+  // Exact final state for a pure loop with a constant transition count.
+  llvm::ValueToSCEVMapTy finalValues;
 };
 
 class Loops {
