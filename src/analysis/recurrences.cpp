@@ -12,6 +12,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PatternMatch.h>
 #include <optional>
 
 using namespace llvm;
@@ -268,6 +269,7 @@ struct ExitCounter {
   APInt start;
   APInt step;
   bool signedGuard;
+  Value *strictUnsignedLimit;
 };
 
 // Find an affine counter in the header's exit test. Its bounds,
@@ -303,7 +305,8 @@ static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
   if (!start || !step || start->getAPInt().isNegative() ||
       !step->getAPInt().isStrictlyPositive())
     return std::nullopt;
-  return ExitCounter{phi, start->getAPInt(), step->getAPInt(), signedGuard};
+  return ExitCounter{phi, start->getAPInt(), step->getAPInt(), signedGuard,
+                     predicate == ICmpInst::ICMP_ULT ? limit : nullptr};
 }
 
 std::optional<APInt> constantStep(PHINode &phi, Loop &loop) {
@@ -364,12 +367,37 @@ static bool proposeRemainders(std::vector<Candidate> &out, Loop &loop, Value *va
   return !moduli.empty();
 }
 
+// When the increment is an expression such as i & 1, there may be
+// no merge of constants for offsets() to enumerate.
+static bool addsBit(Value *next, PHINode &phi, ScalarEvolution &se) {
+  using namespace PatternMatch;
+  Value *delta;
+  return match(next, m_c_Add(m_Specific(&phi), m_Value(delta))) &&
+         se.getUnsignedRangeMax(se.getSCEV(delta)).isOne();
+}
+
+// A same-width difference loses unsigned order across the sign bit.
+// Widen before subtracting so the sign of right - left is exact. Use a
+// standard width when possible so the source witness can express the sum.
+static Candidate unsignedLE(BasicBlock *header, Value *left, Value *right) {
+  unsigned bits = left->getType()->getIntegerBitWidth();
+  unsigned w = bits < 16 ? 16 : bits < 32 ? 32 : bits < 64 ? 64 : bits + 1;
+  APInt one(w, 1);
+  Candidate c{header, {{right, one}, {left, -one}},
+              {ConstantRange(APInt(w, 0), APInt::getSignedMinValue(w))}};
+  c.zeroExtendTerms = true;
+  return c;
+}
+
 // Remainders are checked claims, including for unsigned updates that can wrap.
 // Signed source values use the same integer IR types. Their unsigned view can
 // lose a congruence at zero or on wrapping; the preservation check must reject
 // it.
 static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarEvolution &se) {
   auto counter = exitCounter(loop, se);
+  bool proposedLimit = false;
+  bool unitLoop = counter && counter->strictUnsignedLimit && counter->step.isOne() &&
+                  counter->start.isZero();
   for (PHINode &phi : loop.getHeader()->phis()) {
     if (!phi.getType()->isIntegerTy())
       continue;
@@ -385,18 +413,35 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
         start = v;
       } else {
         SmallPtrSet<Value *, 16> active;
-        if (!offsets(v, phi, loop, APInt(w, 0), active, deltas))
-          valid = false;
+        size_t before = deltas.size();
+        if (!offsets(v, phi, loop, APInt(w, 0), active, deltas)) {
+          if (!unitLoop || phi.getType() != counter->phi->getType() || !addsBit(v, phi, se)) {
+            valid = false;
+            break;
+          }
+          // Discard any partial enumeration of this incoming edge.
+          deltas.truncate(before);
+          deltas.append({APInt(w, 0), APInt(w, 1)});
+        }
       }
     }
     if (!valid || !start || deltas.empty())
       continue;
     bool hasModulus = proposeRemainders(out, loop, &phi, start, deltas);
     auto *initial = dyn_cast<ConstantInt>(start);
-    if (counter && counter->signedGuard && counter->phi != &phi &&
+    bool conditionalCount = counter && counter->phi != &phi &&
         counter->phi->getType() == phi.getType() && counter->step.isOne() &&
         llvm::is_contained(deltas, APInt(w, 0)) && llvm::is_contained(deltas, APInt(w, 1)) &&
-        llvm::all_of(deltas, [](const APInt &d) { return d.isZero() || d.isOne(); })) {
+        llvm::all_of(deltas, [](const APInt &d) { return d.isZero() || d.isOne(); });
+    if (conditionalCount && unitLoop && initial && initial->isZero()) {
+      // The strict guard keeps the unit counter from wrapping. Propose
+      // both links of s <= i <= limit for entry and preservation checks.
+      out.push_back(unsignedLE(loop.getHeader(), &phi, counter->phi));
+      if (!proposedLimit)
+        out.push_back(unsignedLE(loop.getHeader(), counter->phi, counter->strictUnsignedLimit));
+      proposedLimit = true;
+    }
+    if (conditionalCount && counter->signedGuard) {
       // The conditional counter advances at most once per outer iteration.
       // Both distances are modular: entry and preservation must rule out
       // wraparound before the inner loop may rely on the outer start.

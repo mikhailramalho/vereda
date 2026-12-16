@@ -1,5 +1,5 @@
 // RUN: --k-induction --max-k-step 16
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // As kinduction_unsigned_bit_count_safe, written as a while loop.
 #include <assert.h>

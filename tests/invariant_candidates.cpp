@@ -92,6 +92,44 @@ exit:
   }
 }
 
+// Unsigned order must survive differences larger than INT64_MAX in
+// either direction. The increment here is a zero-extended boolean.
+static void unsignedCountBounds() {
+  auto module = parse(R"(
+define void @main(i64 %n, i1 %coin) {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %inc, %body ]
+  %s = phi i64 [ 0, %entry ], [ %add, %body ]
+  %done = icmp ule i64 %n, %i
+  br i1 %done, label %exit, label %body
+body:
+  %bit = zext i1 %coin to i64
+  %add = add i64 %bit, %s
+  %inc = add i64 %i, 1
+  br label %head
+exit:
+  ret void
+}
+)");
+  auto *f = module->getFunction("main");
+  auto *i = &f->getEntryBlock().getNextNode()->front();
+  auto *s = i->getNextNode();
+  APInt zero(64, 0), max = APInt::getAllOnes(64);
+  auto cs = recurrenceCandidates(*f, true);
+  for (auto [left, right] : {std::pair<Value *, Value *>{s, i}, {i, f->getArg(0)}}) {
+    auto bound = llvm::find_if(cs, [&](const Candidate &c) {
+      return c.zeroExtendTerms && c.terms.size() == 2 &&
+             c.terms[0].first == right && c.terms[1].first == left;
+    });
+    assert(bound != cs.end());
+    assert(!refutedByValues(*bound, {{left, zero}, {right, max}}));
+    assert(!refutedByValues(*bound, {{left, max}, {right, max}}));
+    assert(refutedByValues(*bound, {{left, max}, {right, zero}}));
+  }
+}
+
 // Numbering must survive reuse within a function and switches between functions.
 static void descriptionText() {
   auto m = parse(R"(
@@ -928,6 +966,7 @@ int main() {
   globalCellRelations();
   descriptionText();
   conditionalCounterBounds();
+  unsignedCountBounds();
   // Joint path equalities are optional refinements, not eager obligations.
   auto conditional = parse(R"(
 define i32 @main() {
