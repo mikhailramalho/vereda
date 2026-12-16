@@ -7,9 +7,10 @@
 // Even strides also propose wrapping congruences as affine equalities. Constant
 // updates through conditional merges propose unsigned remainders using their
 // gcd and the constant moduli used in the loop. Candidates only (candidates.h).
-// With additional set, also propose decreasing-accumulator distances and
-// guarded signed-counter exit bounds; otherwise propose phi equalities
-// and observed residues of scalar globals for every property.
+// With additional set, also propose decreasing-accumulator distances,
+// guarded signed-counter exit bounds and widened unsigned count bounds.
+// Otherwise propose phi equalities and observed residues of scalar globals
+// for every property.
 #pragma once
 #include "analysis/candidates.h"
 #include <llvm/Analysis/LoopInfo.h>

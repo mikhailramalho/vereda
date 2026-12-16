@@ -1,7 +1,7 @@
 // RUN: --k-induction --max-k-step 16
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// An unsigned counter grows by at most one per iteration, so s <= i <= n; k-induction needs s <= i, which the unsigned candidates do not give yet.
+// An unsigned counter grows by at most one per iteration, so s <= i <= n.
 #include <assert.h>
 unsigned __VERIFIER_nondet_uint(void);
 

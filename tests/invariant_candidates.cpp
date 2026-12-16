@@ -92,6 +92,44 @@ exit:
   }
 }
 
+// Unsigned order must survive differences larger than INT64_MAX in
+// either direction. The increment here is a zero-extended boolean.
+static void unsignedCountBounds() {
+  auto module = parse(R"(
+define void @main(i64 %n, i1 %coin) {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %inc, %body ]
+  %s = phi i64 [ 0, %entry ], [ %add, %body ]
+  %done = icmp ule i64 %n, %i
+  br i1 %done, label %exit, label %body
+body:
+  %bit = zext i1 %coin to i64
+  %add = add i64 %bit, %s
+  %inc = add i64 %i, 1
+  br label %head
+exit:
+  ret void
+}
+)");
+  auto *f = module->getFunction("main");
+  auto *i = &f->getEntryBlock().getNextNode()->front();
+  auto *s = i->getNextNode();
+  APInt zero(64, 0), max = APInt::getAllOnes(64);
+  auto cs = recurrenceCandidates(*f, true);
+  for (auto [left, right] : {std::pair<Value *, Value *>{s, i}, {i, f->getArg(0)}}) {
+    auto bound = llvm::find_if(cs, [&](const Candidate &c) {
+      return c.zeroExtendTerms && c.terms.size() == 2 &&
+             c.terms[0].first == right && c.terms[1].first == left;
+    });
+    assert(bound != cs.end());
+    assert(!refutedByValues(*bound, {{left, zero}, {right, max}}));
+    assert(!refutedByValues(*bound, {{left, max}, {right, max}}));
+    assert(refutedByValues(*bound, {{left, max}, {right, zero}}));
+  }
+}
+
 // Numbering must survive reuse within a function and switches between functions.
 static void descriptionText() {
   auto m = parse(R"(
@@ -427,6 +465,30 @@ head:
 }
 )");
   assert(is_contained(literal, std::string("%n urem 4 in [1,2)")));
+  // Keep many independent select results live at once. Each join changes
+  // only one scalar. The explicit difference must survive even though its
+  // operands never change range and the phis reverse their order.
+  std::string wideJoin = R"(
+define void @main(i8 %seed, i1 %coin) {
+entry:
+  %offset = add i8 %seed, 7
+)";
+  std::string phis = R"(
+  br label %head
+head:
+  %hi = phi i8 [ %offset, %entry ], [ %hi, %head ]
+  %lo = phi i8 [ %seed, %entry ], [ %lo, %head ]
+)";
+  for (unsigned i = 0; i < 512; ++i) {
+    auto suffix = std::to_string(i);
+    wideJoin += "  %s" + suffix + " = select i1 %coin, i8 0, i8 1\n";
+    phis += "  %v" + suffix + " = phi i8 [ %s" + suffix +
+            ", %entry ], [ %v" + suffix + ", %head ]\n";
+  }
+  auto joined = check(wideJoin + phis + "  br label %head\n}\n");
+  assert(is_contained(joined, std::string("%lo + -1*%hi in [-7,-6)")));
+  assert(is_contained(joined, std::string("%v511 in [0,2)")));
+
   // Parallel edge substitution. Updating the first phi before reading the
   // second would give {a,a}, losing the invariant a+b == 15.
   auto swap = check(R"(
@@ -904,6 +966,7 @@ int main() {
   globalCellRelations();
   descriptionText();
   conditionalCounterBounds();
+  unsignedCountBounds();
   // Joint path equalities are optional refinements, not eager obligations.
   auto conditional = parse(R"(
 define i32 @main() {
