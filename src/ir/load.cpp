@@ -1699,6 +1699,12 @@ static const Value *nonnullHandlerArgument(const CallInst &handler) {
                                                         : nullptr;
 }
 
+static bool lengthCheckedMemory(const Function &f, unsigned arity) {
+  return f.isDeclaration() && arity == 3 &&
+         is_contained<StringRef>({"memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr"},
+                                 f.getName());
+}
+
 static bool guardsMemoryOperation(const CallInst &handler) {
   const Value *arg = nonnullHandlerArgument(handler);
   if (!arg)
@@ -1730,10 +1736,8 @@ static bool guardsMemoryOperation(const CallInst &handler) {
           none_of(c->args(), [&](const Use &use) { return use.get() == arg; }))
         return false;
       bool memory = isa<MemIntrinsic>(c);
-      if (f && f->isDeclaration() && c->arg_size() == 3)
-        memory |= is_contained<StringRef>(
-            {"memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr"},
-            f->getName());
+      if (f)
+        memory |= lengthCheckedMemory(*f, c->arg_size());
       if (!memory)
         return false;
       found = callFound = true;
@@ -1747,6 +1751,20 @@ static bool guardsMemoryOperation(const CallInst &handler) {
       todo.push_back(next);
   }
   return found;
+}
+
+// Snapshot front-end contracts before any loader transformation can infer
+// nonnull. Definitions retain Clang's source attributes, including C static
+// array parameters; declaration-only library contracts are handled below.
+static void sourceNonnull(Module &m, bool enabled) {
+  if (!enabled)
+    return;
+  for (Function &f : m)
+    if (!f.isDeclaration() && !f.isIntrinsic())
+      for (Argument &arg : f.args())
+        if (arg.getType()->isPointerTy() && arg.hasNonNullAttr() &&
+            !arg.hasByValAttr() && !arg.hasStructRetAttr())
+          arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
 }
 
 // The stream argument of the C library calls that dereference it, as glibc's
@@ -1862,7 +1880,7 @@ static bool redundantLiteralNonnull(const CallInst &handler) {
 // The stream and format of a stdio call (contracted) are checked whatever
 // the declaration says. An indirect call's target is known only after mem2reg,
 // which may make the call direct, or once lowerCalls has. Until then the
-// call is marked vereda.indirect and the declaration's contract stays a
+// call is marked vereda.indirect and the target's contract stays a
 // vereda.nonnull mark on its parameter, which lowerCalls checks for each of
 // the call's targets (#1536) unless the call's own nonnull was checked here.
 static void checkNonnullArguments(Module &m, bool enabled) {
@@ -6190,6 +6208,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!parsed)
     return parsed.takeError();
   auto module = std::move(*parsed);
+  sourceNonnull(*module, derefCheck);
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
   // and writes using single-thread C assumptions. Locals still use mem2reg.
