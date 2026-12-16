@@ -16,10 +16,11 @@ struct Case {
   bool nested = false, hard = false, innerCut = false, allChecks = false,
        collecting = false, assumedBound = false;
   unsigned rounds = 4;
+  unsigned slice = 0;
 };
 
 static void run(unsigned width, Case config = {}) {
-  auto [nested, hard, innerCut, allChecks, collecting, assumedBound, rounds] = config;
+  auto [nested, hard, innerCut, allChecks, collecting, assumedBound, rounds, slice] = config;
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diag;
   std::string ir = "target datalayout = \"e-p:" + std::to_string(width) + ":" +
@@ -116,6 +117,7 @@ exit:
   // No folding allowance: the finite rule is independent of it.
   opts.maxBoundedUnroll = 0;
   opts.nextBound = [](unsigned bound) { return 2 * bound; };
+  opts.finiteSlice = slice;
   if (hard)
     opts.loopBounds[{"main", 0}] = 1;
   walker::Candidates candidates;
@@ -157,6 +159,16 @@ exit:
   // The whole run, including its final header test, now fits.
   unsigned bound = rounds / 2 + 1;
   assert(!walk.advance(bound));
+  unsigned pauses = 0;
+  while (walk.paused()) {
+    // The first reachable check is inside the callee, before the 260
+    // stores. The exit check requires completion of the entire body.
+    assert(walk.resumable());
+    verify(false, false);
+    assert(++pauses < 16);
+    assert(!walk.advance(bound));
+  }
+  assert(bool(pauses) == bool(slice));
   verify(assumedBound || !collecting,
          innerCut || collecting || assumedBound);
   if (collecting || assumedBound) {
@@ -169,6 +181,7 @@ int main() {
   for (unsigned width : {32u, 64u}) {
     for (bool nested : {false, true}) {
       run(width, {.nested = nested});
+      run(width, {.nested = nested, .slice = 64});
       run(width, {.nested = nested, .hard = true});
       run(width, {.nested = nested, .allChecks = true});
       run(width, {.nested = nested, .collecting = true});

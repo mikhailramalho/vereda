@@ -205,8 +205,16 @@ struct Frame {
     Term entered;
     size_t claimsBefore;
     uint64_t cutsAtEntry;
+    bool finite = false;
   };
   DenseMap<const Loop *, Unrolling> unrolled;
+  bool finiteCaller = false;
+  bool finiteRound() const {
+    return finiteCaller || llvm::any_of(iteration, [&](const auto &at) {
+      auto it = unrolled.find(at.first);
+      return it != unrolled.end() && it->second.finite;
+    });
+  }
   // Pending test frontier and whether it owns the checkpoint; survives calls.
   DenseMap<const Loop *, std::pair<BasicBlock *, bool>> cutAfterTests;
 };
@@ -1197,6 +1205,7 @@ public:
   }
 
   bool resumable() const { return stopped.has_value(); }
+  bool paused() const { return stopped && stopped->instruction; }
 
   // Walk the loop headed by header as Transitions into out (walker.h).
   void iterate(const BasicBlock &header, std::vector<Transition> &out, ArrayRef<Function *> pure) {
@@ -1378,6 +1387,15 @@ public:
   }
 
   void advance(Function &f, unsigned bound) {
+    if (paused() && opts.unwind != bound)
+      throw Unsupported("a paused finite round must resume at the same bound");
+    // Geometric slices amortize replay of unrelated suffixes. A new
+    // bound starts with the original allowance.
+    if (!paused())
+      slice = opts.finiteSlice;
+    else if (slice <= UINT_MAX / 2)
+      slice *= 2;
+    remaining = slice;
     opts.unwind = bound;
     if (opts.induction)
       opts.induction = bound;
@@ -1430,7 +1448,18 @@ public:
     callStack = std::move(saved.callers);
     Frame frame = std::move(saved.frame);
     FunctionInfo &fi = info(*stack.back());
-    if (saved.loop) {
+    if (saved.instruction) {
+      enc.facts = saved.facts;
+      openClaims = saved.openClaims;
+      foldBudget = saved.foldBudget;
+      localeUnknown = saved.localeUnknown;
+      integerTexts.resize(saved.integerTexts);
+      if (opts.incomplete)
+        *opts.incomplete = std::move(saved.incomplete);
+      auto *bb = saved.instruction->getParent();
+      walkInstructions(frame, saved.instruction->getIterator(), saved.guard, saved.mem);
+      finishRegion(frame, fi, fi.li.getLoopFor(bb), bb);
+    } else if (saved.loop) {
       loop(frame, fi, saved.loop, saved.iteration);
       if (!pendingCall && (!stopped || !stopped->immediate))
         finishRegion(frame, fi, saved.loop->getParentLoop(), saved.loop->getHeader());
@@ -1502,6 +1531,8 @@ private:
       region(frame, fi, l, after);
       if (pendingCall || l == stopLoop || (stopped && stopped->immediate))
         break;
+      if (frame.iteration.lookup(l) == UINT_MAX)
+        throw Unsupported("loop iteration index exceeds its representation");
       unsigned next = frame.iteration.lookup(l) + 1;
       frame.iteration.erase(l);
       loop(frame, fi, l, next);
@@ -1539,6 +1570,7 @@ private:
         callStack.push_back({std::move(frame), std::move(pc.context), curStop});
         curStop = nullptr;
         frame = Frame();
+        frame.finiteCaller = slice && callStack.back().frame.finiteRound();
         frame.traceInvocation = trace.nextInvocation();
         frame.locals = std::move(pc.locals);
         for (Term p : pc.leakLocals)
@@ -4238,6 +4270,8 @@ private:
       finiteBackedges = dyn_cast<SCEVConstant>(
           loopsFor(fi, *header->getParent()).scev().getConstantMaxBackedgeTakenCount(l));
     unsigned finiteWindow = opts.nextBound ? opts.nextBound(unwind) : 0;
+    bool fitsWindow = finiteBackedges && finiteWindow &&
+                      finiteBackedges->getAPInt().ult(finiteWindow);
     std::string locDisplay;
     if (opts.showIterations)
       locDisplay = loopLocation(l).display();
@@ -4274,6 +4308,8 @@ private:
         entryGuard = anyGuard(it->second);
       if (i == 0)
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry};
+      if (slice && i == start)
+        frame.unrolled[l].finite = fitsWindow;
       if (i > 0) {
         Term reached = anyGuard(it->second);
         if (i == 1 && stateless(l)) {
@@ -4306,9 +4342,7 @@ private:
         // Finite rounds do not consume or depend on the folding allowance.
         // Include the final header test. This uses the driver's existing
         // next bound, not a separate loop-size or shared-work allowance.
-        bool guarded = finiteBackedges && finiteWindow &&
-                       finiteBackedges->getAPInt().uge(i) &&
-                       finiteBackedges->getAPInt().ult(finiteWindow);
+        bool guarded = fitsWindow && finiteBackedges->getAPInt().uge(i);
         if (unwind && i >= unwind && folded && !guarded)
           --foldBudget;
         if (unwind && i >= unwind && !folded && !guarded) {
@@ -6418,9 +6452,31 @@ private:
         }
   }
 
-  void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
+  void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st,
+                        bool onArrival = false) {
     mem.setContext(guard);
+    // An inline exit visited by arrive() still owes its predecessor the
+    // other edge. Only suspend ordinary blocks with a region continuation.
+    bool sliceable = slice && !onArrival && canCheckpoint(guard) && frame.finiteRound();
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
+      if (sliceable && !remaining && canCheckpoint(guard)) {
+        // Stop just this path, before even its debug records. Other arrivals
+        // continue under their own guards, including through the callers.
+        checkpoint(frame, nullptr, 0, nullptr, guard, st);
+        stopped->instruction = &inst;
+        stopped->openClaims = openClaims;
+        stopped->foldBudget = foldBudget;
+        stopped->localeUnknown = localeUnknown;
+        stopped->integerTexts = integerTexts.size();
+        if (opts.incomplete)
+          stopped->incomplete = *opts.incomplete;
+        stopped->constraints = t.markConstraints();
+        stopped->layout = mem.markLayout();
+        ++pathCuts;
+        return;
+      }
+      if (sliceable && remaining)
+        --remaining;
       if (threads && !isa<PHINode>(inst)) {
         threadInstruction(inst, guard);
         mem.setContext(guard);
@@ -6556,7 +6612,7 @@ private:
       for (auto [phi, v] : zip(succ->phis(), values))
         enc.bind(&phi, v);
       memory::State at = st;
-      walkInstructions(frame, succ->begin(), guard, at);
+      walkInstructions(frame, succ->begin(), guard, at, true);
       enc.facts = std::move(facts);
       return;
     }
@@ -10758,7 +10814,14 @@ private:
   unsigned foldBudget = opts.maxBoundedUnroll;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
+  unsigned slice = 0, remaining = 0;
   struct Stopped {
+    Instruction *instruction = nullptr;
+    size_t openClaims = 0;
+    unsigned foldBudget = 0;
+    bool localeUnknown = false;
+    size_t integerTexts = 0;
+    std::string incomplete;
     memory::Memory::LeakGraph exitGraph;
     DenseMap<unsigned, Term> leakGuards;
     Frame frame;
@@ -10963,6 +11026,7 @@ Incremental::Incremental(Function &entry, const Options &opts, encode::Encoder &
 Incremental::~Incremental() = default;
 
 bool Incremental::resumable() const { return impl->walk.resumable(); }
+bool Incremental::paused() const { return impl->walk.paused(); }
 
 Error Incremental::advance(unsigned bound) {
   try {

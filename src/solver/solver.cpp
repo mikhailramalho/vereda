@@ -148,7 +148,8 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                function_ref<void(const checks::Check &, Model &)> violated,
-               function_ref<size_t(size_t, Model &)> selectViolation, bool parallelWitness) {
+               function_ref<size_t(size_t, Model &)> selectViolation, bool parallelWitness,
+               bool programOnly) {
   camada::SMTSolver &s = t.solver();
   // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
   // a bug within the bound is reported even where a loop is not unwound.
@@ -163,6 +164,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
   // Check unsupported coverage before bound cuts: a larger bound cannot
   // discharge it, even when another path also reaches a loop cut.
   for (unsigned phase : {0u, 1u, 2u}) {
+    if (phase && programOnly)
+      break;
     bool unwinding = phase != 0;
     auto inPhase = [&](const checks::Check &c) {
       return (c.isUnwinding() ? (c.boundCut ? 2u : 1u) : 0u) == phase;

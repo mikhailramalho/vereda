@@ -197,6 +197,9 @@ struct Options {
   std::function<unsigned(unsigned)> nextBound;
   // Explore only executions before their first spawn; never certify safety.
   bool sequentialThreadPrefix = false;
+  // In incremental safety walks, offer other paths to the solver after
+  // this many instructions in proven-finite rounds. Zero disables pauses.
+  unsigned finiteSlice = 0;
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of
@@ -290,6 +293,9 @@ public:
   // walk may resume at the same bound after candidate lists change.
   llvm::Error advance(unsigned bound);
   bool resumable() const;
+  // A paused walk covers only the other paths. Only a program violation
+  // is conclusive. Resume at the same bound before considering any cut.
+  bool paused() const;
 
 private:
   struct Impl;

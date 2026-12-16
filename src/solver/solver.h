@@ -44,10 +44,11 @@ struct Verdict {
 // With parallelWitness, the driver also accepts a violation callback in
 // a forked process while the individual query is outstanding. Only the
 // winner calls violated. The caller must be single-threaded in this mode.
+// With programOnly a paused walk leaves every cut unchecked.
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                llvm::function_ref<void(const checks::Check &, Model &)> violated,
                llvm::function_ref<size_t(size_t, Model &)> selectViolation = {},
-               bool parallelWitness = false);
+               bool parallelWitness = false, bool programOnly = false);
 
 // Checks every still-unchecked check in subset (indices into checks, SIZE_MAX
 // ignored) individually with checkSatAssuming, skipping any already marked

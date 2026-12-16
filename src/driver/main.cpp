@@ -393,6 +393,8 @@ static int finish(int code) {
 // What bmc() returns under --incremental-bmc when a loop or recursion needs
 // a larger bound.
 static const int BoundTooSmall = -1;
+// A finite round still has work at this same bound.
+static const int ResumeBound = -2;
 
 // Whether the sanitizer traps of a kind are checked: own, or both when
 // that came later; true unless the deciding flag is =false.
@@ -1396,6 +1398,12 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     walkOpts.pragmaBounds = !incrementalBMC;
     if (incrementalBMC)
       walkOpts.nextBound = nextDoublingBound;
+    // Offer ready safety claims while a large finite round is still in
+    // progress. Keep single-formula dumps and complete property reports
+    // on their original schedule.
+    if (incrementalBMC && retained && !threaded && !kInduction && !freshSolver && !multiProperty &&
+        !dumpSMTOnly && !dumpSMTToo && property != Property::Termination)
+      walkOpts.finiteSlice = 4096;
     if (candidates)
       walkOpts.candidates = &state->baseCandidates;
     if (finishedLoops)
@@ -1504,6 +1512,12 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       if (!(incrementalBMC && terms.isTrue(c.violated)))
         hasNonConstUnwind = true;
     }
+  }
+  const bool paused = state->walk && state->walk->paused();
+  if (paused) {
+    info() << "Paused finite round at bound " << bound << "\n";
+    if (!hasNonConstAssert)
+      return ResumeBound;
   }
   // These are certificates for the cuts exposed by this prefix, not a bound
   // on code beyond them. Advance a no-overflow base with no pending program
@@ -1640,8 +1654,9 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   vereda::solver::Verdict verdict =
       useIncremental
           ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
-                                   selectViolation, !kInductionParallel &&
-                                                        solverKind == camada::SolverKind::Bitwuzla)
+                                   selectViolation,
+                                   !kInductionParallel && solverKind == camada::SolverKind::Bitwuzla,
+                                   paused)
           : vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
                                                  onViolated, solverUsed, selectViolation);
   // A forked counterexample prints its own solving time in onViolated.
@@ -1649,6 +1664,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                    !verdict.check->isUnwinding()))
     solvingTime();
 
+  // Only a program counterexample is conclusive before the paused path
+  // rejoins the suffix. Never deepen the bound or retire a cut here.
+  if (paused && verdict.kind != vereda::solver::Verdict::Violated)
+    return ResumeBound;
   if (verdict.kind == vereda::solver::Verdict::Unknown) {
     if (addFalse && requestChecked() && addFalse(bound))
       return finish(1);
@@ -2238,11 +2257,15 @@ static int run(int argc, char **argv) {
       baseHolds = latestBaseHolds;
       finiteBase = latestFiniteBase;
     } else {
-      if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
-                      kInduction ? &finishedLoops : nullptr,
-                      kInduction ? &candidates : nullptr,
-                      kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
-                      kInduction ? &finiteBase : nullptr); r != BoundTooSmall)
+      int r;
+      do {
+        r = bmc(*fn, k, &*module, &unwindsAt, &retained,
+                kInduction ? &finishedLoops : nullptr,
+                kInduction ? &candidates : nullptr,
+                kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
+                kInduction ? &finiteBase : nullptr);
+      } while (r == ResumeBound);
+      if (r != BoundTooSmall)
         return r;
       walked = k;
       latestFinished = finishedLoops;
