@@ -1,4 +1,5 @@
 #include "ir/load.h"
+#include "ir/asm_call.h"
 #include "ir/callee.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -6214,6 +6215,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         CallInst::Create(marker, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
     }
   }
+  // Expose callees before reachability pruning and indirect-call analysis.
+  lowerAsmCalls(*module);
   for (Function &f : *module)
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);

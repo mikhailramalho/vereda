@@ -30,7 +30,7 @@ find_package(camada CONFIG REQUIRED)
 message(STATUS "Using camada from ${camada_DIR}")
 include(cmake/Rust.cmake)
 
-llvm_map_components_to_libnames(llvm_libs core irreader support passes linker)
+llvm_map_components_to_libnames(llvm_libs core irreader support passes linker x86asmparser)
 
 # One static library for every stage; the driver and the unit tests link it.
 add_library(libvereda STATIC
@@ -48,6 +48,7 @@ add_library(libvereda STATIC
   src/analysis/termination.cpp
   src/analysis/writes.cpp
   src/ir/load.cpp
+  src/ir/asm_call.cpp
   src/ir/recurrent.cpp
   src/ir/source.cpp
   src/encode/encoder.cpp
