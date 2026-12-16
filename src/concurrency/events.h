@@ -7,12 +7,13 @@
 namespace vereda::concurrency {
 using encode::Term;
 struct Event {
-  enum Kind { Local, Read, Write, Create, Join, End } kind = Local;
+  enum Kind { Local, Read, Write, RMW, AtomicGate, Create, Join, End } kind = Local;
   unsigned thread = 0;
   uint64_t position = 0;
   Term guard, clock, object, value;
   unsigned width = 0;
   size_t trace = 0;
+  Term readValue; // RMW observes before, then writes at the same clock.
 };
 
 // Collection owns identities and guards; a consistency backend only consumes

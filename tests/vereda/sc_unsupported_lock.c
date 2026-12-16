@@ -1,6 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
-// Reached excluded construct: lock. Native execution completes without an assertion violation.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Newly admitted synchronization: lock. Native execution completes without an assertion violation.
 #include <pthread.h>
 #include "../concurrency_native.h"
 int x = 0;
