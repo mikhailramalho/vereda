@@ -3,6 +3,7 @@
 #undef NDEBUG
 #include "analysis/intervals.h"
 #include "analysis/affine.h"
+#include "analysis/integer_rows.h"
 #include "analysis/octagons.h"
 #include "analysis/recurrences.h"
 #include "analysis/differences.h"
@@ -801,6 +802,15 @@ head:
 }
 
 static void affineRelationLattice() {
+  // A negative multiple beyond machine width leaves its small centered
+  // remainder. The two rows span the same lattice after the shear.
+  APInt huge = APInt::getOneBitSet(160, 130);
+  std::vector<std::vector<APInt>> rows = {
+      {APInt(160, 1), APInt(160, 5), APInt(160, 0)},
+      {APInt(160, 1) - huge, APInt(160, 2) - 5 * huge, APInt(160, 1)}};
+  integer_rows::reduceBasis(rows, 3);
+  assert(rows[1][0].isOne() && rows[1][1].getSExtValue() == 2 && rows[1][2].isOne());
+
   for (unsigned width : {8u, 32u}) {
     std::string ir = R"(
 define void @main() {
@@ -822,6 +832,9 @@ head:
     auto m = parse(ir);
     auto cs = affineCandidates(*m->getFunction("main"));
     assert(cs.size() == 2);
+    // Both producers must retain the saturated basis through the small
+    // coefficient and proposal-count filters on path equalities.
+    assert(described(pathEqualityCandidates(*m->getFunction("main"))) == described(cs));
     // Since a advances by one, a saturated relation basis has determinant
     // +/-1 in the c,b coordinates. A merely primitive rational basis has
     // determinant 2 here, losing equalities after reduction modulo 2^w.
@@ -839,6 +852,45 @@ head:
                coefficients[0][1] * coefficients[1][0];
     assert(det.isOne() || det.isAllOnes());
   }
+}
+
+static void affineCallResults() {
+  auto m = parse(R"(
+define i32 @add(i32 %x, i32 %n) {
+  %sum = add i32 %x, %n
+  ret i32 %sum
+}
+define void @main() {
+entry:
+  br label %head
+head:
+  %a = phi i32 [0, %entry], [%na, %head]
+  %b = phi i32 [0, %entry], [%nb, %head]
+  %na = call i32 @add(i32 %a, i32 1)
+  %nb = call i32 @add(i32 %b, i32 3)
+  br label %head
+}
+)");
+  auto cs = affineCandidates(*m->getFunction("main"));
+  assert(cs.size() == 1 && cs[0].terms.size() == 2);
+  assert(cs[0].terms[0].second == APInt(32, 3));
+  assert(cs[0].terms[1].second.isAllOnes());
+
+  // A mismatched call signature cannot transport the narrow return.
+  auto mismatch = parse(R"(
+define i8 @constant() {
+  ret i8 0
+}
+define void @main() {
+entry:
+  br label %head
+head:
+  %a = phi i32 [0, %entry], [%na, %head]
+  %na = call i32 @constant()
+  br label %head
+}
+)");
+  assert(affineCandidates(*mismatch->getFunction("main")).empty());
 }
 
 static void affineForgottenOperands() {
@@ -1026,6 +1078,7 @@ int main() {
   affineSelectImages();
   affineParametersAndCalls();
   affineRelationLattice();
+  affineCallResults();
   affinePropertyRelevance();
   nestedCellRelations();
   globalCellRelations();

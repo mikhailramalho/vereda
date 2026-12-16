@@ -736,6 +736,31 @@ int main() {
   auto r = t.range(t.select(other, ri));
   assert(r && r->lo == 7 && r->hi == 8);
 
+  // Each traversal of a store chain asks for the read index once. The
+  // outer read suspends until the nested read has a range. Both a signed
+  // decision and its unsigned meet must reuse the selection under these
+  // facts, even when the base is unknown.
+  {
+    Term outerIndex = t.symbol("outer_index", word);
+    Term nested = t.select(t.store(t.constArray(word, t.bv(3, 32)), t.bv(1, 32),
+                                   t.select(other, ri)), outerIndex);
+    unsigned innerReads = 0, outerReads = 0;
+    auto counts = [&](const Term &x) -> std::optional<Terms::Bounds> {
+      innerReads += x == ri;
+      outerReads += x == outerIndex;
+      return std::nullopt;
+    };
+    auto hull = t.range(nested, counts);
+    assert(hull && hull->lo == 3 && hull->hi == 8);
+    assert(innerReads == 1 && outerReads == 1);
+    innerReads = outerReads = 0;
+    assert(t.decide(t.smulo(nested, t.bv(300000000, 32)), counts) == -1);
+    assert(innerReads == 1 && outerReads == 1);
+    innerReads = 0;
+    assert(!t.range(t.select(partial, ri), counts));
+    assert(innerReads == 1);
+  }
+
   // Byte-array indices may contain a 32-bit object id above a 64-bit
   // offset. Stride residues distinguish byte positions; matching low
   // words alone must never hide an unknown array's other object.
