@@ -1,9 +1,45 @@
 // Stage concurrency: eager SC read-from and from-read via a source clock.
 #include "concurrency/events.h"
+#include <unordered_map>
 
 namespace vereda::concurrency {
 void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
-  const auto &events = ledger.events;
+  auto events = ledger.events;
+  // When all byte ranges are concrete and every overlap is a whole-cell
+  // overlap, their bytes necessarily have the same latest source. Coalesce
+  // those cells without changing clocks, indices or lifecycle edges. Any
+  // symbolic location or partial overlap retains the general byte encoding.
+  std::vector<std::pair<size_t, size_t>> cells;
+  std::unordered_map<const void *, std::pair<Term, size_t>> owners;
+  bool wholeCells = true;
+  for (size_t i = 0; i < events.size() && wholeCells;) {
+    if (!events[i].memory) { ++i; continue; }
+    size_t end = i + 1;
+    while (end < events.size() && events[end].memory &&
+           events[end].clock == events[i].clock) ++end;
+    for (size_t b = i; b < end; ++b) {
+      if (!t.constant(events[b].object)) { wholeCells = false; break; }
+      auto cell = std::make_pair(events[i].object, end - i);
+      auto [it, inserted] = owners.emplace(events[b].object.id(), cell);
+      if (!inserted && it->second != cell) { wholeCells = false; break; }
+    }
+    cells.emplace_back(i, end);
+    i = end;
+  }
+  if (wholeCells)
+    for (auto [begin, end] : cells) {
+      auto &first = events[begin];
+      for (size_t b = begin + 1; b < end; ++b) {
+        auto &byte = events[b];
+        first.value = t.concat(byte.value, first.value);
+        if (first.initialValue)
+          first.initialValue = t.concat(byte.initialValue, first.initialValue);
+        if (first.readValue)
+          first.readValue = t.concat(byte.readValue, first.readValue);
+        byte.kind = Event::Local;
+      }
+      first.width = first.value.width();
+    }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
   for (auto edge : ledger.edges) {
     const auto &a = events[edge.from], &b = events[edge.to];
@@ -21,8 +57,9 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
       t.addConstraint(t.ult(previous[e.thread], e.clock));
     previous[e.thread] = e.clock;
   }
-  auto compatible = [](const Event &a, const Event &b) {
-    return a.object == b.object && a.width == b.width;
+  auto alias = [&](const Event &a, const Event &b) {
+    if (a.memory != b.memory || a.width != b.width) return t.boolean(false);
+    return a.memory ? t.eq(a.object, b.object) : t.boolean(a.object == b.object);
   };
   for (size_t i = 0; i < events.size(); ++i) {
     const auto &r = events[i];
@@ -35,8 +72,8 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
       // Program order already orders distinct same-thread instruction clocks.
       if (r.thread != w.thread &&
           (r.kind == Event::Write || r.kind == Event::RMW ||
-           w.kind == Event::Write || w.kind == Event::RMW) && compatible(r, w))
-        require(t.land(r.guard, w.guard), t.lnot(t.eq(r.clock, w.clock)));
+           w.kind == Event::Write || w.kind == Event::RMW) && !t.isFalse(alias(r, w)))
+        require(t.land(alias(r, w), t.land(r.guard, w.guard)), t.lnot(t.eq(r.clock, w.clock)));
     }
     if (r.kind == Event::Write)
       continue;
@@ -50,19 +87,20 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
       return t.eq(observed, value);
     };
     Term source = t.symbol("sc_source_" + std::to_string(i), t.solver().mkBVSort(64));
-    Term choices = t.boolean(false);
+    Term choices = r.initialValue ? t.land(t.eq(source, t.bv(0, 64)), matches(r.initialValue))
+                                  : t.boolean(false);
     for (const auto &init : ledger.initial)
-      if (init.object == r.object && init.width == r.width)
+      if (!r.memory && init.object == r.object && init.width == r.width)
         choices = t.lor(choices, t.land(t.eq(source, t.bv(0, 64)),
                                        matches(init.value)));
     for (const auto &w : events) {
-      if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || !compatible(r, w))
+      if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || t.isFalse(alias(r, w)))
         continue;
-      choices = t.lor(choices, t.land(w.guard, t.land(t.eq(source, w.clock),
+      choices = t.lor(choices, t.land(t.land(alias(r, w), w.guard), t.land(t.eq(source, w.clock),
                                                      matches(w.value))));
       // No intervening write: every write preceding r is no later than its
       // source. This avoids cubic read/source/other-write enumeration.
-      require(t.land(r.guard, t.land(w.guard, t.ult(w.clock, r.clock))),
+      require(t.land(r.guard, t.land(alias(r, w), t.land(w.guard, t.ult(w.clock, r.clock)))),
               t.ule(w.clock, source));
     }
     require(r.guard, t.land(choices, t.ult(source, r.clock)));

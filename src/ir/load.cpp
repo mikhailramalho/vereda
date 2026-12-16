@@ -6200,7 +6200,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
                                       "pthread_mutex_init", "pthread_mutex_lock",
                                       "pthread_mutex_unlock", "pthread_mutex_trylock"}, name)) ||
-            is_contained<StringRef>({"malloc", "calloc", "realloc", "free", "alloca",
+            is_contained<StringRef>({"realloc", "free", "alloca",
                                      "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
                                      "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))

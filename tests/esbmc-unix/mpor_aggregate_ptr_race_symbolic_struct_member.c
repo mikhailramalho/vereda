@@ -41,6 +41,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/mpor_aggregate_ptr_race_symbolic_struct_member
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE
+// Vereda: verdict FAILED

@@ -13,6 +13,8 @@ struct Event {
   Term guard, clock, object, value;
   unsigned width = 0;
   size_t trace = 0;
+  bool memory = false; // Byte locations use symbolic object/offset equality.
+  Term initialValue;
   Term readValue; // RMW observes before, then writes at the same clock.
 };
 
