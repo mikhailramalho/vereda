@@ -52,6 +52,7 @@ add_library(libvereda STATIC
   src/ir/source.cpp
   src/encode/encoder.cpp
   src/encode/terms.cpp
+  src/concurrency/sc.cpp
   src/memory/memory.cpp
   src/memory/table.cpp
   src/walker/ranking.cpp

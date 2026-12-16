@@ -1,11 +1,9 @@
 // RUN: --unwind 2
-// EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  FAILED +\[main\.assertion\.1\]
-// The paths that go on past the first loop under --unwind 2 have argc 0 or
-// 1, so the second loop's test 1 < argc folds and its body, a call the
-// walker refuses (threads are not modelled), is never walked (#120); a walk
-// that reached it would end UNKNOWN instead of reporting the first loop's
-// unwinding assertion.
+// EXPECT: ^VERIFICATION UNKNOWN: unsupported: loops in threaded programs
+// This used to report the first loop's unwinding assertion under --unwind 2
+// before reaching the create in the second loop (#120). The finite SC
+// milestone excludes threaded programs with reached loops, including loops
+// before the first create. Per-thread unwinding belongs to the next milestone.
 // esbmc-unix2/23_picosat-846_01 has this shape, with option parsing in the
 // second loop.
 extern void __VERIFIER_assume(int);

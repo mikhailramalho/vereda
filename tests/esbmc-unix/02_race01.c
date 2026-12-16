@@ -22,6 +22,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/02_race01
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Declared SC reachability dialect: races are not assertion violations.
+// Both finite workers have no assertions, so every prefix is safe.
