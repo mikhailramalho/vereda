@@ -27,6 +27,26 @@ using namespace llvm;
 
 namespace vereda::analysis {
 
+// Only constant, in-object addresses have a meaning independent of the path
+// on which the descriptor load executes. Escapes and overlapping writes are
+// unrestricted: the consumer reads the ordinary byte-memory snapshot.
+const LoadInst *candidateCell(const Value *value) {
+  auto *load = dyn_cast<LoadInst>(value);
+  if (!load || !load->isSimple() || !load->getType()->isIntegerTy() ||
+      load->getPointerAddressSpace() || !isa<Constant>(load->getPointerOperand()))
+    return nullptr;
+  const DataLayout &dl = load->getModule()->getDataLayout();
+  int64_t offset = 0;
+  auto *global = dyn_cast<GlobalVariable>(
+      GetPointerBaseWithConstantOffset(load->getPointerOperand(), offset, dl));
+  if (!global || !global->hasInitializer() || offset < 0 ||
+      dl.getTypeAllocSize(global->getValueType()).isScalable())
+    return nullptr;
+  uint64_t size = dl.getTypeAllocSize(global->getValueType()).getFixedValue();
+  uint64_t bytes = dl.getTypeStoreSize(load->getType()).getFixedValue();
+  return uint64_t(offset) <= size && bytes <= size - uint64_t(offset) ? load : nullptr;
+}
+
 // Match source declarations, not LLVM's numbering of temporaries. Only
 // consider values available at entry, including captured integer DAGs over
 // header phis. Ordinary debug updates inside the header are not entry bindings.
