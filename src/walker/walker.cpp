@@ -344,6 +344,7 @@ struct VarArgs {
 
 // What enter() restores when a callee returns, including recursive bindings.
 struct CallState {
+  Term *cacheSlot = nullptr;
   CallBase *call = nullptr;
   memory::State mem;
   encode::Encoder::Facts facts;
@@ -1198,7 +1199,9 @@ public:
   bool resumable() const { return stopped.has_value(); }
 
   // Walk the loop headed by header as Transitions into out (walker.h).
-  void iterate(const BasicBlock &header, std::vector<Transition> &out) {
+  void iterate(const BasicBlock &header, std::vector<Transition> &out, ArrayRef<Function *> pure) {
+    for (Function *f : pure)
+      callResults.try_emplace(f);
     iterated = &header;
     transitions = &out;
   }
@@ -8952,13 +8955,26 @@ private:
     unsigned matched = std::min<unsigned>(c.arg_size(), callee.arg_size());
     for (unsigned i = 0; i < matched; ++i)
       actuals.push_back(enc.value(c.getArgOperand(i)));
-    // A recursive call rebinds the caller's own values; keep them.
     CallState context;
+    // A cache belongs to this transition only. Include the guard since
+    // terms can simplify under facts from the path to the call.
+    if (auto it = callResults.find(&callee); it != callResults.end()) {
+      std::vector<const void *> key{guard.id()};
+      for (Term value : actuals)
+        key.push_back(value.id());
+      Term &result = it->second[std::move(key)];
+      if (result) {
+        enc.bind(&c, result);
+        return guard;
+      }
+      context.cacheSlot = &result;
+    }
     context.call = &c;
     context.reachError = reachError;
     context.site = site;
     if (c.getDebugLoc())
       site = &c;
+    // A recursive call rebinds the caller's own values; keep them.
     if (depth > 0) {
       context.bindingsMark = enc.markBindings();
       if (opts.uninitCheck) {
@@ -9051,6 +9067,8 @@ private:
         result = t.choose(valArms);
       st = mem.merge(memArms);
     }
+    if (context.cacheSlot)
+      *context.cacheSlot = result;
     if (context.bindingsMark)
       enc.restoreBindings(*context.bindingsMark);
     for (const auto &[v, shadow] : context.shadows)
@@ -10875,6 +10893,7 @@ private:
   SmallPtrSet<const Loop *, 8> summarised;
   // The loop walked as transitions (iterate()), and the one being walked.
   const BasicBlock *iterated = nullptr;
+  DenseMap<Function *, std::map<std::vector<const void *>, Term>> callResults;
   std::vector<Transition> *transitions = nullptr;
   Transition *iterating = nullptr;
   Loop *rankingLoop = nullptr;
@@ -11090,12 +11109,13 @@ Error scalarLoopTransition(const BasicBlock &header, const Options &opts,
 
 Error transitions(Function &entry, const BasicBlock &header, const Options &opts,
                   encode::Encoder &enc, memory::Memory &mem, checks::Checks &checks, Trace &trace,
-                  std::vector<Transition> &out, TransitionAnalysis *analysis) {
+                  std::vector<Transition> &out, TransitionAnalysis *analysis,
+                  ArrayRef<Function *> pure) {
   try {
     Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
     if (analysis)
       w.useProofAnalysis(analysis->function, analysis->info);
-    w.iterate(header, out);
+    w.iterate(header, out, pure);
     w.entry(entry);
     w.finishLeaks();
   } catch (const Unsupported &e) {
