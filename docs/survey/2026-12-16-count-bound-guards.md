@@ -42,6 +42,8 @@ a countdown starting above the limit, a bottom test whose first iteration
 can violate the assertion at n = 0, and a scaled product that wraps to
 zero at n = 4 while the sum remains positive.
 
-A scratch build combining this change with the candidate generator from
+A build combining this change with the candidate generator from
 #1946 at `2f0894e2e` proved both signed and unsigned versions of all 29
 distinct loop shapes in the #1944 sample at a maximum bound of 16.
+
+Follow-up issues: none
