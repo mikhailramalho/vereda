@@ -698,18 +698,21 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<std::pair<const void *, const void *>, Ref> selects;
   bool arrayReadRanges = false;
   // Possible values of a read through stores, array choices and a filled
-  // base. Missing array contents leave the range unknown.
-  std::optional<llvm::SmallVector<Ref, 8>> selectValues(const Node &n, Known known);
+  // base. An empty list means the range is unknown.
+  using ReadValues = llvm::SmallVector<Ref, 8>;
+  ReadValues selectValues(const Node &n, Known known);
 
   // rangeOf: range, with each term also narrowed to the bounds known gives it.
   // Such a range holds only on known's path, so it is not kept, and nothing
   // folds by it but decide. A supplied fact is reused, including nullopt;
-  // a null pointer asks known instead.
+  // a null pointer asks known instead. A signed read can supply the
+  // values it already collected under these same facts.
   std::optional<Range> rangeOf(const Ref &e, Known known,
-                               const std::optional<Bounds> *fact = nullptr);
+                               const std::optional<Bounds> *fact = nullptr,
+                               const ReadValues *selected = nullptr);
   // The shape of e, a node, after those of the operands shape reads,
   // each cached in ranges, or scratch under known, as it is found.
-  std::optional<Range> shapes(const Ref &e, Known known);
+  std::optional<Range> shapes(const Ref &e, Known known, const ReadValues *selected = nullptr);
   // Whether a < b, or a <= b, holds for every value range (or srange, if
   // sign) gives them (1), for none (0), or neither (-1).
   int order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known = {});
@@ -722,7 +725,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   std::optional<std::pair<int64_t, int64_t>> srange(const Ref &e, Known known,
                                                     const std::optional<Bounds> *fact = nullptr);
   // The range of n, a term of width bits, from its operands' (range's work).
-  std::optional<Range> shape(const Node &n, unsigned width, Known known);
+  std::optional<Range> shape(const Node &n, unsigned width, Known known,
+                             llvm::ArrayRef<Ref> selected);
   // range's results for one query under known, cleared per query (a
   // DenseMap shrinks when it clears, so a large query leaves no cost).
   llvm::DenseMap<const void *, std::optional<Range>> scratch;
