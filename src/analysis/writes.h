@@ -6,6 +6,9 @@
 
 namespace vereda::analysis {
 
+// The store puts the same representation byte back at its source.
+bool selfByteCopy(const llvm::StoreInst &store);
+
 // Modeled declarations that leave existing memory untouched.
 bool writesNothing(llvm::StringRef name, unsigned args);
 
