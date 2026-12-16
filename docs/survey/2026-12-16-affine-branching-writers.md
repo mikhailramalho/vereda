@@ -16,3 +16,5 @@ With `--k-induction --max-k-step 3`, the reproducer now proves at bound
 one on both ILP32 and LP64. Changing the larger increment from 12 to
 11 gives a counterexample on both targets. An LP64 variant that merges
 the increment before the second store also proves at bound one.
+
+Follow-up issues: none
