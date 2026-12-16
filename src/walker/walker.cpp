@@ -8598,18 +8598,21 @@ private:
         }
       }
     }
-    auto input = stringBytes(c.getContext(), source, st, UINT64_MAX,
-                             MaxStringRead);
+    // Narrow fields scan the input once per conversion. Integer parsing
+    // repeatedly selects bytes at a symbolic cursor, so keep its smaller
+    // domain when any digit may be symbolic.
+    bool strings = any_of(items, [](const Conversion &cv) {
+      return cv.conv == 's' || cv.conv == '[';
+    }) && all_of(items, [](const Conversion &cv) {
+      return StringRef("cs[n").contains(cv.conv);
+    });
+    auto input = stringBytes(c.getContext(), source, st,
+                             strings ? MaxStringRead : UINT64_MAX,
+                             strings ? UINT64_MAX : MaxStringRead);
     // The byte at the object boundary is not an implicit end of input.
-    // Without a known terminator retain the opaque scanner, rather than
-    // inventing EOF or expanding a parser over arbitrary runtime strings.
     if (!input || !input->terminated)
       return std::nullopt;
-    // Selecting a byte at a symbolic cursor makes this parser quadratic in
-    // symbolic input bytes. Keep the existing symbolic string-read domain;
-    // larger inputs retain scan's conversion-sized havoc. Concrete strings
-    // still fold their cursors and can use the full string-read domain.
-    if (input->bytes.size() > MaxSymbolicStringRead &&
+    if (!strings && input->bytes.size() > MaxSymbolicStringRead &&
         any_of(input->bytes, [&](Term b) { return !t.constant(b); }))
       return std::nullopt;
     for (Term &b : input->bytes)
@@ -8632,9 +8635,10 @@ private:
                    t.land(t.uge(ch, t.bv(9, 8)), t.ule(ch, t.bv(13, 8))));
     };
     auto skipSpace = [&] {
-      for (size_t j = 0; j < input->bytes.size(); ++j)
-        pos =
-            t.ite(t.land(active, space(byte(pos))), t.add(pos, number(1)), pos);
+      for (auto [j, ch] : enumerate(input->bytes)) {
+        Term here = t.land(active, t.eq(pos, number(j)));
+        pos = t.ite(t.land(here, space(ch)), number(j + 1), pos);
+      }
     };
     auto stop = [&](Term ok, Term empty) {
       eof = t.lor(eof, t.land(active, t.land(t.lnot(ok), empty)));
@@ -8695,10 +8699,12 @@ private:
         Term p = a && a->getType()->isPointerTy() ? enc.value(a) : Term{};
         if (cv == 's')
           skipSpace();
-        Term empty = is(byte(pos), 0), count = number(0), reading = active;
+        // Test each source byte at its fixed offset. Start at the shared
+        // cursor and stop permanently at the first mismatch or field limit.
+        Term start = pos, empty = is(byte(pos), 0), reading = t.boolean(false);
         uint64_t field = cv == 'c' && !width ? 1 : width;
-        for (size_t j = 0; j < input->bytes.size(); ++j) {
-          Term ch = byte(pos), match = t.lnot(is(ch, 0));
+        for (auto [j, ch] : enumerate(input->bytes)) {
+          Term match = t.lnot(is(ch, 0));
           if (cv == 's')
             match = t.land(match, t.lnot(space(ch)));
           if (cv == '[') {
@@ -8715,28 +8721,30 @@ private:
             }
             match = t.land(match, inverted ? t.lnot(member) : member);
           }
-          if (field)
-            match = t.land(
-                match, t.ult(enc.resize(count, 64, false), t.bv(field, 64)));
-          reading = t.land(reading, match);
-          if (t.isFalse(reading))
-            break;
-          if (p) {
-            Term at = mem.advance(p, count), touched = t.land(guard, reading);
-            storeChecks(c, touched, at, 1, st);
-            memory::State written = st;
-            mem.store(written, at, ch, Type::getInt8Ty(c.getContext()));
-            st = mem.ite(touched, written, st);
-          }
-          count = t.ite(reading, t.add(count, number(1)), count);
-          pos = t.ite(reading, t.add(pos, number(1)), pos);
+          if (field && field < input->bytes.size())
+            match = t.land(match, t.ult(t.sub(number(j), start), number(field)));
+          Term here = t.land(active, t.eq(start, number(j)));
+          reading = t.land(t.lor(reading, here), match);
+          pos = t.ite(reading, number(j + 1), pos);
         }
+        Term count = t.sub(pos, start);
         stop(t.lnot(t.eq(count, number(0))), empty);
-        if (p && cv != 'c') {
-          Term at = mem.advance(p, count), touched = t.land(guard, active);
-          storeChecks(c, touched, at, 1, st);
+        if (p && !t.isFalse(active)) {
+          Term touched = t.land(guard, active);
+          Term bytes = cv == 'c' ? count : t.add(count, number(1));
+          storeChecks(c, touched, p, 1, st);
+          lengthCheck(c, touched, bytes, {p},
+                      "dereference failure: array bounds violated by scanf length",
+                      checks::Property::ArrayBounds);
           memory::State written = st;
-          mem.store(written, at, t.bv(0, 8), Type::getInt8Ty(c.getContext()));
+          Term from = mem.advance(source, start);
+          if (auto *n = t.constant(count))
+            mem.copy(written, p, from, n->getZExtValue());
+          else
+            mem.copy(written, p, from, count, input->bytes.size());
+          if (cv != 'c')
+            mem.store(written, mem.advance(p, count), t.bv(0, 8),
+                      Type::getInt8Ty(c.getContext()));
           st = mem.ite(touched, written, st);
         }
         if (!suppressed)
@@ -8900,6 +8908,11 @@ private:
       // A string of no width, or an unknown conversion, writes at least a
       // byte, the string's null.
       storeChecks(c, t.land(guard, done), p, n.value_or(1), st);
+      // If the exact parser declined this input, a one-byte store
+      // cannot establish that an unbounded field and its zero fit.
+      if (!n && (cv.conv == 's' || cv.conv == '[') && l.empty() &&
+          name.ends_with("sscanf") && !t.isFalse(t.land(guard, done)))
+        unchecked("unresolved sscanf field length at " + ir::location(c).display());
       if (!n && (cv.conv == 's' || cv.conv == '[') && unlimited) {
         // From a stream it takes as many characters as the input has, so
         // some input overflows any object, as ESBMC's unlimited scanf
