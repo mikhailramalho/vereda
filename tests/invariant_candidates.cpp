@@ -427,6 +427,30 @@ head:
 }
 )");
   assert(is_contained(literal, std::string("%n urem 4 in [1,2)")));
+  // Keep many independent select results live at once. Each join changes
+  // only one scalar. The explicit difference must survive even though its
+  // operands never change range and the phis reverse their order.
+  std::string wideJoin = R"(
+define void @main(i8 %seed, i1 %coin) {
+entry:
+  %offset = add i8 %seed, 7
+)";
+  std::string phis = R"(
+  br label %head
+head:
+  %hi = phi i8 [ %offset, %entry ], [ %hi, %head ]
+  %lo = phi i8 [ %seed, %entry ], [ %lo, %head ]
+)";
+  for (unsigned i = 0; i < 512; ++i) {
+    auto suffix = std::to_string(i);
+    wideJoin += "  %s" + suffix + " = select i1 %coin, i8 0, i8 1\n";
+    phis += "  %v" + suffix + " = phi i8 [ %s" + suffix +
+            ", %entry ], [ %v" + suffix + ", %head ]\n";
+  }
+  auto joined = check(wideJoin + phis + "  br label %head\n}\n");
+  assert(is_contained(joined, std::string("%lo + -1*%hi in [-7,-6)")));
+  assert(is_contained(joined, std::string("%v511 in [0,2)")));
+
   // Parallel edge substitution. Updating the first phi before reading the
   // second would give {a,a}, losing the invariant a+b == 15.
   auto swap = check(R"(
