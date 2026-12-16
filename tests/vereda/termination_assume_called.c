@@ -1,8 +1,6 @@
 // RUN: -m32 --property termination --unwind 3
 // RUN: -m64 --property termination --unwind 3
-// MODE: FUTURE
-// Vereda: verdict FAILED
-// Currently UNKNOWN: the bounded walk reports a failed unwinding assertion.
+// MODE: CORE
 // EXPECT: ^TRUE$
 // Ranking needs the assumption from the pre-loop callee (#1912).
 extern int __VERIFIER_nondet_int(void);
