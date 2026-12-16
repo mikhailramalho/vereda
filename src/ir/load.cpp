@@ -1824,6 +1824,35 @@ static void checkNonnull(IRBuilder<> &b, Value *arg) {
   b.CreateCall(check, {arg});
 }
 
+// Clang folds a literal null argument's check to a constant branch.
+// Its diagnostic descriptor still identifies the one-based argument.
+// Drop the handler only when the continuation checks that same slot
+// unconditionally. Other arguments can be the very same null constant.
+static bool redundantLiteralNonnull(const CallInst &handler) {
+  const BasicBlock *block = handler.getParent();
+  const BasicBlock *pred = block->getSinglePredecessor();
+  auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
+  auto *cond = br ? dyn_cast<ConstantInt>(br->getCondition()) : nullptr;
+  if (!cond || !cond->isZero() || br->getSuccessor(1) != block ||
+      br->getSuccessor(0) != block->getSingleSuccessor() || handler.arg_empty())
+    return false;
+  auto *call = dyn_cast<CallInst>(&*br->getSuccessor(0)->getFirstNonPHIIt());
+  auto *callee = call ? calledFunction(*call) : nullptr;
+  if (!callee || !callee->isDeclaration() || callee->isIntrinsic() ||
+      call->getDebugLoc() != handler.getDebugLoc())
+    return false;
+  auto *data = dyn_cast<GlobalVariable>(handler.getArgOperand(0));
+  auto *desc = data && data->hasInitializer()
+                   ? dyn_cast<ConstantStruct>(data->getInitializer()) : nullptr;
+  auto *index = desc && desc->getNumOperands() == 3
+                    ? dyn_cast<ConstantInt>(desc->getOperand(2)) : nullptr;
+  if (!index || index->isZero() || index->getValue().ugt(call->arg_size()))
+    return false;
+  unsigned n = index->getZExtValue() - 1;
+  return isa<ConstantPointerNull>(call->getArgOperand(n)) &&
+         (contracted(callee->getName(), n) || call->paramHasAttr(n, Attribute::NonNull));
+}
+
 // Clang's nonnull-attribute checks retain source declaration contracts that
 // are not represented by LLVM parameter attributes. Raw IR may instead carry
 // nonnull on a declaration or call. Preserve those contracts before stripping
@@ -1858,7 +1887,7 @@ static void checkNonnullArguments(Module &m, bool enabled) {
       if (!c)
         continue;
       if (callee && callee->getName() == "__ubsan_handle_nonnull_arg") {
-        if (!enabled || guardsMemoryOperation(*c))
+        if (!enabled || guardsMemoryOperation(*c) || redundantLiteralNonnull(*c))
           c->eraseFromParent();
         else
           // Only the failing branch and its source location are needed. Drop
@@ -5227,23 +5256,13 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
 
 // The err family prints as warn does, then performs normal exit. Expose that
 // exit before installing runtime shutdown, including calls through pointers.
-static void lowerErrorExits(Module &m, StringSet<> &unchanged) {
+static void lowerErrorExits(Module &m) {
   for (auto names : {std::pair{"err", "warn"}, {"errx", "warnx"},
                      {"verr", "vwarn"}, {"verrx", "vwarnx"}}) {
     Function *f = m.getFunction(names.first);
     if (!f || !f->isDeclaration() || f->arg_empty() ||
         !f->getArg(0)->getType()->isIntegerTy(32))
       continue;
-    // libc's err implementation does not call an interposed warn body.
-    // Preserve the original err call when its diagnostic counterpart is
-    // program-defined, rather than changing behavior or rejecting it.
-    if (unchanged.contains(names.first))
-      continue;
-    if (Function *warn = m.getFunction(names.second); warn && !warn->isDeclaration()) {
-      // Pruning may remove the unused diagnostic before the second lowering.
-      unchanged.insert(names.first);
-      continue;
-    }
     FunctionCallee terminate = m.getOrInsertFunction("exit", Type::getVoidTy(m.getContext()),
                                                     Type::getInt32Ty(m.getContext()));
     if (Function *adapter = m.getFunction("__vereda_global_exit"))
@@ -5252,16 +5271,23 @@ static void lowerErrorExits(Module &m, StringSet<> &unchanged) {
     for (User *u : f->users())
       if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == f)
         calls.push_back(c);
+    if (calls.empty())
+      continue;
+
+    // libc does not call a program-defined warn. Give its diagnostic a
+    // fresh declaration even if the public name is an alias or gets
+    // pruned between the two rounds of lowering.
+    auto *type = FunctionType::get(Type::getVoidTy(m.getContext()),
+                                   f->getFunctionType()->params().drop_front(), f->isVarArg());
+    Function *diagnostic = Function::Create(type, Function::ExternalLinkage,
+                                             Twine("__vereda_") + names.second, m);
+    diagnostic->addFnAttr("vereda.diagnostic", names.second);
     for (CallInst *c : calls) {
       IRBuilder<> b(c);
       SmallVector<Value *, 4> args;
-      SmallVector<Type *, 3> params;
       for (unsigned i = 1; i < c->arg_size(); ++i)
         args.push_back(c->getArgOperand(i));
-      for (unsigned i = 1; i < f->arg_size(); ++i)
-        params.push_back(f->getArg(i)->getType());
-      b.CreateCall(m.getOrInsertFunction(names.second,
-          FunctionType::get(b.getVoidTy(), params, f->isVarArg())), args);
+      b.CreateCall(diagnostic, args);
       b.CreateCall(terminate, {c->getArgOperand(0)});
       c->eraseFromParent();
     }
@@ -6223,8 +6249,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
 
-  StringSet<> unchangedErrorExits;
-  lowerErrorExits(*module, unchangedErrorExits);
+  for (Function &f : *module)
+    f.removeFnAttr("vereda.diagnostic");
+  lowerErrorExits(*module);
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
 
   if (endOverflows)
@@ -6388,7 +6415,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return std::move(e);
   stripUBAssumptions(*module);
   dropUninitialisedRecords(*module);
-  lowerErrorExits(*module, unchangedErrorExits);
+  lowerErrorExits(*module);
   runAtexitHandlers(*module, entry);
   if (Function *dtors = module->getFunction("__vereda_global_dtors")) {
     SmallVector<CallInst *, 4> calls;
@@ -6449,7 +6476,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &af : *module) {
     if (!af.isDeclaration())
       continue;
-    StringRef name = af.getName(), f;
+    StringRef name = libraryName(af), f;
     unsigned params = af.getFunctionType()->getNumParams();
     bool print = af.isVarArg() && params && printsFormat(name);
     for (User *u : af.users()) {
