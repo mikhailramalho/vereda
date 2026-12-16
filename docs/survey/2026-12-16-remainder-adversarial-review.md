@@ -95,4 +95,37 @@ subdirectory. There are no wrong answers and no solved-task gains or losses.
 Timings under these limits are not performance conclusions. The separate
 prefix/slot twin demonstrates a proof gain outside the sample.
 
+## Three additional twin families
+
+Six additional regression programs cover a bodyless builtin memory writer,
+a bytewise copy of an object containing an indeterminate pointer, and assembly
+writing a global at iteration six. The global pair uses the unreach-call
+property: the existing instruction-level refusal of memory-writing assembly
+under default memory checks remains intact. Its safe twin constrains the
+assembly output to zero or one; its false twin rejects the reachable value one.
+The memory-writer pair constrains the resulting pointer to the live target
+before dereference. The byte-copy pair repairs the copied pointer before
+use, so its native run has no indeterminate-pointer evaluation.
+
+At bound 16, main and the branch agree at both widths in incremental BMC and
+k-induction: 24 SUCCESSFUL safe runs and 24 FAILED false runs. All 48 additional
+termination-property runs succeed; every loop in these programs is bounded.
+No incorrect SUCCESSFUL or FAILED was observed, and no production refusal was
+restored. The complete remainder_review regression selection passes:
+100% tests passed, 0 tests failed out of 72.
+
+Native clang ASan+UBSan runs at 64 bits exit zero for safe twins and trap for
+false twins with forced input ten. Leak detection was disabled because the
+execution environment prevents its inspection of processes. The 32-bit native
+builds cannot link because the i386 sanitizer runtime is unavailable.
+
+These tests add bounded regression evidence, not closure of the generic
+external-call audit: nondet_memory uses a dedicated builtin handler rather than
+the generic bodyless-call closure. Likewise copying and repairing garbage
+provenance does not validate dereferencing garbage or a memory-property proof
+through the abstract tail. The earlier audit's qualification still applies.
+
+The rebuilt full vereda shards each report 100% tests passed, 0 tests failed
+out of 3613 (including skips). Both completed within the prescribed limit.
+
 Follow-up issues: none
