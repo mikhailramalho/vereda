@@ -18,6 +18,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/DebugProgramInstruction.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/Support/Path.h>
 #include <tuple>
 #include <set>
@@ -256,6 +257,20 @@ std::string witnessCandidate(Module &program, Module &marked, StringRef origin,
   c.witness = std::move(expr);
   out.push_back(std::move(c));
   return {};
+}
+
+// A same-width difference loses unsigned order across the sign bit.
+// Widen before subtracting so the sign of right - left is exact. Use a
+// standard width when possible so the source witness can express the sum.
+Candidate unsignedLE(const BasicBlock *header, const Value *left, const Value *right,
+                     const APInt &gap) {
+  unsigned bits = left->getType()->getIntegerBitWidth();
+  unsigned w = bits < 16 ? 16 : bits < 32 ? 32 : bits < 64 ? 64 : bits + 1;
+  APInt one(w, 1);
+  Candidate c{header, {{right, one}, {left, -one}},
+              {ConstantRange(gap.zext(w), APInt::getSignedMinValue(w))}};
+  c.zeroExtendTerms = true;
+  return c;
 }
 
 bool refutedByValues(const Candidate &c, const CandidateValues &values) {
@@ -956,6 +971,97 @@ static SmallVector<PHINode *> receivingCounters(Value *counter, Value *tested,
   return receivers;
 }
 
+// Collect possible unit updates through branches and selects. Stop at
+// header phis so the search never follows a previous iteration.
+static bool countsBits(PHINode &phi, Loop &loop) {
+  SmallVector<Value *> work;
+  SmallPtrSet<Value *, 8> seen;
+  for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i)
+    if (loop.contains(phi.getIncomingBlock(i)))
+      work.push_back(phi.getIncomingValue(i));
+  bool added = false;
+  while (!work.empty()) {
+    Value *v = work.pop_back_val();
+    if (v == &phi || !seen.insert(v).second)
+      continue;
+    if (auto *merge = dyn_cast<PHINode>(v);
+        merge && loop.contains(merge) && merge->getParent() != loop.getHeader()) {
+      llvm::append_range(work, merge->incoming_values());
+      continue;
+    }
+    if (auto *select = dyn_cast<SelectInst>(v)) {
+      work.push_back(select->getTrueValue());
+      work.push_back(select->getFalseValue());
+      continue;
+    }
+    auto *add = dyn_cast<BinaryOperator>(v);
+    if (!add || add->getOpcode() != Instruction::Add)
+      return false;
+    Value *base = add->getOperand(0), *delta = add->getOperand(1);
+    if (delta == &phi)
+      std::swap(base, delta);
+    if (base != &phi || !computeKnownBits(delta, phi.getDataLayout()).getMaxValue().ule(1))
+      return false;
+    added = true;
+  }
+  return added;
+}
+
+// A guard on the sum itself suggests an inclusive bound at the header.
+// A counter starting ahead of the sum also suggests a minimum distance
+// between the two. All proposals require entry and preservation checks.
+static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candidate> &out) {
+  BasicBlock *header = loop.getHeader(), *entry = loop.getLoopPreheader();
+  if (!entry)
+    return;
+  for (BasicBlock *block : loop.blocks()) {
+    if (loops.getLoopFor(block) != &loop)
+      continue;
+    auto *br = dyn_cast<CondBrInst>(block->getTerminator());
+    auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+    if (!cmp || !cmp->isUnsigned())
+      continue;
+    Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
+    auto pred = cmp->getPredicate();
+    if (loop.isLoopInvariant(tested)) {
+      std::swap(tested, limit);
+      pred = ICmpInst::getSwappedPredicate(pred);
+    }
+    auto *index = dyn_cast<PHINode>(tested);
+    if (!index || index->getParent() != header || !loop.isLoopInvariant(limit) ||
+        !tested->getType()->isIntegerTy() || tested->getType()->isIntegerTy(1))
+      continue;
+    if (block != header) {
+      if ((pred == ICmpInst::ICMP_ULT || pred == ICmpInst::ICMP_UGE) &&
+          countsBits(*index, loop))
+        out.push_back(unsignedLE(header, index, limit));
+      continue;
+    }
+    if (!loop.contains(br->getSuccessor(0)))
+      pred = ICmpInst::getInversePredicate(pred);
+    auto *start = dyn_cast<ConstantInt>(index->getIncomingValueForBlock(entry));
+    if (pred != ICmpInst::ICMP_ULT || (start && start->isZero()))
+      continue;
+    auto step = constantStep(*index, loop);
+    if (!step || !step->isOne())
+      continue;
+    out.push_back(unsignedLE(header, index, limit));
+    if (!start)
+      continue;
+    for (PHINode &sum : header->phis()) {
+      if (&sum == index || sum.getType() != tested->getType())
+        continue;
+      auto *initial = dyn_cast<ConstantInt>(sum.getIncomingValueForBlock(entry));
+      if (!initial || initial->getValue().ugt(start->getValue()) || !countsBits(sum, loop))
+        continue;
+      out.push_back(unsignedLE(header, &sum, index, start->getValue() - initial->getValue()));
+      // If the loop can be skipped with index > limit, the bound on
+      // the index fails on entry. The sum may still be within the limit.
+      out.push_back(unsignedLE(header, &sum, limit));
+    }
+  }
+}
+
 static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
                              std::vector<Candidate> &out) {
   BasicBlock *entry = loop.getLoopPreheader();
@@ -1304,8 +1410,10 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
             out.push_back(std::move(c));
-      for (Loop *loop : loops.getLoopsInPreorder())
+      for (Loop *loop : loops.getLoopsInPreorder()) {
+        unsignedGuardBounds(*loop, loops, out);
         sequentialRanges(*loop, loops, dt, out);
+      }
       for (Loop *loop : loops) {
         stackCells(*loop, dt, out);
         writtenPrefix(*loop, out);

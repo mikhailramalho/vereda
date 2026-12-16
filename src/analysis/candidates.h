@@ -170,6 +170,11 @@ struct Candidate {
   }
 };
 
+// Propose left + gap <= right in unsigned mathematical order.
+// The operands have the same integer width and the gap fits that width.
+Candidate unsignedLE(const llvm::BasicBlock *header, const llvm::Value *left,
+                     const llvm::Value *right, const llvm::APInt &gap = llvm::APInt(1, 0));
+
 // Unsigned hulls of the base walk's header observations, in visit order.
 // These supply proposals only. Even a singleton needs both step obligations.
 struct HeaderDifference {
