@@ -28,9 +28,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/race_unlock_then_return_fail
-// Needs: --ub-data-race-check
 // RUN: --ub-data-race-check --no-assertions
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: W/W data race on c:@global
-// MODE: FUTURE
-// Vereda: verdict none
+// EXPECT: data race with

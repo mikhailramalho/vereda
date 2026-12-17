@@ -72,6 +72,10 @@ struct SummaryTrace {
 
 class Trace {
 public:
+  // Race claims are keyed by both instructions. Each check's location
+  // names one access and this table stores its peer even at the same site.
+  std::unordered_map<unsigned, ir::SourceLoc> racePeers;
+
   uint32_t internLoc(const ir::SourceLoc &l) {
     auto [it, fresh] = locIds.try_emplace(l, static_cast<uint32_t>(locs.size()));
     if (fresh)

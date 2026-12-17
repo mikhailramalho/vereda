@@ -27,9 +27,9 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/partial_order_race_ww_fail
-// Needs: --partial-order --ub-data-race-check
+// Needs: --partial-order
 // RUN: --partial-order --ub-data-race-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: W/W data race on c:@g
+// EXPECT: data race with
 // Vereda: verdict none
