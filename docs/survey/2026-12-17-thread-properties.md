@@ -34,10 +34,10 @@ Follow-up issues: #2031.
 
 Compared d06550717 with the change on the 135 no-overflow or valid-memsafety
 YAML property entries in pthread, pthread-memsafety, pthread-array-bounds and
-pthread-overflow in the local SV-Benchmarks checkout. Used the declared data
-model, LLVM 23.1.6 Release, --k-induction, disabled witness output, ten workers,
+pthread-overflow of SV-Benchmarks. Used the declared data
+model, LLVM 23.1.6 Release, --k-induction, disabled witness output,
 a 4096 MiB address-space limit and a six-second wall timeout per invocation.
-Other jobs shared these cores, so these counts describe a short local smoke
+These counts describe a short smoke
 test. The baseline returned UNKNOWN for all 135.
 
 | Property | Correct true | Correct false | Incorrect | Unknown | Timeout |
@@ -45,6 +45,6 @@ test. The baseline returned UNKNOWN for all 135.
 | no-overflow | 7 | 25 | 0 | 42 | 32 |
 | valid-memsafety | 0 | 4 | 0 | 23 | 2 |
 
-The false results matched the requested subproperty. Regression twins exercise
+The false results matched the expected subproperty. Regression twins exercise
 successful ownership transfer in both directions, including a worker allocation
 returned by join and a creator allocation freed by its worker.
