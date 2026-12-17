@@ -179,6 +179,7 @@ class EntrySigns {
     SmallVector<StoreInst *> stores;
     SmallVector<LoadInst *> loads;
     unsigned mask = 0;
+    bool initializedAtHeader = true;
   };
   SmallVector<Cell> cells;
   DenseMap<LoadInst *, unsigned> loadCell;
@@ -193,11 +194,38 @@ class EntrySigns {
          f->getIntrinsicID() == Intrinsic::lifetime_end);
   }
 
+  // Follow precisely the CFG paths on which no full-width store has
+  // executed yet. A store cuts off that path, even if a different store
+  // cuts off another path into the same join. A load in the cut block
+  // still needs to follow the first store in instruction order.
+  static bool initialized(Cell &cell, BasicBlock *entry, BasicBlock *header) {
+    DenseMap<BasicBlock *, StoreInst *> first;
+    for (StoreInst *s : cell.stores) {
+      auto &store = first[s->getParent()];
+      if (!store || s->comesBefore(store))
+        store = s;
+    }
+    SmallPtrSet<BasicBlock *, 16> unwritten;
+    SmallVector<BasicBlock *> work{entry};
+    while (!work.empty()) {
+      auto *block = work.pop_back_val();
+      if (!unwritten.insert(block).second || first.count(block))
+        continue;
+      work.append(succ_begin(block), succ_end(block));
+    }
+    cell.initializedAtHeader = !unwritten.contains(header);
+    return all_of(cell.loads, [&](LoadInst *l) {
+      auto *block = l->getParent();
+      auto *s = first.lookup(block);
+      return !unwritten.contains(block) || (s && s->comesBefore(l));
+    });
+  }
+
   // Audit the entire object, not just the target loop. Only one full-width
   // integer cell is admitted; every derived address must have offset zero.
   // Any escape, overlapping access, atomic operation or callee store declines
   // the object. This is deliberately independent of alias-analysis guesses.
-  void discover(Function &f, function_ref<bool(Instruction &)> total) {
+  void discover(Function &f, BasicBlock *header, function_ref<bool(Instruction &)> total) {
     const DataLayout &dl = f.getDataLayout();
     bool assembly = !f.getParent()->getModuleInlineAsm().empty();
     bool opaque = false;
@@ -309,9 +337,7 @@ class EntrySigns {
       } else {
         auto *a = cast<AllocaInst>(root);
         if (a->getAllocationSize(dl) != std::optional<TypeSize>(bytes) ||
-            !all_of(cell.loads, [&](LoadInst *l) {
-              return any_of(cell.stores, [&](StoreInst *s) { return dt.dominates(s, l); });
-            }))
+            !initialized(cell, &f.getEntryBlock(), header))
           continue;
       }
       for (LoadInst *l : cell.loads)
@@ -432,8 +458,9 @@ class EntrySigns {
   }
 
 public:
-  EntrySigns(DominatorTree &dt, function_ref<bool(Instruction &)> total) : dt(dt) {
-    discover(*dt.getRoot()->getParent(), total);
+  EntrySigns(DominatorTree &dt, BasicBlock *header, function_ref<bool(Instruction &)> total)
+      : dt(dt) {
+    discover(*dt.getRoot()->getParent(), header, total);
     // Preserve the guard audit through the full dependency graph, including
     // phi cycles. Simple loads remain audited roots; tracked cells additionally
     // require the whole-object audit above.
@@ -502,8 +529,7 @@ public:
     // allocated or initialized inside the target are not pre-state facts.
     for (const Cell &cell : cells) {
       if (auto *a = dyn_cast<AllocaInst>(cell.root))
-        if (!dt.dominates(a, header) ||
-            !any_of(cell.stores, [&](StoreInst *s) { return dt.dominates(s, header); }))
+        if (!dt.dominates(a, header) || !cell.initializedAtHeader)
           continue;
       auto p = isa<GlobalVariable>(cell.root) ? mem.globalIfAny(cast<GlobalVariable>(cell.root)) :
                                               enc.bound(cell.root);
@@ -915,7 +941,8 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (relations.size() != 1)
     return false;
   auto &tr = relations.front();
-  EntrySigns(analysis->dt, total).constrain(target, tr, enc, mem, prefix, total);
+  EntrySigns(analysis->dt, target.getHeader(), total)
+      .constrain(target, tr, enc, mem, prefix, total);
   auto &t = enc.terms();
   SmallVector<encode::Term> pre, post;
   auto observe = [&](encode::Term x, encode::Term y) {
