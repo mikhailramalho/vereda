@@ -9788,16 +9788,7 @@ private:
     if (cleansLeaks())
       lost = mem.leaked(st);
     else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
-      if (opts.induction) {
-        // Debug variables and active register roots can depend on iterations
-        // before the arbitrary header. Prove reachability from persistent
-        // roots alone. Removing roots can only enlarge the set of leaks.
-        memory::Memory::LeakGraph graph;
-        if (!mem.trackLeaks(graph, guard, st, {}, {}))
-          throw Unsupported("unavailable induction leak graph");
-        lost = mem.untracked(graph);
-      } else
-        lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
+      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     } else
       return;
     if (opts.induction)
@@ -9830,6 +9821,12 @@ private:
   Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st,
                  Term guard, memory::Memory::LeakGraph *graph) {
     auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
+      if (opts.induction) {
+        memory::Memory::LeakGraph goal;
+        if (!mem.trackLeaks(goal, guard, st, roots, stackRoots))
+          throw Unsupported("unavailable induction leak graph");
+        return mem.untracked(goal);
+      }
       if (!graph)
         return mem.untracked(st, roots, stackRoots);
       return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
@@ -9862,11 +9859,19 @@ private:
     SmallPtrSet<const Function *, 8> seen;
     for (size_t k = 0; k < stack.size() - (returning ? 1 : 0); ++k) {
       const Function *f = stack[k];
-      if (!seen.insert(f).second)
+      if (!seen.insert(f).second) {
+        if (opts.induction)
+          throw Unsupported("recursive induction leak roots");
         return t.boolean(false);
+      }
       const Frame &active = k + 1 == stack.size() ? frame : callStack[k].frame;
+      // The lifetime audit preserves stack scope across arbitrary headers.
+      // Debug updates have no such guarantee. A skipped iteration could
+      // have overwritten a variable even when its SSA binding survives.
+      const RootValues &values = rootValues(*f);
       for (const auto &[variable, p] : active.namedRoots)
-        roots.push_back(p);
+        if (!values.loopAssigned.contains(variable))
+          roots.push_back(p);
       // Where f stopped, and the blocks reachable from there.
       SmallVector<const Instruction *, 2> at;
       if (k + 1 == stack.size())
@@ -9898,7 +9903,6 @@ private:
                  });
         });
       };
-      const RootValues &values = rootValues(*f);
       SmallPtrSet<const Value *, 16> named;
       const auto &precise = preciseRootVariables(*f);
       for (const auto &[variable, v] : values.named)
@@ -9911,11 +9915,22 @@ private:
         Term p = enc.bound(v);
         if (!p || !(named.count(v) || usedAfter(*v)))
           continue;
+        // A binding from another path or an earlier iteration need not
+        // describe the value at this suspension point.
+        if (opts.induction) {
+          if (auto *def = dyn_cast<Instruction>(v)) {
+            auto &fi = info(*const_cast<Function *>(f));
+            const Loop *loop = fi.li.getLoopFor(def->getParent());
+            if (def == at.front() || !fi.dt.dominates(def, at.front()) ||
+                (loop && !loop->contains(at.front())))
+              continue;
+          }
+        }
         if (ty->isPointerTy())
           roots.push_back(p);
         else if (ty->isStructTy())
           append_range(roots, mem.valueRoots(p, ty));
-        else
+        else if (!opts.induction)
           return t.boolean(false);
       }
     }
@@ -9926,6 +9941,7 @@ private:
   // debug root records name, each with its variable.
   struct RootValues {
     std::vector<const Value *> pointers;
+    DenseSet<ir::DebugRootVariable> loopAssigned;
     std::vector<std::pair<ir::DebugRootVariable, const Value *>> named;
   };
 
@@ -9939,10 +9955,13 @@ private:
           values.pointers.push_back(&a);
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
-          if (auto r = ir::debugRootRecord(d))
+          if (auto r = ir::debugRootRecord(d)) {
+            if (opts.induction && info(*const_cast<Function *>(&f)).li.getLoopFor(i.getParent()))
+              values.loopAssigned.insert(r->variable);
             for (Value *v : d.location_ops())
               if (hasPointer(v->getType()))
                 values.named.push_back({r->variable, v});
+          }
         if (hasPointer(i.getType()))
           values.pointers.push_back(&i);
       }
