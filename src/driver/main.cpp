@@ -7,6 +7,7 @@
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
 #include "analysis/reachability.h"
+#include "analysis/thread_invariant.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -1508,6 +1509,12 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     return !c.isUnwinding();
   };
   bool hasNonConstAssert = false, hasNonConstUnwind = false, hasOpenUnwind = false;
+  // The thread proof below reads the IR after solving, so a run that may try
+  // it keeps the module. It also covers the sequential prefix walk that
+  // replaces an unavailable thread encoding.
+  const bool threadProof = vereda::walker::hasThreads(*fn.getParent()) && incrementalBMC && bound == 1 &&
+                           property == Property::UnreachCall && !deadlockCheck &&
+                           !multiProperty && !dumpSMTToo && invariantMarkers.empty();
   for (const vereda::checks::Check &c : checks) {
     if (c.baseCandidate != SIZE_MAX || terms.isFalse(c.violated))
       continue;
@@ -1594,7 +1601,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // ask for a larger bound, which walks the IR again.
   if (!state->resumable()) {
     trace.releaseInternTables();
-    if (releaseModule && (!incrementalBMC || !hasOpenUnwind))
+    if (releaseModule && (!incrementalBMC || !hasOpenUnwind) &&
+        !(threadProof && !incomplete.empty()))
       releaseModule->reset();
   }
 
@@ -1744,6 +1752,17 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   bool bug = false;
   for (size_t i = 0; i < checks.size(); ++i)
     bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
+  // Try the independent inductive proof once, after the finite SC walk
+  // (including no-trace summaries) leaves an open loop obligation or stops
+  // at a step it cannot encode. The proof does not use the walk.
+  if (!bug && threadProof &&
+      (!incomplete.empty() || (hasOpenUnwind && verdict.check && verdict.check->loopHeader)) &&
+      vereda::analysis::threadInvariant(fn)) {
+    workers.claim();
+    info() << "Thread invariant excludes all error calls\n";
+    incomplete.clear();
+    return finish(successful());
+  }
   // Admission failures describe unsupported executions, not missing loop
   // iterations. Keep real counterexamples, but never deepen these failures.
   if (!bug)
@@ -1954,11 +1973,11 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
-  // Sequential candidates can read loop-header memory directly. Only the
-  // SC base walk accounts for intervening writes by other threads.
+  // Sequential candidates can read loop-header memory directly. The
+  // thread proof also accounts for intervening writes by other threads.
   const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::walker::hasThreads(**module);
   if (kInduction && !sequentialInduction)
-    info() << "Threads detected, using bounded SC exploration without induction\n";
+    info() << "Threads detected, skipping sequential induction\n";
   // Expansion removes frames. Leak roots and return checks depend on those
   // frames. Keep the original calls for the memory properties.
   if (sequentialInduction && !memoryLeakCheck &&
