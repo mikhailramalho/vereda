@@ -1322,7 +1322,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                const vereda::walker::Candidates *candidates = nullptr,
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
-               bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
+               bool *finiteBase = nullptr, bool sequentialThreadPrefix = false,
+               bool betweenRetries = false) {
   const bool threaded = !sequentialThreadPrefix &&
                         (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()));
   if (finiteBase)
@@ -1440,7 +1441,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         state.reset();
         incomplete.clear();
         return bmc(fn, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
-                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase, true);
+                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase, true, betweenRetries);
       }
       return finish(unknown(toString(std::move(e))));
     }
@@ -1520,11 +1521,13 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
   // These are certificates for the cuts exposed by this prefix, not a bound
-  // on code beyond them. Advance a safety base with no pending program
-  // checks through finite cuts; reconsider as soon as another check or an
-  // unbounded cut appears. Candidate obligations cannot give a program verdict.
+  // on code beyond them. A prefix advanced between retries has already
+  // checked its safety goals by the time a shallower step reuses it. On
+  // BoundTooSmall those goals passed, even if they needed the solver.
+  // Let finite cuts defer repeat steps within that prefix. Reconsider at
+  // the next fresh bound, where new safety checks may need induction.
   if (finiteBase && (property == Property::NoOverflow || property == Property::UnreachCall) &&
-      hasOpenUnwind && !hasNonConstAssert) {
+      hasOpenUnwind && (!hasNonConstAssert || betweenRetries)) {
     *finiteBase = llvm::all_of(checks, [&](const auto &c) {
       return c.baseCandidate != SIZE_MAX || !c.isUnwinding() || terms.isFalse(c.violated) ||
              c.unwindsAt > bound;
@@ -2476,7 +2479,8 @@ static int run(int argc, char **argv) {
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
-                        &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase);
+                        &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
+                        /*sequentialThreadPrefix=*/false, /*betweenRetries=*/true);
             walked = next;
             if (r != BoundTooSmall)
               baseResult = r;

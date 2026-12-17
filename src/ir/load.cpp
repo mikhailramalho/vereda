@@ -5461,7 +5461,7 @@ static bool privatePrintFormat(Value *v, SmallPtrSetImpl<Value *> &active) {
 // A linked formatter writes through its arguments but cannot name a private
 // scalar. Audit its helpers too, since a program can override vsnprintf or
 // another dependency. Never extend this summary to an arbitrary declaration.
-static bool closedFormatter(Function &root, const SmallPtrSetImpl<Function *> &linked) {
+static void markClosedFormatter(Function &root, const SmallPtrSetImpl<Function *> &linked) {
   SmallVector<Function *, 8> pending{&root};
   SmallPtrSet<Function *, 8> seen;
   while (!pending.empty()) {
@@ -5469,17 +5469,17 @@ static bool closedFormatter(Function &root, const SmallPtrSetImpl<Function *> &l
     if (!seen.insert(f).second)
       continue;
     if (!linked.contains(f))
-      return false;
+      return;
     for (Instruction &i : instructions(f)) {
       auto *call = dyn_cast<CallBase>(&i);
       if (!call)
         continue;
       Function *callee = call->getCalledFunction();
       if (!callee || !isa<CallInst>(i) || call->hasOperandBundles())
-        return false;
+        return;
       StringRef name = callee->getName();
       if (name == "reach_error" || name == "__vereda_error_label")
-        return false;
+        return;
       if (!callee->isDeclaration())
         pending.push_back(callee);
       else if (name != "__vereda_format_unsupported" &&
@@ -5490,10 +5490,13 @@ static bool closedFormatter(Function &root, const SmallPtrSetImpl<Function *> &l
                name != "__vereda_c_locale" && !name.starts_with("__vereda_check_") &&
                name != "__VERIFIER_nondet_char" && name != "__VERIFIER_nondet_int" &&
                name != "__VERIFIER_nondet_uint" && name != "__VERIFIER_nondet_ulong")
-        return false;
+        return;
     }
   }
-  return true;
+  // The walker also needs the validated bodies behind the public entry
+  // point, where the variadic arguments are consumed.
+  for (Function *f : seen)
+    f->setMetadata("vereda.closed.formatter", MDNode::get(f->getContext(), {}));
 }
 
 // Links the models a module calls without defining, after its passes, so
@@ -5559,9 +5562,9 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
     checkDereferences(m, &linked);
   lowerCalls(m, derefCheck, entry);
   for (Function *f : linked)
-    if ((f->getName() == "sprintf" || f->getName() == "snprintf") &&
-        closedFormatter(*f, linked))
-      f->setMetadata("vereda.closed.formatter", MDNode::get(m.getContext(), {}));
+    if (f->getName() == "sprintf" || f->getName() == "snprintf" ||
+        f->getName() == "vsprintf" || f->getName() == "vsnprintf")
+      markClosedFormatter(*f, linked);
   stripUBAssumptions(m);
   return Error::success();
 }

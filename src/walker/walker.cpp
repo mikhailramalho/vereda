@@ -7179,7 +7179,15 @@ private:
     // observation in its body. By-value copies read memory at entry.
     if (auto *c = dyn_cast<CallBase>(&inst)) {
       auto *callee = c->getCalledFunction();
-      return callee && !callee->isDeclaration() && callee->getSubprogram() &&
+      if (callee && callee->isDeclaration() && callee->getName() == "__vereda_object_size" &&
+          c->arg_size() == 1 && c->getArgOperand(0)->getType()->isPointerTy() &&
+          c->getType()->isIntegerTy() && !c->hasOperandBundles() && !c->isByValArgument(0))
+        return true;
+      // The linked formatter passes pointer tags through the variadic
+      // save area. Its string loads, destination and count stores are
+      // ordinary memory operations. Keep checking calls within the model.
+      return callee && !callee->isDeclaration() &&
+             (callee->getSubprogram() || callee->getMetadata("vereda.closed.formatter")) &&
              !callee->isIntrinsic() && !c->hasOperandBundles() &&
              c->arg_size() >= callee->arg_size() &&
              none_of(c->args(), [&](const Use &arg) {
@@ -8230,8 +8238,16 @@ private:
     }
     if (name == "__vereda_object_size") { // for the realloc model
       Term p = enc.value(c.getArgOperand(0));
-      enc.bind(&c, enc.resize(t.sub(mem.size(mem.object(p)), mem.offset(p)),
-                              c.getType()->getIntegerBitWidth(), false));
+      Term room = enc.resize(t.sub(mem.size(mem.object(p)), mem.offset(p)),
+                             c.getType()->getIntegerBitWidth(), false);
+      // Two pointers with the same historical tag can refer to allocations
+      // of different sizes. As for a load, forget each observation.
+      if (opts.induction && mem.hasHistory() && coversHistory(c)) {
+        Term old = mem.historical(p);
+        if (!t.isFalse(old))
+          room = t.ite(old, enc.fresh(c.getType(), "history.room"), room);
+      }
+      enc.bind(&c, room);
       return guard;
     }
     if (name == "__vereda_c_locale") { // for buffered wide output conversions
@@ -9089,10 +9105,22 @@ private:
     Term dest = enc.value(c.getArgOperand(0));
     const APInt *size = t.constant(mem.size(mem.object(dest))),
                 *off = t.constant(mem.offset(dest));
-    if (!size || !off || off->ugt(*size) ||
-        (*size - *off).ugt(memory::Memory::MaxBytes))
-      return std::nullopt;
-    uint64_t room = (*size - *off).getZExtValue();
+    // A historical destination has no single extent. snprintf's own
+    // bound covers all its stores even when the pointer also has concrete
+    // alternatives. Never read summary bytes back for the inverse cache.
+    bool historical = opts.induction && mem.hasHistory() && !t.isFalse(mem.historical(dest));
+    uint64_t room;
+    if (historical) {
+      const APInt *bound = fixed == 3 ? t.constant(enc.value(c.getArgOperand(1))) : nullptr;
+      if (!bound || bound->ugt(memory::Memory::MaxBytes))
+        return std::nullopt;
+      room = bound->getZExtValue();
+    } else {
+      if (!size || !off || off->ugt(*size) ||
+          (*size - *off).ugt(memory::Memory::MaxBytes))
+        return std::nullopt;
+      room = (*size - *off).getZExtValue();
+    }
     // The byte summary replaces the model's format loads as well as its
     // stores, so retain the format's terminator and initialization checks.
     stringRead(c, guard, enc.value(c.getArgOperand(fixed - 1)), st);
@@ -9314,7 +9342,7 @@ private:
     // sscanf can use the original value without rediscovering the decimal
     // division identities in the solver. Match every byte, not the address:
     // writes, aliases, merged paths and loop havoc invalidate this fact.
-    if (is_contained<StringRef>(
+    if (!historical && is_contained<StringRef>(
             {"%d", "%i", "%u", "%ld", "%lu", "%lld", "%llu"}, f) &&
         c.arg_size() == fixed + 1) {
       Term value = enc.value(c.getArgOperand(fixed));
