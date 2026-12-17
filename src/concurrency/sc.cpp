@@ -1,8 +1,9 @@
 // Stage concurrency: eager SC read-from and from-read via a source clock.
 #include "concurrency/events.h"
-#include <unordered_set>
 #include <algorithm>
 #include <bit>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace vereda::concurrency {
 ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
@@ -47,30 +48,45 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       begin = end;
     }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
-  // Clocks express order only. Rank-compress any satisfying assignment,
-  // including disabled events in the program-order chains, to at most one
-  // positive rank per event. Keeping zero for initialization therefore needs
-  // only bit_width(event count) bits, without bounding schedules or prefixes.
-  // The collector and lifecycle constraints still use the same 64-bit symbols.
-  const unsigned clockBits = std::max(1u, unsigned(std::bit_width(events.size())));
-  if (clockBits < 64)
-    for (const auto &e : events)
-      t.addConstraint(t.eq(t.extract(e.clock, 63, clockBits), t.bv(0, 64 - clockBits)));
+  // Rank all distinct instruction clocks from one, preserving ties across
+  // threads. Along a thread the rank of instruction i is i plus a
+  // nondecreasing gap bounded by the number of foreign instructions. This
+  // keeps long local chains out of the strict-order search. Conversely,
+  // adding the ordinal to such gaps gives strictly increasing clocks, all
+  // at most count. Include disabled instructions to preserve prefix order.
+  std::vector<std::vector<Term>> clocks;
+  size_t count = 0;
+  for (const auto &e : events) {
+    if (clocks.size() <= e.thread)
+      clocks.resize(e.thread + 1);
+    auto &chain = clocks[e.thread];
+    if (chain.empty() || chain.back() != e.clock) {
+      chain.push_back(e.clock);
+      ++count;
+    }
+  }
+  const unsigned clockBits = std::max(1u, unsigned(std::bit_width(count)));
+  size_t index = 0;
+  for (const auto &chain : clocks) {
+    size_t foreign = count - chain.size();
+    unsigned bits = std::bit_width(foreign);
+    Term previous;
+    for (size_t i = 0; i < chain.size(); ++i) {
+      Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
+                      : t.bv(0, 64);
+      if (previous)
+        t.addConstraint(t.ule(previous, gap));
+      previous = gap;
+      Term offset = bits ? t.zext(gap, 64 - bits) : gap;
+      t.addConstraint(t.eq(chain[i], t.add(t.bv(i + 1, 64), offset)));
+    }
+    if (bits && previous)
+      t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
+  }
   for (auto edge : ledger.edges) {
     const auto &a = events[edge.from], &b = events[edge.to];
     require(b.guard, a.guard);
     require(b.guard, t.ult(a.clock, b.clock));
-  }
-  // Construction order is topological within each finite unwound thread, including
-  // calls. Disabled events can always be placed between their neighbours.
-  std::vector<Term> previous;
-  for (const auto &e : events) {
-    if (previous.size() <= e.thread)
-      previous.resize(e.thread + 1);
-    require(e.guard, t.ult(t.bv(0, 64), e.clock));
-    if (previous[e.thread] && previous[e.thread] != e.clock)
-      t.addConstraint(t.ult(previous[e.thread], e.clock));
-    previous[e.thread] = e.clock;
   }
   // A balanced outer begin excludes every other thread until its first
   // enabled outer end. An open prefix has no such end and keeps excluding
@@ -80,7 +96,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   // closing end before it. No constraint requires a region to complete.
   std::vector<const Event *> regions;
   std::vector<Term> inside(events.size(), t.boolean(false));
-  std::vector<Term> open(previous.size(), t.boolean(false));
+  std::vector<Term> open(clocks.size(), t.boolean(false));
   size_t occurrence = 0;
   for (const auto &e : events)
     if (e.kind == Event::AtomicBegin || e.kind == Event::AtomicEnd) {
@@ -95,7 +111,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   }
   for (const auto &e : events) {
     if (regions.empty()) break;
-    std::vector<Term> ended(previous.size(), t.boolean(false));
+    std::vector<Term> ended(clocks.size(), t.boolean(false));
     for (auto it = regions.rbegin(); it != regions.rend(); ++it) {
       const auto &region = **it;
       if (region.thread == e.thread) continue;
@@ -111,22 +127,40 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (a.memory != b.memory || a.width != b.width) return t.boolean(false);
     return a.memory ? t.eq(a.object, b.object) : t.boolean(a.object == b.object);
   };
+  // After cutting, concrete spans are either identical or disjoint. One
+  // symbolic address puts all bytes in one conservative alias class. Opaque
+  // synchronization identities always use their own exact namespace.
+  struct Cell {
+    std::vector<size_t> accesses;
+    bool shared = false;
+    Term written, value;
+  };
+  std::unordered_map<const void *, Cell> memory, sync;
+  std::vector<Cell *> cells(events.size());
+  auto cellFor = [&](const Event &e) -> Cell & {
+    return e.memory ? memory[concrete ? e.object.id() : nullptr] : sync[e.object.id()];
+  };
   for (size_t i = 0; i < events.size(); ++i) {
-    const auto &r = events[i];
-    if (r.kind != Event::Read && r.kind != Event::Write && r.kind != Event::RMW && r.kind != Event::AtomicGate)
+    const auto &e = events[i];
+    if (e.kind != Event::Read && e.kind != Event::Write && e.kind != Event::RMW && e.kind != Event::AtomicGate)
       continue;
-    // Same-object communication events need distinct positions. Independent
-    // events may tie; breaking such ties gives an SC linearization.
-    for (size_t j = 0; j < i; ++j) {
-      const auto &w = events[j];
-      // Program order already orders distinct same-thread instruction clocks.
-      if (r.thread != w.thread &&
-          (r.kind == Event::Write || r.kind == Event::RMW ||
-           w.kind == Event::Write || w.kind == Event::RMW) && !t.isFalse(alias(r, w)))
-        require(t.land(alias(r, w), t.land(r.guard, w.guard)), t.lnot(t.eq(r.clock, w.clock)));
+    auto &cell = cellFor(e);
+    if (cell.accesses.empty())
+      cell.shared = e.memory && !concrete;
+    else {
+      const auto &first = events[cell.accesses.front()];
+      // Events at the same instruction clock cannot forward to each other.
+      if (first.thread != e.thread || first.width != e.width ||
+          events[cell.accesses.back()].clock == e.clock)
+        cell.shared = true;
     }
-    if (r.kind == Event::Write)
-      continue;
+    cells[i] = &cell;
+    cell.accesses.push_back(i);
+  }
+  for (size_t i = 0; i < events.size(); ++i) {
+    if (!cells[i]) continue;
+    auto &cell = *cells[i];
+    const auto &r = events[i];
     Term observed = r.kind == Event::RMW ? r.readValue : r.value;
     // A scheduling gate only observes whether the verifier lock is free or
     // owned by this thread. Avoid fresh data bits for that projection.
@@ -136,12 +170,48 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
                      t.eq(t.extract(value, 63, 32), t.bv(r.thread + 1, 32)));
       return t.eq(observed, value);
     };
+    // Program order already selects the latest enabled store for a cell
+    // used by one thread. Keep the clocks and guards for prefix checks and
+    // observe the old state before applying an RMW's guarded update.
+    if (!cell.shared) {
+      if (r.kind != Event::Write) {
+        Term initial = r.initialValue;
+        if (!r.memory)
+          for (const auto &init : ledger.initial)
+            if (init.object == r.object && init.width == r.width)
+              initial = init.value;
+        Term ok = initial ? matches(initial) : t.boolean(false);
+        if (cell.written)
+          ok = t.ite(cell.written, matches(cell.value), ok);
+        require(r.guard, ok);
+      }
+      if (r.kind == Event::Write || r.kind == Event::RMW) {
+        cell.value = cell.value ? t.ite(r.guard, r.value, cell.value) : r.value;
+        cell.written = cell.written ? t.lor(r.guard, cell.written) : r.guard;
+      }
+      continue;
+    }
+    // Same-object communication events need distinct positions. Independent
+    // events may tie; breaking such ties gives an SC linearization.
+    for (size_t j : cell.accesses) {
+      if (j >= i) break;
+      const auto &w = events[j];
+      // Program order already orders distinct same-thread instruction clocks.
+      if (r.thread != w.thread &&
+          (r.kind == Event::Write || r.kind == Event::RMW ||
+           w.kind == Event::Write || w.kind == Event::RMW) && !t.isFalse(alias(r, w)))
+        require(t.land(alias(r, w), t.land(r.guard, w.guard)), t.lnot(t.eq(r.clock, w.clock)));
+    }
+
+    if (r.kind == Event::Write)
+      continue;
     Term source = t.zext(t.symbol("sc_source_" + std::to_string(i),
                                   t.solver().mkBVSort(clockBits)), 64 - clockBits);
     Term choices = t.boolean(false);
     Term laterLocal = t.boolean(false);
     Term endedAfter = t.boolean(false);
-    for (size_t j = events.size(); j-- > 0;) {
+    for (size_t k = regions.empty() ? cell.accesses.size() : events.size(); k-- > 0;) {
+      size_t j = regions.empty() ? cell.accesses[k] : k;
       const auto &w = events[j];
       if (w.thread == r.thread && j < i && w.kind == Event::AtomicEnd)
         endedAfter = t.lor(endedAfter, w.guard);

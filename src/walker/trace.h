@@ -20,7 +20,7 @@ struct Step {
   // ir::branchSite) taken one way, for the witness.
   // ScalarSummary: an unreplayed scalar loop precedes the remaining trace.
   // Its guard says the loop executes, independently of its symbolic index.
-  enum Kind : uint8_t { Assignment, Assumption, Check, Call, Branch, ScalarSummary } kind;
+  enum Kind : uint8_t { Assignment, Assumption, Check, Call, Branch, ScalarSummary, Blocked } kind;
   bool isUnsigned = false; // from the debug type; bitvectors carry no sign
   bool isFloat = false; // a half, float, double, x86 long double or fp128,
                         // printed from its bits
@@ -72,6 +72,10 @@ struct SummaryTrace {
 
 class Trace {
 public:
+  // Race claims are keyed by both instructions. Each check's location
+  // names one access and this table stores its peer even at the same site.
+  std::unordered_map<unsigned, ir::SourceLoc> racePeers;
+
   uint32_t internLoc(const ir::SourceLoc &l) {
     auto [it, fresh] = locIds.try_emplace(l, static_cast<uint32_t>(locs.size()));
     if (fresh)

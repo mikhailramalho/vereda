@@ -28,6 +28,7 @@ bool hasThreads(const llvm::Module &module);
 // property. A failure that does not count ends its path, as the abort it is.
 enum class Property {
   All,
+  NoDataRace,
   UnreachCall, // a call to reach_error, whose body is not walked
   NoOverflow,  // a clang sanitizer check
   ValidFree,   // a free of a pointer no allocator returned, or already freed
@@ -142,8 +143,8 @@ struct Options {
   // Maximum SCEV constant max backedge-taken count for which a non-summarised
   // loop unrolls to completion in one walk (and skips per-iteration solver
   // feasibility queries), 0 when explicit --unwind N is active. Under
-  // incremental BMC, also how many iterations past the bound the loops whose
-  // exit tests fold get in all, over the walk.
+  // incremental BMC, loops with folded exits or small exact counts share
+  // this many extra iterations past the bound over the walk.
   unsigned maxBoundedUnroll = 0;
   // --unwindsetname: the bound of some loops, by function and loop number,
   // in place of unwind.
@@ -200,6 +201,8 @@ struct Options {
   std::function<unsigned(unsigned)> nextBound;
   // Set only after the schedule encoding and semantic admission checks finish.
   bool *allSchedules = nullptr;
+  bool deadlockCheck = false;
+  bool dataRaceCheck = false;
   // Explore only executions before their first spawn; never certify safety.
   bool sequentialThreadPrefix = false;
 };

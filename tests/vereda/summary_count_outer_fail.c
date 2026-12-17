@@ -14,6 +14,3 @@ int main(void) {
   __VERIFIER_assert(i != 5);
   return 0;
 }
-// Vereda: unmet EXPECT: ^  FAILED +\[main\.assertion\.\d+\]  line 14  __VERIFIER_assert$
-// MODE: FUTURE
-// Vereda: verdict FAILED

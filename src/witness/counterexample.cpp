@@ -221,6 +221,12 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       continue;
     if (!model.reaches(step.guard))
       continue;
+    if (step.kind == walker::Step::Blocked) {
+      os << "\nThread " << step.thread << " blocked in " << trace.text(step) << " at ";
+      writeLoc(trace.loc(step));
+      os << "\n";
+      continue;
+    }
     if (step.kind == walker::Step::Check) {
       violationThread = step.thread;
       break;
@@ -460,7 +466,8 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   const checks::Check &c = checks[violated];
   os << "\nViolated property:\n  ";
   writeLoc(c.loc);
-  if (trace.clock)
+  if (trace.clock && c.property != checks::Property::Deadlock &&
+      c.property != checks::Property::DataRace)
     os << " thread " << violationThread;
   os << "\n  " << c.comment << "\n";
   if (!c.expr.empty())

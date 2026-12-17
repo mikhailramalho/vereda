@@ -12,6 +12,3 @@ int main(void) {
         ++s;
   __VERIFIER_assert(s == 17 + 1000000ULL * 1000000 * 1000000);
 }
-// Vereda: unmet EXPECT: Summarised 1 array loop\(s\)
-// MODE: FUTURE
-// Vereda: verdict FAILED

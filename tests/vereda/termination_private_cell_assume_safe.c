@@ -17,6 +17,3 @@ int main(void) {
     *cell += 2;
   return 0;
 }
-// Vereda: unmet EXPECT: ^TRUE$
-// MODE: FUTURE
-// Vereda: verdict FAILED

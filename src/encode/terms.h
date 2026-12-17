@@ -141,7 +141,7 @@ public:
   // expressions retain their exact unexpanded operations. Current counters
   // stay atomic even when their values name the preceding iteration plus one.
   Ref pointwisePolynomial(Ref value);
-  // Enable only on the inductive step. Each function has its own operation,
+  // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
   enum class FPOp { Div, Mul, ToSigned, ToUnsigned, FromSigned, FromUnsigned, Convert };
@@ -149,6 +149,16 @@ public:
                                   const camada::SMTExprRef &exact);
   bool hasAbstractFloatingPoint() const { return !fpDefinitions.empty(); }
   void constrainFloatingPoint();
+  // Strengthen the abstract query only after a possible violation.
+  bool refineFloatingPointNaNs();
+  // A retained base prefix must stay exact across renewal and rollback.
+  void finishBaseFloatingPoint() {
+    fpAbstraction = false;
+    for (const auto &[result, exact] : fpDefinitions)
+      addDefinition(fromSolver(s.mkEqual(result, exact)));
+    fpDefinitions.clear();
+    pendingNaNs.clear();
+  }
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
   // Swaps the solver's instance for a fresh one over the same terms and
@@ -191,6 +201,7 @@ public:
     return bv(llvm::APInt(width, v, /*isSigned=*/v < 0));
   }
   Ref boolean(bool b);
+  size_t symbolCount() const { return symbols.size(); }
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
     Ref r(s.mkSymbol(name, sort));
     if (!walkDone)
@@ -645,6 +656,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   Ref bools[2];
   unsigned joinDepth = 0; // nesting of the concat join, bounded
   bool fpAbstraction = false;
+  std::vector<camada::SMTExprRef> pendingNaNs;
   struct FPFunction {
     FPOp op;
     std::vector<camada::SMTSortRef> domain;

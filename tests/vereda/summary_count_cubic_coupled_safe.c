@@ -19,7 +19,3 @@ int main(void) {
   unsigned triples = n * (n - 1) * (n - 2) / 6;
   __VERIFIER_assert(s == 7 + 9 * (5 * n - triples));
 }
-
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

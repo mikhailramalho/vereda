@@ -40,6 +40,12 @@ static const int64_t NoObjectProvenance = -4;
 // an integer's (Memory::runtimePointers).
 static const int64_t RuntimeProvenance = -5;
 
+static bool provenanceTag(uint64_t id) {
+  return id == uint32_t(IntProvenance) || id == uint32_t(GarbageProvenance) ||
+         id == uint32_t(EnvProvenance) || id == uint32_t(NoObjectProvenance) ||
+         id == uint32_t(RuntimeProvenance);
+}
+
 static unsigned storeBits(const DataLayout &dl, Type *ty) {
   return 8 * dl.getTypeStoreSize(ty).getFixedValue();
 }
@@ -165,9 +171,7 @@ Term Memory::base(Term obj) {
   bool unknown = false;
   auto ids = candidates(obj, true, &unknown);
   for (uint64_t id : ids)
-    if (id >= objects.size() && id != uint32_t(IntProvenance) &&
-        id != uint32_t(GarbageProvenance) && id != uint32_t(EnvProvenance) &&
-        id != uint32_t(NoObjectProvenance) && id != uint32_t(RuntimeProvenance))
+    if (id >= objects.size() && !provenanceTag(id))
       unknown = true;
   if (!bases) {
     // Preserve the exposed-object layout policy; only row publication is
@@ -724,12 +728,24 @@ Term Memory::convertAddress(Term a) {
     unsigned budget = 32;
     DenseMap<const void *, Term> memo;
     Term p = fromAddress(a, budget, memo);
+    // Address decoding selects the newest existing match, including
+    // one-past. A concrete allocation after the cut therefore wins over
+    // every older generation, even at a reused address. No heap can
+    // overlap the initial non-heap objects or contain address zero.
+    Term selected = object(p);
+    Term outside = t.eq(selected, t.bv(0, ObjBits));
+    Term maybeHeap = t.land(t.ule(t.bv(firstHeap, ObjBits), selected),
+                            t.ult(selected, t.bv(history.back(), ObjBits)));
+    Term unknown = t.land(t.lnot(t.eq(a, t.bv(0, ptrBits))), t.lor(outside, maybeHeap));
+    if (t.isFalse(unknown))
+      return p;
+    Term concrete = p;
     for (uint64_t id : history) {
       Term take = t.symbol("history.address#" + std::to_string(fresh++), s.mkBoolSort());
       Term obj = t.bv(id, ObjBits);
       p = t.ite(take, ptr(obj, t.sub(a, base(obj))), p);
     }
-    return p;
+    return t.ite(unknown, p, concrete);
   }
   if (!slotAddresses || addressExists) {
     unsigned budget = 32;
@@ -1260,6 +1276,14 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   Term size = this->size(obj), len = t.bv(n, ptrBits);
   Term fits = t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
   return t.land(real, t.lnot(fits));
+}
+
+Term Memory::checked(Term p) {
+  Term obj = object(p), into = t.boolean(false);
+  for (uint64_t o : candidates(p, /*integers=*/false))
+    if (o != 0 && o < objects.size() && !objects[o].unchecked)
+      into = t.lor(into, t.eq(obj, t.bv(o, ObjBits)));
+  return into;
 }
 
 Term Memory::readable(const State &st, Term p, uint64_t n) {
@@ -2933,7 +2957,13 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   llvm::DenseMap<uint64_t, size_t> differ;
   std::vector<std::tuple<Key, const State::Cell *, const State::Cell *>> diffs;
   CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *x, const State::Cell *y) {
-    if (++differ[k.first] == MaxChoices + 1)
+    // When just one arm still has the byte and the shared arrays differ,
+    // joining byte by byte reads the other array at every such address.
+    // Flush the object first so one array choice retains all intervening
+    // writes, including symbolic writes that might alias any of its bytes.
+    bool shared = !a.separate.find({k.first, 0}) && !b.separate.find({k.first, 0});
+    bool readOther = (!x || !y) && shared && (a.data != b.data || a.prov != b.prov);
+    if (readOther || ++differ[k.first] == MaxChoices + 1)
       moved.insert(k.first);
     diffs.emplace_back(k, x, y);
   });
@@ -3285,16 +3315,41 @@ bool Memory::stablePointerSource(const State &st, Term slot, Term value, Term gu
     return true;
   // load() may have selected the non-null arm of a stored allocation
   // result. Compare its tag under the same header guard.
-  Term tag = readByte(st, slot).prov, c, x, y;
-  while (!t.isTrue(t.eq(tag, object(value)))) {
-    if (!guard || !t.projectedChoice(tag, c, x, y))
+  for (unsigned i = 0; i < ptrBits / 8; ++i) {
+    Term tag = readByte(st, bytePtr(slot, i)).prov, c, x, y;
+    while (!t.isTrue(t.eq(tag, object(value)))) {
+      if (!guard || !t.projectedChoice(tag, c, x, y))
+        return false;
+      if (t.entails(guard, c))
+        tag = x;
+      else if (t.entails(guard, t.lnot(c)))
+        tag = y;
+      else
+        return false;
+    }
+  }
+  return true;
+}
+
+bool Memory::possibleStores(Term slot, ArrayRef<HeaderStore> stores,
+                            SmallVectorImpl<Term> &values) {
+  auto src = key(slot);
+  if (!src || fieldOwners.count(src->first))
+    return false;
+  for (auto [dest, value] : stores) {
+    auto dst = key(dest);
+    if (!dst || fieldOwners.count(dst->first))
       return false;
-    if (t.entails(guard, c))
-      tag = x;
-    else if (t.entails(guard, t.lnot(c)))
-      tag = y;
-    else
+    if (dst->first != src->first)
+      continue;
+    if (fieldStorage.count(dst->first) || shifts.lookup(dst->first))
       return false;
+    auto [lo, hi] = std::minmax(src->second, dst->second);
+    if (hi - lo >= ptrBits / 8)
+      continue;
+    if (hi != lo || !value)
+      return false;
+    values.push_back(value);
   }
   return true;
 }
@@ -4257,6 +4312,12 @@ Term Memory::into(Term obj, uint64_t o, bool integers,
   return walk(obj);
 }
 
+void Memory::appendExposedObjects(llvm::SmallVectorImpl<Term> &roots) {
+  for (uint64_t id = 1; id < objects.size(); ++id)
+    if (objects[id].exposed && objects[id].kind != Kind::Code)
+      roots.push_back(ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)));
+}
+
 llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Term> roots) {
   auto edges = pointers(st);
   llvm::DenseSet<uint64_t> seen;
@@ -4268,6 +4329,10 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
   SmallVector<Term, 8> result;
   while (!pending.empty()) {
     uint64_t id = pending.pop_back_val();
+    // Candidates include the raw tags behind a guarded pointer decode.
+    // Only the decoded alternatives name objects in the graph.
+    if (provenanceTag(id))
+      continue;
     if (id >= objects.size())
       throw Unsupported("a loop asm write into an unknown object");
     // Field storage shares its containing object's pointer edges. Include

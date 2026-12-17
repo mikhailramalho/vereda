@@ -74,6 +74,18 @@ int main() {
     mem.store(st, a, t.bv(0, 32), word);
     mem.store(st, b, t.bv(0, 32), word);
     mem.store(st, other, t.bv(0, 32), word);
+    // A later byte can lose provenance without changing the address.
+    assert(mem.stablePointerSource(st, p, a));
+    auto mixed = st;
+    auto bytes = mem.eventBytes(mixed, p, bits / 8);
+    bytes.back().prov = mem.object(b);
+    mem.eventBytes(mixed, p, bytes);
+    assert(!mem.stablePointerSource(mixed, p, mem.load(mixed, p, ptr)));
+    llvm::SmallVector<Term, 2> values;
+    assert(mem.possibleStores(p, {{p, b}, {q, a}}, values));
+    assert(values.size() == 1 && values.front() == b);
+    assert(!mem.possibleStores(p, {{mem.advance(p, t.bv(1, bits)), a}}, values));
+    assert(!mem.possibleStores(p, {{p, {}}}, values));
     auto entry = st;
     mem.havocHeader(st, {a}, false, 0, false, {p}, {}, {{p, b}, {q, b}});
     Term x = mem.load(st, p, ptr), y = mem.load(st, q, ptr);
@@ -208,9 +220,19 @@ int main() {
     // of any observed release. Earlier integer bits may also name a site.
     mem.havocHeader(st, {}, false, 2, true);
     Term p = mem.headerPointer(), q = mem.headerPointer();
+    // A header pointer can retain a historical target even though its
+    // tag also includes the integer case handled by address decoding.
+    auto all = mem.loopCallObjects(st, {p});
+    assert(llvm::any_of(all, [&](Term obj) { return t.isTrue(mem.historical(obj)); }));
+    assert(llvm::is_contained(all, root));
     possible(t.land(mem.historical(p), t.land(mem.historical(q),
                     t.lnot(t.eq(mem.object(p), mem.object(q))))));
     possible(mem.historical(mem.fromAddress(t.bv(16, bits))));
+    assert(t.isFalse(mem.historical(mem.fromAddress(t.bv(0, bits)))));
+    // A newer allocation takes priority even at its one-past address.
+    Term fresh = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true, Memory::Kind::Heap);
+    Term end = mem.advance(fresh, t.bv(16, bits));
+    assert(t.isTrue(t.eq(mem.fromAddress(mem.address(end)), end)));
     possible(t.land(mem.historicalLeak(), t.lnot(mem.historical(p))));
     mem.rollbackObjects(mark);
     assert(!mem.hasHistory() && t.isFalse(mem.historicalLeak()));

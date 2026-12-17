@@ -11,7 +11,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/partial_order_reject_deadlock_cond
-// Needs: --partial-order --deadlock-check
+// Needs: --partial-order
 // RUN: --partial-order --deadlock-check
 // MODE: FUTURE
 // EXPECT: ^ERROR: --partial-order does not support a call to pthread_cond_wait_check yet, at file .*partial_order_reject_deadlock_cond\.c line +9 column 3 function

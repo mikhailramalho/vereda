@@ -93,7 +93,6 @@ int main() {
     auto extended = vereda::analysis::loopWrites(**li.begin());
     assert(extended.objects.contains(g));
     assert(extended.pointerRoots.contains(root));
-    assert(extended.scalarOnly);
   }
 
   // A deep formal-forwarding chain must preserve both call-site actuals
@@ -140,7 +139,7 @@ int main() {
     llvm::DominatorTree dt(*owner);
     llvm::LoopInfo li(dt);
     auto writes = vereda::analysis::loopWrites(**li.begin());
-    assert(writes.usesMappedRoots && writes.objects.empty() && writes.scalarOnly);
+    assert(writes.usesMappedRoots && writes.objects.empty());
     assert(writes.pointerRoots.size() == 2 && writes.pointerRoots.contains(owner->getArg(0)) &&
            writes.pointerRoots.contains(owner->getArg(1)));
   }

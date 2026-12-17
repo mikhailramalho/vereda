@@ -18,6 +18,7 @@
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <cassert>
+#include <set>
 #include <string>
 #include <tuple>
 
@@ -170,6 +171,38 @@ head:
   }
 }
 
+// With literals 0 and 2 each unordered pair gets four scaled ranges
+// and exactly one disequality. Each operand gets two literal exclusions,
+// regardless of how many pairs mention it.
+static void checkCellRelations(const std::vector<Candidate> &cs, StringRef header,
+                               unsigned expected, unsigned cells) {
+  std::set<std::string> relations, literals;
+  std::set<std::pair<StringRef, StringRef>> distinct;
+  for (const auto &c : cs) {
+    if (c.terms.empty() || !isa<GlobalVariable>(c.terms.front().first))
+      continue;
+    if (c.terms.size() == 1 && c.allowed.size() == 1 &&
+        (c.allowed.front() == ConstantRange(APInt(32, 0)).inverse() ||
+         c.allowed.front() == ConstantRange(APInt(32, 2)).inverse())) {
+      assert(c.header->getName() == header && c.terms.front().second.isOne());
+      assert(literals.insert(c.describe()).second);
+    }
+    if (c.terms.size() != 2 || !isa<GlobalVariable>(c.terms[1].first))
+      continue;
+    assert(c.header->getName() == header && c.allowed.size() == 1);
+    assert(relations.insert(c.describe()).second);
+    if (c.allowed.front() == ConstantRange(APInt(32, 0)).inverse()) {
+      assert(c.terms[0].second.isOne() && c.terms[1].second.isAllOnes());
+      auto x = c.terms[0].first->getName(), y = c.terms[1].first->getName();
+      assert(x != y && distinct.emplace(std::min(x, y), std::max(x, y)).second);
+    } else
+      assert(c.allowed.front() == ConstantRange(APInt(32, 0), APInt(32, 3)));
+  }
+  assert(relations.size() == expected);
+  assert(distinct.size() == expected / 5);
+  assert(literals.size() == 2 * cells);
+}
+
 // Calls select a local pair even when the stores live in different callees.
 // A large writer is declined as a whole; escaping cells are never operands.
 static void globalCellRelations() {
@@ -190,20 +223,13 @@ static void globalCellRelations() {
     return parse(ir);
   };
   for (auto [count, escape, expected] : {
-           std::tuple{2u, false, 4u}, {8u, false, 112u},
+           std::tuple{2u, false, 5u}, {8u, false, 140u},
            {9u, false, 0u}, {2u, true, 0u}}) {
     auto module = make(count, escape);
     auto eager = reachableCandidates(*module->getFunction("main"));
     assert(none_of(eager, [](const Candidate &c) { return c.terms.size() == 2; }));
     auto cs = reachableCandidates(*module->getFunction("main"), true);
-    unsigned relations = 0;
-    for (const Candidate &c : cs)
-      if (c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
-          isa<GlobalVariable>(c.terms[1].first)) {
-        ++relations;
-        assert(c.allowed.front() == ConstantRange(APInt(32, 0), APInt(32, 3)));
-      }
-    assert(relations == expected);
+    checkCellRelations(cs, "head", expected, expected ? count : 0);
   }
   // Filtering a singleton must not turn a nine-cell writer into an
   // eight-cell writer and thereby introduce pairs the old cap declined.
@@ -336,14 +362,7 @@ exit:
 }
 )";
     auto module = parse(ir);
-    unsigned relations = 0;
-    for (const auto &c : reachableCandidates(*module->getFunction("main"), true))
-      if (c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
-          isa<GlobalVariable>(c.terms[1].first)) {
-        assert(c.header->getName() == "flat");
-        ++relations;
-      }
-    assert(relations == 4);
+    checkCellRelations(reachableCandidates(*module->getFunction("main"), true), "flat", 5, 2);
   }
 }
 

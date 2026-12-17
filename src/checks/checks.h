@@ -12,7 +12,7 @@
 
 namespace vereda::checks {
 
-enum class Property { NonTermination, Assertion, ArithmeticOverflow, Shift, DivisionByZero, CountZero, FloatCastOverflow, Alignment, UninitialisedRead, ArrayBounds,
+enum class Property { NonTermination, Deadlock, DataRace, Assertion, ArithmeticOverflow, Shift, DivisionByZero, CountZero, FloatCastOverflow, Alignment, UninitialisedRead, ArrayBounds,
                       InvalidFree, FreeNonDynamic, FreeOffset, DoubleFree, NullDereference, CodeDereference, InvalidPointer,
                       UseAfterFree, SameObject, MemcpyBounds, MemsetBounds, MemcmpBounds, HeapArrayBounds, ObjectBounds, HeapObjectBounds, ExpiredPointer, MemoryLeak, Unwinding, Recursion };
 
@@ -46,6 +46,8 @@ struct Check {
   // makes an assertion.
   const char *kind() const {
     switch (property) {
+    case Property::DataRace: return "data-race";
+    case Property::Deadlock: return "deadlock";
     case Property::ArithmeticOverflow: return "arithmetic-overflow";
     case Property::Shift: return "shift-undefined-behavior";
     case Property::DivisionByZero: return "division-by-zero";

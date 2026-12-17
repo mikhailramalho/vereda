@@ -53,6 +53,9 @@ struct Summary {
   llvm::APInt low, high;
   // Exact final state for a pure loop with a constant transition count.
   llvm::ValueToSCEVMapTy finalValues;
+  // AddRecs of this loop for header phis whose update crosses a completed
+  // inner loop, which SCEV leaves unknown.
+  llvm::ValueToSCEVMapTy recurrences;
 };
 
 class Loops {
