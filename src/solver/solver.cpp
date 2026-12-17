@@ -509,6 +509,17 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       auto firstViolated = [&](ArrayRef<Group> gs) {
         return gs.size() == 1 ? gs.begin() : llvm::find_if(gs, violatedInModel);
       };
+      // A model for the stronger query also satisfies the full phase.
+      // On every other result restore all constraints before proceeding.
+      size_t candidate = (phase == 2 ? groups.back() : groups.front()).indices.front();
+      if (!all && t.tryPlacement(checks[candidate].violated)) {
+        solverUsed = true;
+        if (encode::checked(s, s.check()) == camada::CheckResult::SAT) {
+          reportFirst(candidate, true);
+          return v;
+        }
+        t.renew();
+      }
       s.addConstraint(disjunction(s, exprs(groups)));
       solverUsed = true;
 

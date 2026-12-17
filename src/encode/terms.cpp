@@ -126,6 +126,8 @@ Terms::ConstraintMark Terms::markConstraints() {
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
+  firstAddress = 0;
+  placementRoot = {};
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
@@ -139,7 +141,140 @@ void Terms::rollbackConstraints(ConstraintMark mark) {
   }
 }
 
-void Terms::addLayout(Ref constraint) {
+// Place even conditional objects in order. Each slot starts after the
+// preceding slot's inclusive end, so whichever objects actually exist,
+// the original running end is strictly below the next start. The same
+// construction satisfies the fresh alternative when reuse is allowed.
+// All other restrictions (including code addresses and base rows) stay.
+void Terms::preparePlacement(Ref root) {
+  placementRoot = {};
+  if (!firstAddress || layoutDelayed || placements.empty() ||
+      llvm::all_of(placements, [&](const Placement &p) { return within(p.constraint, 256); }))
+    return;
+
+  llvm::DenseSet<const void *> replaced;
+  std::vector<camada::SMTExprRef> query;
+  using U = unsigned __int128;
+  U next = firstAddress;
+  for (const auto &[constraint, base, size, align] : placements) {
+    unsigned bits = base.width();
+    if (align > 1) {
+      if (align & (align - 1))
+        return;
+      next = (next + align - 1) / align * align;
+    }
+    // For unknown sizes try one page. A larger size merely defeats
+    // this candidate, as does any dependence on a different placement.
+    auto *fixed = constant(size);
+    uint64_t bytes = fixed ? fixed->getZExtValue() : firstAddress;
+    if (next + bytes >= (U(1) << bits))
+      return;
+    query.push_back(solverTerm(eq(base, bv(uint64_t(next), bits))));
+    if (!fixed)
+      query.push_back(solverTerm(ule(size, bv(bytes, bits))));
+    replaced.insert(solverTerm(constraint).get());
+    next += U(bytes) + 1;
+  }
+
+  // A conjunction of sufficient literals implies the selected violation.
+  // Keep small queries intact. For large joins choose one incoming arm,
+  // preferring a small one. No failed attempt can discharge a check.
+  bool split = !within(root, 256);
+  llvm::DenseMap<const void *, Ref> known;
+  llvm::DenseSet<const void *> seen;
+  llvm::SmallVector<Ref> work{root};
+  while (!work.empty()) {
+    Ref x = work.pop_back_val();
+    if (!seen.insert(x.id()).second)
+      continue;
+    if (const Node *n = node(x)) {
+      if (n->op == Op::And) {
+        work.push_back(n->a);
+        work.push_back(n->b);
+        continue;
+      }
+      if (split && n->op == Op::Or) {
+        work.push_back(within(n->b, 256) ? n->b : n->a);
+        continue;
+      }
+    }
+    query.push_back(solverTerm(x));
+    truths(x, true, [&](Ref y, bool b) { known[y.id()] = boolean(b); });
+    equalities(x, true, [&](Ref a, Ref b) {
+      if (constant(b))
+        known[a.id()] = b;
+    });
+  }
+
+  // Evaluate guards only. In particular never rebuild a memory access
+  // or touch an opaque solver operation. An unknown guard keeps its
+  // original restriction, even when its memory graph is expensive.
+  auto simplify = [&](auto &&self, Ref x, unsigned depth) -> Ref {
+    if (auto it = known.find(x.id()); it != known.end())
+      return it->second;
+    const Node *n = node(x);
+    if (!depth || !n || (n->op != Op::And && n->op != Op::Or &&
+                         n->op != Op::Not && n->op != Op::Eq))
+      return x;
+    Node m = *n;
+    Ref a = self(self, m.a, depth - 1);
+    Ref b = m.b ? self(self, m.b, depth - 1) : Ref();
+    Ref v = x;
+    switch (m.op) {
+    case Op::And:
+      if (isFalse(a) || isFalse(b))
+        v = boolean(false);
+      else if (isTrue(a) && isTrue(b))
+        v = boolean(true);
+      break;
+    case Op::Or:
+      if (isTrue(a) || isTrue(b))
+        v = boolean(true);
+      else if (isFalse(a) && isFalse(b))
+        v = boolean(false);
+      break;
+    case Op::Eq:
+      if (constant(a) && constant(b))
+        v = boolean(a == b);
+      break;
+    case Op::Not:
+      if (isTrue(a) || isFalse(a))
+        v = boolean(isFalse(a));
+      break;
+    default:
+      llvm_unreachable("unexpected guard");
+    }
+    known[x.id()] = v;
+    return v;
+  };
+  for (auto c : constraints)
+    if (!replaced.contains(c.get())) {
+      Ref simplified = simplify(simplify, Ref(c), 128);
+      if (!isTrue(simplified))
+        query.push_back(c);
+    }
+  placementRoot = root;
+  placementEpoch = epoch;
+  placementQuery = std::move(query);
+}
+
+bool Terms::tryPlacement(Ref root) {
+  if (root != placementRoot || !placementRoot || placementEpoch != epoch)
+    return false;
+  placementRoot = {};
+  s.renew();
+  ++generation;
+  for (auto d : definitions)
+    s.addConstraint(d);
+  for (auto c : placementQuery)
+    s.addConstraint(c);
+  placementQuery.clear();
+  return true;
+}
+
+void Terms::addLayout(Ref constraint, Ref base, Ref size, uint64_t align) {
+  if (firstAddress)
+    placements.push_back({constraint, base, size, align});
   if (!layoutDelayed)
     return addConstraint(constraint);
   if (!isTrue(constraint)) {
@@ -186,6 +321,7 @@ void Terms::observeLayout(Ref root) {
 }
 
 void Terms::releaseWalkTables() {
+  decltype(placements)().swap(placements);
   decltype(literalCache)().swap(literalCache);
   decltype(noBounds)().swap(noBounds);
   decltype(givenBounds)().swap(givenBounds);
@@ -203,7 +339,6 @@ void Terms::releaseWalkTables() {
   decltype(lambdas)().swap(lambdas);
   decltype(preservedArrays)().swap(preservedArrays);
   decltype(under)().swap(under);
-  decltype(constrained)().swap(constrained);
   decltype(reduced)().swap(reduced);
   decltype(selects)().swap(selects);
   decltype(scratch)().swap(scratch);
@@ -2541,26 +2676,50 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       return isFalse(in) ? old : ite(in, make({Op::Select, arr, index}), old);
     }
   }
-  bool fresh = !memoFind({Op::Select, arr.id(), index.id(), nullptr, 0, 0});
-  Ref r = make({Op::Select, arr, index});
-  if (!lambdas.empty() && fresh && under.count(arr.id())) {
-    llvm::SmallVector<Ref, 8> work{arr};
-    while (!work.empty()) {
-      Ref cur = work.pop_back_val();
-      if (!constrained.insert({cur.id(), index.id()}).second)
-        continue;
-      if (lambdas.count(cur.id())) {
-        // A havoc definition itself contains a select of cur. Its presence
-        // does not mean the preservation equation has been asserted.
-        addDefinition(eq(make({Op::Select, cur, index}), reduce(cur, index)));
-      } else if (auto u = under.find(cur.id()); u != under.end()) {
-        llvm::SmallVector<Ref, 2> kids = u->second;
-        for (const Ref &k : kids)
-          work.push_back(k);
-      }
+  if (!under.count(arr.id()))
+    return make({Op::Select, arr, index});
+
+  // Distribute this observation through stores and joins down to the
+  // defining lambda. The resulting value includes its preservation rule
+  // directly, so queries that never use the value need no side equation.
+  auto value = [&](Ref a) -> Ref {
+    if (!under.count(a.id()))
+      return select(a, index);
+    auto it = reduced.find({a.id(), index.id()});
+    return it == reduced.end() ? Ref() : it->second.second;
+  };
+  llvm::SmallVector<Ref, 16> work{arr};
+  while (!work.empty()) {
+    Ref a = work.back();
+    if (value(a)) {
+      work.pop_back();
+      continue;
     }
+    const Node n = *node(a);
+    Ref v;
+    if (n.op == Op::Store) {
+      Ref hit = eq(n.b, index);
+      if (isTrue(hit))
+        v = n.c;
+      else if (Ref old = value(n.a))
+        v = ite(hit, n.c, old);
+      else {
+        work.push_back(n.a);
+        continue;
+      }
+    } else {
+      assert(n.op == Op::Ite);
+      Ref x = value(n.b), y = value(n.c);
+      if (!x || !y) {
+        work.push_back(x ? n.c : n.b);
+        continue;
+      }
+      v = ite(n.a, x, y);
+    }
+    reduced.try_emplace({a.id(), index.id()}, index, v);
+    work.pop_back();
   }
-  return r;
+  return value(arr);
 }
 
 Ref Terms::preservedArray(const Ref &array) {

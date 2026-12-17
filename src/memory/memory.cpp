@@ -108,7 +108,7 @@ void Memory::ensureLayout(uint64_t id) {
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(o.base, t.bv(o.align - 1, ptrBits)),
                                  t.bv(0, ptrBits)));
-  t.addLayout(layout);
+  t.addLayout(layout, o.base, o.size, o.align);
   end = t.add(o.base, o.size);
   if (allBaseRows)
     pinBase(id);
@@ -302,7 +302,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     Term layout = t.lor(reused, t.land(t.ugt(b, end), t.lnot(t.uaddo(b, size))));
     if (align > 1)
       layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)), t.bv(0, ptrBits)));
-    t.addConstraint(unconditional ? layout : t.implies(exists, layout));
+    t.addLayout(unconditional ? layout : t.implies(exists, layout), b, size, align);
     objects.push_back({b, size, exists, align, exposed, true, kind});
     if (allBaseRows)
       pinBase(id);
@@ -322,7 +322,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   if (align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)),
                                        t.bv(0, ptrBits)));
-  t.addLayout(unconditional ? layout : t.implies(exists, layout));
+  t.addLayout(unconditional ? layout : t.implies(exists, layout), b, size, align);
   objects.push_back({b, size, exists, align, exposed, true, kind});
   if (allBaseRows)
     pinBase(id);

@@ -90,6 +90,47 @@ int main() {
            camada::CheckResult::SAT);
   }
 
+  // Compare the packed candidate and the full query, including the
+  // fallback when an address or a size cannot use this placement.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.trackPlacements();
+    auto word = [&](uint64_t v) { return t.bv(v, bits); };
+    Term a = mem.allocate(word(0), 16, t.boolean(true));
+    Term addr = mem.address(a);
+    Term size = t.symbol("size", (*solver)->mkBVSort(bits));
+    Term select = t.symbol("select", (*solver)->mkBVSort(bits));
+    Term active = t.eq(select, word(1));
+    Term guard = active;
+    for (unsigned i = 0; i < 300; ++i)
+      guard = t.land(guard, t.symbol("g" + std::to_string(i), (*solver)->mkBoolSort()));
+    Term b = mem.allocate(size, 32, guard);
+    Term later = mem.address(mem.allocate(word(1), 8, t.boolean(true)));
+    Term other = t.eq(select, word(2));
+    t.addConstraint(t.implies(other, t.eq(size, word(7))));
+    auto compare = [&](Term root, bool candidate, bool full) {
+      t.preparePlacement(root);
+      assert(t.tryPlacement(root));
+      using Result = camada::CheckResult;
+      assert((*solver)->check() == (candidate ? Result::SAT : Result::UNSAT));
+      t.renew();
+      assert((*solver)->checkSatAssuming({t.queryTerm(root)}) ==
+             (full ? Result::SAT : Result::UNSAT));
+    };
+    Term end = t.add(mem.address(b), size);
+    compare(t.land(guard, t.ult(end, later)), true, true);
+    compare(t.land(guard, t.uge(end, later)), false, false);
+    compare(t.land(other, t.eq(size, word(8))), false, false);
+    compare(t.land(other, t.eq(size, word(7))), true, true);
+    compare(t.land(guard, t.eq(size, word(8192))), false, true);
+    compare(t.eq(addr, word(8192)), false, true);
+    compare(t.lor(guard, t.land(other, t.eq(size, word(8)))), false, true);
+  }
+
   // Nested projected choices fold only when every possible object agrees.
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);

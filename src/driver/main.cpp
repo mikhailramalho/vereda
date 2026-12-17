@@ -1339,6 +1339,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
     try {
       state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit || threaded);
+      if (!incrementalBMC && !incrementalSolver && !multiProperty)
+        state->memory->trackPlacements();
       if (candidates) {
         state->baseCandidates.list = candidates->list;
         state->baseCandidates.properties = candidates->properties;
@@ -1486,6 +1488,20 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
 
+  if (!incrementalBMC && !incrementalSolver && !multiProperty) {
+    // Program failures take precedence. In their absence any reachable
+    // bound cut suffices to show that this bound is incomplete.
+    vereda::encode::Term root;
+    for (const auto &c : checks) {
+      if (c.baseCandidate != SIZE_MAX || terms.isFalse(c.violated))
+        continue;
+      root = c.violated;
+      if (!c.isUnwinding())
+        break;
+    }
+    if (root)
+      terms.preparePlacement(root);
+  }
   // Witness replay substitutes concrete indices in summarised trace terms.
   // Their expression graphs must outlive the walk until replay finishes.
   if (!state->resumable() && trace.summaryRanges().empty())

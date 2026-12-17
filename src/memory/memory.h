@@ -134,6 +134,10 @@ public:
   };
   LayoutMark markLayout() const;
   void rollbackLayout(LayoutMark mark);
+
+  // Record layout order for a single-bound counterexample search.
+  void trackPlacements() { t.trackPlacements(FirstPage); }
+
   struct ObjectMark {
     size_t objects = 0;
     uint64_t reserved = FirstPage;

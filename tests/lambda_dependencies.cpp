@@ -43,13 +43,55 @@ int main() {
     a = t.store(t.ite(choose, a, opaque), t.bv(100, 8), t.bv(7, 8));
     expected = t.ite(t.eq(x, t.bv(100, 8)), t.bv(7, 8),
                      t.ite(choose, expected, t.select(opaque, x)));
+    auto epoch = t.constraintsEpoch();
     Term same = t.eq(t.select(a, x), expected);
+    assert(t.constraintsEpoch() == epoch);
+    assert((*solver)->checkSatAssuming({t.solverTerm(same)}) == camada::CheckResult::SAT);
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(same))}) ==
            camada::CheckResult::UNSAT);
     a = t.store(a, t.bv(200, 8), t.bv(9, 8));
     expected = t.ite(t.eq(x, t.bv(200, 8)), t.bv(9, 8), expected);
     same = t.eq(t.select(a, x), expected);
+    assert(t.constraintsEpoch() == epoch);
+    assert((*solver)->checkSatAssuming({t.solverTerm(same)}) == camada::CheckResult::SAT);
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(same))}) ==
            camada::CheckResult::UNSAT);
+  }
+
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    auto index = (*solver)->mkBVSort(bits);
+    auto sort = (*solver)->mkArraySort(index, (*solver)->mkBVSort(8));
+    auto word = [&](uint64_t v) { return t.bv(v, bits); };
+    Term x = t.symbol("x", index), y = t.symbol("y", index);
+    Term old = t.symbol("old", sort);
+    // Overlapping copy [0,8) to [2,10), followed by partial havoc.
+    auto copy = [&](Term i) {
+      Term from = t.sub(i, word(2));
+      return t.select(old, t.ite(t.ult(from, word(8)), from, i));
+    };
+    Term moved = t.lambda(sort, "move", copy);
+    Term changed = t.havoc(sort, "changed", moved,
+                           [&](Term i) { return t.ult(i, word(4)); });
+    Term choose = t.symbol("choose", (*solver)->mkBoolSort());
+    Term joined = t.ite(choose, changed, moved);
+    Term data = t.store(joined, word(7), t.bv(99, 8));
+    auto mark = t.markConstraints();
+    auto epoch = t.constraintsEpoch();
+    Term a = t.select(data, x), b = t.select(data, y);
+    assert(t.constraintsEpoch() == epoch);
+    t.rollbackConstraints(mark);
+    t.renew();
+    auto sat = [&](Term q) { return (*solver)->checkSatAssuming({t.solverTerm(q)}); };
+    Term equal = t.eq(x, y);
+    assert(sat(t.land(equal, t.lnot(t.eq(a, b)))) == camada::CheckResult::UNSAT);
+    assert(sat(t.land(equal, t.eq(a, b))) == camada::CheckResult::SAT);
+    Term expected = t.ite(t.eq(x, word(7)), t.bv(99, 8), copy(x));
+    Term preserved = t.lor(t.lnot(choose), t.uge(x, word(4)));
+    Term differs = t.lnot(t.eq(a, expected));
+    assert(sat(t.land(preserved, differs)) == camada::CheckResult::UNSAT);
+    assert(sat(t.land(t.lnot(preserved), differs)) == camada::CheckResult::SAT);
   }
 }

@@ -106,11 +106,16 @@ public:
   // that does not read a base. Retain its original order for publication.
   void delayLayout() { layoutDelayed = true; }
   bool delayingLayout() const { return layoutDelayed; }
+  // An optional SAT search on a single finished walk. Prepare before
+  // releasing the walk tables. Renewal always restores the full problem.
+  void trackPlacements(uint64_t first) { firstAddress = first; }
+  void preparePlacement(Ref root);
+  bool tryPlacement(Ref root);
   void layoutBase(Ref base) {
     if (layoutDelayed)
       layoutBases.insert(base.id());
   }
-  void addLayout(Ref constraint);
+  void addLayout(Ref constraint, Ref base, Ref size, uint64_t align);
   void publishLayout();
   void observeLayout(Ref root);
   camada::SMTExprRef queryTerm(Ref root) {
@@ -257,8 +262,7 @@ public:
   // A fresh array named name whose element at i is def(i), which camada has
   // no term for. A read of it reduces to def(i) as it is built, as ESBMC's
   // simplifier reduces its lambda. A read through stores or choices above it
-  // stays a select, and the definition at that index becomes a constraint:
-  // the solver sees the array only at the indices it is read at. A read at
+  // carries its definition at that index in the result. A read at
   // an index i where misses(i) holds, at which def(i) is below's element,
   // goes to below without a term: of a chain of lambdas, one per row of a
   // 2-D array, a read reaches only those of the rows it may be in.
@@ -688,10 +692,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // At most two descendants covering each array's reachable lambdas. Forward
   // their children when the union fits, otherwise keep the two choice arms.
   llvm::DenseMap<const void *, llvm::SmallVector<Ref, 2>> under;
-  // (array, index) pairs whose reachable lambdas have already been constrained
-  // at index.
-  llvm::DenseSet<std::pair<const void *, const void *>> constrained;
-  // Per lambda and index, the index (kept alive) and the definition there.
+  // Per array and index, the index (kept alive) and the definition there.
   llvm::DenseMap<std::pair<const void *, const void *>, std::pair<Ref, Ref>> reduced;
   // Per array and constant index, what select gave: a read walks up to 256
   // stores, and a load of an element reads it once per byte.
@@ -781,6 +782,15 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Term identities; camada keeps every term alive while layout is pending.
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;
+  struct Placement {
+    Ref constraint, base, size;
+    uint64_t align;
+  };
+  uint64_t firstAddress = 0;
+  std::vector<Placement> placements;
+  Ref placementRoot;
+  uint64_t placementEpoch = 0;
+  std::vector<camada::SMTExprRef> placementQuery;
   bool walkDone = false;
   bool keepQueries = false;
 };
