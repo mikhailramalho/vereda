@@ -1340,6 +1340,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     try {
       state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit || threaded);
       if (candidates) {
+        // Try the abstraction once per fresh induction base. Subsequent
+        // walks extend an exact prefix, including the terms in the trace.
+        if (!multiProperty && property == Property::UnreachCall)
+          state->terms.abstractFloatingPoint();
         state->baseCandidates.list = candidates->list;
         state->baseCandidates.properties = candidates->properties;
         state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
@@ -1453,6 +1457,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       if (c.baseCandidate == SIZE_MAX)
         anyViolated = terms.lor(anyViolated, c.violated);
     solver.push();
+    terms.constrainFloatingPoint();
     solver.addConstraint(terms.solverTerm(anyViolated));
     std::string formula;
     solver.dump(formula);
@@ -1465,6 +1470,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         }))
       return finish(ErrorExit);
     if (dumpSMTOnly) {
+      terms.finishBaseFloatingPoint();
       // Without solving, incremental BMC goes on to the next bound until the
       // walk finishes every loop, which leaves no unwinding check open. It
       // skips only the bounds every open loop's known trip count rules out.
@@ -1568,6 +1574,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                     ((uint64_t(least) - bound + kStep - 1) / kStep) * kStep;
     if (bounded && least <= 2 * uint64_t(bound) &&
         (unlimitedKSteps || next <= maxKStep)) {
+      terms.finishBaseFloatingPoint();
       info() << "Deferring unwinding-only solve until bound " << least << "\n";
       *unwindsAt = least;
       if (checkedCandidate)
@@ -1639,13 +1646,32 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   };
   if (renewBeforeSolve)
     terms.renew(/*force=*/freshSolver);
-  vereda::solver::Verdict verdict =
-      useIncremental
-          ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
-                                   selectViolation, !kInductionParallel &&
-                                                        solverKind == camada::SolverKind::Bitwuzla)
-          : vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
-                                                 onViolated, solverUsed, selectViolation);
+  // A spurious open cut can only defer completion. A program failure, an
+  // unsupported execution or an unknown answer needs the exact query. Never
+  // send an abstract model to the witness or reuse it at a later bound.
+  auto decideBase = [&] {
+    using vereda::solver::Verdict;
+    std::optional<Verdict> trial;
+    if (terms.hasAbstractFloatingPoint())
+      trial = vereda::solver::decide(terms, checks, false, incrementalBMC,
+                                     [](const auto &, auto &) {});
+    terms.finishBaseFloatingPoint();
+    if (trial) {
+      if (trial->kind == Verdict::Safe ||
+          (trial->kind == Verdict::Violated && trial->check->boundCut)) {
+        info() << "Base FP abstraction proved safety checks\n";
+        return std::move(*trial);
+      }
+      info() << "Retrying exact base FP checks\n";
+    }
+    if (useIncremental)
+      return vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
+                                    selectViolation, !kInductionParallel &&
+                                                         solverKind == camada::SolverKind::Bitwuzla);
+    return vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
+                                                onViolated, solverUsed, selectViolation);
+  };
+  auto verdict = decideBase();
   // A forked counterexample prints its own solving time in onViolated.
   if (!traced && !(verdict.kind == vereda::solver::Verdict::Violated &&
                    !verdict.check->isUnwinding()))

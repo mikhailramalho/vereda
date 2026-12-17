@@ -141,7 +141,7 @@ public:
   // expressions retain their exact unexpanded operations. Current counters
   // stay atomic even when their values name the preceding iteration plus one.
   Ref pointwisePolynomial(Ref value);
-  // Enable only on the inductive step. Each function has its own operation,
+  // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
   enum class FPOp { Div, Mul, ToSigned, ToUnsigned, FromSigned, FromUnsigned, Convert };
@@ -149,6 +149,13 @@ public:
                                   const camada::SMTExprRef &exact);
   bool hasAbstractFloatingPoint() const { return !fpDefinitions.empty(); }
   void constrainFloatingPoint();
+  // A retained base prefix must stay exact across renewal and rollback.
+  void finishBaseFloatingPoint() {
+    fpAbstraction = false;
+    for (const auto &[result, exact] : fpDefinitions)
+      addDefinition(fromSolver(s.mkEqual(result, exact)));
+    fpDefinitions.clear();
+  }
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
   // Swaps the solver's instance for a fresh one over the same terms and
