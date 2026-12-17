@@ -29,7 +29,7 @@ int main(void) {
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_2384
-// Needs: --no-por --context-bound 5 --ub-data-race-check
+// Needs: --no-por --context-bound 5
 // RUN: --ub-div-by-zero-check=false --force-malloc-success --k-step 2 --unlimited-k-steps --vla-size-check=false -m32 --no-por --context-bound 5 --ub-pointer-check=false --ub-data-race-check --no-assertions --incremental-bmc
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE

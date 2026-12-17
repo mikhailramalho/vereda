@@ -11,6 +11,7 @@
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
@@ -179,8 +180,19 @@ static void lowerArrayGuards(Module &m, bool enabled) {
 // getelementptr). An offset that wraps can land back inside the object, where
 // no bounds check sees it, and once stripUBAssumptions has dropped the flags
 // the passes fold the wrap away. So before that, each flagged getelementptr
-// whose offset may wrap gets a __vereda_check_memory_extent(fits, 2). The
-// sum of the offset and the base pointer's own is not checked.
+// whose offset may wrap gets a __vereda_check_memory_extent(fits, 2).
+//
+// The offset must not wrap either when added to the base pointer's own
+// (LangRef's last rule for nusw): a[i][j] with i = -2^59 and j = -2^61 has
+// two offsets of -2^63 that sum to 0. A nusw getelementptr's offset is
+// added to the sum of the chain of nusw getelementptrs it is based on, down
+// to a root that is not one, in a __vereda_check_offset(root, sum, offset):
+// sum plus offset must not wrap, nor the root's own offset plus that. A root
+// into an alloca or a global at a constant offset puts that offset in the
+// sum and passes null, and the call goes only where the addition may wrap.
+// Any other root, whose offset only the walker knows, gets the call where
+// the result is not constant: a constant one wraps only from a pointer
+// already far outside every object.
 static void checkIndexWraps(Module &m) {
   const DataLayout &dl = m.getDataLayout();
   LLVMContext &ctx = m.getContext();
@@ -190,13 +202,19 @@ static void checkIndexWraps(Module &m) {
           .getCallee());
   check->setDoesNotThrow(); // as the dereference check
   check->setOnlyAccessesInaccessibleMemory();
+  Function *offsetCheck = nullptr;
+  // A processed nusw getelementptr: its chain's root, null for an alloca or
+  // a global, and its offset from it.
+  DenseMap<Value *, std::pair<Value *, Value *>> chains;
   SmallVector<GetElementPtrInst *, 16> geps;
   for (Function &f : m)
-    for (Instruction &i : instructions(f))
-      if (auto *g = dyn_cast<GetElementPtrInst>(&i);
-          g && !g->getType()->isVectorTy() &&
-          (g->hasNoUnsignedSignedWrap() || g->hasNoUnsignedWrap()))
-        geps.push_back(g);
+    if (!f.isDeclaration()) // dominating bases first
+      for (BasicBlock *block : ReversePostOrderTraversal<Function *>(&f))
+        for (Instruction &i : *block)
+          if (auto *g = dyn_cast<GetElementPtrInst>(&i);
+              g && !g->getType()->isVectorTy() &&
+              (g->hasNoUnsignedSignedWrap() || g->hasNoUnsignedWrap()))
+            geps.push_back(g);
   for (GetElementPtrInst *g : geps) {
     bool nusw = g->hasNoUnsignedSignedWrap(), nuw = g->hasNoUnsignedWrap();
     unsigned bits = dl.getIndexTypeSizeInBits(g->getType());
@@ -264,7 +282,38 @@ static void checkIndexWraps(Module &m) {
       }
       add(b.CreateMul(x, b.getInt(scale)));
     }
-    if (!sized || !fits)
+    if (!sized)
+      continue;
+    if (nusw) {
+      Value *base = g->getPointerOperand(), *offset = sum ? sum : b.getInt(APInt(bits, 0));
+      APInt constant(bits, 0);
+      Value *root = base->stripAndAccumulateInBoundsConstantOffsets(dl, constant);
+      if (auto it = chains.find(base); it != chains.end()) {
+        std::tie(root, sum) = it->second;
+      } else {
+        sum = b.getInt(constant);
+        if (isa<AllocaInst, Constant>(root))
+          root = nullptr;
+      }
+      Value *total = b.CreateAdd(sum, offset);
+      chains[g] = {root, total};
+      if ((root && !isa<Constant>(total)) ||
+          computeOverflowForSignedAdd(sum, offset, SimplifyQuery(dl, g)) !=
+              OverflowResult::NeverOverflows) {
+        if (!offsetCheck) {
+          offsetCheck = cast<Function>(
+              m.getOrInsertFunction("__vereda_check_offset", Type::getVoidTy(ctx),
+                                    PointerType::getUnqual(ctx), index, index)
+                  .getCallee());
+          offsetCheck->setDoesNotThrow();
+          offsetCheck->setOnlyAccessesInaccessibleMemory();
+          offsetCheck->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+        }
+        Value *null = ConstantPointerNull::get(PointerType::getUnqual(ctx));
+        b.CreateCall(offsetCheck, {root ? root : null, sum, offset});
+      }
+    }
+    if (!fits)
       continue;
     if (auto *c = dyn_cast<ConstantInt>(fits); c && c->isOne())
       continue;
@@ -281,7 +330,8 @@ static void checkIndexWraps(Module &m) {
 // read.
 static void dropProvenIndexChecks(Module &m) {
   Function *check = m.getFunction("__vereda_check_memory_extent");
-  if (!check)
+  Function *offsetCheck = m.getFunction("__vereda_check_offset");
+  if (!check && !offsetCheck)
     return;
   TargetLibraryInfoImpl tlii(m.getTargetTriple());
   for (Function &f : m) {
@@ -289,7 +339,9 @@ static void dropProvenIndexChecks(Module &m) {
       continue;
     SmallVector<CallInst *, 8> calls;
     for (Instruction &i : instructions(f))
-      if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() == check)
+      if (auto *c = dyn_cast<CallInst>(&i);
+          c && c->getCalledFunction() && (c->getCalledFunction() == check ||
+                                          c->getCalledFunction() == offsetCheck))
         calls.push_back(c);
     if (calls.empty())
       continue;
@@ -309,6 +361,18 @@ static void dropProvenIndexChecks(Module &m) {
                                         se.getSCEV(cmp->getOperand(1)));
     };
     for (CallInst *c : calls) {
+      if (c->getCalledFunction() == offsetCheck) {
+        // An offset from an alloca or a global (a null root) that SCEV
+        // shows does not wrap.
+        Value *a = c->getArgOperand(1), *b = c->getArgOperand(2);
+        if (!isa<ConstantPointerNull>(c->getArgOperand(0)) ||
+            !se.willNotOverflow(Instruction::Add, true, se.getSCEV(a), se.getSCEV(b)))
+          continue;
+        c->eraseFromParent();
+        RecursivelyDeleteTriviallyDeadInstructions(a);
+        RecursivelyDeleteTriviallyDeadInstructions(b);
+        continue;
+      }
       Value *fits = c->getArgOperand(0);
       if (!proven(proven, fits))
         continue;
@@ -316,8 +380,9 @@ static void dropProvenIndexChecks(Module &m) {
       RecursivelyDeleteTriviallyDeadInstructions(fits);
     }
   }
-  if (check->use_empty())
-    check->eraseFromParent();
+  for (Function *f : {check, offsetCheck})
+    if (f && f->use_empty())
+      f->eraseFromParent();
 }
 
 // C17 6.5.8p5 defines <, <=, > and >= on pointers only into one object, or
@@ -3358,9 +3423,9 @@ static AsmDefiners asmDefiners(Module &m) {
 }
 
 // Read literal data in the target's little-endian order, then decode only
-// x86 NOPs. Keep operand punctuation: splitting expressions into words could
-// accidentally turn a relocation or arithmetic expression into accepted bytes.
-static bool asmDataNops(StringRef statement, const Triple &triple) {
+// x86 NOPs and register POPCNT. Keep operand punctuation so a relocation
+// or arithmetic expression cannot become a sequence of literal bytes.
+static bool asmDataFallsThrough(StringRef statement, const Triple &triple) {
   if (!triple.isX86())
     return false;
   statement = statement.trim();
@@ -3393,6 +3458,18 @@ static bool asmDataNops(StringRef statement, const Triple &triple) {
   } while (true);
   size_t i = 0;
   while (i < bytes.size()) {
+    // F3 [REX] 0F B8 /r. Require a register source and a complete
+    // instruction. Register outputs retain the ordinary fresh-value model.
+    if (bytes[i] == 0xf3) {
+      ++i;
+      if (triple.isArch64Bit() && i < bytes.size() && (bytes[i] & 0xf0) == 0x40)
+        ++i;
+      if (bytes.size() - i < 3 || bytes[i] != 0x0f || bytes[i + 1] != 0xb8 ||
+          bytes[i + 2] < 0xc0)
+        return false;
+      i += 3;
+      continue;
+    }
     size_t start = i;
     while (i < bytes.size() && bytes[i] == 0x66)
       ++i;
@@ -3599,13 +3676,13 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
       std::string first = (glued.empty() ? w[0] : glued).lower();
       // Data where the asm stands is code no one reads here (.byte 0xff,
       // 0xd0 is call *%rax), and so is what any directive but these makes,
-      // literal x86 NOPs and NOP padding aside.
+      // decoded fall-through instructions and NOP padding aside.
       bool sectionDirective = section.update(first, w);
       bool code = !section.away(*c->getFunction()) || section.alternative();
       if (!sectionDirective && first[0] == '.' && code &&
           !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
                                     ".global", ".type", ".size"}, StringRef(first)) &&
-          !asmDataNops(statement, m.getTargetTriple()) &&
+          !asmDataFallsThrough(statement, m.getTargetTriple()) &&
           !(first == ".skip" && asmNopPadding(statement, numericLabels,
                                               m.getTargetTriple().isX86())))
         indirect = true;
@@ -5461,7 +5538,7 @@ static bool privatePrintFormat(Value *v, SmallPtrSetImpl<Value *> &active) {
 // A linked formatter writes through its arguments but cannot name a private
 // scalar. Audit its helpers too, since a program can override vsnprintf or
 // another dependency. Never extend this summary to an arbitrary declaration.
-static bool closedFormatter(Function &root, const SmallPtrSetImpl<Function *> &linked) {
+static void markClosedFormatter(Function &root, const SmallPtrSetImpl<Function *> &linked) {
   SmallVector<Function *, 8> pending{&root};
   SmallPtrSet<Function *, 8> seen;
   while (!pending.empty()) {
@@ -5469,17 +5546,17 @@ static bool closedFormatter(Function &root, const SmallPtrSetImpl<Function *> &l
     if (!seen.insert(f).second)
       continue;
     if (!linked.contains(f))
-      return false;
+      return;
     for (Instruction &i : instructions(f)) {
       auto *call = dyn_cast<CallBase>(&i);
       if (!call)
         continue;
       Function *callee = call->getCalledFunction();
       if (!callee || !isa<CallInst>(i) || call->hasOperandBundles())
-        return false;
+        return;
       StringRef name = callee->getName();
       if (name == "reach_error" || name == "__vereda_error_label")
-        return false;
+        return;
       if (!callee->isDeclaration())
         pending.push_back(callee);
       else if (name != "__vereda_format_unsupported" &&
@@ -5490,10 +5567,13 @@ static bool closedFormatter(Function &root, const SmallPtrSetImpl<Function *> &l
                name != "__vereda_c_locale" && !name.starts_with("__vereda_check_") &&
                name != "__VERIFIER_nondet_char" && name != "__VERIFIER_nondet_int" &&
                name != "__VERIFIER_nondet_uint" && name != "__VERIFIER_nondet_ulong")
-        return false;
+        return;
     }
   }
-  return true;
+  // The walker also needs the validated bodies behind the public entry
+  // point, where the variadic arguments are consumed.
+  for (Function *f : seen)
+    f->setMetadata("vereda.closed.formatter", MDNode::get(f->getContext(), {}));
 }
 
 // Links the models a module calls without defining, after its passes, so
@@ -5559,9 +5639,9 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
     checkDereferences(m, &linked);
   lowerCalls(m, derefCheck, entry);
   for (Function *f : linked)
-    if ((f->getName() == "sprintf" || f->getName() == "snprintf") &&
-        closedFormatter(*f, linked))
-      f->setMetadata("vereda.closed.formatter", MDNode::get(m.getContext(), {}));
+    if (f->getName() == "sprintf" || f->getName() == "snprintf" ||
+        f->getName() == "vsprintf" || f->getName() == "vsnprintf")
+      markClosedFormatter(*f, linked);
   stripUBAssumptions(m);
   return Error::success();
 }
@@ -6537,6 +6617,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         auto *callee = call ? dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts())
                             : nullptr;
         StringRef name = callee ? callee->getName() : StringRef();
+        // Walk strcpy's byte loop as ordinary shared accesses. InstCombine
+        // could otherwise replace it with one indivisible wide store.
+        if (name == "strcpy" && callee->isDeclaration())
+          call->addFnAttr(Attribute::NoBuiltin);
         // Preserve the declared pthread storage extent before InstCombine
         // lowers field GEPs to byte offsets. Only this typed case can skip
         // an unused default initialization in a pre-spawn query.
@@ -6556,14 +6640,15 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
                                       "pthread_mutex_init", "pthread_mutex_lock",
                                       "pthread_mutex_unlock", "pthread_mutex_trylock",
-                                      "pthread_cond_init", "pthread_cond_wait", "pthread_cond_timedwait",
+                                      "pthread_mutex_destroy", "pthread_cond_init",
+                                      "pthread_cond_wait", "pthread_cond_timedwait",
                                       "pthread_cond_signal", "pthread_cond_broadcast",
                                       "pthread_barrier_init", "pthread_barrier_wait", "pthread_once"}, name)) ||
             (name == "free" && !memtrack) ||
             is_contained<StringRef>({"realloc", "alloca",
                                      "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
-                                     "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
+                                     "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
           unsupported.push_back(&i);
       }
     }

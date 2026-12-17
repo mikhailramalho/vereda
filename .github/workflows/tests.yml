@@ -134,6 +134,8 @@ jobs:
       - name: Install runtime and frontend packages
         timeout-minutes: 20
         run: bash contrib/ci/install.sh runtime
+      - name: Disable swap and turbo boost
+        run: bash contrib/ci/quiet-runner.sh
       - uses: actions/download-artifact@v4
         with:
           name: regression-build
@@ -297,6 +299,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: vereda
+
+      - name: Disable swap and turbo boost
+        run: bash head/contrib/ci/quiet-runner.sh
 
       # Head's binary is regression's, beside the clang and rustc paths
       # vereda.py reads, which configure would write.

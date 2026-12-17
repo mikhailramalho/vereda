@@ -9,6 +9,8 @@ from benchexec.tools.sv_benchmarks_util import get_data_model_from_task, ILP32, 
 # The SV-COMP verdict vereda.py prints on a line of its own under
 # --property-file.
 VERDICTS = {
+    "FALSE_DATARACE": (result.RESULT_FALSE_DATARACE if hasattr(result, "RESULT_FALSE_DATARACE")
+                       else "false(no-data-race)"),
     "TRUE": result.RESULT_TRUE_PROP,
     "FALSE_REACH": result.RESULT_FALSE_REACH,
     "FALSE_OVERFLOW": result.RESULT_FALSE_OVERFLOW,

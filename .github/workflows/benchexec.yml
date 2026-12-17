@@ -182,6 +182,9 @@ jobs:
         with:
           name: vereda
 
+      - name: Disable swap and turbo boost
+        run: bash contrib/ci/quiet-runner.sh
+
       - uses: actions/download-artifact@v4
         with:
           name: plan

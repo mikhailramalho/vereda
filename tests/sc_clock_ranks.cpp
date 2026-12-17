@@ -33,6 +33,32 @@ int main() {
     assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
            camada::CheckResult::UNSAT);
   }
+  // A thread-exclusive RMW reads the previous enabled value before
+  // updating it. A foreign access to a different cell may tie its clock.
+  for (bool enabled : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), y = t.bv(2, 64);
+    auto before = t.symbol("before", s.mkBVSort(32));
+    auto after = t.symbol("after", s.mkBVSort(32));
+    auto a = t.symbol("a", s.mkBVSort(64)), b = t.symbol("b", s.mkBVSort(64));
+    auto c = t.symbol("c", s.mkBVSort(64));
+    ledger.initial = {{x, t.bv(7, 32), 32}};
+    ledger.events = {
+        {Event::RMW, 0, 0, t.boolean(enabled), a, x, t.bv(8, 32), 32},
+        {Event::Read, 0, 1, t.boolean(true), b, x, after, 32},
+        {Event::Write, 1, 2, t.boolean(true), c, y, t.bv(9, 32), 32}};
+    ledger.events.front().readValue = before;
+    t.addConstraint(t.eq(a, c));
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto expected = t.eq(after, t.bv(enabled ? 8 : 7, 32));
+    if (enabled) expected = t.land(expected, t.eq(before, t.bv(7, 32)));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+           camada::CheckResult::SAT);
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+  }
   // A foreign write can intervene without protection, and after a region has
   // ended. Neither case may forward the earlier local value to the read.
   for (bool protectedWrite : {false, true}) {

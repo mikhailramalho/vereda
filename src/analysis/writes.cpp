@@ -1127,7 +1127,8 @@ bool selfByteCopy(const StoreInst &store) {
   for (auto *i = load->getNextNode(); i != &store; i = i->getNextNode()) {
     if (auto *call = dyn_cast<CallBase>(i)) {
       auto *f = ir::calledFunction(*call);
-      if (!f || !f->isDeclaration() || f->getName() != "__vereda_check_deref")
+      if (!f || !f->isDeclaration() ||
+          (f->getName() != "__vereda_check_deref" && f->getName() != "__vereda_check_offset"))
         return false;
     } else if (i->mayWriteToMemory())
       return false;
@@ -1203,7 +1204,8 @@ HeaderWrites headerWrites(const Loop &loop) {
                        "__vereda_check_nonnull", "__vereda_check_divisor",
                        "__vereda_check_count_zero", "__vereda_check_float_cast_overflow",
                        "__vereda_check_same_object", "__vereda_check_memory_extent",
-                       "__vereda_check_access", "__vereda_check_deref", "__vereda_check_free"}, n))) &&
+                       "__vereda_check_offset", "__vereda_check_access", "__vereda_check_deref",
+                       "__vereda_check_free"}, n))) &&
                  n != "llvm.trap" && !(f->isIntrinsic() && c->onlyReadsMemory())) {
         // Bodyless model effects, such as formatted conversion stores,
         // need not be covered by the generic readonly call handling.

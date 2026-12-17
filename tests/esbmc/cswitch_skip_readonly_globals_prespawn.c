@@ -42,7 +42,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/cswitch_skip_readonly_globals_prespawn
-// Needs: --ub-data-race-check --context-bound 3
+// Needs: --context-bound 3
 // RUN: --ub-data-race-check --context-bound 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

@@ -109,5 +109,27 @@ int main() {
   assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(mVal), t.solverTerm(pVal)))}) ==
          camada::CheckResult::UNSAT);
 
+  // A symbolic store on one arm flushes the known bytes. The join should
+  // keep one choice of arrays and preserve both alias and miss cases.
+  State known = base;
+  mem.store(known, obj, t.bv(42, 8), i8Ty);
+  State changed = known;
+  Term offset = t.symbol("offset", s.mkBVSort(64));
+  Term other = mem.allocate(t.bv(4, 64), 1, t.boolean(true));
+  Term pick = t.symbol("pick", s.mkBoolSort());
+  Term at = t.concat(t.ite(pick, mem.object(obj), mem.object(other)), offset);
+  mem.store(changed, at, t.bv(17, 8), i8Ty);
+  for (bool reverse : {false, true}) {
+    Term write = reverse ? t.lnot(guards[0]) : guards[0];
+    State joined = reverse ? mem.ite(guards[0], known, changed)
+                           : mem.ite(guards[0], changed, known);
+    assert(joined.known.size() == 0);
+    Term actual = mem.load(joined, obj, i8Ty);
+    Term hit = t.land(write, t.land(pick, t.eq(offset, t.bv(0, 64))));
+    Term expected = t.ite(hit, t.bv(17, 8), t.bv(42, 8));
+    assert(s.checkSatAssuming({t.solverTerm(t.lnot(t.eq(actual, expected)))}) ==
+           camada::CheckResult::UNSAT);
+  }
+
   return 0;
 }

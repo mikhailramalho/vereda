@@ -66,6 +66,11 @@ if(TARGET libvereda)
   add_test(NAME vereda/witness_specification COMMAND vereda-witness-specification
     "${CMAKE_CURRENT_SOURCE_DIR}/vereda/witness_interval_safe.c")
   set_tests_properties(vereda/witness_specification PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/data_race_witness
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/data_race_witness.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+            "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/data_race_witness PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/no_overflow_witness
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/no_overflow_witness.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
