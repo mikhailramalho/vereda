@@ -4538,14 +4538,17 @@ private:
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
              [](const Caller &caller) { return caller.state.call; })));
-    // A deterministic read-only fold covers every finite iteration, even
-    // when this header is a sequential induction cut. Keep ordinary scalar
-    // and writing summaries disabled in the induction step.
-    if (opts.induction && !start && !opts.uninitCheck && !iterating &&
+    // A completed prefix feeds the selected header. A nested loop feeds
+    // the rest of its enclosing iteration. Leave later sequential loops
+    // to their own steps instead of replaying them at every selected exit.
+    // Only a read-only fold can replace the selected obligation itself.
+    bool writer = opts.induction && opts.summarise && !selected &&
+                  (!checkingInduction || innerInvocation(l));
+    if (opts.induction && !start && !opts.uninitCheck && (!iterating || writer) &&
         !getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count") &&
         !getBooleanLoopAttribute(l, "llvm.loop.unroll.enable")) {
       const auto *candidate = loopsFor(fi, *header->getParent()).summary(l);
-      if (candidate && candidate->fold) {
+      if (candidate && ((!iterating && candidate->fold) || (writer && candidate->element))) {
         bool wasChecking = checkingInduction, wasAssuming = assumingIteration;
         // The selected loop and its suffix are obligations. Leaving the
         // prefix's assumption mode active would assume the final assertion.
@@ -4648,8 +4651,8 @@ private:
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
-    if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && innerInvocation(l)) && summarise(frame, fi, l, start)) {
+    if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
+        summarise(frame, fi, l, start)) {
       uncheckedCandidates(l);
       return;
     }
@@ -5123,6 +5126,10 @@ private:
         nested.push_back(inner);
     while (!nested.empty()) {
       Loop *sub = nested.pop_back_val();
+      // An abstract child supplies an arbitrary exit, not a function of
+      // the representative index that can be reused at every element.
+      if (is_contained(opts.abstractInner, sub->getHeader()))
+        return false;
       auto *owner = sub->getHeader()->getParent();
       auto &nestedInfo = info(*owner);
       // Only a bound is needed here. boundedBackedges also estimates
