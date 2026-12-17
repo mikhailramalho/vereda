@@ -4071,8 +4071,9 @@ static bool checkedCycleCandidate(Module &m) {
       continue;
     DominatorTree dt(f);
     LoopInfo loops(dt);
-    for (Loop *loop : loops)
-      if (!checkedProgress(*loop, dt))
+    for (Loop *loop : loops.getLoopsInPreorder())
+      if ((!loop->getParentLoop() || loop->getSubLoops().empty()) &&
+          !checkedProgress(*loop, dt))
         return true;
   }
   return false;
@@ -4292,7 +4293,13 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
           return false;
         break;
       }
-      if (callee->getAttributes().getRetAttrs().hasAttributes())
+      // A matching ABI extension of a narrow nondeterministic return
+      // leaves every value of its IR width available. Reject other promises.
+      AttributeSet returns = callee->getAttributes().getRetAttrs();
+      AttributeMask extensions;
+      extensions.addAttribute(Attribute::ZExt).addAttribute(Attribute::SExt);
+      if (returns != c.getAttributes().getRetAttrs() ||
+          returns.removeAttributes(c.getContext(), extensions).hasAttributes())
         return false;
       for (unsigned i = 0; i < callee->arg_size(); ++i)
         if (callee->getAttributes().getParamAttrs(i).hasAttributes())
@@ -4317,8 +4324,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
 }
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
-// header phi as it is (a `continue`), into nested loops. A cycle in the
-// new inner loop would escape the outer check. Join the back
+// header phi as it is (a `continue`), into nested loops. Keep all
+// backedges at the same recurrent header by joining the back
 // edges in one latch first, as loop-simplify does when it does not nest.
 static void joinLatches(Function &f) {
   DominatorTree dt(f);
