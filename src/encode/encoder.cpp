@@ -1900,6 +1900,35 @@ bool Encoder::fpIntrinsic(CallBase &c) {
     r = t.concat(toField(whole, ty), toField(frac, ty));
     break;
   }
+  case Intrinsic::fptosi_sat:
+  case Intrinsic::fptoui_sat: { // LangRef: NaN 0, saturating, else toward zero
+    if (!c.getType()->isIntegerTy())
+      return false;
+    bool sign = id == Intrinsic::fptosi_sat;
+    unsigned w = c.getType()->getIntegerBitWidth();
+    APInt min = sign ? APInt::getSignedMinValue(w) : APInt::getMinValue(w);
+    APInt max = sign ? APInt::getSignedMaxValue(w) : APInt::getMaxValue(w);
+    // Truncation leaves x below min iff x <= min - 1, above max iff
+    // x >= max + 1. Rounding each bound outward keeps the comparison exact
+    // (an infinity where the bound overflows the format).
+    Type *ty = arg(0)->getType();
+    auto bound = [&](const APInt &v, bool below, RoundingMode mode) {
+      APInt wide = sign ? v.sext(w + 2) : v.zext(w + 2);
+      APFloat f(ty->getFltSemantics());
+      f.convertFromAPInt(below ? wide - 1 : wide + 1, true, mode);
+      return ConstantFP::get(ty, f);
+    };
+    auto result = [&](const APInt &v) { return w == 1 ? t.boolean(v[0]) : t.bv(v); };
+    r = t.ite(fcmp(CmpInst::FCMP_UNO, arg(0), arg(0)), result(APInt(w, 0)),
+              t.ite(fcmp(CmpInst::FCMP_OLE, arg(0), bound(min, true, RoundingMode::TowardNegative)),
+                    result(min),
+                    t.ite(fcmp(CmpInst::FCMP_OGE, arg(0),
+                               bound(max, false, RoundingMode::TowardPositive)),
+                          result(max),
+                          castTo(sign ? Instruction::FPToSI : Instruction::FPToUI, arg(0),
+                                 c.getType()))));
+    break;
+  }
   case Intrinsic::is_fpclass: {
     // Natively either NaN class is any NaN, as fpClass has it; with fp2bv
     // fpClass reads the constant's bits and folds. An x86_fp80 NaN whose
