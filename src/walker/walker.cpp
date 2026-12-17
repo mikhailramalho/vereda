@@ -534,9 +534,11 @@ public:
     if (auto *cast = dyn_cast<PtrToIntInst>(&i))
       threadPointers.emplace_back(guard, enc.value(cast->getPointerOperand()));
     threadAttempt = guard;
-    // A prefix may leave a worker unstarted or cut before an observation.
-    // Branch arrivals propagate the cut, so later paths cannot resume.
-    if (first || observation)
+    // A prefix may leave a worker unstarted or cut before a new clock or an
+    // observation. Branch arrivals propagate the cut, so later paths cannot
+    // resume. A marker sharing its predecessor's guard made admission proofs
+    // several times slower.
+    if (!reuse || observation)
       guard = t.land(guard, enc.fresh(Type::getInt1Ty(i.getContext()), "sc_continue"));
     if (reuse && !observation) {
       // Alternative paths can reach different locals. Keep one marker
