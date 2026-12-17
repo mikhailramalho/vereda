@@ -49,13 +49,9 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   if (dl.isBigEndian())
     throw Unsupported("big-endian targets");
   objects.push_back({t.bv(0, ptrBits), t.bv(0, ptrBits), t.boolean(true), 0, false, true});
-  // The low range includes the first page and can grow to fit a heap
-  // object crossing its boundary. Ordinary layouts can still start at 4096.
-  lowEnd = t.bv(0, ptrBits);
-  // Keep construction constraint-free for walks that never observe layout.
-  Term limit = t.symbol("heap.low.limit", s.mkBVSort(ptrBits));
-  Term minimum = t.bv(FirstPage - 1, ptrBits);
-  end = lowLimit = t.ite(t.ult(limit, minimum), minimum, limit);
+  end = t.bv(FirstPage - 1, ptrBits);
+  lowEnd = firstHigh = t.bv(0, ptrBits);
+  emptyHigh = t.boolean(true);
 }
 
 SMTSortRef Memory::pointerSort() { return s.mkBVSort(ObjBits + ptrBits); }
@@ -110,17 +106,45 @@ Term Memory::bytePtr(Term p, uint64_t i) {
 void Memory::place(const Object &o, Term reused) {
   Term b = o.base, e = t.add(b, o.size);
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
+  // The first ordinary base bounds even a low object spanning several
+  // pages. Before that base exists, an ordinary object must also clear
+  // the current low end. Zero cannot be an allocated base.
+  Term empty = emptyHigh;
   Term room = t.ugt(b, end);
-  if (o.kind == Kind::Heap)
-    room = t.ite(low, t.land(t.ugt(b, lowEnd), t.ule(e, lowLimit)), room);
-  Term fresh = t.land(room, t.lnot(t.uaddo(b, o.size)));
+  if (!t.isFalse(empty) && lowEnd != t.bv(0, ptrBits))
+    room = t.land(room, t.ugt(b, lowEnd));
+  Term lowPast;
+  if (o.kind == Kind::Heap) {
+    // Under the low guard only the page offset contributes. Keep the
+    // ordinary address bits out of every later low-range comparison.
+    Term within = t.bvand(b, t.bv(FirstPage - 1, ptrBits));
+    lowPast = t.add(within, o.size);
+    // A low aligned base is at most FirstPage - align. When one past
+    // the object still fits on the page, no ordinary base can alias it.
+    const APInt *size = t.constant(o.size);
+    bool contained = isPowerOf2_64(o.align) && size && size->ult(o.align);
+    Term below = contained ? t.boolean(true) : t.lor(empty, t.ult(lowPast, firstHigh));
+    room = t.ite(low, t.land(t.ugt(within, lowEnd), below), room);
+  }
+  // For a fixed heap size non-wrapping addition is just a constant
+  // upper bound on the base in both ranges.
+  Term fits = o.kind == Kind::Heap && t.constant(o.size)
+                  ? t.ule(b, t.bvnot(o.size))
+                  : t.lnot(t.uaddo(b, o.size));
+  Term fresh = t.land(room, fits);
   Term layout = t.lor(reused, fresh);
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
   Term allocated = t.land(o.exists, t.lnot(reused));
-  lowEnd = t.ite(t.land(allocated, low), e, lowEnd);
-  end = t.ite(t.land(allocated, t.lnot(low)), e, end);
+  if (lowPast)
+    lowEnd = t.ite(t.land(allocated, low), lowPast, lowEnd);
+  Term high = t.land(allocated, t.lnot(low));
+  if (!t.isFalse(empty)) {
+    firstHigh = t.ite(t.land(empty, high), b, firstHigh);
+    emptyHigh = t.land(empty, t.lnot(high));
+  }
+  end = t.ite(high, e, end);
 }
 
 void Memory::ensureLayout(uint64_t id) {
@@ -352,7 +376,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 }
 
 Memory::LayoutMark Memory::markLayout() const {
-  LayoutMark mark{end, lowEnd, bases, sizes, baseRows, allBaseRows, {}};
+  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -362,6 +386,8 @@ void Memory::rollbackLayout(LayoutMark mark) {
   assert(objects.size() == mark.laidOut.size());
   end = mark.end;
   lowEnd = mark.lowEnd;
+  firstHigh = mark.firstHigh;
+  emptyHigh = mark.emptyHigh;
   bases = mark.bases;
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);

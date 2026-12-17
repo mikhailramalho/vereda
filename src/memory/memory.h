@@ -126,7 +126,7 @@ public:
   // Induction can retract layout and table constraints, including rows
   // for prefix objects whose addresses were first used in the suffix.
   struct LayoutMark {
-    encode::Term end, lowEnd, bases, sizes;
+    encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     std::vector<bool> laidOut;
@@ -714,7 +714,7 @@ private:
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
-  encode::Term lowLimit; // inclusive upper bound for the low range
+  encode::Term firstHigh, emptyHigh; // first ordinary base and whether absent
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;

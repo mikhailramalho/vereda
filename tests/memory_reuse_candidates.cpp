@@ -81,8 +81,35 @@ static void zeroCapacity(unsigned bits) {
   assert((*solver)->checkSatAssuming({t.solverTerm(
       t.eq(mem.address(next), mem.address(reused)))}) == camada::CheckResult::UNSAT);
 }
+// The first ordinary object can occur on either side of a low heap
+// allocation, depending on which earlier allocations actually existed.
+static void firstOrdinary(unsigned bits) {
+  auto solver = solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  encode::Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  memory::Memory mem(t, dl);
+  auto present = t.symbol("present", (*solver)->mkBoolSort());
+  using Kind = memory::Memory::Kind;
+  auto first = mem.address(mem.allocate(t.bv(4, bits), 4, present, true, Kind::Stack));
+  auto low = mem.address(mem.allocate(t.bv(4096, bits), 4, t.boolean(true), true, Kind::Heap));
+  auto last = mem.address(mem.allocate(t.bv(4, bits), 4, t.boolean(true), true, Kind::Stack));
+  auto check = [&](encode::Term guard, encode::Term ordinary, unsigned address,
+                   camada::CheckResult expected) {
+    auto layout = t.land(t.eq(low, t.bv(16, bits)), t.eq(ordinary, t.bv(address, bits)));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.land(guard, layout))}) == expected);
+  };
+  for (bool exists : {false, true}) {
+    auto guard = exists ? present : t.lnot(present);
+    auto ordinary = exists ? first : last;
+    check(guard, ordinary, 4112, camada::CheckResult::UNSAT);
+    check(guard, ordinary, 4116, camada::CheckResult::SAT);
+  }
+}
+
 int main() {
   for (unsigned bits : {32u, 64u}) {
+    firstOrdinary(bits);
     aliasesAndJoins(bits);
     zeroCapacity(bits);
     auto solver = solver::create(camada::SolverKind::Bitwuzla);
