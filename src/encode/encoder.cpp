@@ -708,9 +708,18 @@ Term Encoder::fromBits(Term b, Type *ty) {
   const fltSemantics *sem = ieee(ty);
   if (auto it = bitsFloat.find({b.id(), sem}); it != bitsFloat.end())
     return it->second;
-  // Keep a bit-level choice under the conversion. Distributing this
-  // round-trip into FP choices can make the solver's FP circuit much harder
-  // even when it removes a node (notably in the sinf/cosf kernels).
+  // Recover a choice of native FP symbols when both arms are recorded
+  // round trips. Conversion distributes over the choice, including NaNs.
+  // Keep computed expressions at bit level to avoid expanding FP circuits.
+  Term condition, x, y;
+  if (t.choice(b, condition, x, y)) {
+    auto lhs = bitsFloat.find({x.id(), sem});
+    auto rhs = bitsFloat.find({y.id(), sem});
+    if (lhs != bitsFloat.end() && rhs != bitsFloat.end() &&
+        t.solverTerm(lhs->second)->getKind() == camada::SMTExprKind::Symbol &&
+        t.solverTerm(rhs->second)->getKind() == camada::SMTExprKind::Symbol)
+      return t.ite(condition, lhs->second, rhs->second);
+  }
   const APInt *c = t.constant(b);
   Term ieeeBits = ty->isX86_FP80Ty() ? fp80ToIEEE79(b) : b;
   if (!c)

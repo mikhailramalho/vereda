@@ -105,9 +105,7 @@ int main() {
       Term c = t.symbol("condition" + std::to_string(width), s.mkBoolSort());
       Term selected = t.ite(c, enc.toBits(a, ty), enc.toBits(b, ty));
       Term result = enc.fromBits(selected, ty);
-      // Preserve the bit-level choice and its conversion instead of pushing
-      // the conversion into the arms. Arbitrary inputs include every NaN
-      // pattern; check the equivalent FP choice semantically below.
+      // Keep the conversion outside choices of computed expressions.
       auto sort = width == 32 ? s.mkFP32Sort(camada::FPEncoding::Native)
                               : s.mkFP64Sort(camada::FPEncoding::Native);
       auto original = s.mkBVToIEEEFP(t.solverTerm(selected), sort);
@@ -117,6 +115,18 @@ int main() {
           s.mkBVToIEEEFP(t.solverTerm(enc.toBits(b, ty)), sort));
       assert(s.checkSatAssuming({s.mkNot(s.mkEqual(original, expected))}) ==
              camada::CheckResult::UNSAT);
+
+      // Symbolic native floats include both signed zeros, infinities and NaN.
+      if (!bv) {
+        Term x = t.symbol("x" + std::to_string(width), sort);
+        Term y = t.symbol("y" + std::to_string(width), sort);
+        Term bits = t.ite(c, enc.toBits(x, ty), enc.toBits(y, ty));
+        Term recovered = enc.fromBits(bits, ty);
+        assert(recovered == t.ite(c, x, y));
+        auto raw = s.mkBVToIEEEFP(t.solverTerm(bits), sort);
+        assert(s.checkSatAssuming({s.mkNot(s.mkEqual(raw, t.solverTerm(recovered)))}) ==
+               camada::CheckResult::UNSAT);
+      }
     }
   }
 }
