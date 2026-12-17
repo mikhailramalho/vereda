@@ -803,6 +803,8 @@ public:
       e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
     }
     mutexUses.push_back({index, init});
+    if (name == "pthread_mutex_lock") acquisitions.insert(index);
+    if (owns) releases.insert(index);
     mutexAttempts.push_back({identity, guard, trace.clock});
     Term result = t.bv(0, c.getType()->getIntegerBitWidth());
     if (name == "pthread_mutex_trylock")
@@ -1493,6 +1495,89 @@ public:
     }
   }
 
+  // Move each enabled prefix left to its successful acquisition. No
+  // foreign successful acquire can intervene before release. Failed
+  // blocking calls have no state transition and deadlock observes final
+  // owners. Trylock, destruction and unchecked releases can observe or
+  // change ownership, so they invalidate this argument.
+  void collapseMutexSections() {
+    if (acquisitions.empty() || releases.empty() || opts.dataRaceCheck ||
+        atomicRegions || !syncObjects.empty() || !threadHeap.empty() || !threadFrees.empty())
+      return;
+    const auto &log = events.events;
+    size_t spawn = log.size();
+    for (const auto &worker : workers) spawn = std::min(spawn, worker.create);
+    for (auto [i, init] : mutexUses)
+      if (!acquisitions.contains(i) && !releases.contains(i) && !(init && i < spawn))
+        return;
+
+    // Only uninterrupted pairs in the collected ledger. A conditional
+    // acquire may be bypassed, so prove every interior guard implies
+    // acquisition. Never require a release (or any continuation).
+    std::vector<concurrency::Events::Section> sections;
+    std::vector<Term> owner(log.size());
+    Term bad = t.boolean(false);
+    for (size_t n = 1; n < mutexUses.size(); ++n) {
+      size_t a = mutexUses[n - 1].first, b = mutexUses[n].first;
+      if (!acquisitions.contains(a) || !releases.contains(b) ||
+          log[a].thread != log[b].thread || log[a].object != log[b].object)
+        continue;
+      size_t first = a;
+      while (first && log[first - 1].clock == log[a].clock) --first;
+      if (first + 1 != a || (b + 1 < log.size() && log[b + 1].clock == log[b].clock) ||
+          any_of(processExits, [&](size_t i) { return first <= i && i <= b; }))
+        continue;
+      bool local = true;
+      for (size_t i = a + 1; i < b; ++i)
+        local &= log[i].memory || log[i].kind == concurrency::Event::Local;
+      if (!local) continue;
+      sections.push_back({first, b});
+      Term active = t.boolean(false);
+      for (size_t i = a + 1; i <= b; ++i) {
+        active = t.lor(active, log[i].guard);
+        owner[i] = log[a].object;
+      }
+      bad = t.lor(bad, t.land(active, t.lnot(log[a].guard)));
+    }
+    if (sections.empty()) return;
+
+    // Audit every possibly conflicting byte, including symbolic aliases
+    // and pointer provenance. A foreign access after joining this worker
+    // or before any spawn already lies outside the section.
+    bool concrete = true;
+    for (size_t i = spawn; i < log.size(); ++i)
+      if (log[i].memory && !t.constant(log[i].object)) {
+        concrete = false;
+        break;
+      }
+    DenseMap<const void *, SmallVector<size_t, 4>> cells;
+    for (size_t i = spawn; i < log.size(); ++i)
+      if (log[i].memory)
+        cells[concrete ? log[i].object.id() : nullptr].push_back(i);
+    for (size_t i = spawn; i < log.size(); ++i) {
+      const auto &a = log[i];
+      if (!a.memory || !owner[i]) continue;
+      for (size_t j : cells[concrete ? a.object.id() : nullptr]) {
+        const auto &b = log[j];
+        if (a.thread == b.thread || owner[i] == owner[j] ||
+            (a.kind == concurrency::Event::Read && b.kind == concurrency::Event::Read))
+          continue;
+        Term alias = t.eq(a.object, b.object);
+        if (t.isFalse(alias)) continue;
+        Term conflict = t.land(alias, t.land(a.guard, b.guard));
+        if (a.thread)
+          for (const auto &join : joins)
+            if (join.event < j && log[join.event].thread == b.thread)
+              conflict = t.land(conflict, t.lnot(t.land(join.guard,
+                  t.eq(join.handle, t.bv(a.thread, join.handle.width())))));
+        bad = t.lor(bad, conflict);
+      }
+    }
+    if (t.isFalse(bad) || encode::checked(s, s.checkSatAssuming({t.queryTerm(bad)})) ==
+                              camada::CheckResult::UNSAT)
+      events.sections = std::move(sections);
+  }
+
   void finishThreads() {
     // Workers are collected after their creators. Nested creates extend this
     // queue; identities are occurrences, not functions or handle addresses.
@@ -1696,6 +1781,7 @@ public:
                         t.eq(resume.choice, other.choice));
         }
     }
+    collapseMutexSections();
     auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
@@ -11786,6 +11872,7 @@ private:
   std::vector<LockWait> lockWaits;
   Term mainExited;
   std::vector<std::pair<size_t, bool>> mutexUses;
+  DenseSet<size_t> acquisitions, releases;
   std::vector<size_t> mutexDestructions;
   struct MutexAttempt { Term identity, guard, clock; };
   std::vector<MutexAttempt> mutexAttempts;

@@ -48,38 +48,63 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       begin = end;
     }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
-  // Rank all distinct instruction clocks from one, preserving ties across
-  // threads. Along a thread the rank of instruction i is i plus a
-  // nondecreasing gap bounded by the number of foreign instructions. This
-  // keeps long local chains out of the strict-order search. Conversely,
-  // adding the ordinal to such gaps gives strictly increasing clocks, all
-  // at most count. Include disabled instructions to preserve prefix order.
-  std::vector<std::vector<Term>> clocks;
-  size_t count = 0;
-  for (const auto &e : events) {
+  // One gap variable per scheduling step. Give each instruction in a
+  // certified section a fixed subposition so ordinary SC forwarding,
+  // prefix guards and witness clocks still see strict program order.
+  struct Clock { Term time; size_t within; };
+  struct Chain {
+    std::vector<Clock> clocks;
+    size_t steps = 0, longest = 0;
+  };
+  std::vector<Chain> clocks;
+  size_t count = 0, section = 0;
+  for (size_t i = 0; i < events.size(); ++i) {
+    const auto &e = events[i];
     if (clocks.size() <= e.thread)
       clocks.resize(e.thread + 1);
     auto &chain = clocks[e.thread];
-    if (chain.empty() || chain.back() != e.clock) {
-      chain.push_back(e.clock);
+    if (!chain.clocks.empty() && chain.clocks.back().time == e.clock) continue;
+    while (section < ledger.sections.size() && ledger.sections[section].last < i)
+      ++section;
+    size_t within = 0;
+    if (section < ledger.sections.size() && ledger.sections[section].first < i) {
+      within = chain.clocks.back().within + 1;
+    } else {
+      ++chain.steps;
       ++count;
     }
+    chain.longest = std::max(chain.longest, within + 1);
+    chain.clocks.push_back({e.clock, within});
   }
-  const unsigned clockBits = std::max(1u, unsigned(std::bit_width(count)));
-  size_t index = 0;
+  // Disjoint subposition ranges break ties between steps without
+  // interleaving their interiors. Both count and the sum of the longest
+  // steps are bounded by the walker's strictly sub-UINT32_MAX ledger.
+  size_t positions = 0;
+  for (const auto &chain : clocks) positions += chain.longest;
+  unsigned low = ledger.sections.empty() ? 0 : std::bit_width(positions - 1);
+  const unsigned clockBits = std::max(1u, unsigned(std::bit_width(count))) + low;
+  size_t index = 0, base = 0;
   for (const auto &chain : clocks) {
-    size_t foreign = count - chain.size();
+    // Each step rank is its one-based ordinal plus a nondecreasing
+    // gap bounded by the number of foreign steps, disabled ones included.
+    size_t foreign = count - chain.steps, ordinal = 0;
     unsigned bits = std::bit_width(foreign);
-    Term previous;
-    for (size_t i = 0; i < chain.size(); ++i) {
-      Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
-                      : t.bv(0, 64);
-      if (previous)
-        t.addConstraint(t.ule(previous, gap));
-      previous = gap;
-      Term offset = bits ? t.zext(gap, 64 - bits) : gap;
-      t.addConstraint(t.eq(chain[i], t.add(t.bv(i + 1, 64), offset)));
+    Term previous, rank;
+    for (auto [time, within] : chain.clocks) {
+      if (!within) {
+        Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
+                        : t.bv(0, 64);
+        if (previous)
+          t.addConstraint(t.ule(previous, gap));
+        previous = gap;
+        Term offset = bits ? t.zext(gap, 64 - bits) : gap;
+        rank = t.add(t.bv(++ordinal, 64), offset);
+      }
+      Term clock = low ? t.concat(t.extract(rank, 63 - low, 0), t.bv(base + within, low))
+                       : rank;
+      t.addConstraint(t.eq(time, clock));
     }
+    base += chain.longest;
     if (bits && previous)
       t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
   }
