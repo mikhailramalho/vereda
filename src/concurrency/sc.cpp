@@ -49,9 +49,9 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       begin = end;
     }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
-  // Number instructions in any interleaving from one, including disabled
-  // instructions for prefix order. The rank of instruction i in its chain
-  // is i plus the number of preceding foreign instructions. These gaps
+  // Number event clocks in any interleaving from one, including disabled
+  // events for prefix order. The rank of event i in its chain
+  // is i plus the number of preceding foreign events. These gaps
   // never decrease. Conversely, any such gaps give strict local order.
   // Append the thread id to break rank ties without pairwise constraints.
   // Every interleaving still has a representation using distinct ranks.

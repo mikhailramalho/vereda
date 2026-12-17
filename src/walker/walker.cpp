@@ -475,6 +475,9 @@ public:
       mem.deferAddress = [&](Term address) {
         Term pointer = t.symbol("sc_address_" + std::to_string(threadAddresses.size()), mem.pointerSort());
         threadAddresses.push_back({address, pointer, trace.clock ? trace.clock : t.bv(0, 64)});
+        // Decoding can also happen inside a local operation. A foreign
+        // allocation may intervene between this lookup and the next event.
+        pendingLocal = false;
         return pointer;
       };
     function(f, t.boolean(true), st);
@@ -482,8 +485,21 @@ public:
       finishThreads();
   }
 
-  // Every instruction can be the last instruction of a finite safety prefix.
-  // Branch arrivals carry this guard, so stops never resume on a later path.
+  // Local steps commute with foreign actions. Give a run of them the
+  // clock of its next observation, even if that observation is disabled.
+  // Calls can synchronize, assume, change heap lifetime or exit. Address
+  // decoding can observe which allocations have already happened.
+  bool threadObservation(Instruction &i) {
+    if (isa<LoadInst, StoreInst>(i)) {
+      Value *address = isa<LoadInst>(i) ? cast<LoadInst>(i).getPointerOperand()
+                                        : cast<StoreInst>(i).getPointerOperand();
+      Term p = enc.bound(address);
+      return !p || !privateAddress(p);
+    }
+    return isa<CallBase, AtomicRMWInst, AtomicCmpXchgInst, IntToPtrInst>(i) ||
+           (isa<ReturnInst>(i) && stack.size() == 1);
+  }
+
   void threadInstruction(Instruction &i, Term &guard) {
     if (isa<FenceInst>(i))
       throw Unsupported("LLVM fences in threaded programs");
@@ -507,11 +523,29 @@ public:
         a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !syncStorageType(a->getAllocatedType()) &&
           !namedSyncType(a->getAllocatedType(), "timespec"))))
       throw Unsupported("non-scalar local allocation in threaded program");
+    bool first = events.events.empty() || events.events.back().thread != trace.thread;
+    bool reuse = !first && pendingLocal;
+    if (!reuse)
+      trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
+    bool observation = threadObservation(i);
+    pendingLocal = !observation;
     if (auto *cast = dyn_cast<PtrToIntInst>(&i))
       threadPointers.emplace_back(guard, enc.value(cast->getPointerOperand()));
     threadAttempt = guard;
-    guard = t.land(guard, enc.fresh(Type::getInt1Ty(i.getContext()), "sc_continue"));
-    trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
+    // A prefix may leave a worker unstarted or cut before an observation.
+    // Branch arrivals propagate the cut, so later paths cannot resume.
+    if (first || observation)
+      guard = t.land(guard, enc.fresh(Type::getInt1Ty(i.getContext()), "sc_continue"));
+    if (reuse && !observation) {
+      // Alternative paths can reach different locals. Keep one marker
+      // for their union so even a prefix stopping before the observation
+      // respects create, process exit and open atomic regions.
+      auto &marker = events.events[currentEvent];
+      marker.guard = t.lor(marker.guard, guard);
+      if (atomicRegions && !atomicBalanced)
+        events.events[atomicGate].guard = marker.guard;
+      return;
+    }
     currentEvent = events.events.size();
     events.events.push_back({concurrency::Event::Local, trace.thread,
                              currentEvent, guard, trace.clock, {}, {}, 0, trace.size()});
@@ -10735,9 +10769,17 @@ private:
         enc.bind(l, enc.fromBits(bits, ty));
         return true;
       }
-      if (threads)
-        threadReadAdmission.push_back({l, guard, threadAttempt,
-            mem.isInitialised(st, p, mem.layout().getTypeStoreSize(l->getType()).getFixedValue())});
+      if (threads) {
+        // A private load can block admission if it turns out to read a
+        // pthread handle. A known initialized load never needs this cut.
+        auto bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
+        Term initialized = mem.isInitialised(st, p, bytes);
+        if (!t.isTrue(initialized)) {
+          guard = t.land(guard, enc.fresh(Type::getInt1Ty(inst.getContext()), "sc_continue"));
+          mem.setContext(guard);
+        }
+        threadReadAdmission.push_back({l, guard, threadAttempt, initialized});
+      }
       if (accesses)
         accesses->push_back({guard, p, mem.layout().getTypeStoreSize(l->getType()), false});
       accessChecks(inst, guard, p, l->getType(), st);
@@ -11671,6 +11713,7 @@ private:
   bool threads = false;
   SmallVector<std::pair<Term, uint64_t>, 4> prefixOpaqueObjects;
   concurrency::Events events;
+  bool pendingLocal = false;
   size_t currentEvent = 0, atomicGate = 0;
   Term atomicObject;
   bool atomicRegions = false, atomicBalanced = true;
