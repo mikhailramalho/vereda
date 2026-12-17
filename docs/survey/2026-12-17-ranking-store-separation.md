@@ -40,8 +40,8 @@ hints alone cannot justify excluding a possible writer.
 
 ## Measurements
 
-Compared Release binaries from 1ae21e21d and this change on every RUN
-line of tests/vereda/ranking_memory*.c at 32 and 64 bits. All six new
+Compared Release binaries from 1ae21e21d and this change on every run
+of the ranking memory tests at 32 and 64 bits. All six new
 positive configurations changed from UNKNOWN to SUCCESSFUL. They cover
 a global array, direct malloc and malloc reloaded through a global slot,
 each written at a symbolic index. The prepared 64-bit IR for the reload
@@ -53,3 +53,5 @@ receive the cell address, a choice of destinations including the cell,
 and a forged pointer written through directly or after reloading.
 CTest selected 1,098 ranking and termination cases, with 1,018 passing,
 80 skipped and no failures.
+
+Follow-up issues: none
