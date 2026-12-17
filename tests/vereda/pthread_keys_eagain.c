@@ -1,3 +1,4 @@
 // EXPECT: ^VERIFICATION FAILED$
-#define REJECT_CREATE_ERROR EAGAIN
+#define EXHAUST
+#define REQUIRE_CREATE
 #include "pthread_keys_errors.h"

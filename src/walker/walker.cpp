@@ -1330,31 +1330,87 @@ public:
     Function *destructor;
   };
   struct KeyUse {
-    Term id, live;
+    Term id, generation, live;
     size_t event, known;
     bool erase;
   };
   std::vector<SpecificKey> keys;
   std::vector<KeyUse> keyUses;
+  std::vector<std::pair<Term, Term>> specificBlocks;
   bool destroyingKeys = false, specificWritten = false;
 
-  // Deletes in a worker walked later can precede a use in SC order.
-  // Check validity as an admission obligation, never as an assumption.
+  // Creation and deletion across threads must be ordered by the schedule,
+  // even if the SC encoder otherwise permits tied instruction clocks.
   void resolveKeys() {
+    SmallVector<const KeyUse *, 4> deletes;
+    for (auto &use : keyUses)
+      if (use.erase) deletes.push_back(&use);
+    auto ordered = [&](size_t a, size_t b) {
+      auto &x = events.events[a], &y = events.events[b];
+      if (x.thread != y.thread)
+        threadRequire(t.land(x.guard, y.guard), t.lnot(t.eq(x.clock, y.clock)));
+    };
+    auto alive = [&](const SpecificKey &key, size_t event) {
+      ordered(key.creation, event);
+      Term start = events.events[key.creation].clock, end = events.events[event].clock;
+      Term active = t.land(key.created, t.ult(start, end));
+      for (auto *del : deletes) {
+        if (del->event == event) continue;
+        const auto &removed = events.events[del->event];
+        Term between = t.land(t.ult(start, removed.clock), t.ult(removed.clock, end));
+        Term same = t.land(removed.guard, t.eq(key.id, del->id));
+        active = t.land(active, t.lnot(t.land(same, between)));
+      }
+      return active;
+    };
+
+    // With one allocator and no deletions the table is a dense prefix.
+    // Otherwise the lowest free index is unoccupied and equals the
+    // number of live slots below it. Slot 1024 denotes exhaustion.
+    // The prefix also covers deletions in workers spawned after setup.
+    size_t denseEnd = events.events.size();
+    if (!keys.empty()) {
+      unsigned owner = events.events[keys.front().creation].thread;
+      for (auto &key : keys)
+        if (events.events[key.creation].thread != owner) denseEnd = 0;
+      for (auto *del : deletes) {
+        size_t event = del->event;
+        unsigned thread = events.events[event].thread;
+        while (thread && thread != owner) {
+          event = workers[thread - 1].create;
+          thread = workers[thread - 1].parent;
+        }
+        denseEnd = thread == owner ? std::min(denseEnd, event) : 0;
+      }
+    }
+    Term count = t.bv(0, 32);
+    for (auto &key : keys) {
+      auto &at = events.events[key.creation];
+      if (key.creation < denseEnd) {
+        threadRequire(at.guard, t.eq(key.id, count));
+        count = t.ite(key.created, t.add(count, t.bv(1, 32)), count);
+        continue;
+      }
+      Term below = t.bv(0, 32);
+      threadRequire(at.guard, t.ule(key.id, t.bv(1024, 32)));
+      for (auto &other : keys) {
+        if (&other == &key) continue;
+        Term active = alive(other, key.creation);
+        threadRequire(t.land(at.guard, active), t.lnot(t.eq(key.id, other.id)));
+        Term lower = t.land(active, t.ult(other.id, key.id));
+        below = t.add(below, t.ite(lower, t.bv(1, 32), t.bv(0, 32)));
+      }
+      threadRequire(at.guard, t.eq(key.id, below));
+    }
     for (auto &use : keyUses) {
       const auto &at = events.events[use.event];
+      for (auto *del : deletes) ordered(use.event, del->event);
       Term live = t.boolean(false);
       for (size_t i = 0; i < use.known; ++i) {
-        const auto &created = events.events[keys[i].creation];
-        live = t.lor(live, t.land(t.eq(use.id, keys[i].id),
-            t.land(keys[i].created, t.ult(created.clock, at.clock))));
-      }
-      for (auto &del : keyUses) {
-        if (!del.erase || del.event == use.event) continue;
-        const auto &removed = events.events[del.event];
-        Term same = t.land(removed.guard, t.eq(use.id, del.id));
-        threadRequire(t.land(at.guard, same), t.lnot(t.eq(at.clock, removed.clock)));
-        live = t.land(live, t.lnot(t.land(same, t.ult(removed.clock, at.clock))));
+        Term match = t.land(t.eq(use.id, keys[i].id), alive(keys[i], use.event));
+        Term same = t.eq(use.generation, t.bv(i, 32));
+        if (!use.live) threadRequire(t.land(at.guard, match), same);
+        live = t.lor(live, t.land(match, same));
       }
       if (use.live)
         threadRequire(at.guard, t.eq(use.live, live));
@@ -1375,16 +1431,24 @@ public:
       throw Unsupported("invalid pthread key signature");
     Term arg = enc.value(c.getArgOperand(0));
     Term result = get ? mem.null() : t.bv(0, 32);
-    // One outcome per call controls both the return code and all effects.
-    // pthread errors are positive Linux ABI values, independent of errno.
-    Term success = t.boolean(true);
-    if (create || set) {
-      success = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_key_success");
-      Term error = t.bv(12, 32); // ENOMEM
-      if (create)
-        error = t.ite(enc.fresh(Type::getInt1Ty(c.getContext()), "sc_key_eagain"),
-                      t.bv(11, 32), error); // EAGAIN
-      result = t.ite(success, result, error);
+    // glibc embeds slots 0..31 in the thread descriptor. A non-null
+    // write to an absent second-level block can fail with ENOMEM. Blocks
+    // persist across key deletion and are private to the calling thread.
+    Term id, success = t.boolean(true);
+    if (create) {
+      id = enc.fresh(type, "sc_key");
+      success = t.ult(id, t.bv(1024, 32));
+      result = t.ite(success, result, t.bv(11, 32)); // EAGAIN
+    } else if (set) {
+      Term block = t.extract(arg, 31, 5);
+      Term present = t.ult(arg, t.bv(32, 32));
+      for (auto [other, allocated] : specificBlocks)
+        present = t.lor(present, t.land(allocated, t.eq(block, other)));
+      Term nonnull = t.lnot(mem.equal(enc.value(c.getArgOperand(1)), mem.null()));
+      Term need = t.land(nonnull, t.lnot(present));
+      success = t.lor(t.lnot(need), enc.fresh(Type::getInt1Ty(c.getContext()), "sc_key_alloc"));
+      specificBlocks.emplace_back(block, t.land(guard, t.land(need, success)));
+      result = t.ite(success, result, t.bv(12, 32)); // ENOMEM
     }
     Term update = t.land(guard, success);
     if (create) {
@@ -1394,8 +1458,6 @@ public:
           (!fn || fn->isDeclaration() || !fn->getReturnType()->isVoidTy() ||
            fn->arg_size() != 1 || !fn->getArg(0)->getType()->isPointerTy())))
         throw Unsupported("dynamic pthread key destructor or creation during cleanup");
-      Term id = enc.fresh(type, "sc_key");
-      for (auto &key : keys) t.addConstraint(t.lnot(t.eq(id, key.id)));
       keys.push_back({id, mem.null(), update, currentEvent, fn});
       accessChecks(c, update, arg, type, st);
       if (privateAddress(arg)) {
@@ -1406,9 +1468,11 @@ public:
         threadAccess(c, arg, type, id, true, update, st);
       }
     } else {
-      keyUses.push_back({arg, {}, currentEvent, keys.size(), !get && !set});
-      for (auto &key : keys) {
-        Term same = t.eq(arg, key.id);
+      Term generation = enc.fresh(type, "sc_key_generation");
+      keyUses.push_back({arg, generation, {}, currentEvent, keys.size(), !get && !set});
+      for (size_t i = 0; i < keys.size(); ++i) {
+        auto &key = keys[i];
+        Term same = t.eq(generation, t.bv(i, 32));
         if (get) result = t.ite(same, key.value, result);
         if (set) key.value = t.ite(t.land(update, same), enc.value(c.getArgOperand(1)), key.value);
       }
@@ -1446,7 +1510,8 @@ public:
           if (t.isFalse(visit)) continue;
           Term live = enc.fresh(Type::getInt1Ty(ctx), "sc_key_live");
           size_t index = events.events.size();
-          keyUses.push_back({key.id, live, index, keys.size(), false});
+          keyUses.push_back({key.id, t.bv(&key - keys.data(), 32), live,
+                             index, keys.size(), false});
           events.events.push_back({concurrency::Event::Local, trace.thread, index,
               visit, enc.fresh(Type::getInt64Ty(ctx), "sc_key_clock")});
           Term invoke = t.land(visit, live);
@@ -1461,6 +1526,7 @@ public:
         }
       }
     }
+    specificBlocks.clear();
     destroyingKeys = specificWritten = false;
     for (auto &key : keys) key.value = mem.null();
     return guard;
