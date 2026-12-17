@@ -451,6 +451,7 @@ public:
           opts.property != Property::NoOverflow && opts.property != Property::ValidMemSafety)
         throw Unsupported("unsupported thread property");
       threadMain = &f;
+      findSharedLocals(m);
       threadInitial = st;
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
@@ -733,8 +734,9 @@ public:
         (init && !isa<ConstantPointerNull>(c.getArgOperand(1))))
       throw Unsupported("mutex attributes or invalid mutex signature");
     const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
-    if (!object || !offset || !offset->isZero())
-      throw Unsupported("mutex identity needs a resolved whole object");
+    bool field = any_of(stackMutexes, [&](auto range) { return range.first == p; });
+    if (!object || !offset || (!field && !offset->isZero()))
+      throw Unsupported("mutex identity needs a resolved mutex object");
     const GlobalVariable *global = nullptr;
     for (const GlobalVariable &g : c.getModule()->globals())
       if (mem.globalIfAny(&g) == p) global = &g;
@@ -742,21 +744,23 @@ public:
     if (global) {
       if (!defaultMutex(*global))
         throw Unsupported("mutex needs a default static initializer");
+    } else if (field) {
+      stackMutexUses.push_back({p, guard, trace.clock});
     } else if (!local || !mutexType(local->getAllocatedType()) || !privateAddress(p) || !init) {
       // Later operations on a dynamically initialized private mutex are
       // recognized by object identity even through helper arguments.
-      if (none_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }))
+      if (none_of(mutexObjects, [&](auto pair) { return pair.first == p; }))
         throw Unsupported("mutex needs initialized live storage");
     }
     uint64_t bytes = global ? mem.layout().getTypeAllocSize(global->getValueType()).getFixedValue()
-                            : local ? mem.layout().getTypeAllocSize(local->getAllocatedType()).getFixedValue() : 0;
+                            : local && !field ? mem.layout().getTypeAllocSize(local->getAllocatedType()).getFixedValue() : 0;
     if (bytes && !threadProves(guard, mem.readable(st, p, bytes)))
       throw Unsupported("mutex storage is not live");
-    auto found = llvm::find_if(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); });
+    auto found = llvm::find_if(mutexObjects, [&](auto pair) { return pair.first == p; });
     Term identity;
     if (found == mutexObjects.end()) {
       identity = t.symbol("sc_mutex_" + std::to_string(mutexObjects.size()), s.mkBVSort(64));
-      mutexObjects.emplace_back(mem.object(p), identity);
+      mutexObjects.emplace_back(p, identity);
     } else identity = found->second;
     auto certificate = llvm::find_if(mutexCertificates, [&](const auto &cert) {
       return cert.thread == trace.thread && cert.identity == identity;
@@ -775,7 +779,9 @@ public:
     if (destroy) valid = free;
     bool unlock = name == "pthread_mutex_unlock";
     bool owns = unlock && threadProves(guard, certificate->held);
-    if (unlock && !owns) valid = t.eq(old, t.bv(trace.thread + 1, 64));
+    // An ownership certificate also proves initialization. A certified
+    // release is a pure write, with no old owner to constrain.
+    if (unlock) valid = owns ? t.boolean(true) : t.eq(old, t.bv(trace.thread + 1, 64));
     if (!init) synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
     e.kind = concurrency::Event::RMW;
     e.readValue = old;
@@ -792,12 +798,19 @@ public:
     } else if (unlock) {
       e.value = t.bv(0, 64);
     } else if (name == "pthread_mutex_lock") {
-      // Only successful acquisitions are events. Stopping before a free
-      // acquisition is also a legal safety prefix; no blocked run completes.
-      e.guard = t.land(guard, t.land(valid, free));
-      e.value = t.bv(trace.thread + 1, 64);
+      // A blocked acquisition cannot continue.
+      Term acquired = t.land(guard, t.land(valid, free));
+      if (field) {
+        // A different thread may have initialized this mutex. Keep the
+        // attempted read observable even on a blocked prefix so that its
+        // initialization check cannot see an unconstrained owner.
+        e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
+      } else {
+        e.guard = acquired;
+        e.value = t.bv(trace.thread + 1, 64);
+      }
       if (opts.deadlockCheck)
-        lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(e.guard)), &c});
+        lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(acquired)), &c});
     } else {
       e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
     }
@@ -1011,8 +1024,70 @@ public:
     return t.land(guard, valid);
   }
 
-  // Private automatic objects cannot escape. Shared accesses use the ordinary
-  // byte representation, including the object provenance of stored pointers.
+  struct ThreadStack {
+    Term pointer, guard, clock;
+    unsigned owner;
+    SmallVector<std::pair<Term, Term>, 2> ends;
+  };
+  DenseSet<const AllocaInst *> sharedSites;
+  std::vector<ThreadStack> sharedStack;
+  std::vector<std::pair<Term, uint64_t>> stackMutexes;
+
+  // Walk backwards from spawn arguments before any initializer is encoded.
+  // Missing a source is conservative. Each actual publication still has to
+  // name an admitted object, including after a pointer load or indirect call.
+  void findSharedLocals(llvm::Module &m) {
+    SmallVector<const Value *, 16> work;
+    for (Function &fn : m)
+      for (Instruction &i : instructions(fn))
+        if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size() == 4 &&
+            ir::calledFunction(*call) == m.getFunction("pthread_create"))
+          work.push_back(call->getArgOperand(3));
+    SmallPtrSet<const Value *, 32> seen;
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (!seen.insert(v).second) continue;
+      if (auto *a = dyn_cast<AllocaInst>(v))
+        sharedSites.insert(a);
+      else if (auto *arg = dyn_cast<Argument>(v)) {
+        for (const User *user : arg->getParent()->users())
+          if (auto *call = dyn_cast<CallBase>(user);
+              call && ir::calledFunction(*call) == arg->getParent() &&
+              arg->getArgNo() < call->arg_size())
+            work.push_back(call->getArgOperand(arg->getArgNo()));
+      } else if (isa<PHINode, SelectInst, GetElementPtrInst, BitCastInst, FreezeInst>(v)) {
+        for (const Value *operand : cast<Instruction>(v)->operands())
+          if (operand->getType()->isPointerTy()) work.push_back(operand);
+      }
+    }
+  }
+
+  // The LLVM layout fixes each opaque mutex extent independently of the
+  // pointer used to reach it. Keep the rest of a record in byte memory.
+  void collectMutexFields(Type *ty, Term p) {
+    if (mutexType(ty)) {
+      stackMutexes.emplace_back(p, mem.layout().getTypeAllocSize(ty).getFixedValue());
+    } else if (auto *record = dyn_cast<StructType>(ty)) {
+      auto *layout = mem.layout().getStructLayout(record);
+      for (unsigned i = 0; i < record->getNumElements(); ++i)
+        collectMutexFields(record->getElementType(i),
+            mem.advance(p, t.bv(layout->getElementOffset(i), mem.pointerBits())));
+    }
+  }
+
+  Term stackLive(const ThreadStack &local, Term clock) {
+    Term live = t.land(local.guard, t.ult(local.clock, clock));
+    for (auto [guard, end] : local.ends)
+      live = t.land(live, t.lor(t.lnot(guard), t.ult(clock, end)));
+    return live;
+  }
+
+  void endStack(Term p, Term guard) {
+    for (auto &local : sharedStack)
+      if (local.pointer == p)
+        local.ends.emplace_back(guard, trace.clock);
+  }
+
   static bool threadLocalType(Type *ty) {
     return ty->isSized();
   }
@@ -1099,7 +1174,11 @@ public:
             if (auto *target = ir::calledFunction(*call); target &&
                 (target->getName() == "pthread_once" || target->getName().starts_with("sem_")) &&
                 getUnderlyingObject(call->getArgOperand(0)) == base) return true;
-    return any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); });
+    // Shared stack fields are checked by byte range after SC resolution.
+    return any_of(mutexObjects, [&](auto pair) {
+      return mem.object(pair.first) == mem.object(p) &&
+          none_of(stackMutexes, [&](auto range) { return range.first == pair.first; });
+    });
   }
 
   bool privateAddress(Term p) {
@@ -1216,9 +1295,6 @@ public:
                                   worker->getName()) ||
           !t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
         throw Unsupported("unresolved worker or pthread attributes");
-      // Forwarded arguments may name globals or heap objects, never a creator's stack.
-      Term argument = enc.value(c.getArgOperand(3));
-      threadPointers.emplace_back(guard, argument);
       events.events[currentEvent].guard = guard;
       Term handle = enc.value(c.getArgOperand(0));
       const APInt *handleSize = t.constant(mem.size(mem.object(handle)));
@@ -1274,6 +1350,9 @@ public:
     }
     if (name == "pthread_exit") {
       if (!trace.thread) mainThreadExits.push_back(guard);
+      for (auto &local : sharedStack)
+        if (local.owner == trace.thread)
+          local.ends.emplace_back(guard, trace.clock);
       Term result = enc.value(c.getArgOperand(0));
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
@@ -1694,9 +1773,31 @@ public:
             "threaded memtrack requires shared heap reachability", "", 0,
             unresolved, {threadMain, &threadHeap});
     }
-    // Keep unsupported storage outside the encoding. For valid-memsafety,
-    // bounds and lifetime violations within that domain are property failures.
-    // Other properties still require proof of safe access for admission.
+    // Only spawn arguments may publish a stack pointer. Check every
+    // descendant separately. A join establishes the end clock even when
+    // the worker and the owner are built in the opposite order.
+    for (const auto &worker : workers) {
+      const auto &create = events.events[worker.create];
+      const auto &end = events.events[worker.end];
+      Term valid = threadResultAllowed(*threadMain->getEntryBlock().begin(), worker.argument);
+      for (const auto &local : sharedStack) {
+        Term same = t.eq(mem.object(worker.argument), mem.object(local.pointer));
+        if (t.isFalse(same)) continue;
+        Term live = t.land(stackLive(local, create.clock),
+            t.ule(mem.offset(worker.argument), mem.size(mem.object(local.pointer))));
+        for (auto [guard, expiry] : local.ends)
+          live = t.land(live, t.lor(t.lnot(guard), t.land(end.guard, t.ult(end.clock, expiry))));
+        valid = t.lor(valid, t.land(same, live));
+      }
+      synchronizationInvalid.push_back(t.land(create.guard, t.lnot(valid)));
+    }
+    for (const auto &use : stackMutexUses)
+      for (const auto &local : sharedStack)
+        if (mem.object(use.pointer) == mem.object(local.pointer))
+          synchronizationInvalid.push_back(t.land(use.guard, t.lnot(stackLive(local, use.clock))));
+    // For valid-memsafety, bounds and lifetime violations within the
+    // admitted domain are property failures. Other properties still
+    // require proof of safe access for admission.
     for (const auto &access : threadMemoryAdmission) {
       Term valid = t.boolean(false);
       Term object = mem.object(access.pointer);
@@ -1720,6 +1821,9 @@ public:
           include(mem.global(&g), t.boolean(true));
       for (const auto &heap : threadHeap)
         include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
+      for (const auto &local : sharedStack)
+        if (!t.isFalse(t.eq(object, mem.object(local.pointer))))
+          include(local.pointer, stackLive(local, access.clock));
       if (access.invalid) {
         t.addConstraint(t.eq(access.invalid, t.lnot(valid)));
         valid = admitted;
@@ -1734,8 +1838,16 @@ public:
                    t.ult(begin, t.add(off, t.bv(access.bytes, mem.pointerBits())))));
         valid = t.land(valid, t.lnot(overlap));
       }
-      for (auto [object, identity] : mutexObjects)
-        valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object)));
+      for (auto [mutex, identity] : mutexObjects)
+        if (none_of(stackMutexes, [&](auto range) { return range.first == mutex; }))
+          valid = t.land(valid, t.lnot(t.eq(object, mem.object(mutex))));
+      for (auto [mutex, bytes] : stackMutexes) {
+        Term begin = mem.offset(mutex), off = mem.offset(access.pointer);
+        Term overlap = t.land(t.eq(object, mem.object(mutex)),
+            t.land(t.ult(off, t.add(begin, t.bv(bytes, mem.pointerBits()))),
+                   t.ult(begin, t.add(off, t.bv(access.bytes, mem.pointerBits())))));
+        valid = t.land(valid, t.lnot(overlap));
+      }
       for (const auto &object : syncObjects)
         valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object.object)));
       synchronizationInvalid.push_back(t.land(access.guard, t.lnot(valid)));
@@ -7363,8 +7475,10 @@ private:
       // An automatic object ends with its invocation even when the IR has
       // no lifetime markers. Keep object identities, since recursive calls
       // and renewed loop locals rebind the same alloca instruction.
-      for (Term p : frame.locals)
+      for (Term p : frame.locals) {
+        if (threads) endStack(p, guard);
         mem.setLive(returned, p, false);
+      }
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                std::move(returned), enc.facts});
       if (stack.size() == 1 || tracksLeaks())
@@ -7648,7 +7762,7 @@ private:
           c.getArgOperand(0)->getType()->isPointerTy()) {
         Term p = enc.value(c.getArgOperand(0));
         if (privateAddress(p) && mutexStorage(c.getArgOperand(0), p) &&
-            none_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }) &&
+            none_of(mutexObjects, [&](auto pair) { return mem.object(pair.first) == mem.object(p); }) &&
             none_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); }))
           return guard;
       }
@@ -7716,7 +7830,10 @@ private:
             live = t.ite(t.land(guard, t.eq(mem.object(p), mem.object(local))),
                          t.boolean(start), live);
         }
-        if (!accessChecked() || !a || !mortal(*a))
+        bool shared = a && sharedSites.contains(a);
+        if (shared && name.starts_with("llvm.lifetime.end"))
+          endStack(enc.value(a), guard);
+        if (!shared && (!accessChecked() || !a || !mortal(*a)))
           return guard;
         bool start = name.starts_with("llvm.lifetime.start");
         Term p = enc.value(a);
@@ -10603,7 +10720,11 @@ private:
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
     Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
-    if (threads)
+    if (threads && sharedSites.contains(&a)) {
+      sharedStack.push_back({p, guard, trace.clock, trace.thread, {}});
+      collectMutexFields(a.getAllocatedType(), p);
+      mem.markGarbage(threadInitial, p);
+    } else if (threads)
       threadLocals.emplace_back(trace.thread, mem.object(p));
     mem.setRootType(p, a.getAllocatedType(),
                     ir::declaredVariable(a) ? ir::declaredVariable(a)->getType() : nullptr);
@@ -10622,7 +10743,7 @@ private:
     enc.bind(&a, p);
     if (trackExitRoots)
       frame.leakLocals.push_back({p, t.boolean(true)});
-    if ((threads && stack.size() > 1) || (accessChecked() && mortal(a)))
+    if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) || (accessChecked() && mortal(a)))
       frame.locals.push_back(p);
   }
 
@@ -10778,11 +10899,16 @@ private:
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Value *v = w->getValueOperand();
       Term p = enc.value(w->getPointerOperand());
+      // The synthetic nondeterministic leaf stores are already represented
+      // by the allocation's initial bytes, including opaque record fields.
+      if (threads && threadUninitialized(v) && isa<Instruction>(v) &&
+          any_of(sharedStack, [&](const auto &local) { return mem.object(local.pointer) == mem.object(p); }))
+        return true;
       if (threads) threadStores.emplace_back(w, p);
       if (threads && mutexStorage(w->getPointerOperand(), p)) {
         // Local storage initialization, including the IR preparer's nondet
         // leaf stores, precedes dynamic init and supplies no mutex state.
-        bool initialized = any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }) ||
+        bool initialized = any_of(mutexObjects, [&](auto pair) { return mem.object(pair.first) == mem.object(p); }) ||
             any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); });
         uint64_t bytes = mem.layout().getTypeStoreSize(v->getType()).getFixedValue();
         if (initialized || !privateAddress(p) ||
@@ -11703,8 +11829,8 @@ private:
   Function *threadMain = nullptr;
   Term threadAttempt;
   memory::State threadInitial;
-  struct ThreadHeap { Term pointer, guard, clock; };
-  std::vector<ThreadHeap> threadHeap;
+  struct TimedPointer { Term pointer, guard, clock; };
+  std::vector<TimedPointer> threadHeap, stackMutexUses;
   struct ThreadFree { Term pointer, guard, clock, invalid; };
   std::vector<ThreadFree> threadFrees;
   std::vector<Term> mainThreadExits;
